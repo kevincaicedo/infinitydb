@@ -599,6 +599,10 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
     if run.red() {
         return;
     }
+    own_programs(run, &mut node, &mut c1, ns);
+    if run.red() {
+        return;
+    }
     // A DROP retires the record and reclaims every cell's tree.
     let reply = run.call(&mut node, &mut c0, &[b"INF.IDX", b"DROP", b"tag", b"ON", b"dd"]);
     run.expect_reply("drop", &reply, b"+OK\r\n");
@@ -683,6 +687,213 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
     run.model.rebuild(b"tag");
     quiet(run, node, "stop: rebuilt");
     run.report.rows.push("stop");
+}
+
+/// Cell 1's own programs, one at a time (ADR-0216 D6; ADR-0233 D2): a loss
+/// on its two `Ready` indexes asks both, and its one slot runs them in turn,
+/// the next after the id it last started, wrapping. Then the same with the
+/// first program's validate leg refused (`idx_validate_refuse`), the cell's
+/// client keeping it busy: no program starts there until its retry delay has
+/// passed on the loop's clock, and the other index's program is the next.
+fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
+    let id = |run: &Run<'_>, name: &[u8]| run.model.live.get(name).map(|e| e.id);
+    let (Some(first), Some(tag)) = (id(run, b"first"), id(run, b"tag")) else {
+        return run.report.violations.push("own-two VACUOUS: first and tag not both live".into());
+    };
+    // Cell 1 last started `first`'s program (loss-on-ready), so `tag` runs
+    // first, then `first`: two generations, in that order, which the quiet
+    // point reads off the catalog and every cell.
+    let Some(trace) = own_round(run, node, c1, (ns, [first, tag]), ("own-two", false)) else {
+        return;
+    };
+    if trace.refused_at.is_some() {
+        run.report.violations.push("own-two: a program was refused".into());
+    }
+    run.model.rebuild(b"tag");
+    run.model.rebuild(b"first");
+    quiet(run, node, "own-two");
+    run.report.rows.push("own-two");
+    if run.red() {
+        return;
+    }
+    // `tag`'s program, next after `first`, is refused at cell 1's own leg,
+    // the first validate the program runs; `first`'s follows the delay.
+    fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
+    let traced = own_round(run, node, c1, (ns, [first, tag]), ("own-refused", true));
+    fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
+    let Some(trace) = traced else { return };
+    // The first start seen after the refusal: `first`'s, the rotation going
+    // on past the refused `tag`.
+    let next = trace.refused_at.and_then(|(at, ..)| trace.starts.get(at).copied());
+    let (Some((_, before, after)), Some((id, quiet_at, started_at))) = (trace.refused_at, next)
+    else {
+        let starts: Vec<IndexId> = trace.starts.iter().map(|s| s.0).collect();
+        let what =
+            format!("own-refused VACUOUS: refused {:?}, starts {starts:?}", trace.refused_at);
+        return run.report.violations.push(what);
+    };
+    if id != first {
+        run.report.violations.push(format!("own-refused: {id:?} started next, not {first:?}"));
+    }
+    // The refusal fell in (before, after]; the delay runs from it.
+    let retry = inf_server::limits::IDX_REBUILD_RETRY.0;
+    if started_at.0 < before.0 + retry {
+        let early = format!("own-refused: the next program at {started_at:?}, before {retry} ns");
+        run.report.violations.push(early);
+    }
+    // A hang bound past the delay: four steps of the clock.
+    if quiet_at.0 > after.0 + retry + 4 * run.scenario.step_ns_max {
+        let late = format!("own-refused: no program by {quiet_at:?}, past the delay's end");
+        run.report.violations.push(late);
+    }
+    run.model.rebuild(b"first");
+    run.model.rebuild(b"tag");
+    quiet(run, node, "own-refused");
+    run.report.rows.push("own-refused");
+    if run.red() {
+        return;
+    }
+    client_first(run, node, c1, (ns, [first, tag]));
+}
+
+/// A client's `REBUILD` racing the cell's own (§6): the lost write and the
+/// client's `REBUILD first`, pipelined and delivered whole, run in one
+/// iteration before cell 1's MAINTAIN, so the client's program takes the
+/// ticket first; the cell's program for `first` then finds its request
+/// gone and ends overtaken, nothing sent, and `tag`'s runs. Two generations:
+/// the client's, then `tag`'s.
+fn client_first(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, [first, tag]): (NsId, [IndexId; 2]),
+) {
+    let counters = |node: &Node| node.plane(1).keyspace().idx_counters_total();
+    let before = counters(node);
+    let key = run.key_on(1);
+    let delivery = node.nets[1].borrow_mut().deliver_whole();
+    node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
+    c1.send(node, &[b"JSON.SET", &key, b"$.tag", b"\"race\""]);
+    c1.send(node, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
+    let mut replies = Vec::new();
+    let ended = |node: &Node| {
+        let ks = node.plane(1).keyspace();
+        node.control.ddl_holder().is_none()
+            && ks.idx_counters_total().rebuild_attempts == before.rebuild_attempts + 2
+            && [first, tag]
+                .iter()
+                .all(|id| ks.idx_rebuild_request(ns, *id) == Some(RebuildRequest::None))
+    };
+    for _ in 0..STEPS_MAX {
+        while let Some(reply) = c1.recv(node) {
+            replies.push(reply);
+        }
+        if (replies.len() == 2 && ended(node)) || !run.step(node) {
+            break;
+        }
+    }
+    node.nets[1].borrow_mut().restore_delivery(delivery);
+    let ok = b"+OK\r\n".to_vec();
+    if replies != [ok.clone(), ok] || !ended(node) {
+        let what = format!("own-race: replies {replies:?}, the programs ended {}", ended(node));
+        return run.report.violations.push(what);
+    }
+    let after = counters(node);
+    if after.bracket_lost != before.bracket_lost + 1 {
+        return run.report.violations.push("own-race VACUOUS: no bracket was lost".into());
+    }
+    let overtaken = after.rebuild_request_overtaken - before.rebuild_request_overtaken;
+    if overtaken != 1 {
+        let what = format!("own-race: {overtaken} of cell 1's programs overtaken, not 1");
+        run.report.violations.push(what);
+    }
+    run.model.rebuild(b"first");
+    run.model.rebuild(b"tag");
+    quiet(run, node, "own-race");
+    run.report.rows.push("own-race");
+}
+
+/// What one round of cell 1's own programs showed, read at each step: each
+/// start's index with the clock before and at the step it was first seen,
+/// and the bounds of the refusal's step, if one was.
+struct OwnTrace {
+    starts: Vec<(IndexId, Nanos, Nanos)>,
+    /// The starts seen before it, and the clock before and at its step.
+    refused_at: Option<(usize, Nanos, Nanos)>,
+}
+
+/// A loss on cell 1 over `ids`, then steps until every request there has
+/// ended; at every step at most one of them is in flight (I18). `busy`
+/// keeps cell 1's client sending, so its MAINTAIN runs every iteration.
+fn own_round(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, ids): (NsId, [IndexId; 2]),
+    (row, busy): (&str, bool),
+) -> Option<OwnTrace> {
+    let counters = |node: &Node| node.plane(1).keyspace().idx_counters_total();
+    let before = counters(node);
+    // The call's own rounds run cell 1's MAINTAIN, so a program may start,
+    // or be refused, before the loop below reads: its bounds start here.
+    let mut then = run.clock.now();
+    node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
+    let key = run.key_on(1);
+    let value = format!("\"{row}\"");
+    let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.tag", value.as_bytes()]);
+    run.expect_reply(row, &reply, b"+OK\r\n");
+    if counters(node).bracket_lost != before.bracket_lost + 1 {
+        run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
+        return None;
+    }
+    let refusals = u64::from(busy);
+    let mut trace = OwnTrace { starts: Vec::new(), refused_at: None };
+    let mut was = [false; 2];
+    // One `PING` out at a time, each read before the row ends.
+    let mut pinging = false;
+    for _ in 0..STEPS_MAX {
+        let now = run.clock.now();
+        let ks = node.plane(1).keyspace();
+        let requests = ids.map(|id| ks.idx_rebuild_request(ns, id));
+        let flying = requests.map(|r| r == Some(RebuildRequest::InFlight));
+        if flying.iter().filter(|f| **f).count() > 1 {
+            run.report.violations.push(format!("{row}: two programs in flight on cell 1"));
+            return None;
+        }
+        for (at, flies) in flying.into_iter().enumerate() {
+            if flies && !was[at] {
+                trace.starts.push((ids[at], then, now));
+            }
+        }
+        was = flying;
+        let moved = ks.idx_counters_total();
+        if trace.refused_at.is_none()
+            && moved.rebuild_request_refused > before.rebuild_request_refused
+        {
+            trace.refused_at = Some((trace.starts.len(), then, now));
+        }
+        let attempts = 2 + refusals;
+        let ended = node.control.ddl_holder().is_none()
+            && moved.rebuild_attempts == before.rebuild_attempts + attempts
+            && requests.iter().all(|r| *r == Some(RebuildRequest::None));
+        drop(ks);
+        if pinging && c1.recv(node).is_some() {
+            pinging = false;
+        }
+        if ended && !pinging {
+            return Some(trace);
+        }
+        if busy && !ended && !pinging {
+            c1.send(node, &[b"PING"]);
+            pinging = true;
+        }
+        then = now;
+        if !run.step(node) {
+            return None;
+        }
+    }
+    run.report.violations.push(format!("{row}: stalled before its programs ended"));
+    None
 }
 
 /// The stop races the apply fan (ADR-0227 D21 rule 1): cell 1's
@@ -914,6 +1125,62 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
     let Some(mut node) = run.cut(node, "restart-owed") else { return };
     quiet(run, &mut node, "restart-owed");
     run.report.rows.push("restart-owed");
+    if run.red() {
+        return;
+    }
+    stop_starts_none(run, &mut node);
+}
+
+/// A cell past `Serving` starts no program of its own (ADR-0233 OD-5 (a)):
+/// cell 1's requests asked, its first program refused so its delay holds
+/// the next, and the stop asked before the delay ends; past the delay, by
+/// as much again, no program has started. Its control is `own-refused`,
+/// where the same delay's end starts the next program. The node stops, so
+/// the row is the run's last.
+fn stop_starts_none(run: &mut Run<'_>, node: &mut Node) {
+    let mut c1 = MiniClient::connect(node, 1);
+    let used = run.call(node, &mut c1, &[b"INF.NS", b"USE", b"dd"]);
+    run.expect_reply("stop-starts-none: ns use", &used, b"+OK\r\n");
+    let counters = |node: &Node| node.plane(1).keyspace().idx_counters_total();
+    let before = counters(node);
+    fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
+    node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
+    let key = run.key_on(1);
+    let reply = run.call(node, &mut c1, &[b"JSON.SET", &key, b"$.tag", b"\"stop\""]);
+    run.expect_reply("stop-starts-none: write", &reply, b"+OK\r\n");
+    let refused = |node: &Node| {
+        counters(node).rebuild_request_refused > before.rebuild_request_refused
+            && node.control.ddl_holder().is_none()
+    };
+    let engaged = run.until(node, "stop-starts-none VACUOUS: no program was refused", refused);
+    fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
+    if !engaged {
+        return;
+    }
+    let (_, asked) = node.plane(1).keyspace().idx_rebuild_gauges();
+    if asked == 0 {
+        let none = "stop-starts-none VACUOUS: nothing asked at the stop";
+        return run.report.violations.push(none.into());
+    }
+    let attempts = counters(node).rebuild_attempts;
+    node.plane_mut(1).request_stop();
+    let retry = inf_server::limits::IDX_REBUILD_RETRY.0;
+    let until = run.clock.now().0 + 2 * retry;
+    while run.clock.now().0 < until {
+        if !run.step(node) {
+            return;
+        }
+    }
+    if node.plane(1).stop_phase() == inf_server::StopPhase::Serving {
+        let serving = "stop-starts-none VACUOUS: cell 1 still serves";
+        return run.report.violations.push(serving.into());
+    }
+    let started = counters(node).rebuild_attempts - attempts;
+    if started != 0 {
+        let what = format!("stop-starts-none: cell 1 started {started} programs after its stop");
+        run.report.violations.push(what);
+    }
+    run.report.rows.push("stop-starts-none");
 }
 
 #[must_use]
