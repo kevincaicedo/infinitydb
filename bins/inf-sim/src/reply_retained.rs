@@ -568,9 +568,6 @@ impl Run {
         sorted.dedup();
         assert_eq!(sorted.len(), keys.len(), "no command names a key twice");
         let plane = &self.cells[self.owner].plane;
-        // An overwrite at the root path, `<command> key $ value`: the
-        // scenario's whole `JSON.SET`, the one command of that shape it sends.
-        let whole = op == W && argv.len() == 4 && argv[2] == b"$";
         for key in keys {
             // Every store of the cell hashes with the one hasher its config
             // names, so database 0's hash is the key's in any database.
@@ -582,12 +579,10 @@ impl Run {
                 Some(Cause::Delete) => port.kept.remove(&hash),
                 Some(Cause::Expiry | Cause::Eviction) | None => false,
             };
-            // A whole set is the document a held read answers; an edit or a
-            // delete leaves none known. A deadline's re-copy, an overwrite in
-            // the ledger, keeps the value.
-            if whole {
-                self.documents.insert(key.to_vec(), argv[3].to_vec());
-            } else if matches!(op, Some(Cause::Edit | Cause::Delete)) {
+            // An edit or a delete leaves no document known (`set_doc` alone
+            // records one). A deadline's re-copy, an overwrite in the ledger,
+            // keeps the value.
+            if matches!(op, Some(Cause::Edit | Cause::Delete)) {
                 self.documents.remove(*key);
             }
         }
@@ -622,6 +617,19 @@ impl Run {
         assert!(self.keys <= KEYS_PER_CELL_MAX, "at most 1,024 keys a cell, the log's bound");
         self.send(client, argv, keys, op);
         self.drive("command", None, |run| run.replied(client));
+    }
+
+    /// `JSON.SET key $ doc` to its reply: `doc` is the document a held read
+    /// of `key` answers, until an edit or a delete of the key.
+    fn set_doc(&mut self, client: usize, key: &[u8], doc: &[u8]) {
+        self.documents.insert(key.to_vec(), doc.to_vec());
+        self.command(client, &[b"JSON.SET", key, b"$", doc], &[key], W);
+    }
+
+    /// [`Run::set_doc`], the consumer held.
+    fn set_doc_under_hold(&mut self, client: usize, key: &[u8], doc: &[u8]) {
+        self.documents.insert(key.to_vec(), doc.to_vec());
+        self.under_hold(client, &[b"JSON.SET", key, b"$", doc], &[key], W);
     }
 
     fn read(&self, cell: usize) -> RetainedRead {
@@ -746,7 +754,7 @@ fn k39(run: &mut Run, writer: usize, tag: &str) {
     let keys: Vec<Vec<u8>> = (0..K39_DOCS).map(|i| format!("{tag}:k39:{i}").into_bytes()).collect();
     let body = doc(K39_DOC_BYTES, false);
     for key in &keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     if run.hold_reads(&keys).is_none() {
         return;
@@ -773,7 +781,7 @@ fn k39(run: &mut Run, writer: usize, tag: &str) {
     let refill = format!("\"{}\"", "b".repeat(K39_DOC_BYTES)).into_bytes();
     for i in 0..K39_DOCS {
         let key = format!("{tag}:k39:refill:{i}").into_bytes();
-        run.under_hold(writer, &[b"JSON.SET", &key, b"$", &refill], &[&key], W);
+        run.set_doc_under_hold(writer, &key, &refill);
     }
     run.settle("k39");
 }
@@ -788,10 +796,10 @@ fn floor(run: &mut Run, writer: usize, tag: &str) {
     let large = format!("{tag}:floor:large").into_bytes();
     let body = format!("\"{}\"", "\\u0001".repeat(FLOOR_SMALL_CHARS)).into_bytes();
     for key in &small {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     let body = doc(FLOOR_LARGE_BYTES, false);
-    run.command(writer, &[b"JSON.SET", &large, b"$", &body], &[&large], W);
+    run.set_doc(writer, &large, &body);
     let mut keys = small.clone();
     keys.push(large.clone());
     if run.hold_reads(&keys).is_some() {
@@ -817,10 +825,10 @@ fn stores(run: &mut Run, writer: usize, tag: &str) {
         (0..STORES_DOCS).map(|i| format!("{tag}:db0:{i}").into_bytes()).collect();
     let body = doc(K39_DOC_BYTES, false);
     run.select(writer, b"1", None);
-    run.command(writer, &[b"JSON.SET", &other_db, b"$", &body], &[&other_db], W);
+    run.set_doc(writer, &other_db, &body);
     run.select(writer, b"0", None);
     for key in &keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     let mut reads: Vec<(&[u8], &[u8])> = vec![(b"1", &other_db)];
     reads.extend(keys.iter().map(|key| (&b"0"[..], key.as_slice())));
@@ -850,11 +858,11 @@ fn queue(run: &mut Run, writer: usize, tag: &str) {
     let body = doc(QUEUE_DOC_BYTES, false);
     run.select(writer, b"1", None);
     for key in &queued {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     run.select(writer, b"0", None);
     let body = doc(QUEUE_HELD_BYTES, false);
-    run.command(writer, &[b"JSON.SET", &held, b"$", &body], &[&held], W);
+    run.set_doc(writer, &held, &body);
     let mut reads: Vec<(&[u8], &[u8])> =
         queued.iter().map(|key| (&b"1"[..], key.as_slice())).collect();
     reads.push((b"0", &held));
@@ -882,7 +890,7 @@ fn flush(run: &mut Run, writer: usize, tag: &str) {
     let flat = format!("{tag}:flush:flat").into_bytes();
     for (key, nest) in [(&nested, true), (&flat, false)] {
         let body = doc(K39_DOC_BYTES, nest);
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     if run.hold_reads(&[nested, flat]).is_some() {
         // `FLUSHDB` is every cell's, the consumer's too: it is held until
@@ -905,7 +913,7 @@ fn expiry(run: &mut Run, writer: usize, tag: &str) {
     let keys = unheld_docs(&held, &unheld);
     let expired = keys.len() as u64;
     for &key in &keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     if run.hold_reads(std::slice::from_ref(&held)).is_some() {
         for &key in &keys {
@@ -932,8 +940,8 @@ fn unheld_docs<'a>(held: &'a [u8], unheld: &'a [u8]) -> Vec<&'a [u8]> {
 /// never edits held bytes in place).
 fn writes(run: &mut Run, writer: usize, tag: &str) {
     let key = format!("{tag}:w").into_bytes();
-    run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":1}"], &[&key], W);
-    run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":2}"], &[&key], W);
+    run.set_doc(writer, &key, b"{\"a\":1}");
+    run.set_doc(writer, &key, b"{\"a\":2}");
     run.command(writer, &[b"JSON.SET", &key, b"$.a", b"3"], &[&key], E);
     run.command(writer, &[b"JSON.NUMINCRBY", &key, b"$.a", b"1"], &[&key], E);
     run.command(writer, &[b"DEL", &key], &[&key], D);
@@ -943,14 +951,14 @@ fn writes(run: &mut Run, writer: usize, tag: &str) {
     let incr = format!("{tag}:hw:incr").into_bytes();
     let body = format!("{{\"a\":1,\"pad\":\"{}\"}}", "a".repeat(K39_DOC_BYTES)).into_bytes();
     for key in [&over, &edit] {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     // The scalar lane's number past the first chunk: patched in place under
     // its read, the read's later chunks would carry the new number.
     let tail = format!("{{\"pad\":\"{}\",\"a\":1}}", "a".repeat(K39_DOC_BYTES)).into_bytes();
-    run.command(writer, &[b"JSON.SET", &incr, b"$", &tail], &[&incr], W);
+    run.set_doc(writer, &incr, &tail);
     if run.hold_reads(&[over.clone(), edit.clone(), incr.clone()]).is_some() {
-        run.under_hold(writer, &[b"JSON.SET", &over, b"$", b"1"], &[&over], W);
+        run.set_doc_under_hold(writer, &over, b"1");
         run.under_hold(writer, &[b"JSON.SET", &edit, b"$.a", b"2"], &[&edit], E);
         run.under_hold(writer, &[b"JSON.NUMINCRBY", &incr, b"$.a", b"1"], &[&incr], E);
     }
@@ -964,11 +972,11 @@ fn writes(run: &mut Run, writer: usize, tag: &str) {
 fn queued_at_once(run: &mut Run, writer: usize, keys: &[Vec<u8>], bytes: usize) {
     let body = doc(bytes, false);
     for key in keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
     }
     let Some(readers) = run.hold_reads(keys) else { return };
     for key in keys {
-        run.under_hold(writer, &[b"JSON.SET", key, b"$", b"1"], &[key], W);
+        run.set_doc_under_hold(writer, key, b"1");
     }
     run.reset_readers(&readers);
 }
@@ -1006,7 +1014,7 @@ fn eviction(run: &mut Run, writer: usize, tag: &str) {
     for &key in &keys {
         let bytes = if key == held.as_slice() { EVICTED_HELD_BYTES } else { K39_DOC_BYTES };
         let body = doc(bytes, false);
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.set_doc(writer, key, &body);
         run.command(writer, &[b"EXPIRE", key, b"86400"], &[key], W);
     }
     if run.hold_reads(std::slice::from_ref(&held)).is_some() {
