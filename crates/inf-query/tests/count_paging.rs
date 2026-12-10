@@ -378,8 +378,7 @@ fn peek_shows_one_candidate_until_it_is_consumed() {
     assert_eq!(unfit.entry_ref().to_raw(), 1);
     let frontier = pager.frontier().cloned().expect("one consumed");
     let resume = Some((&frontier, Seek::After));
-    let mut next =
-        RangePager::new(lo, hi, resume, IndexKeyType::I64, 100, None).expect("a resume");
+    let mut next = RangePager::new(lo, hi, resume, IndexKeyType::I64, 100, None).expect("a resume");
     assert_eq!(next.peek(&tree).map(|p| p.entry_ref().to_raw()), Ok(1), "the unfit match again");
 }
 
@@ -532,8 +531,8 @@ fn a_mis_sized_resume_key_is_a_typed_error_not_a_panic() {
     }
     let well_formed = PagePosition { key: i64_key(3), entry_ref: pk_ref(3) };
     let resume = after(Some(&well_formed));
-    let mut pager = RangePager::new(&lo, &hi, resume, IndexKeyType::I64, 8, None)
-        .expect("8 bytes on I64");
+    let mut pager =
+        RangePager::new(&lo, &hi, resume, IndexKeyType::I64, 8, None).expect("8 bytes on I64");
     let next = pager.peek(&tree).map(|p| p.entry_ref().to_raw());
     assert_eq!(next, Ok(4), "resumes strictly after the pair");
 }
