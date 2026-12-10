@@ -683,6 +683,25 @@ mod tests {
         let (pumps, grants) = StreamWakes::for_drain().room();
         assert!(drained <= pumps, "{drained} pump wakes past their room of {pumps}");
         assert!(drained <= grants, "{drained} grants past their room of {grants}");
+        // The chunk begun eight frames under the budget is the worst case,
+        // and the rooms are exactly that.
+        assert_eq!(drained, crate::plane::FABRIC_DRAIN_FRAMES_MAX, "the bound is reached");
+    }
+
+    /// The drain's three rooms as the idle bill names them, one entry a
+    /// frame, `FABRIC_DRAIN_FRAMES_MAX` entries each: a producer's answer,
+    /// a pump's `TaskId` and a grant's `CellId`, and the capped streams'
+    /// room, at the build's sizes.
+    #[test]
+    fn the_drains_rooms_hold_entries_of_the_builds_sizes() {
+        use std::mem::size_of;
+        let entries = crate::plane::FABRIC_DRAIN_FRAMES_MAX;
+        assert_eq!(entries, 1_528, "1,024 frames of budget and 8 × 63 past it");
+        assert_eq!(size_of::<super::StepAnswer>(), 40, "a producer's answer");
+        assert_eq!(size_of::<inf_runtime::TaskId>(), 24, "a pump wake");
+        assert_eq!(size_of::<CellId>(), 2, "a grant");
+        // And the S streams a cap may end in one open, noted at the build.
+        assert_eq!(size_of::<StreamId>(), 16, "a capped stream");
     }
 
     /// The streams a cap ends in one open, at most S, are noted in room the

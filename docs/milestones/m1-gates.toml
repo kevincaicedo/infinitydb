@@ -214,6 +214,13 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # step routes, (N−1) × 16 credits: 48 leaves × 32 B and 47 branches × 20 B,
 # one 64-slot chunk each: 3,328 B; 355,584 B a cell, 1.356 MiB.
 # Σ 162.956 MiB, rounded up to 0.01 MiB.
+# In the per-cell remainder, reserved at each cell's boot: the fabric
+# drain's three rooms, one entry a drained frame, 1,528 each (the 1,024-frame
+# budget and 8 × 63 past it): the producer's answers 1,528 × 40 B =
+# 61,120 B with their one 64 KiB chunk, the consumer's pump wakes 1,528 ×
+# 24 B = 36,672 B and grants 1,528 × 2 B = 3,056 B; the streams a cap ends
+# in one open, S 1,024 × 16 B = 16,384 B; 182,768 B a cell (sizes as the
+# build reads them, the_drains_rooms_hold_entries_of_the_builds_sizes).
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
