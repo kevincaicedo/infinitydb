@@ -58,15 +58,14 @@ impl SealCensus {
     }
 }
 
-/// The boot-file census, per boot (ADR-0174 D2 rules 5 and 6; the record's
-/// §6 second row and §8's seal-reason clause). It reads the tier directory
-/// and each file's header and footer, not the pipeline's catalogue or
-/// counters: every tier file no manifest section names is this boot's, as
-/// the boot removed the dead life's before it wrote (D4). Their count must
-/// be the pipeline's `files_sealed`, each is judged by the seal that made
-/// it ([`judge_boot_files`]), and the count by its bound at the span the
-/// boot flushed and the longest range ([`judge_file_count`]). Returns what
-/// it read.
+/// The boot-file census, per boot (ADR-0174 D2 rules 5 and 6). It reads the
+/// tier directory and each file's header and footer, not the pipeline's
+/// catalogue or counters: every tier file no manifest section names is this
+/// boot's, as the boot removed the dead life's before it wrote (D4). Their
+/// count must be the pipeline's `files_sealed`, each is judged by the seal
+/// that made it ([`judge_boot_files`]), and the count by its bound at the
+/// span the boot flushed and the longest range ([`judge_file_count`]).
+/// Returns what it read.
 pub(super) fn census_boot_files(
     (disk, shard): (&SimDisk, &Path),
     tier: &TierNsManifest,
