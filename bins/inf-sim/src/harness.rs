@@ -62,12 +62,12 @@ use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{
-    ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, ServerPlane,
-    StreamEvent, execute_slices, fold_live_entries, glob_match,
+    ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep,
+    ServerPlane, StreamEvent, execute_slices, fold_live_entries, glob_match,
 };
 use inf_store::{
     ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, KeyHasher, Keyspace, KeyspaceSeed, NsId, NsMode,
-    NsSpec, SetOptions, StoreConfig, WheelNodesMax,
+    NsSpec, RetainedEffect, RetainedRead, SetOptions, StoreConfig, WheelNodesMax,
 };
 use inf_wire::{CommandId, Protocol, lookup};
 
@@ -82,6 +82,7 @@ pub(crate) mod drop_clause;
 mod idle;
 pub(crate) mod owners;
 mod pub_cross;
+pub(crate) mod retained;
 pub(crate) mod retire_window;
 pub(crate) mod retry_pace;
 pub mod shadow;
@@ -629,6 +630,9 @@ struct Oracle {
     replays_skipped: u64,
     /// Replies answered as streams, reassembled until their end.
     streams: streamed::Streams,
+    /// The retained account's port (DRR REPLY-BYTES-oracle §1.7), fed only
+    /// where a scenario armed the cells' effect logs.
+    retained: retained::adapter::Port,
 }
 
 /// The named memory namespaces a surface scenario seeds into every cell's
@@ -725,6 +729,7 @@ impl Oracle {
             violations: Violations::new(),
             replays_skipped: 0,
             streams: streamed::Streams::default(),
+            retained: retained::adapter::Port::default(),
         }
     }
 }
@@ -759,6 +764,21 @@ impl PlaneObserver for SharedOracle {
         }
         let expected = oracle.replay(scope, argv, now);
         oracle.judge(cell, scope, argv, reply, &expected);
+    }
+
+    fn on_retained(
+        &mut self,
+        cell: CellId,
+        step: RetainedStep,
+        batch: &[RetainedEffect],
+        read: &RetainedRead,
+    ) {
+        let mut oracle = self.0.borrow_mut();
+        let Oracle { retained, violations, .. } = &mut *oracle;
+        retained.on_retained(cell, step, batch, read);
+        for text in retained.violations.drain(..) {
+            violations.push(text);
+        }
     }
 
     fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>) {
