@@ -630,7 +630,7 @@ struct Oracle {
     replays_skipped: u64,
     /// Replies answered as streams, reassembled until their end.
     streams: streamed::Streams,
-    /// The retained account's port (DRR REPLY-BYTES-oracle §1.7), fed only
+    /// The retained account's port (ADR-0229 A2), fed only
     /// where a scenario armed the cells' effect logs.
     retained: retained::adapter::Port,
 }
