@@ -495,6 +495,27 @@ impl Keyspace {
         }
     }
 
+    /// A build without documents holds no index: step (2) begins nothing.
+    #[cfg(not(feature = "doc"))]
+    pub fn idx_rebuild_begin(&mut self, _after: Option<IndexId>) -> Option<crate::RebuildStart> {
+        None
+    }
+
+    /// A build without documents holds no request: none stands.
+    #[cfg(not(feature = "doc"))]
+    #[must_use]
+    pub fn idx_rebuild_recheck(
+        &self,
+        _start: crate::RebuildStart,
+        _at: crate::RebuildRecheck,
+    ) -> bool {
+        false
+    }
+
+    /// A build without documents holds no request: the end writes nothing.
+    #[cfg(not(feature = "doc"))]
+    pub fn idx_rebuild_end(&mut self, _start: crate::RebuildStart, _end: crate::RebuildUnapplied) {}
+
     /// The requests stuck and those asked on this cell, a fold at `INFO`
     /// (`idx_rebuild_requests_stuck`, `idx_rebuild_requests_waiting`).
     #[must_use]
