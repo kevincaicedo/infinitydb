@@ -27,6 +27,7 @@
 #[cfg(feature = "doc")]
 use crate::store::StoreMut;
 use crate::store::Unheld;
+use crate::store::retained;
 #[cfg(feature = "doc")]
 use crate::store::{Answer, ArenaKind, HeldArena, VersionKey};
 #[cfg(feature = "doc")]
@@ -1343,6 +1344,13 @@ impl StoreMut<'_> {
         let (mut adoc, tree_arena) = self.store.docs.arena.lend_tree(&unheld, before);
         let outcome = edit(&mut adoc, tree_arena);
         let after = adoc.report();
+        retained!(
+            lend self.lend,
+            crate::store::RetainedEffect::Edited {
+                version: unheld.version().into(),
+                bytes: (after.node_bytes + after.slack_bytes) as u64,
+            }
+        );
         // Physical accounting reconciles in both outcomes — the tree may
         // have grown before a failure; logical atomicity is S16's plan
         // phase (§3.4 R4), the store's guarantee is version/log untouched.
@@ -1491,6 +1499,13 @@ impl StoreMut<'_> {
                     let old_dict_len =
                         dict_len_of(self.store.docs.arena.bytes(blob_addr, old_blob_len));
                     if self.store.docs.arena.resize(&unheld, old_blob_len, stored.len()) {
+                        retained!(
+                            lend self.lend,
+                            crate::store::RetainedEffect::Edited {
+                                version: unheld.version().into(),
+                                bytes: stored.len() as u64,
+                            }
+                        );
                         let handle =
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);

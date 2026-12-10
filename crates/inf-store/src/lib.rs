@@ -137,6 +137,8 @@ pub use store::{
     SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey, WheelNodesMax, WheelNodesMaxError,
     reply_hold_table_slots,
 };
+#[cfg(feature = "test-support")]
+pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;
 pub use tiered::replay::{

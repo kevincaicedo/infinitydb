@@ -45,6 +45,9 @@ pub use holds::{
     StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey, reply_hold_table_slots,
 };
 pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
+#[cfg(feature = "test-support")]
+pub use holds::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
+pub(crate) use holds::{retained, retained_cause, retained_key};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -930,7 +933,11 @@ impl StoreMut<'_> {
                             continue;
                         } else if view.is_expired(now) {
                             let len = view.encoded_len();
-                            let _ = self.free_record(hashes[i], addr, len);
+                            let _ = retained_cause!(
+                                self.lend,
+                                Expiry,
+                                self.free_record(hashes[i], addr, len)
+                            );
                             self.note_reap_lazy();
                             mark_stale(&mut redo, &candidates, i, addr);
                             self.store.stats.keyspace_misses += 1;
@@ -1733,7 +1740,7 @@ impl StoreMut<'_> {
                 return Some(view.key().to_vec());
             }
             let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-            let _ = self.free_record(hash, addr, len);
+            let _ = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
             self.note_reap_lazy();
         }
     }

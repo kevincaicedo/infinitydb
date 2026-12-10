@@ -46,12 +46,17 @@ use crate::limits::{
 };
 
 mod capacity;
+mod effects;
 mod owners;
 pub use capacity::{EndCause, Ended, OpenAsk, Refused};
 pub use owners::{
     CountClause, FabricIn, StaleOrder, StallClock, StreamKind, StreamLimits, StreamOwner,
 };
 use owners::{OwnerId, OwnerMark};
+
+#[cfg(feature = "test-support")]
+pub use effects::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
+pub(crate) use effects::{retained, retained_cause, retained_key};
 
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
 /// cell's hold table.
@@ -136,6 +141,12 @@ pub struct Unheld {
 }
 
 impl Unheld {
+    /// The version the answer names, for its log's `Retired` and `Edited`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn version(&self) -> VersionKey {
+        self.key
+    }
+
     /// The address of the version the proof names, a record or a tape's
     /// blob: an in-place write takes its address from the proof, so it
     /// cannot reach bytes the table was not asked about.
@@ -613,6 +624,13 @@ pub struct CellHolds {
     next_retire: u64,
     /// The last retiring step's work (FM2's counter).
     last_retirement: StepWork,
+    /// The effect log and its cause register, the harness's to arm
+    /// (REPLY-BYTES-oracle §1.1): absent from a shipped build (I38).
+    #[cfg(feature = "test-support")]
+    effects: effects::EffectLog,
+    /// A MAINTAIN turn's count, the test's setter's (§1.6, OQ-4).
+    #[cfg(feature = "test-support")]
+    releases_per_turn: u64,
 }
 
 impl core::fmt::Debug for CellHolds {
@@ -699,6 +717,10 @@ impl CellHolds {
             counts: ReplyCounts::default(),
             next_retire: 0,
             last_retirement: StepWork::default(),
+            #[cfg(feature = "test-support")]
+            effects: effects::EffectLog::new(),
+            #[cfg(feature = "test-support")]
+            releases_per_turn: REPLY_RELEASES_PER_TURN as u64,
         })
     }
 
@@ -743,6 +765,7 @@ impl CellHolds {
         if table.order.is_asked(owner) {
             return;
         }
+        retained!(self, RetainedEffect::Asked { owner: EffectOwner::of(owner.id()) });
         // The plant: the mark stamps each entry and counts nothing, so a
         // serve that waits the threshold makes the version room again.
         if cfg!(inf_canary_reply_stream_asked_stamps_at_mark) {
@@ -760,6 +783,13 @@ impl CellHolds {
     /// own bytes are freed, then its record leaves the order and is free.
     pub fn end_stream(&mut self, owner: StreamOwner) {
         let at = owner.id();
+        // The model's `_end`: its end first, then its returns, then its own
+        // free (REPLY-BYTES-oracle §1.2, RV-RBO-02).
+        #[cfg(feature = "test-support")]
+        let capped = self.effects.capped.take();
+        retained!(self, RetainedEffect::Ended { owner: EffectOwner::of(at), capped });
+        #[cfg(feature = "test-support")]
+        self.push_returns(&owner);
         let table = table_mut(&mut self.table);
         if table.order.is_asked(&owner) {
             table.count_asked(at, false);
@@ -783,6 +813,13 @@ impl CellHolds {
         table.order.set_own(at, None);
         // A revoked one (the plant's kept entry) left the account already.
         if entry(&table.entries, own).state == EntryState::Held {
+            retained!(
+                self,
+                RetainedEffect::Freed {
+                    body: FreedBody::Own(EffectOwner::of(at)),
+                    at: entry(&table.entries, own).key.instance.get(),
+                }
+            );
             table.held.unlink(&mut table.entries, own);
             self.retained_charge_bytes -= entry(&table.entries, own).charge_bytes;
         }
@@ -917,6 +954,10 @@ impl CellHolds {
     /// which stamps the version with the stall clock, shared or not
     /// (ADR-0229 D9, *Freshness*). A reserve hold is no reference.
     fn capture(&mut self, owner: &StreamOwner, key: VersionKey, reserve: bool) {
+        retained!(
+            self,
+            RetainedEffect::Captured { owner: EffectOwner::of(owner.id()), version: key.into() }
+        );
         let table = table_mut(&mut self.table);
         let now_ms = table.order.stall_ms();
         let at = match table.listed.get(key.listing_key()) {
@@ -989,6 +1030,7 @@ impl CellHolds {
         if table.order.is_read(owner) {
             table.order.served(owner);
         }
+        retained!(self, RetainedEffect::Pulled { owner: EffectOwner::of(owner.id()) });
         Pulled::Sources
     }
 
@@ -1096,6 +1138,13 @@ impl CellHolds {
             // stream reads the mark at its own next step (ADR-0229 D9 rule
             // 3). The plant keeps the entry until that step.
             debug_assert_eq!(holds, 0, "own bytes are no hold");
+            retained!(
+                self,
+                RetainedEffect::Freed {
+                    body: FreedBody::Own(EffectOwner::of(owner)),
+                    at: key.instance.get(),
+                }
+            );
             table.order.set_mark(owner, OwnerMark::OwnLost);
             if cfg!(inf_canary_reply_own_bytes_entry_kept) {
                 entry_mut(&mut table.entries, at).body = Some(body);
@@ -1127,6 +1176,144 @@ impl CellHolds {
         [table.live, table.held, table.queue]
             .iter()
             .any(|thread| thread.first(&table.entries, of_store).is_some())
+    }
+}
+
+/// A MAINTAIN turn's count without the feature: the const, so the shipped
+/// loop reads what it read before (REPLY-BYTES-oracle §1.6, RV-RBO-11).
+#[cfg(not(feature = "test-support"))]
+impl CellHolds {
+    #[inline]
+    fn releases_per_turn(&self) -> u64 {
+        REPLY_RELEASES_PER_TURN as u64
+    }
+}
+
+/// The harness's half of the retained account (REPLY-BYTES-oracle §1.1,
+/// §1.6): the log armed, drained and read, and the test's cap and turn.
+#[cfg(feature = "test-support")]
+impl CellHolds {
+    fn releases_per_turn(&self) -> u64 {
+        self.releases_per_turn
+    }
+
+    /// The `Returned` of each hold record `owner`'s list walks, before the
+    /// table returns them (§1.2: the table cannot reach the log).
+    fn push_returns(&mut self, owner: &StreamOwner) {
+        if !self.effects.armed() {
+            return;
+        }
+        let table = table_mut(&mut self.table);
+        let mut at = table.order.hold_list(owner).head;
+        while let Some(here) = at {
+            let HoldRecord { entry: named, next } = hold_record(&table.records, here);
+            at = next;
+            if let Lookup::Live(it) = table.entries.get(named) {
+                let version = it.key.into();
+                self.effects
+                    .push(RetainedEffect::Returned { owner: EffectOwner::of(owner.id()), version });
+            }
+        }
+    }
+
+    /// Arms the log at `bound` effects a step (OQ-5: the scenario's alone).
+    pub fn arm_retained(&mut self, bound: usize) {
+        // R, the cap over the least charge, and the one a step retires.
+        let r = self.retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1;
+        let queue = usize::try_from(r).unwrap_or(0);
+        self.effects.arm(bound, queue);
+    }
+
+    /// The drain (§1.3): the step's batch and the read, handed to `seen`
+    /// when the batch holds an effect or `always`; then the log is empty.
+    /// `counts` is the keyspace's fold, `(evicted, expired)`.
+    pub fn drain_retained(
+        &mut self,
+        now_ms: u64,
+        counts: (u64, u64),
+        always: bool,
+        seen: impl FnOnce(&[RetainedEffect], &RetainedRead),
+    ) {
+        if !self.effects.armed() || (!always && self.effects.batch().is_empty()) {
+            return;
+        }
+        self.fill_read(now_ms, counts);
+        seen(self.effects.batch(), &self.effects.read);
+        self.effects.clear();
+    }
+
+    /// The read between iterations (`reply_retained_for_sim`).
+    pub fn retained_read(&mut self, now_ms: u64, counts: (u64, u64)) -> &RetainedRead {
+        self.fill_read(now_ms, counts);
+        &self.effects.read
+    }
+
+    /// Whether a release turn has anything to free: its drain hands a
+    /// batch whenever the queue was not empty at its start (A2 rule 4).
+    #[must_use]
+    pub fn retained_queued(&self) -> bool {
+        self.retained_versions().1 > 0
+    }
+
+    fn fill_read(&mut self, now_ms: u64, (evicted, expired): (u64, u64)) {
+        let (held, queued) = self.retained_versions();
+        let log_high_water = self.effects.high_water() as u64;
+        let read = &mut self.effects.read;
+        read.charge_bytes = self.retained_charge_bytes;
+        read.high_water_bytes = self.retained_high_water_bytes;
+        read.cap_bytes = self.retained_cap_bytes;
+        read.references = self.references;
+        read.holds_live = self.holds_live;
+        read.held = held;
+        read.queued = queued;
+        read.stall_ms = self.table.as_ref().map_or(0, |table| table.order.stall_ms());
+        read.releases_per_turn = u32::try_from(self.releases_per_turn).unwrap_or(u32::MAX);
+        read.evicted_keys = evicted;
+        read.expired_keys = expired;
+        read.log_high_water = log_high_water;
+        read.now_ms = now_ms;
+        read.queue.clear();
+        let Some(table) = &self.table else { return };
+        let mut at = table.queue.head;
+        while let Some(here) = at {
+            let it = entry(&table.entries, here);
+            read.queue.push(match it.body {
+                Some(Body::Own(owner)) => FreedBody::Own(EffectOwner::of(owner)),
+                _ => FreedBody::Version(it.key.into()),
+            });
+            at = it.next;
+        }
+    }
+
+    /// The account empty: no Held, Queued or own entry, charge zero.
+    fn retained_empty(&self) -> bool {
+        self.retained_charge_bytes == 0 && self.retained_versions() == (0, 0)
+    }
+
+    /// The test's cap (§1.6, I40): only on an empty account, at least the
+    /// least charge. The table stays as built.
+    pub fn set_retained_cap_for_sim(&mut self, bytes: u64) {
+        assert!(self.retained_empty(), "the retained cap moves on an empty account alone");
+        assert!(bytes >= REPLY_RETAINED_CHARGE_BYTES_MIN, "a retained cap below the least charge");
+        self.retained_cap_bytes = bytes;
+    }
+
+    /// The test's turn count (§1.6, OQ-4): 1 to the const, on an empty
+    /// account.
+    pub fn set_reply_turn_for_sim(&mut self, versions: u64) {
+        assert!(self.retained_empty(), "the turn's count moves on an empty account alone");
+        assert!(
+            (1..=REPLY_RELEASES_PER_TURN as u64).contains(&versions),
+            "a turn's count outside 1 to REPLY_RELEASES_PER_TURN",
+        );
+        self.releases_per_turn = versions;
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl CellLend<'_> {
+    pub(crate) fn retained_log(&mut self) -> &mut effects::EffectLog {
+        &mut self.holds.effects
     }
 }
 
@@ -1478,12 +1665,29 @@ impl CellLend<'_> {
         (addr, len): (ArenaAddr, usize),
         answer: Answer,
     ) {
+        retained!(
+            self.holds,
+            RetainedEffect::Retired {
+                version: own.key.version(ArenaKind::Record, addr.to_raw()).into(),
+                bytes: len as u64,
+                held: matches!(answer, Answer::Held(_)),
+                cause: self.holds.effects.cause,
+                key_hash: self.holds.effects.key_hash,
+            }
+        );
         match answer {
             Answer::Unheld(unheld) => {
                 debug_assert_eq!(
                     unheld.key.addr,
                     addr.to_raw(),
                     "the answer names another version"
+                );
+                retained!(
+                    self.holds,
+                    RetainedEffect::Freed {
+                        body: FreedBody::Version(unheld.key.into()),
+                        at: own.key.instance.get(),
+                    }
                 );
                 own.records.free(unheld, len);
             }
@@ -1505,9 +1709,38 @@ impl CellLend<'_> {
             return;
         };
         match self.holds.answer(own.key.version(ArenaKind::Doc, addr)) {
-            Answer::Unheld(unheld) => own.docs.release(payload, unheld),
+            Answer::Unheld(unheld) => {
+                retained!(
+                    self.holds,
+                    RetainedEffect::Retired {
+                        version: unheld.key.into(),
+                        bytes: payload_bytes(payload),
+                        held: false,
+                        cause: self.holds.effects.cause,
+                        key_hash: self.holds.effects.key_hash,
+                    }
+                );
+                retained!(
+                    self.holds,
+                    RetainedEffect::Freed {
+                        body: FreedBody::Version(unheld.key.into()),
+                        at: own.key.instance.get(),
+                    }
+                );
+                own.docs.release(payload, unheld);
+            }
             Answer::Held(mark) => {
                 let bytes = own.docs.retain(payload);
+                retained!(
+                    self.holds,
+                    RetainedEffect::Retired {
+                        version: own.key.version(ArenaKind::Doc, addr).into(),
+                        bytes,
+                        held: true,
+                        cause: self.holds.effects.cause,
+                        key_hash: self.holds.effects.key_hash,
+                    }
+                );
                 let charge = self.holds.retire_held(mark, Body::Doc(payload), bytes);
                 self.after_held_retirement(own, charge);
             }
@@ -1560,7 +1793,7 @@ impl CellLend<'_> {
         while let Some((at, bytes)) = self.holds.queue_head() {
             let versions = u64::from(work.versions_freed);
             if versions > 0
-                && (versions >= REPLY_RELEASES_PER_TURN as u64
+                && (versions >= self.holds.releases_per_turn()
                     || work.bytes_freed >= crate::record::MAX_VAL_LEN as u64)
             {
                 break;
@@ -1583,12 +1816,26 @@ impl CellLend<'_> {
             return;
         }
         if let Some(own) = own.filter(|own| own.key.store == key.store) {
+            retained!(
+                self.holds,
+                RetainedEffect::Freed {
+                    body: FreedBody::Version(key.into()),
+                    at: own.key.instance.get(),
+                }
+            );
             assert_eq!(own.key.instance, key.instance, "a retained free in another store instance");
             free_body(own.records, own.docs, body);
             return;
         }
         let store =
             self.others.find(key.store).expect("a retained version's store is materialized");
+        retained!(
+            self.holds,
+            RetainedEffect::Freed {
+                body: FreedBody::Version(key.into()),
+                at: store.instance().get(),
+            }
+        );
         assert_eq!(store.instance(), key.instance, "a retained free in another store instance");
         let used = store.used_bytes();
         let CellStore { arena, docs, .. } = &mut *store;
@@ -1606,6 +1853,10 @@ impl CellLend<'_> {
     /// over the least charge.
     fn unlink_store(&mut self, store: &mut CellStore) {
         let instance = store.instance();
+        retained!(
+            self.holds,
+            RetainedEffect::StoreDropped { store: self.lent, instance: instance.get() }
+        );
         let lent = self.lent;
         let CellHolds { table, retained_charge_bytes, .. } = &mut *self.holds;
         let Some(table) = table else {

@@ -38,7 +38,7 @@ use crate::ns::FIRST_NAMED_NS_ID;
 #[cfg(feature = "doc")]
 use crate::record::TypeTag;
 #[cfg(feature = "doc")]
-use crate::store::{CellStore, StoreMut, record_at};
+use crate::store::{CellStore, StoreMut, record_at, retained_cause};
 #[cfg(feature = "doc")]
 use position::{MemberEnd, SliceEnd, UnitEnd, WalkPosition, walk_unit};
 
@@ -479,7 +479,7 @@ impl StoreMut<'_> {
         let view = record_at(&self.arena, addr);
         let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
         if view.is_expired(now) {
-            let death = self.free_record(hash, addr, len);
+            let death = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
             self.note_reap_lazy();
             out.reaped += 1;
             // A record reaped weighs its 20 units, its hook's charges and the

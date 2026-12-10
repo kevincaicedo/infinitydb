@@ -26,6 +26,7 @@
 //! A rewrite that keeps its deadline changes nothing and pays nothing.
 
 use super::StoreMut;
+use super::{retained, retained_cause, retained_key};
 use core::ops::Deref;
 
 use inf_alloc::Arena;
@@ -461,7 +462,11 @@ impl StoreMut<'_> {
             let hash = self.hash_key(record.key());
             if record.is_expired(now) {
                 let len = record.encoded_len();
-                run.spend(self.free_record_uncovered(hash, addr, len));
+                run.spend(retained_cause!(
+                    self.lend,
+                    Expiry,
+                    self.free_record_uncovered(hash, addr, len)
+                ));
                 self.store.stats.expired_active += 1;
                 self.store.stats.expired_swept += 1;
                 out.swept += 1;
@@ -519,7 +524,7 @@ impl StoreMut<'_> {
         addr: ArenaAddr,
         len: usize,
     ) -> DeathCharges {
-        let death = self.free_record_uncovered(hash, addr, len);
+        let death = retained_cause!(self.lend, Expiry, self.free_record_uncovered(hash, addr, len));
         self.note_reap_lazy();
         death
     }
@@ -527,7 +532,8 @@ impl StoreMut<'_> {
     /// Removes an eviction victim (counted separately from expirations).
     /// An eviction entry point: never bracket-covered (ADR-0139 D4).
     pub(crate) fn evict_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {
-        let death = self.free_record_uncovered(hash, addr, len);
+        let death =
+            retained_cause!(self.lend, Eviction, self.free_record_uncovered(hash, addr, len));
         self.store.stats.evicted_keys += 1;
         death
     }
@@ -608,6 +614,7 @@ impl StoreMut<'_> {
         // A blob's or a tree's record is a shell no hold names; a string's
         // or an inline document's is its body.
         let answer = self.answer_record(addr);
+        retained_key!(self.lend, hash);
         self.retire_record((addr, len), answer);
         self.retire_payload(payload);
         // The plant: a death path that skips the transition, as one that
@@ -624,6 +631,7 @@ impl StoreMut<'_> {
         self.store.index.table.remove(hash, addr);
         let deadline = record_at(&self.store.arena, addr).expire_at_ms();
         let answer = self.answer_record(addr);
+        retained_key!(self.lend, hash);
         self.retire_record((addr, len), answer);
         self.record_died(hash, deadline);
     }
@@ -691,7 +699,7 @@ impl StoreMut<'_> {
         let len = view.encoded_len();
         if view.is_expired(now) {
             // A lookup's reap has no run of deaths (ADR-0223 D15's third deviation).
-            let _ = self.free_record(hash, addr, len);
+            let _ = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
             self.note_reap_lazy();
             return Lookup::Reaped(addr);
         }
@@ -744,6 +752,7 @@ impl StoreMut<'_> {
         let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.store.arena, addr, len));
         self.write_record_carrying(key, existing, write)?;
         if let Some(payload) = old_payload {
+            retained_key!(self.lend, self.hash_key(key));
             self.retire_payload(payload);
         }
         Ok(())
@@ -813,6 +822,13 @@ impl StoreMut<'_> {
             // replacement is a fresh allocation and it is retired Held.
             Some((addr, old_len)) => match self.answer_record(addr) {
                 Answer::Unheld(unheld) if self.store.arena.resize(&unheld, old_len, new_len) => {
+                    retained!(
+                        lend self.lend,
+                        crate::store::RetainedEffect::Edited {
+                            version: unheld.version().into(),
+                            bytes: new_len as u64,
+                        }
+                    );
                     self.overwrite_hook(hash, addr, spec.kind);
                     spec.write(self.store.arena.bytes_mut(&unheld, new_len));
                     addr
@@ -830,6 +846,7 @@ impl StoreMut<'_> {
                         .ok_or(OpError::OutOfMemory)?;
                     self.overwrite_hook(hash, addr, spec.kind);
                     self.store.index.table.replace(hash, addr, new_addr);
+                    retained_key!(self.lend, hash);
                     self.retire_record((addr, old_len), answer);
                     new_addr
                 }
@@ -1034,8 +1051,11 @@ fn wheel_reap(ctx: &mut ReapCtx<'_, '_>, hash: u64, addr: ArenaAddr, len: usize)
     ctx.index.remove(hash, addr);
     let answer = ctx.lend.holds().answer(ctx.store.version(ArenaKind::Record, addr.to_raw()));
     let mut own = Own { records: &mut *ctx.arena, docs: &mut *ctx.docs, key: ctx.store };
-    ctx.lend.retire_record(&mut own, (addr, len), answer);
-    ctx.lend.retire_payload(&mut own, payload);
+    retained_key!(ctx.lend, hash);
+    retained_cause!(ctx.lend, Expiry, {
+        ctx.lend.retire_record(&mut own, (addr, len), answer);
+        ctx.lend.retire_payload(&mut own, payload);
+    });
     death
 }
 

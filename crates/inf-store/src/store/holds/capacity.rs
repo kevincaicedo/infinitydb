@@ -24,6 +24,10 @@ use crate::limits::REPLY_HOLD_REFERENCES_MAX;
 use crate::store::ArenaKind;
 use inf_foundation::bounded::SlabReserved;
 
+use super::retained;
+#[cfg(feature = "test-support")]
+use super::{EffectOwner, RetainedEffect};
+
 /// What an open asks of its producer cell's table.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenAsk<'k> {
@@ -252,6 +256,14 @@ impl CellLend<'_> {
             Ok(victim) => victim,
             Err(refused) => {
                 self.holds.count_refusal(refused);
+                retained!(
+                    self.holds,
+                    RetainedEffect::Refused {
+                        clause: refused,
+                        references: CellHolds::references_asked(ask),
+                        own_bytes: ask.own_bytes,
+                    }
+                );
                 return Err(refused);
             }
         };
@@ -268,6 +280,16 @@ impl CellLend<'_> {
             let n = CellHolds::references_asked(ask);
             self.end_reference_owners(n, Some(owner.id()), ended);
         }
+        // `admit` precedes the open's own `alloc` and its links (§1.2).
+        retained!(
+            self.holds,
+            RetainedEffect::Opened {
+                owner: EffectOwner::of(owner.id()),
+                kind: ask.kind,
+                store: own.key.store,
+                instance: own.key.instance.get(),
+            }
+        );
         for version in ask.versions {
             self.holds.capture(&owner, *version, snapshot);
         }
@@ -336,6 +358,7 @@ impl CellLend<'_> {
                 continue;
             }
             table_mut(&mut self.holds.table).order.set_mark(here, OwnerMark::Revoked);
+            retained!(self.holds, RetainedEffect::Revoked { owner: EffectOwner::of(here) });
             // The plant: the end removed, so the owner keeps its record and
             // slot after its holds return.
             if cfg!(inf_canary_reply_stream_capped_keeps_slot) {
@@ -350,6 +373,11 @@ impl CellLend<'_> {
     /// A cap's end of the stream at `at`, in another stream's Prepared: its
     /// one `end`, then its producer is told.
     fn end_capped(&mut self, at: OwnerId, cause: EndCause, ended: &mut impl FnMut(Ended)) {
+        // The `Ended` that `end_stream` pushes names this cap.
+        #[cfg(feature = "test-support")]
+        {
+            self.holds.effects.capped = Some(cause);
+        }
         self.holds.end_stream(StaleOrder::handle(at));
         let counts = &mut self.holds.counts;
         match cause {
@@ -362,6 +390,8 @@ impl CellLend<'_> {
 
     /// The plant's half end: the holds return and the record stays.
     fn return_only(&mut self, victim: &mut StreamOwner) {
+        #[cfg(feature = "test-support")]
+        self.holds.push_returns(victim);
         let table = table_mut(&mut self.holds.table);
         let references = table.order.references_at(victim.id());
         let settled = table.return_holds(victim);
@@ -375,6 +405,10 @@ impl CellLend<'_> {
     /// lies, until the account is at its cap. The retained clause found
     /// that room.
     fn charge_own(&mut self, own: &mut Own<'_>, owner: &StreamOwner, bytes: u64) {
+        retained!(
+            self.holds,
+            RetainedEffect::OwnCharged { owner: EffectOwner::of(owner.id()), bytes }
+        );
         let charge = CellHolds::charge(bytes);
         let seq = self.holds.next_retire;
         self.holds.next_retire += 1;
