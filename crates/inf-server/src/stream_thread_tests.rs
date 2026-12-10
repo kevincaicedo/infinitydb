@@ -120,7 +120,7 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     // The owner's observer heard the stream, not a whole reply: its begin
     // with the frame's length, its chunks, which are the local reply, and
     // its end.
-    let heard = rig.cells[1].plane.shared.observer.borrow();
+    let heard = rig.cells[1].plane.shared.observer.get();
     assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 1, 0), "one stream, ended");
     assert_eq!(heard.length_bytes, local.len() as u64, "its begin carries the frame's length");
     assert!(heard.chunks == local, "its chunks reassemble into the local reply");
@@ -153,7 +153,7 @@ fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
         rig.rounds(1);
         rounds += 1;
     }
-    let heard = rig.cells[1].plane.shared.observer.borrow().chunks.len();
+    let heard = rig.cells[1].plane.shared.observer.get().chunks.len();
     assert_eq!(heard, 0, "engagement: the source is lost before the first step");
     rig.cells[1].plane.shared.store.borrow_mut().flush_all(inf_foundation::time::Nanos(1));
     let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
@@ -167,7 +167,7 @@ fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
     rig.send(0, REMOTE, &frame(&[b"PING"]));
     let pong = read_reply(&mut rig, 0, REMOTE, want.len(), 7);
     assert_eq!(pong, b"+PONG\r\n", "the connection stays");
-    let heard = rig.cells[1].plane.shared.observer.borrow();
+    let heard = rig.cells[1].plane.shared.observer.get();
     assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 0, 1), "the stream ended lost");
 }
 
@@ -236,7 +236,7 @@ fn a_nested_documents_stream_is_charged_its_emitter_at_the_open() {
             rig.rounds(1);
             rounds += 1;
         }
-        let heard = rig.cells[1].plane.shared.observer.borrow().chunks.len();
+        let heard = rig.cells[1].plane.shared.observer.get().chunks.len();
         assert_eq!(heard, 0, "engagement: the charge is read before any step");
         let mut owner = rig.cells[1].plane.shared.store.borrow_mut();
         let charged = owner.db_mut(0).cell_mut().holds().retained_charge_bytes();
@@ -427,7 +427,7 @@ fn a_close_mid_stream_cancels_its_stream() {
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
     assert_eq!(rig.cells[0].plane.reply_stray_results(), 0, "no result of the close is a stray");
-    let heard = rig.cells[1].plane.shared.observer.borrow();
+    let heard = rig.cells[1].plane.shared.observer.get();
     assert_eq!(
         (heard.begun, heard.ended, heard.aborted),
         (1, 0, 1),
@@ -484,7 +484,7 @@ fn a_close_at_a_waiting_pump_stages_its_cancel() {
         rig.rounds(64);
     }
     // Each stream served its first chunk, which waits in its client's `out`.
-    let first = rig.cells[1].plane.shared.observer.borrow().chunks.len() / 2;
+    let first = rig.cells[1].plane.shared.observer.get().chunks.len() / 2;
     rig.freeze(1, true);
     for fd in [REMOTE, WAITER] {
         rig.hold_sends(0, fd, false);
@@ -500,7 +500,7 @@ fn a_close_at_a_waiting_pump_stages_its_cancel() {
     rig.rounds(64);
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened), (0, 2), "the Cancel freed the closed client's slot");
-    let heard = rig.cells[1].plane.shared.observer.borrow();
+    let heard = rig.cells[1].plane.shared.observer.get();
     assert_eq!((heard.ended, heard.aborted), (1, 1), "one stream ended, one cancelled");
     assert_eq!(
         heard.chunks.len(),

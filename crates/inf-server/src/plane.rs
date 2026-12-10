@@ -83,7 +83,9 @@ mod fabric;
 mod guards;
 mod ns_ddl;
 mod observer;
-pub use observer::{NoopObserver, PlaneObserver, StreamEvent};
+#[cfg(feature = "test-support")]
+mod retained_sim;
+pub use observer::{NoopObserver, Observed, PlaneObserver, RetainedStep, StreamEvent};
 mod publish;
 mod pumps;
 // The subscribe family's canaries that are another order of its steps.
@@ -592,7 +594,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Each peer's pumps waiting for a route slot to stage a stream's step
     /// (ADR-0229 D3 until the fair cursor): a read result grants the head.
     step_waiters: WaitList<CellId>,
-    observer: RefCell<O>,
+    observer: Observed<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
     now: Cell<Nanos>,
@@ -1340,7 +1342,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 credit_waiters,
                 pair_heads,
                 step_waiters,
-                observer: RefCell::new(observer),
+                observer: Observed::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
                 reply_pool: RefCell::new(Vec::new()),

@@ -137,12 +137,12 @@ pub(super) async fn ns_dbsize_local<O: PlaneObserver + 'static, F: SegmentFs + C
     let now = shared.now.get();
     let mut reply = OpenReply::new(Vec::new());
     RespWriter::new(reply.reply(), Protocol::Resp2).int(n);
-    shared.observer.borrow_mut().on_execute(
+    shared.observer.execute(
+        &shared.store,
+        crate::plane::RetainedStep::Command,
         shared.cell,
-        origin,
-        ExecScope::Ns(ns),
-        &[b"DBSIZE"],
-        reply.bytes(),
+        (origin, ExecScope::Ns(ns)),
+        (&[b"DBSIZE"], reply.bytes()),
         now,
     );
     Ok(n)

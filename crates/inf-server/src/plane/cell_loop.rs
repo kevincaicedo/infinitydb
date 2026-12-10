@@ -453,12 +453,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let _ = (db, meta, proto);
             execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
         }
-        self.shared.observer.borrow_mut().on_execute(
+        self.shared.observer.execute(
+            &self.shared.store,
+            crate::plane::RetainedStep::Command,
             self.shared.cell,
-            origin,
-            scope,
-            &argv_slices,
-            reply.bytes(),
+            (origin, scope),
+            (&argv_slices, reply.bytes()),
             now,
         );
         if let Some(dur) = stall_request(&argv_slices) {
@@ -1139,6 +1139,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 &mut deaths,
             );
             self.expiry_lag = stats.lag_ms;
+            // The expiry slice's batch: writer sub-steps (REPLY-BYTES-oracle
+            // §1.3, row 4).
+            let shared = &self.shared;
+            let step = RetainedStep::ExpirySlice;
+            shared.observer.retained(&shared.store, step, shared.cell, cx.now, false);
             // Fires (each one bounded group walk, whatever it reaped — the
             // unit `max_fires` budgets) and sweep reaps are foreground-
             // visible work; cursor steps and sweep slots are cheap walking
@@ -1179,14 +1184,26 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             if units > 0 {
                 cx.charge(GroupClass::Maintenance, units);
             }
+            let shared = &self.shared;
+            let step = RetainedStep::EvictionSlice;
+            shared.observer.retained(&shared.store, step, shared.cell, cx.now, false);
         }
         self.shared.store.borrow_mut().death_run_end(deaths);
         // ---- the retained account (ADR-0229 D9): Queued versions freed,
         // one version to the turn's two limits, charged to Maintenance.
+        #[cfg(feature = "test-support")]
+        let queued = self.shared.store.borrow().retained_queued();
+        #[cfg(not(feature = "test-support"))]
+        let queued = false;
         let released = self.shared.store.borrow_mut().release_retained_turn();
         if released.versions_freed > 0 {
             cx.charge(GroupClass::Maintenance, released.versions_freed);
         }
+        // The turn's batch, handed even empty when the queue was not (ADR-0229
+        // A2 rule 4).
+        let shared = &self.shared;
+        let step = RetainedStep::ReleaseTurn;
+        shared.observer.retained(&shared.store, step, shared.cell, cx.now, queued);
         // ---- durable plane: segment prealloc rides MAINTAIN (rotation
         // stays a pointer swap); durable counters flush into NodeInfo for
         // INFO's persistence section.
@@ -1212,6 +1229,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     fn respond(&mut self, cx: &mut LoopCx<'_>) {
         // Replies (including DEBUG SLEEP's own +OK) hold until a stall ends.
         if cx.now < self.shared.stall_until.get() {
+            end_iteration(&self.shared, cx.now);
             return;
         }
         self.push_mark_rearms(cx);
@@ -1257,6 +1275,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             });
             self.push_close(cx, key, close.flatten());
         }
+        end_iteration(&self.shared, cx.now);
     }
 
     fn fabric_out(&mut self, cx: &mut LoopCx<'_>) -> bool {
@@ -1830,4 +1849,14 @@ fn record_cold_receipt(
     match cold.record_completion(token, result, now_us) {
         inf_runtime::ColdReceipt::Recorded | inf_runtime::ColdReceipt::Foreign => {}
     }
+}
+
+/// The iteration's drain, after RESPOND: what no step drained, which the
+/// port counts unattributed (REPLY-BYTES-oracle §1.3, last row).
+#[inline]
+fn end_iteration<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    now: Nanos,
+) {
+    shared.observer.retained(&shared.store, RetainedStep::Iteration, shared.cell, now, false);
 }

@@ -165,12 +165,12 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 let now = shared.now.get();
                 let mut reply = OpenReply::new(Vec::new());
                 RespWriter::new(reply.reply(), Protocol::Resp2).int(n);
-                shared.observer.borrow_mut().on_execute(
+                shared.observer.execute(
+                    &shared.store,
+                    crate::plane::RetainedStep::Command,
                     shared.cell,
-                    ExecOrigin::Fabric(from),
-                    ExecScope::Ns(NsId(ns)),
-                    &[b"DBSIZE"],
-                    reply.bytes(),
+                    (ExecOrigin::Fabric(from), ExecScope::Ns(NsId(ns))),
+                    (&[b"DBSIZE"], reply.bytes()),
                     now,
                 );
                 staged.push((from, token, StagedReply::Int(n)));
@@ -522,12 +522,12 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
             let _ = (db, e.meta, proto);
             execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
         }
-        shared.observer.borrow_mut().on_execute(
+        shared.observer.execute(
+            &shared.store,
+            crate::plane::RetainedStep::Command,
             shared.cell,
-            origin,
-            scope,
-            argv,
-            reply.bytes(),
+            (origin, scope),
+            (argv, reply.bytes()),
             now,
         );
         // QUIT and DEBUG are stage barriers; a staged command can neither

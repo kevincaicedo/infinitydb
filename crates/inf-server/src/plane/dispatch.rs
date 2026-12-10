@@ -1714,12 +1714,12 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         // change it for every later command, not for themselves.
         let scope = ExecScope::of(&live);
         execute_slices(argv, &mut shared.store.borrow_mut(), &mut live, now, reply.reply());
-        shared.observer.borrow_mut().on_execute(
+        shared.observer.execute(
+            &shared.store,
+            crate::plane::RetainedStep::Command,
             shared.cell,
-            origin,
-            scope,
-            argv,
-            reply.bytes(),
+            (origin, scope),
+            (argv, reply.bytes()),
             now,
         );
         shared.with_conn(key, |c| {

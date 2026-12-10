@@ -288,7 +288,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         if self.observe_stream(origin, scope, argv, now) {
             return cx.close_requested.get();
         }
-        self.observer.borrow_mut().on_execute(self.cell, origin, scope, argv, out.bytes(), now);
+        self.observer.execute(
+            &self.store,
+            RetainedStep::Command,
+            self.cell,
+            (origin, scope),
+            (argv, out.bytes()),
+            now,
+        );
         cx.close_requested.get()
     }
 
@@ -304,13 +311,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         argv: &[&[u8]],
         now: Nanos,
     ) -> bool {
-        let mut observer = self.observer.borrow_mut();
+        // The command's batch, its Prepared's cap ends among it, leaves at
+        // its first event (REPLY-BYTES-oracle §1.3, row 1).
+        let observer = &self.observer;
+        let step = RetainedStep::Command;
         for stream in self.producer.take_capped() {
-            observer.on_stream(self.cell, StreamEvent::Abort { stream });
+            observer.stream(&self.store, step, self.cell, now, StreamEvent::Abort { stream });
         }
         let Some((stream, length_bytes)) = self.producer.opened_stream() else { return false };
         let begin = StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now };
-        observer.on_stream(self.cell, begin);
+        observer.stream(&self.store, step, self.cell, now, begin);
         true
     }
 
@@ -630,12 +640,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         };
         let mut reply = OpenReply::new(Vec::new());
         RespWriter::new(reply.reply(), Protocol::Resp2).int(i64::from(hit));
-        self.observer.borrow_mut().on_execute(
+        self.observer.execute(
+            &self.store,
+            crate::plane::RetainedStep::Command,
             self.cell,
-            origin,
-            ExecScope::Db(db),
-            &[name, key],
-            reply.bytes(),
+            (origin, ExecScope::Db(db)),
+            (&[name, key], reply.bytes()),
             now,
         );
         i64::from(hit)
@@ -647,12 +657,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let len = self.store.borrow_mut().db_mut(usize::from(db)).len() as i64;
         let mut reply = OpenReply::new(Vec::new());
         RespWriter::new(reply.reply(), Protocol::Resp2).int(len);
-        self.observer.borrow_mut().on_execute(
+        self.observer.execute(
+            &self.store,
+            crate::plane::RetainedStep::Command,
             self.cell,
-            origin,
-            ExecScope::Db(db),
-            &[b"DBSIZE"],
-            reply.bytes(),
+            (origin, ExecScope::Db(db)),
+            (&[b"DBSIZE"], reply.bytes()),
             now,
         );
         len

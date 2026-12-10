@@ -23,7 +23,9 @@ use inf_foundation::bounded::CapError;
 use inf_foundation::time::Nanos;
 use inf_store::{Lent, OpenAsk, Pulled, StoreMut, StreamKind, VersionKey};
 
-use super::super::{CellId, PlaneFabric, PlaneObserver, SegmentFs, Shared, StreamEvent};
+use super::super::{
+    CellId, PlaneFabric, PlaneObserver, RetainedStep, SegmentFs, Shared, StreamEvent,
+};
 use super::{OwnerGeneration, ProducerStreams};
 
 /// The values a step may visit before it yields (ADR-0229 D3,
@@ -493,7 +495,9 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         (None, StreamAction::Cancel | StreamAction::Next) => Answered::Stale,
         (Some(_), StreamAction::Cancel) => {
             end(shared, &mut producer, generation);
-            shared.observer.borrow_mut().on_stream(shared.cell, StreamEvent::Abort { stream });
+            let (keyspace, now) = (&shared.store, shared.now.get());
+            let abort = StreamEvent::Abort { stream };
+            shared.observer.stream(keyspace, RetainedStep::Cancel, shared.cell, now, abort);
             Answered::Cancelled
         }
         (Some(slot), StreamAction::Next) if slot.sequence() != sequence => {
@@ -508,6 +512,12 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     debug_assert!(out.answers.len() < out.answers.capacity(), "one answer a drained frame");
     out.answers.push(StepAnswer { to: from, progress, stream, sequence, result });
+    // A `Next`'s step ends with its answer staged (REPLY-BYTES-oracle §1.3,
+    // row 2).
+    if matches!(result, Answered::Next) {
+        let (keyspace, now) = (&shared.store, shared.now.get());
+        shared.observer.retained(keyspace, RetainedStep::Ask, shared.cell, now, false);
+    }
 }
 
 /// A `Next` FABRIC-IN marked, served at the send (ADR-0229 D4): one chunk
@@ -550,17 +560,20 @@ fn serve<'c, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         debug_assert!(built.is_ok(), "a step's chunk is one the codec carries");
         built.ok()
     });
-    let mut observer = shared.observer.borrow_mut();
+    let (observer, keyspace, now) = (&shared.observer, &shared.store, shared.now.get());
     let Some(built) = built else {
         end(shared, &mut producer, generation);
-        observer.on_stream(shared.cell, StreamEvent::Abort { stream });
+        let abort = StreamEvent::Abort { stream };
+        observer.stream(keyspace, RetainedStep::Pull, shared.cell, now, abort);
         return Some(StreamResult::Released(ReleaseCause::Capacity));
     };
     slot.advance();
-    observer.on_stream(shared.cell, StreamEvent::Chunk { stream, bytes });
+    let chunk = StreamEvent::Chunk { stream, bytes };
+    observer.stream(keyspace, RetainedStep::Pull, shared.cell, now, chunk);
     if built.last() {
         end(shared, &mut producer, generation);
-        observer.on_stream(shared.cell, StreamEvent::End { stream });
+        let last = StreamEvent::End { stream };
+        observer.stream(keyspace, RetainedStep::Last, shared.cell, now, last);
     }
     Some(StreamResult::Chunk(built))
 }
