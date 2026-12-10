@@ -8,9 +8,7 @@ use inf_foundation::bounded::{AssemblyFull, Cap, CapError};
 use inf_runtime::{CellExecutor, ExecutorLayout, TaskAdmission, TaskClass, TaskId, TaskPermit};
 
 use super::*;
-use crate::limits::{
-    GATE_UNITS_PER_CONN_TASK, GATE_UNITS_PER_IDX_REBUILD_TASK, PeerTaskCaps, PlaneTaskCaps,
-};
+use crate::limits::{GATE_UNITS_PER_CONN_TASK, PeerTaskCaps, PlaneTaskCaps};
 
 /// The seven classes' handles and their caps, one field of `Shared`.
 pub(super) struct PlaneTasks {
@@ -18,6 +16,10 @@ pub(super) struct PlaneTasks {
     peers: Option<PeerTasks>,
     compact: (TaskClass, Cap),
     shadow: (TaskClass, Cap),
+    #[cfg_attr(
+        not(feature = "doc"),
+        allow(dead_code, reason = "a build without documents registers the class, spawns none")
+    )]
     idx_rebuild: (TaskClass, Cap),
 }
 
@@ -251,7 +253,8 @@ pub(super) fn spawn_idx_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone
 ) {
     let Some(permit) = granted(executor.reserve(shared.tasks.idx_rebuild.0)) else { return };
     // `gate_units` counts the class's unit at every cell count, one cell too.
-    let Some(units) = shared.gate.borrow().units(GATE_UNITS_PER_IDX_REBUILD_TASK) else {
+    let Some(units) = shared.gate.borrow().units(crate::limits::GATE_UNITS_PER_IDX_REBUILD_TASK)
+    else {
         debug_assert!(false, "a granted idx-rebuild permit finds its unit");
         return;
     };
