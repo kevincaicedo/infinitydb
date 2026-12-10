@@ -218,10 +218,9 @@ fn check_serving_contract(
             let (servable, generation, degraded) = {
                 let ks = node.plane(cell).keyspace();
                 let Some(spec) = ks.idx_registry().get_by_id(idx) else {
-                    report.violations.push(
-                        Clause::named(context),
-                        format!("{context}: cell {cell} lost declaration {id}"),
-                    );
+                    report
+                        .violations
+                        .push_named(context, format!("cell {cell} lost declaration {id}"));
                     continue;
                 };
                 (
@@ -232,10 +231,7 @@ fn check_serving_contract(
             };
             let _ = generation;
             if degraded {
-                report.violations.push(
-                    Clause::named(context),
-                    format!("{context}: cell {cell} index {id} degraded"),
-                );
+                report.violations.push_named(context, format!("cell {cell} index {id} degraded"));
             }
             if !servable {
                 report.refused_bindings += 1;
@@ -248,10 +244,10 @@ fn check_serving_contract(
             report.ready_checks += 1;
             report.tree_walks += walk_tree(&ks, cell, ns, idx, context, &mut report.violations);
             if tree != truth {
-                report.violations.push(
-                    Clause::named(context),
+                report.violations.push_named(
+                    context,
                     format!(
-                        "{context}: cell {cell} index {id} tree ≠ digest-walk truth \
+                        "cell {cell} index {id} tree ≠ digest-walk truth \
                      ({} tree entries vs {} derived)",
                         tree.len(),
                         truth.len()
@@ -329,11 +325,11 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
             Ok(reply) => {
-                report.violations.push(Clause::named(what), format!("{what}: answered {reply:?}"));
+                report.violations.push_named(what, format!("answered {reply:?}"));
                 false
             }
             Err(err) => {
-                report.violations.push(Clause::named(what), format!("{what}: {err}"));
+                report.violations.push_named(what, format!("{err}"));
                 false
             }
         }

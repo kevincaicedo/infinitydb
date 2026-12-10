@@ -89,6 +89,14 @@ impl Violations {
         self.entries.push(Entry { text, check: Location::caller(), clause });
     }
 
+    /// Records one violation of the clause `token` names, its text
+    /// `<token>: <rest>`, so the token printed is the clause keyed; its
+    /// check is the caller's source location.
+    #[track_caller]
+    pub fn push_named(&mut self, token: &'static str, rest: String) {
+        self.push(Clause::named(token), format!("{token}: {rest}"));
+    }
+
     /// Moves every entry of `other` here, each with its check.
     pub fn extend(&mut self, other: Violations) {
         self.entries.extend(other.entries);
@@ -270,6 +278,22 @@ mod tests {
         }
         let lines = violations.printed_lines();
         assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert_eq!(lines[5], "inf-sim: ORACLE VIOLATION: held-second: broken");
+        assert_eq!(lines[6], "inf-sim: 1 more violations not printed: 1 from the check of line 1");
+    }
+
+    /// A token pushed by name opens its text and keys its clause: one push
+    /// line of two tokens prints the second past the first five, and the
+    /// check is the line that called `push_named`.
+    #[test]
+    fn a_token_pushed_by_name_opens_its_text_and_keys_its_clause() {
+        let mut violations = Violations::new();
+        for token in ["held-first"; 6].into_iter().chain(["held-second"]) {
+            violations.push_named(token, "broken".to_owned());
+        }
+        let lines = violations.printed_lines();
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert_eq!(lines[0], "inf-sim: ORACLE VIOLATION: held-first: broken");
         assert_eq!(lines[5], "inf-sim: ORACLE VIOLATION: held-second: broken");
         assert_eq!(lines[6], "inf-sim: 1 more violations not printed: 1 from the check of line 1");
     }

@@ -148,10 +148,10 @@ impl Model {
                 Cmd::Dep(_) => "DEPENDENT COMMAND",
                 Cmd::Set(_) | Cmd::Get(_) => "PLAIN COMMAND",
             };
-            out.push(
-                Clause::named(kind),
+            out.push_named(
+                kind,
                 format!(
-                    "{kind}: T{}'s {} left key {key}@cell{} = {} where the serial history gives {}",
+                    "T{}'s {} left key {key}@cell{} = {} where the serial history gives {}",
                     i + 1,
                     t.program[writer].label(),
                     self.owner_of(key),

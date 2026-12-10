@@ -373,7 +373,7 @@ pub(crate) fn audit_report(
         for (name, count) in counters {
             if count == 0 {
                 report.violations.push(
-                    Clause::here(),
+                    Clause::named(name),
                     format!(
                         "VACUOUS seed {:#x}: {name} — a writer was answered on every audit shape \
                      and this counter stayed 0",

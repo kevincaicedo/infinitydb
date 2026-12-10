@@ -211,9 +211,7 @@ impl Run<'_> {
                 return false;
             }
         }
-        self.report
-            .violations
-            .push(Clause::named(row), format!("{row}: stalled before its predicate"));
+        self.report.violations.push_named(row, "stalled before its predicate".to_owned());
         false
     }
 
@@ -228,10 +226,10 @@ impl Run<'_> {
 
     fn expect_reply(&mut self, row: &'static str, reply: &[u8], want: &[u8]) {
         if reply != want {
-            self.report.violations.push(
-                Clause::named(row),
+            self.report.violations.push_named(
+                row,
                 format!(
-                    "{row}: answered {:?}, not {:?}",
+                    "answered {:?}, not {:?}",
                     String::from_utf8_lossy(reply),
                     String::from_utf8_lossy(want)
                 ),
@@ -256,9 +254,7 @@ impl Run<'_> {
         match boot(&base, PathBuf::from(DIR), &self.disk, &self.clock, &self.observer) {
             Ok(mut node) => self.until(&mut node, what, Node::ready).then_some(node),
             Err(err) => {
-                self.report
-                    .violations
-                    .push(Clause::named(what), format!("{what}: boot failed: {err}"));
+                self.report.violations.push_named(what, format!("boot failed: {err}"));
                 None
             }
         }
@@ -335,9 +331,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &'static str) {
         // Name what did not settle: the holder, and each index whose cells
         // read otherwise than the model.
         let holder = node.control.ddl_holder();
-        run.report
-            .violations
-            .push(Clause::named(row), format!("{row}: the DDL ticket's holder {holder:?}"));
+        run.report.violations.push_named(row, format!("the DDL ticket's holder {holder:?}"));
         for expect in expects.iter().filter(|expect| !settled(node, cells, expect)) {
             let reads: Vec<_> = (0..cells)
                 .map(|cell| {
@@ -348,9 +342,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &'static str) {
                     (spec.map(|s| (s.generation, s.state)), phase, request)
                 })
                 .collect();
-            run.report
-                .violations
-                .push(Clause::named(row), format!("{row}: {expect:?} unsettled: {reads:?}"));
+            run.report.violations.push_named(row, format!("{expect:?} unsettled: {reads:?}"));
         }
         return;
     }
@@ -367,7 +359,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &'static str) {
         compare_cell(&run.model, node, cell, &mut found);
     }
     for line in found {
-        run.report.violations.push(Clause::named(row), format!("{row}: {line}"));
+        run.report.violations.push_named(row, line);
     }
     trees_hold(run, node, row);
 }
@@ -878,8 +870,8 @@ fn refused_round(
     (row, retry, busy): (&'static str, Nanos, bool),
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
-        let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
-        return run.report.violations.push(Clause::named(row), what);
+        let what = format!("the delay {retry:?} refused below its floor {floor:?}");
+        return run.report.violations.push_named(row, what);
     }
     let traced = own_round(run, node, c1, (ns, ids), (row, busy, Refusals::Once));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
@@ -892,14 +884,10 @@ fn refused_round(
     };
     let (next, bounds) = next;
     if expect.is_some_and(|expect| expect != refused) {
-        run.report
-            .violations
-            .push(Clause::named(row), format!("{row}: {refused:?} refused, not {expect:?}"));
+        run.report.violations.push_named(row, format!("{refused:?} refused, not {expect:?}"));
     }
     if next.id == refused {
-        run.report
-            .violations
-            .push(Clause::named(row), format!("{row}: the refused {refused:?} started next"));
+        run.report.violations.push_named(row, format!("the refused {refused:?} started next"));
     }
     delay_bounds(run, row, bounds, next, retry);
     for id in [next.id, refused] {
@@ -928,8 +916,8 @@ fn held_round(
     (row, retry): (&'static str, Nanos),
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
-        let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
-        return run.report.violations.push(Clause::named(row), what);
+        let what = format!("the delay {retry:?} refused below its floor {floor:?}");
+        return run.report.violations.push_named(row, what);
     }
     let traced = own_round(run, node, c1, (ns, ids), (row, false, Refusals::Held));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
@@ -945,28 +933,25 @@ fn held_round(
         return run.report.violations.push(Clause::named(row), what);
     };
     if order != [held, other.id, held, held] {
-        run.report.violations.push(
-            Clause::named(row),
-            format!("{row}: starts {order:?}, not held, other, held, held"),
-        );
+        run.report
+            .violations
+            .push_named(row, format!("starts {order:?}, not held, other, held, held"));
     }
     delay_bounds(run, row, first, other, retry);
     if let Some(next) = trace.starts.get(2) {
         if next.tick > other_end + 1 {
-            let what = format!("{row}: the held index's next attempt {} ticks after", next.tick);
-            run.report
-                .violations
-                .push(Clause::named(row), format!("{what} the other's end at {other_end}"));
+            let what = format!("the held index's next attempt {} ticks after", next.tick);
+            run.report.violations.push_named(row, format!("{what} the other's end at {other_end}"));
         }
         if next.at.0 < first.0.0 + retry.0 {
             run.report
                 .violations
-                .push(Clause::named(row), format!("{row}: two refused attempts within one delay"));
+                .push_named(row, "two refused attempts within one delay".to_owned());
         }
         if next.at.0 > first.1.0 + 2 * retry.0 {
             run.report
                 .violations
-                .push(Clause::named(row), format!("{row}: the held index waited past two delays"));
+                .push_named(row, "the held index waited past two delays".to_owned());
         }
     }
     delay_bounds(run, row, second, third, retry);
@@ -1332,8 +1317,8 @@ fn own_round<const N: usize>(
     }
     let crossings = slot_crossings(node) - crossed;
     if crossings != 0 {
-        let what = format!("{row}: the idx-rebuild-tasks row crossed {crossings} times, not 0");
-        run.report.violations.push(Clause::named(row), what);
+        let what = format!("the idx-rebuild-tasks row crossed {crossings} times, not 0");
+        run.report.violations.push_named(row, what);
     }
     trace
 }
@@ -1371,9 +1356,7 @@ fn round_steps<const N: usize>(
         drop(ks);
         let flying = requests.map(|r| r == Some(RebuildRequest::InFlight));
         if flying.iter().filter(|f| **f).count() > 1 {
-            run.report
-                .violations
-                .push(Clause::named(row), format!("{row}: two programs in flight on cell 1"));
+            run.report.violations.push_named(row, "two programs in flight on cell 1".to_owned());
             return None;
         }
         if trace.asked.is_none() && moved.rebuild_requests > before.rebuild_requests {
@@ -1410,9 +1393,7 @@ fn round_steps<const N: usize>(
             return None;
         }
     }
-    run.report
-        .violations
-        .push(Clause::named(row), format!("{row}: stalled before its programs ended"));
+    run.report.violations.push_named(row, "stalled before its programs ended".to_owned());
     None
 }
 
@@ -1447,15 +1428,15 @@ fn delay_bounds(
     retry: Nanos,
 ) {
     if next.at.0 < before.0 + retry.0 {
-        let early = format!("{row}: {:?} started at {:?}, before {} ns", next.id, next.at, retry.0);
-        run.report.violations.push(Clause::named(row), early);
+        let early = format!("{:?} started at {:?}, before {} ns", next.id, next.at, retry.0);
+        run.report.violations.push_named(row, early);
     }
     if next.prev.0 >= after.0 + retry.0 {
         let late = format!(
-            "{row}: {:?} started at {:?}, an iteration at {:?} past the delay's end before it",
+            "{:?} started at {:?}, an iteration at {:?} past the delay's end before it",
             next.id, next.at, next.prev
         );
-        run.report.violations.push(Clause::named(row), late);
+        run.report.violations.push_named(row, late);
     }
 }
 
@@ -1615,16 +1596,12 @@ fn after_boot(
     let in_meta = meta(&run.disk)
         .and_then(|c| c.index.entries.iter().find(|s| s.id == expect.id).map(|s| s.state));
     if (in_meta == Some(IndexState::Ready)) != durable {
-        run.report
-            .violations
-            .push(Clause::named(what), format!("{what}: META reads {in_meta:?} at the boot"));
+        run.report.violations.push_named(what, format!("META reads {in_meta:?} at the boot"));
     }
     for cell in 0..2usize {
         let kept = node.plane(cell).keyspace().idx_registry().was_ready(expect.id);
         if kept != Some(durable) {
-            run.report
-                .violations
-                .push(Clause::named(what), format!("{what}: cell {cell} boots was_ready {kept:?}"));
+            run.report.violations.push_named(what, format!("cell {cell} boots was_ready {kept:?}"));
         }
     }
 }
@@ -1865,9 +1842,7 @@ fn wide_round(
         drop(ks);
         let flying = requests.iter().filter(|r| **r == Some(RebuildRequest::InFlight)).count();
         if flying > 1 {
-            run.report
-                .violations
-                .push(Clause::named(row), format!("{row}: {flying} programs in flight"));
+            run.report.violations.push_named(row, format!("{flying} programs in flight"));
             return None;
         }
         let attempts = counters(node).rebuild_attempts - before.rebuild_attempts;
@@ -1879,8 +1854,8 @@ fn wide_round(
                 after.rebuild_request_overtaken - before.rebuild_request_overtaken,
             ];
             if moved != [0, 0] {
-                let what = format!("{row}: refused and overtaken moved {moved:?}, not [0, 0]");
-                run.report.violations.push(Clause::named(row), what);
+                let what = format!("refused and overtaken moved {moved:?}, not [0, 0]");
+                run.report.violations.push_named(row, what);
             }
             return wide_order(run, node, ids, row);
         }
@@ -1888,9 +1863,7 @@ fn wide_round(
             return None;
         }
     }
-    run.report
-        .violations
-        .push(Clause::named(row), format!("{row}: stalled before its programs ended"));
+    run.report.violations.push_named(row, "stalled before its programs ended".to_owned());
     None
 }
 
@@ -1910,8 +1883,8 @@ fn wide_order(
         .collect();
     drop(ks);
     if moved.len() != ids.len() {
-        let what = format!("{row}: {} of {} indexes moved a generation", moved.len(), ids.len());
-        run.report.violations.push(Clause::named(row), what);
+        let what = format!("{} of {} indexes moved a generation", moved.len(), ids.len());
+        run.report.violations.push_named(row, what);
         return None;
     }
     moved.sort_unstable();

@@ -254,10 +254,7 @@ pub(crate) fn walk_tree(
 ) -> u64 {
     let Some(tree) = ks.idx_tree(ns, id) else { return 0 };
     if let Err(fault) = tree.validate() {
-        violations.push(
-            Clause::named(context),
-            format!("{context}: cell {cell} index {} unsound: {fault:?}", id.0),
-        );
+        violations.push_named(context, format!("cell {cell} index {} unsound: {fault:?}", id.0));
     }
     1
 }
@@ -282,10 +279,10 @@ fn verify_cell_index(
     report.ready_checks += 1;
     report.tree_walks += walk_tree(&ks, cell, ns, id, context, &mut report.violations);
     if tree != truth {
-        report.violations.push(
-            Clause::named(context),
+        report.violations.push_named(
+            context,
             format!(
-                "{context}: cell {cell} index {} tree ≠ scan-derived truth \
+                "cell {cell} index {} tree ≠ scan-derived truth \
              ({} tree entries vs {} derived)",
                 id.0,
                 tree.len(),
@@ -294,10 +291,7 @@ fn verify_cell_index(
         );
     }
     if ks.idx_degraded(ns, id) == Some(true) {
-        report.violations.push(
-            Clause::named(context),
-            format!("{context}: cell {cell} index {} degraded", id.0),
-        );
+        report.violations.push_named(context, format!("cell {cell} index {} degraded", id.0));
     }
 }
 
@@ -357,15 +351,14 @@ fn check_serving_contract(
         for &(id, path, key_type) in INDEXES {
             let idx = IndexId(id);
             match ks.idx_registry().get_by_id(idx) {
-                None => report.violations.push(
-                    Clause::named(context),
-                    format!("{context}: cell {cell} lost declaration {id}"),
-                ),
+                None => report
+                    .violations
+                    .push_named(context, format!("cell {cell} lost declaration {id}")),
                 Some(spec) => {
                     if matches!(spec.state, IndexState::Declared | IndexState::Dropping) {
-                        report.violations.push(
-                            Clause::named(context),
-                            format!("{context}: cell {cell} index {id} seeded {:?}", spec.state),
+                        report.violations.push_named(
+                            context,
+                            format!("cell {cell} index {id} seeded {:?}", spec.state),
                         );
                     }
                     if ks.idx_registry().validate_binding(ns, idx, spec.generation).is_ok() {
@@ -455,11 +448,11 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
             Ok(reply) => {
-                report.violations.push(Clause::named(what), format!("{what}: answered {reply:?}"));
+                report.violations.push_named(what, format!("answered {reply:?}"));
                 false
             }
             Err(err) => {
-                report.violations.push(Clause::named(what), format!("{what}: {err}"));
+                report.violations.push_named(what, format!("{err}"));
                 false
             }
         }
@@ -945,10 +938,10 @@ fn no_attach_defects(node: &Node, cells: u16, context: &'static str, report: &mu
     for cell in 0..usize::from(cells) {
         let defects = node.plane(cell).keyspace().idx_counters_total().attach_defects;
         if defects != 0 {
-            report.violations.push(
-                Clause::named(context),
+            report.violations.push_named(
+                context,
                 format!(
-                    "{context}: cell {cell} counted {defects} index state defects, \
+                    "cell {cell} counted {defects} index state defects, \
                  attach-defects:{defects}"
                 ),
             );

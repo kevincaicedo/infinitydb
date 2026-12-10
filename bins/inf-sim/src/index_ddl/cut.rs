@@ -217,27 +217,21 @@ fn life(run: &mut Run<'_>, mut node: Node) {
         Stage::AfterSwap | Stage::ApplyLegs | Stage::Reclaim | Stage::Walking => true,
     };
     if moved != durable {
-        run.report.violations.push(
-            Clause::named(label),
-            format!("{label}: META moved {moved}, the stage's {durable}"),
-        );
+        run.report
+            .violations
+            .push_named(label, format!("META moved {moved}, the stage's {durable}"));
     }
     // The verb's reply, if it came, came over a durable delta.
     let answered = client.recv(&mut node);
     if answered.is_some() && !durable {
-        run.report
-            .violations
-            .push(Clause::named(label), format!("{label}: answered {answered:?} before its swap"));
+        run.report.violations.push_named(label, format!("answered {answered:?} before its swap"));
     }
     if durable && stage != Stage::Walking {
         model_verb(run, verb, ns);
     }
     // The book a boot reads: the swap is synced, so the cut keeps it.
     let Some(at_cut) = book(run) else {
-        return run
-            .report
-            .violations
-            .push(Clause::named(label), format!("{label}: META unreadable at the cut"));
+        return run.report.violations.push_named(label, "META unreadable at the cut".to_owned());
     };
     at_the_cut(run, &node, label, &at_cut);
     note_named(run, &mut named);
@@ -389,9 +383,7 @@ fn fault_cut(
     client.send(node, &verb_argv(verb));
     for _ in 0..STEPS_MAX {
         if client.recv(node).is_some() {
-            run.report
-                .violations
-                .push(Clause::named(point), format!("{point}: the verb answered before its cut"));
+            run.report.violations.push_named(point, "the verb answered before its cut".to_owned());
             return None;
         }
         run.report.scheduler_steps += 1;
@@ -399,14 +391,12 @@ fn fault_cut(
             Ok(()) => {}
             Err(_) if fault::fired(point) > fired => return Some(Landing::Exact),
             Err(err) => {
-                run.report
-                    .violations
-                    .push(Clause::named(point), format!("{point}: step failed: {err}"));
+                run.report.violations.push_named(point, format!("step failed: {err}"));
                 return None;
             }
         }
     }
-    run.report.violations.push(Clause::named(point), format!("{point}: the cut never fired"));
+    run.report.violations.push_named(point, "the cut never fired".to_owned());
     None
 }
 
@@ -625,9 +615,7 @@ fn write_one(
         run.call(node, client, &[b"JSON.SET", &key, b"$", &doc])
     };
     if reply.first() == Some(&b'-') {
-        run.report
-            .violations
-            .push(Clause::named(row), format!("{row}: a write answered {reply:?}"));
+        run.report.violations.push_named(row, format!("a write answered {reply:?}"));
     }
 }
 

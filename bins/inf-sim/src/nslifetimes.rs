@@ -2257,9 +2257,10 @@ fn engagement(run: &mut Run) {
         (r.churn_cycles == u64::from(CHURN), "the churn ran every cycle"),
         (r.disconnects == 4, "every disconnect closed with its program running"),
     ];
-    let missed: Vec<&str> = clauses.iter().filter(|(met, _)| !met).map(|(_, what)| *what).collect();
+    let missed: Vec<&'static str> =
+        clauses.iter().filter(|(met, _)| !met).map(|(_, what)| *what).collect();
     for what in missed {
-        run.fail(Clause::here(), format!("VACUOUS: not met: {what}"));
+        run.fail(Clause::named(what), format!("VACUOUS: not met: {what}"));
     }
     if let Some(vacuous) = run.drops.engagement() {
         run.fail(Clause::here(), vacuous);
