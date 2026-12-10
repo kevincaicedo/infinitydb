@@ -419,7 +419,7 @@ fn the_base_prints_base() {
 }
 
 const SUMS_ZERO: CellSums = CellSums { resolved: Some(0), handlers: Some(0) };
-const CONTROL: &[u8] = b"BENCH_FIXTURE";
+const CONTROL: &[u8] = b"INF.QL";
 
 /// The liveness clause reads the counter's rise, never the reply: a dead
 /// lane is `VACUOUS` though the reply names the command, and a build
@@ -428,7 +428,7 @@ const CONTROL: &[u8] = b"BENCH_FIXTURE";
 #[test]
 fn the_liveness_clause_reads_the_counters_rise() {
     let control = vec![CONTROL.to_vec()];
-    let reply = b"-ERR 'bench_fixture' is not served by this build\r\n";
+    let reply = b"-ERR expected SELECT at offset 0\r\n";
     let live = CellSums { resolved: Some(1), handlers: Some(1) };
     let line = liveness(&control, reply, SUMS_ZERO, live).expect("live");
     assert!(line.contains("by 1 over"), "{line}");

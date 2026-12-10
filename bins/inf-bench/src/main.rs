@@ -116,7 +116,7 @@ USAGE:
     inf-bench fork-cost --preflight
     inf-bench fork-cost --base PATH --candidate PATH --plain PATH --pin-start N
                    [--pin-stride 2] [--cells 2] [--replicates 5] [--duration-s SECS]
-                   [--warmup-s 1] [--control-command BENCH_FIXTURE] [--no-balance]
+                   [--warmup-s 1] [--control-command 'INF.QL x'] [--no-balance]
                    [--allow-dirty] [--unsafe-env]
     inf-bench fork-cost --liveness-only --candidate PATH [--cells 2] [--unsafe-env]
                    (the M0 GET/SET point rows' throughput on a filled keyspace: the

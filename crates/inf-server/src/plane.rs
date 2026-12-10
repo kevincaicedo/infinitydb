@@ -90,6 +90,8 @@ pub use observer::{NoopObserver, Observed, PlaneObserver, RetainedStep, StreamEv
 mod publish;
 mod pumps;
 #[cfg(feature = "query")]
+mod query;
+#[cfg(feature = "query")]
 mod query_leg;
 // The subscribe family's canaries that are another order of its steps.
 #[cfg(any(

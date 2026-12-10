@@ -268,8 +268,8 @@ VOID: cell 0 holds 24 connections, its share is 32`). `inf-bench load
 either prints the `split =` line.
 
 Before any load leg a control leg boots the fixture candidate, sends one
-table command (`--control-command`, by default `BENCH_FIXTURE`, the row the
-`bench-fixture` build's table holds and no shipped build does) and reads
+table command (`--control-command`, by default `INF.QL x`, a statement the
+compiler refuses, so it changes nothing) and reads
 every cell's `table_commands_resolved_cell`; unless the sum rose, the run is
 `VACUOUS` and no load leg runs, else the liveness line reads `LIVE`. Then, in
 order: every leg without an error reply; every leg's split on its shares; the

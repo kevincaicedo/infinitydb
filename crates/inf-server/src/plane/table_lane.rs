@@ -89,12 +89,15 @@ async fn run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         SubId::IdxDrop => super::idx_ddl::drop_index(shared, units, proto, argv).await,
         SubId::IdxList => super::idx_ddl::list(shared, units, proto).await,
         SubId::IdxRebuild => super::idx_ddl::rebuild(shared, units, proto, argv).await,
-        // Not served here: no shipped row names this form until its handler
-        // takes the arm with the row (ADR-0143 A1.1 step 4).
+        #[cfg(feature = "query")]
+        SubId::Ql => super::query::ql(shared, units, proto, argv).await,
+        // A build without the query surface serves no statement.
+        #[cfg(not(feature = "query"))]
         SubId::Ql => not_served(shared, &pass, proto),
     }
 }
 
+#[cfg(not(feature = "query"))]
 fn not_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     pass: &ExecPass,

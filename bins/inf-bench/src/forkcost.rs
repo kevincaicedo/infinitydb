@@ -54,13 +54,14 @@
 //!   much is disclosed as a finding to explain.
 //! - **Liveness, with its planted red.** Before any load leg, a control leg
 //!   boots the fixture candidate, sends one table command
-//!   (`--control-command`, by default `BENCH_FIXTURE`, the row its table
-//!   holds) and reads every cell's `table_commands_resolved_cell`. Unless
-//!   their sum rose, no command reached the table lane, nothing the legs read
-//!   judges the fork, and the run is `VACUOUS` with no load leg run; else
-//!   its line reads `LIVE`. A candidate built without `bench-fixture`, or
-//!   with `--cfg inf_canary_bench_fixture_dropped` (the planted-bug
-//!   canaries' row), reads `VACUOUS`. `--liveness-only` runs this leg alone,
+//!   (`--control-command`, by default `INF.QL x`, a statement the
+//!   compiler refuses, so it changes nothing) and reads every cell's
+//!   `table_commands_resolved_cell`. Unless their sum rose, no command
+//!   reached the table lane, nothing the legs read judges the fork, and the
+//!   run is `VACUOUS` with no load leg run; else its line reads `LIVE`. A
+//!   candidate built with `--cfg inf_canary_bench_fixture_dropped` (the
+//!   planted-bug canaries' row), whose table holds no `INF.QL`, reads
+//!   `VACUOUS`. `--liveness-only` runs this leg alone,
 //!   reads no throughput and so needs no placement: the canaries' control
 //!   and plant. The base and the plain candidate hold no row and are not
 //!   read.
@@ -125,7 +126,7 @@ const LIVENESS_FIELD: &str = "table_commands_resolved_cell";
 /// Printed beside it: table commands whose handler ran (cell scope).
 const HANDLERS_FIELD: &str = "table_handlers_run_cell";
 /// The control leg's command when `--control-command` names none.
-const CONTROL_COMMAND_DEFAULT: &str = "BENCH_FIXTURE";
+const CONTROL_COMMAND_DEFAULT: &str = "INF.QL x";
 /// The longest reply text a line quotes, in bytes.
 const QUOTE_BYTES_MAX: usize = 120;
 /// `infinityd`'s own default, passed explicitly: the placement checked is

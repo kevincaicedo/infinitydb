@@ -2420,6 +2420,13 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # The coordinator places a leg's position in T by its pk: a pk of another
+  # cell is the leg's internal error, never a pair (ADR-0141 D2).
+  "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
+  # A statement's last page carries the null cursor, never SCAN's "0".
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_limit assertion"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue

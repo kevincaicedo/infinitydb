@@ -517,35 +517,33 @@ pub fn rows() -> ListedRows {
     ROWS.iter().map(listed)
 }
 
-/// The table. `INF.QL` enters with its handler.
-#[cfg(any(not(feature = "bench-fixture"), inf_canary_bench_fixture_dropped))]
-static ROWS: [CommandRow; 1] = [INF_IDX];
+/// `INF.QL '<statement>' [cursor]` (ADR-0143 A2): one statement of the
+/// PartiQL subset, answered as one page, run on the connection's cell, the
+/// statement's coordinator. The namespace read is the statement's `FROM`;
+/// a connection whose own namespace is unavailable, or in RESP2's
+/// subscriber mode, takes the guard's line.
+const INF_QL: CommandRow = CommandRow {
+    id: TableId::InfQl,
+    name: "INF.QL",
+    row_flags: CmdFlags::NONE,
+    forms: Forms::Plain(Form {
+        sub: SubId::Ql,
+        arity: -2,
+        flags: CmdFlags::NONE,
+        unavailable: WhenUnavailable::Refused,
+        subscriber: InSubscriberMode::Refused,
+        fan: Fan::Local,
+    }),
+};
 
-/// The table of a bench build (`bench-fixture`, never a shipping one): one
-/// inert row a bench's liveness leg sends, so that leg reaches the table lane
-/// from the wire while the table holds no row of its own (ADR-0143 A1.5). The
-/// `_` keeps its name off every Redis command and module family. It takes
-/// `INF.QL`'s form, whose handler answers "not served" and changes nothing
-/// until that row enters; the build then refuses the two together (two forms
-/// share a `SubId`), so the fixture lives until a real row can stand in.
-/// Canary: `inf_canary_bench_fixture_dropped` builds the bench table empty.
-#[cfg(all(feature = "bench-fixture", not(inf_canary_bench_fixture_dropped)))]
-static ROWS: [CommandRow; 2] = [
-    INF_IDX,
-    CommandRow {
-        id: TableId::InfQl,
-        name: "BENCH_FIXTURE",
-        row_flags: CmdFlags::NONE,
-        forms: Forms::Plain(Form {
-            sub: SubId::Ql,
-            arity: -1,
-            flags: CmdFlags::NONE,
-            unavailable: WhenUnavailable::Allowed,
-            subscriber: InSubscriberMode::Allowed,
-            fan: Fan::Local,
-        }),
-    },
-];
+/// The table. A bench's liveness leg sends `INF.QL`, the one row every
+/// build holds that changes nothing. Canary: `inf_canary_bench_fixture_dropped`
+/// builds the table without it, so that leg answers unknown command.
+#[cfg(not(inf_canary_bench_fixture_dropped))]
+static ROWS: [CommandRow; 2] = [INF_IDX, INF_QL];
+
+#[cfg(inf_canary_bench_fixture_dropped)]
+static ROWS: [CommandRow; 1] = [INF_IDX];
 
 /// Buckets of the table's index: raised, like the legacy table's, when a
 /// new name collides.

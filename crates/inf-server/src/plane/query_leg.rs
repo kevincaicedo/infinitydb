@@ -117,6 +117,25 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
 }
 
+/// Runs a leg on this cell for its own coordinator: the answer a peer's
+/// `QueryOp` gets, its reply's bytes read in place from the frame by
+/// `read`, or the statement's error line. The frame is borrowed for the
+/// call alone, so `read` decodes what it keeps before the leg returns.
+/// `None`: a program that is no leg of a documents page over an index range.
+pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
+    shared: &Shared<O, F>,
+    leg: QueryLeg<'_>,
+    read: impl FnOnce(Result<&[u8], &'static str>) -> T,
+) -> Option<T> {
+    let QueryLeg::Range { program, resume, items, limit } = leg;
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    let answer = answer(shared, program, resume, items, limit, &mut frame)?;
+    Some(match answer {
+        Answer::Error(line) => read(Err(line)),
+        Answer::Frame(at) => read(Ok(&frame.bytes[at..])),
+    })
+}
+
 /// The leg's answer, or `None` for bytes that are no leg of a documents
 /// page over an index range.
 fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -218,7 +237,7 @@ fn refused(refusal: IndexReadRefusal, bytes: &mut Vec<u8>) -> Answer {
     whole(bytes, LegEnd::Refused(refusal))
 }
 
-const ERR_LEG_INTERNAL: &str = "ERR internal: query leg";
+pub(super) const ERR_LEG_INTERNAL: &str = "ERR internal: query leg";
 
 /// The statement's error line for a leg's error.
 fn error_text(error: LegError) -> &'static str {

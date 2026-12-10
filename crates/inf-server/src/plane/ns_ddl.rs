@@ -1644,6 +1644,23 @@ pub(super) async fn send_idx_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + 
     send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, Staging::Point(&mut op)).await
 }
 
+/// Sends one leg of an `INF.QL` page to `to` (ADR-0141 D3, D4) through the
+/// one send, and hands back its reply's wait.
+#[cfg(feature = "query")]
+pub(super) async fn send_query_leg<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    to: CellId,
+    leg: inf_fabric::QueryLeg<'_>,
+) -> Sent<'u> {
+    let mut op = PointOp::query_leg(FabricToken(0), leg);
+    send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, Staging::Point(&mut op)).await
+}
+
 /// `Apply`'s `cmd` byte: `{db:4 | proto:4}` (ADR-0009) — SELECT travels
 /// with the op on the byte the codec already had; db fits the nibble by
 /// `DATABASES`.

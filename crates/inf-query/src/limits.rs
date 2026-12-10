@@ -48,6 +48,22 @@ const _: () = assert!(QL_CURSOR_BYTES_MAX == 1_324, "the cursor's bytes are 1,32
 pub const QL_CURSOR_TEXT_MAX: usize = 4 * QL_CURSOR_BYTES_MAX.div_ceil(3);
 const _: () = assert!(QL_CURSOR_TEXT_MAX == 1_768, "the cursor's text is 1,768 characters");
 
+/// Items one `INF.QL` page emits (ADR-0142 D7's page items), the default
+/// and the bound a configured value may not pass. Owner: the coordinator's
+/// merge. Crossing: the page ends with a cursor.
+pub const QL_PAGE_ITEMS: u32 = 100;
+/// The most a page's items may be configured to: the frame's body header
+/// is sized by it.
+pub const QL_PAGE_ITEMS_MAX: u32 = 1_000;
+const _: () = assert!(QL_PAGE_ITEMS >= 1 && QL_PAGE_ITEMS <= QL_PAGE_ITEMS_MAX, "a page's items");
+
+/// `B`, the encoded bytes items add to a page that holds one (ADR-0142 D1,
+/// D7): each pair's key and document bulks, measured before the pair is
+/// committed. Owner: the coordinator's merge. Crossing: the page ends
+/// before the pair with a cursor; on an empty page the pair is emitted
+/// alone.
+pub const QL_PAGE_BYTES_MAX: u64 = 4 << 20;
+
 /// A cache entry count and its checked bucket/payload geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatementCacheCapacity {

@@ -632,6 +632,12 @@ impl<'a> PointOp<'a> {
         PointOp::new(Op::IdxLeg { token, leg })
     }
 
+    /// A leg of an `INF.QL` page (ADR-0141 D3, D4).
+    #[cfg(feature = "query")]
+    pub(super) fn query_leg(token: FabricToken, leg: inf_fabric::QueryLeg<'a>) -> PointOp<'a> {
+        PointOp::new(Op::QueryOp { token, leg })
+    }
+
     /// The op under `token`, the key of this attempt's holder: a send that
     /// parked for a credit stamps its next key on the op it built once, so
     /// its arguments are never built or copied again. The token is fixed
