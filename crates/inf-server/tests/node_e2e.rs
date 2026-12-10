@@ -6224,6 +6224,10 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
 /// with sustained backlogs on the overrun-shape model (40 MB/s, 20 MB/s
 /// a cell); the heavy one's lasts at least ten bounds (192 MiB at about
 /// 8 MB/s).
+// nextest-alone: 7-19 s. Its verdict, every write answered `+OK` within the
+// tail-stall timeouts and no ready group waiting past n × T_c, holds while
+// the device and the cell deliver the model's rate, which the device and CPU
+// that sibling test processes take would move (ADR-0200 D7).
 #[test]
 fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -6237,7 +6241,10 @@ fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
 
 /// R3-exit, leg two: the `1mb` namespace under a light steady load
 /// beside the `8mb` one's backlog.
-// nextest-long: 39 s
+// nextest-alone: 39-52 s. Its verdict, every write answered `+OK` within the
+// tail-stall timeouts and no ready group waiting past n × T_c, holds while
+// the device and the cell deliver the model's rate, which the device and CPU
+// that sibling test processes take would move (ADR-0200 D7).
 #[test]
 fn a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -11212,13 +11219,22 @@ fn drop_wait_staged_images(dir: &std::path::Path) -> (usize, u64) {
 /// namespace's: a tiered namespace's address references, which its walk
 /// emits first, or a durable namespace's first post-images. Then the drop
 /// requests its swap, and the walk runs out on every cell with the pace
-/// lifted.
+/// lifted. A durable leg's steps stop below one slice's allowance: its
+/// first slice streams at least `pace`'s slice, so the pace holds the walk
+/// after it however long that slice's section takes to land, and its
+/// engagement (the walk held by its pace) reads no wall time. A tiered leg
+/// asserts no pace and steps on: its references seal past one slice's
+/// allowance.
 fn walk_across_the_drop(
     node: &Node,
     dir: &std::path::Path,
     ns: &[u8],
-    stream_bytes_per_sec: u32,
+    pace: CkptTrigger,
+    kind: DropWaitNs,
 ) -> (DropInFlight, WalkAtDrop) {
+    let CkptTrigger::Paced { slice_bytes, stream_bytes_per_sec } = pace else {
+        panic!("the walk across the drop needs a paced trigger");
+    };
     let staging = dir.join("shard-0").join("ckpt");
     let past_header = || {
         std::fs::read_dir(&staging).into_iter().flatten().flatten().any(|entry| {
@@ -11233,12 +11249,24 @@ fn walk_across_the_drop(
     node.clock_gates.iter().for_each(|gate| gate.hold());
     let _ = info_text(&mut probe, b"persistence");
     let epoch = node.request_ckpt_all();
+    // A liveness bound: the walk's progress past the cap needs no step.
     let deadline = Instant::now() + Duration::from_secs(60);
+    let step_cap_ms = match kind {
+        DropWaitNs::Durable => {
+            (u64::from(slice_bytes) * 1000 - 1) / u64::from(stream_bytes_per_sec)
+        }
+        DropWaitNs::Tiered => u64::MAX,
+    };
     let mut stepped_ms = 0u64;
     while !past_header() {
         assert!(Instant::now() < deadline, "cell 0's walk never wrote a section");
-        node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_millis(1)));
-        stepped_ms += 1;
+        if stepped_ms < step_cap_ms {
+            node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_millis(1)));
+            stepped_ms += 1;
+        } else {
+            #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // A round trip gives the cell an iteration on the stepped clock.
         let _ = info_text(&mut probe, b"persistence");
     }
@@ -11303,6 +11331,21 @@ fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
     )
     .expect("published checkpoint validates");
     (manifest.tier_ns(16).is_some(), refs)
+}
+
+/// The tier files' names under cell `cell`'s `shard-k/ns-16/cold`.
+fn drop_wait_tier_file_names(
+    dir: &std::path::Path,
+    cell: u16,
+) -> std::collections::BTreeSet<String> {
+    let cold = dir.join(format!("shard-{cell}")).join("ns-16").join("cold");
+    std::fs::read_dir(&cold)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| inf_log::parse_tier_file_name(name).is_some())
+        .collect()
 }
 
 /// Files under `shard-k/ns-16/cold` per cell: (tier files, blob extents
@@ -11385,7 +11428,7 @@ fn drop_wait_scenario(kind: DropWaitNs, checkpoint: DropWaitCheckpoint, tag: &st
             (in_flight, None)
         }
         DropWaitCheckpoint::WalksAcross => {
-            let (in_flight, at_drop) = walk_across_the_drop(&node, &dir, ns, stream_bytes_per_sec);
+            let (in_flight, at_drop) = walk_across_the_drop(&node, &dir, ns, trigger, kind);
             (in_flight, Some(at_drop))
         }
     };
@@ -11710,8 +11753,10 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     let hold = Arc::new(AtomicBool::new(true));
     let node = Node::start_durable_with_held_catalog(2, &dir, hold, CkptTrigger::Manual);
     let control = Arc::clone(node.control.as_ref().expect("a durable node"));
-    let before = drop_wait_cold_files(&dir);
-    assert!(before[0].0 > 0, "VACUOUS: cell 0 has no tier file of ns 16: {before:?}");
+    // Names, not counts: the tier cell may open a file after this read,
+    // which a count would read as a file unlinked.
+    let before = drop_wait_tier_file_names(&dir, 0);
+    assert!(!before.is_empty(), "VACUOUS: cell 0 has no tier file of ns 16");
     let mut gauges = conn_on_cell(&node, 0);
     let deadline = Instant::now() + Duration::from_secs(10);
     while tier_cell_files_and_rounds(&mut gauges).0 == 0 {
@@ -11731,8 +11776,14 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     // tier cell keeps every file.
     assert_eq!(drop_wait_use_on(&node, 0, b"cold"), "+OK", "the origin serves it until its swap");
     assert!(tier_cell_files_and_rounds(&mut gauges).0 > 0, "cell 0's tier cell let go its files");
+    let held_names = drop_wait_tier_file_names(&dir, 0);
+    let unlinked: Vec<&String> = before.difference(&held_names).collect();
+    assert!(
+        unlinked.is_empty(),
+        "cell 0 unlinked tier files {unlinked:?} before its swap was durable; at the hold \
+         {held_names:?}"
+    );
     let held = drop_wait_cold_files(&dir);
-    assert_eq!(held[0].0, before[0].0, "cell 0 unlinked a tier file before its swap was durable");
     node.land_held_persists(1);
     read_exactly(&mut dropper, b"+OK\r\n");
     let deadline = Instant::now() + Duration::from_secs(10);
