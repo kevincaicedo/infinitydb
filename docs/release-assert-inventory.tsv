@@ -510,6 +510,7 @@ I	1	crates/inf-server/src/json.rs	unreachable	unconditional set applies	`SetCond
 I	2	crates/inf-server/src/key_hash.rs	expect	8 bytes	`bytes` is a `[u8; 16]`; `[..8]`/`[8..]` are 8-byte slices
 I	1	crates/inf-server/src/limits.rs	assert	a peer's entries at the ceiling of credits fit one deque's backing	compile-time const assertion (ADR-0177 D6: 1,536 entries of at most 40 B in one deque's 64 KiB) — never executes
 I	1	crates/inf-server/src/limits.rs	assert	the shadow class holds every tiered namespace's reads in flight	a const assertion over two consts, `SHADOW_TASKS` and `TIER_MAINT_NAMESPACES` against `SHADOW_READS_IN_FLIGHT`: checked when the crate is built, never at run time
+I	1	crates/inf-server/src/limits.rs	assert	the rebuild retry delay is at least its floor	a const assertion over two consts, `IDX_REBUILD_RETRY` against `IDX_REBUILD_RETRY_MIN`: checked when the crate is built, never at run time
 I	1	crates/inf-server/src/limits.rs	assert	every fixed shape fits the column's maximum	compile-time const assertion over `FixedShape::ALL` — never executes
 I	1	crates/inf-server/src/limits.rs	assert	the fixed column's maximum is 348 bytes	compile-time const assertion — never executes
 I	1	crates/inf-server/src/limits.rs	assert	`$`, 20 digits and CRLF	compile-time const assertion (the leg decoder's frame-header bound, 23 B, is the writer's longest bulk header) — never executes
