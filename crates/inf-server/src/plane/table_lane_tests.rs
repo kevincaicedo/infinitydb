@@ -66,7 +66,8 @@ const _: () = check_rows(&FIXTURES);
 
 static FIXTURE_INDEX: TableIndex = RowIndex::build(&FIXTURES);
 
-const NOT_SERVED: &str = "' is not served by this build\r\n";
+/// `T.LANE x`'s reply: `INF.QL`'s handler, its statement refused.
+const LANE: &str = "-ERR expected SELECT at offset 0\r\n";
 
 /// `T.IDX LIST`'s reply on the two-cell node with no index: one element a
 /// cell, each its cell id, its empty rows and its empty reclaim queue.
@@ -117,10 +118,6 @@ fn counters(rig: &Rig) -> (u64, u64) {
     (node.table_commands_resolved_cell.get(), node.table_handlers_run_cell.get())
 }
 
-fn not_served(form: &str) -> String {
-    format!("-ERR '{form}{NOT_SERVED}")
-}
-
 /// Alone, between registry commands in one buffer and inside a staged
 /// batch, on either pump dispatcher: each table command answers at its
 /// place, from its handler, never inline (inline, the registry's unknown
@@ -135,15 +132,15 @@ fn a_table_command_runs_on_the_pump_in_pipeline_order() {
         rig.accept(0, 7);
         rig.rounds(2);
         let alone = exchange(&mut rig, 7, &frame(&[b"t.lane", b"x"]));
-        assert_eq!(alone, not_served("t.lane"), "staged {staged} fast {fast}");
+        assert_eq!(alone, LANE, "staged {staged} fast {fast}");
         let bytes = frames(&[
             &[b"SET", &local, b"v"],
             &[b"T.IDX", b"list"],
             &[b"GET", &local],
-            &[b"T.LANE"],
+            &[b"T.LANE", b"x"],
             &[b"PING"],
         ]);
-        let want = format!("+OK\r\n{LIST_FOLD}$1\r\nv\r\n{}+PONG\r\n", not_served("t.lane"));
+        let want = format!("+OK\r\n{LIST_FOLD}$1\r\nv\r\n{}+PONG\r\n", LANE);
         assert_eq!(exchange(&mut rig, 7, &bytes), want, "staged {staged} fast {fast}");
         assert_eq!(counters(&rig), (3, 3));
     }
@@ -158,14 +155,14 @@ fn a_table_command_waits_behind_a_blocked_command() {
     rig.accept(0, 7);
     rig.rounds(2);
     rig.freeze(1, true);
-    let bytes = frames(&[&[b"GET", &remote], &[b"T.LANE"], &[b"T.CALM"]]);
+    let bytes = frames(&[&[b"GET", &remote], &[b"T.LANE", b"x"], &[b"T.CALM"]]);
     assert_eq!(exchange(&mut rig, 7, &bytes), "", "nothing answers before the GET");
     // Dispatched into the pump's window at once, as a local registry command
     // is; its reply waits for the GET's.
     assert_eq!(counters(&rig), (2, 2), "dispatched behind the GET");
     rig.freeze(1, false);
     rig.rounds(32);
-    let want = format!("$-1\r\n{}{CALM}", not_served("t.lane"));
+    let want = format!("$-1\r\n{}{CALM}", LANE);
     assert_eq!(String::from_utf8_lossy(&rig.written(0, 7)), want);
 }
 
@@ -190,7 +187,7 @@ fn table_refusals_come_resolve_then_origin_then_owner() {
         cell.plane.shared.loading.set(true);
     }
     let loading =
-        exchange(&mut rig, 7, &frames(&[&[b"T.IDX", b"DROP"], &[b"T.LANE"], &[b"T.CALM"]]));
+        exchange(&mut rig, 7, &frames(&[&[b"T.IDX", b"DROP"], &[b"T.LANE", b"x"], &[b"T.CALM"]]));
     let want = format!(
         "-ERR wrong number of arguments for 't.idx|drop' command\r\n\
          -LOADING Redis is loading the dataset in memory\r\n{CALM}"
@@ -212,13 +209,13 @@ fn table_refusals_come_resolve_then_origin_then_owner() {
     rig.accept(0, 9);
     rig.rounds(2);
     exchange(&mut rig, 9, &frames(&[&[b"HELLO", b"3"], &[b"SUBSCRIBE", b"ch"]]));
-    let resp3 = exchange(&mut rig, 9, &frame(&[b"T.LANE"]));
-    assert_eq!(resp3, not_served("t.lane"), "RESP3 lifts subscriber mode");
+    let resp3 = exchange(&mut rig, 9, &frame(&[b"T.LANE", b"x"]));
+    assert_eq!(resp3, LANE, "RESP3 lifts subscriber mode");
 
     let mut rig = node(Some(b"missing"));
     rig.accept(0, 7);
     rig.rounds(2);
-    let unavailable = exchange(&mut rig, 7, &frames(&[&[b"T.LANE"], &[b"T.CALM"]]));
+    let unavailable = exchange(&mut rig, 7, &frames(&[&[b"T.LANE", b"x"], &[b"T.CALM"]]));
     let want = format!(
         "-ERR configured default namespace is unavailable; use SELECT or INF.NS USE\r\n{CALM}"
     );
@@ -227,11 +224,11 @@ fn table_refusals_come_resolve_then_origin_then_owner() {
     let mut rig = node(Some(NS_NAME));
     rig.accept(0, 7);
     rig.rounds(2);
-    assert_eq!(exchange(&mut rig, 7, &frame(&[b"T.LANE"])), not_served("t.lane"));
+    assert_eq!(exchange(&mut rig, 7, &frame(&[b"T.LANE", b"x"])), LANE);
     for cell in &rig.cells {
         cell.plane.shared.store.borrow_mut().ns_drop_uncataloged(NS_NAME).expect("drop");
     }
-    let dropped = exchange(&mut rig, 7, &frame(&[b"T.LANE"]));
+    let dropped = exchange(&mut rig, 7, &frame(&[b"T.LANE", b"x"]));
     assert_eq!(dropped, "-ERR the selected namespace was dropped (INF.NS USE again)\r\n");
     assert_eq!(counters(&rig), (2, 1), "no handler runs on a dropped namespace");
 }
@@ -246,9 +243,9 @@ fn the_shipped_table_resolves_no_fixture() {
     }
     rig.accept(0, 7);
     rig.rounds(2);
-    let bytes = frames(&[&[b"T.LANE"], &[b"INF.NS", b"LIST"], &[b"T.LANE"]]);
+    let bytes = frames(&[&[b"T.LANE", b"x"], &[b"INF.NS", b"LIST"], &[b"T.LANE", b"x"]]);
     let replies = exchange(&mut rig, 7, &bytes);
-    let unknown = "-ERR unknown command 'T.LANE', with args beginning with: \r\n";
+    let unknown = "-ERR unknown command 'T.LANE', with args beginning with: 'x' \r\n";
     assert!(replies.starts_with(unknown), "{replies}");
     assert!(replies.ends_with(unknown), "{replies}");
     assert_eq!(counters(&rig), (0, 0));
@@ -296,7 +293,8 @@ fn a_disconnect_runs_the_queue_to_its_end_unanswered() {
     rig.accept(0, 7);
     rig.rounds(2);
     rig.freeze(1, true);
-    let bytes = frames(&[&[b"GET", &remote], &[b"T.LANE"], &[b"T.IDX", b"LIST"], &[b"T.CALM"]]);
+    let bytes =
+        frames(&[&[b"GET", &remote], &[b"T.LANE", b"x"], &[b"T.IDX", b"LIST"], &[b"T.CALM"]]);
     rig.send(0, 7, &bytes);
     rig.rounds(8);
     rig.reset(0, 7);
