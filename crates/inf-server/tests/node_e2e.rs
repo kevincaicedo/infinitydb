@@ -11215,15 +11215,16 @@ fn drop_wait_staged_images(dir: &std::path::Path) -> (usize, u64) {
 /// the walk stream `stream_bytes_per_sec` times the time since it opened,
 /// so the clocks step 1 ms per round trip until cell 0's staging image
 /// holds a section past its header, and stay put from there to the drop.
-/// A durable leg's steps stop below one slice's allowance: its first slice
-/// streams at least `pace`'s slice, so the pace holds the walk after it
-/// however long that slice's section takes to land, and its engagement
-/// (the walk held by its pace) reads no wall time. A tiered leg asserts no
-/// pace and steps on: its references seal past one slice's allowance. The default database holds nothing, so that section is the
+/// The default database holds nothing, so that section is the
 /// namespace's: a tiered namespace's address references, which its walk
 /// emits first, or a durable namespace's first post-images. Then the drop
 /// requests its swap, and the walk runs out on every cell with the pace
-/// lifted.
+/// lifted. A durable leg's steps stop below one slice's allowance: its
+/// first slice streams at least `pace`'s slice, so the pace holds the walk
+/// after it however long that slice's section takes to land, and its
+/// engagement (the walk held by its pace) reads no wall time. A tiered leg
+/// asserts no pace and steps on: its references seal past one slice's
+/// allowance.
 fn walk_across_the_drop(
     node: &Node,
     dir: &std::path::Path,
