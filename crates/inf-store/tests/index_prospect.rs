@@ -381,7 +381,8 @@ fn a_cells_own_request_runs_in_flight_and_ends_by_its_program() {
     let second = ks.idx_rebuild_begin(Some(first.id)).expect("the rotation goes on");
     assert_eq!(second.id, IDX_W, "past the refused request");
     ks.idx_rebuild_end(second, RebuildUnapplied::Spent);
-    assert_eq!(ks.idx_rebuild_request(DB0, IDX_W), Some(RebuildRequest::Stuck));
+    let stuck = Some(RebuildRequest::Stuck);
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_W), stuck, "a spent counter asks nothing more");
     let third = ks.idx_rebuild_begin(Some(second.id)).expect("the rotation wraps");
     assert_eq!(third.id, IDX_V, "wrapped to the asked one");
     ks.idx_rebuild_end(third, RebuildUnapplied::Spent);
