@@ -1415,13 +1415,26 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if cx.now < self.shared.idx_rebuild_due.get() {
             return;
         }
-        let Some(control) = self.shared.control.borrow().clone() else { return };
+        #[cfg(test)]
+        self.shared.idx_rebuild_probe.set({
+            let (passes, clones) = self.shared.idx_rebuild_probe.get();
+            (passes + 1, clones)
+        });
+        // The asked check reads before the clone: a pass with nothing asked
+        // writes no count the node's cells share (L1). The loop borrows the
+        // handle; only the task that outlives the pass holds a clone.
         if !self.shared.store.borrow().idx_rebuild_any_asked() {
             // The plant: a slot freed with nothing asked holds no later start.
             #[cfg(inf_canary_ddl_next_starts_late)]
             self.shared.idx_rebuild_late.set(0);
             return;
         }
+        let Some(control) = self.shared.control.borrow().clone() else { return };
+        #[cfg(test)]
+        self.shared.idx_rebuild_probe.set({
+            let (passes, clones) = self.shared.idx_rebuild_probe.get();
+            (passes, clones + 1)
+        });
         // The plants: a due start waits out the hold, a tick at a time; under
         // `rebuild_late` every start is held two ticks past its first.
         #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
@@ -1883,5 +1896,44 @@ fn record_cold_receipt(
 ) {
     match cold.record_completion(token, result, now_us) {
         inf_runtime::ColdReceipt::Recorded | inf_runtime::ColdReceipt::Foreign => {}
+    }
+}
+
+#[cfg(all(test, feature = "doc"))]
+mod tests {
+    //! Step (2)'s steady state (ADR-0233 D2): the loop borrows the node-shared
+    //! control handle, and only the task that outlives the pass clones it.
+
+    use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId, NsMode, NsSpec};
+
+    use crate::plane::wire_rig::Rig;
+
+    /// A copy declared on cell 0 of two, nothing asked: cell 1 holds none, so
+    /// it never reads `Ready` and no word reaches the writer. Past its delay at
+    /// every pass, step (2) reads the asked mask and returns before the clone,
+    /// so no pass writes the count every cell shares (L1). Red where the clone
+    /// precedes the check: every pass clones.
+    #[test]
+    fn a_pass_with_nothing_asked_clones_no_control_handle() {
+        let ns = NsId(21);
+        let spec = NsSpec {
+            id: ns,
+            name: b"lane".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: None,
+            tier: None,
+        };
+        let mut rig = Rig::with_control(2, &[spec]);
+        let program = inf_doc::path::compile(b"$.tag").expect("a path").as_bytes().to_vec();
+        let key_type = IndexKeyType::Utf8;
+        let (id, generation, state) = (IndexId(1), 1, IndexState::Declared);
+        let index = IndexSpec { id, generation, ns, name: b"i".to_vec(), program, key_type, state };
+        rig.cells[0].plane.shared.store.borrow_mut().idx_create(index).expect("a declaration");
+        rig.rounds(16);
+        let (passes, clones) = rig.cells[0].plane.shared.idx_rebuild_probe.get();
+        assert!(passes > 0, "VACUOUS: step (2) never passed its delay");
+        assert_eq!(clones, 0, "{passes} passes with nothing asked cloned the handle");
     }
 }
