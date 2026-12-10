@@ -776,7 +776,7 @@ impl PlaneObserver for SharedOracle {
         let mut oracle = self.0.borrow_mut();
         let Oracle { retained, violations, .. } = &mut *oracle;
         retained.on_retained(cell, step, batch, read);
-        for text in retained.violations.drain(..) {
+        for (_, text) in retained.violations.drain(..) {
             violations.push(text);
         }
     }

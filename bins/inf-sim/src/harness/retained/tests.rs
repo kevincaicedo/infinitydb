@@ -148,7 +148,7 @@ fn a_capture_of_a_key_booked_to_a_live_version_is_red() {
         port.on_retained(CellId(0), RetainedStep::Command, &first, &holding(1, 0));
         let again = [opened(2), captured(2, second, 7)];
         port.on_retained(CellId(0), RetainedStep::Command, &again, &holding(2, 0));
-        port.violations.iter().any(|v| v.contains("a retirement the log missed"))
+        port.violations.iter().any(|(_, v)| v.contains("a retirement the log missed"))
     };
     assert!(missed(200), "a second version of a booked key is red");
     assert!(!missed(100), "the booked version captured again is green");

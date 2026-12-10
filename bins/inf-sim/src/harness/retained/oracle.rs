@@ -372,6 +372,14 @@ impl Oracle {
         oracle
     }
 
+    /// The cell's retained cap and turn count as the harness set them:
+    /// between steps, with the account empty, which the engine's setters
+    /// assert, so no version is judged by two caps.
+    pub(crate) fn set_limits(&mut self, retained_cap: i64, releases_per_turn: i64) {
+        self.config.retained_cap = retained_cap;
+        self.config.releases_per_turn = releases_per_turn;
+    }
+
     /// The oracle's step number.
     pub(crate) fn tick(&self) -> i64 {
         self.tick

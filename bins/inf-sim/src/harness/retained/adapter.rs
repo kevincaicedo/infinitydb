@@ -20,7 +20,7 @@ use inf_store::{
     RetiredCause,
 };
 
-use super::oracle::{Atom, Config, Effect, Oracle, Seen, Sid, Vid};
+use super::oracle::{Atom, Config, Effect, Letter, Oracle, Seen, Sid, Vid};
 
 /// A byte count or a counter as the oracle's integer.
 fn int(value: u64) -> i64 {
@@ -64,7 +64,9 @@ pub(crate) struct Port {
     /// `Expiry` names a key due at or before its drain's `now`. No
     /// scenario sets `maxmemory`, so an `Eviction` is red.
     pub(crate) deadlines: BTreeMap<u64, u64>,
-    pub(crate) violations: Vec<String>,
+    /// Each violation with the property it breaks, so a reader keeps each
+    /// property's first apart from the rest.
+    pub(crate) violations: Vec<(Letter, String)>,
 }
 
 /// What a port step is, for the step-kind table.
@@ -217,6 +219,8 @@ impl Port {
         read: &RetainedRead,
     ) {
         let port = self.cells.entry(cell.0).or_insert_with(|| CellPort::new(read));
+        // A scenario may lower the cap or the turn between its phases.
+        port.oracle.set_limits(int(read.cap_bytes), i64::from(read.releases_per_turn));
         let now = int(read.stall_ms);
         let mut bad = Vec::new();
         check_causes(port, batch, read, &mut bad);
@@ -259,7 +263,8 @@ impl Port {
             port.oracle_violation(&text);
         }
         for (letter, tick, text) in &port.oracle.violations[port.reported..] {
-            self.violations.push(format!("cell {} step {tick}: {}: {text}", cell.0, letter.name()));
+            let text = format!("cell {} step {tick}: {}: {text}", cell.0, letter.name());
+            self.violations.push((*letter, text));
         }
         port.reported = port.oracle.violations.len();
     }
@@ -274,7 +279,8 @@ impl Port {
         port.oracle.drained(&seen);
         for (letter, tick, text) in &port.oracle.violations[port.reported..] {
             let name = letter.name();
-            self.violations.push(format!("cell {} drained at step {tick}: {name}: {text}", cell.0));
+            let text = format!("cell {} drained at step {tick}: {name}: {text}", cell.0);
+            self.violations.push((*letter, text));
         }
         port.reported = port.oracle.violations.len();
     }
@@ -346,11 +352,7 @@ fn walk(
 
 impl CellPort {
     fn oracle_violation(&mut self, text: &str) {
-        self.oracle.violations.push((
-            super::oracle::Letter::X,
-            self.oracle.tick(),
-            text.to_owned(),
-        ));
+        self.oracle.violations.push((Letter::X, self.oracle.tick(), text.to_owned()));
     }
 }
 
