@@ -210,10 +210,10 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # L + S 10,222 × 32 B: 329,728 B; owner records S 1,024 × 72 B: 75,776 B;
 # 4,036,608 B a cell, 15.398 MiB; the reply streams' tables, built whole
 # at each cell's boot (ADR-0229 D3, D4): the producer's S 1,024 stream
-# slots, one exact allocation of 320 B slots: 327,680 B; the consumer's
+# slots, one exact allocation of 344 B slots: 352,256 B; the consumer's
 # step routes, (N−1) × 16 credits: 48 leaves × 32 B and 47 branches × 20 B,
-# one 64-slot chunk each: 3,328 B; 331,008 B a cell, 1.263 MiB.
-# Σ 162.862 MiB, rounded up to 0.01 MiB.
+# one 64-slot chunk each: 3,328 B; 355,584 B a cell, 1.356 MiB.
+# Σ 162.956 MiB, rounded up to 0.01 MiB.
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
@@ -222,7 +222,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
-threshold = 162.87
+threshold = 162.96
 comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
