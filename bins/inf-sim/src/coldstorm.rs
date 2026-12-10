@@ -394,7 +394,10 @@ enum Plan {
     },
     /// Pool dry — backpressure; retry next poll round.
     Dry,
-    Corrupt(String),
+    /// A corruption the storm reports, with the clause of the planner line
+    /// that decided it: one GET's attempt stops at it, the storm does not,
+    /// so each planner's text keys its own clause (ADR-0234 D9).
+    Corrupt(Clause, String),
 }
 
 /// Plans one read attempt under a single short borrow: resolve, map the
@@ -411,7 +414,8 @@ fn plan_read(world: &Rc<RefCell<World>>, key: &[u8], hash: u64, exclude: &[Logic
             let Some((fd, file, frames, base)) =
                 world.find_file(addr.to_raw()).map(|f| (f.fd, f.file, f.frames, f.base))
             else {
-                return Plan::Corrupt(format!("cold addr {} maps to no file", addr.to_raw()));
+                let text = format!("cold addr {} maps to no file", addr.to_raw());
+                return Plan::Corrupt(Clause::here(), text);
             };
             let (first, _, skip) =
                 tier_frame_span(addr.to_raw() - base, TieredTable::RECORD_HEADER_LEN);
@@ -440,7 +444,7 @@ fn plan_chunk(world: &Rc<RefCell<World>>, addr: u64, done: usize, remaining: usi
     let Some((fd, file, frames, base)) =
         world.find_file(addr).map(|f| (f.fd, f.file, f.frames, f.base))
     else {
-        return Plan::Corrupt(format!("staging addr {addr} maps to no file"));
+        return Plan::Corrupt(Clause::here(), format!("staging addr {addr} maps to no file"));
     };
     let (first, _, skip) = tier_frame_span(addr - base + done as u64, remaining);
     assert_eq!(skip, 0, "continuation chunks start frame-aligned");
@@ -474,10 +478,12 @@ fn refused_plan(refused: inf_runtime::ColdRefused) -> Plan {
     match refused {
         inf_runtime::ColdRefused::QueueFull => Plan::Dry,
         inf_runtime::ColdRefused::Unrepresentable(read) => {
-            Plan::Corrupt(format!("enqueue refused an unrepresentable read: {read:?}"))
+            let text = format!("enqueue refused an unrepresentable read: {read:?}");
+            Plan::Corrupt(Clause::here(), text)
         }
         inf_runtime::ColdRefused::IdentityExhausted => {
-            Plan::Corrupt("enqueue refused a spent identity space from pair 0".into())
+            let text = "enqueue refused a spent identity space from pair 0".to_owned();
+            Plan::Corrupt(Clause::here(), text)
         }
     }
 }
@@ -532,8 +538,8 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                 YieldOnce::default().await;
                 continue;
             }
-            Plan::Corrupt(message) => {
-                world.borrow_mut().violation(Clause::here(), message);
+            Plan::Corrupt(clause, message) => {
+                world.borrow_mut().violation(clause, message);
                 break;
             }
         };
@@ -642,8 +648,8 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                             YieldOnce::default().await;
                             continue;
                         }
-                        Plan::Corrupt(message) => {
-                            world.borrow_mut().violation(Clause::here(), message);
+                        Plan::Corrupt(clause, message) => {
+                            world.borrow_mut().violation(clause, message);
                             break 'attempt;
                         }
                         Plan::Ram(_) => unreachable!("plan_chunk never resolves"),
