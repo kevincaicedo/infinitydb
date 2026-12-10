@@ -628,12 +628,18 @@ impl Run {
         self.cells[cell].plane.reply_retained_for_sim()
     }
 
-    /// Steps until the owner's account is empty: no hold, nothing charged.
+    /// Steps until the owner's account is empty (no hold, nothing charged)
+    /// and every held read's reply is judged: a phase's readers are judged
+    /// in it, so a red phase, which ends the run, has its replies read.
     fn settle(&mut self, what: &str) {
         let owner = self.owner;
         self.drive(what, None, |run| {
             let read = run.read(owner);
-            read.charge_bytes == 0 && read.holds_live == 0 && read.queued == 0 && read.held == 0
+            read.charge_bytes == 0
+                && read.holds_live == 0
+                && read.queued == 0
+                && read.held == 0
+                && run.clients.iter().all(|client| client.expect.is_none())
         });
     }
 
@@ -706,6 +712,8 @@ impl Run {
         for reader in readers {
             let Client { cell, fd, .. } = self.clients[*reader];
             self.cells[cell].net.borrow_mut().client_reset(fd);
+            // A reset reader's reply is never read: nothing to judge.
+            self.clients[*reader].expect = None;
         }
         let fds: Vec<RawFd> = readers.iter().map(|reader| self.clients[*reader].fd).collect();
         let closed = |run: &Run| fds.iter().all(|fd| run.cells[other].net.borrow().closed(*fd));
