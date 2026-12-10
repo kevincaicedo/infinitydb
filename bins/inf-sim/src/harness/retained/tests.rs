@@ -176,3 +176,27 @@ fn a_reap_inside_an_open_is_its_own_writer_step_and_the_open_resumes() {
     port.on_retained(CellId(0), RetainedStep::Command, &batch, &holding(1, 1));
     assert!(port.violations.is_empty(), "{:?}", port.violations);
 }
+
+/// A stream that ends at its last chunk is consumed: its `Last` step is
+/// the model's `pull` whose fourth word is true, its own end. Read as a
+/// `pull` with that word false, the end is a stream released for nothing.
+#[test]
+fn a_stream_ended_at_its_last_chunk_is_consumed() {
+    let mut port = Port::default();
+    let open = [opened(1), captured(1, 100, 7)];
+    port.on_retained(CellId(0), RetainedStep::Command, &open, &holding(1, 0));
+    port.on_retained(CellId(0), RetainedStep::Ask, &[asked(1)], &holding(1, 0));
+    let pulled = [RetainedEffect::Pulled { owner: owner(1) }];
+    port.on_retained(CellId(0), RetainedStep::Pull, &pulled, &holding(1, 0));
+    let last = [
+        RetainedEffect::Ended { owner: owner(1), capped: None },
+        RetainedEffect::Returned { owner: owner(1), version: at(100) },
+    ];
+    port.on_retained(CellId(0), RetainedStep::Last, &last, &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.engaged().get("consumed"), Some(&1), "{:?}", port.engaged());
+}
+
+fn asked(slot: u32) -> RetainedEffect {
+    RetainedEffect::Asked { owner: owner(slot) }
+}

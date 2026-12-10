@@ -478,19 +478,19 @@ fn boundary(
             let (kind, command) = match step {
                 RetainedStep::Ask => (Kind::Ask, vec![Atom::word("ask"), s, Atom::Int(now)]),
                 RetainedStep::Cancel => (Kind::Cancel, vec![Atom::word("cancel"), s]),
-                RetainedStep::Last => (
-                    Kind::Pull,
-                    vec![Atom::word("pull"), s, Atom::Int(now), Atom::Int(0), Atom::Int(1)],
-                ),
+                // The model's `pull` is (sid, now, last): its own end is the
+                // last chunk's step alone.
+                RetainedStep::Last => {
+                    (Kind::Pull, vec![Atom::word("pull"), s, Atom::Int(now), Atom::Int(1)])
+                }
                 RetainedStep::Pull
                 | RetainedStep::Command
                 | RetainedStep::ExpirySlice
                 | RetainedStep::EvictionSlice
                 | RetainedStep::ReleaseTurn
-                | RetainedStep::Iteration => (
-                    Kind::Pull,
-                    vec![Atom::word("pull"), s, Atom::Int(now), Atom::Int(0), Atom::Int(0)],
-                ),
+                | RetainedStep::Iteration => {
+                    (Kind::Pull, vec![Atom::word("pull"), s, Atom::Int(now), Atom::Int(0)])
+                }
             };
             Some((kind, Some(command), sid))
         }
