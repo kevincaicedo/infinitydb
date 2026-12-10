@@ -314,6 +314,18 @@ impl CellIndexes {
 
     #[inline]
     pub(crate) fn truncate_all(&mut self, _issuer: &mut crate::instance::InstanceIssuer) {}
+
+    /// No index, so no rebuild is asked.
+    #[inline]
+    pub(crate) fn rebuild_any_asked(&self) -> bool {
+        false
+    }
+
+    /// No index, so no request is stuck or waiting.
+    #[inline]
+    pub(crate) fn rebuild_gauges(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 #[cfg(all(test, feature = "doc"))]

@@ -443,6 +443,7 @@ impl Keyspace {
     /// Step (2) (ADR-0216 D6), its slot's permit and unit granted: the first
     /// asked request in ascending index id after `after`, wrapping, moves
     /// `InFlight` and is counted an attempt. `None` where none is asked.
+    #[cfg(feature = "doc")]
     pub fn idx_rebuild_begin(&mut self, after: Option<IndexId>) -> Option<crate::RebuildStart> {
         let mut pick: Option<(IndexId, bool, NsId)> = None;
         for spec in self.indexes.iter() {
@@ -464,6 +465,7 @@ impl Keyspace {
 
     /// The cell's own program's recheck, under the ticket and at the send
     /// (ADR-0216 D6): its request still reads `InFlight` at its generation.
+    #[cfg(feature = "doc")]
     #[must_use]
     pub fn idx_rebuild_recheck(
         &self,
@@ -486,6 +488,7 @@ impl Keyspace {
     /// `Refused` asks again, `Spent` sticks, each only where the request
     /// reads `InFlight` at the started generation; otherwise it is counted
     /// overtaken. An `Applied` end writes nothing: the apply cleared it.
+    #[cfg(feature = "doc")]
     pub fn idx_rebuild_end(&mut self, start: crate::RebuildStart, end: crate::RebuildUnapplied) {
         if let Some(store) = self.existing_store_mut(start.ns) {
             store.idx.rebuild_end(start.id, start.generation, end);
