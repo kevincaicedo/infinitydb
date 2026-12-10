@@ -33,7 +33,7 @@ pub struct IndexBinding {
     pub generation: u64,
 }
 
-/// Why a leg read nothing (DRR M4.5-S11-page §1.4). Each is a refusal of
+/// Why a leg read nothing (ADR-0215 D5). Each is a refusal of
 /// the statement; the server renders the reply from the variant.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IndexReadRefusal {

@@ -2,7 +2,7 @@
     clippy::disallowed_types,
     reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
 )]
-//! A read of an index (ADR-0215 D5; DRR M4.5-S11-page §1.2, §1.4): the
+//! A read of an index (ADR-0215 D5): the
 //! gate `Keyspace::with_index` and the resolver.
 //!
 //! Collisions are real: 48-byte keys under the collision prefix hash their

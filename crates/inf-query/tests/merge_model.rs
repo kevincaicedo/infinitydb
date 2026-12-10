@@ -1,5 +1,5 @@
-//! The coordinator's merge against a naive model (ADR-0141 D4; DRR
-//! M4.5-S11-page §1.3, I4, I6, I7): legs over simulated cells, driven page
+//! The coordinator's merge against a naive model (ADR-0141 D4): legs over
+//! simulated cells, driven page
 //! by page through every step the merge asks for, must concatenate to the
 //! sorted matches, each once, with `W` strictly advancing.
 //!
