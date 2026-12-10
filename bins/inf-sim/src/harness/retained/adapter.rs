@@ -52,8 +52,9 @@ struct CellPort {
     /// Versions whose epoch ended, kept in the books until no stream
     /// names them; then forgotten, so the books hold what still exists.
     ended: BTreeSet<Vid>,
-    /// The pairs a document's shell engaged: its record, retired beside its
-    /// body, is no retirement of the body's cause the engagement set reads.
+    /// The pairs a document's shell engaged: its record, retired or
+    /// rewritten beside its body, is no retirement or edit of the body's
+    /// cause the engagement set reads.
     shells: BTreeMap<String, i64>,
     next: i64,
     reported: usize,
@@ -379,14 +380,12 @@ fn walk(
     ledger: &BTreeMap<u64, Option<Cause>>,
     (bad, ledger_miss): (&mut Vec<String>, &mut bool),
 ) -> Option<Open> {
-    // The keys whose document body this batch retires: a record retired
-    // beside one is that document's shell.
+    // The keys whose document body this batch retires or rewrites: a record
+    // retired or rewritten beside one is that document's shell.
     let bodies: BTreeSet<u64> = batch
         .iter()
-        .filter_map(|effect| {
-            let RetainedEffect::Retired { version, key_hash, .. } = effect else { return None };
-            (version.arena == ArenaKind::Doc).then_some(*key_hash)
-        })
+        .filter_map(written)
+        .filter_map(|(version, key_hash)| (version.arena == ArenaKind::Doc).then_some(key_hash))
         .collect();
     let mut open: Option<Open> = None;
     let mut cut: Option<Cut> = None;
@@ -652,6 +651,30 @@ fn is_reap(effect: &RetainedEffect) -> bool {
     )
 }
 
+/// A store write's version and its key: a `Retired` or an `Edited`.
+fn written(effect: &RetainedEffect) -> Option<(EffectKey, u64)> {
+    match *effect {
+        RetainedEffect::Retired { version, key_hash, .. }
+        | RetainedEffect::Edited { version, key_hash, .. } => Some((version, key_hash)),
+        RetainedEffect::Freed { .. }
+        | RetainedEffect::StoreDropped { .. }
+        | RetainedEffect::Opened { .. }
+        | RetainedEffect::Refused { .. }
+        | RetainedEffect::Captured { .. }
+        | RetainedEffect::OwnCharged { .. }
+        | RetainedEffect::Returned { .. }
+        | RetainedEffect::Revoked { .. }
+        | RetainedEffect::Ended { .. }
+        | RetainedEffect::Asked { .. }
+        | RetainedEffect::Pulled { .. } => None,
+    }
+}
+
+/// A document's record beside its body's effect in the batch: its shell.
+fn is_shell(version: EffectKey, key_hash: u64, bodies: &BTreeSet<u64>) -> bool {
+    version.arena == ArenaKind::Record && bodies.contains(&key_hash)
+}
+
 fn written_store(effect: &RetainedEffect) -> Option<Atom> {
     match effect {
         RetainedEffect::Retired { version, .. } | RetainedEffect::Edited { version, .. } => {
@@ -756,7 +779,7 @@ fn translate(
     match *effect {
         RetainedEffect::Retired { version, bytes, held, cause, key_hash } => {
             let cause = cause_word(cause, ledger.get(&key_hash).copied(), ledger_miss);
-            if version.arena == ArenaKind::Record && bodies.contains(&key_hash) {
+            if is_shell(version, key_hash, bodies) {
                 port.shell(key_hash, held, cause, bad);
             }
             let effects = retired(port, version, bytes, held, cause);
@@ -767,7 +790,12 @@ fn translate(
             effects
         }
         RetainedEffect::Freed { body, at } => freed(port, body, at),
-        RetainedEffect::Edited { version, bytes } => {
+        RetainedEffect::Edited { version, bytes, key_hash } => {
+            // An edit goes through the table's `Unheld`: the oracle judges
+            // whether the books name it.
+            if is_shell(version, key_hash, bodies) {
+                port.shell(key_hash, false, Cause::Edit.word(), bad);
+            }
             let vid = port.version(version, bytes);
             vec![Effect::Edit { vid, size: int(bytes) }]
         }
@@ -835,9 +863,9 @@ impl CellPort {
         self.links.insert(link, vid);
     }
 
-    /// A document's shell, its record retired beside its body: judged as a
-    /// version, counted out of the pairs; held, it is red, as no hold
-    /// names a record whose body is apart.
+    /// A document's shell, its record retired or rewritten beside its body:
+    /// judged as a version, counted out of the pairs; held, it is red, as no
+    /// hold names a record whose body is apart.
     fn shell(&mut self, key_hash: u64, held: bool, cause: &str, bad: &mut Vec<String>) {
         if held {
             bad.push(format!("the shell of key {key_hash:#x} retired held: no hold names it"));

@@ -272,3 +272,33 @@ fn a_freed_version_leaves_the_books_once_no_stream_names_it() {
     assert!(port.violations.is_empty(), "{:?}", port.violations);
     assert_eq!(port.books(), 0, "three versions freed, none left in the books");
 }
+
+fn edited(version: EffectKey, key_hash: u64) -> RetainedEffect {
+    RetainedEffect::Edited { version, bytes: 10, key_hash }
+}
+
+/// A document's record rewritten in place beside its body's retirement or
+/// rewrite is its shell too (a tape overwritten to an inline value; a tape
+/// rewritten in place, record and blob): judged as a version, it engages
+/// no `[unheld,edit]`. A record edited alone is an
+/// inline document's body, and engages it. Red when the rule takes only a
+/// `Retired` shell.
+#[test]
+fn a_documents_shell_rewritten_beside_its_body_engages_no_edit_pair() {
+    let mut port = Port::default();
+    port.ledger.insert(7, Some(Cause::Overwrite));
+    let mut batch = vec![edited(at(100), 7)];
+    batch.extend(retired(body(200), RetiredCause::Step, 7));
+    port.on_retained(CellId(0), RetainedStep::Command, &batch, &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.engaged().get("[unheld,edit]"), None, "{:?}", port.engaged());
+    assert_eq!(port.engaged().get("[unheld,overwrite]"), Some(&1), "{:?}", port.engaged());
+    // Both rewritten in place: the body's edit alone engages the pair.
+    let both = [edited(at(300), 8), edited(body(400), 8)];
+    port.on_retained(CellId(0), RetainedStep::Command, &both, &holding(0, 0));
+    assert_eq!(port.engaged().get("[unheld,edit]"), Some(&1), "{:?}", port.engaged());
+    // An inline document's record is its body: no shell.
+    port.on_retained(CellId(0), RetainedStep::Command, &[edited(at(500), 9)], &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.engaged().get("[unheld,edit]"), Some(&2), "{:?}", port.engaged());
+}

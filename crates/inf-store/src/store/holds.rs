@@ -1854,17 +1854,19 @@ impl CellLend<'_> {
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
 
-    /// An in-place rewrite through `unheld` committed, its body now
-    /// `bytes()` long: the act's one `Edited` (I35), whatever lane wrote.
-    /// `bytes` is read only when the log is armed.
+    /// An in-place rewrite through `unheld` of `key`'s record or body
+    /// committed, its body now `bytes()` long: the act's one `Edited` (I35),
+    /// whatever lane wrote. The key is a parameter so no lane logs an edit
+    /// the port cannot pair with its document's other version. `bytes` is
+    /// read only when the log is armed.
     #[cfg_attr(
         not(feature = "test-support"),
-        expect(unused_variables, reason = "the bytes are the log's alone")
+        expect(unused_variables, reason = "the key and the bytes are the log's alone")
     )]
-    pub(crate) fn edited(&mut self, unheld: &Unheld, bytes: impl FnOnce() -> u64) {
+    pub(crate) fn edited(&mut self, unheld: &Unheld, key: LogKey, bytes: impl FnOnce() -> u64) {
         retained!(
             self.holds,
-            RetainedEffect::Edited { version: unheld.key.into(), bytes: bytes() }
+            RetainedEffect::Edited { version: unheld.key.into(), bytes: bytes(), key_hash: key.0 }
         );
         unheld.restored();
     }
@@ -2377,15 +2379,15 @@ impl<'a> StoreMut<'a> {
         Some(OpenBody { body, log_key: self.log_key(key) })
     }
 
-    /// The key the open's `Captured` books its version to (ADR-0229 A2),
-    /// hashed only when the log is armed.
+    /// The key an open's `Captured` or an in-place rewrite's `Edited` books
+    /// its version to (ADR-0229 A2), hashed only when the log is armed.
     #[cfg(feature = "test-support")]
-    fn log_key(&mut self, key: &[u8]) -> LogKey {
+    pub(crate) fn log_key(&mut self, key: &[u8]) -> LogKey {
         LogKey(if self.lend.retained_log().armed() { self.hash_key(key) } else { 0 })
     }
 
     #[cfg(not(feature = "test-support"))]
-    fn log_key(&mut self, _: &[u8]) -> LogKey {
+    pub(crate) fn log_key(&mut self, _: &[u8]) -> LogKey {
         LogKey
     }
 
