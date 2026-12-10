@@ -4,8 +4,11 @@
 //! unchanged by it. A flood is the client's own input; the two `Reserve`
 //! classes are their fault points (`idx_reserve_refuse`, `idx_heap_full`);
 //! `NoBracket` and the lost bracket whose window the last two meet are the
-//! plane's planted defects ([`BracketPlant`]); the walking window is the
-//! rebuild's apply on cell 0 ([`ServerPlane::idx_rebuild`]), and its walk's
+//! plane's planted defects ([`BracketPlant`]); the stopped window is the lost
+//! bracket's request stuck, the node's generation counter at its last value
+//! when cell 0's own program asks it for one (ADR-0216 D6); the walking
+//! window is the rebuild's apply on cell 0 ([`ServerPlane::idx_rebuild`]),
+//! which clears the stuck request, and its walk's
 //! end reopens the index. Every row asserts its own engagement, and `INFO`'s
 //! counters on cell 0 move by the leg's refusals.
 //!
@@ -14,7 +17,7 @@
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 use inf_server::BracketPlant;
-use inf_store::IdxCounters;
+use inf_store::{IdxCounters, RebuildRequest};
 
 use super::{
     BackfillReport, BackfillScenario, CellId, MiniClient, Node, Rc, SimDisk, SlotRouter,
@@ -283,13 +286,23 @@ fn reserve_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
 }
 
 /// `NoBracket` by a write the plane runs unbracketed; then a bracket whose
-/// token the plane loses, and the stopped window its guard's exit opens.
+/// token the plane loses on the `Ready` index, and the stopped window: the
+/// node's generation counter at its last value, cell 0's own program for the
+/// rebuild the loss asks ends spent, and its request stuck (ADR-0216 D6).
 fn bracket_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) {
     let document = br#"{"t":["bracket"]}"#;
     let unbracketed =
         |node: &mut Node| node.plane_mut(0).plant_index_bracket(BracketPlant::Unbracketed);
     let taken = |node: &Node, _: &IdxCounters| plant_taken(node);
     wire.refused(node, report, ("no-bracket", BRACKET), document, unbracketed, taken);
+    let spent = inf_store::limits::INDEX_GENERATIONS_EXHAUSTED;
+    let counter = node.control.set_index_generation_counter(spent);
+    lost_and_stuck(wire, node, report);
+    node.control.set_index_generation_counter(counter);
+}
+
+/// The lost bracket, then the stopped window once cell 0's request is stuck.
+fn lost_and_stuck(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) {
     let lost_before = node.plane(0).keyspace().idx_counters_total().bracket_lost;
     node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
     let key = wire.key("lost", 0);
@@ -304,6 +317,21 @@ fn bracket_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     }
     if lost != 1 {
         report.violations.push(format!("admit wire leg VACUOUS lost-bracket: {lost} lost, not 1"));
+    }
+    let request = |node: &Node| {
+        node.plane(0).keyspace().idx_rebuild_request(inf_store::NsId(0), TRIM_INDEX)
+    };
+    let attempts = node.plane(0).keyspace().idx_counters_total().rebuild_attempts;
+    for _ in 0..STEPS_MAX {
+        if request(node) == Some(RebuildRequest::Stuck) || step(wire, node, report).is_none() {
+            break;
+        }
+    }
+    let started = node.plane(0).keyspace().idx_counters_total().rebuild_attempts - attempts;
+    if request(node) != Some(RebuildRequest::Stuck) || started > 1 {
+        let what = format!("{:?} after {started} programs", request(node));
+        let line = format!("admit wire leg VACUOUS: the stopped window's request reads {what}");
+        return report.violations.push(line);
     }
     let document = br#"{"t":["stopped"]}"#;
     wire.refused(node, report, ("stopped-window", LIMIT), document, |_| {}, stopped_engaged);
