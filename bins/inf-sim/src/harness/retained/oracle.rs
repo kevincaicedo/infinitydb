@@ -840,7 +840,8 @@ impl Oracle {
         }
         if let Some(sid) = self.visit_end_due.filter(|s| self.streams.contains_key(s)) {
             let text = format!(
-                "the visit of stream {sid} did not fit after Queued and stalled versions, and its stream goes on"
+                "the visit of stream {sid} did not fit after Queued and stalled versions, \
+                 and its stream goes on"
             );
             self.fail(Letter::P, text);
         }
@@ -1238,7 +1239,8 @@ impl Oracle {
             "snapshot_open" => {
                 if self.reserve < self.config.reserve {
                     let text = format!(
-                        "write row {sid}'s snapshot refused with the reserve not full: a write refused at L"
+                        "write row {sid}'s snapshot refused with the reserve not full: \
+                         a write refused at L"
                     );
                     self.fail(Letter::L, text);
                 }
@@ -1268,7 +1270,8 @@ impl Oracle {
         let letter = if own_over > 0 && over <= 0 { Letter::P } else { Letter::L };
         if self.admitted || self.step_returns > 0 || self.step_dooms > 0 {
             let text = format!(
-                "the read of stream {sid} was refused after it took {} stream's holds and returned {}",
+                "the read of stream {sid} was refused after it took {} stream's holds and \
+                 returned {}",
                 i64::from(self.admitted),
                 self.step_returns
             );
@@ -1288,7 +1291,8 @@ impl Oracle {
         let by_retained = own_over > 0 && own_room < own_over;
         if !by_reference && !by_retained {
             let text = format!(
-                "the read of stream {sid} was refused: {over} over the reference cap with {room} held by stalled streams, \
+                "the read of stream {sid} was refused: {over} over the reference cap with \
+                 {room} held by stalled streams, \
                  {own_over} over the retained cap with {own_room} Queued or stalled"
             );
             self.fail(letter, text);
@@ -1343,7 +1347,8 @@ impl Oracle {
         else {
             let letter = if self.visit_end_due == Some(sid) { Letter::P } else { Letter::R };
             let text = format!(
-                "stream {sid} grew a copy that is lost, not its own, or due to be dropped or to end its stream"
+                "stream {sid} grew a copy that is lost, not its own, or due to be dropped or \
+                 to end its stream"
             );
             self.fail(letter, text);
             return;
@@ -1436,7 +1441,8 @@ impl Oracle {
         if !self.stalled(sid) {
             let since = self.now - self.streams[&sid].last_pull;
             let text = format!(
-                "a hold of stream {sid} returned by the reference cap, {since} ticks after its last pull"
+                "a hold of stream {sid} returned by the reference cap, {since} ticks after \
+                 its last pull"
             );
             self.fail(Letter::L, text);
         }

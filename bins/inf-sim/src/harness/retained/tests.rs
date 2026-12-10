@@ -79,7 +79,10 @@ fn retained_port_replays_the_model() {
 /// The reader is total: a bad line is a typed error naming it.
 #[test]
 fn retained_trace_reader_refuses_a_bad_line() {
-    let good = "trace 1 seed 0 config floor plant - steps 1\nstep 1 maintain\nresult -\ncounts 0 0 0 0 0\nqueue\ndrained\nverdict green\n";
+    let good = concat!(
+        "trace 1 seed 0 config floor plant - steps 1\nstep 1 maintain\nresult -\n",
+        "counts 0 0 0 0 0\nqueue\ndrained\nverdict green\n",
+    );
     assert!(Trace::read(good).is_ok());
     for (bad, line) in [
         (good.replace("trace 1", "trace 2"), 1),
