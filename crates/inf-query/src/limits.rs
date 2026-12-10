@@ -24,6 +24,10 @@ pub const QL_PREDICATE_FUEL: u64 = 1 << 20;
 /// the page carries a cursor. The value is `.SCAN`'s work bound per leg
 /// (ADR-0142 D7, `QL_SCAN_WORK_MAX`), so both legs of a cell cost alike.
 pub const QL_SCAN_QUOTA: u32 = 2_048;
+// A page resumed `Within` its frontier's entry re-reads that entry, so it
+// needs one more to consume one: a quota of 1 would end every such page
+// `Budget` with no position.
+const _: () = assert!(QL_SCAN_QUOTA >= 2, "a resumed page reads its entry and one more");
 
 /// Bytes of an `INF.QL` cursor token before base64 (ADR-0142 D4, D7, A2.3)
 /// at its longest, a count drain's: the 24-byte header, `index_id` 4,
