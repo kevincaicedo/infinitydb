@@ -571,31 +571,7 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
         run.model.next_id = catalog.index.next_id;
         run.model.next_generation = catalog.index.next_generation;
     }
-    // A CREATE settles Ready on every cell.
-    let reply = run.call(&mut node, &mut c0, &create_argv(b"first", b"dd", PATH));
-    run.expect_reply("create", &reply, b"+OK\r\n");
-    run.model.create(b"first", ns);
-    quiet(run, &mut node, "create");
-    run.report.rows.push("create");
-    if run.red() {
-        return;
-    }
-    // A peer's validate leg refuses: the release fan, nothing moved.
-    fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(2));
-    let reply = run.call(&mut node, &mut c0, &create_argv(b"tag", b"dd", PATH));
-    fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
-    run.expect_reply("refused-create", &reply, RESERVE);
-    quiet(run, &mut node, "refused-create");
-    run.report.rows.push("refused-create");
-    if run.red() {
-        return;
-    }
-    // A REBUILD moves one generation.
-    let reply = run.call(&mut node, &mut c0, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
-    run.expect_reply("rebuild", &reply, b"+OK\r\n");
-    run.model.rebuild(b"first");
-    quiet(run, &mut node, "rebuild");
-    run.report.rows.push("rebuild");
+    operator_rows(run, &mut node, &mut c0, ns);
     if run.red() {
         return;
     }
@@ -641,6 +617,37 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
         return;
     }
     restart_cut(run, node, ns);
+}
+
+/// The operator's first rows, on cell 0: a `CREATE` settles `Ready` on
+/// every cell; a second, refused by a peer's validate leg, moves nothing; a
+/// `REBUILD` moves one generation.
+fn operator_rows(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient, ns: NsId) {
+    // A CREATE settles Ready on every cell.
+    let reply = run.call(node, c0, &create_argv(b"first", b"dd", PATH));
+    run.expect_reply("create", &reply, b"+OK\r\n");
+    run.model.create(b"first", ns);
+    quiet(run, node, "create");
+    run.report.rows.push("create");
+    if run.red() {
+        return;
+    }
+    // A peer's validate leg refuses: the release fan, nothing moved.
+    fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(2));
+    let reply = run.call(node, c0, &create_argv(b"tag", b"dd", PATH));
+    fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
+    run.expect_reply("refused-create", &reply, RESERVE);
+    quiet(run, node, "refused-create");
+    run.report.rows.push("refused-create");
+    if run.red() {
+        return;
+    }
+    // A REBUILD moves one generation.
+    let reply = run.call(node, c0, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
+    run.expect_reply("rebuild", &reply, b"+OK\r\n");
+    run.model.rebuild(b"first");
+    quiet(run, node, "rebuild");
+    run.report.rows.push("rebuild");
 }
 
 /// A lost bracket on cell 1's `Ready` copy: closed there, its rebuild asked,
