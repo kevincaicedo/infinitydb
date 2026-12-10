@@ -1216,14 +1216,37 @@ impl CellHolds {
         } else if holds == 0 {
             table.vacate(at);
         } else if cfg!(inf_canary_reply_eager_revoke) {
-            // The plant: a revocation that returns its holders' holds in
-            // the writer's step.
-            returned = holds;
-            table.vacate(at);
+            // The plant: a revocation that visits its holders and returns
+            // their holds in the writer's step.
+            returned = self.return_holders(at);
         }
         self.retained_charge_bytes -= charge;
         self.holds_live -= returned;
         (key, body, returned)
+    }
+
+    /// The `eager_revoke` plant's visit: each owner on the stale order whose
+    /// list names `at` is marked `Revoked` and returns every hold through
+    /// the one return path, `Returned` logged, as a reference cap's victim
+    /// does; the holds settled. The revoked entry leaves with its last hold.
+    fn return_holders(&mut self, at: EntryId) -> u32 {
+        let mut settled = 0;
+        let mut here = table_mut(&mut self.table).order.head();
+        while let Some(owner_at) = here {
+            let table = table_mut(&mut self.table);
+            here = table.order.next(owner_at);
+            if !table.lists_entry(owner_at, at) {
+                continue;
+            }
+            table.order.set_mark(owner_at, OwnerMark::Revoked);
+            let owner = StaleOrder::handle(owner_at);
+            #[cfg(feature = "test-support")]
+            self.push_returns(&owner);
+            let table = table_mut(&mut self.table);
+            self.references -= table.order.references_at(owner_at);
+            settled += table.return_holds(&owner);
+        }
+        settled
     }
 
     /// Whether a live, Held or Queued entry is of `store`'s instance: the
@@ -1471,6 +1494,19 @@ impl HoldTable {
             EntryState::Live => it.fresh_ms = now_ms,
             EntryState::Queued | EntryState::Gone => {}
         }
+    }
+
+    /// Whether a hold on the record at `owner`'s list names `named`.
+    fn lists_entry(&self, owner: OwnerId, named: EntryId) -> bool {
+        let mut at = self.order.hold_list_at(owner).head;
+        while let Some(here) = at {
+            let record = hold_record(&self.records, here);
+            if record.entry == named {
+                return true;
+            }
+            at = record.next;
+        }
+        false
     }
 
     /// Calls `visit` on each entry the record at `owner` names: its holds'
