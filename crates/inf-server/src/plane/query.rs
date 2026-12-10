@@ -35,10 +35,14 @@ use inf_query::partiql::{CatalogView, QlError, compile};
 use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
 use inf_wire::{Domain, Refusal};
 
+use self::query_leg::{ERR_LEG_INTERNAL, run_here};
 use super::ns_ddl::{SendRefused, send_query_leg};
-use super::query_leg::{ERR_LEG_INTERNAL, run_here};
 use super::*;
 use crate::limits::{QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS, QL_REFILL_ROUNDS_MAX};
+
+// A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
+#[path = "query_leg.rs"]
+pub(super) mod query_leg;
 
 const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";

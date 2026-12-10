@@ -241,7 +241,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // A leg of an `INF.QL` page (ADR-0141 D3, D4).
         #[cfg(feature = "query")]
         Op::QueryOp { token, leg } => {
-            super::query_leg::handle_leg(shared, from, token, leg, scratch, staged);
+            super::query::query_leg::handle_leg(shared, from, token, leg, scratch, staged);
         }
         // A build without the query surface reads no leg.
         #[cfg(not(feature = "query"))]

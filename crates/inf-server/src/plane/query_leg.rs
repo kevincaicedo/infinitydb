@@ -37,7 +37,7 @@ use crate::limits::{QL_LEG_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
 /// bytes and the freeze frames a tree-form match borrows. Its capacity is
 /// at most one chunk, `QL_LEG_HEADER_BYTES_MAX` + `QL_LEG_BYTES_MAX`.
 #[derive(Default)]
-pub(super) struct LegFrame {
+pub(in crate::plane) struct LegFrame {
     bytes: Vec<u8>,
     freeze: FreezeScratch,
 }
@@ -85,7 +85,7 @@ impl LegSink for FrameSink<'_> {
 }
 
 /// Answers a peer's `QueryOp` leg into `scratch`, staged for its `Reply`.
-pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     from: CellId,
     token: FabricToken,

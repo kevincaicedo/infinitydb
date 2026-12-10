@@ -91,8 +91,6 @@ mod publish;
 mod pumps;
 #[cfg(feature = "query")]
 mod query;
-#[cfg(feature = "query")]
-mod query_leg;
 // The subscribe family's canaries that are another order of its steps.
 #[cfg(any(
     inf_canary_push_confirm_before_ack,
@@ -637,7 +635,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The one frame an `INF.QL` leg on this cell writes its reply into,
     /// reused leg after leg: at most one chunk retained.
     #[cfg(feature = "query")]
-    query_leg_frame: RefCell<query_leg::LegFrame>,
+    query_leg_frame: RefCell<query::query_leg::LegFrame>,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
     /// not spread a listener group, the accepting cell rotates accepted
     /// sockets across the node. `handoff_next` is this cell's own cursor;
@@ -1398,7 +1396,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(feature = "doc")]
                 producer,
                 #[cfg(feature = "query")]
-                query_leg_frame: RefCell::new(query_leg::LegFrame::default()),
+                query_leg_frame: RefCell::new(query::query_leg::LegFrame::default()),
                 accept_handoff: Cell::new(false),
                 handoff_next: Cell::new(0),
                 adopted: RefCell::new(Vec::new()),
