@@ -287,6 +287,17 @@ ignores its unaddressable suffix.
   driver tier, and is written + `sync_data`ed inline on the synchronous
   tier. `zero_fill_bytes` counts zeros only; `recycle_sentinels` counts
   sentinels (INFO `recycle_sentinels`).
+
+  > **Accepted 2026-12-10, implementation open — ADR-0235:** when N1.1's
+  > open and its first `segment` edit land, a next segment's first frame no
+  > longer rides beside its directory barrier. The directory entry is made
+  > durable first; then the root's `segment` edit that names the segment is
+  > sent and made durable; only then is a frame written into it. A rotation
+  > that finds the next segment not yet named waits and writes nothing. At
+  > an open a segment the root names is never removed as trailing,
+  > frame-free or not; a file it does not name still is. The pool, the take,
+  > the sentinel and the reader's rule are unchanged (ADR-0235 D5 to D7).
+
 - **The pool wait (ADR-0090 D9 / A8):** `SegmentConfig::prealloc =
   PreallocPolicy::{Immediate, WaitForPool { bound: Quarter | Eighth }}`
   (`infinityd --recycle-wait off|quarter|eighth`, default `quarter`).
@@ -309,6 +320,12 @@ ignores its unaddressable suffix.
   `segment_prealloc_wait.rs`, the `m2-recycle` oracles): every wait ends
   exactly once; a waiting policy never strands a rotation
   (`inline_preallocs = 0`); a wait nothing can feed is never started.
+
+  > **Accepted 2026-12-10, implementation open — ADR-0235:** a preallocated
+  > next segment also tracks its name: entry owed, entry durable, edit in
+  > flight, named. Rotation requires named; the zero-fill's state is
+  > unchanged (ADR-0235 D7).
+
 - ENOSPC discipline: prealloc failure raises `space_exhausted()` *before*
   writes need the space (the S08 admission hook); on `MemFs` an append that
   outruns it gets typed `LogError::NoSpace`; on the shipped backend a WAL
@@ -807,6 +824,15 @@ discipline:
   the boot-storm DST scenario (`inf-sim --scenario boot-storm`) counts
   blocking `sync_dir` calls on the ready path and fails on any, and
   `inf-bench boot-storm` is the device-tier spawn-storm regression.
+
+  > **Accepted 2026-12-10, implementation open — ADR-0235:** the ledger's
+  > done prefix is no longer what orders a file's bytes behind its directory
+  > entry. At a birth the boot directories and the root's own entry are
+  > durable before the first edit is sent. A cell is ready only once what
+  > its open read is durable. It writes its first tail byte, and
+  > acknowledges its first write of any durability class, only after its
+  > `counted` edit is durable (ADR-0235 D1, D2).
+
 - **Recovery machine**: `Recovery::deferred_boot_sync()` (loop-resident
   boots), `take_boot_barrier_dirs()`, `phase_code()`; the RecoveryBoard
   slot gains a `phase` published **before** each step plus assembly
