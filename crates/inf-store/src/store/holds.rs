@@ -1735,6 +1735,8 @@ impl CellLend<'_> {
             }
             Answer::Held(mark) => {
                 let bytes = own.docs.retain(payload);
+                // The plant (I35): the held payload's act left out of the log.
+                #[cfg(not(inf_canary_reply_effect_log_drops))]
                 retained!(
                     self.holds,
                     RetainedEffect::Retired {

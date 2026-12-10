@@ -2333,6 +2333,18 @@ ordered_rows=(
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
+  # ADR-0229 A2 (DRR REPLY-BYTES-oracle §6): the retained account's port fed by the armed
+  # effect log in m45-reply-retained, each plant red on its property there. K39: one DEL of six
+  # held 256 KiB documents over a 1 MiB cap; planted, the high water passes the cap and one charge.
+  "inf_canary_reply_del_cap_once m45-reply-retained retained.bound"
+  # I35: the held payload's Retired left out of the log; the store's charge above the port's.
+  "inf_canary_reply_effect_log_drops m45-reply-retained retained.counters"
+  # I36: a serve's drains skipped; its Pulled lands in another step's batch, the step-kind table.
+  "inf_canary_reply_step_merged m45-reply-retained retained.counters"
+  # I36: step_arm's drain removed; its Asked lands in the serve's or a command's batch.
+  "inf_canary_reply_ask_merged m45-reply-retained retained.counters"
+  # I36: the release turn's drain removed; its frees reach the iteration's drain.
+  "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
   # No byte of a streamed frame enters `out` at its open: the bulk header leads the first chunk,
   # so a stream lost before it answers one whole error (ADR-0229 D4). Planted, the header is
   # written at the open, and a lost stream's client reads a header and then the refusal.

@@ -139,7 +139,13 @@ impl<O: PlaneObserver> Observed<O> {
         now: Nanos,
         event: StreamEvent<'_>,
     ) {
-        self.drain(keyspace, step, cell, now, false);
+        // The plant (I36): a serve's drains skipped, its `Pulled` merged
+        // into the next step's batch.
+        let merged = cfg!(inf_canary_reply_step_merged)
+            && matches!(step, RetainedStep::Pull | RetainedStep::Last);
+        if !merged {
+            self.drain(keyspace, step, cell, now, false);
+        }
         self.observer.borrow_mut().on_stream(cell, event);
     }
 

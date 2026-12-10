@@ -1861,5 +1861,8 @@ fn release_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if released.versions_freed > 0 {
         cx.charge(GroupClass::Maintenance, released.versions_freed);
     }
-    drain_step(shared, RetainedStep::ReleaseTurn, cx.now, queued);
+    // The plant (I36): the turn's frees reach the iteration's drain.
+    if !cfg!(inf_canary_reply_turn_merged) {
+        drain_step(shared, RetainedStep::ReleaseTurn, cx.now, queued);
+    }
 }

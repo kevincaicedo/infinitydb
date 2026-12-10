@@ -513,7 +513,8 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     debug_assert!(out.answers.len() < out.answers.capacity(), "one answer a drained frame");
     out.answers.push(StepAnswer { to: from, progress, stream, sequence, result });
     // A `Next`'s step ends with its answer staged (ADR-0229 A2 rule 2).
-    if matches!(result, Answered::Next) {
+    // The plant (I36): no drain, so the `Asked` joins the next step's batch.
+    if matches!(result, Answered::Next) && !cfg!(inf_canary_reply_ask_merged) {
         let (keyspace, now) = (&shared.store, shared.now.get());
         shared.observer.retained(keyspace, RetainedStep::Ask, shared.cell, now, false);
     }
