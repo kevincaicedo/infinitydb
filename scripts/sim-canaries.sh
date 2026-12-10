@@ -2319,16 +2319,24 @@ ordered_rows=(
   # Planted, a victim in another store is left for that store's next step, and the step ends
   # with the account over its cap.
   "inf_canary_reply_cap_other_store_later crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap at most its cap"
+  # In m45-reply-retained: database 1's held version is the victim of database 0's DEL.
+  "inf_canary_reply_cap_other_store_later m45-reply-retained retained.bound"
   # Planted, the cap reads the lent store's versions alone: a Queued version in another store
   # waits while the step revokes its own Held one.
   "inf_canary_reply_cap_own_store_only crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
+  # In m45-reply-retained: database 0's own Held version revoked before database 1's older one.
+  "inf_canary_reply_cap_own_store_only m45-reply-retained retained.order"
   # The cap frees the oldest Queued version before it revokes a Held one (ADR-0229 D9).
   # Planted, it skips the queue and revokes a Held version while a Queued one waits.
   "inf_canary_reply_cap_skips_queued crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
+  # In m45-reply-retained: a reader's cancel leaves a Queued version when a DEL passes the cap.
+  "inf_canary_reply_cap_skips_queued m45-reply-retained retained.order"
   # A version is charged at least the least charge (ADR-0229 D9), so a retiring step frees at
   # most its charge over it in versions. Planted, a version is charged its bytes, and one step
   # keeps more versions than the cap over the least charge, and frees past its bound.
   "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
+  # In m45-reply-retained: bodies under the least charge fill a 256 KiB cap, then a larger one retires.
+  "inf_canary_reply_charge_below_floor m45-reply-retained retained.step_frees"
   # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
   # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.
@@ -2339,6 +2347,8 @@ ordered_rows=(
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
+  # In m45-reply-retained: K39's DEL revokes held versions in a writer's step.
+  "inf_canary_reply_eager_revoke m45-reply-retained retained.writer_returns_none"
   # No byte of a streamed frame enters `out` at its open: the bulk header leads the first chunk,
   # so a stream lost before it answers one whole error (ADR-0229 D4). Planted, the header is
   # written at the open, and a lost stream's client reads a header and then the refusal.
@@ -2357,6 +2367,8 @@ ordered_rows=(
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
   "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
+  # In m45-reply-retained: a flat document's read, owning no bytes, pulls after FLUSHDB.
+  "inf_canary_reply_flush_keeps_holds m45-reply-retained retained.no_stale_read"
   # A stream's generation is never reused while its counter can rise (ADR-0229 D4 as A1 reads
   # it). Planted, only the cell's first open raises the counter, so a reused slot mints its last
   # occupant's word again and a spent step names the new stream.
@@ -2434,6 +2446,8 @@ ordered_rows=(
   # charge (ADR-0229 D9). Planted, the source's bytes go uncharged, and a value over the least
   # charge is charged the least charge alone.
   "inf_canary_reply_source_uncharged crate-test inf-store lib a_held_version_is_charged_at_its_retirement_what_its_free_releases charged what its free releases"
+  # In m45-reply-retained: K39's held 256 KiB documents charged the least charge.
+  "inf_canary_reply_source_uncharged m45-reply-retained retained.counters"
   # ADR-0229 A2: a serve's drains skipped; its Pulled lands in another step's batch, red on
   # the step-kind table in m45-reply-retained.
   "inf_canary_reply_step_merged m45-reply-retained retained.counters"
