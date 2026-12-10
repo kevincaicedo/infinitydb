@@ -442,6 +442,25 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
     shared.store.borrow_mut().idx_rebuild_end(start, unapplied);
 }
 
+impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, F> {
+    /// Sets the delay this cell's next refusal of its own rebuild program
+    /// waits (ADR-0216 D6): a test host reads the same rows at the delay's
+    /// floor, the control leg of the shipped delay's.
+    ///
+    /// # Errors
+    /// The floor, [`IDX_REBUILD_RETRY_MIN`](crate::limits::IDX_REBUILD_RETRY_MIN),
+    /// for a delay below it; nothing is set.
+    #[cfg(feature = "test-support")]
+    pub fn set_idx_rebuild_retry(&mut self, delay: Nanos) -> Result<(), Nanos> {
+        let floor = crate::limits::IDX_REBUILD_RETRY_MIN;
+        if delay < floor {
+            return Err(floor);
+        }
+        self.shared.idx_rebuild_retry.set(delay);
+        Ok(())
+    }
+}
+
 /// The delay a refusal of the cell's own program holds its next one back
 /// by: `IDX_REBUILD_RETRY` as shipped, a test host's setting at or above the
 /// floor under `test-support`.
