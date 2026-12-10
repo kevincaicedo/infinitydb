@@ -307,10 +307,10 @@ const _: () = assert!(
 // Each length of a position is a two-byte varint (under 2^14) in the
 // header's and the stub's terms.
 #[cfg(feature = "query")]
-const _: () = assert!(
-    inf_store::ORDERED_KEY_MAX < 1 << 14 && inf_store::MAX_KEY_LEN < 1 << 14,
-    "a key's length is a two-byte varint"
-);
+const _: () =
+    assert!(inf_store::ORDERED_KEY_MAX < 1 << 14, "an ordered key's length is a two-byte varint");
+#[cfg(feature = "query")]
+const _: () = assert!(inf_store::MAX_KEY_LEN < 1 << 14, "a key's length is a two-byte varint");
 
 /// Bytes of the longest stub a leg's reply carries: its position at its
 /// longest, its tag and its 8-byte stored length. A leg's first match over
