@@ -1,5 +1,5 @@
 //! The one writer of a printed violation text: escape first, then cut
-//! (ADR-0195 A1.1).
+//! (ADR-0234 D9).
 //!
 //! A violation can quote raw key bytes, and a panic message can span
 //! several lines, so every control character (U+0000 to U+001F and U+007F)
