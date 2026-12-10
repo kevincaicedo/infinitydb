@@ -35,7 +35,7 @@ pub struct OpenAsk<'k> {
     /// outside L, so the reference clause never refuses it.
     pub kind: StreamKind,
     /// The live versions its capture takes, one a naming of a key: n, at
-    /// most 1,024, each from [`crate::StoreMut::live_version`] in this Prepared.
+    /// most 1,024, each from [`crate::StoreMut::live_body`] in this Prepared.
     pub versions: &'k [VersionKey],
     /// The bytes the read will own (a cold value, a copy), zero for none.
     pub own_bytes: u64,
@@ -501,7 +501,7 @@ mod tests {
 
     fn versions(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<VersionKey> {
         let mut store = ks.lend(DB).expect("db 0");
-        keys.iter().map(|key| store.live_version(key, NOW).expect("stored")).collect()
+        keys.iter().map(|key| store.live_body(key, NOW).expect("stored").version()).collect()
     }
 
     /// An open of `kind` capturing `versions`, with the streams a cap ended.

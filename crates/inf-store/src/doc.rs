@@ -30,7 +30,7 @@ use crate::store::Unheld;
 #[cfg(feature = "doc")]
 use crate::store::retained;
 #[cfg(feature = "doc")]
-use crate::store::{Answer, ArenaKind, HeldArena, VersionKey};
+use crate::store::{Answer, HeldArena, LiveBody};
 #[cfg(feature = "doc")]
 use inf_alloc::{Arena, ArenaAddr};
 #[cfg(feature = "doc")]
@@ -299,18 +299,6 @@ fn decode_tree_handle(value: &[u8]) -> (DocRef, DocMemReport, u32) {
     let slack_bytes = u32::from_le_bytes(value[27..31].try_into().expect("4-byte field")) as usize;
     let frozen_len = u32::from_le_bytes(value[31..35].try_into().expect("4-byte field"));
     (root, DocMemReport { node_bytes, slack_bytes }, frozen_len)
-}
-
-/// The arena and key address of a stored document's body, what a hold on
-/// the document names (ADR-0212 D9): the record itself for an inline body,
-/// its handle's blob for a tape, its handle's root for a tree.
-#[cfg(feature = "doc")]
-pub(crate) fn body_key(record: ArenaAddr, view: RecordView<'_>) -> (ArenaKind, u64) {
-    match view.value()[0] {
-        FORM_INLINE => (ArenaKind::Record, record.to_raw()),
-        FORM_TAPE => (ArenaKind::Doc, decode_tape_handle(view.value()).0.to_raw()),
-        _ => (ArenaKind::Doc, decode_tree_handle(view.value()).0.to_raw()),
-    }
 }
 
 /// Interned key-table region length of stored idoc bytes (0 when plain).
@@ -799,33 +787,28 @@ impl CellStore {
 
 #[cfg(feature = "doc")]
 impl StoreMut<'_> {
-    /// The stored bytes of the document `version` names, lent for one step
-    /// of a stream's emitter (ADR-0229 D9): a version a read hold names
-    /// keeps its bytes at one address until its last hold returns, so each
-    /// step is lent them again and the emitter keeps positions, never a
-    /// borrow. Inline bytes are the record's; a tape's are the document
-    /// arena's. `None` for a version of another store or instance, or one
-    /// that is not a document record (a tree form is unreachable: its
-    /// threshold has no config key).
+    /// The stored bytes of the document `body`, lent for one step of a
+    /// stream's emitter (ADR-0229 D9): the body's version, the one its read
+    /// holds, keeps its bytes at one address until its last hold returns,
+    /// so each step is lent them again and the emitter keeps positions,
+    /// never a borrow. An inline body's bytes are its record's; a tape's
+    /// are its blob's in the document arena, read with no look at the
+    /// record, which a retirement frees unheld. `None` for a body of
+    /// another store or instance, or one that is not a stored document (a
+    /// tree form is unreachable: its threshold has no config key).
     #[must_use]
-    pub fn doc_bytes(&self, version: VersionKey) -> Option<&[u8]> {
-        let own = self.store_key().version(version.arena, version.addr);
-        if own != version || version.arena != ArenaKind::Record {
+    pub fn doc_bytes(&self, body: LiveBody) -> Option<&[u8]> {
+        if body.store() != self.store_key() {
             return None;
         }
-        let addr = ArenaAddr::from_raw(version.addr)?;
-        let view = record_at(&self.store.arena, addr);
-        if view.type_tag() != TypeTag::JsonDoc {
-            return None;
-        }
-        let value = view.value();
-        match value[0] {
-            FORM_INLINE => Some(&value[VALUE_PREFIX_LEN..]),
-            FORM_TAPE => {
-                let (blob, len) = decode_tape_handle(value);
-                Some(self.store.docs.arena.bytes(blob, len as usize))
+        match body.payload() {
+            DocPayload::Inline { .. } => {
+                let value = record_at(&self.store.arena, body.record()).value();
+                debug_assert_eq!(value[0], FORM_INLINE, "a held inline body is its record");
+                Some(&value[VALUE_PREFIX_LEN..])
             }
-            _ => None,
+            DocPayload::Blob { addr, len } => Some(self.store.docs.arena.bytes(addr, len as usize)),
+            DocPayload::None | DocPayload::Tree { .. } => None,
         }
     }
 }
@@ -969,8 +952,7 @@ impl StoreMut<'_> {
         }
         // A document a reader holds is never patched in place: the general
         // path writes a fresh one and retires this one Held.
-        let (arena, body) = body_key(addr, view);
-        let answer = self.cell().holds().answer(self.store_key().version(arena, body));
+        let answer = self.answer_body(addr, payload_of(&self.store.arena, addr, len));
         let Answer::Unheld(unheld) = answer else {
             return Ok(Some(ScalarPatch::Unsupported(inf_doc::Unapplied::held())));
         };
@@ -1339,7 +1321,8 @@ impl StoreMut<'_> {
         let (root, before, frozen_len_before) = decode_tree_handle(view.value());
         // In place only: a tree a reader holds is refused as a form this
         // edit does not take.
-        let Answer::Unheld(unheld) = self.answer_doc(root.to_raw()) else {
+        let payload = DocPayload::Tree { root, mem: before };
+        let Answer::Unheld(unheld) = self.answer_body(addr, payload) else {
             return Err(OpError::WrongType);
         };
         let (mut adoc, tree_arena) = self.store.docs.arena.lend_tree(&unheld, before);
@@ -1492,9 +1475,9 @@ impl StoreMut<'_> {
                 // (ADR-0037 D3); the class-local resize is reversible.
                 // A blob a reader holds is never rewritten in place.
                 if let Some((record_addr, record_len)) = existing
-                    && let DocPayload::Blob { addr: blob_addr, len: blob_len } =
+                    && let payload @ DocPayload::Blob { addr: blob_addr, len: blob_len } =
                         payload_of(&self.store.arena, record_addr, record_len)
-                    && let Answer::Unheld(unheld) = self.answer_doc(blob_addr.to_raw())
+                    && let Answer::Unheld(unheld) = self.answer_body(record_addr, payload)
                 {
                     let old_blob_len = blob_len as usize;
                     let old_dict_len =
@@ -1693,14 +1676,14 @@ mod tests {
         let tape = payload_of(&store.store.arena, resolved.0, resolved.1);
         assert!(matches!(tape, DocPayload::Blob { .. }), "past the inline bound: a tape");
         for (key, idoc) in [(b"inline".as_slice(), &small), (b"tape", &large)] {
-            let version = store.live_version(key, now).expect("stored");
-            let lent = store.doc_bytes(version).expect("a document of this store");
+            let body = store.live_body(key, now).expect("stored");
+            let lent = store.doc_bytes(body).expect("a document of this store");
             assert_eq!(lent, idoc.as_slice(), "the stored bytes, whole");
             assert!(inf_doc::LentEmit::new(lent).is_ok(), "the emitter begins at their root");
         }
-        let version = store.live_version(b"inline", now).expect("stored");
+        let body = store.live_body(b"inline", now).expect("stored");
         let other = ks.lend(crate::Lent::Db(1)).expect("db 1");
-        assert!(other.doc_bytes(version).is_none(), "another store lends none");
+        assert!(other.doc_bytes(body).is_none(), "another store lends none");
     }
 
     const NOW: Nanos = Nanos::from_millis(1);

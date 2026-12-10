@@ -41,8 +41,9 @@ mod scan;
 
 pub use holds::{
     Answer, ArenaKind, CellHolds, CellLend, CountClause, EndCause, Ended, FabricIn, HeldMark, Lent,
-    OpenAsk, OtherArenas, Pulled, Refused, ReplyCounts, StaleOrder, StallClock, StepWork, StoreMut,
-    StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey, reply_hold_table_slots,
+    LiveBody, OpenAsk, OtherArenas, Pulled, Refused, ReplyCounts, StaleOrder, StallClock, StepWork,
+    StoreMut, StreamKind, StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey,
+    reply_hold_table_slots,
 };
 pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
 #[cfg(feature = "test-support")]

@@ -21,7 +21,7 @@ use inf_fabric::{
 };
 use inf_foundation::bounded::CapError;
 use inf_foundation::time::Nanos;
-use inf_store::{Lent, OpenAsk, Pulled, StoreMut, StreamKind, VersionKey};
+use inf_store::{Lent, LiveBody, OpenAsk, Pulled, StoreMut, StreamKind};
 
 use super::super::{
     CellId, PlaneFabric, PlaneObserver, RetainedStep, SegmentFs, Shared, StreamEvent,
@@ -50,8 +50,8 @@ const STEP_BUDGET: StepBudget = StepBudget {
     nodes_max: NonZeroU32::new(STEP_NODES_MAX).expect("a step's work is positive"),
 };
 
-/// What a stream reads and owns: its held version, the store its version
-/// is of (a numbered database or a named namespace), its measured emitter
+/// What a stream reads and owns: its held body, the store its body is of
+/// (a numbered database or a named namespace), its measured emitter
 /// and its format options, which it keeps for its life as its own bytes
 /// (ADR-0229 D9), the own bytes its open asked for them, and its frame's
 /// header. The request's token is the first half of its `StreamId`.
@@ -59,7 +59,7 @@ const STEP_BUDGET: StepBudget = StepBudget {
 pub(crate) struct StreamSource {
     request_token: FabricToken,
     lent: Lent,
-    version: VersionKey,
+    body: LiveBody,
     emit: LentEmit<Emit>,
     options: OwnedOptions,
     own_bytes: u64,
@@ -154,7 +154,7 @@ impl StreamSource {
         first: bool,
         chunks: &mut Vec<u8>,
     ) -> Option<bool> {
-        let doc = store.doc_bytes(self.version)?;
+        let doc = store.doc_bytes(self.body)?;
         debug_assert!(chunks.is_empty(), "a step emits into an empty buffer");
         if first {
             chunks.extend_from_slice(self.header.get());
@@ -291,8 +291,8 @@ impl StreamMark {
         opts: &SerializeOpts<'_>,
         now: Nanos,
     ) -> WholeOpen {
-        let Some(version) = store.live_version(key, now) else { return WholeOpen::Inline };
-        let Some(emit) = measure(store, version, opts) else { return WholeOpen::Inline };
+        let Some(body) = store.live_body(key, now) else { return WholeOpen::Inline };
+        let Some(emit) = measure(store, body, opts) else { return WholeOpen::Inline };
         let header = BulkHeader::of(emit.length());
         let frame = header.frame_bytes(emit.length());
         let within = usize::try_from(frame).is_ok_and(|bytes| {
@@ -309,12 +309,12 @@ impl StreamMark {
         } else {
             StreamSource::heap_bytes(&emit, &options)
         };
-        let versions = [version];
+        let versions = [body.version()];
         let ask = OpenAsk { kind: StreamKind::Read, versions: &versions, own_bytes };
         let source = StreamSource {
             request_token: self.request_token.get(),
             lent: self.lent.get(),
-            version,
+            body,
             emit,
             options,
             own_bytes,
@@ -340,10 +340,10 @@ impl StreamMark {
 /// does. `None` for a key that holds no stored document.
 fn measure(
     store: &StoreMut<'_>,
-    version: VersionKey,
+    body: LiveBody,
     opts: &SerializeOpts<'_>,
 ) -> Option<LentEmit<Emit>> {
-    let doc = store.doc_bytes(version)?;
+    let doc = store.doc_bytes(body)?;
     let mut walk = LentEmit::new(doc).ok()?;
     // Bounded: each step visits at least one value and the document is
     // finite, so the walk ends in at most its values ÷ one step's.

@@ -120,6 +120,63 @@ impl VersionKey {
     }
 }
 
+/// The arena and key address of a stored value's body, the one version a
+/// hold on the value names (ADR-0229 D9): the record itself for a body in
+/// its record (a string, an inline document), its handle's blob for a
+/// tape, its handle's root for a tree. An open captures this key, and a
+/// retirement or an in-place write takes its answer for it, so what a hold
+/// keeps is what its stream reads.
+pub(crate) fn body_key(record: ArenaAddr, payload: DocPayload) -> (ArenaKind, u64) {
+    match payload {
+        DocPayload::None => (ArenaKind::Record, record.to_raw()),
+        #[cfg(feature = "doc")]
+        DocPayload::Inline { .. } => (ArenaKind::Record, record.to_raw()),
+        #[cfg(feature = "doc")]
+        DocPayload::Blob { addr, .. } => (ArenaKind::Doc, addr.to_raw()),
+        #[cfg(feature = "doc")]
+        DocPayload::Tree { root, .. } => (ArenaKind::Doc, root.to_raw()),
+    }
+}
+
+/// A stored value's body as an open reads it (ADR-0229 D9): the record its
+/// key resolved to and that record's document payload, taken in one step.
+/// The version a read's hold names is the body's ([`body_key`]), and the
+/// bytes its stream is lent each step are that body's
+/// ([`StoreMut::doc_bytes`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LiveBody {
+    store: StoreKey,
+    record: ArenaAddr,
+    payload: DocPayload,
+}
+
+impl LiveBody {
+    /// The version a hold on the body names.
+    #[must_use]
+    pub fn version(&self) -> VersionKey {
+        let (arena, addr) = body_key(self.record, self.payload);
+        self.store.version(arena, addr)
+    }
+
+    /// The store, and its instance, the body was read in.
+    #[cfg(feature = "doc")]
+    pub(crate) fn store(&self) -> StoreKey {
+        self.store
+    }
+
+    /// The record the key resolved to: an inline body's bytes.
+    #[cfg(feature = "doc")]
+    pub(crate) fn record(&self) -> ArenaAddr {
+        self.record
+    }
+
+    /// The record's document payload, as the open read it.
+    #[cfg(feature = "doc")]
+    pub(crate) fn payload(&self) -> DocPayload {
+        self.payload
+    }
+}
+
 /// The hold table's answer for a step about to free, move or edit a
 /// version's body (ADR-0229 D9). Not `Copy`, and built only by
 /// [`CellHolds::answer`].
@@ -276,7 +333,7 @@ impl HeldArena {
             "a document's record is in the record arena"
         );
         debug_assert_eq!(
-            crate::doc::body_key(addr, crate::record::RecordView::new(self.arena.bytes(addr, len))),
+            body_key(addr, crate::doc::payload_of(&self.arena, addr, len)),
             (body.key.arena, body.key.addr),
             "the answer names another document's body",
         );
@@ -1704,15 +1761,23 @@ impl CellLend<'_> {
         }
     }
 
-    /// Retires a document payload: a blob or a tree takes the answer for
-    /// its key; an inline body lies in its record, retired with it, so only
-    /// the domain's counters move.
-    pub(crate) fn retire_payload(&mut self, own: &mut Own<'_>, payload: DocPayload) {
-        let Some(addr) = payload_key(payload) else {
+    /// Retires the document payload of the record at `record`: a blob or a
+    /// tree takes the answer for its body's key ([`body_key`]); an inline
+    /// body lies in its record, retired with it, so only the domain's
+    /// counters move.
+    pub(crate) fn retire_payload(
+        &mut self,
+        own: &mut Own<'_>,
+        record: ArenaAddr,
+        payload: DocPayload,
+    ) {
+        let (arena, addr) = body_key(record, payload);
+        if arena == ArenaKind::Record {
             own.docs.release_logical(payload);
             return;
-        };
-        match self.holds.answer(own.key.version(ArenaKind::Doc, addr)) {
+        }
+        let version = own.key.version(arena, addr);
+        match self.holds.answer(version) {
             Answer::Unheld(unheld) => {
                 retained!(
                     self.holds,
@@ -1740,7 +1805,7 @@ impl CellLend<'_> {
                 retained!(
                     self.holds,
                     RetainedEffect::Retired {
-                        version: own.key.version(ArenaKind::Doc, addr).into(),
+                        version: version.into(),
                         bytes,
                         held: true,
                         cause: self.holds.effects.cause,
@@ -1967,19 +2032,6 @@ fn new_docs(cfg: &StoreConfig) -> DocStore {
     DocStore::new(cfg)
 }
 
-/// A blob's or a tree's key address; `None` for a body in its record.
-fn payload_key(payload: DocPayload) -> Option<u64> {
-    match payload {
-        DocPayload::None => None,
-        #[cfg(feature = "doc")]
-        DocPayload::Inline { .. } => None,
-        #[cfg(feature = "doc")]
-        DocPayload::Blob { addr, .. } => Some(addr.to_raw()),
-        #[cfg(feature = "doc")]
-        DocPayload::Tree { root, .. } => Some(root.to_raw()),
-    }
-}
-
 /// The retained free of a body where it lies.
 fn free_body(records: &mut HeldArena, docs: &mut DocStore, body: Body) {
     match body {
@@ -2156,14 +2208,16 @@ impl<'a> StoreMut<'a> {
         self.lend.open(&mut own, ask, ended)
     }
 
-    /// The live version of `key`'s value in this store at `now`, for an
-    /// open's capture: `None` for a key absent or expired, which a read
-    /// answers absent and captures nothing for.
-    pub fn live_version(&mut self, key: &[u8], now: Nanos) -> Option<VersionKey> {
-        let (addr, _) = self.resolve(key, now)?;
+    /// The live body of `key`'s value in this store at `now`, for an open's
+    /// capture: its version is what the open's hold names, a tape's blob and
+    /// not the record that names it. `None` for a key absent or expired,
+    /// which a read answers absent and captures nothing for.
+    pub fn live_body(&mut self, key: &[u8], now: Nanos) -> Option<LiveBody> {
+        let (record, len) = self.resolve(key, now)?;
         // The key the open's `Captured` books its version to (ADR-0229 A2).
         retained_key!(self.lend, self.hash_key(key));
-        Some(self.store_key().version(ArenaKind::Record, addr.to_raw()))
+        let payload = crate::doc::payload_of(&self.store.arena, record, len);
+        Some(LiveBody { store: self.store_key(), record, payload })
     }
 
     /// The hold table's answer for the record at `addr`.
@@ -2171,11 +2225,12 @@ impl<'a> StoreMut<'a> {
         self.lend.holds.answer(self.store_key().version(ArenaKind::Record, addr.to_raw()))
     }
 
-    /// The hold table's answer for the document body at `addr` (a tape's
-    /// blob address, a tree's root reference).
+    /// The hold table's answer for the body of the document record at
+    /// `record`, whose payload is `payload`: its key is [`body_key`]'s.
     #[cfg(feature = "doc")]
-    pub(crate) fn answer_doc(&self, addr: u64) -> Answer {
-        self.lend.holds.answer(self.store_key().version(ArenaKind::Doc, addr))
+    pub(crate) fn answer_body(&self, record: ArenaAddr, payload: DocPayload) -> Answer {
+        let (arena, addr) = body_key(record, payload);
+        self.lend.holds.answer(self.store_key().version(arena, addr))
     }
 
     /// Retires the lent store's record at `(addr, len)` with `answer`.
@@ -2185,11 +2240,11 @@ impl<'a> StoreMut<'a> {
         self.lend.retire_record(&mut own, record, answer);
     }
 
-    /// Retires a document payload of the lent store.
-    pub(crate) fn retire_payload(&mut self, payload: DocPayload) {
+    /// Retires the document payload of the lent store's record at `record`.
+    pub(crate) fn retire_payload(&mut self, record: ArenaAddr, payload: DocPayload) {
         let key = self.store_key();
         let mut own = Own { records: &mut self.store.arena, docs: &mut self.store.docs, key };
-        self.lend.retire_payload(&mut own, payload);
+        self.lend.retire_payload(&mut own, record, payload);
     }
 
     /// The plant's switch: `true` defers the cap rule; `false` ends the
@@ -3320,5 +3375,56 @@ mod tests {
         assert_eq!(comparable(report(&held)), comparable(before), "the retained free");
         assert_eq!(report(&held), report(&plain), "every field, once freed");
         assert_eq!(used(&held), used(&plain));
+    }
+
+    /// A read of a tape document holds its body, the document arena's
+    /// blob, not the record that names it (ADR-0229 D9): a `DEL` under the
+    /// read retires the record unheld and keeps the blob, charged at its
+    /// bytes, so the next document's blob takes other bytes and the read
+    /// is lent the document it captured. A capture of the record leaves the
+    /// blob unheld: the `DEL` frees it inline, the next write takes its
+    /// bytes, and the read is lent another document.
+    #[cfg(feature = "doc")]
+    #[test]
+    fn a_delete_under_a_held_tape_read_keeps_its_body() {
+        use crate::JsonSetOptions;
+        use crate::doc::{DocPayload, payload_of};
+        use crate::store::Pulled;
+        use inf_doc::{CanonicalDoc, JsonParser};
+
+        use super::OpenAsk;
+
+        const NOW: Nanos = Nanos(1);
+        const PAD: usize = 64 << 10;
+        let mut parser = JsonParser::new();
+        let mut doc = |fill: &str| {
+            let text = format!(r#"{{"pad":"{}"}}"#, fill.repeat(PAD));
+            parser.parse(text.as_bytes()).expect("doc")
+        };
+        let (held, next) = (doc("x"), doc("y"));
+        let mut ks = capturing_keyspace(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
+        let mut store = ks.lend(Lent::Db(0)).expect("db 0");
+        let receipt = CanonicalDoc::validate(&held).expect("canonical");
+        store.json_set(b"tape", &receipt, JsonSetOptions::default(), NOW).expect("json set");
+        let (addr, len) = store.resolve(b"tape", NOW).expect("stored");
+        let payload = payload_of(&store.store.arena, addr, len);
+        assert!(matches!(payload, DocPayload::Blob { .. }), "a tape");
+        let body = store.live_body(b"tape", NOW).expect("stored");
+        assert_eq!(body.version().arena, ArenaKind::Doc, "the hold names the blob");
+        let ask = OpenAsk { kind: StreamKind::Read, versions: &[body.version()], own_bytes: 0 };
+        let reader = store.open_stream(&ask, &mut |_| {}).expect("an open with room");
+
+        assert!(store.del(b"tape", NOW), "deleted under the read");
+        let receipt = CanonicalDoc::validate(&next).expect("canonical");
+        store.json_set(b"next", &receipt, JsonSetOptions::default(), NOW).expect("json set");
+        assert_eq!(store.pull(&reader), Pulled::Sources, "no cap took the read's source");
+        let lent = store.doc_bytes(body).map(<[u8]>::to_vec);
+        assert!(lent.as_deref() == Some(held.as_slice()), "lent the document it captured");
+        let charged = store.cell().holds().retained_charge_bytes();
+        assert!(charged >= PAD as u64, "the body is charged at its bytes, {charged} B");
+
+        store.lend.holds.end_stream(reader);
+        assert_eq!(ks.release_retained_turn().versions_freed, 1, "the body, freed once");
+        assert_eq!(ks.db_mut(0).cell().holds().retained_charge_bytes(), 0);
     }
 }

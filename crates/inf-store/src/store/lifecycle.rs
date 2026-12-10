@@ -616,7 +616,7 @@ impl StoreMut<'_> {
         let answer = self.answer_record(addr);
         retained_key!(self.lend, hash);
         self.retire_record((addr, len), answer);
-        self.retire_payload(payload);
+        self.retire_payload(addr, payload);
         // The plant: a death path that skips the transition, as one that
         // bypassed this choke point would (the canary of O1's stale fire).
         if !cfg!(inf_canary_wheel_death_skips_transition) {
@@ -749,11 +749,12 @@ impl StoreMut<'_> {
         existing: Option<(ArenaAddr, usize)>,
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
-        let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.store.arena, addr, len));
+        let old_payload =
+            existing.map(|(addr, len)| (addr, doc::payload_of(&self.store.arena, addr, len)));
         self.write_record_carrying(key, existing, write)?;
-        if let Some(payload) = old_payload {
+        if let Some((record, payload)) = old_payload {
             retained_key!(self.lend, self.hash_key(key));
-            self.retire_payload(payload);
+            self.retire_payload(record, payload);
         }
         Ok(())
     }
@@ -1054,7 +1055,7 @@ fn wheel_reap(ctx: &mut ReapCtx<'_, '_>, hash: u64, addr: ArenaAddr, len: usize)
     retained_key!(ctx.lend, hash);
     retained_cause!(ctx.lend, Expiry, {
         ctx.lend.retire_record(&mut own, (addr, len), answer);
-        ctx.lend.retire_payload(&mut own, payload);
+        ctx.lend.retire_payload(&mut own, addr, payload);
     });
     death
 }
