@@ -117,9 +117,6 @@ enum Want {
     /// A first walk stopped on `by`: its own copy parked by its measure,
     /// every other parked by its mark, no word, the catalog not `Ready`.
     Parked { by: u16 },
-    /// A lost bracket on `cell` of a `Ready` index: vetoed there with its
-    /// rebuild asked, its word gone; `Ready` elsewhere and in the catalog.
-    Closed { cell: u16 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -304,10 +301,6 @@ fn settled(node: &Node, cells: u16, expect: &Expect) -> bool {
                     && phase == Some(AttachState::Converged)
             }
             Want::Parked { .. } => matches!(phase, Some(AttachState::Parked(_))),
-            Want::Closed { cell: closed } if closed == cell => {
-                phase == Some(AttachState::Vetoed(StopCause::Loss))
-            }
-            Want::Closed { .. } => phase == Some(AttachState::Converged),
         }
     })
 }
@@ -355,7 +348,6 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &str) {
             let serving = match expect.want {
                 Want::Ready => true,
                 Want::Parked { .. } => false,
-                Want::Closed { cell: closed } => closed != cell,
             };
             if !serving {
                 continue;
@@ -457,10 +449,6 @@ fn compare_cell(model: &Model, node: &Node, cell: u16, found: &mut Vec<String>) 
                 expect.generation,
             ),
             Want::Parked { by } => (Some(AttachState::Parked(ParkedBy::Mark(CellId(by)))), 0, 0),
-            Want::Closed { cell: closed } if closed == cell => {
-                (Some(AttachState::Vetoed(StopCause::Loss)), 0, 0)
-            }
-            Want::Closed { .. } => (Some(AttachState::Converged), expect.generation, 0),
         };
         // A mark's park names the marking cell (ADR-0227 D21 rule 1).
         if let (Some(AttachState::Parked(ParkedBy::Mark(by))), Want::Parked { by: marker }) =
@@ -478,9 +466,10 @@ fn compare_cell(model: &Model, node: &Node, cell: u16, found: &mut Vec<String>) 
                 (expect.generation, want.0, want.1, want.2)
             ));
         }
+        // At a quiet point no request stands: the cell's own program ran
+        // every asked one (ADR-0216 D6).
         let asked = ks.idx_rebuild_request(expect.ns, expect.id);
-        let want_asked = matches!(expect.want, Want::Closed { cell: c } if c == cell);
-        if (asked == Some(RebuildRequest::Asked)) != want_asked {
+        if asked.is_some_and(|asked| asked != RebuildRequest::None) {
             found.push(format!("cell {cell} {label}: its request reads {asked:?}"));
         }
     }
@@ -620,11 +609,15 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
     restart_cut(run, node, ns);
 }
 
-/// A lost bracket on cell 1's `Ready` copy: closed there, its rebuild asked;
-/// an operator's `REBUILD` moves one generation and the fleet is `Ready`.
+/// A lost bracket on cell 1's `Ready` copy: closed there, its rebuild asked,
+/// and cell 1's own program runs it (ADR-0216 D6): one generation, the
+/// fleet `Ready` again with nothing asked. An operator's `REBUILD` then moves
+/// one more.
 fn loss_on_ready(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     let key = run.key_on(1);
     let lost = node.plane(1).keyspace().idx_counters_total().bracket_lost;
+    // Read before the call: the call's own rounds run the cell's MAINTAIN.
+    let attempts = node.plane(1).keyspace().idx_counters_total().rebuild_attempts;
     node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
     // The lost write moves the document's entry: the closed copy is stale
     // until the rebuild walks it.
@@ -633,11 +626,14 @@ fn loss_on_ready(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: Ns
     if node.plane(1).keyspace().idx_counters_total().bracket_lost != lost + 1 {
         return run.report.violations.push("loss-on-ready VACUOUS: no bracket was lost".into());
     }
-    if let Some(expect) = run.model.live.get_mut(b"first".as_slice()) {
-        expect.want = Want::Closed { cell: 1 };
-    }
     let _ = ns;
-    quiet(run, node, "loss-on-ready");
+    run.model.rebuild(b"first");
+    quiet(run, node, "loss-on-ready: the cell's own rebuild");
+    let started = node.plane(1).keyspace().idx_counters_total().rebuild_attempts - attempts;
+    if started != 1 {
+        let what = format!("loss-on-ready: cell 1 started {started} programs of its own, not 1");
+        run.report.violations.push(what);
+    }
     let reply = run.call(node, c1, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
     run.expect_reply("loss-on-ready: rebuild", &reply, b"+OK\r\n");
     run.model.rebuild(b"first");
