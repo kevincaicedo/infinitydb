@@ -318,9 +318,8 @@ fn lost_and_stuck(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRep
     if lost != 1 {
         report.violations.push(format!("admit wire leg VACUOUS lost-bracket: {lost} lost, not 1"));
     }
-    let request = |node: &Node| {
-        node.plane(0).keyspace().idx_rebuild_request(inf_store::NsId(0), TRIM_INDEX)
-    };
+    let request =
+        |node: &Node| node.plane(0).keyspace().idx_rebuild_request(inf_store::NsId(0), TRIM_INDEX);
     let attempts = node.plane(0).keyspace().idx_counters_total().rebuild_attempts;
     for _ in 0..STEPS_MAX {
         if request(node) == Some(RebuildRequest::Stuck) || step(wire, node, report).is_none() {
