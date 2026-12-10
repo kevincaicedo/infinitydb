@@ -1198,13 +1198,16 @@ sentence as "typed error on every command").
 > `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
 > &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
 > `RetainedEffect` and `RetainedRead` exist only there. In every build
-> `RetainedStep` names the engine step a batch belongs to, its variants
-> the table of A2's design record (§1.3), and the plane holds its observer
-> as `Observed<O>`, whose `execute`, `stream` and `retained` take the step
-> their call site names and are the only way to the observer. Under the
-> feature each drains the cell's effect log before the event it forwards;
-> without it each forwards with no drain (ADR-0229 A2 rules 1, 3). Not
-> built.
+> `RetainedStep` names the engine step a batch belongs to: a command on
+> its owner cell, a stream's FABRIC-IN step (a `Next` or a `Cancel`), the
+> serve at the send, MAINTAIN's expiry slice, eviction slice and release
+> turn, and the rest of a loop iteration; a namespace drop, a tiered
+> staged apply and a boot replay arm no log until their step is added.
+> The plane holds its observer as `Observed<O>`, whose `execute`, `stream`
+> and `retained` take the step their call site names and are the only way
+> to the observer. Under the feature each drains the cell's effect log
+> before the event it forwards; without it each forwards with no drain
+> (ADR-0229 A2 rules 1, 3). Not built.
 
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in
