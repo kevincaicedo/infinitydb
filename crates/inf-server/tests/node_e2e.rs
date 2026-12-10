@@ -11208,7 +11208,11 @@ fn drop_wait_staged_images(dir: &std::path::Path) -> (usize, u64) {
 /// the walk stream `stream_bytes_per_sec` times the time since it opened,
 /// so the clocks step 1 ms per round trip until cell 0's staging image
 /// holds a section past its header, and stay put from there to the drop.
-/// The default database holds nothing, so that section is the
+/// A durable leg's steps stop below one slice's allowance: its first slice
+/// streams at least `pace`'s slice, so the pace holds the walk after it
+/// however long that slice's section takes to land, and its engagement
+/// (the walk held by its pace) reads no wall time. A tiered leg asserts no
+/// pace and steps on: its references seal past one slice's allowance. The default database holds nothing, so that section is the
 /// namespace's: a tiered namespace's address references, which its walk
 /// emits first, or a durable namespace's first post-images. Then the drop
 /// requests its swap, and the walk runs out on every cell with the pace
@@ -11217,8 +11221,12 @@ fn walk_across_the_drop(
     node: &Node,
     dir: &std::path::Path,
     ns: &[u8],
-    stream_bytes_per_sec: u32,
+    pace: CkptTrigger,
+    kind: DropWaitNs,
 ) -> (DropInFlight, WalkAtDrop) {
+    let CkptTrigger::Paced { slice_bytes, stream_bytes_per_sec } = pace else {
+        panic!("the walk across the drop needs a paced trigger");
+    };
     let staging = dir.join("shard-0").join("ckpt");
     let past_header = || {
         std::fs::read_dir(&staging).into_iter().flatten().flatten().any(|entry| {
@@ -11233,12 +11241,24 @@ fn walk_across_the_drop(
     node.clock_gates.iter().for_each(|gate| gate.hold());
     let _ = info_text(&mut probe, b"persistence");
     let epoch = node.request_ckpt_all();
+    // A liveness bound: the walk's progress past the cap needs no step.
     let deadline = Instant::now() + Duration::from_secs(60);
+    let step_cap_ms = match kind {
+        DropWaitNs::Durable => {
+            (u64::from(slice_bytes) * 1000 - 1) / u64::from(stream_bytes_per_sec)
+        }
+        DropWaitNs::Tiered => u64::MAX,
+    };
     let mut stepped_ms = 0u64;
     while !past_header() {
         assert!(Instant::now() < deadline, "cell 0's walk never wrote a section");
-        node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_millis(1)));
-        stepped_ms += 1;
+        if stepped_ms < step_cap_ms {
+            node.clock_gates.iter().for_each(|gate| gate.step(Duration::from_millis(1)));
+            stepped_ms += 1;
+        } else {
+            #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // A round trip gives the cell an iteration on the stepped clock.
         let _ = info_text(&mut probe, b"persistence");
     }
@@ -11385,7 +11405,7 @@ fn drop_wait_scenario(kind: DropWaitNs, checkpoint: DropWaitCheckpoint, tag: &st
             (in_flight, None)
         }
         DropWaitCheckpoint::WalksAcross => {
-            let (in_flight, at_drop) = walk_across_the_drop(&node, &dir, ns, stream_bytes_per_sec);
+            let (in_flight, at_drop) = walk_across_the_drop(&node, &dir, ns, trigger, kind);
             (in_flight, Some(at_drop))
         }
     };
