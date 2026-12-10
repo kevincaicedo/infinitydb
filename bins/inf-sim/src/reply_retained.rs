@@ -102,6 +102,8 @@ impl ReplyRetainedReport {
 struct Seen {
     port: Port,
     begun: [u64; CELLS as usize],
+    /// The batches that dropped a store, a cell: a flush's step there.
+    dropped: [u64; CELLS as usize],
     reached: Reached,
     /// The owner's command batches that retired a held version, while K39's
     /// `DEL` is in flight: its frees past the inline ones, its largest charge.
@@ -139,6 +141,8 @@ impl PlaneObserver for Tap {
         let mut seen = self.0.borrow_mut();
         seen.port.on_retained(cell, step, batch, read);
         let has = |f: fn(&RetainedEffect) -> bool| batch.iter().any(f);
+        seen.dropped[usize::from(cell.0)] +=
+            u64::from(has(|e| matches!(e, RetainedEffect::StoreDropped { .. })));
         let reached = &mut seen.reached;
         reached.held_retirements +=
             u64::from(has(|e| matches!(e, RetainedEffect::Retired { held: true, .. })));
@@ -447,7 +451,13 @@ fn flush(run: &mut Run, writer: usize, tag: &str) {
         "overwrite",
     );
     if run.hold_reads(std::slice::from_ref(&key)) {
-        run.under_hold(writer, &[b"FLUSHDB"], &[], "flush");
+        // `FLUSHDB` is every cell's, the consumer's too: it is held until
+        // the owner's flush step, then both run to the reply.
+        let (owner, other) = (run.owner, run.other());
+        let dropped = run.tap.borrow().dropped[owner];
+        run.send(writer, &[b"FLUSHDB"], &[], "flush");
+        run.drive("flush", Some(other), |run| run.tap.borrow().dropped[owner] > dropped);
+        run.drive("flush-reply", None, |run| run.replied(writer));
     }
     run.settle("flush");
 }
