@@ -825,7 +825,8 @@ impl StoreMut<'_> {
                 Answer::Unheld(unheld) if self.store.arena.resize(&unheld, old_len, new_len) => {
                     self.overwrite_hook(hash, addr, spec.kind);
                     spec.write(self.store.arena.bytes_mut(&unheld, new_len));
-                    self.lend.edited(&unheld, || new_len as u64);
+                    let log_key = self.log_key(spec.key);
+                    self.lend.edited(&unheld, log_key, || new_len as u64);
                     addr
                 }
                 // Unheld without room in place, or Held: a fresh copy.
