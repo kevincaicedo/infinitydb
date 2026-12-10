@@ -808,18 +808,23 @@ pub(super) async fn list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             write_reclaim((0, 0), &mut w);
             continue;
         }
-        match leg(shared, units, proto, cell, IdxLeg::List).await {
+        // A peer's `LIST` leg answers its rows; any other answer is the
+        // fold's internal error, never a cell element standing for rows the
+        // leg did not carry (a silent partial result).
+        let refused = match leg(shared, units, proto, cell, IdxLeg::List).await {
             LegReply::Rows(rows) => {
                 w.encoded(rows.bytes());
                 shared.recycle_reply_buf(rows.into_bytes());
+                continue;
             }
-            LegReply::Ok => write_cell_empty(cell, &mut w),
-            LegReply::Refused(refused) => {
-                shared.recycle_reply_buf(refused.into_bytes());
-                shared.recycle_reply_buf(reply.finish().into_bytes());
-                return error_reply(shared, proto, ERR_INTERNAL);
-            }
+            LegReply::Ok => None,
+            LegReply::Refused(refused) => Some(refused),
+        };
+        if let Some(refused) = refused {
+            shared.recycle_reply_buf(refused.into_bytes());
         }
+        shared.recycle_reply_buf(reply.finish().into_bytes());
+        return error_reply(shared, proto, ERR_INTERNAL);
     }
     reply.finish()
 }
@@ -888,6 +893,8 @@ impl CellFacts {
     #[cfg(feature = "doc")]
     fn read(ks: &Keyspace, spec: &inf_store::IndexSpec) -> CellFacts {
         use inf_store::{AttachState, ParkedBy, StopCause};
+        // `parked` renders what parked a copy (§1's cause); a copy in any
+        // other state, a vetoed one included, is parked by nothing.
         let (parked, parked_by) = match ks.idx_phase(spec.ns, spec.id) {
             Some(AttachState::Parked(ParkedBy::Mark(cell))) => ("stop_mark", Some(cell)),
             Some(AttachState::Parked(ParkedBy::Stop(cause))) => match cause {
@@ -895,7 +902,14 @@ impl CellFacts {
                 StopCause::Shortage => ("shortage", None),
                 StopCause::Over | StopCause::Sweep | StopCause::Loss => ("degrade", None),
             },
-            _ => ("-", None),
+            Some(
+                AttachState::Loaded
+                | AttachState::Queued
+                | AttachState::Building(_)
+                | AttachState::Converged
+                | AttachState::Vetoed(_),
+            )
+            | None => ("-", None),
         };
         CellFacts {
             kept: ks.idx_kept(spec.ns, spec.id).unwrap_or(false),
@@ -927,15 +941,6 @@ impl CellFacts {
         w.bulk(b"waiting_log");
         w.int(i64::from(self.waiting_log));
     }
-}
-
-/// A peer's element when its leg answered no rows: the cell, and nothing of
-/// it.
-fn write_cell_empty(cell: CellId, w: &mut RespWriter<'_>) {
-    w.array_header(3);
-    w.int(i64::from(cell.0));
-    w.array_header(0);
-    w.array_header(0);
 }
 
 fn saturating(n: u64) -> i64 {
