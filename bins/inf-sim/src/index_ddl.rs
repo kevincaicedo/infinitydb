@@ -770,6 +770,7 @@ fn client_first(
 ) {
     let counters = |node: &Node| node.plane(1).keyspace().idx_counters_total();
     let before = counters(node);
+    let sent_at = run.clock.now();
     let key = run.key_on(1);
     let delivery = node.nets[1].borrow_mut().deliver_whole();
     node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
@@ -801,6 +802,12 @@ fn client_first(
     let after = counters(node);
     if after.bracket_lost != before.bracket_lost + 1 {
         return run.report.violations.push("own-race VACUOUS: no bracket was lost".into());
+    }
+    // An overtaken program delays nothing: only a refusal sets the cell's
+    // delay, so `tag`'s program follows at once.
+    let took = run.clock.now().0 - sent_at.0;
+    if took >= inf_server::limits::IDX_REBUILD_RETRY.0 {
+        run.report.violations.push(format!("own-race: the programs took {took} ns, a delay"));
     }
     let overtaken = after.rebuild_request_overtaken - before.rebuild_request_overtaken;
     if overtaken != 1 {
@@ -1074,14 +1081,7 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
     // walk restarts, and each `Ready` index of `dd` on the same path, whose
     // replica is `Ready`, so cell 0's own program rebuilds it once the
     // create's program frees the ticket (ADR-0216 D5, D6).
-    let mut ready: Vec<(IndexId, Vec<u8>)> = run
-        .model
-        .live
-        .iter()
-        .filter(|(_, e)| e.ns == ns && e.id != expect.id && e.want == Want::Ready)
-        .map(|(name, e)| (e.id, name.clone()))
-        .collect();
-    ready.sort();
+    let ready = ready_in(&run.model, ns, expect.id);
     let attempts = node.plane(0).keyspace().idx_counters_total().rebuild_attempts;
     let delivery = node.nets[0].borrow_mut().deliver_whole();
     node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
@@ -1103,23 +1103,8 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
         }
     }
     run.expect_reply("restart: create", &created.unwrap_or_default(), b"+OK\r\n");
-    // Cell 0's own programs end before the cut, so the catalog the boot
-    // reads holds each of their generations, after `rtag`'s, in ascending
-    // id: the cut inside a program is `m45-ddl-cut`'s.
-    let count = ready.len() as u64;
-    let ended = |node: &Node| {
-        let ks = node.plane(0).keyspace();
-        node.control.ddl_holder().is_none()
-            && ks.idx_counters_total().rebuild_attempts == attempts + count
-            && ready
-                .iter()
-                .all(|(id, _)| ks.idx_rebuild_request(ns, *id) == Some(RebuildRequest::None))
-    };
-    if !run.until(&mut node, "restart: cell 0's own rebuilds never ended", ended) {
+    if !own_rebuilds_end(run, &mut node, (ns, &ready), attempts) {
         return;
-    }
-    for (_, name) in &ready {
-        run.model.rebuild(name);
     }
     drop((c0, c1));
     let Some(mut node) = run.cut(node, "restart-owed") else { return };
@@ -1129,6 +1114,46 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
         return;
     }
     stop_starts_none(run, &mut node);
+}
+
+/// The `Ready` indexes of `ns` besides `except`, in ascending id: a loss on
+/// their path closes each, and its replica `Ready` asks its rebuild.
+fn ready_in(model: &Model, ns: NsId, except: IndexId) -> Vec<(IndexId, Vec<u8>)> {
+    let mut ready: Vec<(IndexId, Vec<u8>)> = model
+        .live
+        .iter()
+        .filter(|(_, e)| e.ns == ns && e.id != except && e.want == Want::Ready)
+        .map(|(name, e)| (e.id, name.clone()))
+        .collect();
+    ready.sort();
+    ready
+}
+
+/// Cell 0's own programs for `ready` end before the cut, so the catalog the
+/// boot reads holds each of their generations, after `rtag`'s, in ascending
+/// id: the cut inside a program is `m45-ddl-cut`'s. `false` on a stall.
+fn own_rebuilds_end(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    (ns, ready): (NsId, &[(IndexId, Vec<u8>)]),
+    attempts: u64,
+) -> bool {
+    let count = ready.len() as u64;
+    let ended = |node: &Node| {
+        let ks = node.plane(0).keyspace();
+        node.control.ddl_holder().is_none()
+            && ks.idx_counters_total().rebuild_attempts == attempts + count
+            && ready
+                .iter()
+                .all(|(id, _)| ks.idx_rebuild_request(ns, *id) == Some(RebuildRequest::None))
+    };
+    if !run.until(node, "restart: cell 0's own rebuilds never ended", ended) {
+        return false;
+    }
+    for (_, name) in ready {
+        run.model.rebuild(name);
+    }
+    true
 }
 
 /// A cell past `Serving` starts no program of its own (ADR-0233 OD-5 (a)):
