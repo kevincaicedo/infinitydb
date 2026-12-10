@@ -466,20 +466,7 @@ pub(super) fn lift_regime_index_oracle(
     };
     let (id, path, key_type) = LIFT_INDEX;
     let id = IndexId(id);
-    let mut ready = false;
-    for _ in 0..STALL_STEPS {
-        ready = (0..usize::from(scenario.cells)).all(|cell| {
-            node.plane(cell).keyspace().idx_registry().cell_state(id) == Some(IndexState::Ready)
-        });
-        if ready {
-            break;
-        }
-        if node.step(rng, clock, disk, scenario.step_ns_max).is_err() {
-            break;
-        }
-        report.scheduler_steps += 1;
-    }
-    if !ready {
+    if !step_until_index_ready(node, rng, clock, disk, scenario, id, report) {
         report.violations.push(
             Clause::here(),
             format!(
@@ -521,6 +508,33 @@ pub(super) fn lift_regime_index_oracle(
             );
         }
     }
+}
+
+/// Steps the node until every cell's machine reads index `id` Ready, at
+/// most `STALL_STEPS` steps; `false` when the bound or a failed step
+/// comes first (the readiness is not read again after the last step).
+fn step_until_index_ready(
+    node: &mut Node,
+    rng: &mut SplitMix64,
+    clock: &Rc<VirtualClock>,
+    disk: &SimDisk,
+    scenario: &DurableScenario,
+    id: IndexId,
+    report: &mut DurableReport,
+) -> bool {
+    for _ in 0..STALL_STEPS {
+        let ready = (0..usize::from(scenario.cells)).all(|cell| {
+            node.plane(cell).keyspace().idx_registry().cell_state(id) == Some(IndexState::Ready)
+        });
+        if ready {
+            return true;
+        }
+        if node.step(rng, clock, disk, scenario.step_ns_max).is_err() {
+            return false;
+        }
+        report.scheduler_steps += 1;
+    }
+    false
 }
 
 /// A RESP bulk reply → the value (`None` for the null bulk); `None` for

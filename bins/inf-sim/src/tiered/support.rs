@@ -219,47 +219,7 @@ pub(super) fn pump_writers(
         writer.rx.extend_from_slice(&bytes);
         while let Some(n) = reply_len(&writer.rx) {
             let reply: Vec<u8> = writer.rx.drain(..n).collect();
-            if writer.setup {
-                if reply != b"+OK\r\n" {
-                    report.violations.push(
-                        Clause::here(),
-                        format!("writer {}: USE answered {reply:?}", writer.id),
-                    );
-                }
-                writer.setup = false;
-                continue;
-            }
-            let Some(pending) = writer.inflight.take() else {
-                report.violations.push(
-                    Clause::here(),
-                    format!("writer {}: unsolicited reply {reply:?}", writer.id),
-                );
-                continue;
-            };
-            if reply != pending.expect {
-                report.violations.push(
-                    Clause::here(),
-                    format!(
-                        "REPLY VIOLATION writer {} key {:?}: expected {}, got {}",
-                        writer.id,
-                        String::from_utf8_lossy(&pending.key),
-                        preview(&pending.expect),
-                        preview(&reply)
-                    ),
-                );
-            }
-            if pending.mutates {
-                let ops = writer.ledger.entry(pending.key.clone()).or_default();
-                let rec = ops.last_mut().expect("sent op has a ledger entry");
-                rec.acked_at = Some(clock.now());
-                if let Some(value) = &pending.state_after {
-                    note_acked_record(report, scenario.cells, &pending.key, value);
-                } else if reply == b":1\r\n" && is_aged_key(&pending.key) {
-                    report.aged_deletes_acked += 1;
-                }
-            }
-            writer.replied += 1;
-            report.commands_done += 1;
+            take_reply(writer, &reply, scenario, clock, report);
         }
         if writer.setup || writer.inflight.is_some() || writer.sent >= writer.quota {
             continue;
@@ -282,6 +242,57 @@ pub(super) fn pump_writers(
         progress += 1;
     }
     progress
+}
+
+/// One whole reply to `writer`: its `USE`'s answer, else the in-flight
+/// command's, held to that command's exact expectation; a mutation's ack is
+/// stamped on its ledger entry and noted in the report.
+fn take_reply(
+    writer: &mut Writer,
+    reply: &[u8],
+    scenario: &TieredScenario,
+    clock: &Rc<VirtualClock>,
+    report: &mut TieredNodeReport,
+) {
+    if writer.setup {
+        if reply != b"+OK\r\n" {
+            report
+                .violations
+                .push(Clause::here(), format!("writer {}: USE answered {reply:?}", writer.id));
+        }
+        writer.setup = false;
+        return;
+    }
+    let Some(pending) = writer.inflight.take() else {
+        report
+            .violations
+            .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", writer.id));
+        return;
+    };
+    if reply != pending.expect {
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "REPLY VIOLATION writer {} key {:?}: expected {}, got {}",
+                writer.id,
+                String::from_utf8_lossy(&pending.key),
+                preview(&pending.expect),
+                preview(reply)
+            ),
+        );
+    }
+    if pending.mutates {
+        let ops = writer.ledger.entry(pending.key.clone()).or_default();
+        let rec = ops.last_mut().expect("sent op has a ledger entry");
+        rec.acked_at = Some(clock.now());
+        if let Some(value) = &pending.state_after {
+            note_acked_record(report, scenario.cells, &pending.key, value);
+        } else if reply == b":1\r\n" && is_aged_key(&pending.key) {
+            report.aged_deletes_acked += 1;
+        }
+    }
+    writer.replied += 1;
+    report.commands_done += 1;
 }
 
 /// Phase 6a (F-L04-02): see the call site. `Err` is a harness failure

@@ -708,6 +708,27 @@ fn audit(world: &Rc<RefCell<World>>, fleet: &TierFleet, report: &mut PressureRep
             stride_engagement(world, counters.demote_slices, counters.demote_sealed_bytes, report);
         }
     }
+    content_audit(world, fleet, report);
+    report.stalls = world.stalls;
+    report.stall_timeouts = world.timeouts;
+    report.throttled_progress = world.throttled_progress;
+    let mut latencies = world.stall_latencies_ns.clone();
+    latencies.sort_unstable();
+    let pick = |p: f64| match latencies.len() {
+        0 => 0,
+        n => latencies[((n as f64 * p) as usize).min(n - 1)],
+    };
+    report.stall_p50_ns = pick(0.50);
+    report.stall_p99_ns = pick(0.99);
+    report.trace_hash = hash64(
+        &report.stalls.to_le_bytes(),
+        report.trace_hash ^ world.trace_hash ^ report.stall_timeouts,
+    );
+}
+
+/// The byte-exact content audit: every key the model holds reads back its
+/// value, each one hashed into the trace in the model's order.
+fn content_audit(world: &mut World, fleet: &TierFleet, report: &mut PressureReport) {
     let keys: Vec<(Vec<u8>, Vec<u8>)> =
         world.model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     for (key, want) in keys {
@@ -727,21 +748,6 @@ fn audit(world: &Rc<RefCell<World>>, fleet: &TierFleet, report: &mut PressureRep
             }
         }
     }
-    report.stalls = world.stalls;
-    report.stall_timeouts = world.timeouts;
-    report.throttled_progress = world.throttled_progress;
-    let mut latencies = world.stall_latencies_ns.clone();
-    latencies.sort_unstable();
-    let pick = |p: f64| match latencies.len() {
-        0 => 0,
-        n => latencies[((n as f64 * p) as usize).min(n - 1)],
-    };
-    report.stall_p50_ns = pick(0.50);
-    report.stall_p99_ns = pick(0.99);
-    report.trace_hash = hash64(
-        &report.stalls.to_le_bytes(),
-        report.trace_hash ^ world.trace_hash ^ report.stall_timeouts,
-    );
 }
 
 /// The wide ring's engagement: the table's seal marks bucket at more than one

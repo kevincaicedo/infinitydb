@@ -1500,26 +1500,7 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
     }
     rig.send(subscriber, &encode(&[b"QUIT"]));
     let quit_sent = published;
-    let mut ok_at: Option<(Nanos, u64)> = None;
-    for _ in 0..STEPS_MAX {
-        if rig.ended(subscriber) {
-            break;
-        }
-        let ok = rig.clients[subscriber].replies.iter().position(|r| r.as_slice() == b"+OK\r\n");
-        if ok.is_some() && ok_at.is_none() {
-            ok_at = Some((rig.clock_now(), published));
-        }
-        if let Some((at, _)) = ok_at
-            && rig.clock_now().0 > at.0 + QUIT_FLUSH_NS_MAX
-        {
-            rig.violate(
-                Clause::here(),
-                "flush-unbounded: the subscriber's end did not follow its +OK".to_string(),
-            );
-            break;
-        }
-        rig.publish(publisher, &channel, &mut published);
-    }
+    let ok_at = rig.publish_until_ended(subscriber, publisher, &channel, &mut published);
     rig.until("the publisher's replies", |rig| {
         rig.clients[publisher].replies.len() as u64 > published
     });
@@ -1557,6 +1538,41 @@ fn quit_subscriber_leg(seed: u64) -> Rig {
 }
 
 impl Rig {
+    /// `publisher` publishes to `channel` at every step until `subscriber`,
+    /// its `QUIT` sent, ends: the instant and the publish count at which its
+    /// `+OK` was first read, if one was. An end that does not follow that
+    /// `+OK` within `QUIT_FLUSH_NS_MAX` is `flush-unbounded`.
+    fn publish_until_ended(
+        &mut self,
+        subscriber: usize,
+        publisher: usize,
+        channel: &[u8],
+        published: &mut u64,
+    ) -> Option<(Nanos, u64)> {
+        let mut ok_at: Option<(Nanos, u64)> = None;
+        for _ in 0..STEPS_MAX {
+            if self.ended(subscriber) {
+                break;
+            }
+            let replies = &self.clients[subscriber].replies;
+            let ok = replies.iter().position(|r| r.as_slice() == b"+OK\r\n");
+            if ok.is_some() && ok_at.is_none() {
+                ok_at = Some((self.clock_now(), *published));
+            }
+            if let Some((at, _)) = ok_at
+                && self.clock_now().0 > at.0 + QUIT_FLUSH_NS_MAX
+            {
+                self.violate(
+                    Clause::here(),
+                    "flush-unbounded: the subscriber's end did not follow its +OK".to_string(),
+                );
+                break;
+            }
+            self.publish(publisher, channel, published);
+        }
+        ok_at
+    }
+
     fn clock_now(&self) -> Nanos {
         use inf_foundation::time::Clock;
         self.clock.now()
