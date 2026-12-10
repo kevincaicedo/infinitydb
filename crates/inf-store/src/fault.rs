@@ -36,10 +36,11 @@
 //!   commit-half bound, and `measure_insert`'s push of its rows (`Growth::BuildStep4`, from
 //!   `measure_sums`) — the growth refuses: the building index's stop is noted (`Shortage`),
 //!   its rows of every write key cut, and the write goes on (ADR-0223 D10, D17).
-//! - `idx_validate_refuse` — `Keyspace::idx_create_validate` (a `CREATE`'s validate leg, after
-//!   its checks) — the cell refuses the leg `Reserve`, reserving nothing: the program's release
-//!   fan, every cell and the catalog as before, and no cell holding a reservation once the
-//!   ticket is dropped (ADR-0216 D3 step 2)
+//! - `idx_validate_refuse` — `Keyspace::idx_create_validate` and `Keyspace::idx_rebuild_validate`
+//!   (a `CREATE`'s or a `REBUILD`'s validate leg, after its checks) — the cell refuses the leg
+//!   `Reserve`, reserving nothing: the program's release fan, every cell and the catalog as
+//!   before, and no cell holding a reservation once the ticket is dropped (ADR-0216 D3 step 2);
+//!   a cell's own rebuild program so refused asks again after its cell's retry delay (D6)
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a

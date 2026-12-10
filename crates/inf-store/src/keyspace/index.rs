@@ -209,6 +209,13 @@ impl Keyspace {
         if rebuild.new <= rebuild.old {
             return Err(IndexError::StaleGeneration);
         }
+        // Fault point: this cell refuses the leg, the stand-in for any one
+        // cell's refusal: under the ticket no other refusal reaches a
+        // rebuild's program, whose refused end asks again after its cell's
+        // retry delay (ADR-0216 D6).
+        if inf_foundation::fault::fire(crate::fault::IDX_VALIDATE_REFUSE) {
+            return Err(IndexError::Reserve);
+        }
         Ok(IdxRebuildReserved { rebuild })
     }
 
