@@ -2378,59 +2378,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.zero_index_tax.get()
     }
 
-    /// Plants a defect in this cell's next numbered-db index bracket (see
-    /// [`BracketPlant`]): a test host's entry to the refusals a client meets
-    /// only through a defect of the plane.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn plant_index_bracket(&mut self, plant: BracketPlant) {
-        self.shared.bracket_plant.set(Some(plant));
-    }
-
-    /// Whether a planted bracket defect still waits for its write: `false`
-    /// once a write took it, the plant's engagement.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn index_bracket_planted(&self) -> bool {
-        self.shared.bracket_plant.get().is_some()
-    }
-
-    /// Whether this cell holds a validate leg's reservation (ADR-0216 D3):
-    /// none once no program holds the ticket.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn idx_reservation_held(&self) -> bool {
-        self.shared.idx_reserved.borrow().is_some()
-    }
-
-    /// A `CREATE`'s apply on this cell alone, as its fan reaches the cell at
-    /// any delay after a peer's: the declaration, its empty tree queued. A
-    /// test host's entry: the catalog is not told.
-    ///
-    /// # Errors
-    /// As [`Keyspace::idx_create`](inf_store::Keyspace::idx_create).
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn idx_declare_here(
-        &mut self,
-        spec: inf_store::IndexSpec,
-    ) -> Result<(), inf_store::IndexError> {
-        self.shared.store.borrow_mut().idx_create(spec)
-    }
-
-    /// The rebuild's apply on this cell alone, as the node-wide rebuild's fan
-    /// runs it on each cell (ADR-0216 D2; ADR-0139 A1.1 step 3): the index's
-    /// next generation, a fresh tree, and the walk whose end closes a window
-    /// a lost bracket opened. A test host's entry: the catalog is not told.
-    /// Answers the new generation.
-    ///
-    /// # Errors
-    /// `Unknown` for an undeclared index, `InvalidTransition` unless `Ready`.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn idx_rebuild(&mut self, id: inf_store::IndexId) -> Result<u64, inf_store::IndexError> {
-        let mut store = self.shared.store.borrow_mut();
-        let spec = store.idx_registry().get_by_id(id).ok_or(inf_store::IndexError::Unknown)?;
-        let generation = spec.generation + 1;
-        store.idx_rebuild(id, generation)?;
-        Ok(generation)
-    }
-
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump
     /// attempts a synchronous fast path per command before falling back to
     /// the async `dispatch_one`.
