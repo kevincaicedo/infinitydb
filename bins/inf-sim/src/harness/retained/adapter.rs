@@ -61,9 +61,11 @@ pub(crate) struct Port {
     /// the scenario's ledger, `overwrite`, `delete` or `edit`.
     pub(crate) ledger: BTreeMap<u64, &'static str>,
     /// Each deadline the scenario set, by key hash, in milliseconds: an
-    /// `Expiry` names a key due at or before its drain's `now`. No
-    /// scenario sets `maxmemory`, so an `Eviction` is red.
+    /// `Expiry` names a key due at or before its drain's `now`.
     pub(crate) deadlines: BTreeMap<u64, u64>,
+    /// Whether the scenario's `maxmemory` is set: an `Eviction` is legal
+    /// only while it is, and red in every other step.
+    pub(crate) eviction_phase: bool,
     /// Each violation with the property it breaks, so a reader keeps each
     /// property's first apart from the rest.
     pub(crate) violations: Vec<(Letter, String)>,
@@ -224,7 +226,7 @@ impl Port {
         let now = int(read.stall_ms);
         let mut bad = Vec::new();
         check_causes(port, batch, read, &mut bad);
-        check_deadlines(&self.deadlines, batch, read, &mut bad);
+        check_deadlines(&self.deadlines, self.eviction_phase, batch, read, &mut bad);
         if step == RetainedStep::Iteration && !batch.is_empty() {
             // A batch no step drained, judged as a writer's and red,
             // as only `m45-reply-retained` arms the log.
@@ -357,9 +359,11 @@ impl CellPort {
 }
 
 /// An `Expiry` names a key the scenario gave a deadline at or before the
-/// drain's `now`; an `Eviction` is red where no scenario sets `maxmemory`.
+/// drain's `now`; an `Eviction` is red outside the scenario's eviction
+/// phase, the steps its `maxmemory` is set.
 fn check_deadlines(
     deadlines: &BTreeMap<u64, u64>,
+    eviction_phase: bool,
     batch: &[RetainedEffect],
     read: &RetainedRead,
     bad: &mut Vec<String>,
@@ -376,7 +380,9 @@ fn check_deadlines(
                 }
             }
             RetainedEffect::Retired { cause: RetiredCause::Eviction, key_hash, .. } => {
-                bad.push(format!("an Eviction of key {key_hash:#x} outside an eviction phase"));
+                if !eviction_phase {
+                    bad.push(format!("an Eviction of key {key_hash:#x} outside an eviction phase"));
+                }
             }
             RetainedEffect::Retired { cause: RetiredCause::Step, .. }
             | RetainedEffect::Freed { .. }

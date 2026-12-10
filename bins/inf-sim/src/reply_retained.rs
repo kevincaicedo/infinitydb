@@ -8,7 +8,9 @@
 //! command. Its own driver, one command at a time, settled, none naming a
 //! key twice (asserted), records each command's op by key hash, the port's
 //! ledger of a `Step` retirement's cause, and each deadline it sets, the
-//! port's check of an `Expiry`. No `maxmemory` is set: an `Eviction` is red.
+//! port's check of an `Expiry`. An `Eviction` is red outside the eviction
+//! phase, the steps its `maxmemory` is set. The mesh is the shipped one: 16
+//! progress credits a peer, so one pass carries up to 16 `Cancel`s.
 //!
 //! 1. **K39.** Six documents of 256 KiB under one hash tag; six consumer
 //!    connections open a remote `JSON.GET` of each in one step; the
@@ -21,18 +23,26 @@
 //!    at its bound, ⌈its charge ÷ the least charge⌉, two or more.
 //! 3. **Stores.** A held document of database 1 retired first, then four of
 //!    database 0 past the cap: the rule frees in database 1, in that step.
-//! 4. **Queue.** Under a turn of one version, six documents' reads end at
-//!    once, and while three or more of them wait Queued one `DEL` retires a
-//!    held document past the cap: the rule frees a Queued version first.
+//! 4. **Queue.** Eight database 1 documents' reads end at once, and while
+//!    they wait Queued one `DEL` in database 0 retires a held document past
+//!    the cap: the rule frees a Queued version first, in database 1.
 //! 5. **Flush.** A nested and a flat document's reads held across `FLUSHDB`.
 //! 6. **Expiry.** A held and an unheld document given a 1 ms deadline.
-//! 7. **Writes.** Unheld overwrite, edit and delete.
+//! 7. **Writes.** Unheld overwrite, edit and delete; a held overwrite and a
+//!    held edit.
+//! 8. **Turns.** Five held versions Queued in one pass under the turn of 4:
+//!    one turn frees 4. At the boot cap and the const's turn, sixteen whose
+//!    payload passes `MAX_VAL_LEN` by one version: one turn frees fifteen
+//!    and stops with one Queued (the `maintain-bytes` leg).
+//! 9. **Eviction.** A held and an unheld document with a deadline under
+//!    `volatile-random` and a `maxmemory` of 1 B, both evicted.
 //!
 //! Each phase settles until the owner's account is empty; at the run's end
 //! every cell's port reads its drained check. FB15's liveness, held
 //! retirements, and FB16's, served steps, marked `Next`s and turns that
 //! free, each at least one a seed, else `VACUOUS`; so is each phase's own
-//! clause, the case its canaries read apart.
+//! clause, the case its canaries read apart, and each counter of the
+//! engagement set S0 owes (`ENGAGEMENT_SET`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -40,19 +50,23 @@ use std::os::fd::RawFd;
 use std::rc::Rc;
 
 use inf_alloc::BufferPool;
-use inf_fabric::{Mesh, MeshConfig};
+use inf_fabric::Mesh;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
+use inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER;
 use inf_server::{
     ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep, ServerPlane, StdSegmentFs,
     StreamEvent,
 };
-use inf_store::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
-use inf_store::{FreedBody, KeyspaceSeed, RetainedEffect, RetainedRead, SlotRouter, StoreConfig};
+use inf_store::limits::{REPLY_RELEASES_PER_TURN, REPLY_RETAINED_CHARGE_BYTES_MIN};
+use inf_store::{
+    FreedBody, KeyspaceSeed, MAX_VAL_LEN, RetainedEffect, RetainedRead, SlotRouter, StoreConfig,
+};
 
 use crate::driver::Violations;
+use crate::harness::BINARY_MESH;
 use crate::harness::retained::adapter::Port;
 use crate::harness::retained::oracle::Letter;
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
@@ -88,6 +102,43 @@ const STORES_DOCS: usize = 4;
 const QUEUE_DOCS: usize = 8;
 const QUEUE_DOC_BYTES: usize = 120_000;
 const QUEUE_HELD_BYTES: usize = 300_000;
+/// The count-of-4 leg's documents: one more than the turn, under the cap.
+const TURN_DOC_BYTES: usize = 180_000;
+/// The eviction phase's held document: 32 chunks of 64 KiB, so its read
+/// outlasts the phase's `CONFIG SET`s.
+const EVICTED_HELD_BYTES: usize = 2 << 20;
+/// The `maintain-bytes` leg: the `Cancel`s one pass carries from one peer,
+/// each document's payload such that all but one pass `MAX_VAL_LEN` and all
+/// but two do not.
+const BYTES_DOCS: usize = FABRIC_PROGRESS_CREDITS_PER_PEER as usize;
+const BYTES_DOC_BYTES: usize = 1_120_000;
+const _: () = assert!((BYTES_DOCS - 1) * BYTES_DOC_BYTES >= MAX_VAL_LEN);
+const _: () = assert!((BYTES_DOCS - 2) * (BYTES_DOC_BYTES + (16 << 10)) < MAX_VAL_LEN);
+const _: () = assert!(TURN_DOC_BYTES * (TURN_COUNT as usize + 1) < K39_CAP_BYTES as usize);
+/// The engagement set S0 owes (`REPLY-BYTES-oracle` §1.7), each counter
+/// above zero on every seed, else `VACUOUS`. Each pair is the port's
+/// `[held|unheld,cause]`.
+const ENGAGEMENT_SET: [&str; 19] = [
+    "[held,overwrite]",
+    "[unheld,overwrite]",
+    "[held,edit]",
+    "[unheld,edit]",
+    "[held,delete]",
+    "[unheld,delete]",
+    "[held,expiry]",
+    "[unheld,expiry]",
+    "[held,eviction]",
+    "[unheld,eviction]",
+    "cap_frees",
+    "revokes",
+    "cross_store_queued_frees",
+    "cross_store_revokes",
+    "learned",
+    "maintain_count_bound",
+    "maintain_bytes_bound",
+    "flushes",
+    "flush_frees_own",
+];
 const PHASE_STEPS_MAX: u64 = 200_000;
 
 type Plane = ServerPlane<Tap, StdSegmentFs>;
@@ -112,6 +163,12 @@ pub struct Reached {
     pub queue_waiting: u32,
     /// The flat and nested reads held when `FLUSHDB` was sent.
     pub flush_held_reads: u32,
+    /// The most versions one release turn freed, and the turns that freed
+    /// and left a Queued version behind.
+    pub turn_frees_max: u64,
+    pub turns_leaving_queued: u64,
+    /// The owner's evicted keys in the eviction phase.
+    pub evicted: u64,
     pub log_high_water: u64,
     pub engaged: BTreeMap<String, i64>,
 }
@@ -213,9 +270,13 @@ impl PlaneObserver for Tap {
         reached.asked += u64::from(
             step == RetainedStep::Ask && has(|e| matches!(e, RetainedEffect::Asked { .. })),
         );
-        reached.turns_freeing += u64::from(
-            step == RetainedStep::ReleaseTurn && has(|e| matches!(e, RetainedEffect::Freed { .. })),
-        );
+        if step == RetainedStep::ReleaseTurn {
+            let frees = batch.iter().filter(|e| matches!(e, RetainedEffect::Freed { .. })).count();
+            let frees = frees as u64;
+            reached.turns_freeing += u64::from(frees > 0);
+            reached.turn_frees_max = reached.turn_frees_max.max(frees);
+            reached.turns_leaving_queued += u64::from(frees > 0 && read.queued > 0);
+        }
         reached.log_high_water = reached.log_high_water.max(read.log_high_water);
         if let Some(watch) = seen.watch.as_mut()
             && step == RetainedStep::Command
@@ -274,6 +335,9 @@ struct Run {
     violations: Violations,
     owner: usize,
     keys: usize,
+    /// The owner's retained cap as its table was built, before the run
+    /// lowered it.
+    boot_cap: u64,
 }
 
 fn cell_id(cell: usize) -> CellId {
@@ -311,7 +375,8 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
     clock.advance(Nanos(1));
     let mut rng = SplitMix64::new(seed ^ 0x2E7A_0000);
     let owner = usize::try_from(rng.next_u64() % u64::from(CELLS)).expect("a cell");
-    let cells = Mesh::new(CELLS, MeshConfig::default()).into_iter().enumerate();
+    let cells = Mesh::new(CELLS, BINARY_MESH).into_iter().enumerate();
+    let mut boot_cap = 0;
     let built = cells.map(|(index, fabric)| {
         let cell = u16::try_from(index).expect("a u16 cell");
         let net = CellNet::new(cell, seed, Plant::None);
@@ -333,6 +398,7 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
         plane.arm_retained_for_sim(RETAINED_EFFECTS_PER_STEP_MAX);
         if index == owner {
+            boot_cap = plane.reply_retained_for_sim().cap_bytes;
             plane.set_reply_retained_cap_for_sim(K39_CAP_BYTES);
             plane.set_reply_turn_for_sim(TURN_COUNT);
         }
@@ -347,8 +413,9 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
         );
         Cell { reactor, plane, net }
     });
+    let cells: Vec<Cell> = built.collect();
     Run {
-        cells: built.collect(),
+        cells,
         clock,
         tap: Rc::clone(tap),
         step: 0,
@@ -357,6 +424,7 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
         violations: Violations::new(),
         owner,
         keys: 0,
+        boot_cap,
     }
 }
 
@@ -365,12 +433,16 @@ impl Run {
         1 - self.owner
     }
 
-    /// One scheduler step: every cell but `held` runs an iteration, then
-    /// every client reads.
+    /// One scheduler step: every cell but `held` runs an iteration, the
+    /// consumer before the owner, then every client reads. So what the owner
+    /// sends in a step reaches the consumer in the next, whichever cell the
+    /// seed made the owner: a stream begun in a step has no `Next` in the
+    /// owner's ring while the consumer is held from the following one.
     fn step(&mut self, held: Option<usize>) {
         self.step += 1;
-        for (index, cell) in self.cells.iter_mut().enumerate() {
+        for index in [self.other(), self.owner] {
             if held != Some(index) {
+                let cell = &mut self.cells[index];
                 cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
             }
         }
@@ -630,27 +702,34 @@ fn stores(run: &mut Run, writer: usize, tag: &str) {
     run.settle("stores");
 }
 
-/// The cap rule meets a Queued version: eight held documents are retired
-/// and their readers reset, the owner paused until every cancel is sent.
-/// The owner applies one cancel an iteration, its version Queued until that
-/// iteration's MAINTAIN turn; the `DEL` of a ninth held document, sent
-/// before the owner resumes, executes after its first FABRIC-IN pass and
-/// passes the cap: the rule frees the Queued version before any Held.
+/// The cap rule meets a Queued version in another store: eight held
+/// documents of database 1 are retired and their readers reset, the owner
+/// paused until every cancel is in its ring. One FABRIC-IN pass applies
+/// them, their versions Queued until that iteration's MAINTAIN turn; the
+/// `DEL` of a held document of database 0, sent before the owner resumes,
+/// executes after that pass and passes the cap: the rule frees a Queued
+/// version of database 1 before any Held.
 fn queue(run: &mut Run, writer: usize, tag: &str) {
     let queued: Vec<Vec<u8>> =
         (0..QUEUE_DOCS).map(|i| format!("{tag}:queue:{i}").into_bytes()).collect();
     let held = format!("{tag}:queue:held").into_bytes();
     let body = doc(QUEUE_DOC_BYTES, false);
+    run.select(writer, b"1", None);
     for key in &queued {
         run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
     }
+    run.select(writer, b"0", None);
     let body = doc(QUEUE_HELD_BYTES, false);
     run.command(writer, &[b"JSON.SET", &held, b"$", &body], &[&held], "overwrite");
-    let mut keys = queued.clone();
-    keys.push(held.clone());
-    if let Some(readers) = run.hold_reads(&keys) {
+    let mut reads: Vec<(&[u8], &[u8])> =
+        queued.iter().map(|key| (&b"1"[..], key.as_slice())).collect();
+    reads.push((b"0", &held));
+    if let Some(readers) = run.hold_reads_in(&reads) {
+        let other = run.other();
+        run.select(writer, b"1", Some(other));
         let (argv, named) = del_of(&queued);
         run.under_hold(writer, &argv, &named, "delete");
+        run.select(writer, b"0", Some(other));
         if run.reset_readers(&readers[..QUEUE_DOCS]) {
             let watch = run.watched(writer, &[b"DEL", &held], &[&held], None);
             let waiting = watch.queued_before.unwrap_or(0);
@@ -706,7 +785,9 @@ fn expiry(run: &mut Run, writer: usize, tag: &str) {
     run.settle("expiry");
 }
 
-/// Unheld overwrite, edit and delete.
+/// Unheld overwrite, edit and delete; then an overwrite and an edit of two
+/// documents a held read streams, each a copy (ADR-0229 D9: a mutation
+/// never edits held bytes in place).
 fn writes(run: &mut Run, writer: usize, tag: &str) {
     let key = format!("{tag}:w").into_bytes();
     run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":1}"], &[&key], "overwrite");
@@ -714,6 +795,81 @@ fn writes(run: &mut Run, writer: usize, tag: &str) {
     run.command(writer, &[b"JSON.SET", &key, b"$.a", b"3"], &[&key], "edit");
     run.command(writer, &[b"DEL", &key], &[&key], "delete");
     run.settle("writes");
+    let over = format!("{tag}:hw:over").into_bytes();
+    let edit = format!("{tag}:hw:edit").into_bytes();
+    let body = format!("{{\"a\":1,\"pad\":\"{}\"}}", "a".repeat(K39_DOC_BYTES)).into_bytes();
+    for key in [&over, &edit] {
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+    }
+    if run.hold_reads(&[over.clone(), edit.clone()]).is_some() {
+        run.under_hold(writer, &[b"JSON.SET", &over, b"$", b"1"], &[&over], "overwrite");
+        run.under_hold(writer, &[b"JSON.SET", &edit, b"$.a", b"2"], &[&edit], "edit");
+    }
+    run.settle("held-writes");
+}
+
+/// Holds a read of each key's document of `bytes`, overwrites each under
+/// the hold, then resets the readers, the owner paused until every
+/// `Cancel` is in its ring: the owner's next pass applies them all, and
+/// every version waits Queued for one MAINTAIN turn.
+fn queued_at_once(run: &mut Run, writer: usize, keys: &[Vec<u8>], bytes: usize) {
+    let body = doc(bytes, false);
+    for key in keys {
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+    }
+    let Some(readers) = run.hold_reads(keys) else { return };
+    for key in keys {
+        run.under_hold(writer, &[b"JSON.SET", key, b"$", b"1"], &[key], "overwrite");
+    }
+    run.reset_readers(&readers);
+}
+
+/// OQ-4's leg at a count of 4, then the `maintain-bytes` leg at the boot
+/// cap and the const's turn (`REPLY-BYTES-oracle` §1.7).
+fn turns(run: &mut Run, writer: usize, tag: &str) {
+    let keys: Vec<Vec<u8>> =
+        (0..=TURN_COUNT).map(|i| format!("{tag}:turn:{i}").into_bytes()).collect();
+    queued_at_once(run, writer, &keys, TURN_DOC_BYTES);
+    run.settle("turn-count");
+    let turn = u64::try_from(REPLY_RELEASES_PER_TURN).expect("a u64 turn");
+    run.owner_limits(run.boot_cap, turn);
+    let keys: Vec<Vec<u8>> =
+        (0..BYTES_DOCS).map(|i| format!("{tag}:bytes:{i}").into_bytes()).collect();
+    queued_at_once(run, writer, &keys, BYTES_DOC_BYTES);
+    run.settle("maintain-bytes");
+    run.owner_limits(K39_CAP_BYTES, TURN_COUNT);
+}
+
+/// A held and an unheld document given a deadline far past the run, then
+/// `maxmemory-policy volatile-random` and `maxmemory` 1 B: the owner's
+/// eviction slice evicts both, the held one retired as a delete is.
+/// `maxmemory` 0 ends the phase; only inside it is an `Eviction` legal.
+/// `CONFIG SET` is every cell's, so the consumer runs through it: the held
+/// document, at the boot cap, is long enough that its read is still
+/// streaming when the consumer is held for the eviction.
+fn eviction(run: &mut Run, writer: usize, tag: &str) {
+    run.owner_limits(run.boot_cap, TURN_COUNT);
+    let held = format!("{tag}:ev:held").into_bytes();
+    let unheld = format!("{tag}:ev:unheld").into_bytes();
+    for (key, bytes) in [(&held, EVICTED_HELD_BYTES), (&unheld, K39_DOC_BYTES)] {
+        let body = doc(bytes, false);
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"EXPIRE", key, b"86400"], &[key], "expire");
+    }
+    if run.hold_reads(std::slice::from_ref(&held)).is_some() {
+        let (owner, other) = (run.owner, run.other());
+        let evicted = run.read(owner).evicted_keys;
+        let policy: [&[u8]; 4] = [b"CONFIG", b"SET", b"maxmemory-policy", b"volatile-random"];
+        run.command(writer, &policy, &[], "config");
+        run.tap.borrow_mut().port.eviction_phase = true;
+        run.command(writer, &[b"CONFIG", b"SET", b"maxmemory", b"1"], &[], "config");
+        run.drive("eviction", Some(other), |run| run.read(owner).evicted_keys >= evicted + 2);
+        run.command(writer, &[b"CONFIG", b"SET", b"maxmemory", b"0"], &[], "config");
+        run.tap.borrow_mut().port.eviction_phase = false;
+        run.tap.borrow_mut().reached.evicted = run.read(owner).evicted_keys - evicted;
+    }
+    run.settle("eviction");
+    run.owner_limits(K39_CAP_BYTES, TURN_COUNT);
 }
 
 impl Run {
@@ -740,9 +896,17 @@ impl Run {
             ("served", reached.served > 0),
             ("next-marked", reached.asked > 0),
             ("turn-frees", reached.turns_freeing > 0),
+            ("turn-leaves-queued", reached.turns_leaving_queued > 0),
+            ("eviction-both", reached.evicted >= 2),
         ] {
             if !engaged {
                 let text = format!("VACUOUS reply-retained: {clause} — reached by no step");
+                self.violations.push(text);
+            }
+        }
+        for counter in ENGAGEMENT_SET {
+            if reached.engaged.get(counter).is_none_or(|count| *count <= 0) {
+                let text = format!("VACUOUS reply-retained: {counter} — engaged by no step");
                 self.violations.push(text);
             }
         }
@@ -757,7 +921,11 @@ pub fn run_reply_retained_scenario(seed: u64) -> ReplyRetainedReport {
     let writer = run.connect(run.owner);
     k39(&mut run, writer, &tag);
     run.take_port_violations();
-    for phase in [floor, stores, queue, flush, expiry, writes] {
+    // The vacuity plant: the eviction phase skipped, so the engagement set's
+    // eviction pairs are reached by no step.
+    let last: fn(&mut Run, usize, &str) =
+        if cfg!(inf_canary_reply_eviction_phase_skipped) { |_, _, _| {} } else { eviction };
+    for phase in [floor, stores, queue, flush, expiry, writes, turns, last] {
         if run.violations.is_empty() {
             phase(&mut run, writer, &tag);
             run.take_port_violations();

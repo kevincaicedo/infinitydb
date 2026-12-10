@@ -2363,6 +2363,9 @@ ordered_rows=(
   # I23's assert: no step's end finds the stream's heap past what its open asked. Planted, the
   # open asked nothing for the emitter, and the first step's end reads its frames.
   "inf_canary_reply_emitter_uncharged crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte passed the own bytes its open asked"
+  # A vacuity plant: m45-reply-retained's eviction phase skipped, so the engagement set's
+  # eviction pairs are reached by no step and the run is VACUOUS on the first of them.
+  "inf_canary_reply_eviction_phase_skipped m45-reply-retained [held,eviction]"
   # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0229
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.

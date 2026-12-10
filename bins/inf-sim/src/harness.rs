@@ -268,7 +268,7 @@ const fn progress_mesh(
 pub(crate) const FROZEN_MESH: MeshConfig = scenario_mesh(1024, 256);
 
 /// The shipped binary's mesh, from the rows the binary reads.
-const BINARY_MESH: MeshConfig = progress_mesh(
+pub(crate) const BINARY_MESH: MeshConfig = progress_mesh(
     inf_server::limits::FABRIC_RING_SLOTS_PER_PEER,
     inf_server::limits::FABRIC_CREDITS_PER_PEER,
     inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER,
