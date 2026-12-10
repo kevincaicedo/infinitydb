@@ -42,6 +42,7 @@ inf-log/manifest_decode	crates/inf-log/src/manifest.rs	cast,arith	deny
 inf-log/manifest_decode	crates/inf-log/src/meta.rs	cast,arith	deny
 inf-log/segment_read	crates/inf-log/src/reader.rs	cast,arith	deny
 inf-query/fuzz_access_program	crates/inf-query/src/access.rs	cast,arith	deny
+inf-query/fuzz_access_program	crates/inf-query/src/leg.rs	cast,arith	deny
 inf-query/fuzz_partiql_parse	crates/inf-query/src/partiql/lex.rs	cast,arith	deny
 inf-query/fuzz_partiql_parse	crates/inf-query/src/partiql/parse.rs	cast,arith	deny
 inf-query/fuzz_partiql_parse	crates/inf-query/src/partiql/compile.rs	cast,arith	deny

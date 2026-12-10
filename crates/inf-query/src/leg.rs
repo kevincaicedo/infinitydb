@@ -142,7 +142,7 @@ pub fn run_leg(
         .filter(|r| r.seek == Seek::Within)
         .zip(resume.as_ref())
         .map(|(r, (position, _))| (position.entry_ref, r.key, r.pk));
-    let mut leg = Leg { page: LegPage::default(), bytes: 0 };
+    let mut leg = Leg { page: LegPage::default(), room: request.bytes_max };
     loop {
         let peeked = match pager.peek(view.tree()) {
             Ok(peeked) => peeked,
@@ -201,8 +201,8 @@ fn judge(
 
 struct Leg {
     page: LegPage,
-    /// The items' bytes in the reply so far.
-    bytes: usize,
+    /// The reply's allowance its items have left.
+    room: usize,
 }
 
 impl Default for LegPage {
@@ -244,11 +244,10 @@ impl Leg {
         let stored_len = view.stored_len(member);
         let stored = usize::try_from(stored_len).unwrap_or(usize::MAX);
         let cost = (request.item_bytes)(key.len(), member.key().len(), Some(stored));
-        let fits = cost <= request.bytes_max.saturating_sub(self.bytes);
-        if fits {
+        if let Some(left) = self.room.checked_sub(cost) {
             let bytes = view.stored_bytes(member).map_err(LegError::Store)?;
             debug_assert_eq!(bytes.len(), stored, "the stored length is the bytes'");
-            self.bytes = self.bytes.saturating_add(cost);
+            self.room = left;
             self.push(key, member.key(), LegBody::Inline(bytes));
             return Ok(None);
         }
