@@ -2456,9 +2456,9 @@ ordered_rows=(
   # In m45-reply-retained: K39's held 256 KiB documents charged the least charge; the cell's
   # counts read below the port's.
   "inf_canary_reply_source_uncharged m45-reply-retained cell_counts"
-  # ADR-0229 A2: a serve's drains skipped; its Pulled lands in another step's batch, red on
-  # the step-kind table in m45-reply-retained.
-  "inf_canary_reply_step_merged m45-reply-retained carries.Pulled"
+  # ADR-0229 A2: a serve's drains skipped; its batch (its Pulled, its Ended) lands in another
+  # step's, red on the step-kind table in m45-reply-retained, whichever effect it reads first.
+  "inf_canary_reply_step_merged m45-reply-retained carries."
   # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
   # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
   # node reads the same plant by hand (no row kind runs it against a planted node).
