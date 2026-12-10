@@ -379,8 +379,9 @@ mod tests {
     /// slab and the fabric gate's holders. The gate row's threshold and the `binary` canaries'
     /// planted bytes (`conn` slots and gate holders doubled, the wait nodes oversized) are these
     /// strides' products, so a stride that moves turns this red until they move with it. The
-    /// pool of wait nodes' resident bill and its watermark gate's entry array are computed
-    /// beside the bill and sit in its per-cell remainder, so they move no threshold. The bill
+    /// pool of wait nodes' resident bill, its watermark gate's entry array, the index reclaim
+    /// queue and the fabric drain's rooms are computed beside the bill and sit in its per-cell
+    /// remainder, so they move no threshold. The bill
     /// is the shipped node's, built with its default features: a slim build's strides are its
     /// own.
     #[test]
@@ -517,16 +518,40 @@ mod tests {
         println!(
             "the_idle_bill_and_its_plants_follow_the_strides: reclaim queue {reclaim} B a cell"
         );
-        assert!((1_000..1_000_000).contains(&reclaim), "the comment's figure has one group");
-        let grouped = format!("{},{:03}", reclaim / 1_000, reclaim % 1_000);
+        // A figure the comment writes with one thousands separator.
+        let grouped = |bytes: u64| {
+            assert!((1_000..1_000_000).contains(&bytes), "the comment's figure has one group");
+            format!("{},{:03}", bytes / 1_000, bytes % 1_000)
+        };
+        let reclaim_grouped = grouped(reclaim);
         assert!(
-            gates.contains(&format!("reclaim queue's slot array, {grouped} B a cell")),
-            "the bill's comment does not name the reclaim queue's {grouped} B a cell"
+            gates.contains(&format!("reclaim queue's slot array, {reclaim_grouped} B a cell")),
+            "the bill's comment does not name the reclaim queue's {reclaim_grouped} B a cell"
+        );
+        // The fabric drain's three rooms and the capped streams' room, reserved at each cell's
+        // boot in the per-cell remainder (ADR-0229 D3, D9): the producer's answers and their
+        // one chunk, the consumer's pump wakes and grants, one entry a drained frame each, and
+        // the S streams a cap ends in one open; the bill's comment names their sum.
+        let answers = super::super::stream_producer::ProducerOut::for_drain().bytes() as u64;
+        let (pumps, grants) = super::super::stream_consumer::StreamWakes::for_drain().room();
+        let wakes = pumps * size_of::<inf_runtime::TaskId>()
+            + grants * size_of::<inf_foundation::CellId>();
+        let capped = u64::from(streams.streams_max) * size_of::<inf_fabric::StreamId>() as u64;
+        let rooms = answers + wakes as u64 + capped;
+        println!(
+            "the_idle_bill_and_its_plants_follow_the_strides: drain rooms {rooms} B a cell \
+             (answers and chunk {answers} B, wakes {wakes} B, capped streams {capped} B)"
+        );
+        let rooms_grouped = grouped(rooms);
+        assert!(
+            gates.contains(&format!("; {rooms_grouped} B a cell (sizes as the")),
+            "the bill's comment does not name the drain's rooms' {rooms_grouped} B a cell"
         );
         assert!(
-            pool + entries + reclaim < REMAINDER_BYTES_CELL,
-            "the pool's {pool} B, its entries' {entries} B and the reclaim queue's {reclaim} B \
-             a cell pass the per-cell remainder, {REMAINDER_BYTES_CELL} B"
+            pool + entries + reclaim + rooms < REMAINDER_BYTES_CELL,
+            "the pool's {pool} B, its entries' {entries} B, the reclaim queue's {reclaim} B and \
+             the drain's rooms' {rooms} B a cell pass the per-cell remainder, \
+             {REMAINDER_BYTES_CELL} B"
         );
         // The oversized-pool canary: the pool and its entry array over (1 + k) T, k the fewest
         // counts of T whose node and entry bytes pass ten times the idle-resident tool's
