@@ -2355,7 +2355,7 @@ ordered_rows=(
   "inf_canary_reply_early_bulk_header crate-test inf-server lib a_stream_lost_before_its_first_byte_answers_one_whole_tryagain one whole refusal"
   # ADR-0229 A2: the held payload's Retired left out of the effect log; in m45-reply-retained
   # the store's charge reads above the port's books.
-  "inf_canary_reply_effect_log_drops m45-reply-retained counts"
+  "inf_canary_reply_effect_log_drops m45-reply-retained cell_counts"
   # A stream's open asks own bytes for what its emitter keeps, the least charge for a nested
   # document, before any step (ADR-0229 D9, I23). Planted, the open asks nothing for the
   # emitter, so the stream of a document two containers deep is charged nothing.
@@ -2455,7 +2455,7 @@ ordered_rows=(
   "inf_canary_reply_source_uncharged crate-test inf-store lib a_held_version_is_charged_at_its_retirement_what_its_free_releases charged what its free releases"
   # In m45-reply-retained: K39's held 256 KiB documents charged the least charge; the cell's
   # counts read below the port's.
-  "inf_canary_reply_source_uncharged m45-reply-retained counts"
+  "inf_canary_reply_source_uncharged m45-reply-retained cell_counts"
   # ADR-0229 A2: a serve's drains skipped; its Pulled lands in another step's batch, red on
   # the step-kind table in m45-reply-retained.
   "inf_canary_reply_step_merged m45-reply-retained carries.Pulled"

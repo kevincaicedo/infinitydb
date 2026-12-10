@@ -888,9 +888,10 @@ impl Oracle {
         let differs =
             cell.counts.iter().zip(ours).any(|(theirs, ours)| theirs.is_some_and(|t| t != ours));
         if differs {
+            // `cell_counts`, one token: a canary row names this check alone.
             self.fail(
                 Letter::X,
-                format!("cell counts {:?}, bytes that exist {ours:?}", cell.counts),
+                format!("cell_counts {:?}, bytes that exist {ours:?}", cell.counts),
             );
         }
         let queued: BTreeSet<Vid> = cell.queue.iter().copied().collect();
