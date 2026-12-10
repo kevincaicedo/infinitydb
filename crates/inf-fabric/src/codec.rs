@@ -646,11 +646,21 @@ impl PageItem<'_> {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         let body = match self.body {
-            ItemBody::Inline(bytes) => bytes_len(bytes),
-            ItemBody::Stub { .. } => 8,
+            ItemBody::Inline(bytes) => Some(bytes.len()),
+            ItemBody::Stub { .. } => None,
         };
-        self.at.encoded_len().saturating_add(1).saturating_add(body)
+        page_item_len(self.at.key.len(), self.at.pk.len(), body)
     }
+}
+
+/// The bytes [`encode_page_reply`] writes for an item of these lengths:
+/// its position, its tag, and its stored bytes (`Some`) or a stub's 8-byte
+/// length (`None`). A leg sizes its allowance by it before it copies.
+#[must_use]
+pub fn page_item_len(key_len: usize, pk_len: usize, stored_len: Option<usize>) -> usize {
+    let prefixed = |len: usize| varint_len(len as u64).saturating_add(len);
+    let body = stored_len.map_or(8, prefixed);
+    prefixed(key_len).saturating_add(prefixed(pk_len)).saturating_add(1).saturating_add(body)
 }
 
 impl Op<'_> {

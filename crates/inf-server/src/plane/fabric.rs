@@ -238,8 +238,13 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         Op::IdxLeg { token, leg } => {
             super::idx_ddl::handle_leg(shared, from, token, leg, scratch, staged);
         }
-        // No cell sends a query leg until the coordinator's leg lands: a
-        // peer's is refused, never read.
+        // A leg of an `INF.QL` page (ADR-0141 D3, D4).
+        #[cfg(feature = "query")]
+        Op::QueryOp { token, leg } => {
+            super::query_leg::handle_leg(shared, from, token, leg, scratch, staged);
+        }
+        // A build without the query surface reads no leg.
+        #[cfg(not(feature = "query"))]
         Op::QueryOp { token, .. } => staged.push((from, token, StagedReply::Refused)),
         Op::AdoptConn { token, fd } => {
             // ADR-0128: a peer's accepted socket becomes this cell's once

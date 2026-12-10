@@ -278,6 +278,28 @@ const fn decimal_digits(mut value: u64) -> usize {
     digits
 }
 
+/// Bytes of an `INF.QL` leg's reply before its items: its end and
+/// frontier tags, the frontier at its longest (an index key of
+/// `ORDERED_KEY_MAX` and a primary key of `MAX_KEY_LEN`, each behind a
+/// two-byte length) and the item count's varint at its widest. Owner: the
+/// leg, which sizes its items' allowance by it. Crossing: none; a term of
+/// [`QL_LEG_BYTES_MAX`].
+#[cfg(feature = "query")]
+pub const QL_LEG_HEADER_BYTES_MAX: usize =
+    1 + 1 + (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 10;
+
+/// Items' bytes one `INF.QL` leg's reply carries (ADR-0142 A1.3): a reply
+/// travels inline at most one chunk, so the leg's allowance is that chunk
+/// less its header. Owner: the leg on its cell. Crossing: a match that
+/// does not fit ends the leg `Budget` before it; the leg's first over it is
+/// a stub, its position and stored length, fetched alone.
+#[cfg(feature = "query")]
+pub const QL_LEG_BYTES_MAX: usize =
+    inf_fabric::limits::REPLY_CHUNK_BYTES_MAX - QL_LEG_HEADER_BYTES_MAX;
+
+#[cfg(feature = "query")]
+const _: () = assert!(QL_LEG_HEADER_BYTES_MAX == 1_295, "the longest frontier, two tags, a count");
+
 /// The recovery step budget's price (ADR-0174 A1) of one boot file
 /// operation outside replay — in the start step's tier map, an open of an
 /// existing tier file, a truncate, a removal, a directory listing's open

@@ -16,13 +16,17 @@ inf-runtime.workspace = true
 inf-wire.workspace = true
 inf-store = { workspace = true, default-features = false }
 inf-doc = { workspace = true, optional = true }
+inf-query = { workspace = true, optional = true }
 
 [features]
 # The document command surface (M3-S11/S12; ADR-0041 D3). Default-on;
 # slim builds disable it and carry zero document/path code (L11) — the
 # `JSON.*` registry rows then answer unknown-command.
-default = ["doc"]
+default = ["doc", "query"]
 doc = ["inf-store/doc", "dep:inf-doc"]
+# The `INF.QL` surface (ADR-0072 D9, the `doc` precedent): a statement's
+# legs and its coordinator. Default-on; slim builds compile it out.
+query = ["doc", "dep:inf-query"]
 # M4.5-S37 step 1: the blind-overwrite *ceiling* arm — an UNSOUND
 # measurement instrument (a cold candidate is treated as absent, the old
 # record orphaned) that bounds what ADR-0085 D5's verifying cold read

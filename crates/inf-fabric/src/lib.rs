@@ -31,7 +31,7 @@ pub use codec::{
     LegRefusal, MAX_APPLY_ARGS, MAX_BATCH_OPS, MAX_INLINE_APPLY_ARGS, Op, Outcome, PageItem,
     PageReply, ProgressToken, QueryLeg, QueryResume, QuerySeek, ReleaseCause, StreamAction,
     StreamId, StreamLength, StreamResult, WriteFlags, decode, decode_page_reply, encode,
-    encode_page_reply, encoded_len, page_reply_len,
+    encode_page_reply, encoded_len, page_item_len, page_reply_len,
 };
 #[cfg(not(loom))]
 pub use mesh::{

@@ -21,7 +21,7 @@ Status column tracks arrival.
 | PartiQL subset v1 (grammar + total compiler + statement cache) | `inf-query` | implemented (M4.5-S09, ADR-0080 — `partiql::compile`/`StatementCache`/`CatalogView`; contract: `docs/partiql-subset.md` + the 303-case golden suite) |
 | Predicate VM bytecode v1 | `inf-query` | implemented (M4.5-S07/S08, ADR-0079 — `predicate::PredicateProgram` + `PredicateVm`; two meters: fuel, and the command's `EntryMeter`, which `PredicateVm::eval` borrows from its caller and its path walks and string compares charge; a spent one answers `TooManyEntries` with fuel left, apart from `FuelExhausted`; no suspension point (ADR-0217 D11)) |
 | Resumable JSON serializer (a document's bytes stepped through check → measure → emit, each step under a byte budget and a work budget, into a caller's sink) | `inf-doc` | implemented (M4.5-S45 — `OwnedEmit<Check \| Measure \| Emit>`, `StepBudget { bytes_max, nodes_max }`, `EmitSink`, `EmitStep`, `EmitError`; a step passes its byte budget by at most `limits::EMIT_OVERSHOOT_BYTES_MAX` and its work budget by one value; the measured length is the emitted length; plain documents only, the interned form refused) |
-| `QueryOp` codec (fabric v1.2) | `inf-fabric` | pending (M4.5-S11) |
+| `QueryOp` codec (opcode 11) and its leg | `inf-fabric`, `inf-query`, `inf-server` | codec and peer leg implemented (M4.5-S11); the coordinator pending |
 | Cursor wire format (opaque, CRC + version + shape + {index id, generation} binding) | `inf-server` | pending (M4.5-S11 — the binding half exists as `validate_binding`, S03) |
 
 ## Registration surface (M4.5-S03; ADR-0216 D10, ADR-0072 D2)
@@ -424,15 +424,28 @@ Status column tracks arrival.
   path lives in the cache, not per execution). Rejections are never
   cached.
 - **Page step (ADR-0141 D3, D4):** `inf_query::page::RangePager` — the
-  resume-key length gate, the seek (`Seek::After` or `Seek::At` a
-  `(key, ref)` pair, clamped to the lower edge;
+  resume-key length gate, the seek (`Seek::After`, `Seek::Within` or
+  `Seek::At` a `(key, ref)` pair, clamped to the lower edge;
   `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
   the scan quota (entries **examined**, not matched), then `peek` of a
   candidate. `consume(peeked, verdict)` is the only call that moves the
   frontier `F`, so a match the caller could not take is met again by the
   next page; a page ends `PageEnd::{Exhausted, Limit, Budget}`, and only
-  `Budget` has a next page. S11 drives it per leg and owns resolution,
-  TTL filtering, the merge, wire assembly and yields.
+  `Budget` has a next page. The next page's seek from `W` = (key, pk) is
+  `merge::seek_for`'s: `After` on a cell under `W`'s, `Within` on `W`'s
+  own (at the entry, its alias group's records up to `W.pk` passed by full
+  primary key), `At` on a cell above.
+- **A leg (ADR-0141 D2 to D4, ADR-0142 A1.3):** `inf_query::leg::run_leg`
+  drives the pager inside `Keyspace::with_index` on its cell: each entry
+  resolved to its records, each record passed when expired or refused by
+  the residual (`QL_PREDICATE_FUEL` an evaluation, the command's entry
+  meter), each match buffered as its canonical stored bytes while the
+  leg's reply holds `QL_LEG_BYTES_MAX`; a first match over it is a stub.
+  The leg counts and reports `F` by record, `(key, pk)`, so a leg that
+  stops inside an alias group leaves the group to the next leg's
+  `Within`. At most `QL_SCAN_QUOTA` entries a leg. A peer answers a
+  `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
+  statement's error line, a refusal the leg's typed end.
 - **Scan consent:** the `FROM ns.SCAN` grammar and
   `AccessStep::Scan` compile here (grammar is one contract); S14 owns
   execution, rate limits, and the storm proof. `SCAN` is a reserved

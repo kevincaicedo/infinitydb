@@ -89,6 +89,8 @@ mod retained_sim;
 pub use observer::{NoopObserver, Observed, PlaneObserver, RetainedStep, StreamEvent};
 mod publish;
 mod pumps;
+#[cfg(feature = "query")]
+mod query_leg;
 // The subscribe family's canaries that are another order of its steps.
 #[cfg(any(
     inf_canary_push_confirm_before_ack,

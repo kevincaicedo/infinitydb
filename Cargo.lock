@@ -472,6 +472,7 @@ dependencies = [
  "inf-fabric",
  "inf-foundation",
  "inf-log",
+ "inf-query",
  "inf-runtime",
  "inf-server",
  "inf-simd",
