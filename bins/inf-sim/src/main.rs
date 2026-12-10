@@ -2280,6 +2280,10 @@ const CUT_DRAWS_JUDGED: u64 = 8;
 /// Draws of the walking points past which a cut must have met a word
 /// waiting for its log.
 const WALK_DRAWS_JUDGED: u64 = 32;
+/// Draws of the walking points past which a cut must have met a copy still
+/// walking: about one in eight lands there (800 seeds: 11 of about 95), so a
+/// shard misses all of 160 about once in 10⁹ shards.
+const WALK_LANDING_DRAWS_JUDGED: u64 = 160;
 
 impl Fold for DdlCutFold {
     type Report = inf_sim::DdlReport;
@@ -2335,6 +2339,9 @@ impl Fold for DdlCutFold {
             .filter(|&i| points[i].starts_with("walking/"))
             .map(|i| self.drawn[i])
             .sum();
+        if walking >= WALK_LANDING_DRAWS_JUDGED && self.walk == 0 {
+            clauses.push(format!("VACUOUS m45-ddl-cut: {walking} walking cuts, none in a walk"));
+        }
         if walking >= WALK_DRAWS_JUDGED && self.log == 0 {
             clauses.push(format!(
                 "VACUOUS m45-ddl-cut: {walking} walking cuts, none at a word waiting for its log"

@@ -77,8 +77,9 @@ pub enum Landing {
     Flipped,
 }
 
-/// A life's corpus: the scenario's documents, or a `reclaim` cut's, whose
-/// wide keys give each tree more chunks than a tick's trim budget frees.
+/// A life's corpus: the scenario's documents, or a `reclaim` or `walking`
+/// cut's, whose wide keys give each tree more chunks than a tick's trim
+/// budget frees, and whose count spans a walk over many ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Corpus {
     Narrow,
@@ -194,7 +195,12 @@ fn life(run: &mut Run<'_>, mut node: Node) {
     run.trace.extend_from_slice(label.as_bytes());
     // A reclamation spans steps only where a tick's trim budget cannot free
     // the retired tree whole: wide keys, so the tree holds that many chunks.
-    let corpus = if stage == Stage::Reclaim { Corpus::Wide } else { Corpus::Narrow };
+    // A walk spans steps only over a corpus more ticks walk than a narrow
+    // one's few: the same wide corpus, so a walking cut lands mid-walk.
+    let corpus = match stage {
+        Stage::Reclaim | Stage::Walking => Corpus::Wide,
+        Stage::Reserved | Stage::BeforeSwap | Stage::AfterSwap | Stage::ApplyLegs => Corpus::Narrow,
+    };
     let mut named = BTreeSet::new();
     let Some(ns) = prehistory(run, &mut node, corpus, &mut named) else { return };
     let mut client = MiniClient::connect(&mut node, origin);
@@ -446,8 +452,24 @@ fn walking(
     model_verb(run, verb, ns);
     let name: &[u8] = if verb == Verb::Create { b"c" } else { b"a" };
     let expect = *run.model.live.get(name)?;
-    let steps = run.rng.next_u64() % WALK_STEPS_MAX;
+    let cells = usize::from(run.scenario.cells);
+    // Half the draws cut at the first step a copy of the pair walks, so a
+    // walk's few ticks are met as often as the log's wait and the flip.
+    let mid_walk = run.rng.next_u64() % 2 == 0;
+    let steps = if mid_walk { WALK_STEPS_MAX } else { run.rng.next_u64() % WALK_STEPS_MAX };
+    let walks = |node: &Node| {
+        (0..cells).any(|c| {
+            let progress = node.plane(c).keyspace().idx_backfill_progress();
+            progress.iter().any(|row| {
+                (row.id, row.generation) == (expect.id, expect.generation)
+                    && row.phase == inf_store::BackfillPhase::Walking
+            })
+        })
+    };
     for step in 0..steps {
+        if mid_walk && walks(node) {
+            break;
+        }
         if step % WALK_WRITE_STRIDE == 0 {
             let [w0, w1] = &mut writers;
             write_one(run, node, w0, w1, "walking");
@@ -460,7 +482,6 @@ fn walking(
         let ready = |s: &&inf_store::IndexSpec| s.state == IndexState::Ready;
         book.entries.iter().filter(ready).any(|s| (s.id, s.generation) == pair)
     });
-    let cells = usize::from(run.scenario.cells);
     let waits = (0..cells).any(|c| node.plane(c).keyspace().idx_word_waits_log(ns, expect.id));
     Some(match (flipped, waits) {
         (true, _) => Landing::Flipped,
