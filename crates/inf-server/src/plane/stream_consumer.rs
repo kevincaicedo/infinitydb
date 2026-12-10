@@ -320,7 +320,8 @@ pub(super) fn route_stream_result<
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
-        | Op::IdxLeg { .. }) => Some(other),
+        | Op::IdxLeg { .. }
+        | Op::QueryOp { .. }) => Some(other),
     }
 }
 

@@ -27,9 +27,11 @@ mod msg;
 mod ring;
 
 pub use codec::{
-    ApplyArgs, CODEC_VERSION, Chunk, CodecError, ErrCode, IdxLeg, MAX_APPLY_ARGS, MAX_BATCH_OPS,
-    MAX_INLINE_APPLY_ARGS, Op, Outcome, ProgressToken, ReleaseCause, StreamAction, StreamId,
-    StreamLength, StreamResult, WriteFlags, decode, encode, encoded_len,
+    ApplyArgs, CODEC_VERSION, Chunk, CodecError, ErrCode, IdxLeg, ItemBody, LegEnd, LegPosition,
+    LegRefusal, MAX_APPLY_ARGS, MAX_BATCH_OPS, MAX_INLINE_APPLY_ARGS, Op, Outcome, PageItem,
+    PageReply, ProgressToken, QueryLeg, QueryResume, QuerySeek, ReleaseCause, StreamAction,
+    StreamId, StreamLength, StreamResult, WriteFlags, decode, decode_page_reply, encode,
+    encode_page_reply, encoded_len, page_reply_len,
 };
 #[cfg(not(loom))]
 pub use mesh::{

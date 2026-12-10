@@ -38,7 +38,7 @@ use core::fmt;
 use inf_foundation::time::Nanos;
 use inf_foundation::{KeySlot, varint};
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::limits::REPLY_CHUNK_BYTES_MAX;
 use crate::msg::FabricToken;
@@ -93,6 +93,30 @@ const IDX_LEG_RELEASE: u8 = 3;
 const IDX_LEG_LIST: u8 = 4;
 const IDX_LEG_VALIDATE_DROP: u8 = 5;
 const IDX_LEG_VALIDATE_REBUILD: u8 = 6;
+
+/// A leg of an `INF.QL` page (ADR-0141 D3, D4): the additive opcode
+/// reserved by ADR-0009 §4.
+const OP_QUERY_OP: u8 = 11;
+
+const QUERY_LEG_RANGE: u8 = 1;
+
+const RESUME_NONE: u8 = 0;
+const RESUME_AFTER: u8 = 1;
+const RESUME_AT: u8 = 2;
+const RESUME_WITHIN: u8 = 3;
+
+const LEG_END_EXHAUSTED: u8 = 0;
+const LEG_END_LIMIT: u8 = 1;
+const LEG_END_BUDGET: u8 = 2;
+const LEG_END_UNBOUND: u8 = 3;
+const LEG_END_CAPACITY_BUSY: u8 = 4;
+const LEG_END_LIMIT_REACHED: u8 = 5;
+
+const FRONTIER_NONE: u8 = 0;
+const FRONTIER_SOME: u8 = 1;
+
+const ITEM_INLINE: u8 = 0;
+const ITEM_STUB: u8 = 1;
 
 /// Smallest namespace id an [`Op::ApplyNs`] may carry: ids `0..16` are the
 /// default namespaces (`db0..db15`) and ride [`Op::Apply`]'s packed `cmd`
@@ -480,6 +504,10 @@ pub enum Op<'a> {
     /// answered by `Reply` (`Ok`, or the peer's refusal or rows as bytes).
     /// A data op for credit purposes; never nested in a `Batch`.
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
+    /// A leg of an `INF.QL` page to one cell (ADR-0141 D3, D4): answered
+    /// by `Reply` whose `Bytes` are a [`PageReply`]. A data op for credit
+    /// purposes; never nested in a `Batch`.
+    QueryOp { token: FabricToken, leg: QueryLeg<'a> },
 }
 
 /// The legs of an index DDL program (ADR-0216 D3): the
@@ -514,6 +542,117 @@ pub enum IdxLeg<'a> {
     List,
 }
 
+/// A leg of an `INF.QL` page. The peer validates the program and reads its
+/// range, residual and binding from it; the codec checks framing alone.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum QueryLeg<'a> {
+    /// A first round's or a refill's leg: at most `items` matches from
+    /// `resume`, or from the range's lower edge; `limit` is the statement's
+    /// `LIMIT` left (`None`: no `LIMIT`).
+    Range {
+        program: &'a [u8],
+        resume: Option<QueryResume<'a>>,
+        items: u32,
+        limit: Option<NonZeroU32>,
+    },
+}
+
+/// Where a leg starts: a position `(key, pk)`, the whole of one (ADR-0141
+/// D2); the peer re-derives the entry's ref from `pk`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct QueryResume<'a> {
+    pub seek: QuerySeek,
+    pub key: &'a [u8],
+    pub pk: &'a [u8],
+}
+
+/// How a leg seeks its resume position (ADR-0141 D2, D4).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum QuerySeek {
+    /// Strictly after the entry at the pair: a cell under the position's.
+    After,
+    /// At the entry: a cell above the position's, which has not consumed it.
+    At,
+    /// At the entry, its alias-group members up to `pk` passed: the
+    /// position's own cell, since inside a group resume goes by the full
+    /// primary key.
+    Within,
+}
+
+/// A query leg's answer, the bytes of the `Reply` to an [`Op::QueryOp`]
+/// (ADR-0141 D3, D4): why the leg ended, its frontier `F` (the last
+/// position it consumed) and its matches in the order T. A refused leg
+/// carries neither. [`decode_page_reply`] is its only reader.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PageReply<'a> {
+    pub end: LegEnd,
+    pub frontier: Option<LegPosition<'a>>,
+    pub items: Vec<PageItem<'a>>,
+}
+
+/// Why a leg ended. Only `Exhausted` and `Limit` say its range holds no
+/// more; a refusal is the statement's, by the class the coordinator renders.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LegEnd {
+    Exhausted,
+    Limit,
+    Budget,
+    Refused(LegRefusal),
+}
+
+/// A leg that read nothing: the index cannot serve on the leg's cell.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LegRefusal {
+    /// The statement's binding no longer holds: dropped, rebuilt, not ready.
+    Unbound,
+    /// The index's rebuild walks by itself (`TRYAGAIN`).
+    CapacityBusy,
+    /// Parked, or an alias walk passed a limit (`ERR`).
+    LimitReached,
+}
+
+/// A position in a leg's tree, `(key, pk)`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct LegPosition<'a> {
+    pub key: &'a [u8],
+    pub pk: &'a [u8],
+}
+
+/// One match a leg buffered.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct PageItem<'a> {
+    pub at: LegPosition<'a>,
+    pub body: ItemBody<'a>,
+}
+
+/// A match's bytes: the document's stored bytes inline, or, for a first
+/// match over the leg's allowance, its stored length alone (a stub).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ItemBody<'a> {
+    Inline(&'a [u8]),
+    Stub { stored_len: u64 },
+}
+
+impl LegPosition<'_> {
+    /// The bytes [`encode_page_reply`] writes for this position.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        bytes_len(self.key).saturating_add(bytes_len(self.pk))
+    }
+}
+
+impl PageItem<'_> {
+    /// The bytes [`encode_page_reply`] writes for this item.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        let body = match self.body {
+            ItemBody::Inline(bytes) => bytes_len(bytes),
+            ItemBody::Stub { .. } => 8,
+        };
+        self.at.encoded_len().saturating_add(1).saturating_add(body)
+    }
+}
+
 impl Op<'_> {
     fn header_flags(&self) -> u16 {
         match self {
@@ -527,7 +666,8 @@ impl Op<'_> {
             | Op::AdoptConn { .. }
             | Op::StreamStep { .. }
             | Op::StreamResult { .. }
-            | Op::IdxLeg { .. } => 0,
+            | Op::IdxLeg { .. }
+            | Op::QueryOp { .. } => 0,
         }
     }
 
@@ -543,6 +683,7 @@ impl Op<'_> {
             Op::StreamStep { .. } => OP_STREAM_STEP,
             Op::StreamResult { .. } => OP_STREAM_RESULT,
             Op::IdxLeg { .. } => OP_IDX_LEG,
+            Op::QueryOp { .. } => OP_QUERY_OP,
         }
     }
 }
@@ -596,6 +737,10 @@ pub enum CodecError {
     EmptyChunk,
     /// `IdxLeg` nested inside `Batch` (one canonical shape).
     IdxLegInBatch,
+    /// `QueryOp` nested inside `Batch` (one canonical shape).
+    QueryOpInBatch,
+    /// A page reply refused by its leg carries a frontier or items.
+    RefusedLegCarries,
 }
 
 impl fmt::Display for CodecError {
@@ -627,6 +772,8 @@ impl fmt::Display for CodecError {
             }
             CodecError::EmptyChunk => write!(f, "empty stream chunk before the last"),
             CodecError::IdxLegInBatch => write!(f, "index leg nested inside batch"),
+            CodecError::QueryOpInBatch => write!(f, "query leg nested inside batch"),
+            CodecError::RefusedLegCarries => write!(f, "refused query leg carries a position"),
         }
     }
 }
@@ -655,6 +802,7 @@ pub fn encode(op: &Op<'_>, out: &mut Vec<u8>) {
                     panic!("Batch must not nest a progress op (ADR-0212 D4)")
                 }
                 Op::IdxLeg { .. } => panic!("Batch must not nest IdxLeg"),
+                Op::QueryOp { .. } => panic!("Batch must not nest QueryOp"),
                 Op::Read { .. } | Op::Write { .. } | Op::Apply { .. } | Op::ApplyNs { .. } => {}
             }
         }
@@ -711,6 +859,16 @@ fn leaf_payload_len(op: &Op<'_>) -> usize {
             StreamResult::Released(_) => STREAM_FIXED + 1 + 1,
         },
         Op::IdxLeg { leg, .. } => (8usize + 1).saturating_add(idx_leg_len(leg)),
+        Op::QueryOp { leg, .. } => (8usize + 1).saturating_add(query_leg_len(leg)),
+    }
+}
+
+fn query_leg_len(leg: &QueryLeg<'_>) -> usize {
+    match leg {
+        QueryLeg::Range { program, resume, .. } => {
+            let resume = resume.map_or(0, |r| bytes_len(r.key).saturating_add(bytes_len(r.pk)));
+            (1usize + 4 + 4).saturating_add(bytes_len(program)).saturating_add(resume)
+        }
     }
 }
 
@@ -853,7 +1011,89 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&token.0.to_le_bytes());
             encode_idx_leg(leg, out);
         }
+        Op::QueryOp { token, leg } => {
+            out.extend_from_slice(&token.0.to_le_bytes());
+            encode_query_leg(leg, out);
+        }
     }
+}
+
+fn encode_query_leg(leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
+    match *leg {
+        QueryLeg::Range { program, resume, items, limit } => {
+            out.push(QUERY_LEG_RANGE);
+            encode_bytes(program, out);
+            match resume {
+                None => out.push(RESUME_NONE),
+                Some(QueryResume { seek, key, pk }) => {
+                    out.push(match seek {
+                        QuerySeek::After => RESUME_AFTER,
+                        QuerySeek::At => RESUME_AT,
+                        QuerySeek::Within => RESUME_WITHIN,
+                    });
+                    encode_bytes(key, out);
+                    encode_bytes(pk, out);
+                }
+            }
+            out.extend_from_slice(&items.to_le_bytes());
+            out.extend_from_slice(&limit.map_or(0, NonZeroU32::get).to_le_bytes());
+        }
+    }
+}
+
+/// Appends `page`'s bytes to `out`: its end, its frontier, then its items.
+pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
+    debug_assert!(
+        !matches!(page.end, LegEnd::Refused(_))
+            || (page.frontier.is_none() && page.items.is_empty()),
+        "a refused leg carries no position"
+    );
+    out.push(match page.end {
+        LegEnd::Exhausted => LEG_END_EXHAUSTED,
+        LegEnd::Limit => LEG_END_LIMIT,
+        LegEnd::Budget => LEG_END_BUDGET,
+        LegEnd::Refused(LegRefusal::Unbound) => LEG_END_UNBOUND,
+        LegEnd::Refused(LegRefusal::CapacityBusy) => LEG_END_CAPACITY_BUSY,
+        LegEnd::Refused(LegRefusal::LimitReached) => LEG_END_LIMIT_REACHED,
+    });
+    match page.frontier {
+        None => out.push(FRONTIER_NONE),
+        Some(at) => {
+            out.push(FRONTIER_SOME);
+            encode_position(at, out);
+        }
+    }
+    varint::encode_u64(page.items.len() as u64, out);
+    for item in &page.items {
+        encode_position(item.at, out);
+        match item.body {
+            ItemBody::Inline(bytes) => {
+                out.push(ITEM_INLINE);
+                encode_bytes(bytes, out);
+            }
+            ItemBody::Stub { stored_len } => {
+                out.push(ITEM_STUB);
+                out.extend_from_slice(&stored_len.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// The bytes [`encode_page_reply`] writes for `page`.
+#[must_use]
+pub fn page_reply_len(page: &PageReply<'_>) -> usize {
+    let frontier = page.frontier.map_or(0, |at| at.encoded_len());
+    let mut len =
+        (1usize + 1).saturating_add(frontier).saturating_add(varint_len(page.items.len() as u64));
+    for item in &page.items {
+        len = len.saturating_add(item.encoded_len());
+    }
+    len
+}
+
+fn encode_position(at: LegPosition<'_>, out: &mut Vec<u8>) {
+    encode_bytes(at.key, out);
+    encode_bytes(at.pk, out);
 }
 
 fn encode_idx_leg(leg: &IdxLeg<'_>, out: &mut Vec<u8>) {
@@ -1043,6 +1283,9 @@ fn decode_frame(buf: &[u8]) -> Result<(Op<'_>, usize), CodecError> {
         if matches!(nested_op, Op::IdxLeg { .. }) {
             return Err(CodecError::IdxLegInBatch);
         }
+        if matches!(nested_op, Op::QueryOp { .. }) {
+            return Err(CodecError::QueryOpInBatch);
+        }
         reader.buf = &reader.buf[inner.end..];
         ops.push(nested_op);
     }
@@ -1150,12 +1393,64 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
             let token = reader.token()?;
             Op::IdxLeg { token, leg: reader.idx_leg()? }
         }
+        OP_QUERY_OP => {
+            let token = reader.token()?;
+            Op::QueryOp { token, leg: reader.query_leg()? }
+        }
         other => return Err(CodecError::UnknownOp(other)),
     };
     if !reader.buf.is_empty() {
         return Err(CodecError::TrailingBytes);
     }
     Ok(op)
+}
+
+/// Decodes a query leg's answer, the bytes of its `Reply`. **Total**, as
+/// [`decode`] is: any input parses or returns a typed [`CodecError`]. The
+/// item list is sized only after the bytes prove they can carry that many
+/// items, each at least one byte, so a hostile count is `Truncated`, never
+/// an allocation.
+///
+/// # Errors
+/// A typed [`CodecError`] for bytes that are not one page reply.
+pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
+    let mut reader = Reader { buf: bytes };
+    let end = match reader.u8()? {
+        LEG_END_EXHAUSTED => LegEnd::Exhausted,
+        LEG_END_LIMIT => LegEnd::Limit,
+        LEG_END_BUDGET => LegEnd::Budget,
+        LEG_END_UNBOUND => LegEnd::Refused(LegRefusal::Unbound),
+        LEG_END_CAPACITY_BUSY => LegEnd::Refused(LegRefusal::CapacityBusy),
+        LEG_END_LIMIT_REACHED => LegEnd::Refused(LegRefusal::LimitReached),
+        other => return Err(CodecError::InvalidTag(other)),
+    };
+    let frontier = match reader.u8()? {
+        FRONTIER_NONE => None,
+        FRONTIER_SOME => Some(reader.position()?),
+        other => return Err(CodecError::InvalidTag(other)),
+    };
+    let count = reader.varint()?;
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|&count| count <= reader.buf.len())
+        .ok_or(CodecError::Truncated)?;
+    if matches!(end, LegEnd::Refused(_)) && (frontier.is_some() || count > 0) {
+        return Err(CodecError::RefusedLegCarries);
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let at = reader.position()?;
+        let body = match reader.u8()? {
+            ITEM_INLINE => ItemBody::Inline(reader.bytes()?),
+            ITEM_STUB => ItemBody::Stub { stored_len: reader.u64_le()? },
+            other => return Err(CodecError::InvalidTag(other)),
+        };
+        items.push(PageItem { at, body });
+    }
+    if !reader.buf.is_empty() {
+        return Err(CodecError::TrailingBytes);
+    }
+    Ok(PageReply { end, frontier, items })
 }
 
 /// Cursor over a frame payload; every read is bounds-checked and returns a
@@ -1267,6 +1562,34 @@ impl<'a> Reader<'a> {
             },
             other => return Err(CodecError::InvalidTag(other)),
         })
+    }
+
+    /// A [`QueryLeg`]: its tag, then the fields its tag has.
+    fn query_leg(&mut self) -> Result<QueryLeg<'a>, CodecError> {
+        match self.u8()? {
+            QUERY_LEG_RANGE => {
+                let program = self.bytes()?;
+                let seek = match self.u8()? {
+                    RESUME_NONE => None,
+                    RESUME_AFTER => Some(QuerySeek::After),
+                    RESUME_AT => Some(QuerySeek::At),
+                    RESUME_WITHIN => Some(QuerySeek::Within),
+                    other => return Err(CodecError::InvalidTag(other)),
+                };
+                let resume = match seek {
+                    None => None,
+                    Some(seek) => Some(QueryResume { seek, key: self.bytes()?, pk: self.bytes()? }),
+                };
+                let items = self.u32_le()?;
+                let limit = NonZeroU32::new(self.u32_le()?);
+                Ok(QueryLeg::Range { program, resume, items, limit })
+            }
+            other => Err(CodecError::InvalidTag(other)),
+        }
+    }
+
+    fn position(&mut self) -> Result<LegPosition<'a>, CodecError> {
+        Ok(LegPosition { key: self.bytes()?, pk: self.bytes()? })
     }
 
     fn token(&mut self) -> Result<FabricToken, CodecError> {
@@ -1562,9 +1885,10 @@ mod tests {
         bad_op[1] = 0;
         assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(0)));
         // 6 is OP_APPLY_NS (M2-S08), 7 OP_ADOPT_CONN (ADR-0128), 8 and 9 the
-        // progress lane's (ADR-0212 D4), 10 OP_IDX_LEG (ADR-0216 D3).
-        bad_op[1] = 11;
-        assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(11)));
+        // progress lane's (ADR-0212 D4), 10 OP_IDX_LEG (ADR-0216 D3), 11
+        // OP_QUERY_OP (ADR-0141 D3).
+        bad_op[1] = 12;
+        assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(12)));
 
         // Bit 0 is the Apply-only program mark (ADR-0115); on a Read it is
         // not applicable, and every higher bit stays reserved.
@@ -1916,6 +2240,116 @@ mod tests {
         let mut flagged = out.clone();
         flagged[2] = FLAG_PROGRAM as u8;
         assert_eq!(decode(&flagged), Err(CodecError::FlagNotApplicable(OP_IDX_LEG)));
+    }
+
+    /// Each query leg round-trips, its limit's zero is "no `LIMIT`", an
+    /// unknown leg or seek tag is refused, and the op never rides a batch or
+    /// carries the mark.
+    #[test]
+    fn query_legs_round_trip_and_are_refused_in_a_batch() {
+        let resume = |seek| Some(QueryResume { seek, key: b"k", pk: b"doc:1" });
+        let legs = [
+            QueryLeg::Range { program: &[1, 2, 3], resume: None, items: 1, limit: None },
+            QueryLeg::Range {
+                program: &[],
+                resume: resume(QuerySeek::After),
+                items: u32::MAX,
+                limit: NonZeroU32::new(u32::MAX),
+            },
+            QueryLeg::Range {
+                program: b"p",
+                resume: resume(QuerySeek::At),
+                items: 0,
+                limit: NonZeroU32::new(1),
+            },
+            QueryLeg::Range {
+                program: b"p",
+                resume: resume(QuerySeek::Within),
+                items: 7,
+                limit: None,
+            },
+        ];
+        for leg in legs {
+            round_trip(&Op::QueryOp { token: token(3, 9), leg });
+        }
+        let leg = QueryLeg::Range { program: b"p", resume: None, items: 2, limit: None };
+        let mut out = Vec::new();
+        encode(&Op::QueryOp { token: token(0, 1), leg }, &mut out);
+        let fixed = HEADER_LEN + 8 + 1 + 2 + 1 + 4 + 4;
+        assert_eq!((out[1], out.len()), (OP_QUERY_OP, fixed), "token, tag, program, seek, two u32");
+        let mut bad = out.clone();
+        bad[HEADER_LEN + 8] = 2;
+        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(2)));
+        let mut bad = out.clone();
+        bad[HEADER_LEN + 8 + 1 + 2] = 4;
+        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(4)));
+        let mut spliced = vec![CODEC_VERSION, OP_BATCH, 0, 0, 0, 0, 0, 0, 1];
+        spliced.extend_from_slice(&out);
+        let len = (spliced.len() - HEADER_LEN) as u32;
+        spliced[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(decode(&spliced), Err(CodecError::QueryOpInBatch));
+        let mut flagged = out.clone();
+        flagged[2] = FLAG_PROGRAM as u8;
+        assert_eq!(decode(&flagged), Err(CodecError::FlagNotApplicable(OP_QUERY_OP)));
+    }
+
+    #[test]
+    #[should_panic(expected = "Batch must not nest QueryOp")]
+    fn encode_rejects_query_op_in_batch() {
+        let leg = QueryLeg::Range { program: b"p", resume: None, items: 1, limit: None };
+        let mut out = Vec::new();
+        encode(&Op::Batch { ops: vec![Op::QueryOp { token: token(0, 1), leg }] }, &mut out);
+    }
+
+    fn page_round_trip(page: &PageReply<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_page_reply(page, &mut out);
+        assert_eq!(out.len(), page_reply_len(page), "the measure is the encoder's length");
+        assert_eq!(decode_page_reply(&out).as_ref(), Ok(page));
+        out
+    }
+
+    /// Every end, a frontier or none, inline items and a stub round-trip,
+    /// each at its measured length; a refused leg carries no position.
+    #[test]
+    fn page_replies_round_trip_at_their_measured_length() {
+        let at = |key: &'static [u8], pk: &'static [u8]| LegPosition { key, pk };
+        let items = vec![
+            PageItem { at: at(b"a", b"doc:1"), body: ItemBody::Inline(b"\x01\x02") },
+            PageItem { at: at(b"a", b"doc:2"), body: ItemBody::Inline(&[]) },
+            PageItem { at: at(&[], &[]), body: ItemBody::Stub { stored_len: u64::MAX } },
+        ];
+        for end in [LegEnd::Exhausted, LegEnd::Limit, LegEnd::Budget] {
+            page_round_trip(&PageReply { end, frontier: None, items: Vec::new() });
+            let frontier = Some(at(b"b", b"doc:9"));
+            page_round_trip(&PageReply { end, frontier, items: items.clone() });
+        }
+        for refusal in [LegRefusal::Unbound, LegRefusal::CapacityBusy, LegRefusal::LimitReached] {
+            let refused =
+                PageReply { end: LegEnd::Refused(refusal), frontier: None, items: vec![] };
+            assert_eq!(page_round_trip(&refused).len(), 3, "end, no frontier, no items");
+        }
+    }
+
+    /// The page decoder is total: a refused leg with a position, an unknown
+    /// tag, a count its bytes cannot carry, a short item and a trailing byte
+    /// are each a typed error.
+    #[test]
+    fn page_replies_refuse_what_is_not_one_page() {
+        let frontier = Some(LegPosition { key: b"k", pk: b"p" });
+        let mut good = Vec::new();
+        encode_page_reply(&PageReply { end: LegEnd::Budget, frontier, items: vec![] }, &mut good);
+        let mut refused = good.clone();
+        refused[0] = LEG_END_CAPACITY_BUSY;
+        assert_eq!(decode_page_reply(&refused), Err(CodecError::RefusedLegCarries));
+        assert_eq!(decode_page_reply(&[6, 0, 0]), Err(CodecError::InvalidTag(6)));
+        assert_eq!(decode_page_reply(&[0, 2, 0]), Err(CodecError::InvalidTag(2)));
+        assert_eq!(decode_page_reply(&[0, 0, 1]), Err(CodecError::Truncated));
+        assert_eq!(decode_page_reply(&[0, 0, 0x80]), Err(CodecError::BadVarint));
+        assert_eq!(decode_page_reply(&[0, 0, 1, 0, 0, 2]), Err(CodecError::InvalidTag(2)));
+        assert_eq!(decode_page_reply(&[0, 0, 1, 0, 0, 1, 0]), Err(CodecError::Truncated));
+        assert_eq!(decode_page_reply(&[0, 0, 0, 0]), Err(CodecError::TrailingBytes));
+        assert_eq!(decode_page_reply(&[]), Err(CodecError::Truncated));
     }
 
     #[test]

@@ -229,7 +229,8 @@ impl Outbound {
             | Op::Batch { .. }
             | Op::AdoptConn { .. }
             | Op::StreamStep { .. }
-            | Op::IdxLeg { .. } => {}
+            | Op::IdxLeg { .. }
+            | Op::QueryOp { .. } => {}
         }
     }
 
@@ -421,7 +422,8 @@ impl CellFabric {
             | Op::Apply { .. }
             | Op::ApplyNs { .. }
             | Op::AdoptConn { .. }
-            | Op::IdxLeg { .. } => 1,
+            | Op::IdxLeg { .. }
+            | Op::QueryOp { .. } => 1,
         }
     }
 

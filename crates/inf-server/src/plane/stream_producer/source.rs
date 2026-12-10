@@ -483,7 +483,8 @@ pub(in crate::plane) fn route_stream_step<
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
         | Op::StreamResult { .. }
-        | Op::IdxLeg { .. }) => Some(other),
+        | Op::IdxLeg { .. }
+        | Op::QueryOp { .. }) => Some(other),
     }
 }
 

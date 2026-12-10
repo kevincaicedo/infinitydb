@@ -562,7 +562,8 @@ impl PlaneFabric {
                 | Op::Batch { .. }
                 | Op::AdoptConn { .. }
                 | Op::StreamStep { .. }
-                | Op::IdxLeg { .. } => {}
+                | Op::IdxLeg { .. }
+                | Op::QueryOp { .. } => {}
             }
             f(from, op, routed);
         })
@@ -640,7 +641,8 @@ impl<'a> PointOp<'a> {
             Op::Apply { token: at, .. }
             | Op::ApplyNs { token: at, .. }
             | Op::AdoptConn { token: at, .. }
-            | Op::IdxLeg { token: at, .. } => *at = token,
+            | Op::IdxLeg { token: at, .. }
+            | Op::QueryOp { token: at, .. } => *at = token,
             Op::Read { .. }
             | Op::Write { .. }
             | Op::Batch { .. }
@@ -843,7 +845,8 @@ fn op_token(op: &Op<'_>) -> FabricToken {
         Op::Apply { token, .. }
         | Op::ApplyNs { token, .. }
         | Op::AdoptConn { token, .. }
-        | Op::IdxLeg { token, .. } => *token,
+        | Op::IdxLeg { token, .. }
+        | Op::QueryOp { token, .. } => *token,
         Op::Read { token, .. } | Op::Write { token, .. } | Op::Reply { token, .. } => *token,
         Op::Batch { .. } | Op::StreamStep { .. } | Op::StreamResult { .. } => {
             debug_assert!(false, "a staged data op is never a batch or a progress op");

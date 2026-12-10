@@ -738,7 +738,18 @@ pub enum Op<'a> {
                  action: StreamAction },            // Next | Cancel
     StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
                    result: StreamResult<'a> },      // Chunk | Cancelled | Stale | Released(cause)
+    /// ADR-0216 D3 (opcode 10): an index DDL program's leg, answered by Reply.
+    IdxLeg { token: FabricToken, leg: IdxLeg<'a> },  // ValidateCreate | ValidateDrop | ...
+    /// ADR-0141 D3, D4 (opcode 11): an INF.QL page's leg, never in a Batch,
+    /// no flags; answered by Reply whose Bytes are a PageReply.
+    QueryOp { token: FabricToken, leg: QueryLeg<'a> }, // Range { program, resume, items, limit }
 }
+// A query leg's answer: why it ended (Exhausted | Limit | Budget |
+// Refused(Unbound | CapacityBusy | LimitReached)), its frontier (key, pk) and its
+// items (key, pk, stored bytes or a stub's stored length); a refused leg carries
+// no position. decode_page_reply is total; encode_page_reply is its one writer.
+pub struct PageReply<'a> { pub end: LegEnd, pub frontier: Option<LegPosition<'a>>,
+                           pub items: Vec<PageItem<'a>> }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
                        Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
     // ErrorReply: tag 7; ErrCode::EmptyReply: 5; StreamReady: tag 6
