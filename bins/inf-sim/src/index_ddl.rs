@@ -315,6 +315,22 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
             && expects.iter().all(|expect| settled(node, cells, expect))
     };
     if !run.until(node, row, done) {
+        // Name what did not settle: the holder, and each index whose cells
+        // read otherwise than the model.
+        let holder = node.control.ddl_holder();
+        run.report.violations.push(format!("{row}: the DDL ticket's holder {holder:?}"));
+        for expect in expects.iter().filter(|expect| !settled(node, cells, expect)) {
+            let reads: Vec<_> = (0..cells)
+                .map(|cell| {
+                    let ks = node.plane(usize::from(cell)).keyspace();
+                    let spec = ks.idx_registry().get_by_id(expect.id);
+                    let request = ks.idx_rebuild_request(expect.ns, expect.id);
+                    let phase = ks.idx_phase(expect.ns, expect.id);
+                    (spec.map(|s| (s.generation, s.state)), phase, request)
+                })
+                .collect();
+            run.report.violations.push(format!("{row}: {expect:?} unsettled: {reads:?}"));
+        }
         return;
     }
     // A few ticks more: a quiet fleet stays as it settled.
@@ -843,6 +859,19 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
     // Delivered whole, the write runs in cell 0's next iteration, before its
     // MAINTAIN: the walk is still walking.
     let key = run.key_on(0);
+    // The loss closes every index its bracket takes part in: `rtag`, whose
+    // walk restarts, and each `Ready` index of `dd` on the same path, whose
+    // replica is `Ready`, so cell 0's own program rebuilds it once the
+    // create's program frees the ticket (ADR-0216 D5, D6).
+    let mut ready: Vec<(IndexId, Vec<u8>)> = run
+        .model
+        .live
+        .iter()
+        .filter(|(_, e)| e.ns == ns && e.id != expect.id && e.want == Want::Ready)
+        .map(|(name, e)| (e.id, name.clone()))
+        .collect();
+    ready.sort();
+    let attempts = node.plane(0).keyspace().idx_counters_total().rebuild_attempts;
     let delivery = node.nets[0].borrow_mut().deliver_whole();
     node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
     let _ = run.call(&mut node, &mut c0, &[b"JSON.SET", &key, b"$.tag", b"\"x\""]);
@@ -863,6 +892,24 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
         }
     }
     run.expect_reply("restart: create", &created.unwrap_or_default(), b"+OK\r\n");
+    // Cell 0's own programs end before the cut, so the catalog the boot
+    // reads holds each of their generations, after `rtag`'s, in ascending
+    // id: the cut inside a program is `m45-ddl-cut`'s.
+    let count = ready.len() as u64;
+    let ended = |node: &Node| {
+        let ks = node.plane(0).keyspace();
+        node.control.ddl_holder().is_none()
+            && ks.idx_counters_total().rebuild_attempts == attempts + count
+            && ready
+                .iter()
+                .all(|(id, _)| ks.idx_rebuild_request(ns, *id) == Some(RebuildRequest::None))
+    };
+    if !run.until(&mut node, "restart: cell 0's own rebuilds never ended", ended) {
+        return;
+    }
+    for (_, name) in &ready {
+        run.model.rebuild(name);
+    }
     drop((c0, c1));
     let Some(mut node) = run.cut(node, "restart-owed") else { return };
     quiet(run, &mut node, "restart-owed");
