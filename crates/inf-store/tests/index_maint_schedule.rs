@@ -887,7 +887,7 @@ impl Judge {
         let waits = |phase: Option<AttachState>| {
             matches!(
                 phase,
-                Some(AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed)
+                Some(AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed(_))
             )
         };
         let of_store = self.indexes.iter().filter(|ix| ix.store == store && ix.kept);
@@ -1802,7 +1802,9 @@ impl Judge {
         let mut stopped = 0u64;
         for ix in self.indexes.iter_mut().filter(|ix| ix.store == store) {
             let (judged, phase) = match before[&ix.id] {
-                Some(AttachState::Converged) => (Stopped::Vetoed, AttachState::Vetoed),
+                Some(AttachState::Converged) => {
+                    (Stopped::Vetoed, AttachState::Vetoed(StopCause::Over))
+                }
                 Some(AttachState::Building(_)) => {
                     (Stopped::Parked(over), AttachState::Parked(over))
                 }
@@ -2153,13 +2155,17 @@ impl Judge {
         let ix = &mut self.indexes[at];
         let owed = matches!(
             before[&ix.id],
-            Some(AttachState::Parked(ParkedBy::Stop(StopCause::Loss)) | AttachState::Vetoed)
+            Some(
+                AttachState::Parked(ParkedBy::Stop(StopCause::Loss))
+                    | AttachState::Vetoed(StopCause::Loss)
+            )
         );
         if !owed {
             return;
         }
         engaged.restart += 1;
-        engaged.restart_converged += u64::from(before[&ix.id] == Some(AttachState::Vetoed));
+        engaged.restart_converged +=
+            u64::from(before[&ix.id] == Some(AttachState::Vetoed(StopCause::Loss)));
         ks.idx_restart(ns(ix.store), IndexId(ix.id));
         (ix.stopped, ix.restart_owed) = (None, false);
     }
@@ -2307,7 +2313,7 @@ impl Judge {
                         prop_assert!(tree.is_empty(), "a slice walked after its copy's park");
                     }
                 }
-                (Some(Stopped::Vetoed), AttachState::Vetoed) => {}
+                (Some(Stopped::Vetoed), AttachState::Vetoed(_)) => {}
                 (None, AttachState::Queued) => {
                     prop_assert!(tree.is_empty(), "queued index {} holds entries", ix.id);
                 }

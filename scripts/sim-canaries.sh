@@ -1581,6 +1581,11 @@ ordered_rows=(
   # ADR-0227 D13 step 3: a loss on a Ready replica asks the node-wide rebuild.
   # Planted, it asks nothing.
   "inf_canary_ddl_loss_asks_nothing crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks Ready: asked"
+  # ADR-0216 D5, D7: a loss reads this cell's replica, so a copy converged here before the
+  # flip restarts its own walk. Planted, the settle reads the cell machine and asks.
+  "inf_canary_ddl_loss_reads_cell_scope crate-test inf-store test:index_prospect a_loss_on_a_copy_converged_before_the_flip_restarts_its_own_walk converged before the flip: a restart"
+  # The same for a copy a sidecar seeded at the boot, converged before the flip.
+  "inf_canary_ddl_loss_reads_cell_scope crate-test inf-store test:index_sidecar a_loss_on_a_sidecar_seeded_copy_before_the_flip_restarts_its_walk a restart, no ask"
   # ADR-0216 D6: a loss vetoes the converged tree it noted. Planted, the tree stays served.
   "inf_canary_ddl_loss_keeps_serving crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed the noted index"
   # ADR-0227 D21 rule 1: a stop mark replaces a loss's cause on the copy it

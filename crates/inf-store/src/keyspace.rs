@@ -656,6 +656,21 @@ impl Keyspace {
         store.map(|store| (store, &mut self.issuer))
     }
 
+    /// `ns`'s store, the issuer and the registry, borrowed apart: a step
+    /// that moves a copy and its cell machine together.
+    #[cfg(feature = "doc")]
+    pub(crate) fn store_issuer_registry(
+        &mut self,
+        ns: NsId,
+    ) -> Option<(&mut CellStore, &mut InstanceIssuer, &mut IndexRegistry)> {
+        let store = if ns.0 < FIRST_NAMED_NS_ID {
+            self.dbs[ns.0 as usize].as_deref_mut()
+        } else {
+            self.named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
+        };
+        store.map(|store| (store, &mut self.issuer, &mut self.indexes))
+    }
+
     /// One budgeted expiry MAINTAIN slice across every materialized store
     /// (M1-S05 over M1-S08): the fire, step and sweep-slot budgets are
     /// shared — later stores see what earlier ones left, so a storm in one

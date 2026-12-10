@@ -413,8 +413,9 @@ impl Keyspace {
         };
         let Some(store) = store else { return };
         store.idx_bracket_exit();
-        let ready = |id| indexes.cell_state(id) == Some(IndexState::Ready);
-        store.idx.settle_rebuild_requests(ready);
+        // The replica, never the cell machine: a copy converged here before
+        // the fleet's flip restarts its own walk (ADR-0216 D5, D7).
+        store.idx.settle_rebuild_requests(|id| indexes.replica(id));
     }
 
     /// The rebuild a lost bracket asked for `(ns, id)` on this cell (ADR-0139
@@ -556,8 +557,11 @@ impl Keyspace {
     /// copy is queued at its generation, its walk waiting for its turn.
     #[cfg(feature = "doc")]
     pub fn idx_restart(&mut self, ns: NsId, id: IndexId) {
-        if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+        if let Some((store, issuer, registry)) = self.store_issuer_registry(ns) {
             store.idx.requeue(id, crate::index_maint::Requeue::Restart, issuer);
+            // The cell machine walks again with its copy (ADR-0216 D5).
+            let restarted = registry.restart_cell(id);
+            debug_assert!(restarted.is_ok(), "an attached index is registered");
         }
     }
 

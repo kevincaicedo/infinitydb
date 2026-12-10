@@ -620,7 +620,7 @@ fn a_lost_bracket_closes_the_index_its_admit_noted() {
     std::mem::forget(bracket);
     ks.idx_bracket_exit(NS);
     assert_eq!(phase(&ks, 2), AttachState::Parked(ParkedBy::Stop(StopCause::Loss)));
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder it measured closes too");
+    assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "the holder it measured closes too");
 }
 
 /// `SET` (one key) and `MSET` (two) of strings over documents the build
@@ -726,7 +726,7 @@ fn the_gate_s_hook_reaches_a_noted_build() {
         });
         assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the walk is Over");
         assert_eq!(phase(&ks, 2), over, "the hook's Over spared the noted build");
-        assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder stops with it");
+        assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "the holder stops with it");
         let trips = ks.idx_counters(NS, IndexId(2)).expect("attached").degraded_trips;
         assert_eq!(trips, 1, "idx_degraded_trips {trips} for one index (deleted: {delete})");
     }
@@ -1700,7 +1700,10 @@ fn a_hook_sweep_keeps_the_kept_builder_counted() {
     ks.idx_bracket_exit(NS);
     let swept = AttachState::Parked(ParkedBy::Stop(StopCause::Sweep));
     assert_eq!(phase(&ks, 2), swept, "VACUOUS: the hook swept the kept builder");
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the holder spent the hook's meter");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the holder spent the hook's meter"
+    );
     let red = "a write the kept builder cannot hold admitted after the hook's sweep";
     assert_eq!(answer, flood(), "{red}");
     ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
@@ -1726,7 +1729,7 @@ fn a_hook_shortage_leaves_a_holder_kept() {
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     assert!(fired >= 1, "VACUOUS: no scratch growth was refused");
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the hook vetoed the holder");
+    assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "VACUOUS: the hook vetoed the holder");
     let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
     ks.db_mut(0).maint_limits_for_test(lowered);
     let past = format!(r#"{{"h":{}}}"#, array(1_100, "1"));
@@ -1933,7 +1936,10 @@ fn a_kept_stop_in_a_move_leaves_the_build_walking() {
     put(&mut ks, b"s", &format!(r#"{{"x":{},"y":[1,2,3]}}"#, array(1_100, "0")));
     declare(&mut ks, 2, "$.y[*]");
     let passed = walked_past(&mut ks, 2);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the served index waits vetoed");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the served index waits vetoed"
+    );
     assert!(searched(1, 1_100) > MOVE_B, "VACUOUS: the kept index holds `s` past B");
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
     let moved = renamed(&mut ks, (b"s", passed), NOW);
@@ -3183,7 +3189,7 @@ fn a_write_the_waiting_kept_cannot_hold_is_refused() {
     ] {
         let mut ks = kept_waiting(how);
         let waits = phase(&ks, 1);
-        let left = matches!(waits, AttachState::Queued | AttachState::Vetoed);
+        let left = matches!(waits, AttachState::Queued | AttachState::Vetoed(_));
         assert!(left, "VACUOUS: {how:?} leaves it {waits:?}");
         assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
         let small = r#"{"x":[1]}"#.to_string();
@@ -3197,7 +3203,7 @@ fn a_write_the_waiting_kept_cannot_hold_is_refused() {
 #[test]
 fn an_over_vetoed_served_index_keeps_its_bit() {
     let mut ks = kept_waiting(Waits::Over);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the hook's Over vetoes it");
+    assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "VACUOUS: the hook's Over vetoes it");
     let red = "an Over-vetoed served index's write was admitted";
     assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
     let small = r#"{"x":[1]}"#.to_string();
@@ -3222,7 +3228,10 @@ fn struck_by_a_walk(parks: bool) -> (Keyspace, Vec<u8>, u64) {
     }
     let t = keys_in_group("t", 1, groups, groups - 1).remove(0);
     put_tripped(&mut ks, &t, r#"{"x":[1]}"#);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the trip sweeps the served index");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the trip sweeps the served index"
+    );
     ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
     declare(&mut ks, 2, "$.y[*]");
     let first = ks.idx_backfill_tick(NOW, ONE_DOC);
@@ -3808,7 +3817,10 @@ fn a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word() {
     let word = |ks: &Keyspace| ks.idx_ready_reports(&ranks).any(|(s, _)| s == slot);
     assert!(word(&ks), "VACUOUS: the converged copy's word stands");
     put_tripped(&mut ks, b"t", r#"{"a":[9],"b":9}"#);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the trip vetoes the converged copy");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the trip vetoes the converged copy"
+    );
     assert!(!word(&ks), "the word leaves the board at the veto");
     let asked = ks.idx_rebuild_request(NS, IndexId(1));
     let red = "a degrade of a converged tree asks the rebuild";

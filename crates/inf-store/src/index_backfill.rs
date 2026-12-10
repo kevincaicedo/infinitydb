@@ -133,7 +133,7 @@ fn phase_of(state: Option<AttachState>) -> BackfillPhase {
         // A loaded tree exists only in a replay, which ticks no walk.
         None | Some(AttachState::Queued | AttachState::Loaded) => BackfillPhase::Queued,
         Some(AttachState::Building(_)) => BackfillPhase::Walking,
-        Some(AttachState::Parked(_) | AttachState::Vetoed) => BackfillPhase::Parked,
+        Some(AttachState::Parked(_) | AttachState::Vetoed(_)) => BackfillPhase::Parked,
         Some(AttachState::Converged) => BackfillPhase::Published,
     }
 }
@@ -528,11 +528,19 @@ impl Keyspace {
         let mut stats = BackfillTickStats::default();
         // Step (1)'s restarts, before the sync and the pick (ADR-0227 D16
         // relies on it): a requeued copy is the closed first in its turn.
+        // Every declaration's store, not only those with a job: a copy a
+        // sidecar seeded, or one whose job ended, owes its restart too
+        // (ADR-0216 D5). A store with no loss answers at its `lost` mask.
         #[cfg(feature = "doc")]
-        for at in 0..self.backfill.len() {
-            let ns = self.backfill[at].ns;
-            if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-                stats.restarts += store.idx.restart_owed(issuer);
+        for at in 0..self.idx_registry().len() {
+            let Some(ns) = self.idx_registry().spec_at(at).map(|spec| spec.ns) else { break };
+            if let Some((store, issuer, registry)) = self.store_issuer_registry(ns) {
+                // Each copy requeued takes its cell machine back to
+                // `Backfilling` in the same step (ADR-0216 D5).
+                stats.restarts += store.idx.restart_owed(issuer, &mut |id| {
+                    let restarted = registry.restart_cell(id);
+                    debug_assert!(restarted.is_ok(), "an attached index is registered");
+                });
             }
         }
         let declarations = self.idx_backfill_sync();
@@ -574,8 +582,9 @@ impl Keyspace {
                 job.entries_inserted += u64::from(out.inserted);
                 // A walk that ended Ready alone (ADR-0216 D7); a stopped
                 // one is parked, and the next in its store's turn may begin.
-                // A copy installed or restarted under a cell already `Ready`
-                // walks without leaving it: no edge moves at its end.
+                // A copy installed under a cell already `Ready` walks without
+                // leaving it: no edge moves at its end. A restart is not one:
+                // it took the machine back to `Backfilling` (ADR-0216 D5).
                 if ended {
                     if self.idx_registry().cell_state(id) == Some(IndexState::Backfilling) {
                         self.idx_registry_mut()

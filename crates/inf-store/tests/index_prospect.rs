@@ -409,6 +409,57 @@ fn a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
+/// A loss on a copy converged here before the fleet's flip (ADR-0216 D5's
+/// row: `Converged` with the replica not `Ready`): the settle reads this
+/// cell's replica, not its cell machine, so the cell restarts its own walk,
+/// the machine back to `Backfilling` at the same generation, and asks no
+/// rebuild; once the flip has reached the cell the same loss asks one.
+/// Planted, the settle reads the cell machine and asks the node-wide rebuild
+/// (`inf_canary_ddl_loss_reads_cell_scope`).
+#[test]
+fn a_loss_on_a_copy_converged_before_the_flip_restarts_its_own_walk() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for n in 0..8i64 {
+        set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
+    }
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    walk(&mut ks, BackfillBudget::default());
+    let generation = |ks: &Keyspace| ks.idx_registry().get_by_id(IDX_V).expect("live").generation;
+    let born = generation(&ks);
+    let cell = |ks: &Keyspace| ks.idx_registry().cell_state(IDX_V);
+    assert_eq!(cell(&ks), Some(IndexState::Ready), "VACUOUS: the walk converged here");
+    let catalog = ks.idx_registry().get_by_id(IDX_V).expect("live").state;
+    assert_eq!(catalog, IndexState::Backfilling, "VACUOUS: the fleet has not flipped");
+    let lose = |ks: &mut Keyspace, json: &str| {
+        ks.idx_bracket_enter(DB0).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(DB0, &[b"d3"], None).expect("the pre-half admits");
+        set_doc(ks, DB0, b"d3", json);
+        std::mem::forget(bracket);
+        ks.idx_bracket_exit(DB0);
+    };
+    lose(&mut ks, r#"{"v":1000}"#);
+    let owed = ks.idx_rebuild_request(DB0, IDX_V);
+    assert_eq!(owed, Some(RebuildRequest::Restart), "converged before the flip: a restart");
+    assert_eq!(ks.idx_degraded(DB0, IDX_V), Some(true), "the loss vetoed the converged copy");
+    let first = ks.idx_backfill_tick(T0, BackfillBudget { max_docs: 1, max_steps: 4096 });
+    assert_eq!(first.restarts, 1, "the tick restarted the cell's own walk");
+    assert_eq!(cell(&ks), Some(IndexState::Backfilling), "the restart took the machine back");
+    walk(&mut ks, BackfillBudget::default());
+    assert_eq!((closed(&ks, IDX_V), generation(&ks)), (0, born), "reopened, no generation moved");
+    assert_eq!(cell(&ks), Some(IndexState::Ready), "the restarted walk converged");
+    let mut rows: Vec<(Vec<u8>, i64)> =
+        (0..8i64).map(|n| (format!("d{n}").into_bytes(), n)).collect();
+    rows[3].1 = 1000;
+    let rows: Vec<(&[u8], i64)> = rows.iter().map(|(k, v)| (k.as_slice(), *v)).collect();
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&rows), "the restarted walk left the model");
+    // The flip reaches the cell: the next loss asks the node-wide rebuild.
+    ks.idx_registry_mut().set_catalog_state(IDX_V, IndexState::Ready).expect("walked");
+    lose(&mut ks, r#"{"v":2000}"#);
+    let asked = ks.idx_rebuild_request(DB0, IDX_V);
+    assert_eq!(asked, Some(RebuildRequest::Asked), "a replica Ready asks the rebuild");
+    assert_eq!(ks.idx_counters_total().cell_restarts, 1, "the flipped loss restarted nothing");
+}
+
 /// A document write with no bracket open, or in a bracket that did not note
 /// its key, is a defect of the plane: each funnel answers `NoBracket` before
 /// anything is evaluated, and the document, its version and the trees are as

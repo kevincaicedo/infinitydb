@@ -48,7 +48,7 @@ impl StateMasks {
                 self.queued |= bit;
                 self.waiting |= bit;
             }
-            AttachState::Parked(_) | AttachState::Vetoed => self.waiting |= bit,
+            AttachState::Parked(_) | AttachState::Vetoed(_) => self.waiting |= bit,
         }
     }
 

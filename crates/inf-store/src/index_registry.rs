@@ -86,6 +86,22 @@ impl IndexState {
     }
 }
 
+/// A cell's replica of an index's catalog scope (ADR-0216 D1): the
+/// catalog's state as this cell holds it, which only the flip moves to
+/// `Ready`. Constructed by [`IndexRegistry::replica`] alone; the cell
+/// machine's state, the same enum, never converts into it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ReplicaState(IndexState);
+
+impl ReplicaState {
+    /// The flip has reached this cell: a loss here asks the node-wide
+    /// rebuild (ADR-0216 D6).
+    #[must_use]
+    pub fn is_ready(self) -> bool {
+        self.0 == IndexState::Ready
+    }
+}
+
 /// One index registry entry — the §3.2 freeze row as data. `state` is
 /// the **catalog** state; the per-cell machine state lives beside it in
 /// the registry, never in this replicated record.
@@ -716,6 +732,35 @@ impl IndexRegistry {
     /// This cell's machine state for `id`.
     pub fn cell_state(&self, id: IndexId) -> Option<IndexState> {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.cell_state)
+    }
+
+    /// This cell's replica of `id`'s catalog scope (ADR-0216 D1): the state
+    /// only the flip moves to `Ready` (D7), never the cell machine's. The one
+    /// constructor of [`ReplicaState`], so a loss's settle cannot be handed
+    /// the cell machine where it reads the replica.
+    pub fn replica(&self, id: IndexId) -> Option<ReplicaState> {
+        let entry = self.entries.iter().find(|e| e.spec.id == id)?;
+        // The plant: the settle reads the cell machine, so a copy converged
+        // here before the flip moves a generation where it restarts one walk.
+        if cfg!(inf_canary_ddl_loss_reads_cell_scope) {
+            return Some(ReplicaState(entry.cell_state));
+        }
+        Some(ReplicaState(entry.spec.state))
+    }
+
+    /// The cell's restart of a loss (ADR-0216 D5): the cell machine reads
+    /// `Backfilling` again at the same generation, so it moves `Ready` only
+    /// when the walk the restart queues ends. Not an edge of
+    /// `can_transition`: no generation moves. A machine not `Ready` stays.
+    ///
+    /// # Errors
+    /// `Unknown`.
+    pub fn restart_cell(&mut self, id: IndexId) -> Result<(), IndexError> {
+        let entry = self.entry_mut(id).ok_or(IndexError::Unknown)?;
+        if entry.cell_state == IndexState::Ready {
+            entry.cell_state = IndexState::Backfilling;
+        }
+        Ok(())
     }
 
     /// Whether this copy has read `Ready` since the boot, or the boot seeded

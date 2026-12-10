@@ -12,7 +12,7 @@ use inf_foundation::CellId;
 
 use super::{IdxCounters, IdxMaintRefusal, RebuildRequest};
 use crate::index_key::IndexKeyType;
-use crate::index_registry::{IndexId, IndexTree};
+use crate::index_registry::{IndexId, IndexTree, ReplicaState};
 use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
 
@@ -35,8 +35,10 @@ pub enum AttachState {
     Converged,
     /// Stopped while building, or parked by a stop mark; its tree not read.
     Parked(ParkedBy),
-    /// A converged or loaded tree a stop vetoed; its tree not read.
-    Vetoed,
+    /// A converged or loaded tree a stop vetoed, with that stop's cause,
+    /// written on the edge in and kept until it leaves: the restart lowers a
+    /// loss's own veto alone (ADR-0216 D5). Its tree not read.
+    Vetoed(StopCause),
 }
 
 impl AttachState {
@@ -44,7 +46,7 @@ impl AttachState {
     #[must_use]
     pub fn is_vetoed(self) -> bool {
         match self {
-            AttachState::Parked(_) | AttachState::Vetoed => true,
+            AttachState::Parked(_) | AttachState::Vetoed(_) => true,
             AttachState::Queued
             | AttachState::Building(_)
             | AttachState::Loaded
@@ -458,7 +460,8 @@ impl AttachTable {
             Requeue::Restart => {
                 let lossy = matches!(
                     self.states.state(at),
-                    AttachState::Parked(ParkedBy::Stop(StopCause::Loss)) | AttachState::Vetoed
+                    AttachState::Parked(ParkedBy::Stop(StopCause::Loss))
+                        | AttachState::Vetoed(StopCause::Loss)
                 );
                 if !lossy {
                     return self.defect("a restart requeues a loss's park or veto alone");
@@ -576,7 +579,7 @@ impl AttachTable {
     /// *kept* as the seed set it. `true` iff it was vetoed.
     pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
         let Some(at) = self.find(id) else { return false };
-        if self.states.state(at) != AttachState::Vetoed {
+        if !matches!(self.states.state(at), AttachState::Vetoed(_)) {
             return false;
         }
         self.entries[at].empty(issuer);
@@ -585,11 +588,15 @@ impl AttachTable {
     }
 
     /// A loaded tree's stop is every loaded tree's (ADR-0227 D19): the
-    /// replay cannot refuse a record, so none of them is served.
-    pub(crate) fn discard_loaded(&mut self) {
+    /// replay cannot refuse a record, so none of them is served. Each is
+    /// vetoed with the cause of the stop that discards them, never a loss:
+    /// a bracket is lost only at a `begin` that finds one open, and a
+    /// replay's bracket begins and ends within its record's step.
+    pub(crate) fn discard_loaded(&mut self, cause: StopCause) {
+        debug_assert_ne!(cause, StopCause::Loss, "a replay's bracket is never lost");
         for ord in 0..self.entries.len() {
             if self.states.state(ord) == AttachState::Loaded {
-                self.states.set_state(ord, AttachState::Vetoed);
+                self.states.set_state(ord, AttachState::Vetoed(cause));
                 // A discard leaves *kept* as the seed set it (ADR-0227 D18).
                 // The plant: it takes the bit.
                 if cfg!(inf_canary_tail_forgets_kept) {
@@ -632,7 +639,7 @@ impl AttachTable {
                 return;
             }
             AttachState::Converged => {
-                self.states.set_state(ord, AttachState::Vetoed);
+                self.states.set_state(ord, AttachState::Vetoed(cause));
                 // A degrade after the walk ended asks the rebuild a loss on a
                 // `Ready` replica asks (ADR-0216 D6). The plant: it asks
                 // nothing, and the vetoed copy waits for an operator.
@@ -646,10 +653,10 @@ impl AttachTable {
             }
             // The plant: a loaded tree's stop leaves the loaded trees served.
             AttachState::Loaded if cfg!(inf_canary_loaded_stop_kept) => return,
-            AttachState::Loaded => return self.discard_loaded(),
+            AttachState::Loaded => return self.discard_loaded(cause),
             // A second stop keeps the first cause and counts no trip. The
             // plant: it counts one.
-            AttachState::Parked(_) | AttachState::Vetoed => {
+            AttachState::Parked(_) | AttachState::Vetoed(_) => {
                 if cfg!(inf_canary_second_stop_counts) && cause != StopCause::Loss {
                     entry.counters.degraded_trips += 1;
                 }
@@ -708,7 +715,7 @@ impl AttachTable {
             AttachState::Parked(_)
             | AttachState::Queued
             | AttachState::Converged
-            | AttachState::Vetoed => ParkedBy::Mark(marker),
+            | AttachState::Vetoed(_) => ParkedBy::Mark(marker),
         };
         // The plant: the walking copy's park waits for its walk's end.
         if matches!(state, AttachState::Building(_)) && cfg!(inf_canary_mark_spares_walking) {
@@ -768,7 +775,7 @@ impl AttachTable {
             AttachState::Queued
             | AttachState::Building(_)
             | AttachState::Converged
-            | AttachState::Vetoed => false,
+            | AttachState::Vetoed(_) => false,
         };
         if !parked && self.park_by_mark(id, generation, by, issuer) {
             self.entries[at].counters.stop_parked += 1;
@@ -784,7 +791,7 @@ impl AttachTable {
         // The plant: a vetoed tree keeps its word.
         let state = self.states.state(at);
         let converged = state == AttachState::Converged
-            || (cfg!(inf_canary_ddl_word_kept_on_veto) && state == AttachState::Vetoed);
+            || (cfg!(inf_canary_ddl_word_kept_on_veto) && matches!(state, AttachState::Vetoed(_)));
         let open = converged && !self.entries[at].lost_rebuild;
         Some((open, self.entries[at].walk_end, self.states.kept(at) != Kept::No))
     }
@@ -826,24 +833,29 @@ impl AttachTable {
         }
     }
 
-    /// Each request a loss left owed, settled by the replica's state: a
-    /// replica that read `Ready` asks the node-wide rebuild; a walk the loss
-    /// parked is restarted by this cell (ADR-0216 D5); a copy a stop had
-    /// parked or vetoed already waits for a `REBUILD` (ADR-0227 D13 step 3).
-    pub(crate) fn settle_requests(&mut self, replica_ready: impl Fn(IndexId) -> bool) {
+    /// Each request a loss left owed, settled by this cell's replica, the
+    /// catalog scope's state as it holds it (ADR-0216 D1, D7): a replica
+    /// `Ready` asks the node-wide rebuild; elsewhere a copy the loss itself
+    /// parked or vetoed is restarted by this cell (ADR-0216 D5), a walk's or
+    /// a copy converged here before the flip alike; a copy an earlier stop
+    /// parked or vetoed waits for a `REBUILD` (ADR-0227 D13 step 3).
+    pub(crate) fn settle_requests(&mut self, replica: impl Fn(IndexId) -> Option<ReplicaState>) {
         for at in 0..self.entries.len() {
             if self.entries[at].rebuild != RebuildRequest::Owed {
                 continue;
             }
-            let loss_parked =
-                self.states.state(at) == AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
+            let loss_own = matches!(
+                self.states.state(at),
+                AttachState::Parked(ParkedBy::Stop(StopCause::Loss))
+                    | AttachState::Vetoed(StopCause::Loss)
+            );
             let entry = &mut self.entries[at];
-            let ready = replica_ready(entry.id);
+            let ready = replica(entry.id).is_some_and(ReplicaState::is_ready);
             // The plant: a loss on a `Ready` replica asks nothing.
             entry.rebuild = if ready && !cfg!(inf_canary_ddl_loss_asks_nothing) {
                 entry.counters.rebuild_requests += 1;
                 RebuildRequest::Asked
-            } else if loss_parked && !ready {
+            } else if loss_own && !ready {
                 RebuildRequest::Restart
             } else {
                 RebuildRequest::None
@@ -855,7 +867,11 @@ impl AttachTable {
     /// whose request reads `Restart` is queued at its generation, its tree
     /// emptied in place, the loss's veto lowered; the window stays until a
     /// walk begun now ends. Answers the restarts.
-    pub(crate) fn restart_owed(&mut self, issuer: &mut InstanceIssuer) -> u32 {
+    pub(crate) fn restart_owed(
+        &mut self,
+        issuer: &mut InstanceIssuer,
+        on_restart: &mut impl FnMut(IndexId),
+    ) -> u32 {
         // The plant: the restart never runs, so the parked copy stays closed.
         if self.lost == 0 || cfg!(inf_canary_ddl_restart_never_starts) {
             return 0;
@@ -867,6 +883,7 @@ impl AttachTable {
             }
             let id = self.entries[at].id;
             self.requeue(id, Requeue::Restart, issuer);
+            on_restart(id);
             self.entries[at].counters.cell_restarts += 1;
             restarts += 1;
         }

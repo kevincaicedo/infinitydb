@@ -190,6 +190,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ddl_list_one_cell)',
     'cfg(inf_canary_ddl_loss_asks_nothing)',
     'cfg(inf_canary_ddl_loss_keeps_serving)',
+    'cfg(inf_canary_ddl_loss_reads_cell_scope)',
     'cfg(inf_canary_ddl_mark_keeps_loss)',
     'cfg(inf_canary_ddl_rebuild_clears_served)',
     'cfg(inf_canary_ddl_reclaim_never_steps)',

@@ -304,7 +304,9 @@ fn settled(node: &Node, cells: u16, expect: &Expect) -> bool {
                     && phase == Some(AttachState::Converged)
             }
             Want::Parked { .. } => matches!(phase, Some(AttachState::Parked(_))),
-            Want::Closed { cell: closed } if closed == cell => phase == Some(AttachState::Vetoed),
+            Want::Closed { cell: closed } if closed == cell => {
+                phase == Some(AttachState::Vetoed(StopCause::Loss))
+            }
             Want::Closed { .. } => phase == Some(AttachState::Converged),
         }
     })
@@ -455,7 +457,9 @@ fn compare_cell(model: &Model, node: &Node, cell: u16, found: &mut Vec<String>) 
                 expect.generation,
             ),
             Want::Parked { by } => (Some(AttachState::Parked(ParkedBy::Mark(CellId(by)))), 0, 0),
-            Want::Closed { cell: closed } if closed == cell => (Some(AttachState::Vetoed), 0, 0),
+            Want::Closed { cell: closed } if closed == cell => {
+                (Some(AttachState::Vetoed(StopCause::Loss)), 0, 0)
+            }
             Want::Closed { .. } => (Some(AttachState::Converged), expect.generation, 0),
         };
         // A mark's park names the marking cell (ADR-0227 D21 rule 1).

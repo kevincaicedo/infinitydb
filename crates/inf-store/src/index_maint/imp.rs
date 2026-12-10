@@ -27,7 +27,7 @@ use super::meter::{
     count_owed, eval_keys,
 };
 use super::verdict::{Role, Site, Verdict, verdict};
-use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
+use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree, ReplicaState};
 use crate::index_trim::{CellTrees, MarkedTree};
 use crate::instance::InstanceIssuer;
 use crate::limits::{BRACKET_KEY_BYTES_MAX, WRITE_SET_KEYS_MAX};
@@ -927,14 +927,18 @@ impl CellIndexes {
         self.table.entry(id).map(|e| e.rebuild())
     }
 
-    /// Settles each request a loss left owed, by the replica's state at that
+    /// Settles each request a loss left owed, by this cell's replica at that
     /// loss (ADR-0227 D13 step 3): a replica `Ready` asks for the node-wide
-    /// rebuild; a walk the loss parked is the cell's to restart.
-    pub(crate) fn settle_rebuild_requests(&mut self, replica_ready: impl Fn(IndexId) -> bool) {
+    /// rebuild; a copy the loss itself parked or vetoed is the cell's to
+    /// restart (ADR-0216 D5).
+    pub(crate) fn settle_rebuild_requests(
+        &mut self,
+        replica: impl Fn(IndexId) -> Option<ReplicaState>,
+    ) {
         if self.table.lost() == 0 {
             return;
         }
-        self.table.settle_requests(replica_ready);
+        self.table.settle_requests(replica);
     }
 
     pub(crate) fn read_mark(
@@ -952,8 +956,12 @@ impl CellIndexes {
     }
 
     /// The tick's restarts (ADR-0216 D5): answers how many it queued.
-    pub(crate) fn restart_owed(&mut self, issuer: &mut InstanceIssuer) -> u32 {
-        self.table.restart_owed(issuer)
+    pub(crate) fn restart_owed(
+        &mut self,
+        issuer: &mut InstanceIssuer,
+        on_restart: &mut impl FnMut(IndexId),
+    ) -> u32 {
+        self.table.restart_owed(issuer, on_restart)
     }
 
     /// Arms or disarms replay-time maintenance (ADR-0227 D7).
@@ -996,7 +1004,7 @@ impl CellIndexes {
                 self.table.mark_loaded(id);
             }
         }
-        self.table.discard_loaded();
+        self.table.discard_loaded(StopCause::Sweep);
         self.stop_plan(Half::Removal(0), StopCause::Sweep);
     }
 
