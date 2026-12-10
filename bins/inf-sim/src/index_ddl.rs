@@ -19,7 +19,8 @@
 //! at once, a refused one at the shipped retry delay and at its floor, a
 //! client's `REBUILD` racing from either side, the slot behind the ticket a
 //! client's `CREATE` holds, a refused one on a quiet cell, and a refusal held
-//! on one of two. Then three power cuts, each followed by a boot
+//! on one of two, these two also at the delay's floor. Then three power cuts,
+//! each followed by a boot
 //! that must agree with the model: the log behind the catalog under
 //! `everysec`, cut between a walk's end and its log's sync and again after
 //! the sync (no durable `Ready` before it, and none kept over a document
@@ -715,7 +716,8 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
 /// the next after the id it last started, wrapping, the second within one
 /// tick of the first's end. Then the refused rounds on a busy cell, the
 /// client's race from either side, the slot behind the ticket, a refused
-/// round on a quiet cell and a refusal held on one of the two.
+/// round on a quiet cell and a refusal held on one of the two, each of the
+/// last two at the shipped delay and at its floor.
 fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     let id = |run: &Run<'_>, name: &[u8]| run.model.live.get(name).map(|e| e.id);
     let (Some(first), Some(tag)) = (id(run, b"first"), id(run, b"tag")) else {
@@ -774,12 +776,22 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
     if run.red() {
         return;
     }
-    // R1's quiet leg: the shipped delay on a cell no client keeps busy.
+    // R1's quiet leg: the shipped delay on a cell no client keeps busy, then
+    // its control at the floor.
     refused_round(run, node, c1, (ns, ids, None), ("own-refused-quiet", shipped, false));
     if run.red() {
         return;
     }
-    held_round(run, node, c1, (ns, ids));
+    refused_round(run, node, c1, (ns, ids, None), ("own-refused-quiet-floor", floor, false));
+    if run.red() {
+        return;
+    }
+    // R1's held leg (I22), then its control at the floor.
+    held_round(run, node, c1, (ns, ids), ("own-refused-held", shipped));
+    if run.red() {
+        return;
+    }
+    held_round(run, node, c1, (ns, ids), ("own-refused-held-floor", floor));
 }
 
 /// R2's control (ADR-0216 D6): one index asked on quiet cell 1, `first`
@@ -873,17 +885,22 @@ fn refused_round(
 /// other's end within one tick, at most one refused attempt a delay, and
 /// within two delays of its first refusal; its third starts within one tick
 /// of the delay from its second. Two generations: the other's, the held one's.
+/// `retry` is the delay the round sets on cell 1; the shipped delay stands
+/// again after it.
 fn held_round(
     run: &mut Run<'_>,
     node: &mut Node,
     c1: &mut MiniClient,
     (ns, ids): (NsId, [IndexId; 2]),
+    (row, retry): (&'static str, Nanos),
 ) {
-    let row = "own-refused-held";
-    let Some(trace) = own_round(run, node, c1, (ns, ids), (row, false, Refusals::Held)) else {
-        return;
-    };
-    let retry = inf_server::limits::IDX_REBUILD_RETRY.0;
+    if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
+        let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
+        return run.report.violations.push(what);
+    }
+    let traced = own_round(run, node, c1, (ns, ids), (row, false, Refusals::Held));
+    let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
+    let (Some(trace), Ok(())) = (traced, shipped) else { return };
     let order: Vec<IndexId> = trace.starts.iter().map(|s| s.id).collect();
     let (Some(held), Some((other, first)), Some((third, second)), Some(&other_end)) = (
         trace.starts.first().map(|s| s.id),
@@ -897,20 +914,20 @@ fn held_round(
     if order != [held, other.id, held, held] {
         run.report.violations.push(format!("{row}: starts {order:?}, not held, other, held, held"));
     }
-    delay_bounds(run, row, first, other, Nanos(retry));
+    delay_bounds(run, row, first, other, retry);
     if let Some(next) = trace.starts.get(2) {
         if next.tick > other_end + 1 {
             let what = format!("{row}: the held index's next attempt {} ticks after", next.tick);
             run.report.violations.push(format!("{what} the other's end at {other_end}"));
         }
-        if next.at.0 < first.0.0 + retry {
+        if next.at.0 < first.0.0 + retry.0 {
             run.report.violations.push(format!("{row}: two refused attempts within one delay"));
         }
-        if next.at.0 > first.1.0 + 2 * retry {
+        if next.at.0 > first.1.0 + 2 * retry.0 {
             run.report.violations.push(format!("{row}: the held index waited past two delays"));
         }
     }
-    delay_bounds(run, row, second, third, Nanos(retry));
+    delay_bounds(run, row, second, third, retry);
     for id in [other.id, held] {
         if let Some(name) = name_of(&run.model, id) {
             run.model.rebuild(&name);
