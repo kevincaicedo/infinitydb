@@ -1939,6 +1939,12 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
+  # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
+  "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
+  # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
+  # Planted, the expired record is served.
+  "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the expired record is absent"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2010,6 +2016,10 @@ ordered_rows=(
   # asserts that only a lowered removal start stops a holder, and a release build would apply
   # the rewrite, which the test's own assertion refuses.
   "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  # W's own cell resumes within W's entry, passing its alias group's records up to W.pk by full
+  # primary key (ADR-0141 D2, D4). Planted, it seeks after the entry and the group's later
+  # records are lost.
+  "inf_canary_merge_own_cell_after crate-test inf-query test:leg ws_own_cell_resumes_within_its_group_after_its_record later record is read"
   # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
   # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
   "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"

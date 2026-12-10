@@ -10,6 +10,21 @@ const _: () = assert!(DEFAULT_ENTRIES <= STATEMENT_CACHE_ENTRIES_MAX);
 /// Retained payload bytes admitted per configured cache entry.
 pub const STATEMENT_CACHE_ENTRY_SHARE_BYTES: usize = crate::partiql::STATEMENT_BYTES_CEILING;
 
+/// Fuel one residual evaluation may spend (ADR-0079 D6): op decodes,
+/// document nodes visited and `IN` members tested. Owner: an `INF.QL`
+/// leg, which hands it to each record's evaluation. Crossing: the
+/// statement's typed error, never a page end. A program's ops are at most
+/// its 64 KiB, so a predicate that only decodes passes; the path walks
+/// beside it are bounded by the command's entry meter as well.
+pub const QL_PREDICATE_FUEL: u64 = 1 << 20;
+
+/// Index entries one leg examines (ADR-0141 D3: entries examined, not
+/// matched), so a selective residual never makes a leg unbounded work.
+/// Owner: an `INF.QL` leg's page step. Crossing: the leg ends `Budget` and
+/// the page carries a cursor. The value is `.SCAN`'s work bound per leg
+/// (ADR-0142 D7, `QL_SCAN_WORK_MAX`), so both legs of a cell cost alike.
+pub const QL_SCAN_QUOTA: u32 = 2_048;
+
 /// A cache entry count and its checked bucket/payload geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatementCacheCapacity {

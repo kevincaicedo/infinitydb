@@ -85,8 +85,9 @@ fn leg(world: &World, cell: usize, from: Option<&OrderKey>, limit_left: Option<u
     LegPage { cell: CellId(u16::try_from(cell).expect("cells")), end, items, frontier }
 }
 
-/// The leg's resume point on `cell` for `W`: after `W` at or under its
-/// cell, at `W` above it, which by T is after `W` on every cell.
+/// The leg's resume point on `cell` for `W`: after `W`'s entry under its
+/// cell, within it on its own, at it above, which by T is after `W` on
+/// every cell.
 fn from_w(w: &OrderKey, cell: usize) -> &OrderKey {
     let _seek: Seek = seek_for(w, CellId(u16::try_from(cell).expect("cells")));
     w
@@ -216,11 +217,11 @@ fn pages_concatenated_are_the_naive_answer() {
 }
 
 #[test]
-fn a_cell_at_or_under_ws_cell_seeks_after_it_and_one_above_at_it() {
+fn a_cell_under_ws_cell_seeks_after_it_its_own_within_and_one_above_at_it() {
     let w =
         OrderKey { key: vec![1], entry_ref: PkRef::from_key_hash(0), cell: CellId(2), pk: vec![] };
     assert_eq!(seek_for(&w, CellId(1)), Seek::After);
-    assert_eq!(seek_for(&w, CellId(2)), Seek::After);
+    assert_eq!(seek_for(&w, CellId(2)), Seek::Within, "W's own cell resumes inside its group");
     assert_eq!(seek_for(&w, CellId(3)), Seek::At);
 }
 

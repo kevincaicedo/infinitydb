@@ -21,6 +21,7 @@
 )]
 
 pub mod access;
+pub mod leg;
 pub mod limits;
 pub mod merge;
 pub mod page;

@@ -290,10 +290,18 @@ impl Merge {
     }
 }
 
-/// The next page's seek on `cell` from `W` (ADR-0141 D4): after `W` at or
-/// under `W`'s cell, at `W` above it, since that cell's entry at the pair
-/// is not consumed.
+/// The next page's seek on `cell` from `W` (ADR-0141 D2, D4): after `W`'s
+/// entry under `W`'s cell; within it on `W`'s own cell, whose alias group
+/// may hold records after `W.pk`; at it above, whose records at the entry
+/// are not consumed.
 #[must_use]
 pub fn seek_for(w: &OrderKey, cell: CellId) -> Seek {
-    if cell <= w.cell { Seek::After } else { Seek::At }
+    match cell.cmp(&w.cell) {
+        core::cmp::Ordering::Less => Seek::After,
+        // The plant: `W`'s own cell seeks past `W`'s entry, so the records
+        // of its group after `W.pk` are never read.
+        core::cmp::Ordering::Equal if cfg!(inf_canary_merge_own_cell_after) => Seek::After,
+        core::cmp::Ordering::Equal => Seek::Within,
+        core::cmp::Ordering::Greater => Seek::At,
+    }
 }

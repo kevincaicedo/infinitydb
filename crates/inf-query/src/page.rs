@@ -43,12 +43,17 @@ pub struct PagePosition {
     pub entry_ref: PkRef,
 }
 
-/// Where a leg starts relative to a resume position (ADR-0141 D4): a cell
-/// at or under the resume bound's cell seeks strictly after it, a cell
-/// above it at it, since that cell's entry at the pair is not consumed.
+/// Where a leg starts relative to a resume position `W` = (key, pk)
+/// (ADR-0141 D2, D4): a cell under `W`'s cell seeks strictly after `W`'s
+/// entry; `W`'s own cell at the entry, passing its alias group's records up
+/// to `W.pk` by full primary key, since inside a group resume goes by it; a
+/// cell above at the entry, whose records it has not consumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seek {
     After,
+    /// At the entry, its records up to `W.pk` passed. The pager seeks as
+    /// `At`, at entries; the leg passes the records.
+    Within,
     At,
 }
 
@@ -144,7 +149,7 @@ impl RangePager {
         let cursor = match resume {
             // The plant: every seek is strictly after, so a cell above the
             // resume bound's skips its entry at the pair.
-            Some((r, Seek::At)) if lo.admits_from_below(&r.key) => {
+            Some((r, Seek::At | Seek::Within)) if lo.admits_from_below(&r.key) => {
                 if cfg!(inf_canary_page_seek_after_only) {
                     OrderedCursor::resume_after(&r.key, r.entry_ref)
                 } else {
