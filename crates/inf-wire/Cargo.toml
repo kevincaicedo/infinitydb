@@ -15,13 +15,6 @@ inf-simd.workspace = true
 proptest.workspace = true
 criterion.workspace = true
 
-[features]
-# The bench build's table: one inert fixture row, so a bench's liveness leg
-# reaches the table lane from the wire before the table holds a row of its own
-# (`command/table.rs`). Never a shipping build (scripts/check-shipping-features.sh);
-# `infinityd`'s `bench-fixture` forwards it through `inf-server`'s.
-bench-fixture = []
-
 [[bench]]
 name = "wire"
 harness = false

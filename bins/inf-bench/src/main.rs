@@ -114,17 +114,17 @@ USAGE:
                     rise over 9/10 of its bytes and move its census rows.
                     Exit 0 within, 1 over, 2 no verdict; Linux only)
     inf-bench fork-cost --preflight
-    inf-bench fork-cost --base PATH --candidate PATH --plain PATH --pin-start N
+    inf-bench fork-cost --base PATH --candidate PATH --pin-start N
                    [--pin-stride 2] [--cells 2] [--replicates 5] [--duration-s SECS]
                    [--warmup-s 1] [--control-command 'INF.QL x'] [--no-balance]
                    [--allow-dirty] [--unsafe-env]
     inf-bench fork-cost --liveness-only --candidate PATH [--cells 2] [--unsafe-env]
                    (the M0 GET/SET point rows' throughput on a filled keyspace: the
-                    bench-fixture candidate and the same tree built plain, each over
-                    the BASE, legs rotated and mirrored each replicate, one fresh node
-                    a leg; cells pinned apart from the generator's mask; each arm's
-                    A/A within 2 % or VOID; a regression counts beyond both spreads
-                    and 0.5 %; two lines, `fork` and `shipped`; each leg's connections
+                    candidate over the BASE, each built as it ships, legs rotated and
+                    mirrored each replicate, one fresh node a leg; cells pinned apart
+                    from the generator's mask; each arm's A/A within 2 % or VOID; a
+                    regression counts beyond both spreads and 0.5 %; one line, `fork`;
+                    each leg's connections
                     balanced over the cells (--no-balance keeps the kernel's split, the
                     placement's planted red), VOID off their shares; a control leg on the
                     candidate must raise table_commands_resolved_cell, else VACUOUS.

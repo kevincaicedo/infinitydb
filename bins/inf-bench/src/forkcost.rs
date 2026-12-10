@@ -2,18 +2,11 @@
 //! the registry holds. A name the registry's `lookup` misses is looked up in
 //! the command table on that miss arm, so a registry hit pays at most one
 //! branch for the table (ADR-0143 A1.5). This instrument reads that rule
-//! from the wire over three builds of `infinityd`, interleaved in one
-//! session: the base (`--base`, printed `BASE`), the candidate built with
-//! `bench-fixture` (`--candidate`, whose table holds one fixture row) and
-//! the same candidate tree built as it ships (`--plain`).
-//!
-//! The shipped build folds the empty table: with no row to find, the release
-//! build reduces the table lookup on the miss arm to a constant miss, so the
-//! plain candidate pays nothing for the fork. Two verdict lines read the two
-//! shapes. `fork`, the fixture candidate over the base (the record's row),
-//! reads the shape a non-empty table will have; `shipped`, the plain
-//! candidate over the base, reads the node as it ships. Either REJECT is a
-//! finding.
+//! from the wire over two builds of `infinityd`, interleaved in one session,
+//! each built as it ships: the base (`--base`, printed `BASE`) and the
+//! candidate (`--candidate`), whose command table holds rows (`INF.QL`), so
+//! its lookup on the miss arm is a real one. One verdict line, `fork`, reads
+//! the candidate over the base; its REJECT is a finding.
 //!
 //! The instrument is specified before it measures:
 //!
@@ -27,10 +20,10 @@
 //!   arm's speed. M1's rows of these commands are M0's re-passed, so they
 //!   add no shape. A reading is a candidate's median over the base's,
 //!   signed, in percent.
-//! - **Interleaving.** Each replicate runs every row, and each row six legs:
-//!   the three arms in an order the replicate rotates, then the same three
-//!   mirrored (`BASE fixture plain plain fixture BASE`, then `fixture plain
-//!   BASE BASE plain fixture`, …). An arm's two legs sit at the same mean
+//! - **Interleaving.** Each replicate runs every row, and each row four legs:
+//!   the two arms in an order the replicate rotates, then the same two
+//!   mirrored (`BASE candidate candidate BASE`, then `candidate BASE BASE
+//!   candidate`, …). An arm's two legs sit at the same mean
 //!   position, and at an odd count of replicates its median sits at the same
 //!   position as every other arm's, so a drift linear in time falls on every
 //!   arm's reading alike; an even `--replicates` moves the medians apart and
@@ -53,7 +46,7 @@
 //!   regression counts only beyond the threshold; a candidate faster by as
 //!   much is disclosed as a finding to explain.
 //! - **Liveness, with its planted red.** Before any load leg, a control leg
-//!   boots the fixture candidate, sends one table command
+//!   boots the candidate, sends one table command
 //!   (`--control-command`, by default `INF.QL x`, a statement the
 //!   compiler refuses, so it changes nothing) and reads every cell's
 //!   `table_commands_resolved_cell`. Unless their sum rose, no command
@@ -63,8 +56,7 @@
 //!   planted-bug canaries' row), whose table holds no `INF.QL`, reads
 //!   `VACUOUS`. `--liveness-only` runs this leg alone,
 //!   reads no throughput and so needs no placement: the canaries' control
-//!   and plant. The base and the plain candidate hold no row and are not
-//!   read.
+//!   and plant. The base is not read: it may be a build before the table.
 //! - **Placement of the connections.** The cells share the port through a
 //!   `SO_REUSEPORT` group, and the kernel hands each connection to a cell by
 //!   a hash of its addresses and ports, drawn anew at every boot. On the
@@ -86,17 +78,17 @@
 //!   whose generator used more than half of the CPUs of its mask is not
 //!   server capacity and voids the run.
 //! - **Traceability.** The session lines name each build by path and by the
-//!   sha256 of its bytes: the plain and fixture builds of one tree print the
-//!   same `--version`.
+//!   sha256 of its bytes: two builds of one tree print the same
+//!   `--version`.
 //!
 //! The first check that fails decides, in the order: the host (Linux, for
 //! `/proc`), the arguments (the placement among them), the environment
 //! (`env-check`, unless `--unsafe-env`, under which every verdict line says
 //! "not citable"), the liveness, every leg run without an error reply, every
 //! leg's split, the generator, the count floor, the spreads, then the
-//! readings. A reading ends in two lines, `fork`'s and `shipped`'s, each
-//! `FORK-COST-PASS:` or `FORK-COST-REJECT:`: exit 1 when either rejects,
-//! else 0. Any other end is one line: `FORK-COST-LIVE:` (exit 0,
+//! reading. A reading ends in one line, `FORK-COST-PASS:` or
+//! `FORK-COST-REJECT:`: exit 1 when it rejects, else 0. Any other end is
+//! one line: `FORK-COST-LIVE:` (exit 0,
 //! `--liveness-only`), `FORK-COST-VACUOUS:` (exit 1), or `FORK-COST-VOID:`,
 //! `NO VERDICT:` or `WITHHELD:` (exit 2). Those three codes are its only
 //! ones.
@@ -151,7 +143,6 @@ const FLAGS: (&[&str], &[&str]) = (
         "no-balance",
         "base",
         "candidate",
-        "plain",
         "cells",
         "pin-start",
         "pin-stride",
@@ -179,27 +170,24 @@ const ROWS: [RowShape; 2] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
     Base,
-    Fixture,
-    Plain,
+    Candidate,
 }
 
-const ARMS: [Arm; 3] = [Arm::Base, Arm::Fixture, Arm::Plain];
+const ARMS: [Arm; 2] = [Arm::Base, Arm::Candidate];
 
 impl Arm {
-    /// The base prints `BASE`: the side every reading is over.
+    /// The base prints `BASE`: the side the reading is over.
     fn name(self) -> &'static str {
         match self {
             Arm::Base => "BASE",
-            Arm::Fixture => "fixture",
-            Arm::Plain => "plain",
+            Arm::Candidate => "candidate",
         }
     }
 
     fn index(self) -> usize {
         match self {
             Arm::Base => 0,
-            Arm::Fixture => 1,
-            Arm::Plain => 2,
+            Arm::Candidate => 1,
         }
     }
 }
@@ -216,40 +204,11 @@ fn leg_order(replicate: usize) -> [Arm; 2 * ARMS.len()] {
     order
 }
 
-/// A verdict line's reading: a candidate over the base.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Comparison {
-    Fork,
-    Shipped,
-}
-
-const COMPARISONS: [Comparison; 2] = [Comparison::Fork, Comparison::Shipped];
-
-impl Comparison {
-    fn candidate(self) -> Arm {
-        match self {
-            Comparison::Fork => Arm::Fixture,
-            Comparison::Shipped => Arm::Plain,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Comparison::Fork => "fork",
-            Comparison::Shipped => "shipped",
-        }
-    }
-
-    fn heading(self) -> &'static str {
-        match self {
-            Comparison::Fork => "fork (fixture over BASE: a non-empty table's shape)",
-            Comparison::Shipped => "shipped (plain over BASE: the node as it ships)",
-        }
-    }
-}
+/// The verdict line's heading: the candidate over the base.
+const READING_HEADING: &str = "fork (candidate over BASE)";
 
 struct Options {
-    /// The fixture candidate: every run boots it.
+    /// The candidate: every run boots it.
     candidate: String,
     /// What a verdict reads beside it; `None` under `--liveness-only`.
     load: Option<LoadArms>,
@@ -262,11 +221,10 @@ struct Options {
     control: Vec<Vec<u8>>,
 }
 
-/// The base, the plain candidate, the cells' CPUs, apart from the
-/// generator's, and how each leg places its connections over the cells.
+/// The base, the cells' CPUs, apart from the generator's, and how each leg
+/// places its connections over the cells.
 struct LoadArms {
     base: String,
-    plain: String,
     cell_cpus: Vec<usize>,
     split: CellSplit,
 }
@@ -275,8 +233,7 @@ impl Options {
     fn binary<'a>(&'a self, load: &'a LoadArms, arm: Arm) -> &'a str {
         match arm {
             Arm::Base => &load.base,
-            Arm::Fixture => &self.candidate,
-            Arm::Plain => &load.plain,
+            Arm::Candidate => &self.candidate,
         }
     }
 
@@ -284,7 +241,7 @@ impl Options {
     fn builds(&self) -> Vec<(Arm, &str)> {
         match &self.load {
             Some(load) => ARMS.iter().map(|&arm| (arm, self.binary(load, arm))).collect(),
-            None => vec![(Arm::Fixture, &self.candidate)],
+            None => vec![(Arm::Candidate, &self.candidate)],
         }
     }
 
@@ -318,7 +275,7 @@ struct LegAt {
 
 impl LegAt {
     /// The leg's name on its line and in a verdict: `leg 7 r0 unpipelined
-    /// fixture`.
+    /// candidate`.
     fn name(self) -> String {
         format!(
             "leg {} r{} {} {}",
@@ -363,8 +320,8 @@ enum Outcome {
     Admitted(String),
     /// `--liveness-only`, the lane reached.
     Live(String),
-    /// `fork`'s line, then `shipped`'s.
-    Read(Vec<Reading>),
+    /// `fork`'s line.
+    Read(Reading),
     Vacuous(String),
     Void(String),
     NoVerdict(String),
@@ -374,14 +331,9 @@ enum Outcome {
 impl Outcome {
     fn lines(&self) -> Vec<String> {
         let one = match self {
-            Outcome::Read(readings) => {
-                return readings
-                    .iter()
-                    .map(|reading| {
-                        let word = if reading.regressed { "REJECT" } else { "PASS" };
-                        format!("{TOKEN}-{word}: {}", reading.why)
-                    })
-                    .collect();
+            Outcome::Read(reading) => {
+                let word = if reading.regressed { "REJECT" } else { "PASS" };
+                format!("{TOKEN}-{word}: {}", reading.why)
             }
             Outcome::Admitted(why) => format!("fork-cost: {why}"),
             Outcome::Live(why) => format!("{TOKEN}-LIVE: {why}"),
@@ -398,7 +350,7 @@ impl Outcome {
     fn exit_code(&self) -> u8 {
         match self {
             Outcome::Admitted(_) | Outcome::Live(_) => 0,
-            Outcome::Read(readings) => u8::from(readings.iter().any(|reading| reading.regressed)),
+            Outcome::Read(reading) => u8::from(reading.regressed),
             Outcome::Vacuous(_) => 1,
             Outcome::Void(_) | Outcome::NoVerdict(_) | Outcome::Withheld(_) => 2,
         }
@@ -411,12 +363,7 @@ impl Outcome {
             Outcome::Live(why) => Outcome::Live(mark(why)),
             Outcome::Vacuous(why) => Outcome::Vacuous(mark(why)),
             Outcome::Void(why) => Outcome::Void(mark(why)),
-            Outcome::Read(readings) => Outcome::Read(
-                readings
-                    .into_iter()
-                    .map(|reading| Reading { why: mark(reading.why), ..reading })
-                    .collect(),
-            ),
+            Outcome::Read(reading) => Outcome::Read(Reading { why: mark(reading.why), ..reading }),
             other @ (Outcome::Admitted(_) | Outcome::NoVerdict(_) | Outcome::Withheld(_)) => other,
         }
     }
@@ -517,7 +464,6 @@ fn parse(flags: &Flags, generator: &[usize], siblings: Siblings<'_>) -> Result<O
     } else {
         Some(LoadArms {
             base: executable(flags, "base")?,
-            plain: executable(flags, "plain")?,
             cell_cpus: placement(pin, cells, generator, siblings)?,
             split: cell_split(flags, cells)?,
         })
@@ -750,7 +696,7 @@ fn measure(options: &Options, generator: &[usize], env_ok: bool) -> Outcome {
 
 // ---- The liveness leg -------------------------------------------------------
 
-/// Boots the fixture candidate, sends the control command once, and reads
+/// Boots the candidate, sends the control command once, and reads
 /// the sum of every cell's liveness counter before and after it.
 fn control_leg(options: &Options) -> Result<String, Outcome> {
     let leg_failed = |why: String| Outcome::NoVerdict(format!("the control leg failed: {why}"));
@@ -793,14 +739,14 @@ fn liveness(
     let quoted = quote(reply);
     let (Some(resolved_before), Some(resolved_after)) = (before.resolved, after.resolved) else {
         return Err(Outcome::Vacuous(format!(
-            "a cell of the fixture candidate prints no {LIVENESS_FIELD}, so no table lane is \
+            "a cell of the candidate prints no {LIVENESS_FIELD}, so no table lane is \
              read (`{command}` answered {quoted})"
         )));
     };
     let resolved = resolved_after.saturating_sub(resolved_before);
     if resolved == 0 {
         return Err(Outcome::Vacuous(format!(
-            "{LIVENESS_FIELD} summed over the fixture candidate's cells read {resolved_before} \
+            "{LIVENESS_FIELD} summed over the candidate's cells read {resolved_before} \
              before and {resolved_after} after one `{command}` (answered {quoted}): no command \
              reached the table lane, so no load leg ran"
         )));
@@ -810,8 +756,8 @@ fn liveness(
         (None, _) | (_, None) => "absent".into(),
     };
     Ok(format!(
-        "one `{command}` raised {LIVENESS_FIELD} by {resolved} over the fixture candidate's \
-         cells ({HANDLERS_FIELD} by {handlers}; answered {quoted})"
+        "one `{command}` raised {LIVENESS_FIELD} by {resolved} over the candidate's cells \
+         ({HANDLERS_FIELD} by {handlers}; answered {quoted})"
     ))
 }
 
@@ -946,11 +892,11 @@ struct ArmSummary {
     spread_percent: f64,
 }
 
-/// One row's three arms and its two readings.
+/// One row's two arms and its reading.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowSummary {
     row: usize,
-    arms: [ArmSummary; 3],
+    arms: [ArmSummary; 2],
 }
 
 impl RowSummary {
@@ -959,21 +905,21 @@ impl RowSummary {
     }
 
     /// The candidate's median over the base's, signed, in percent.
-    fn reading_percent(&self, comparison: Comparison) -> f64 {
+    fn reading_percent(&self) -> f64 {
         let base = self.arm(Arm::Base).median;
-        (self.arm(comparison.candidate()).median - base) * 100.0 / base
+        (self.arm(Arm::Candidate).median - base) * 100.0 / base
     }
 
-    /// The least difference that counts: beyond both compared arms'
-    /// spreads and the resolution.
-    fn threshold_percent(&self, comparison: Comparison) -> f64 {
+    /// The least difference that counts: beyond both arms' spreads and the
+    /// resolution.
+    fn threshold_percent(&self) -> f64 {
         RESOLUTION_PERCENT
             .max(self.arm(Arm::Base).spread_percent)
-            .max(self.arm(comparison.candidate()).spread_percent)
+            .max(self.arm(Arm::Candidate).spread_percent)
     }
 
-    fn regressed(&self, comparison: Comparison) -> bool {
-        -self.reading_percent(comparison) > self.threshold_percent(comparison)
+    fn regressed(&self) -> bool {
+        -self.reading_percent() > self.threshold_percent()
     }
 
     fn line(&self) -> String {
@@ -990,18 +936,13 @@ impl RowSummary {
                 )
             })
             .collect();
-        let readings: Vec<String> = COMPARISONS
-            .iter()
-            .map(|&comparison| {
-                format!(
-                    "{} {:+.2} % (threshold {:.2} %)",
-                    comparison.name(),
-                    self.reading_percent(comparison),
-                    self.threshold_percent(comparison)
-                )
-            })
-            .collect();
-        format!("row {}: {}: {}", ROWS[self.row].name, arms.join(", "), readings.join(", "))
+        format!(
+            "row {}: {}: fork {:+.2} % (threshold {:.2} %)",
+            ROWS[self.row].name,
+            arms.join(", "),
+            self.reading_percent(),
+            self.threshold_percent()
+        )
     }
 }
 
@@ -1009,11 +950,8 @@ impl RowSummary {
 fn summarize(legs: &[Leg]) -> Vec<RowSummary> {
     (0..ROWS.len())
         .filter_map(|row| {
-            let arms = [
-                arm_summary(legs, row, Arm::Base)?,
-                arm_summary(legs, row, Arm::Fixture)?,
-                arm_summary(legs, row, Arm::Plain)?,
-            ];
+            let arms =
+                [arm_summary(legs, row, Arm::Base)?, arm_summary(legs, row, Arm::Candidate)?];
             Some(RowSummary { row, arms })
         })
         .collect()
@@ -1073,7 +1011,7 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
     if let Some(void) = summaries.iter().find_map(spread_void) {
         return void;
     }
-    Outcome::Read(COMPARISONS.iter().map(|&comparison| reading(summaries, comparison)).collect())
+    Outcome::Read(reading(summaries))
 }
 
 /// A leg's split against its row: the cells hold the row's connections, and
@@ -1111,21 +1049,19 @@ fn spread_void(summary: &RowSummary) -> Option<Outcome> {
     )))
 }
 
-/// One comparison's line: every row's reading against its threshold.
-fn reading(summaries: &[RowSummary], comparison: Comparison) -> Reading {
-    let candidate = comparison.candidate();
+/// The verdict line: every row's reading against its threshold.
+fn reading(summaries: &[RowSummary]) -> Reading {
     let rows: Vec<String> = summaries
         .iter()
         .map(|summary| {
-            let (reading, threshold) =
-                (summary.reading_percent(comparison), summary.threshold_percent(comparison));
-            let judged = if summary.regressed(comparison) {
+            let (reading, threshold) = (summary.reading_percent(), summary.threshold_percent());
+            let judged = if summary.regressed() {
                 format!(
                     "a regression beyond {threshold:.2} % (spreads BASE {:.2} %, {} {:.2} %; \
                      resolution {RESOLUTION_PERCENT} %)",
                     summary.arm(Arm::Base).spread_percent,
-                    candidate.name(),
-                    summary.arm(candidate).spread_percent
+                    Arm::Candidate.name(),
+                    summary.arm(Arm::Candidate).spread_percent
                 )
             } else {
                 format!("no regression beyond {threshold:.2} %")
@@ -1135,8 +1071,8 @@ fn reading(summaries: &[RowSummary], comparison: Comparison) -> Reading {
         })
         .collect();
     Reading {
-        regressed: summaries.iter().any(|summary| summary.regressed(comparison)),
-        why: format!("{}: {}", comparison.heading(), rows.join("; ")),
+        regressed: summaries.iter().any(RowSummary::regressed),
+        why: format!("{READING_HEADING}: {}", rows.join("; ")),
     }
 }
 

@@ -36,10 +36,9 @@
 # `AliasView` with no enumeration behind it), for bare-tree suites. So is
 # `inf-doc`'s (ADR-0217 D8): the reference model's decode and the located
 # walk, which read a document with no meter a caller must hold. So is every
-# `bench-*` feature, by the pattern: `inf-wire`'s `bench-fixture` (a command
-# table row no client of a shipped node may reach) and its forwarder on
-# `inf-server`, and `inf-server`'s `bench-diagnostics` (never a shipping
-# build).
+# `bench-*` feature, by the pattern: `inf-server`'s `bench-diagnostics` (an
+# unsound measurement arm, never a shipping build) and its forwarder on
+# `infinityd`.
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=source-files.sh
@@ -55,7 +54,7 @@ BANNED="collision-oracle|fault-points|test-support|$BENCH"
 # first-generation hook and wrap count): fenced the same way.
 FENCED=('inf-foundation:collision-oracle|fault-points' 'inf-store:collision-oracle|test-support'
     'inf-runtime:fault-points' "inf-server:fault-points|test-support|$BENCH"
-    'inf-doc:test-support' "inf-wire:$BENCH")
+    'inf-doc:test-support')
 fail=0
 
 manifests=()
