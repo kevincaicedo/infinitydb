@@ -1598,9 +1598,15 @@ ordered_rows=(
   # ADR-0227 D21 rule 1: a stop mark replaces a loss's cause on the copy it
   # parks. Planted, the loss's cause stands.
   "inf_canary_ddl_mark_keeps_loss crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone a loss's park the mark replaces"
+  # ADR-0233 D2 (the member's R2): the second of two programs asked on a quiet cell starts within
+  # one tick of the first's end. Planted, a start due as the slot frees waits two ticks more.
+  "inf_canary_ddl_next_starts_late m45-ddl own-two:"
   # ADR-0227 D21 rule 2's reverse case: a REBUILD's apply leaves the bit.
   # Planted, the apply clears it.
   "inf_canary_ddl_rebuild_clears_served crate-test inf-store test:index_maint_meter a_copy_that_read_ready_stops_alone_and_marks_nothing a REBUILD's apply leaves the bit"
+  # ADR-0233 D2 (the member's R2 control): one index asked on a quiet cell starts at its ask's
+  # tick or the next. Planted, step (2) holds every start two ticks past its first chance.
+  "inf_canary_ddl_rebuild_late m45-ddl own-one:"
   # ADR-0216 D9: a retired tree leaves the reclaim queue a budget at a time.
   # Planted, the queue's step frees nothing and keeps its entry.
   "inf_canary_ddl_reclaim_never_steps crate-test inf-store lib a_retired_tree_is_freed_a_budget_at_a_time a step that keeps its entry frees something"

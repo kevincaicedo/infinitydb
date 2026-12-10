@@ -1405,6 +1405,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let stopping =
             self.stop_phase() != StopPhase::Serving && !cfg!(inf_canary_ddl_stopping_cell_starts);
         if stopping || self.shared.idx_rebuild_held.get() {
+            // The plant: a start due as the slot frees waits two ticks more.
+            #[cfg(inf_canary_ddl_next_starts_late)]
+            if self.shared.idx_rebuild_held.get() {
+                self.shared.idx_rebuild_late.set(2);
+            }
             return;
         }
         if cx.now < self.shared.idx_rebuild_due.get() {
@@ -1412,7 +1417,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         let Some(control) = self.shared.control.borrow().clone() else { return };
         if !self.shared.store.borrow().idx_rebuild_any_asked() {
+            // The plant: a slot freed with nothing asked holds no later start.
+            #[cfg(inf_canary_ddl_next_starts_late)]
+            self.shared.idx_rebuild_late.set(0);
             return;
+        }
+        // The plants: a due start waits out the hold, a tick at a time; under
+        // `rebuild_late` every start is held two ticks past its first.
+        #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
+        {
+            let late = self.shared.idx_rebuild_late.get();
+            if late > 0 {
+                self.shared.idx_rebuild_late.set(late - 1);
+                return;
+            }
+            self.shared.idx_rebuild_late.set(if cfg!(inf_canary_ddl_rebuild_late) { 2 } else { 0 });
         }
         tasks::spawn_idx_rebuild(cx.executor, &self.shared, control);
     }
