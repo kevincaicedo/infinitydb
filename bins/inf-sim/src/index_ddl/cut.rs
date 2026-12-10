@@ -455,7 +455,7 @@ fn walking(
     let cells = usize::from(run.scenario.cells);
     // Half the draws cut at the first step a copy of the pair walks, so a
     // walk's few ticks are met as often as the log's wait and the flip.
-    let mid_walk = run.rng.next_u64() % 2 == 0;
+    let mid_walk = run.rng.next_u64().is_multiple_of(2);
     let steps = if mid_walk { WALK_STEPS_MAX } else { run.rng.next_u64() % WALK_STEPS_MAX };
     let walks = |node: &Node| {
         (0..cells).any(|c| {
