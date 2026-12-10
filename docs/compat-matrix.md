@@ -285,7 +285,7 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 - InfinityDB extension (M4.5-S10): the node's fold of every cell's rows
 - InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's tree detached into its reclaim queue and freed by MAINTAIN after the reply
 - InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree truncated in place and walked again
-- InfinityDB deviation (M4.5-S10, owner M4.5-S10, expiry its Done): an index on a numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases are not supported`; no record designs one
+- InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases are not supported`, a product boundary with no expiry
 
 ### The `JSON.*` family
 

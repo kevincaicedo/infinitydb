@@ -845,9 +845,9 @@ pub static MATRIX: &[Case] = &[
     ),
     skip(
         &["INF.IDX", "CREATE", "by_price", "ON", "db0", "PATH", "$.price", "TYPE", "f64"],
-        "InfinityDB deviation (M4.5-S10, owner M4.5-S10, expiry its Done): an index on a \
-         numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases \
-         are not supported`; no record designs one",
+        "InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace \
+         only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on \
+         numbered databases are not supported`, a product boundary with no expiry",
     ),
     // --- INF.NS tiering keys (M4-S19, ADR-0062 — extension) ---
     skip(
