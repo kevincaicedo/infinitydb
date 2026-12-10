@@ -421,8 +421,8 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
         RebuildEnd::Applied => {
             // The plant forgets a refused index once its program applies.
             #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
-            if shared.idx_refused_last.get() == Some(start.id) {
-                shared.idx_refused_last.set(None);
+            if shared.node.idx_refused_last.get() == Some(start.id) {
+                shared.node.idx_refused_last.set(None);
             }
             return;
         }
@@ -435,7 +435,7 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
             // in a row of one index sets none (a held index's), so the cell's
             // next program starts at its next tick.
             #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
-            let again = shared.idx_refused_last.replace(Some(start.id)) == Some(start.id);
+            let again = shared.node.idx_refused_last.replace(Some(start.id)) == Some(start.id);
             #[cfg(not(inf_canary_ddl_held_refusal_sets_no_delay))]
             let again = false;
             if !cfg!(inf_canary_ddl_refused_sets_no_delay) && !again {

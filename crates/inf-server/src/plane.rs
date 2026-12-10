@@ -723,17 +723,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// written by the task's own guard alone, set as its future begins and
     /// cleared as it ends, so step (2) asks no permit while it runs.
     idx_rebuild_held: Cell<bool>,
-    /// Step (2)'s passes past its delay and the control handle's clones among
-    /// them, read by the test that a pass with nothing asked clones none.
-    #[cfg(test)]
-    idx_rebuild_probe: Cell<(u64, u64)>,
     /// The ticks step (2) still holds a due start, its two late-start plants'.
     #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
     idx_rebuild_late: Cell<u8>,
-    /// The index the cell's last refusal named, until its program applies:
-    /// the `inf_canary_ddl_held_refusal_sets_no_delay` plant's.
-    #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
-    idx_refused_last: Cell<Option<inf_store::IndexId>>,
     /// The `inf_canary_ddl_fan_once` plant's marks read already.
     #[cfg(inf_canary_ddl_fan_once)]
     idx_marks_seen: Cell<Vec<(usize, u64)>>,
@@ -1404,12 +1396,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(feature = "doc")]
                 idx_rebuild_after: Cell::new(None),
                 idx_rebuild_held: Cell::new(false),
-                #[cfg(test)]
-                idx_rebuild_probe: Cell::new((0, 0)),
                 #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
                 idx_rebuild_late: Cell::new(if cfg!(inf_canary_ddl_rebuild_late) { 2 } else { 0 }),
-                #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
-                idx_refused_last: Cell::new(None),
                 #[cfg(inf_canary_ddl_fan_once)]
                 idx_marks_seen: Cell::new(Vec::new()),
                 ckpt_waiters,
@@ -1888,8 +1876,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             shadow_reads = tier.shadow_pass(&mut ks, &mut shadow_room);
             // ADR-0189 D9: a dropped namespace's files unlink only once
             // the catalog swap carrying the drop is durable. The pass borrows
-            // the node-shared handle: a clone would write its count every
-            // tiered pass (L1).
+            // the node-shared handle: a clone writes its count (L1).
             let control = self.shared.control.borrow();
             let durable = self.shared.durable.borrow();
             units += tier.retire_walk(

@@ -1417,10 +1417,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             return;
         }
         #[cfg(test)]
-        self.shared.idx_rebuild_probe.set({
-            let (passes, clones) = self.shared.idx_rebuild_probe.get();
-            (passes + 1, clones)
-        });
+        tests::probe((1, 0));
         // The asked check reads before the clone: a pass with nothing asked
         // writes no count the node's cells share (L1). The loop borrows the
         // handle; only the task that outlives the pass holds a clone.
@@ -1432,10 +1429,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         let Some(control) = self.shared.control.borrow().clone() else { return };
         #[cfg(test)]
-        self.shared.idx_rebuild_probe.set({
-            let (passes, clones) = self.shared.idx_rebuild_probe.get();
-            (passes, clones + 1)
-        });
+        tests::probe((0, 1));
         // The plants: a due start waits out the hold, a tick at a time; under
         // `rebuild_late` every start is held two ticks past its first.
         #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
@@ -1905,9 +1899,23 @@ mod tests {
     //! Step (2)'s steady state (ADR-0233 D2): the loop borrows the node-shared
     //! control handle, and only the task that outlives the pass clones it.
 
+    use core::cell::Cell;
+
     use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId, NsMode, NsSpec};
 
     use crate::plane::wire_rig::Rig;
+
+    thread_local! {
+        /// Step (2)'s passes past its delay and the control handle's clones
+        /// among them, on this test's thread (the rig runs every cell on it).
+        static PROBE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Step (2)'s count: a pass past its delay, or a clone of the handle.
+    pub(super) fn probe((passes, clones): (u64, u64)) {
+        let (p, c) = PROBE.get();
+        PROBE.set((p + passes, c + clones));
+    }
 
     /// A copy declared on cell 0 of two, nothing asked: cell 1 holds none, so
     /// it never reads `Ready` and no word reaches the writer. Past its delay at
@@ -1926,6 +1934,7 @@ mod tests {
             maxmemory: None,
             tier: None,
         };
+        PROBE.set((0, 0));
         let mut rig = Rig::with_control(2, &[spec]);
         let program = inf_doc::path::compile(b"$.tag").expect("a path").as_bytes().to_vec();
         let key_type = IndexKeyType::Utf8;
@@ -1933,7 +1942,7 @@ mod tests {
         let index = IndexSpec { id, generation, ns, name: b"i".to_vec(), program, key_type, state };
         rig.cells[0].plane.shared.store.borrow_mut().idx_create(index).expect("a declaration");
         rig.rounds(16);
-        let (passes, clones) = rig.cells[0].plane.shared.idx_rebuild_probe.get();
+        let (passes, clones) = PROBE.get();
         assert!(passes > 0, "VACUOUS: step (2) never passed its delay");
         assert_eq!(clones, 0, "{passes} passes with nothing asked cloned the handle");
     }
