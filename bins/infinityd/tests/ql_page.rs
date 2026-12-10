@@ -285,7 +285,7 @@ fn ql_page_limit() {
     assert_eq!(sizes.iter().sum::<usize>(), 150, "{sizes:?}");
 }
 
-/// §1.5's error lines a client reaches here, byte for byte, each before
+/// The error lines a client reaches here, byte for byte, each before
 /// any frame; a cursor of a rebuilt index is stale.
 #[test]
 fn ql_page_errors() {

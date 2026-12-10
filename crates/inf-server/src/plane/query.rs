@@ -72,7 +72,7 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     reply.finish()
 }
 
-/// Whether a statement's page ends it (I14): the null, or the token the
+/// Whether a statement's page ends it: the null, or the token the
 /// client sends back unchanged. Each producer maps to it in one match.
 #[derive(Debug, PartialEq, Eq)]
 enum PageCursor {
@@ -115,7 +115,7 @@ struct Page {
 }
 
 impl Page {
-    /// The one page writer (I14): `*2`, the cursor or the null, then the
+    /// The one page writer: `*2`, the cursor or the null, then the
     /// body's pairs in T. The frame is at most `QL_PAGE_FRAME_BYTES_MAX`.
     fn write(&self, w: &mut RespWriter<'_>) {
         w.array_header(2);
@@ -156,7 +156,7 @@ enum LegLine {
     Peer(OwnedReply),
 }
 
-/// Every way a statement answers no page (§1.5's error table).
+/// Every way a statement answers no page, each one error line.
 enum QlFailure {
     /// A word past the cursor.
     Syntax,
@@ -213,7 +213,7 @@ impl QlFailure {
         w.error(text);
     }
 
-    /// A first round's refusals fold to one reply (§1.4): a leg's error or
+    /// A first round's refusals fold to one reply: a leg's error or
     /// a broken leg first, then a moved binding, then `LimitReached` when
     /// any leg was, else `CapacityBusy`.
     fn rank(&self) -> u8 {
@@ -394,7 +394,7 @@ impl Gather {
 
     /// The first round: a leg at every cell, the peers' sent first and this
     /// cell's run while they travel; every leg is settled before the round
-    /// answers, and a refused round folds to one reply (§1.4). A send with
+    /// answers, and a refused round folds to one reply. A send with
     /// every unit out settles the oldest leg in flight and sends again.
     async fn first_round<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
