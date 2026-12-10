@@ -21,7 +21,7 @@
 //! populated recoveries side by side — the S14 fleet inherits this
 //! scenario as a permanent oracle.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -116,7 +116,9 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
         let mut node = match boot(&base, data_dir, &disk, &clock, &observer) {
             Ok(node) => node,
             Err(err) => {
-                report.violations.push(format!("cycle {cycle}: boot failed: {err}"));
+                report
+                    .violations
+                    .push(Clause::here(), format!("cycle {cycle}: boot failed: {err}"));
                 return report;
             }
         };
@@ -125,22 +127,28 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
         while !node.ready() && ready_steps < READY_STEPS_BUDGET {
             ready_steps += 1;
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                report.violations.push(format!("cycle {cycle}: recovery step failed: {err}"));
+                report
+                    .violations
+                    .push(Clause::here(), format!("cycle {cycle}: recovery step failed: {err}"));
                 return report;
             }
         }
         if !node.ready() {
-            report
-                .violations
-                .push(format!("cycle {cycle}: not all-ready within {READY_STEPS_BUDGET} steps"));
+            report.violations.push(
+                Clause::here(),
+                format!("cycle {cycle}: not all-ready within {READY_STEPS_BUDGET} steps"),
+            );
             return report;
         }
         let sync_delta = disk.sync_dir_calls() - syncs_before;
         if sync_delta != 0 {
-            report.violations.push(format!(
-                "cycle {cycle}: {sync_delta} blocking sync_dir call(s) on the ready path — \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "cycle {cycle}: {sync_delta} blocking sync_dir call(s) on the ready path — \
                  the ADR-0022 D7 wedge mechanism (boot metadata must ride driver barriers)"
-            ));
+                ),
+            );
         }
         report.ready_steps_max = report.ready_steps_max.max(ready_steps);
         let mut sample = [0u8; 16];
@@ -158,7 +166,9 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
         match client.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, ddl) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             other => {
-                report.violations.push(format!("cycle {cycle}: ns setup answered {other:?}"));
+                report
+                    .violations
+                    .push(Clause::here(), format!("cycle {cycle}: ns setup answered {other:?}"));
                 return report;
             }
         }
@@ -173,9 +183,10 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
                 &[b"INF.NS", b"USE", b"alw"],
             ) {
                 Ok(Some(ok)) if ok == b"+OK\r\n" => use_ok = true,
-                other => report
-                    .violations
-                    .push(format!("cycle {cycle}: USE after CREATE answered {other:?}")),
+                other => report.violations.push(
+                    Clause::here(),
+                    format!("cycle {cycle}: USE after CREATE answered {other:?}"),
+                ),
             }
             if !use_ok {
                 return report;
@@ -195,10 +206,13 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
                 ) {
                     Ok(Some(ok)) if ok == b"+OK\r\n" => {}
                     other => {
-                        report.violations.push(format!(
-                            "cycle {cycle}: always SET {key} answered {other:?} — a stalled \
+                        report.violations.push(
+                            Clause::here(),
+                            format!(
+                                "cycle {cycle}: always SET {key} answered {other:?} — a stalled \
                              gated ack means the boot barriers never completed"
-                        ));
+                            ),
+                        );
                         return report;
                     }
                 }
@@ -217,10 +231,13 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
                     &[b"GET", key.as_bytes()],
                 ) {
                     Ok(Some(reply)) if reply == want.as_bytes() => {}
-                    other => report.violations.push(format!(
-                        "cycle {cycle}: acked always write {key} lost across the cut \
+                    other => report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "cycle {cycle}: acked always write {key} lost across the cut \
                          (got {other:?})"
-                    )),
+                        ),
+                    ),
                 }
             }
         }

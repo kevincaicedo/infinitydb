@@ -738,11 +738,20 @@ pub enum Op<'a> {
                  action: StreamAction },            // Next | Cancel
     StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
                    result: StreamResult<'a> },      // Chunk | Cancelled | Stale | Released(cause)
-    /// ADR-0216 D3 (opcode 10): an index DDL program's leg, answered by Reply.
-    IdxLeg { token: FabricToken, leg: IdxLeg<'a> },  // ValidateCreate | ValidateDrop | ...
+    /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
+    /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
+    IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
     /// ADR-0141 D3, D4 (opcode 11): an INF.QL page's leg, never in a Batch,
     /// no flags; answered by Reply whose Bytes are a PageReply.
     QueryOp { token: FabricToken, leg: QueryLeg<'a> }, // Range { program, resume, items, limit }
+}
+pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
+    ValidateCreate { id: u32, generation: u64, ns: u32, key_type: u8,
+                     name: &'a [u8], program: &'a [u8] },          // 1
+    Apply { id: u32, generation: u64, epoch: u64 },                 // 2
+    Release, List,                                                  // 3, 4
+    ValidateDrop { id: u32, generation: u64 },                      // 5
+    ValidateRebuild { id: u32, old: u64, new: u64 },                // 6
 }
 // A query leg's answer: why it ended (Exhausted | Limit | Budget |
 // Refused(Unbound | CapacityBusy | LimitReached)), its frontier (key, pk) and its

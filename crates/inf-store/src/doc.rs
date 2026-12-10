@@ -1058,8 +1058,10 @@ impl StoreMut<'_> {
                 // The in-place lane's publishing write (ADR-0223 D5, step 5).
                 self.store.idx.publish(admit);
                 self.store.stats.json_scalar_patches_in_place += 1;
+                let log_key = self.log_key(key);
                 let arena = &self.store.arena;
-                self.lend.edited(&unheld, || body_bytes(payload_of(arena, addr, len), len));
+                self.lend
+                    .edited(&unheld, log_key, || body_bytes(payload_of(arena, addr, len), len));
             }
             Some(Err(refusal)) => {
                 unheld.restored();
@@ -1403,11 +1405,12 @@ impl StoreMut<'_> {
         let Answer::Unheld(unheld) = self.answer_body(addr, payload) else {
             return Err(OpError::WrongType);
         };
+        let log_key = self.log_key(key);
         let (mut adoc, tree_arena) = self.store.docs.arena.lend_tree(&unheld, before);
         let outcome = edit(&mut adoc, tree_arena);
         let after = adoc.report();
         // The tree is rewritten in both outcomes: a failure may have grown it.
-        self.lend.edited(&unheld, || (after.node_bytes + after.slack_bytes) as u64);
+        self.lend.edited(&unheld, log_key, || (after.node_bytes + after.slack_bytes) as u64);
         // Physical accounting reconciles in both outcomes — the tree may
         // have grown before a failure; logical atomicity is S16's plan
         // phase (§3.4 R4), the store's guarantee is version/log untouched.
@@ -1579,7 +1582,8 @@ impl StoreMut<'_> {
                                 );
                                 // One live document before and after: docs_live unchanged.
                                 // The edit is logged once its record committed.
-                                self.lend.edited(&unheld, || stored.len() as u64);
+                                let log_key = self.log_key(key);
+                                self.lend.edited(&unheld, log_key, || stored.len() as u64);
                                 Ok(())
                             }
                             Err(e) => {

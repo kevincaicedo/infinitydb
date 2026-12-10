@@ -14,6 +14,7 @@
 //! [`SHARD_SEEDS`] counts both.
 
 use super::*;
+use crate::driver::Clause;
 use inf_server::DurableStats;
 
 /// The shortest hold that reads as the wedged write's: eight times the longest
@@ -102,7 +103,7 @@ pub(super) fn judge(scenario: &DurableScenario, report: &mut DurableReport) {
     report.wedge_class = match (report.frame_waits_reorder, report.footer_wedge_holds) {
         (0, 0) => {
             let depth = report.frames_in_flight_max;
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "VACUOUS seed {:#x}: frame-queue-unengaged — the wedged device never filled the \
                  completion ledger's frame queue, and no frame waited for a footer's sync behind \
                  it (frames_in_flight_max {depth}): the scenario proves nothing about the bound",

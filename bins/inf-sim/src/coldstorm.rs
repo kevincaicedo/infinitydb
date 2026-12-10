@@ -34,7 +34,7 @@
 //! (`legs.rs`): fixed shapes over files of known contents, each with the
 //! same per-round counts.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -220,20 +220,21 @@ fn judge_delivery_work(
         }
     }
     for (round, visited) in over {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "cold-delivery-work-over: round {round} visited {visited} members; a turn visits at \
              most {COLD_DELIVERIES_PER_TURN}"
         ));
     }
     let turn_max = cold.counters().delivery_work_turn_max;
     if turn_max > COLD_DELIVERIES_PER_TURN {
-        report
-            .violations
-            .push(format!("cold-delivery-work-over: the host spent {turn_max} visits in one turn"));
+        report.violations.push(
+            Clause::here(),
+            format!("cold-delivery-work-over: the host spent {turn_max} visits in one turn"),
+        );
     }
     let (members, windows) = cold.delivery_pending();
     if (members, windows) != (0, 0) {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "cold-delivery-pending: {members} member(s) of {windows} window(s) undelivered at rest"
         ));
     }
@@ -366,8 +367,8 @@ impl World {
     }
 
     #[track_caller]
-    fn violation(&mut self, message: String) {
-        self.report.violations.push(message);
+    fn violation(&mut self, clause: Clause, message: String) {
+        self.report.violations.push(clause, message);
     }
 }
 
@@ -393,7 +394,10 @@ enum Plan {
     },
     /// Pool dry — backpressure; retry next poll round.
     Dry,
-    Corrupt(String),
+    /// A corruption the storm reports, with the clause of the planner line
+    /// that decided it: one GET's attempt stops at it, the storm does not,
+    /// so each planner's text keys its own clause (ADR-0234 D9).
+    Corrupt(Clause, String),
 }
 
 /// Plans one read attempt under a single short borrow: resolve, map the
@@ -410,7 +414,8 @@ fn plan_read(world: &Rc<RefCell<World>>, key: &[u8], hash: u64, exclude: &[Logic
             let Some((fd, file, frames, base)) =
                 world.find_file(addr.to_raw()).map(|f| (f.fd, f.file, f.frames, f.base))
             else {
-                return Plan::Corrupt(format!("cold addr {} maps to no file", addr.to_raw()));
+                let text = format!("cold addr {} maps to no file", addr.to_raw());
+                return Plan::Corrupt(Clause::here(), text);
             };
             let (first, _, skip) =
                 tier_frame_span(addr.to_raw() - base, TieredTable::RECORD_HEADER_LEN);
@@ -439,7 +444,7 @@ fn plan_chunk(world: &Rc<RefCell<World>>, addr: u64, done: usize, remaining: usi
     let Some((fd, file, frames, base)) =
         world.find_file(addr).map(|f| (f.fd, f.file, f.frames, f.base))
     else {
-        return Plan::Corrupt(format!("staging addr {addr} maps to no file"));
+        return Plan::Corrupt(Clause::here(), format!("staging addr {addr} maps to no file"));
     };
     let (first, _, skip) = tier_frame_span(addr - base + done as u64, remaining);
     assert_eq!(skip, 0, "continuation chunks start frame-aligned");
@@ -473,10 +478,12 @@ fn refused_plan(refused: inf_runtime::ColdRefused) -> Plan {
     match refused {
         inf_runtime::ColdRefused::QueueFull => Plan::Dry,
         inf_runtime::ColdRefused::Unrepresentable(read) => {
-            Plan::Corrupt(format!("enqueue refused an unrepresentable read: {read:?}"))
+            let text = format!("enqueue refused an unrepresentable read: {read:?}");
+            Plan::Corrupt(Clause::here(), text)
         }
         inf_runtime::ColdRefused::IdentityExhausted => {
-            Plan::Corrupt("enqueue refused a spent identity space from pair 0".into())
+            let text = "enqueue refused a spent identity space from pair 0".to_owned();
+            Plan::Corrupt(Clause::here(), text)
         }
     }
 }
@@ -511,10 +518,10 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
     let mut restarts = 0u32;
     'attempt: loop {
         if restarts > 32 {
-            world.borrow_mut().violation(format!(
-                "GET livelock (>32 restarts) for {}",
-                String::from_utf8_lossy(&key)
-            ));
+            world.borrow_mut().violation(
+                Clause::here(),
+                format!("GET livelock (>32 restarts) for {}", String::from_utf8_lossy(&key)),
+            );
             break;
         }
         let plan = plan_read(&world, &key, hash, &exclude);
@@ -531,8 +538,8 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                 YieldOnce::default().await;
                 continue;
             }
-            Plan::Corrupt(message) => {
-                world.borrow_mut().violation(message);
+            Plan::Corrupt(clause, message) => {
+                world.borrow_mut().violation(clause, message);
                 break;
             }
         };
@@ -562,9 +569,10 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
         let done = wait.await; // ← suspension: plain data only
         world.borrow_mut().counts.received += 1;
         if let Err(errno) = done.outcome() {
-            world
-                .borrow_mut()
-                .violation(format!("cold read errno {errno} (pin discipline broken?)"));
+            world.borrow_mut().violation(
+                Clause::here(),
+                format!("cold read errno {errno} (pin discipline broken?)"),
+            );
             break;
         }
         // Re-resolve before trusting anything (the M0 custody rule).
@@ -587,7 +595,7 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                     if tier_extract(window, skip, TieredTable::RECORD_HEADER_LEN, &mut head)
                         .is_err()
                     {
-                        w.report.violations.push("tier frame CRC failed".into());
+                        w.report.violations.push(Clause::here(), "tier frame CRC failed".into());
                         return After::Serve(None);
                     }
                     let total = TieredTable::record_len_from_header(&head);
@@ -640,8 +648,8 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                             YieldOnce::default().await;
                             continue;
                         }
-                        Plan::Corrupt(message) => {
-                            world.borrow_mut().violation(message);
+                        Plan::Corrupt(clause, message) => {
+                            world.borrow_mut().violation(clause, message);
                             break 'attempt;
                         }
                         Plan::Ram(_) => unreachable!("plan_chunk never resolves"),
@@ -649,7 +657,9 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                     let done = wait.await;
                     world.borrow_mut().counts.received += 1;
                     if let Err(errno) = done.outcome() {
-                        world.borrow_mut().violation(format!("staging read errno {errno}"));
+                        world
+                            .borrow_mut()
+                            .violation(Clause::here(), format!("staging read errno {errno}"));
                         break 'attempt;
                     }
                     let w = &mut *world.borrow_mut();
@@ -665,7 +675,9 @@ async fn cold_get(world: Rc<RefCell<World>>, key: Vec<u8>, cancel_roll: u64) -> 
                                 true
                             });
                             if !ok {
-                                w.report.violations.push("staging frame CRC failed".into());
+                                w.report
+                                    .violations
+                                    .push(Clause::here(), "staging frame CRC failed".into());
                                 break 'attempt;
                             }
                         }
@@ -772,7 +784,10 @@ fn mutate_round(world: &mut World, rng: &mut SplitMix64, ops: &mut u64, budget: 
     }
     let issued_after = world.cold.counters().issued;
     if issued_after != issued_before {
-        world.violation("mutation round issued a cold read (§3.3 index-only rule broken)".into());
+        world.violation(
+            Clause::here(),
+            "mutation round issued a cold read: the write path reads the index only".into(),
+        );
     }
 }
 
@@ -1003,7 +1018,7 @@ fn pump(world: &mut World, recv_pool: &mut BufferPool, turn: &mut ColdTurn) {
     world.driver.submit_and_reap(recv_pool, Wait::Poll, &mut out).expect("sim submit");
     for completion in out {
         if let ColdReceipt::Foreign = record_receipt(&world.cold, completion, world.now_us) {
-            world.violation("a cold receipt named no issued read".into());
+            world.violation(Clause::here(), "a cold receipt named no issued read".into());
         }
     }
     deliver(world, turn);
@@ -1049,9 +1064,10 @@ fn end_round(world: &mut World, unclaimed_before: u64) {
     let counted = world.cold.counters().unclaimed - unclaimed_before;
     if counted != u64::from(world.counts.orphaned) {
         let orphaned = world.counts.orphaned;
-        world.violation(format!(
-            "the round's {orphaned} orphaned members, the host counted {counted}"
-        ));
+        world.violation(
+            Clause::here(),
+            format!("the round's {orphaned} orphaned members, the host counted {counted}"),
+        );
     }
     let counts = world.counts;
     world.report.rounds.push(counts);
@@ -1193,7 +1209,7 @@ pub fn run_cold_storm_scenario(scenario: &ColdStormScenario) -> ColdStormReport 
     // Custody reconciles: no lease, pin, or in-flight entry survives.
     let world = &mut *world.borrow_mut();
     if let Err(leak) = world.cold.reconcile() {
-        world.report.violations.push(format!("custody leak: {leak:?}"));
+        world.report.violations.push(Clause::here(), format!("custody leak: {leak:?}"));
     }
     let cold = world.cold.clone();
     judge_delivery_work(&mut world.report, &cold, |counts| counts.received);
@@ -1204,34 +1220,52 @@ pub fn run_cold_storm_scenario(scenario: &ColdStormScenario) -> ColdStormReport 
     // exercised (the sim device completes inline, so the mid-flight
     // unclaimed class belongs to the real-backend test, not this DST).
     if world.report.cancelled_early > 0 && counters.cancelled_queued == 0 {
-        world.report.violations.push("early cancel never skipped at the drain".into());
+        world
+            .report
+            .violations
+            .push(Clause::here(), "early cancel never skipped at the drain".into());
     }
     if world.report.cancelled > 0
         && (world.report.cancelled_early == 0 || world.report.cancelled_late == 0)
     {
-        world.report.violations.push("a cancellation leg went unexercised (knobs drifted)".into());
+        world
+            .report
+            .violations
+            .push(Clause::here(), "a cancellation leg went unexercised (knobs drifted)".into());
     }
     // The S10 admission identity at quiesce, and the cap that must hold.
     if counters.enqueued != counters.issued + counters.merged_waiters + counters.cancelled_queued {
-        world.report.violations.push(format!(
+        world.report.violations.push(Clause::here(), format!(
             "admission identity broken: enqueued {} != issued {} + merged {} + cancelled_queued {}",
             counters.enqueued, counters.issued, counters.merged_waiters, counters.cancelled_queued
         ));
     }
     if world.cold.qd_percentile(100.0) > QD_CAP as u64 {
-        world.report.violations.push(format!(
-            "device QD exceeded the cap: sampled max {} > {QD_CAP}",
-            world.cold.qd_percentile(100.0)
-        ));
+        world.report.violations.push(
+            Clause::here(),
+            format!(
+                "device QD exceeded the cap: sampled max {} > {QD_CAP}",
+                world.cold.qd_percentile(100.0)
+            ),
+        );
     }
     if scenario.ops >= 100_000 && counters.merged_waiters == 0 {
-        world.report.violations.push("no coalescing observed at storm scale".into());
+        world
+            .report
+            .violations
+            .push(Clause::here(), "no coalescing observed at storm scale".into());
     }
     if world.report.chunked_reads == 0 {
-        world.report.violations.push("no oversized record staged (knobs drifted)".into());
+        world
+            .report
+            .violations
+            .push(Clause::here(), "no oversized record staged (knobs drifted)".into());
     }
     if world.report.unlink_deferrals == 0 {
-        world.report.violations.push("no unlink deferral observed under flood".into());
+        world
+            .report
+            .violations
+            .push(Clause::here(), "no unlink deferral observed under flood".into());
     }
     drain_violations(core::slice::from_ref(world.driver.net()), &mut world.report.violations);
     let mut report = std::mem::take(&mut world.report);
@@ -1257,13 +1291,16 @@ fn verify_answer(world: &mut World, answer: GetAnswer) {
         None => answer.answer.is_none(),
     };
     if !legal {
-        world.report.violations.push(format!(
-            "wrong read for {}: {:?} not a state in [{}, {}]",
-            String::from_utf8_lossy(&answer.key),
-            answer.answer,
-            answer.from_seq,
-            answer.to_seq
-        ));
+        world.report.violations.push(
+            Clause::here(),
+            format!(
+                "wrong read for {}: {:?} not a state in [{}, {}]",
+                String::from_utf8_lossy(&answer.key),
+                answer.answer,
+                answer.from_seq,
+                answer.to_seq
+            ),
+        );
     }
     world.report.trace_hash = hash64(
         &answer.key,

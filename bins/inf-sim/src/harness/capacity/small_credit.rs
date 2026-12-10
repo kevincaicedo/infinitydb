@@ -26,7 +26,7 @@ use inf_foundation::time::{Nanos, VirtualClock};
 use inf_store::SlotRouter;
 
 use super::{CELLS, CapacityReport, CloseLeg, X, Y};
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::durable::{
     DurableScenario, MiniClient, Node, STALL_STEPS, TraceObserver, boot_meshed, build_disk,
 };
@@ -211,19 +211,19 @@ fn run(
     let mut run = match Run::boot(seed, CELLS, observer) {
         Ok(run) => run,
         Err(what) => {
-            violations.push(format!("small-credit: {what}"));
+            violations.push(Clause::here(), format!("small-credit: {what}"));
             return 0;
         }
     };
     let entry = match traffic(&mut run, violations) {
         Ok(entry) => entry,
         Err(what) => {
-            violations.push(format!("small-credit: {what}"));
+            violations.push(Clause::here(), format!("small-credit: {what}"));
             return run.steps;
         }
     };
     if let Err(what) = judge(&mut run, entry, violations, readings) {
-        violations.push(format!("small-credit: {what}"));
+        violations.push(Clause::here(), format!("small-credit: {what}"));
     }
     run.steps
 }
@@ -267,10 +267,13 @@ fn traffic(run: &mut Run, violations: &mut Violations) -> Result<u64, String> {
     for (index, reply) in replies.iter().enumerate() {
         match reply {
             Some(reply) if reply == b"+OK\r\n" => {}
-            Some(reply) => violations.push(format!(
-                "small-credit: SET {index} read {:?}, want +OK",
-                String::from_utf8_lossy(reply)
-            )),
+            Some(reply) => violations.push(
+                Clause::here(),
+                format!(
+                    "small-credit: SET {index} read {:?}, want +OK",
+                    String::from_utf8_lossy(reply)
+                ),
+            ),
             None => return Err(format!("STALL SET {index} unanswered in {STALL_STEPS} steps")),
         }
     }
@@ -335,35 +338,46 @@ fn judge(
     readings.push(("fabric_parked_bytes_quiet", parked_quiet));
     readings.push(("fabric_parked_refused", refused));
     if applies < GENERAL_WINDOW {
-        violations.push(format!(
-            "VACUOUS small-credit: applies-high-water — Y's apply deque for X held {applies}, \
+        violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS small-credit: applies-high-water — Y's apply deque for X held {applies}, \
              under the {GENERAL_WINDOW} one batch carries: the batch split"
-        ));
+            ),
+        );
     } else if applies > GENERAL_WINDOW {
-        violations.push(format!(
-            "small-credit: applies-high-water — Y's apply deque for X held {applies}, over the \
+        violations.push(
+            Clause::here(),
+            format!(
+                "small-credit: applies-high-water — Y's apply deque for X held {applies}, over the \
              {GENERAL_WINDOW} general ops an origin holds toward a peer"
-        ));
+            ),
+        );
     }
     if crossed != 0 {
-        violations
-            .push(format!("small-credit: applies-crossed — the row crossed {crossed} time(s)"));
+        violations.push(
+            Clause::here(),
+            format!("small-credit: applies-crossed — the row crossed {crossed} time(s)"),
+        );
     }
     let want = GENERAL_WINDOW * entry;
     if parked_max != want {
-        violations.push(format!(
-            "small-credit: parked-bytes-max — Y's parked bytes peaked at {parked_max}, want \
+        violations.push(
+            Clause::here(),
+            format!(
+                "small-credit: parked-bytes-max — Y's parked bytes peaked at {parked_max}, want \
              {GENERAL_WINDOW} applies of {entry} B, {want}"
-        ));
+            ),
+        );
     }
     if parked_quiet != 0 {
-        violations.push(format!(
+        violations.push(Clause::here(), format!(
             "small-credit: parked-bytes-kept — cell Y's fabric_parked_bytes reads {parked_quiet} \
              with every reply in"
         ));
     }
     if refused != 0 {
-        violations.push(format!(
+        violations.push(Clause::here(), format!(
             "small-credit: parked-refused — {refused} op(s) refused at a full per-origin deque, \
              derived never"
         ));

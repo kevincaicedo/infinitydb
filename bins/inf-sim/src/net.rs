@@ -20,7 +20,7 @@ use inf_runtime::{
 };
 use inf_server::SimDisk;
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 /// How a cell's net hands a connection's pending bytes to a reap.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -219,9 +219,10 @@ pub struct CellNet {
     eof_with_data: bool,
     /// `Send`s answered `ECONNRESET` because their client was reset.
     reset_send_errors: u64,
-    /// The net's own invariants that a reap broke, as their tokens:
-    /// `net-data-after-eof` and `recv-armed-after-eof`.
-    violations: Vec<String>,
+    /// The net's own invariants that a reap broke, each with its check and
+    /// clause: `net-data-after-eof`, `recv-armed-after-eof` and
+    /// `bytes-after-close`.
+    violations: Violations,
 }
 
 /// Synthetic listener fd for a cell (never a real fd).
@@ -274,7 +275,7 @@ impl CellNet {
             delivery: Delivery::Chunked,
             eof_with_data: false,
             reset_send_errors: 0,
-            violations: Vec::new(),
+            violations: Violations::new(),
         }))
     }
 
@@ -420,26 +421,28 @@ impl CellNet {
         self.reset_send_errors
     }
 
-    /// The net's broken invariants since the last call, as their tokens.
-    pub fn take_violations(&mut self) -> Vec<String> {
+    /// The net's broken invariants since the last call, each with its check
+    /// and clause.
+    pub fn take_violations(&mut self) -> Violations {
         for (fd, conn) in &mut self.conns {
             if core::mem::take(&mut conn.data_after_eof) {
-                self.violations
-                    .push(format!("net-data-after-eof: fd {fd} was posted a chunk after its EOF"));
+                self.violations.push(
+                    Clause::here(),
+                    format!("net-data-after-eof: fd {fd} was posted a chunk after its EOF"),
+                );
             }
         }
         core::mem::take(&mut self.violations)
     }
 }
 
-/// Moves every net's broken invariants into `violations`. A harness that
-/// judges a run drains its nets where it reads its own violations, so a
-/// refused re-arm or a chunk posted after an EOF is never dropped with them.
+/// Moves every net's broken invariants into `violations`, each with its
+/// check and clause. A harness that judges a run drains its nets where it
+/// reads its own violations, so a refused re-arm or a chunk posted after an
+/// EOF is never dropped with them.
 pub(crate) fn drain_violations(nets: &[Rc<RefCell<CellNet>>], violations: &mut Violations) {
     for net in nets {
-        for broken in net.borrow_mut().take_violations() {
-            violations.push(broken);
-        }
+        violations.extend(net.borrow_mut().take_violations());
     }
 }
 
@@ -1022,9 +1025,10 @@ fn stable_mut_slice(buf: &StableBytesMut) -> &mut [u8] {
 /// Applies a `RecvArm`. The end of stream ends a receive (ADR-0196 A1.3),
 /// so the net refuses an arm for an fd whose EOF it posted, its invariant
 /// `recv-armed-after-eof`.
-fn arm_recv(fd: RawFd, conn: &mut SimConn, token: CompletionToken, violations: &mut Vec<String>) {
+fn arm_recv(fd: RawFd, conn: &mut SimConn, token: CompletionToken, violations: &mut Violations) {
     if conn.eof_posted {
-        violations.push(format!("recv-armed-after-eof: fd {fd} was armed after its EOF"));
+        violations
+            .push(Clause::here(), format!("recv-armed-after-eof: fd {fd} was armed after its EOF"));
         return;
     }
     if conn.client_closed && conn.disarmed && !conn.recv_armed {
@@ -1240,21 +1244,22 @@ impl BackendDriver for SimDriver {
                 }
                 IoOp::Send { fd, buf, len, token } => {
                     let CellNet { conns, reset_send_errors, violations, .. } = &mut *net;
-                    let result = match conns.get_mut(&fd) {
-                        Some(conn) if !conn.server_closed => {
-                            take_send(conn, pool, buf, len, reset_send_errors)
-                        }
-                        // The server pushed this fd's `Close` before the send:
-                        // a closing slot holds no descriptor to send from, so
-                        // the plane sent bytes it had no socket for.
-                        Some(_) => {
-                            violations.push(format!(
+                    let result =
+                        match conns.get_mut(&fd) {
+                            Some(conn) if !conn.server_closed => {
+                                take_send(conn, pool, buf, len, reset_send_errors)
+                            }
+                            // The server pushed this fd's `Close` before the send:
+                            // a closing slot holds no descriptor to send from, so
+                            // the plane sent bytes it had no socket for.
+                            Some(_) => {
+                                violations.push(Clause::here(), format!(
                                 "bytes-after-close: fd {fd} was sent {len} B after its Close"
                             ));
-                            CompletionResult::Error { errno: libc::EPIPE, buf: Some(buf) }
-                        }
-                        None => CompletionResult::Error { errno: libc::EPIPE, buf: Some(buf) },
-                    };
+                                CompletionResult::Error { errno: libc::EPIPE, buf: Some(buf) }
+                            }
+                            None => CompletionResult::Error { errno: libc::EPIPE, buf: Some(buf) },
+                        };
                     out.push(Completion { token, result });
                 }
                 IoOp::Close { fd, token } => {
@@ -1536,8 +1541,9 @@ impl BackendDriver for SimDriver {
 
 #[cfg(test)]
 mod close_capability_tests {
-    use super::{CellNet, Plant, SimDriver, listener_fd};
-    use inf_alloc::BufferPool;
+    use super::{CellNet, Plant, SimDriver, drain_violations, listener_fd};
+    use crate::driver::Violations;
+    use inf_alloc::{BufferPool, LeaseKind};
     use inf_runtime::{
         BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, TokenClass, Wait,
     };
@@ -1582,6 +1588,45 @@ mod close_capability_tests {
         assert_eq!(received(&out), [ping.len() as u32, 0], "the chunk, then the end, in one reap");
         assert_eq!(net.borrow().eof_shared_reaps(), 1);
         assert!(net.borrow().eof_posted(fd));
+    }
+
+    /// A net that breaks two of its clauses prints both. Six sends after a
+    /// `Close` break `bytes-after-close`, then an arm after the EOF breaks
+    /// `recv-armed-after-eof`, all drained into one run's list: the second
+    /// clause is the seventh entry, past the first five, so it prints only
+    /// as the first of its own check and clause. Red when the drain records
+    /// the net's clauses under one check: its token is never printed.
+    #[test]
+    fn a_second_net_clause_past_the_first_five_still_prints() {
+        let net = CellNet::new(0, 1, Plant::None);
+        let mut driver = SimDriver::new(Rc::clone(&net));
+        let mut pool = BufferPool::new(4, 1024);
+        let closed = net.borrow_mut().connect();
+        let ended = net.borrow_mut().connect();
+        net.borrow_mut().client_close(ended);
+        driver
+            .push(IoOp::RecvArm { fd: ended, token: CompletionToken::new(TokenClass::Recv, 1, 0) });
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+        assert!(net.borrow().eof_posted(ended), "the end of stream is posted");
+        driver
+            .push(IoOp::Close { fd: closed, token: CompletionToken::new(TokenClass::Close, 2, 0) });
+        let buf = pool.try_lease(LeaseKind::Send).expect("a free buffer");
+        for seq in 0..6 {
+            let token = CompletionToken::new(TokenClass::Send, 2, seq);
+            driver.push(IoOp::Send { fd: closed, buf, len: 1, token });
+        }
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+        driver
+            .push(IoOp::RecvArm { fd: ended, token: CompletionToken::new(TokenClass::Recv, 1, 1) });
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+        let mut violations = Violations::new();
+        drain_violations(core::slice::from_ref(&net), &mut violations);
+        assert_eq!(violations.len(), 7, "{violations:?}");
+        let lines = violations.printed_lines();
+        let printed = |token: &str| lines.iter().filter(|line| line.contains(token)).count();
+        assert_eq!(printed("bytes-after-close"), 5, "{lines:#?}");
+        assert_eq!(printed("recv-armed-after-eof: fd"), 1, "{lines:#?}");
     }
 }
 

@@ -3,7 +3,7 @@
 
 use super::commit::CommitOracle;
 use super::*;
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 // ---- the run ---------------------------------------------------------------
 
@@ -104,8 +104,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         mget: super::MgetAuditReport::default(),
     };
     #[track_caller]
-    fn fail(report: &mut DurableReport, what: String) {
-        report.violations.push(what);
+    fn fail(report: &mut DurableReport, clause: Clause, what: String) {
+        report.violations.push(clause, what);
     }
     let dense_leg = scenario.fill_dense;
 
@@ -124,7 +124,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut node = match boot(&first_life, PathBuf::from("node"), &disk, &clock, &observer) {
         Ok(node) => node,
         Err(err) => {
-            fail(&mut report, format!("boot 1 failed: {err}"));
+            fail(&mut report, Clause::here(), format!("boot 1 failed: {err}"));
             return finish(report, &observer, &clock);
         }
     };
@@ -141,11 +141,15 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         match reply {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             Ok(other) => {
-                fail(&mut report, format!("DDL CREATE {name:?} answered {other:?}"));
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("DDL CREATE {name:?} answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
             Err(err) => {
-                fail(&mut report, format!("DDL phase: {err}"));
+                fail(&mut report, Clause::here(), format!("DDL phase: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -183,11 +187,15 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             match reply {
                 Ok(Some(ok)) if ok == b"+OK\r\n" => {}
                 Ok(other) => {
-                    fail(&mut report, format!("DDL CREATE {class:?} answered {other:?}"));
+                    fail(
+                        &mut report,
+                        Clause::here(),
+                        format!("DDL CREATE {class:?} answered {other:?}"),
+                    );
                     return finish(report, &observer, &clock);
                 }
                 Err(err) => {
-                    fail(&mut report, format!("DDL phase: {err}"));
+                    fail(&mut report, Clause::here(), format!("DDL phase: {err}"));
                     return finish(report, &observer, &clock);
                 }
             }
@@ -221,11 +229,15 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         match setup.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, create) {
             Ok(Some(ok)) if ok == b"+OK\r\n" => {}
             Ok(other) => {
-                fail(&mut report, format!("DDL CREATE {class:?} answered {other:?}"));
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("DDL CREATE {class:?} answered {other:?}"),
+                );
                 return finish(report, &observer, &clock);
             }
             Err(err) => {
-                fail(&mut report, format!("DDL phase: {err}"));
+                fail(&mut report, Clause::here(), format!("DDL phase: {err}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -237,7 +249,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         {
             Ok(ns) => lift_ns = Some(ns),
             Err(what) => {
-                fail(&mut report, what);
+                fail(&mut report, Clause::here(), what);
                 return finish(report, &observer, &clock);
             }
         }
@@ -251,14 +263,14 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         node = match lift_regime_seed_life(node, &first_life, &disk, &clock, &observer) {
             Ok(node) => node,
             Err(what) => {
-                fail(&mut report, what);
+                fail(&mut report, Clause::here(), what);
                 return finish(report, &observer, &clock);
             }
         };
         if let Err(what) =
             lift_regime_seed_checkpoint(&mut node, &mut rng, &clock, &disk, scenario, &mut report)
         {
-            fail(&mut report, what);
+            fail(&mut report, Clause::here(), what);
             return finish(report, &observer, &clock);
         }
     }
@@ -357,7 +369,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         for _ in 0..prelude_cut {
             report.scheduler_steps += 1;
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                fail(&mut report, format!("prelude phase: {err}"));
+                fail(&mut report, Clause::here(), format!("prelude phase: {err}"));
                 return finish(report, &observer, &clock);
             }
             commits.sample(&StepStats::read(&node), &disk, &mut report);
@@ -407,7 +419,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                     planted = cells;
                 }
                 Err(what) => {
-                    fail(&mut report, format!("lift plant: {what}"));
+                    fail(&mut report, Clause::here(), format!("lift plant: {what}"));
                     return finish(report, &observer, &clock);
                 }
             }
@@ -428,7 +440,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             match crate::lift::plant_torn_tail(&disk, Path::new("node"), scenario.cells, torn_ns) {
                 Ok(cells) => report.torn_plants += cells.len() as u64,
                 Err(what) => {
-                    fail(&mut report, format!("torn-tail plant: {what}"));
+                    fail(&mut report, Clause::here(), format!("torn-tail plant: {what}"));
                     return finish(report, &observer, &clock);
                 }
             }
@@ -436,7 +448,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         node = match boot(scenario, PathBuf::from("node"), &disk, &clock, &observer) {
             Ok(node) => node,
             Err(err) => {
-                fail(&mut report, format!("transition boot refused: {err}"));
+                fail(&mut report, Clause::here(), format!("transition boot refused: {err}"));
                 return finish(report, &observer, &clock);
             }
         };
@@ -448,12 +460,16 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 // A taxonomy refusal at the transition boot is a finding
                 // here, not a legal outcome: the transition must never
                 // turn a recoverable image into a refused one.
-                fail(&mut report, format!("transition boot failed: {err}"));
+                fail(&mut report, Clause::here(), format!("transition boot failed: {err}"));
                 return finish(report, &observer, &clock);
             }
             if steps > STALL_STEPS {
                 report.stalled = true;
-                fail(&mut report, "recovery stalled on the transition boot".to_owned());
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    "recovery stalled on the transition boot".to_owned(),
+                );
                 return finish(report, &observer, &clock);
             }
         }
@@ -476,6 +492,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "TRANSITION ARM VACUOUS seed {:#x}: FLUSH → FUA (K = {}) reopened {reopened} \
                      packed tails on {} cells",
@@ -488,6 +505,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         if lift_ns.is_some() && planted.is_empty() {
             fail(
                 &mut report,
+                Clause::here(),
                 format!(
                     "LIFT PLANT VACUOUS seed {:#x}: the lift regime planted no cell",
                     scenario.seed
@@ -600,7 +618,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     for step in 0..cut_step {
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-            fail(&mut report, format!("traffic phase: {err}"));
+            fail(&mut report, Clause::here(), format!("traffic phase: {err}"));
             return finish(report, &observer, &clock);
         }
         step_stats.refresh(&node);
@@ -750,6 +768,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 report.stalled = true;
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "WATERMARK LIVENESS VIOLATION seed {:#x}: traffic stalled before the \
                          cut with unacked in-flight ops ({})",
@@ -805,7 +824,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             steps += 1;
             report.scheduler_steps += 1;
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                fail(&mut report, format!("clean stop: {err}"));
+                fail(&mut report, Clause::here(), format!("clean stop: {err}"));
                 return finish(report, &observer, &clock);
             }
             commits.sample(&StepStats::read(&node), &disk, &mut report);
@@ -833,6 +852,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 });
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "CLEAN STOP LIVENESS VIOLATION seed {:#x}: cells still {phases:?} after    \
                                                    {steps} steps, held by {holds:?}{arm}",
@@ -850,6 +870,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             if !node.nets[writer.cell].borrow().closed(writer.fd) {
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "CLEAN STOP VIOLATION seed {:#x}: writer {} ({:?}) never saw its close",
                         scenario.seed, writer.id, writer.class
@@ -905,6 +926,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             {
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "POOL-WAIT ACCOUNTING VIOLATION seed {:#x} cell {cell}: started {} < \
                          satisfied {} + expired {}",
@@ -920,6 +942,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             if stats.segment_inline_preallocs + stats.frame_waits_space > 0 {
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "FRAME WITHOUT A SEGMENT seed {:#x} cell {cell}: {} inline preallocs, {} \
                          frames that waited for space",
@@ -933,6 +956,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             {
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "POOL WAIT STRANDED A ROTATION seed {:#x} cell {cell}: {} inline \
                          preallocs under {:?}",
@@ -956,6 +980,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 if served > 0 && stats.segments_recycled == 0 && stats.recycle_fallbacks == 0 {
                     fail(
                         &mut report,
+                        Clause::here(),
                         format!(
                             "RECYCLING NEVER ENGAGED seed {:#x} cell {cell}: {} preallocs found \
                              the pool non-empty ({} preallocs, {} misses, {} space failures), \
@@ -985,6 +1010,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 {
                     fail(
                         &mut report,
+                        Clause::here(),
                         format!(
                             "TRUNCATIONS NEVER FED THE POOL seed {:#x} cell {cell}: {} \
                              truncations, pool never held a segment ({} rotations, {} misses)",
@@ -997,6 +1023,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 if stats.zero_fill_bytes > bound {
                     fail(
                         &mut report,
+                        Clause::here(),
                         format!(
                             "ZERO-FILL ACCOUNTING VIOLATION seed {:#x} cell {cell}: \
                             zero_fill_bytes \
@@ -1054,6 +1081,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             if downgrades != 1 || completed == 0 {
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "CHECKPOINT LIVENESS VIOLATION seed {:#x} cell {cell}: direct writes \
                          refused after the probe — downgrades {downgrades} (want 1), \
@@ -1068,21 +1096,18 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     // The dense leg's timers rows: engaged, within the roles, and one
     // armed timer between hold episodes.
     if dense_leg {
-        for what in report.timers.dense_violations(scenario.seed) {
-            fail(&mut report, what);
-        }
+        let dense = report.timers.dense_violations(scenario.seed);
+        report.violations.extend(dense);
     }
     // ADR-0154 D4: a durable cell's everysec owner is armed from its plane's
     // build on, each delivery arming its successor: every run's reads between
     // hold episodes hold that arm.
-    for what in report.timers.everysec_violations(scenario.seed) {
-        fail(&mut report, what);
-    }
+    let everysec = report.timers.everysec_violations(scenario.seed);
+    report.violations.extend(everysec);
     // The wake oracle: a held frame's park asks no longer than its window, and a run
     // of the leg judges at least one.
-    for what in wake_oracle.violations(scenario.seed, &report.wake) {
-        fail(&mut report, what);
-    }
+    let wake = wake_oracle.violations(scenario.seed, &report.wake);
+    report.violations.extend(wake);
     // Batch 42 (F-L01-01): a tick that fired over staged records and
     // counted itself idle dropped its due — the records wait a second.
     if report.idle_tick_violations > 0 {
@@ -1094,7 +1119,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             report.frame_waits_fill,
             report.frame_waits_group
         );
-        fail(&mut report, what);
+        fail(&mut report, Clause::here(), what);
     }
     // Batch 43 (F-L01-04): an open hold-episode clock with nothing held
     // is a stale clock — the next episode's first sight reads as elapsed.
@@ -1107,7 +1132,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             report.frame_waits_fill,
             report.frame_waits_group
         );
-        fail(&mut report, what);
+        fail(&mut report, Clause::here(), what);
     }
     // Batch 42 (F-L01-03): the LSN→seq ack map holds at most the frames
     // behind the written prefix, one entry per ledger coverage point,
@@ -1123,7 +1148,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             REORDER_WINDOW_FRAMES,
             report.fsync_entries_max
         );
-        fail(&mut report, what);
+        fail(&mut report, Clause::here(), what);
     }
     // Batch 44 (ADR-0087 D2 third amendment): write-through tickets
     // behind a wedged front never outgrow the window — one per frame
@@ -1134,7 +1159,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
              peaked at {} against the window of {}",
             scenario.seed, report.write_through_entries_max, WRITE_THROUGH_WINDOW_ENTRIES
         );
-        fail(&mut report, what);
+        fail(&mut report, Clause::here(), what);
     }
     // M4.5-S39a: on the aligned class every frame of the everysec-only
     // reorder shape is barrier-less and far below the target — the
@@ -1146,6 +1171,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     {
         fail(
             &mut report,
+            Clause::here(),
             format!(
                 "FILL POLICY NOT ENGAGED seed {:#x}: the aligned everysec-only shape never held \
                  a frame",
@@ -1171,7 +1197,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         let mut node = match boot(scenario, PathBuf::from("node"), &disk, &clock, &observer) {
             Ok(node) => node,
             Err(err) => {
-                fail(&mut report, format!("reboot {boots} refused: {err}"));
+                fail(&mut report, Clause::here(), format!("reboot {boots} refused: {err}"));
                 return finish(report, &observer, &clock);
             }
         };
@@ -1190,7 +1216,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             commits.sample(&StepStats::read(&node), &disk, &mut report);
             if steps > STALL_STEPS {
                 report.stalled = true;
-                fail(&mut report, format!("recovery stalled on boot {boots}"));
+                fail(&mut report, Clause::here(), format!("recovery stalled on boot {boots}"));
                 return finish(report, &observer, &clock);
             }
         }
@@ -1205,6 +1231,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 if scenario.workload == DurableWorkload::Document {
                     fail(
                         &mut report,
+                        Clause::here(),
                         format!(
                             "DOCUMENT RECOVERY VIOLATION seed {:#x}: honest power-cut image \
                              refused boot: {err}",
@@ -1222,6 +1249,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 if scenario.recycle_oracle {
                     fail(
                         &mut report,
+                        Clause::here(),
                         format!(
                             "RECYCLED RESIDUE REFUSED seed {:#x}: honest power-cut image of a \
                              recycling log refused boot: {err}",
@@ -1242,7 +1270,11 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 report.audited_keys += tally.audited_keys;
                 report.violations.extend(tally.violations);
             } else {
-                fail(&mut report, format!("recovery failed on boot {boots}: {err}"));
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("recovery failed on boot {boots}: {err}"),
+                );
             }
             return finish(report, &observer, &clock);
         }
@@ -1262,7 +1294,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         && let Err(err) =
             tier_recovered_turns(&mut node, &mut rng, &clock, &disk, scenario, &mut report)
     {
-        fail(&mut report, format!("the recovered life's first turns: {err}"));
+        fail(&mut report, Clause::here(), format!("the recovered life's first turns: {err}"));
         return finish(report, &observer, &clock);
     }
     // ADR-0124 D4's observable: a boot after a clean stop replays no tail
@@ -1279,7 +1311,11 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 &[b"INFO", b"persistence"],
             );
             let Ok(Some(text)) = reply else {
-                fail(&mut report, format!("clean stop: INFO on cell {cell} answered {reply:?}"));
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("clean stop: INFO on cell {cell} answered {reply:?}"),
+                );
                 return finish(report, &observer, &clock);
             };
             let text = String::from_utf8_lossy(&text);
@@ -1292,6 +1328,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             if replayed != 0 {
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "CLEAN STOP REPLAY VIOLATION seed {:#x}: cell {cell} replayed {replayed} \
                          tail records after a clean stop (no stop checkpoint covered them)",
@@ -1321,6 +1358,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 report.clean_stop_torn_tails += 1;
                 fail(
                     &mut report,
+                    Clause::here(),
                     format!(
                         "PHANTOM TORN TAIL seed {:#x}: cell {cell} booted after a clean stop \
                          with torn_truncated_at = {at} ({} recycled residue slacks)",
@@ -1415,7 +1453,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         match open_fault_verdict(scenario.seed, report.recycle_served, fired, fallbacks) {
             OpenFaultVerdict::Ok => {}
             OpenFaultVerdict::Unreached => report.recycle_open_unreached = true,
-            OpenFaultVerdict::Violation(what) => fail(&mut report, what),
+            OpenFaultVerdict::Violation(what) => fail(&mut report, Clause::here(), what),
         }
     }
 
@@ -1434,7 +1472,7 @@ fn frame_queue_filled(seed: u64, cell: usize, node: &Node, report: &mut DurableR
             "REORDER WINDOW VIOLATION seed {seed:#x} cell {cell}: frame-queue-unfilled — a frame \
              held for the queue and no `{name}` row"
         );
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
         return;
     };
     if row.high_water < row.entries_max {
@@ -1443,7 +1481,7 @@ fn frame_queue_filled(seed: u64, cell: usize, node: &Node, report: &mut DurableR
              held for the queue at a high water of {} of its {}",
             row.high_water, row.entries_max
         );
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
     }
 }
 
@@ -1460,7 +1498,7 @@ fn derived_ledger_counters(seed: u64, report: &mut DurableReport) {
              full ack map",
             report.frame_waits_ack_map
         );
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
     }
     if report.ledger_prealloc_deferrals > 0 {
         let what = format!(
@@ -1468,7 +1506,7 @@ fn derived_ledger_counters(seed: u64, report: &mut DurableReport) {
              or zero-fill barrier(s) skipped at the rotation class's budget",
             report.ledger_prealloc_deferrals
         );
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
     }
 }
 
@@ -1505,10 +1543,13 @@ fn tier_budget_scrape(
     }
     for cell in 0..usize::from(scenario.cells) {
         let Some(stats) = node.plane(cell).durable_stats() else {
-            report.violations.push(format!(
-                "TIER BUDGET VACUOUS seed {:#x} cell {cell}: no durable plane",
-                scenario.seed
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "TIER BUDGET VACUOUS seed {:#x} cell {cell}: no durable plane",
+                    scenario.seed
+                ),
+            );
             continue;
         };
         let record = tier_budget_cell(node, cell, shape, &stats);
@@ -1570,35 +1611,47 @@ fn tier_budget_vacuous(
 ) {
     let (seed, cell) = (scenario.seed, record.cell);
     if (model_absent != 0) != shape.leg.model_absent() {
-        report.violations.push(format!(
-            "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: the device model is {}",
-            if model_absent != 0 { "absent" } else { "present on the no-model leg" }
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: the device model is {}",
+                if model_absent != 0 { "absent" } else { "present on the no-model leg" }
+            ),
+        );
     }
     if record.spent_ops + record.deferrals + record.unattainable == 0 {
-        report.violations.push(format!(
-            "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: the tier class never made an \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: the tier class never made an \
              offer under the model"
-        ));
+            ),
+        );
     }
     if record.flushed.len() != usize::from(shape.namespaces.get()) {
-        report.violations.push(format!(
-            "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: {} of {} tier-budget namespaces \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: {} of {} tier-budget namespaces \
              materialized",
-            record.flushed.len(),
-            shape.namespaces.get()
-        ));
+                record.flushed.len(),
+                shape.namespaces.get()
+            ),
+        );
     }
     for &(index, bytes, _, _) in &record.flushed {
         if bytes == 0 {
-            report.violations.push(format!(
-                "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: namespace tb{index} never \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "TIER BUDGET VACUOUS seed {seed:#x} cell {cell}: namespace tb{index} never \
                  advanced its flush watermark under the model"
-            ));
+                ),
+            );
         }
     }
     if scenario.plant == crate::net::Plant::TierWriteEio && record.write_retries == 0 {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "TIER-RETRY ARM VACUOUS seed {seed:#x} cell {cell}: the write fault was planted and \
              no tier write was retried"
         ));
@@ -1622,11 +1675,14 @@ fn tier_budget_oracles(
 ) {
     let (seed, cell) = (scenario.seed, record.cell);
     if record.unattainable != 0 || record.overrun_bytes != 0 {
-        report.violations.push(format!(
-            "TIER-CAP VIOLATION seed {seed:#x} cell {cell}: {} tier offer(s) above the class \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-CAP VIOLATION seed {seed:#x} cell {cell}: {} tier offer(s) above the class \
              cap, {} B issued by the overrun (no tier offer is above the cap)",
-            record.unattainable, record.overrun_bytes
-        ));
+                record.unattainable, record.overrun_bytes
+            ),
+        );
     }
     // The round's op bound (ADR-0155 D3: 70 writes and 4 barriers), read
     // from the driver's own per-pass tier count: a wiring read of the op
@@ -1637,32 +1693,41 @@ fn tier_budget_oracles(
         inf_log::limits::TIER_ROUND_WRITES_MAX + inf_log::limits::TIER_ROUND_BARRIERS_MAX,
     );
     if record.pass_ops_max > round_ops_max {
-        report.violations.push(format!(
-            "TIER-OPS VIOLATION seed {seed:#x} cell {cell}: one driver entry carried {} tier \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-OPS VIOLATION seed {seed:#x} cell {cell}: one driver entry carried {} tier \
              ops, past a round's {round_ops_max}",
-            record.pass_ops_max
-        ));
+                record.pass_ops_max
+            ),
+        );
     }
     if leg.model_absent() {
         tier_no_model_oracles(scenario, record, report);
     } else {
         if record.pass_bytes_max > pass_bound {
-            report.violations.push(format!(
-                "TIER-PASS VIOLATION seed {seed:#x} cell {cell}: one driver entry carried {} B \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "TIER-PASS VIOLATION seed {seed:#x} cell {cell}: one driver entry carried {} B \
                  of tier writes, above the class cap plus the pool, {pass_bound} B from the model",
-                record.pass_bytes_max
-            ));
+                    record.pass_bytes_max
+                ),
+            );
         }
         if record.group_wait_ns_max > bound_ns {
-            report.violations.push(format!(
-                "TIER-TURN VIOLATION seed {seed:#x} cell {cell}: a ready group waited {} ns, \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "TIER-TURN VIOLATION seed {seed:#x} cell {cell}: a ready group waited {} ns, \
                  past n × T_c = {bound_ns} ns from the model",
-                record.group_wait_ns_max
-            ));
+                    record.group_wait_ns_max
+                ),
+            );
         }
     }
     if leg.expects_contention() && (record.turn_waits == 0 || record.turn_contended == 0) {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "TIER-CONTENTION VACUOUS seed {seed:#x} cell {cell}: the turn refused {} time(s) and \
              was contended {} time(s); the leg needs both",
             record.turn_waits, record.turn_contended
@@ -1671,11 +1736,14 @@ fn tier_budget_oracles(
     // The plan count's rise of at most one a cell an iteration is judged by
     // `TierTurnOracle`, its engagement in the recovered life.
     if leg.is_control() && (record.turn_contended != 0 || record.plan_waits != 0) {
-        report.violations.push(format!(
-            "TIER-CONTROL VIOLATION seed {seed:#x} cell {cell}: one namespace read \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-CONTROL VIOLATION seed {seed:#x} cell {cell}: one namespace read \
              tier_turn_contended {} tier_plan_waits {}",
-            record.turn_contended, record.plan_waits
-        ));
+                record.turn_contended, record.plan_waits
+            ),
+        );
     }
 }
 
@@ -1803,10 +1871,13 @@ impl TurnShape {
             } else {
                 continue;
             };
-            report.violations.push(format!(
-                "VACUOUS seed {:#x} cell {cell}: turn-shape-unreached — {why}",
-                scenario.seed
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "VACUOUS seed {:#x} cell {cell}: turn-shape-unreached — {why}",
+                    scenario.seed
+                ),
+            );
         }
     }
 }
@@ -1913,7 +1984,7 @@ impl TierSpendSteps {
     fn judge(&self, seed: u64, report: &mut DurableReport) {
         for (cell, read) in self.cells.iter().enumerate() {
             if let Some((step, terms)) = read.first_broken {
-                report.violations.push(format!(
+                report.violations.push(Clause::here(), format!(
                     "TIER-SPEND VIOLATION seed {seed:#x} cell {cell}: at step {step} the budget \
                      spent {} B {} ops, the driver saw {} B {} ops and the cell loop's queue held \
                      {} B {} ops for the next submit; {} step(s) broke the equality",
@@ -1927,12 +1998,15 @@ impl TierSpendSteps {
                 ));
             }
             if read.spent_ops > 0 && read.queued_steps == 0 {
-                report.violations.push(format!(
-                    "VACUOUS seed {seed:#x} cell {cell}: tier-spend-unqueued — the tier class \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "VACUOUS seed {seed:#x} cell {cell}: tier-spend-unqueued — the tier class \
                      spent {} op(s) and no step boundary found a tier op in the cell loop's \
                      queue, so the check told that queue from the driver's nowhere",
-                    read.spent_ops
-                ));
+                        read.spent_ops
+                    ),
+                );
             }
         }
     }
@@ -2026,9 +2100,10 @@ impl ThiefPremise {
                     .to_string(),
                 (Some(_), Some(_)) => continue,
             };
-            report
-                .violations
-                .push(format!("VACUOUS seed {seed:#x} cell {cell}: thief-premise-short — {why}"));
+            report.violations.push(
+                Clause::here(),
+                format!("VACUOUS seed {seed:#x} cell {cell}: thief-premise-short — {why}"),
+            );
         }
     }
 }
@@ -2084,7 +2159,7 @@ fn tier_no_model_oracles(
 ) {
     let (seed, cell) = (scenario.seed, record.cell);
     if record.deferrals != 0 {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "TIER-ABSENT VIOLATION seed {seed:#x} cell {cell}: {} tier offer(s) deferred with no \
              device model (every offer is Now)",
             record.deferrals
@@ -2092,7 +2167,7 @@ fn tier_no_model_oracles(
     }
     let spent = tier_visits_spent_ops();
     if record.pass_ops_max < spent {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "TIER-VISITS VACUOUS seed {seed:#x} cell {cell}: one MAINTAIN pass pushed at most {} \
              tier ops; the leg needs a pass that spent the turn's visits, {spent} ops or more",
             record.pass_ops_max
@@ -2193,12 +2268,15 @@ impl TierTurnOracle {
             let planned = node.plane(cell).tier_flush_gauges()[G::RoundsPlanned as usize];
             let before = self.rounds_planned[cell];
             if planned > before + 1 {
-                report.violations.push(format!(
-                    "TIER-PLAN VIOLATION seed {:#x} cell {cell}: {} rounds planned in one \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "TIER-PLAN VIOLATION seed {:#x} cell {cell}: {} rounds planned in one \
                      iteration (one plan per cell turn)",
-                    scenario.seed,
-                    planned - before
-                ));
+                        scenario.seed,
+                        planned - before
+                    ),
+                );
             }
             self.rounds_planned[cell] = planned;
             let visits_seen = !self.arm_after_visits
@@ -2259,7 +2337,7 @@ fn tier_recovered_turns(
         for cell in 0..usize::from(scenario.cells) {
             let gauges = node.plane(cell).tier_flush_gauges();
             if gauges[G::PlanWaits as usize] == 0 {
-                report.violations.push(format!(
+                report.violations.push(Clause::here(), format!(
                     "TIER-PLAN VACUOUS seed {:#x} cell {cell}: no namespace with work was passed \
                      over by the cell's one plan in the recovered life's first {TURNS} turns \
                      (rounds planned {}, rounds {}; (namespace, flushed, ro, tail) {:?})",
@@ -2384,7 +2462,7 @@ fn epoch_marks_scrape(
                  cut",
                 scenario.seed
             );
-            report.violations.push(what);
+            report.violations.push(Clause::here(), what);
             continue;
         };
         report.epoch_marks_cells.push(EpochMarksCell { cell, row });
@@ -2407,7 +2485,7 @@ fn epoch_marks_scrape(
             ),
             EpochMarksLeg::Wedge | EpochMarksLeg::Everysec => continue,
         };
-        report.violations.push(what);
+        report.violations.push(Clause::here(), what);
     }
 }
 

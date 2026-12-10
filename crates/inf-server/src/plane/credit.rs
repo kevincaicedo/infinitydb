@@ -655,7 +655,7 @@ impl<'a> PointOp<'a> {
             | Op::Reply { .. }
             | Op::StreamStep { .. }
             | Op::StreamResult { .. } => {
-                debug_assert!(false, "a point op is an apply, an apply-ns or an adopt");
+                debug_assert!(false, "a point op is an apply, an apply-ns, an adopt or an idx leg");
             }
         }
     }

@@ -13,7 +13,7 @@ use inf_fabric::StreamId;
 use inf_foundation::CellId;
 use inf_server::ExecScope;
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 /// The reassembly bound, a fixture bound of the simulator: the largest
 /// frame a streamed reply of its scenarios carries, a 16 MiB value with its
@@ -86,7 +86,8 @@ impl Streams {
             received: Vec::new(),
         };
         if self.open.insert(key(cell, stream), pending).is_some() {
-            violations.push(format!("stream {stream:?} on cell {cell} began twice"));
+            violations
+                .push(Clause::here(), format!("stream {stream:?} on cell {cell} began twice"));
         }
     }
 
@@ -98,14 +99,20 @@ impl Streams {
         violations: &mut Violations,
     ) {
         let Some(pending) = self.open.get_mut(&key(cell, stream)) else {
-            violations.push(format!("a chunk of stream {stream:?} on cell {cell}, never begun"));
+            violations.push(
+                Clause::here(),
+                format!("a chunk of stream {stream:?} on cell {cell}, never begun"),
+            );
             return;
         };
         if pending.received.len() + bytes.len() > STREAM_REASSEMBLY_BYTES_MAX {
-            violations.push(format!(
-                "stream {stream:?} on cell {cell} passed its reassembly bound of \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "stream {stream:?} on cell {cell} passed its reassembly bound of \
                  {STREAM_REASSEMBLY_BYTES_MAX} B"
-            ));
+                ),
+            );
             self.open.remove(&key(cell, stream));
             return;
         }
@@ -120,16 +127,22 @@ impl Streams {
         violations: &mut Violations,
     ) -> Option<Whole> {
         let Some(pending) = self.open.remove(&key(cell, stream)) else {
-            violations.push(format!("stream {stream:?} on cell {cell} ended, never begun"));
+            violations.push(
+                Clause::here(),
+                format!("stream {stream:?} on cell {cell} ended, never begun"),
+            );
             return None;
         };
         self.ended += 1;
         if pending.received.len() as u64 != pending.length_bytes {
-            violations.push(format!(
-                "stream {stream:?} on cell {cell} ended at {} B of its measured {} B",
-                pending.received.len(),
-                pending.length_bytes,
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "stream {stream:?} on cell {cell} ended at {} B of its measured {} B",
+                    pending.received.len(),
+                    pending.length_bytes,
+                ),
+            );
         }
         Some(Whole {
             scope: pending.scope,
@@ -141,7 +154,10 @@ impl Streams {
 
     pub(super) fn abort(&mut self, cell: CellId, stream: StreamId, violations: &mut Violations) {
         if self.open.remove(&key(cell, stream)).is_none() {
-            violations.push(format!("stream {stream:?} on cell {cell} aborted, never begun"));
+            violations.push(
+                Clause::here(),
+                format!("stream {stream:?} on cell {cell} aborted, never begun"),
+            );
             return;
         }
         self.aborted += 1;

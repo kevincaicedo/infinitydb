@@ -169,17 +169,19 @@ impl CreateClause {
             .collect()
     }
 
-    /// Each create point's engagement, else `VACUOUS`.
-    pub(crate) fn engagement(&self) -> Vec<String> {
+    /// Each create point not engaged, with its `VACUOUS` line: the point
+    /// names the line's clause, so each point's line prints.
+    pub(crate) fn engagement(&self) -> Vec<(&'static str, String)> {
         POINTS
             .iter()
             .filter(|point| !(self.held.contains(point) && self.created_after.contains(point)))
-            .map(|point| {
-                format!(
+            .map(|&point| {
+                let line = format!(
                     "VACUOUS FAILED-CREATE: {point} failed no create whose residue's unlink was \
                      held and whose path was made after it ({} failed creates read)",
                     self.failed_creates
-                )
+                );
+                (point, line)
             })
             .collect()
     }

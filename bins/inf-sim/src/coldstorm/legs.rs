@@ -6,6 +6,7 @@
 //! host, and checks every value it received byte for byte against its
 //! file. A leg whose shape did not engage reads `VACUOUS`, never green.
 
+use crate::driver::Clause;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,7 +218,9 @@ impl Fixture {
                 // harness's waker whenever its consumer is due.
                 let mut cx = Context::from_waker(&self.waker);
                 if core::pin::Pin::new(&mut wait).poll(&mut cx).is_ready() {
-                    self.report.violations.push("a value was delivered at its admission".into());
+                    self.report
+                        .violations
+                        .push(Clause::here(), "a value was delivered at its admission".into());
                 }
                 self.held.push(Held { request, wait: Some(wait), value: None });
             }
@@ -225,7 +228,7 @@ impl Fixture {
             Err(ColdRefused::Unrepresentable(read)) => {
                 self.report
                     .violations
-                    .push(format!("a leg's request is unrepresentable: {read:?}"));
+                    .push(Clause::here(), format!("a leg's request is unrepresentable: {read:?}"));
             }
             Err(ColdRefused::IdentityExhausted) => self.identity_refused += 1,
         }
@@ -262,7 +265,9 @@ impl Fixture {
         self.driver.submit_and_reap(&mut self.recv_pool, Wait::Poll, &mut out).expect("sim submit");
         for completion in out {
             if let ColdReceipt::Foreign = record_receipt(&cold, completion, self.now_us) {
-                self.report.violations.push("a cold receipt named no issued read".into());
+                self.report
+                    .violations
+                    .push(Clause::here(), "a cold receipt named no issued read".into());
             }
         }
         self.deliver(turn);
@@ -327,13 +332,16 @@ impl Fixture {
             Err(_) => true,
         };
         if wrong {
-            self.report.violations.push(format!(
-                "round {}: the value of file {file} [{}, +{}) is not its file's bytes ({:?})",
-                self.round,
-                request.offset,
-                request.len,
-                done.outcome()
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "round {}: the value of file {file} [{}, +{}) is not its file's bytes ({:?})",
+                    self.round,
+                    request.offset,
+                    request.len,
+                    done.outcome()
+                ),
+            );
         }
     }
 
@@ -361,10 +369,13 @@ impl Fixture {
         let counted = self.cold.counters().unclaimed - unclaimed;
         if counted != u64::from(self.counts.orphaned) {
             let orphaned = self.counts.orphaned;
-            self.report.violations.push(format!(
-                "round {}: {orphaned} orphaned members, the host counted {counted}",
-                self.round
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "round {}: {orphaned} orphaned members, the host counted {counted}",
+                    self.round
+                ),
+            );
         }
         let counts = self.counts;
         self.report.trace_hash =
@@ -385,15 +396,16 @@ impl Fixture {
             more += 1;
         }
         if self.cold.has_ready_delivery() {
-            self.report
-                .violations
-                .push(format!("ready delivery left after {more} further quiet rounds (liveness)"));
+            self.report.violations.push(
+                Clause::here(),
+                format!("ready delivery left after {more} further quiet rounds (liveness)"),
+            );
         }
     }
 
     #[track_caller]
-    fn vacuous(&mut self, why: String) {
-        self.report.violations.push(format!("VACUOUS {}: {why}", self.report.leg.name()));
+    fn vacuous(&mut self, clause: Clause, why: String) {
+        self.report.violations.push(clause, format!("VACUOUS {}: {why}", self.report.leg.name()));
     }
 
     /// The end of every leg: custody reconciles, the admission identity
@@ -405,22 +417,25 @@ impl Fixture {
         self.quiet();
         if !self.held.is_empty() || !self.retry.is_empty() {
             let (held, retry) = (self.held.len(), self.retry.len());
-            self.report
-                .violations
-                .push(format!("{held} request(s) unanswered and {retry} unoffered"));
+            self.report.violations.push(
+                Clause::here(),
+                format!("{held} request(s) unanswered and {retry} unoffered"),
+            );
         }
         self.held.clear();
         if let Err(leak) = self.cold.reconcile() {
-            self.report.violations.push(format!("custody leak: {leak:?}"));
+            self.report.violations.push(Clause::here(), format!("custody leak: {leak:?}"));
         }
         drain_violations(core::slice::from_ref(self.driver.net()), &mut self.report.violations);
         let counts = self.cold.counters();
         if counts.enqueued != counts.issued + counts.merged_waiters + counts.cancelled_queued {
-            self.report.violations.push(format!("admission identity broken: {counts:?}"));
+            self.report
+                .violations
+                .push(Clause::here(), format!("admission identity broken: {counts:?}"));
         }
         let most = judge_delivery_work(&mut self.report, &self.cold, |counts| counts.woken);
         if self.report.leg == ColdLeg::Dense && most < COLD_DELIVERIES_PER_TURN {
-            self.vacuous(format!(
+            self.vacuous(Clause::here(), format!(
                 "cold-delivery-work-unreached: the most one round visited was {most} of a turn's \
                  {COLD_DELIVERIES_PER_TURN}"
             ));
@@ -468,7 +483,7 @@ fn cancel_all(fx: &mut Fixture, seed: u64) {
     fx.round(None);
     let counts = fx.cold.counters();
     if counts.unclaimed != MEMBERS as u64 || counts.delivered != 0 {
-        fx.vacuous(format!("{MEMBERS} members orphaned wanted, {counts:?}"));
+        fx.vacuous(Clause::here(), format!("{MEMBERS} members orphaned wanted, {counts:?}"));
     }
 }
 
@@ -483,6 +498,7 @@ fn held(fx: &mut Fixture, seed: u64) {
     fx.round(arrivals);
     if fx.cold.counters().pool_dry == 0 {
         fx.vacuous(
+            Clause::here(),
             "no drain found the pool dry: a value dropped before every buffer was leased".into(),
         );
     }
@@ -499,7 +515,7 @@ fn deep_queue(fx: &mut Fixture, seed: u64) {
     fx.round(arrivals);
     let counts = fx.cold.counters();
     if counts.queue_full == 0 || counts.queue_depth_high_water != CLASS_QUEUE as u32 {
-        fx.vacuous(format!("the class queue never filled and refused: {counts:?}"));
+        fx.vacuous(Clause::here(), format!("the class queue never filled and refused: {counts:?}"));
     }
 }
 
@@ -514,7 +530,10 @@ fn stride(fx: &mut Fixture, seed: u64) {
     fx.round(arrivals);
     let counts = fx.cold.counters();
     if counts.merged_waiters != 0 || counts.queue_depth_high_water != CLASS_QUEUE as u32 {
-        fx.vacuous(format!("the stride joined requests or never filled the queue: {counts:?}"));
+        fx.vacuous(
+            Clause::here(),
+            format!("the stride joined requests or never filled the queue: {counts:?}"),
+        );
     }
 }
 
@@ -538,7 +557,7 @@ fn dense(fx: &mut Fixture, seed: u64) {
     }
     let cohorts = (ROUNDS * COHORTS) as u64;
     if fx.cold.counters().merged_waiters < cohorts * (COHORT as u64 - 1) {
-        fx.vacuous(format!("{cohorts} cohorts of {COHORT} did not merge whole"));
+        fx.vacuous(Clause::here(), format!("{cohorts} cohorts of {COHORT} did not merge whole"));
     }
 }
 
@@ -567,7 +586,7 @@ fn errors(fx: &mut Fixture, seed: u64) {
         fx.round(arrivals);
     }
     if fx.cold.counters().errored == 0 || fx.report.errored_values == 0 {
-        fx.vacuous("no read failed: the sim disk's read fault never fired".into());
+        fx.vacuous(Clause::here(), "no read failed: the sim disk's read fault never fired".into());
     }
 }
 
@@ -588,15 +607,21 @@ fn identity(fx: &mut Fixture, scenario: &ColdStormScenario) {
     let refused = fx.identity_refused;
     let admitted = REQUESTS as u64 - refused;
     if refused == 0 {
-        fx.vacuous(format!(
-            "{REQUESTS} requests fit the {left} pair(s) left at {start:#x}: no identity ran out"
-        ));
+        fx.vacuous(
+            Clause::here(),
+            format!(
+                "{REQUESTS} requests fit the {left} pair(s) left at {start:#x}: no identity ran out"
+            ),
+        );
     } else if fx.cold.identity_refusals() != refused || admitted != left.min(REQUESTS as u64) {
-        fx.report.violations.push(format!(
-            "identity: {refused} refusal(s) seen, the host counted {}; {admitted} admitted \
+        fx.report.violations.push(
+            Clause::here(),
+            format!(
+                "identity: {refused} refusal(s) seen, the host counted {}; {admitted} admitted \
              where {left} pair(s) were left",
-            fx.cold.identity_refusals()
-        ));
+                fx.cold.identity_refusals()
+            ),
+        );
     }
 }
 
@@ -633,8 +658,11 @@ fn stop(fx: &mut Fixture, seed: u64) {
     fx.offer(Request { class: ReadClass::Maintain, ..at(last, 0, 64) });
     fx.offer(at(last + 1, 0, 64));
     let admitted = fx.held.len() - before;
-    fx.vacuous(format!(
-        "the host has no stop to mark at the barrier (round {barrier}); {admitted} of the 2 \
+    fx.vacuous(
+        Clause::here(),
+        format!(
+            "the host has no stop to mark at the barrier (round {barrier}); {admitted} of the 2 \
          requests offered after it were admitted"
-    ));
+        ),
+    );
 }

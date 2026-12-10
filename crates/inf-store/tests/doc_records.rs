@@ -793,7 +793,7 @@ fn a_scalar_patch_in_place_logs_one_edit_of_its_body() {
             let mut edits = Vec::new();
             keyspace.drain_retained(1, true, |batch, _| edits.extend_from_slice(batch));
             let edit = match edits.as_slice() {
-                [RetainedEffect::Edited { version, bytes }] => Some((version.arena, *bytes)),
+                [RetainedEffect::Edited { version, bytes, .. }] => Some((version.arena, *bytes)),
                 _ => None,
             };
             assert!(

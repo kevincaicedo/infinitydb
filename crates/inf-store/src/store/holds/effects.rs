@@ -155,8 +155,10 @@ mod imp {
         Retired { version: EffectKey, bytes: u64, held: bool, cause: RetiredCause, key_hash: u64 },
         /// `free`: bytes freed, in the store instance `at`.
         Freed { body: FreedBody, at: u64 },
-        /// `edit`: an unheld version rewritten in place to `bytes`.
-        Edited { version: EffectKey, bytes: u64 },
+        /// `edit`: an unheld version rewritten in place to `bytes`;
+        /// `key_hash` its key's, so a document's record rewritten beside its
+        /// body's effect reads as that document's shell.
+        Edited { version: EffectKey, bytes: u64, key_hash: u64 },
         /// `arena_drop`: a store instance's Held and Queued versions and the
         /// own bytes of every stream on it.
         StoreDropped { store: Lent, instance: u64 },

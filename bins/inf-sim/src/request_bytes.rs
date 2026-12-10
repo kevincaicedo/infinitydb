@@ -54,7 +54,7 @@ use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, SlotRouter, StoreConfig};
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
 
@@ -395,10 +395,13 @@ impl Run {
         if waiters > 0 && bytes < TWO_VALUES && !self.floor_red {
             self.floor_red = true;
             let step = self.step;
-            self.violations.push(format!(
-                "pair.floor: cell {origin} -> {owner} holds {bytes} B and {waiters} waiting at \
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "pair.floor: cell {origin} -> {owner} holds {bytes} B and {waiters} waiting at \
                  step {step}, below two maximum values = {TWO_VALUES} B"
-            ));
+                ),
+            );
         }
     }
 
@@ -416,7 +419,8 @@ impl Run {
                     let text = String::from_utf8_lossy(&frame[..length.min(96)]);
                     let label = &client.label;
                     let step = self.step;
-                    self.violations.push(format!("{label} step {step}: error reply {text:?}"));
+                    self.violations
+                        .push(Clause::here(), format!("{label} step {step}: error reply {text:?}"));
                 }
                 if length <= 64 {
                     client.small.push(frame.to_vec());
@@ -440,20 +444,26 @@ impl Run {
                 self.reached.fifo_waits[self.schedule] += u64::from(waiters > 0);
                 if bytes > PAIR_BYTES_BOUND && !self.pair_red {
                     self.pair_red = true;
-                    self.violations.push(format!(
-                        "pair.bound: cell {origin} -> {peer} holds {bytes} B at step {step}, \
+                    self.violations.push(
+                        Clause::here(),
+                        format!(
+                            "pair.bound: cell {origin} -> {peer} holds {bytes} B at step {step}, \
                          past 3 x Fmax = {PAIR_BYTES_BOUND} B"
-                    ));
+                        ),
+                    );
                 }
             }
             let queue = cell.node.conn_queue_bytes_max.get();
             self.reached.queue_peak = self.reached.queue_peak.max(queue);
             if queue > QUEUE_BYTES_BOUND && !self.queue_red {
                 self.queue_red = true;
-                self.violations.push(format!(
-                    "queue.bound: cell {origin}'s queue high water {queue} B at step {step}, \
+                self.violations.push(
+                    Clause::here(),
+                    format!(
+                        "queue.bound: cell {origin}'s queue high water {queue} B at step {step}, \
                      past the mark, a frame and a receive buffer = {QUEUE_BYTES_BOUND} B"
-                ));
+                    ),
+                );
             }
         }
     }
@@ -518,7 +528,8 @@ impl Run {
         let (start, mut quiet) = (self.step, Quiet::new(self));
         while !done(self) {
             if self.step - start >= SCHEDULE_STEPS_MAX {
-                self.violations.push(format!("hang.{what}: not reached past the bound"));
+                self.violations
+                    .push(Clause::here(), format!("hang.{what}: not reached past the bound"));
                 return false;
             }
             self.step(stalls);
@@ -537,8 +548,10 @@ impl Run {
         let (start, mut quiet) = (self.step, Quiet::new(self));
         while self.owed() > 0 {
             if self.step - start >= SCHEDULE_STEPS_MAX {
-                self.violations
-                    .push(format!("hang.{what}: {} frames owed past the bound", self.owed()));
+                self.violations.push(
+                    Clause::here(),
+                    format!("hang.{what}: {} frames owed past the bound", self.owed()),
+                );
                 return;
             }
             self.step(Stalls::Off);
@@ -554,10 +567,13 @@ impl Run {
         let waiting = self.clients.iter().find(|c| c.owed > c.received);
         let label = waiting.map_or("none", |client| client.label.as_str());
         let (owed, step) = (self.owed(), self.step);
-        self.violations.push(format!(
-            "quiescence.{what}: at step {step} no step enabled for {QUIET_STEPS} steps, \
+        self.violations.push(
+            Clause::here(),
+            format!(
+                "quiescence.{what}: at step {step} no step enabled for {QUIET_STEPS} steps, \
              {owed} frames owed, {label} still waiting"
-        ));
+            ),
+        );
     }
 
     /// Connects `labels` clients, then runs the steps that accept them.
@@ -670,7 +686,10 @@ fn rename(run: &mut Run, origin: usize, owner: usize) {
         let Client { label, small, .. } = &run.clients[client];
         if small.last() != Some(&moved) {
             let read = small.last().map(|reply| String::from_utf8_lossy(reply).into_owned());
-            run.violations.push(format!("rename.moved: {label} read {read:?} for the length"));
+            run.violations.push(
+                Clause::here(),
+                format!("rename.moved: {label} read {read:?} for the length"),
+            );
         }
     }
 }
@@ -775,11 +794,14 @@ impl Run {
         for (later, older) in GRANT_ORDER {
             if at[later] < at[older] {
                 let (later_label, older_label) = (GRANT_LABELS[later], GRANT_LABELS[older]);
-                self.violations.push(format!(
-                    "pair.grant: {later_label} read its reply at step {}, before \
+                self.violations.push(
+                    Clause::here(),
+                    format!(
+                        "pair.grant: {later_label} read its reply at step {}, before \
                      {older_label}, an older waiter of its pair, at step {}",
-                    at[later], at[older]
-                ));
+                        at[later], at[older]
+                    ),
+                );
             }
         }
     }
@@ -806,7 +828,7 @@ impl Run {
         ] {
             if !engaged {
                 let text = format!("VACUOUS request-bytes: {clause} — reached by no step");
-                self.violations.push(text);
+                self.violations.push(Clause::named(clause), text);
             }
         }
     }
@@ -832,7 +854,8 @@ pub fn run_request_bytes_scenario(seed: u64) -> RequestBytesReport {
     let legs_refused = run.cells.iter().map(|c| c.node.fabric_reserve_refused_cell.get()).sum();
     run.reached.legs_refused = legs_refused;
     if legs_refused > 0 {
-        run.violations.push(format!("fan.reserve: {legs_refused} fan legs found no room"));
+        run.violations
+            .push(Clause::here(), format!("fan.reserve: {legs_refused} fan legs found no room"));
     }
     run.vacuous();
     let state = format!("{:?} {} {owner} {other}", run.reached, run.step);

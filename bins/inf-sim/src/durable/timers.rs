@@ -43,6 +43,7 @@
 //!   `m2-fill-tick` as it stands, one writer thinking up to 3 s, whose peak
 //!   is the everysec timer and the few episodes one sparse writer opens.
 
+use crate::driver::{Clause, Violations};
 use std::time::Duration;
 
 use inf_foundation::time::Nanos;
@@ -90,29 +91,33 @@ pub(super) struct TimersOracle {
 impl TimersReport {
     /// The dense leg's verdict over its run: engaged, the armed peak within
     /// the roles, and one armed timer between hold episodes.
-    pub(super) fn dense_violations(&self, seed: u64) -> Vec<String> {
-        let mut violations = Vec::new();
+    pub(super) fn dense_violations(&self, seed: u64) -> Violations {
+        let mut violations = Violations::new();
         if self.fill_episodes_window_max < ENGAGED_EPISODES_MIN {
-            violations.push(format!(
-                "TIMERS VACUOUS seed {seed:#x}: {} fill episodes inside one window, want at \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "TIMERS VACUOUS seed {seed:#x}: {} fill episodes inside one window, want at \
                  least {ENGAGED_EPISODES_MIN}",
-                self.fill_episodes_window_max
-            ));
+                    self.fill_episodes_window_max
+                ),
+            );
         }
         if self.unheld_reads == 0 {
-            violations.push(format!(
-                "TIMERS VACUOUS seed {seed:#x}: no step read a cell between hold episodes"
-            ));
+            violations.push(
+                Clause::here(),
+                format!("TIMERS VACUOUS seed {seed:#x}: no step read a cell between hold episodes"),
+            );
         }
         if self.armed_timers_max > SERVER_TIMER_ROLES {
-            violations.push(format!(
+            violations.push(Clause::here(), format!(
                 "TIMERS VIOLATION seed {seed:#x}: armed-over-roles — {} timers armed on one cell \
                  at once, above its {SERVER_TIMER_ROLES} roles",
                 self.armed_timers_max
             ));
         }
         if self.armed_unheld_max > UNHELD_ARMED_MAX {
-            violations.push(format!(
+            violations.push(Clause::here(), format!(
                 "TIMERS VIOLATION seed {seed:#x}: armed-unheld — {} timers armed on a cell with \
                  no hold episode open: an issue left its arm",
                 self.armed_unheld_max
@@ -123,16 +128,21 @@ impl TimersReport {
 
     /// Every run's verdict on the everysec arm: no read between hold
     /// episodes found the cell's timers empty.
-    pub(super) fn everysec_violations(&self, seed: u64) -> Vec<String> {
+    pub(super) fn everysec_violations(&self, seed: u64) -> Violations {
         if self.unheld_reads == 0 || self.armed_unheld_min >= UNHELD_ARMED_MIN {
-            return Vec::new();
+            return Violations::new();
         }
-        vec![format!(
-            "TIMERS VIOLATION seed {seed:#x}: everysec-unarmed — {} timers armed on a cell with \
-             no hold episode open, below its everysec owner's {UNHELD_ARMED_MIN}: a delivery \
-             armed no successor",
-            self.armed_unheld_min
-        )]
+        let mut violations = Violations::new();
+        violations.push(
+            Clause::here(),
+            format!(
+                "TIMERS VIOLATION seed {seed:#x}: everysec-unarmed — {} timers armed on a cell \
+                 with no hold episode open, below its everysec owner's {UNHELD_ARMED_MIN}: a \
+                 delivery armed no successor",
+                self.armed_unheld_min
+            ),
+        );
+        violations
     }
 
     /// The readings, for the run's report line.
@@ -288,21 +298,24 @@ impl WakeOracle {
     }
 
     /// The run's verdict: a late judged park, or none judged.
-    pub(super) fn violations(&self, seed: u64, report: &WakeReport) -> Vec<String> {
-        let Some(bound) = self.bound else { return Vec::new() };
-        let mut violations = Vec::new();
+    pub(super) fn violations(&self, seed: u64, report: &WakeReport) -> Violations {
+        let Some(bound) = self.bound else { return Violations::new() };
+        let mut violations = Violations::new();
         if report.late_parks > 0 {
-            violations.push(format!(
+            violations.push(Clause::here(), format!(
                 "HELD FRAME PARK OUTLIVES ITS WINDOW seed {seed:#x}: held-park-outlives-window — \
                  {} of {} judged park(s) passed {} ns ({report:?})",
                 report.late_parks, report.held_parks, bound.0
             ));
         }
         if report.held_parks == 0 {
-            violations.push(format!(
-                "VACUOUS seed {seed:#x}: held-park-unengaged — the wake oracle judged nothing \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "VACUOUS seed {seed:#x}: held-park-unengaged — the wake oracle judged nothing \
                  ({report:?})"
-            ));
+                ),
+            );
         }
         violations
     }

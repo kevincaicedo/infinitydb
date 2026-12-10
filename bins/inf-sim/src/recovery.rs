@@ -36,7 +36,7 @@
 //! Every event folds into `trace_hash`; `--verify-determinism` runs the
 //! scenario twice and requires hash identity (L7).
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -64,7 +64,11 @@ use inf_store::{
     apply_ref_section, forced_collision_pair, recover_tiered_ns,
 };
 
+mod seal_census;
 mod shadow;
+
+pub use seal_census::SealCensus;
+use seal_census::census_boot_files;
 
 const NS: NsId = NsId(88);
 const PAGE: u64 = 4 << 10;
@@ -872,9 +876,10 @@ impl Run {
             for candidate in work {
                 let id = candidate.extent_id;
                 if self.model.values().any(|e| e.extent == Some(id)) {
-                    self.report
-                        .violations
-                        .push(format!("{when}: early free — extent {id} is model-live"));
+                    self.report.violations.push(
+                        Clause::here(),
+                        format!("{when}: early free — extent {id} is model-live"),
+                    );
                     life.table.extent_reclaim_done(id);
                     continue;
                 }
@@ -938,9 +943,10 @@ impl Run {
                     let Some(bytes) =
                         self.read_scan_chunk(&life.flush, file_id, addr.to_raw(), len)
                     else {
-                        self.report
-                            .violations
-                            .push(format!("{when}: compaction read failed (file {file_id})"));
+                        self.report.violations.push(
+                            Clause::here(),
+                            format!("{when}: compaction read failed (file {file_id})"),
+                        );
                         return;
                     };
                     let applied = life.table.compaction_apply(file_id, addr, &bytes);
@@ -960,7 +966,9 @@ impl Run {
             }
         }
         if life.table.cold_floor() < floor_before {
-            self.report.violations.push(format!("{when}: the cold floor moved backwards"));
+            self.report
+                .violations
+                .push(Clause::here(), format!("{when}: the cold floor moved backwards"));
         }
     }
 
@@ -1218,15 +1226,18 @@ impl Run {
         }
         let room = life.table.space_mut().room(len);
         let space = life.table.space();
-        self.report.violations.push(format!(
-            "a live write of {len} bytes found no room after {PARK_ROUNDS_MAX} maintain rounds \
+        self.report.violations.push(
+            Clause::here(),
+            format!(
+                "a live write of {len} bytes found no room after {PARK_ROUNDS_MAX} maintain rounds \
              ({room:?}; head {} flushed {} tail {}, pin {:?}, {} tickets open)",
-            space.head().to_raw(),
-            space.flushed().to_raw(),
-            space.tail().to_raw(),
-            space.record_pin(),
-            life.table.shadow_pending()
-        ));
+                space.head().to_raw(),
+                space.flushed().to_raw(),
+                space.tail().to_raw(),
+                space.record_pin(),
+                life.table.shadow_pending()
+            ),
+        );
         false
     }
 
@@ -1245,13 +1256,13 @@ impl Run {
         let window = self.spec.window();
         let fits = unit + self.spec.fit_margin() <= window;
         if unit > window && counters.demote_steps == 0 {
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "life {life_index}: a replay unit of {unit} bytes above the {window}-byte window \
                  booted without a demote step ({counters:?})"
             ));
         }
         if fits && !counters.zero_set_is_zero() {
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "life {life_index}: a replay unit of {unit} bytes fits the {window}-byte window \
                  but the zero set moved ({counters:?})"
             ));
@@ -1273,11 +1284,14 @@ impl Run {
     fn note_census(&mut self, census: SealCensus, life_index: u64) {
         let (window, ring) = (self.spec.window(), self.spec.ring());
         if census.page_pads > 0 && 2 * window != ring {
-            self.report.violations.push(format!(
-                "life {life_index}: {} page pads at a {window}-byte window under a {ring}-byte \
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "life {life_index}: {} page pads at a {window}-byte window under a {ring}-byte \
                  ring: a page pad needs a window of half the ring (ADR-0174 D2 rule 6)",
-                census.page_pads
-            ));
+                    census.page_pads
+                ),
+            );
         }
         self.report.seal_census.absorb(census);
     }
@@ -1357,10 +1371,13 @@ impl Run {
             return;
         }
         if self.two_crash.is_empty() {
-            self.report.violations.push(format!(
-                "TWO-CRASH VACUOUS: {} rows opened, none settled by the boot that demoted",
-                self.report.two_crash_rows_opened
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "TWO-CRASH VACUOUS: {} rows opened, none settled by the boot that demoted",
+                    self.report.two_crash_rows_opened
+                ),
+            );
             return;
         }
         life.table.set_demotion(raised()).expect("the raised window is the ring");
@@ -1377,17 +1394,20 @@ impl Run {
         let (table, handed, counters) = match booted {
             Ok(done) => done,
             Err(err) => {
-                self.report.violations.push(format!("two-crash boot 2: {err}"));
+                self.report.violations.push(Clause::here(), format!("two-crash boot 2: {err}"));
                 return;
             }
         };
         let unit = self.replay_unit_bytes();
         let window = raised().mem_budget_bytes + raised().slice_bytes;
         if unit + self.spec.fit_margin() > window || !counters.zero_set_is_zero() {
-            self.report.violations.push(format!(
-                "TWO-CRASH VACUOUS: the second boot does not fit its {window}-byte window \
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "TWO-CRASH VACUOUS: the second boot does not fit its {window}-byte window \
                  (unit {unit}, {counters:?})"
-            ));
+                ),
+            );
         }
         self.report.state.digest(table.simulation_digest());
         let life = Life {
@@ -1407,10 +1427,13 @@ impl Run {
                 }
             };
             if resurrected {
-                self.report.violations.push(format!(
-                    "TWO-CRASH VIOLATION: the deleted key {} serves after the second boot",
-                    String::from_utf8_lossy(key)
-                ));
+                self.report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "TWO-CRASH VIOLATION: the deleted key {} serves after the second boot",
+                        String::from_utf8_lossy(key)
+                    ),
+                );
             }
         }
         self.audit(&life, "two-crash boot 2");
@@ -1455,7 +1478,7 @@ impl Run {
                 continue;
             }
             if pair(node.table(), row) {
-                self.report.violations.push(format!(
+                self.report.violations.push(Clause::here(), format!(
                     "TWO-CRASH VIOLATION: the ref at {} of {} the first boot settled outlived the \
                      second boot's tail — no marker of the live DEL named it (I10)",
                     row.2,
@@ -1466,7 +1489,7 @@ impl Run {
             }
         }
         if self.report.two_crash_markers_removed == 0 {
-            self.report.violations.push(format!(
+            self.report.violations.push(Clause::here(), format!(
                 "TWO-CRASH VACUOUS: none of {} settled refs was slotted after the second boot's \
                  checkpoint",
                 rows.len()
@@ -1710,11 +1733,14 @@ impl Run {
                 .map(|(key, at)| format!("{}: {at:?}", String::from_utf8_lossy(key)))
                 .take(6)
                 .collect();
-            self.report.violations.push(format!(
-                "{when}: cardinality — the table counts {} keys, the model {} — {anomalies:?}",
-                life.table.len(),
-                self.model.len()
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "{when}: cardinality — the table counts {} keys, the model {} — {anomalies:?}",
+                    life.table.len(),
+                    self.model.len()
+                ),
+            );
         }
     }
 
@@ -1770,10 +1796,10 @@ impl Run {
                 Some(value) if value == expect.value => {
                     self.report.trace_hash = hash64(&value, self.report.trace_hash);
                 }
-                Some(_) => self
-                    .report
-                    .violations
-                    .push(format!("{when}: wrong bytes for {}", String::from_utf8_lossy(key))),
+                Some(_) => self.report.violations.push(
+                    Clause::here(),
+                    format!("{when}: wrong bytes for {}", String::from_utf8_lossy(key)),
+                ),
                 None => {
                     let shape = match life.table.lookup(key, hash, &[]) {
                         TieredLookup::Miss => "index miss".to_string(),
@@ -1782,10 +1808,13 @@ impl Run {
                         }
                         TieredLookup::Ram(_) => "ram (transient?)".to_string(),
                     };
-                    self.report.violations.push(format!(
-                        "{when}: never-none violated — {} lost ({shape})",
-                        String::from_utf8_lossy(key)
-                    ));
+                    self.report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "{when}: never-none violated — {} lost ({shape})",
+                            String::from_utf8_lossy(key)
+                        ),
+                    );
                 }
             }
         }
@@ -1833,16 +1862,20 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
     let mut mapped_sorted = mapped.clone();
     mapped_sorted.sort_unstable();
     if mapped_sorted != model_live {
-        run.report.violations.push(format!(
-            "life {life_index}: reference map {mapped_sorted:?} != model {model_live:?}"
-        ));
+        run.report.violations.push(
+            Clause::here(),
+            format!("life {life_index}: reference map {mapped_sorted:?} != model {model_live:?}"),
+        );
     }
     for ext in &model_live {
         if life.table.extent_refcount(*ext) != 1 {
-            run.report.violations.push(format!(
-                "life {life_index}: extent {ext} refcount {} != 1",
-                life.table.extent_refcount(*ext)
-            ));
+            run.report.violations.push(
+                Clause::here(),
+                format!(
+                    "life {life_index}: extent {ext} refcount {} != 1",
+                    life.table.extent_refcount(*ext)
+                ),
+            );
         }
     }
     let quarantined_before: Vec<u64> =
@@ -1855,10 +1888,13 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
     // ADR-0096 D3: the sim stages no upstream accounting omission, so a
     // revival means the sweep's verdict machinery itself desynced.
     if !revive.is_empty() {
-        run.report.violations.push(format!(
-            "life {life_index}: quarantined extents {revive:?} revived — the sweep \
+        run.report.violations.push(
+            Clause::here(),
+            format!(
+                "life {life_index}: quarantined extents {revive:?} revived — the sweep \
              quarantined a referenced extent"
-        ));
+            ),
+        );
     }
     run.reclaim_blobs(life, &format!("life {life_index} boot sweep"));
     // Post-sweep, the directory is exactly the live set (zero leaks,
@@ -1866,9 +1902,12 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
     let on_disk: Vec<u64> =
         list_extent_ids(&run.disk, &run.shard).expect("listing").iter().map(|i| i.0).collect();
     if on_disk != model_live {
-        run.report.violations.push(format!(
-            "life {life_index}: post-sweep directory {on_disk:?} != live set {model_live:?}"
-        ));
+        run.report.violations.push(
+            Clause::here(),
+            format!(
+                "life {life_index}: post-sweep directory {on_disk:?} != live set {model_live:?}"
+            ),
+        );
     }
     // ADR-0096 D4 bound: every quarantine from a previous life resolved
     // this boot (second-verdict unlink — nothing lingers a second life).
@@ -1880,9 +1919,10 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
             .collect();
     for id in &quarantined_before {
         if quarantined_after.contains(id) {
-            run.report.violations.push(format!(
-                "life {life_index}: quarantined extent {id} survived its second verdict"
-            ));
+            run.report.violations.push(
+                Clause::here(),
+                format!("life {life_index}: quarantined extent {id} survived its second verdict"),
+            );
         }
     }
     run.report.trace_hash = hash64(&(model_live.len() as u64).to_le_bytes(), run.report.trace_hash);
@@ -1912,11 +1952,14 @@ fn check_live_set(
     let w = table.begin_ckpt_walk(walk_id).to_raw();
     let boot_files = catalogue.iter().any(|f| tier.files.iter().all(|m| m.id != f.id));
     if (!boot_files && w != tier.flushed) || w < tier.flushed {
-        report.violations.push(format!(
-            "life {life_index}: new life walks from {w}, the manifested watermark is {} (boot \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "life {life_index}: new life walks from {w}, the manifested watermark is {} (boot \
              files: {boot_files})",
-            tier.flushed
-        ));
+                tier.flushed
+            ),
+        );
     }
     let mut cursor = 0u64;
     loop {
@@ -1927,9 +1970,10 @@ fn check_live_set(
             let Some(file) =
                 catalogue.iter().find(|f| addr >= base(f) && addr < base(f) + f.data_len)
             else {
-                report
-                    .violations
-                    .push(format!("life {life_index}: slot {addr} outside every catalogue file"));
+                report.violations.push(
+                    Clause::here(),
+                    format!("life {life_index}: slot {addr} outside every catalogue file"),
+                );
                 continue;
             };
             *counts.entry(file.id).or_default() += 1;
@@ -1977,34 +2021,46 @@ fn check_file(
 ) {
     let want = counts.get(&f.id).copied().unwrap_or(0);
     if f.dead_bytes > f.data_len {
-        report.violations.push(format!(
-            "life {life_index}: file {} dead {} exceeds its {} bytes",
-            f.id, f.dead_bytes, f.data_len
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "life {life_index}: file {} dead {} exceeds its {} bytes",
+                f.id, f.dead_bytes, f.data_len
+            ),
+        );
     }
     if f.recovered {
         if f.live_count != want {
-            report.violations.push(format!(
-                "life {life_index}: file {} live count {} but the index holds {want}",
-                f.id, f.live_count
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "life {life_index}: file {} live count {} but the index holds {want}",
+                    f.id, f.live_count
+                ),
+            );
         }
         if f.byte_exact && f.dead_bytes != f.data_len {
-            report.violations.push(format!(
-                "life {life_index}: file {} restored byte-exact without being fully dead",
-                f.id
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "life {life_index}: file {} restored byte-exact without being fully dead",
+                    f.id
+                ),
+            );
         }
     } else {
         let live = live_bytes.get(&f.id).copied().unwrap_or(0);
         if !f.byte_exact || f.data_len - f.dead_bytes.min(f.data_len) != live {
-            report.violations.push(format!(
-                "life {life_index}: boot file {} (byte-exact {}) has {} live bytes by its \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "life {life_index}: boot file {} (byte-exact {}) has {} live bytes by its \
                  counters, {live} by its slots",
-                f.id,
-                f.byte_exact,
-                f.data_len - f.dead_bytes.min(f.data_len)
-            ));
+                    f.id,
+                    f.byte_exact,
+                    f.data_len - f.dead_bytes.min(f.data_len)
+                ),
+            );
         }
         report.boot_files_censused += 1;
     }
@@ -2013,286 +2069,6 @@ fn check_file(
             .concat(),
         report.trace_hash,
     );
-}
-
-/// One boot-sealed tier file, as its header and footer state it.
-struct BootFile {
-    id: u32,
-    base: u64,
-    len: u64,
-    reason: SealReason,
-}
-
-/// What the boot-file census read (`census_boot_files`), summed over the
-/// boots: the files the boots sealed, by the seal that made each, and the
-/// page pads their flushes crossed (engagement, disclosed).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct SealCensus {
-    pub files: u64,
-    pub capacity_seals: u64,
-    pub gap_seals: u64,
-    pub shutdown_seals: u64,
-    pub page_pads: u64,
-    /// The files-sealed bound at each boot's `D` ([`judge_file_count`]),
-    /// summed, and the boot whose files were the largest share of its own
-    /// bound, as `(files, bound)` — the count judged, disclosed.
-    pub bound: u64,
-    pub closest: Option<(u64, u64)>,
-}
-
-impl SealCensus {
-    /// Adds `other` field by field (a sweep's fold of its seeds), keeping
-    /// the closer of the two closest boots.
-    pub fn absorb(&mut self, other: SealCensus) {
-        let SealCensus {
-            files,
-            capacity_seals,
-            gap_seals,
-            shutdown_seals,
-            page_pads,
-            bound,
-            closest,
-        } = other;
-        self.files += files;
-        self.capacity_seals += capacity_seals;
-        self.gap_seals += gap_seals;
-        self.shutdown_seals += shutdown_seals;
-        self.page_pads += page_pads;
-        self.bound += bound;
-        // Closer: the larger share of its bound, `f₁ ÷ b₁ > f₀ ÷ b₀`,
-        // cross-multiplied in u128: each factor is a u64 count.
-        let product = |a: u64, b: u64| u128::from(a) * u128::from(b);
-        self.closest = match (self.closest, closest) {
-            (Some((f0, b0)), Some((f1, b1))) if product(f1, b0) > product(f0, b1) => Some((f1, b1)),
-            (ours, theirs) => ours.or(theirs),
-        };
-    }
-}
-
-/// The boot-file census, per boot (ADR-0174 D2 rules 5 and 6; the record's
-/// §6 second row and §8's seal-reason clause). It reads the tier directory
-/// and each file's header and footer, not the pipeline's catalogue or
-/// counters: every tier file no manifest section names is this boot's, as
-/// the boot removed the dead life's before it wrote (D4). Their count must
-/// be the pipeline's `files_sealed`, each is judged by the seal that made
-/// it ([`judge_boot_files`]), and the count by its bound at the span the
-/// boot flushed and the longest range ([`judge_file_count`]). Returns what
-/// it read.
-fn census_boot_files(
-    (disk, shard): (&SimDisk, &Path),
-    tier: &TierNsManifest,
-    (space, longest_range): (&inf_store::AddressSpace, u64),
-    counters: &ReplayCounters,
-    report: &mut RecoveryReport,
-    life_index: u64,
-) -> SealCensus {
-    let cold = shard.join("cold");
-    let names = match disk.list_dir(&cold) {
-        Ok(names) => names,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            report.violations.push(format!("life {life_index}: tier directory unreadable: {e}"));
-            return SealCensus::default();
-        }
-    };
-    let mut census = SealCensus::default();
-    let mut files: Vec<BootFile> = Vec::new();
-    for name in names {
-        let Some(id) = parse_tier_file_name(&name) else { continue };
-        if tier.files.iter().any(|m| m.id == id) {
-            continue;
-        }
-        census.files += 1;
-        match probe_tier_file(disk, &cold.join(&name)) {
-            Ok((header, Some(footer))) => files.push(BootFile {
-                id,
-                base: header.identity.base.to_raw(),
-                len: footer.data_len,
-                reason: footer.reason,
-            }),
-            Ok((_, None)) => report.violations.push(format!(
-                "life {life_index}: boot file {id} is not sealed after the hand-over"
-            )),
-            Err(e) => {
-                report
-                    .violations
-                    .push(format!("life {life_index}: boot file {id} unreadable: {e}"));
-            }
-        }
-    }
-    let gap = judge_boot_files(&mut files, space, &mut census, report, life_index);
-    judge_file_count(space, (longest_range, gap), &mut census, report, life_index);
-    if census.files != counters.files_sealed {
-        report.violations.push(format!(
-            "life {life_index}: FILES-SEALED VIOLATION: the tier directory holds {} boot \
-             files, the boot pipeline counted {} sealed",
-            census.files, counters.files_sealed
-        ));
-    }
-    report.trace_hash = hash64(
-        &[census.files.to_le_bytes(), census.page_pads.to_le_bytes()].concat(),
-        report.trace_hash,
-    );
-    census
-}
-
-/// Judges a boot's sealed files in address order, each by the seal that
-/// made it ([`judge_boot_file`]), and counts the page pads among the gaps:
-/// a gap that does not end at a ring top. A ring-top hole or pad ends at
-/// one, a page pad at a page boundary below it, and neither follows the
-/// other (D2 rule 6's proof), so the count is exact for the pads the flush
-/// crossed; a pad still in RAM at the hand-over sealed nothing. The gap
-/// seals are at most the gap term, ⌈D ÷ ring⌉ + page pads for `D` the span
-/// the boot flushed: one per ring top crossed, one per page pad. Returns
-/// the gap term.
-fn judge_boot_files(
-    files: &mut [BootFile],
-    space: &inf_store::AddressSpace,
-    census: &mut SealCensus,
-    report: &mut RecoveryReport,
-    life_index: u64,
-) -> u64 {
-    files.sort_unstable_by_key(|f| f.base);
-    let origin = space.life_origin().to_raw();
-    let flushed = space.flushed().to_raw();
-    let ring = space.ring_bytes();
-    let mut end = origin;
-    // Bound: one visit per boot file, then the gap that may end the span.
-    for (i, file) in files.iter().enumerate() {
-        if file.base < end {
-            report.violations.push(format!(
-                "life {life_index}: boot file {} at {} overlaps the range ending at {end}",
-                file.id, file.base
-            ));
-        } else if file.base > end && !(file.base - origin).is_multiple_of(ring) {
-            census.page_pads += 1;
-        }
-        end = file.base + file.len;
-        judge_boot_file(file, files.get(i + 1), flushed, census, report, life_index);
-    }
-    if flushed > end && !(flushed - origin).is_multiple_of(ring) {
-        census.page_pads += 1;
-    }
-    let gap = (flushed - origin).div_ceil(ring) + census.page_pads;
-    if census.gap_seals > gap {
-        report.violations.push(format!(
-            "life {life_index}: FILES-SEALED VIOLATION: {} gap seals, above ⌈{} ÷ {ring}⌉ + {} \
-             page pads",
-            census.gap_seals,
-            flushed - origin,
-            census.page_pads
-        ));
-    }
-    gap
-}
-
-/// A boot's sealed files against their bound, term by term, every term at
-/// one `D`: the span the boot flushed, `flushed − life origin`, holes and
-/// pads included. Ring tops lie one ring apart from the life origin, so
-/// the gap term needs the span; the capacity term counts record bytes,
-/// which are at most `D`. Capacity seals are at most [`capacity_term`],
-/// gap seals at most the gap term ([`judge_boot_files`]), and the
-/// hand-over seals [`HAND_OVER_SEALS`]: the files are at most the sum.
-fn judge_file_count(
-    space: &inf_store::AddressSpace,
-    (longest_range, gap): (u64, u64),
-    census: &mut SealCensus,
-    report: &mut RecoveryReport,
-    life_index: u64,
-) {
-    let span = space.flushed().to_raw() - space.life_origin().to_raw();
-    let ring = space.ring_bytes();
-    let (capacity, form) = capacity_term(span, FILE_CAPACITY, longest_range);
-    if census.capacity_seals > capacity {
-        report.violations.push(format!(
-            "life {life_index}: FILES-SEALED-BOUND VIOLATION: {} capacity seals, above {form} \
-             = {capacity}",
-            census.capacity_seals
-        ));
-    }
-    let bound = capacity + gap + HAND_OVER_SEALS;
-    if census.files > bound {
-        report.violations.push(format!(
-            "life {life_index}: FILES-SEALED-BOUND VIOLATION: {} boot files, above {form} + \
-             ⌈{span} ÷ {ring}⌉ + {} page pads + {HAND_OVER_SEALS} = {bound}",
-            census.files, census.page_pads
-        ));
-    }
-    census.bound = bound;
-    census.closest = (census.files > 0).then_some((census.files, bound));
-}
-
-/// The capacity term at the span `D`, the file capacity `C` and the
-/// longest range `S`, with the form that binds. A capacity seal comes
-/// before a range that would take a non-empty file past `C`, and that
-/// range opens the next file at the sealed one's end, so the two hold more
-/// than `C`; a file is in at most two such pairs: ⌊2D ÷ C⌋ at any `S`.
-/// Where `S < C`, each sealed file holds more than `C − S`: ⌊D ÷ (C − S)⌋
-/// as well, and the smaller binds.
-fn capacity_term(span: u64, file_capacity: u64, longest_range: u64) -> (u64, String) {
-    let pairs = 2 * span / file_capacity;
-    if longest_range < file_capacity {
-        let ranges = span / (file_capacity - longest_range);
-        if ranges < pairs {
-            return (ranges, format!("⌊{span} ÷ ({file_capacity} − {longest_range})⌋"));
-        }
-    }
-    (pairs, format!("⌊2 × {span} ÷ {file_capacity}⌋"))
-}
-
-/// One boot file against its seal. The reason is one the live flush gives
-/// (D2 rule 5): never the stall seal, nor the reseal of a manifested file.
-/// A capacity seal comes before a range that would overflow the file, which
-/// the writer puts at once in a new file at the sealed one's end
-/// (`TierFlush::append_range`): so the successor starts there and the two
-/// hold more than one capacity. A file sealed so may hold as little as a
-/// byte when the range is a whole demote step's span, which is why each
-/// seal is judged pairwise and their count by [`capacity_term`]. A gap
-/// seal is followed by a gap; the shutdown seal is the hand-over's, on the
-/// last file.
-fn judge_boot_file(
-    file: &BootFile,
-    next: Option<&BootFile>,
-    flushed: u64,
-    census: &mut SealCensus,
-    report: &mut RecoveryReport,
-    life_index: u64,
-) {
-    let (id, end) = (file.id, file.base + file.len);
-    let broken = match file.reason {
-        SealReason::Capacity => {
-            census.capacity_seals += 1;
-            let overflowed =
-                next.is_some_and(|n| n.base == end && file.len + n.len > FILE_CAPACITY);
-            (!overflowed).then(|| {
-                format!(
-                    "boot file {id} sealed at capacity with {} bytes, and no successor at {end} \
-                     took a range that would overflow {FILE_CAPACITY} bytes",
-                    file.len
-                )
-            })
-        }
-        SealReason::RingTopGap => {
-            census.gap_seals += 1;
-            let gap_follows = next.map_or(flushed > end, |n| n.base > end);
-            (!gap_follows)
-                .then(|| format!("boot file {id} sealed for a gap, and none follows {end}"))
-        }
-        SealReason::Shutdown => {
-            census.shutdown_seals += 1;
-            next.map(|_| format!("boot file {id} sealed at the hand-over, below another"))
-        }
-        reason @ (SealReason::Recovered | SealReason::Stall) => {
-            report.violations.push(format!(
-                "life {life_index}: SEAL-REASON VIOLATION: boot file {id} sealed {reason:?}; a \
-                 boot seals only at the capacity target, before a gap and at the hand-over"
-            ));
-            None
-        }
-    };
-    if let Some(broken) = broken {
-        report.violations.push(format!("life {life_index}: FILES-SEALED VIOLATION: {broken}"));
-    }
 }
 
 /// The record bytes boot replay re-appends from a modeled tail: one
@@ -2538,7 +2314,9 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                     },
                 );
                 if life.table.space().counters().cold_resolves != cold_before {
-                    run.report.violations.push("walker resolved a cold address".into());
+                    run.report
+                        .violations
+                        .push(Clause::here(), "walker resolved a cold address".into());
                 }
                 for (hash, addr) in refs {
                     writer.append_ref(NS.0, w, hash, addr).expect("ref");
@@ -2597,9 +2375,10 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                     let before = run.report.relocations;
                     run.compact(&mut life, false, 2, &format!("life {life_index} mid-walk"));
                     if run.report.relocations != before {
-                        run.report
-                            .violations
-                            .push(format!("life {life_index}: compaction ran under a pinned walk"));
+                        run.report.violations.push(
+                            Clause::here(),
+                            format!("life {life_index}: compaction ran under a pinned walk"),
+                        );
                     }
                 }
             }
@@ -2630,7 +2409,9 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             life.table.retire_scan(ckpt_id, &life.flush);
             let section = life.table.tier_manifest(NS.0, &life.flush);
             if section.flushed < w {
-                run.report.violations.push("publication does not cover the walk watermark".into());
+                run.report
+                    .violations
+                    .push(Clause::here(), "publication does not cover the walk watermark".into());
             }
             write_manifest(
                 &disk,
@@ -2718,18 +2499,18 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         let manifest = match read_manifest(&disk, &shard) {
             Ok(Some(manifest)) => manifest,
             Ok(None) => {
-                run.report.violations.push("published manifest lost".into());
+                run.report.violations.push(Clause::here(), "published manifest lost".into());
                 run.report.state_hash = run.report.state.value();
                 return run.report;
             }
             Err(e) => {
-                run.report.violations.push(format!("manifest unreadable: {e}"));
+                run.report.violations.push(Clause::here(), format!("manifest unreadable: {e}"));
                 run.report.state_hash = run.report.state.value();
                 return run.report;
             }
         };
         let Some(tier) = manifest.tier_ns(NS.0).cloned() else {
-            run.report.violations.push("manifest lost its tier section".into());
+            run.report.violations.push(Clause::here(), "manifest lost its tier section".into());
             run.report.state_hash = run.report.state.value();
             return run.report;
         };
@@ -2747,7 +2528,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         ) {
             Ok(recovered) => recovered,
             Err(e) => {
-                run.report.violations.push(format!("tier recovery failed: {e}"));
+                run.report.violations.push(Clause::here(), format!("tier recovery failed: {e}"));
                 run.report.state_hash = run.report.state.value();
                 return run.report;
             }
@@ -2770,7 +2551,9 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         let (mut table, handed, counters) = match booted {
             Ok(done) => done,
             Err(err) => {
-                run.report.violations.push(format!("life {life_index}: boot: {err}"));
+                run.report
+                    .violations
+                    .push(Clause::here(), format!("life {life_index}: boot: {err}"));
                 run.report.state_hash = run.report.state.value();
                 return run.report;
             }
@@ -2831,16 +2614,19 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             } else if !life.table.contains_pair(hash, addr) {
                 run.report.shadow_held_not_restored += 1;
             } else {
-                run.report.violations.push(format!(
-                    "life {life_index}: HELD TICKET NOT RE-FORMED — the twin at {cold} of key \
+                run.report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "life {life_index}: HELD TICKET NOT RE-FORMED — the twin at {cold} of key \
                      {:?} was restored with no RAM winner to pair (lookup {:?}, pending {}, len \
                      {} vs model {}): the walk referenced the flushed winner (ADR-0093 A12)",
-                    String::from_utf8_lossy(&key),
-                    life.table.lookup(&key, hash, &[]),
-                    life.table.shadow_pending(),
-                    life.table.len(),
-                    run.model.len()
-                ));
+                        String::from_utf8_lossy(&key),
+                        life.table.lookup(&key, hash, &[]),
+                        life.table.shadow_pending(),
+                        life.table.len(),
+                        run.model.len()
+                    ),
+                );
             }
         }
         run.held_key = None;
@@ -2910,15 +2696,18 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             || replay.settle_reads == 0
             || (deletes_owed && replay.deletes_verified == 0))
     {
-        run.report.violations.push(format!(
-            "REPLAY-ABOVE-WINDOW VACUOUS: {} lives above the window (largest {} windows), {} \
+        run.report.violations.push(
+            Clause::here(),
+            format!(
+                "REPLAY-ABOVE-WINDOW VACUOUS: {} lives above the window (largest {} windows), {} \
              boots demoted, {} settle reads, {} deletes verified",
-            run.report.replay_above_window_lives,
-            run.report.replay_unit_windows_max,
-            run.report.demoting_boots,
-            replay.settle_reads,
-            replay.deletes_verified
-        ));
+                run.report.replay_above_window_lives,
+                run.report.replay_unit_windows_max,
+                run.report.demoting_boots,
+                replay.settle_reads,
+                replay.deletes_verified
+            ),
+        );
     }
     // The spec-variant class's engagement, per seed and per case (ADR-0174
     // D2 rule 6): a life above the boot's window, a boot that demoted, and
@@ -2932,18 +2721,21 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             SpecVariant::Page => run.report.seal_census.page_pads,
         };
         if run.report.replay_above_window_lives == 0 || replay.demote_steps == 0 || own_pads == 0 {
-            run.report.violations.push(format!(
-                "SPEC-VARIANT VACUOUS ({variant:?}): {} lives above the {}-byte window, {} \
+            run.report.violations.push(
+                Clause::here(),
+                format!(
+                    "SPEC-VARIANT VACUOUS ({variant:?}): {} lives above the {}-byte window, {} \
                  demote steps, {own_pads} pads of the case's kind ({} pads placed, {} page pads \
                  crossed), {} long records written ({} written short)",
-                run.report.replay_above_window_lives,
-                spec.window(),
-                replay.demote_steps,
-                replay.pads_placed,
-                run.report.seal_census.page_pads,
-                run.report.long_records_written,
-                run.report.long_records_shortened
-            ));
+                    run.report.replay_above_window_lives,
+                    spec.window(),
+                    replay.demote_steps,
+                    replay.pads_placed,
+                    run.report.seal_census.page_pads,
+                    run.report.long_records_written,
+                    run.report.long_records_shortened
+                ),
+            );
         }
     }
     run.report.state_hash = run.report.state.value();

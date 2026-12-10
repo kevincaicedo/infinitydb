@@ -42,23 +42,32 @@ struct CellPort {
     versions: BTreeMap<EffectKey, Vid>,
     vid_key: BTreeMap<Vid, EffectKey>,
     instances: BTreeMap<u64, Lent>,
-    owners: BTreeMap<EffectOwner, Sid>,
+    /// Each open stream's books, by the owner its effects name: booked at
+    /// its `Opened`, dropped at the end of the batch that holds its `Ended`,
+    /// the last its owner names it, so the books hold what still exists.
+    streams: BTreeMap<EffectOwner, StreamBook>,
     own: BTreeMap<Sid, Vid>,
     /// A key's live version, the port's `link`: booked at its `Captured`,
     /// unbooked at that version's `Retired` or its store's drop.
     links: BTreeMap<(Lent, u64), Vid>,
-    /// Each stream's captured keys, by hash: whose read a `Released` ends.
-    stream_keys: BTreeMap<Sid, Vec<u64>>,
     /// Versions whose epoch ended, kept in the books until no stream
     /// names them; then forgotten, so the books hold what still exists.
     ended: BTreeSet<Vid>,
-    /// The pairs a document's shell engaged: its record, retired beside its
-    /// body, is no retirement of the body's cause the engagement set reads.
+    /// The pairs a document's shell engaged: its record, retired or
+    /// rewritten beside its body, is no retirement or edit of the body's
+    /// cause the engagement set reads.
     shells: BTreeMap<String, i64>,
     next: i64,
     reported: usize,
     evicted: u64,
     expired: u64,
+}
+
+/// One open stream's books: its port id, and its captured keys by hash,
+/// whose held read a `Released` ends.
+struct StreamBook {
+    sid: Sid,
+    keys: Vec<u64>,
 }
 
 /// The engine-fed port over every cell of a run.
@@ -72,9 +81,10 @@ pub(crate) struct Port {
     /// The keys the scenario wrote and has not deleted, by hash: an
     /// `Eviction` names one of them.
     pub(crate) kept: BTreeSet<u64>,
-    /// The keys whose held read the port saw `Released`, by hash: the read's
-    /// client may answer a refusal.
-    pub(crate) released: BTreeSet<u64>,
+    /// The keys whose held read the port saw `Released`, by hash, until that
+    /// read's reply is judged ([`Port::take_released`]): its client may
+    /// answer a refusal. The scenario holds one read a key at a time.
+    released: BTreeSet<u64>,
     /// Each deadline the scenario set, by key hash, in milliseconds: an
     /// `Expiry` names a key due at or before its drain's `now`.
     pub(crate) deadlines: BTreeMap<u64, u64>,
@@ -166,10 +176,9 @@ impl CellPort {
             versions: BTreeMap::new(),
             vid_key: BTreeMap::new(),
             instances: BTreeMap::new(),
-            owners: BTreeMap::new(),
+            streams: BTreeMap::new(),
             own: BTreeMap::new(),
             links: BTreeMap::new(),
-            stream_keys: BTreeMap::new(),
             ended: BTreeSet::new(),
             shells: BTreeMap::new(),
             next: 0,
@@ -234,7 +243,31 @@ impl CellPort {
     }
 
     fn sid(&mut self, owner: EffectOwner) -> Option<Sid> {
-        self.owners.get(&owner).copied()
+        self.streams.get(&owner).map(|book| book.sid)
+    }
+
+    /// The stream an effect's owner names; an owner with no stream (never
+    /// opened, or past the batch that held its `Ended`) is red.
+    fn stream_of(&mut self, owner: EffectOwner, bad: &mut Vec<String>) -> Sid {
+        self.sid(owner).unwrap_or_else(|| {
+            bad.push(format!("an effect names owner {owner:?}, which has no stream"));
+            -1
+        })
+    }
+
+    /// At a batch's end: the books of each stream whose `Ended` it holds
+    /// leave; a released one's keys are returned for `released`.
+    fn end_streams(&mut self, batch: &[RetainedEffect], released: Option<Sid>) -> Vec<u64> {
+        let mut keys = Vec::new();
+        for effect in batch {
+            let RetainedEffect::Ended { owner, .. } = effect else { continue };
+            if let Some(book) = self.streams.remove(owner)
+                && Some(book.sid) == released
+            {
+                keys.extend(book.keys);
+            }
+        }
+        keys
     }
 
     fn seen(&mut self, read: &RetainedRead) -> Seen {
@@ -303,19 +336,21 @@ impl Port {
             }
             port.oracle.begin(vec![Atom::word("maintain")]);
         }
+        let mut released = None;
         if let Some(Open { kind: Kind::Pull, sid: Some(sid), ended: true }) = open
             && !pulled
             && step == RetainedStep::Pull
         {
             // A serve that lost its source: the model's learner, answered Released.
-            let released = Effect::Answer {
+            let answer = Effect::Answer {
                 sid,
                 what: "Released".to_owned(),
                 cause: Some("released".to_owned()),
             };
-            port.oracle.observe(&[released]);
-            self.released.extend(port.stream_keys.remove(&sid).unwrap_or_default());
+            port.oracle.observe(&[answer]);
+            released = Some(sid);
         }
+        self.released.extend(port.end_streams(batch, released));
         let seen = port.seen(read);
         port.oracle.end(Some(&seen));
         port.prune();
@@ -345,7 +380,12 @@ impl Port {
         port.reported = port.oracle.violations.len();
     }
 
-    /// The engagement counts above zero, summed over the cells.
+    /// Whether `key_hash`'s held read was seen `Released`, its entry taken:
+    /// read once, when that read's reply is judged or its client reset.
+    pub(crate) fn take_released(&mut self, key_hash: u64) -> bool {
+        self.released.remove(&key_hash)
+    }
+
     /// The entries of every cell's per-version books, the adapter's and
     /// the oracle's.
     #[cfg(test)]
@@ -353,6 +393,14 @@ impl Port {
         self.cells.values().map(|port| port.vid_key.len() + port.oracle.books()).sum()
     }
 
+    /// The streams every cell's books keep, and the released reads not yet
+    /// judged.
+    #[cfg(test)]
+    pub(crate) fn streams_booked(&self) -> usize {
+        self.cells.values().map(|port| port.streams.len()).sum::<usize>() + self.released.len()
+    }
+
+    /// The engagement counts above zero, summed over the cells.
     pub(crate) fn engaged(&self) -> BTreeMap<String, i64> {
         let mut engaged = BTreeMap::new();
         for port in self.cells.values() {
@@ -379,14 +427,12 @@ fn walk(
     ledger: &BTreeMap<u64, Option<Cause>>,
     (bad, ledger_miss): (&mut Vec<String>, &mut bool),
 ) -> Option<Open> {
-    // The keys whose document body this batch retires: a record retired
-    // beside one is that document's shell.
+    // The keys whose document body this batch retires or rewrites: a record
+    // retired or rewritten beside one is that document's shell.
     let bodies: BTreeSet<u64> = batch
         .iter()
-        .filter_map(|effect| {
-            let RetainedEffect::Retired { version, key_hash, .. } = effect else { return None };
-            (version.arena == ArenaKind::Doc).then_some(*key_hash)
-        })
+        .filter_map(written)
+        .filter_map(|(version, key_hash)| (version.arena == ArenaKind::Doc).then_some(key_hash))
         .collect();
     let mut open: Option<Open> = None;
     let mut cut: Option<Cut> = None;
@@ -604,7 +650,7 @@ fn read_open(
             RetainedEffect::Opened { owner, store: lent, instance, .. } => {
                 store = store_atom(*lent);
                 port.instances.insert(*instance, *lent);
-                port.owners.insert(*owner, sid);
+                port.streams.insert(*owner, StreamBook { sid, keys: Vec::new() });
             }
             RetainedEffect::Refused { references, own_bytes, .. } => {
                 refs = Some(i64::from(*references));
@@ -650,6 +696,30 @@ fn is_reap(effect: &RetainedEffect) -> bool {
         effect,
         RetainedEffect::Retired { cause: RetiredCause::Expiry | RetiredCause::Eviction, .. }
     )
+}
+
+/// A store write's version and its key: a `Retired` or an `Edited`.
+fn written(effect: &RetainedEffect) -> Option<(EffectKey, u64)> {
+    match *effect {
+        RetainedEffect::Retired { version, key_hash, .. }
+        | RetainedEffect::Edited { version, key_hash, .. } => Some((version, key_hash)),
+        RetainedEffect::Freed { .. }
+        | RetainedEffect::StoreDropped { .. }
+        | RetainedEffect::Opened { .. }
+        | RetainedEffect::Refused { .. }
+        | RetainedEffect::Captured { .. }
+        | RetainedEffect::OwnCharged { .. }
+        | RetainedEffect::Returned { .. }
+        | RetainedEffect::Revoked { .. }
+        | RetainedEffect::Ended { .. }
+        | RetainedEffect::Asked { .. }
+        | RetainedEffect::Pulled { .. } => None,
+    }
+}
+
+/// A document's record beside its body's effect in the batch: its shell.
+fn is_shell(version: EffectKey, key_hash: u64, bodies: &BTreeSet<u64>) -> bool {
+    version.arena == ArenaKind::Record && bodies.contains(&key_hash)
 }
 
 fn written_store(effect: &RetainedEffect) -> Option<Atom> {
@@ -729,14 +799,14 @@ fn retired(
 }
 
 /// `Freed`: in the store its instance is of; the version's epoch ends.
-fn freed(port: &mut CellPort, body: FreedBody, at: u64) -> Vec<Effect> {
+fn freed(port: &mut CellPort, body: FreedBody, at: u64, bad: &mut Vec<String>) -> Vec<Effect> {
     let store = port.instances.get(&at).map_or(Atom::word("cell"), |lent| store_atom(*lent));
     let vid = match body {
         FreedBody::Version(key) => {
             port.versions.get(&key).copied().unwrap_or_else(|| port.version(key, 0))
         }
         FreedBody::Own(owner) => {
-            let sid = port.sid(owner).unwrap_or(-1);
+            let sid = port.stream_of(owner, bad);
             port.own.get(&sid).copied().unwrap_or(-1)
         }
     };
@@ -752,11 +822,12 @@ fn translate(
     (ledger, bodies): (&BTreeMap<u64, Option<Cause>>, &BTreeSet<u64>),
     (bad, ledger_miss): (&mut Vec<String>, &mut bool),
 ) -> Vec<Effect> {
-    let sid = |port: &mut CellPort, owner: EffectOwner| port.sid(owner).unwrap_or(-1);
+    let sid =
+        |port: &mut CellPort, owner: EffectOwner, bad: &mut Vec<String>| port.stream_of(owner, bad);
     match *effect {
         RetainedEffect::Retired { version, bytes, held, cause, key_hash } => {
             let cause = cause_word(cause, ledger.get(&key_hash).copied(), ledger_miss);
-            if version.arena == ArenaKind::Record && bodies.contains(&key_hash) {
+            if is_shell(version, key_hash, bodies) {
                 port.shell(key_hash, held, cause, bad);
             }
             let effects = retired(port, version, bytes, held, cause);
@@ -766,8 +837,13 @@ fn translate(
             }
             effects
         }
-        RetainedEffect::Freed { body, at } => freed(port, body, at),
-        RetainedEffect::Edited { version, bytes } => {
+        RetainedEffect::Freed { body, at } => freed(port, body, at, bad),
+        RetainedEffect::Edited { version, bytes, key_hash } => {
+            // An edit goes through the table's `Unheld`: the oracle judges
+            // whether the books name it.
+            if is_shell(version, key_hash, bodies) {
+                port.shell(key_hash, false, Cause::Edit.word(), bad);
+            }
             let vid = port.version(version, bytes);
             vec![Effect::Edit { vid, size: int(bytes) }]
         }
@@ -781,16 +857,17 @@ fn translate(
             port.links.retain(|_, vid| !vids.contains(vid));
             vec![Effect::ArenaDrop { store: atom, vids }]
         }
-        RetainedEffect::Opened { owner, .. } => vec![Effect::Admit { sid: sid(port, owner) }],
+        RetainedEffect::Opened { owner, .. } => vec![Effect::Admit { sid: sid(port, owner, bad) }],
         RetainedEffect::Refused { .. } => vec![Effect::Refuse { sid: open.sid.unwrap_or(-1) }],
         RetainedEffect::Captured { owner, version, key_hash } => {
-            let s = sid(port, owner);
-            port.stream_keys.entry(s).or_default().push(key_hash);
+            if let Some(book) = port.streams.get_mut(&owner) {
+                book.keys.push(key_hash);
+            }
             port.book(version, key_hash);
             Vec::new()
         }
         RetainedEffect::OwnCharged { owner, bytes } => {
-            let s = sid(port, owner);
+            let s = sid(port, owner, bad);
             let vid = port.mint();
             port.own.insert(s, vid);
             let store = port.oracle_store_of(s);
@@ -803,15 +880,15 @@ fn translate(
             }]
         }
         RetainedEffect::Returned { owner, version } => {
-            let s = sid(port, owner);
+            let s = sid(port, owner, bad);
             let vid = port.held_by(s, version);
             vec![Effect::Return { sid: s, vid }]
         }
-        RetainedEffect::Revoked { owner } => vec![Effect::Doom { sid: sid(port, owner) }],
-        RetainedEffect::Ended { owner, .. } => vec![Effect::End { sid: sid(port, owner) }],
-        RetainedEffect::Asked { owner } => vec![Effect::Ask { sid: sid(port, owner) }],
+        RetainedEffect::Revoked { owner } => vec![Effect::Doom { sid: sid(port, owner, bad) }],
+        RetainedEffect::Ended { owner, .. } => vec![Effect::End { sid: sid(port, owner, bad) }],
+        RetainedEffect::Asked { owner } => vec![Effect::Ask { sid: sid(port, owner, bad) }],
         RetainedEffect::Pulled { owner } => {
-            let s = sid(port, owner);
+            let s = sid(port, owner, bad);
             port.oracle.named_of(s).into_iter().map(|vid| Effect::Read { sid: s, vid }).collect()
         }
     }
@@ -835,9 +912,9 @@ impl CellPort {
         self.links.insert(link, vid);
     }
 
-    /// A document's shell, its record retired beside its body: judged as a
-    /// version, counted out of the pairs; held, it is red, as no hold
-    /// names a record whose body is apart.
+    /// A document's shell, its record retired or rewritten beside its body:
+    /// judged as a version, counted out of the pairs; held, it is red, as no
+    /// hold names a record whose body is apart.
     fn shell(&mut self, key_hash: u64, held: bool, cause: &str, bad: &mut Vec<String>) {
         if held {
             bad.push(format!("the shell of key {key_hash:#x} retired held: no hold names it"));

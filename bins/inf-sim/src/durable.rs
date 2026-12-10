@@ -20,7 +20,7 @@
 //! acks, checkpoint epochs, truncation, and the ADR-0221 D16 unlink
 //! resurrection cases all happen inside the deterministic loop.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::os::fd::RawFd;
@@ -1990,23 +1990,30 @@ impl Writer {
     ) {
         if self.setup {
             if reply != b"+OK\r\n" {
-                report.violations.push(format!("writer {}: USE answered {reply:?}", self.id));
+                report
+                    .violations
+                    .push(Clause::here(), format!("writer {}: USE answered {reply:?}", self.id));
             }
             self.setup = false;
             return;
         }
         let Some(pending) = self.inflight.take() else {
-            report.violations.push(format!("writer {}: unsolicited reply {reply:?}", self.id));
+            report
+                .violations
+                .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", self.id));
             return;
         };
         if reply != pending.expect {
-            report.violations.push(format!(
-                "REPLY VIOLATION writer {} key {:?}: expected {:?}, got {:?}",
-                self.id,
-                String::from_utf8_lossy(&pending.key),
-                String::from_utf8_lossy(&pending.expect),
-                String::from_utf8_lossy(&reply)
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "REPLY VIOLATION writer {} key {:?}: expected {:?}, got {:?}",
+                    self.id,
+                    String::from_utf8_lossy(&pending.key),
+                    String::from_utf8_lossy(&pending.expect),
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
         }
         self.mget.answered();
         if pending.mutates {
@@ -2019,15 +2026,18 @@ impl Writer {
             let latency = now.saturating_sub(rec.sent_at);
             match self.class {
                 NsClass::Everysec if latency > EVERYSEC_ACK_BOUND => {
-                    report.violations.push(format!(
-                        "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: ack \
+                    report.violations.push(
+                        Clause::here(),
+                        format!(
+                            "EVERYSEC DEFERRAL VIOLATION seed {:#x} writer {} key {:?}: ack \
                          latency {} ms exceeds {} ms — everysec acked behind the device",
-                        seed,
-                        self.id,
-                        String::from_utf8_lossy(&pending.key),
-                        latency.as_millis(),
-                        EVERYSEC_ACK_BOUND.as_millis()
-                    ));
+                            seed,
+                            self.id,
+                            String::from_utf8_lossy(&pending.key),
+                            latency.as_millis(),
+                            EVERYSEC_ACK_BOUND.as_millis()
+                        ),
+                    );
                 }
                 NsClass::Always => {
                     report.always_ack_latency_ms_max =
@@ -2442,9 +2452,10 @@ impl Drop for Node {
         for (index, node) in self.nodes.iter().enumerate() {
             let refused = node.fabric_parked_refused.get();
             if refused != 0 {
-                verdict
-                    .violations
-                    .push(format!("PARKED REFUSED: cell {index}, {refused} ops, at a life's end"));
+                verdict.violations.push(
+                    Clause::here(),
+                    format!("PARKED REFUSED: cell {index}, {refused} ops, at a life's end"),
+                );
             }
         }
         // The nets' own invariants and O1's breaches join the life's
