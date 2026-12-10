@@ -142,6 +142,17 @@ impl DdlTicket {
 }
 
 impl ControlHandle {
+    /// Stores `next` as the index generation counter a program reads under
+    /// the ticket, answering the value it replaced: a test host's entry to
+    /// the spent counter, [`INDEX_GENERATIONS_EXHAUSTED`], its last value,
+    /// which a data directory reaches only once its last generation is
+    /// declared. The writer's next accepted delta stores its book's value
+    /// over it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_index_generation_counter(&self, next: u64) -> u64 {
+        self.index_counters.generation.swap(next, Ordering::AcqRel)
+    }
+
     /// Asks the writer to declare `declaration` (ADR-0216 D3 step 3); the
     /// token reads the answer. The two reservations prove the program holds
     /// the ticket and that neither counter is spent; they do not bind the
