@@ -2174,6 +2174,10 @@ ordered_rows=(
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
+  # A page resumes at a pair or strictly after it (ADR-0141 D4: a cell above the resume
+  # bound's cell seeks at it). Planted, the seek at a pair is the seek after it, and the
+  # pair itself is passed.
+  "inf_canary_page_seek_after_only crate-test inf-query test:count_paging a_seek_at_a_pair_meets_it_and_after_passes_it At at (7, 5)"
   # ADR-0229 D7 (K16): a fan leg draws on the general bytes and waits there.
   "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
   # In DST (ADR-0229 F11): two cells publish maximum messages to each other's channels and the
@@ -2274,7 +2278,6 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_merge_is_charged_its_sites_and_its_index_once entries charged"
   "inf_canary_path_meter_off crate-test inf-doc test:apply_plan_alloc a_merge_that_changes_nothing_is_charged_at_every_site past the ceiling"
   "inf_canary_path_meter_off crate-test inf-query lib two_paths_of_one_predicate_spend_one_meter two paths, one meter"
-  "inf_canary_page_seek_after_only crate-test inf-query test:count_paging a_seek_at_a_pair_meets_it_and_after_passes_it At at (7, 5)"
   "inf_canary_path_meter_off crate-test inf-query lib a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left entries charged"
   "inf_canary_path_meter_off crate-test inf-query lib a_compare_reached_many_times_spends_the_meter an equal string at many arrivals"
   "inf_canary_path_meter_off crate-test inf-query lib fuel_and_the_meter_end_an_evaluation_apart entries charged"
