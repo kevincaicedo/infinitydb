@@ -571,6 +571,39 @@ impl Oracle {
         self.tick += 1;
         self.reset_step(command);
         match self.name() {
+            "read_open" | "write_open" | "snapshot_open" => self.begin_open(),
+            "pull" => {
+                let (sid, now) = (self.arg(1).int(), self.arg(2).int());
+                self.now = self.now.max(now);
+                if self.streams.contains_key(&sid) {
+                    let learn = self.must_learn(sid);
+                    let stream = self.streams.get_mut(&sid).expect("checked above");
+                    stream.last_pull = now;
+                    stream.asked = false;
+                    if !learn {
+                        let named: Vec<Vid> = stream.named.keys().copied().collect();
+                        self.stamp(&named, now);
+                    }
+                }
+            }
+            "ask" => {
+                self.now = self.now.max(self.arg(2).int());
+                if let Some(stream) = self.streams.get_mut(&self.arg(1).int()) {
+                    stream.asked = true;
+                }
+            }
+            "copy_grow" => {
+                let (sid, growth, now) = (self.arg(1).int(), self.arg(2).int(), self.arg(3).int());
+                self.begin_visit(sid, growth, now);
+            }
+            "maintain" => self.maintain_owed = !self.eligible().is_empty(),
+            _ => {}
+        }
+    }
+
+    /// A stream's open: its pending admission, from the command.
+    fn begin_open(&mut self) {
+        match self.name() {
             "read_open" => {
                 let (sid, store, now) = (self.arg(1).int(), self.arg(3).clone(), self.arg(6).int());
                 self.now = self.now.max(now);
@@ -628,31 +661,6 @@ impl Oracle {
                     copying: false,
                 });
             }
-            "pull" => {
-                let (sid, now) = (self.arg(1).int(), self.arg(2).int());
-                self.now = self.now.max(now);
-                if self.streams.contains_key(&sid) {
-                    let learn = self.must_learn(sid);
-                    let stream = self.streams.get_mut(&sid).expect("checked above");
-                    stream.last_pull = now;
-                    stream.asked = false;
-                    if !learn {
-                        let named: Vec<Vid> = stream.named.keys().copied().collect();
-                        self.stamp(&named, now);
-                    }
-                }
-            }
-            "ask" => {
-                self.now = self.now.max(self.arg(2).int());
-                if let Some(stream) = self.streams.get_mut(&self.arg(1).int()) {
-                    stream.asked = true;
-                }
-            }
-            "copy_grow" => {
-                let (sid, growth, now) = (self.arg(1).int(), self.arg(2).int(), self.arg(3).int());
-                self.begin_visit(sid, growth, now);
-            }
-            "maintain" => self.maintain_owed = !self.eligible().is_empty(),
             _ => {}
         }
     }
@@ -1253,6 +1261,12 @@ impl Oracle {
                 return;
             }
         }
+        self.judge_read_refusal(sid);
+    }
+
+    /// A capture refused at the reference cap or for its own bytes: only when
+    /// stalled reads cannot make room, and before it took or returned anything.
+    fn judge_read_refusal(&mut self, sid: Sid) {
         let config = self.config;
         let over = self.holder + self.pending_refs * config.ref_bytes - config.holder_cap;
         let own = self.pending_private;

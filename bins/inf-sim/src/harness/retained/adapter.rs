@@ -478,6 +478,56 @@ fn owner_of(effect: &RetainedEffect) -> Option<EffectOwner> {
     }
 }
 
+/// A retirement's cause, as the model's word: the register's, or for a
+/// command's own retirement the scenario's ledger (a miss is red).
+fn cause_word(cause: RetiredCause, ledger: Option<&'static str>, miss: &mut bool) -> &'static str {
+    match cause {
+        RetiredCause::Expiry => "expiry",
+        RetiredCause::Eviction => "eviction",
+        RetiredCause::Step => ledger.unwrap_or_else(|| {
+            *miss = true;
+            "overwrite"
+        }),
+    }
+}
+
+/// `Retired`: the version sighted with the bytes its free releases, then
+/// its `unlink`.
+fn retired(
+    port: &mut CellPort,
+    version: EffectKey,
+    bytes: u64,
+    held: bool,
+    cause: &str,
+) -> Vec<Effect> {
+    let vid = port.version(version, bytes);
+    let store = store_atom(version.store);
+    let alloc = Effect::Alloc {
+        vid,
+        kind: super::oracle::VKind::Value,
+        store,
+        size: int(bytes),
+        owner: None,
+    };
+    vec![alloc, Effect::Unlink { vid, cause: cause.to_owned(), held }]
+}
+
+/// `Freed`: in the store its instance is of; the version's epoch ends.
+fn freed(port: &mut CellPort, body: FreedBody, at: u64) -> Vec<Effect> {
+    let store = port.instances.get(&at).map_or(Atom::word("cell"), |lent| store_atom(*lent));
+    let vid = match body {
+        FreedBody::Version(key) => {
+            port.versions.get(&key).copied().unwrap_or_else(|| port.version(key, 0))
+        }
+        FreedBody::Own(owner) => {
+            let sid = port.sid(owner).unwrap_or(-1);
+            port.own.get(&sid).copied().unwrap_or(-1)
+        }
+    };
+    port.end_epoch(vid);
+    vec![Effect::Free { vid, store }]
+}
+
 /// One engine effect as the model's: none, one or more of its kinds.
 fn translate(
     port: &mut CellPort,
@@ -489,40 +539,10 @@ fn translate(
     let sid = |port: &mut CellPort, owner: EffectOwner| port.sid(owner).unwrap_or(-1);
     match *effect {
         RetainedEffect::Retired { version, bytes, held, cause, key_hash } => {
-            let vid = port.version(version, bytes);
-            let cause = match cause {
-                RetiredCause::Expiry => "expiry",
-                RetiredCause::Eviction => "eviction",
-                RetiredCause::Step => ledger.get(&key_hash).copied().unwrap_or_else(|| {
-                    *ledger_miss = true;
-                    "overwrite"
-                }),
-            };
-            let store = store_atom(version.store);
-            let alloc = Effect::Alloc {
-                vid,
-                kind: super::oracle::VKind::Value,
-                store,
-                size: int(bytes),
-                owner: None,
-            };
-            vec![alloc, Effect::Unlink { vid, cause: cause.to_owned(), held }]
+            let cause = cause_word(cause, ledger.get(&key_hash).copied(), ledger_miss);
+            retired(port, version, bytes, held, cause)
         }
-        RetainedEffect::Freed { body, at } => {
-            let store =
-                port.instances.get(&at).map_or(Atom::word("cell"), |lent| store_atom(*lent));
-            let vid = match body {
-                FreedBody::Version(key) => {
-                    port.versions.get(&key).copied().unwrap_or_else(|| port.version(key, 0))
-                }
-                FreedBody::Own(owner) => {
-                    let s = sid(port, owner);
-                    port.own.get(&s).copied().unwrap_or(-1)
-                }
-            };
-            port.end_epoch(vid);
-            vec![Effect::Free { vid, store }]
-        }
+        RetainedEffect::Freed { body, at } => freed(port, body, at),
         RetainedEffect::Edited { version, bytes } => {
             let vid = port.version(version, bytes);
             vec![Effect::Edit { vid, size: int(bytes) }]

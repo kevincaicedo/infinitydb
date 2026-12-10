@@ -40,6 +40,102 @@ pub(crate) struct BadLine {
 
 type Parsed<T> = Result<T, String>;
 
+/// A name's snake_case spelling: the trace's words are the model's names
+/// of its effect kinds and line records, and the reader spells them from
+/// its own enums, one place (L13).
+fn spelled(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The model's effect kinds, as its trace spells them.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Alloc,
+    Link,
+    Unlink,
+    Edit,
+    Free,
+    ArenaDrop,
+    Ask,
+    Admit,
+    ChargeResult,
+    Refuse,
+    Read,
+    Refill,
+    Grow,
+    DropCopy,
+    Scan,
+    VisitEnd,
+    Answer,
+    Doom,
+    Return,
+    End,
+}
+
+const KINDS: [Kind; 20] = [
+    Kind::Alloc,
+    Kind::Link,
+    Kind::Unlink,
+    Kind::Edit,
+    Kind::Free,
+    Kind::ArenaDrop,
+    Kind::Ask,
+    Kind::Admit,
+    Kind::ChargeResult,
+    Kind::Refuse,
+    Kind::Read,
+    Kind::Refill,
+    Kind::Grow,
+    Kind::DropCopy,
+    Kind::Scan,
+    Kind::VisitEnd,
+    Kind::Answer,
+    Kind::Doom,
+    Kind::Return,
+    Kind::End,
+];
+
+/// The trace's line records.
+#[derive(Clone, Copy, Debug)]
+enum Record {
+    Trace,
+    Config,
+    Step,
+    Result,
+    Effect,
+    Counts,
+    Queue,
+    Violation,
+    Drained,
+    Engaged,
+    Verdict,
+}
+
+const RECORDS: [Record; 11] = [
+    Record::Trace,
+    Record::Config,
+    Record::Step,
+    Record::Result,
+    Record::Effect,
+    Record::Counts,
+    Record::Queue,
+    Record::Violation,
+    Record::Drained,
+    Record::Engaged,
+    Record::Verdict,
+];
+
+fn spelled_as<T: Copy + core::fmt::Debug>(all: &[T], word: &str) -> Option<T> {
+    all.iter().copied().find(|item| spelled(&format!("{item:?}")) == word)
+}
+
 /// One token: an int, `-` for none, a word, or a tuple of those as `[a,b]`.
 pub(crate) fn parse_atom(token: &str) -> Parsed<Atom> {
     if token == "-" {
@@ -123,8 +219,10 @@ pub(crate) fn effect(atoms: &[Atom]) -> Parsed<Effect> {
     };
     let vid = |i: usize| -> Parsed<Vid> { int(&f[i]) };
     let sid = |i: usize| -> Parsed<Sid> { int(&f[i]) };
-    Ok(match word(kind)? {
-        "alloc" => {
+    let name = word(kind)?;
+    let kind = spelled_as(&KINDS, name).ok_or_else(|| format!("no effect kind {name:?}"))?;
+    Ok(match kind {
+        Kind::Alloc => {
             arity(6)?;
             let kind = VKind::of(word(&f[1])?).ok_or_else(|| format!("no kind {:?}", f[1]))?;
             Effect::Alloc {
@@ -135,11 +233,11 @@ pub(crate) fn effect(atoms: &[Atom]) -> Parsed<Effect> {
                 owner: opt_int(&f[5])?,
             }
         }
-        "link" => {
+        Kind::Link => {
             arity(3)?;
             Effect::Link { vid: vid(0)?, store: f[1].clone(), key: f[2].clone() }
         }
-        "unlink" => {
+        Kind::Unlink => {
             arity(3)?;
             let held = match word(&f[2])? {
                 "held" => true,
@@ -148,75 +246,74 @@ pub(crate) fn effect(atoms: &[Atom]) -> Parsed<Effect> {
             };
             Effect::Unlink { vid: vid(0)?, cause: word(&f[1])?.to_owned(), held }
         }
-        "edit" => {
+        Kind::Edit => {
             arity(2)?;
             Effect::Edit { vid: vid(0)?, size: int(&f[1])? }
         }
-        "free" => {
+        Kind::Free => {
             arity(3)?;
             Effect::Free { vid: vid(0)?, store: f[2].clone() }
         }
-        "arena_drop" => {
+        Kind::ArenaDrop => {
             arity(2)?;
             Effect::ArenaDrop { store: f[0].clone(), vids: ints(&f[1])? }
         }
-        "ask" => {
+        Kind::Ask => {
             arity(1)?;
             Effect::Ask { sid: sid(0)? }
         }
-        "admit" => {
+        Kind::Admit => {
             arity(2)?;
             Effect::Admit { sid: sid(0)? }
         }
-        "charge_result" => {
+        Kind::ChargeResult => {
             arity(2)?;
             Effect::ChargeResult { sid: sid(0)? }
         }
-        "refuse" => {
+        Kind::Refuse => {
             arity(1)?;
             Effect::Refuse { sid: sid(0)? }
         }
-        "read" => {
+        Kind::Read => {
             arity(2)?;
             Effect::Read { sid: sid(0)?, vid: vid(1)? }
         }
-        "refill" => {
+        Kind::Refill => {
             arity(2)?;
             Effect::Refill { sid: sid(0)?, vid: vid(1)? }
         }
-        "grow" => {
+        Kind::Grow => {
             arity(3)?;
             Effect::Grow { sid: sid(0)?, vid: vid(1)?, size: int(&f[2])? }
         }
-        "drop_copy" => {
+        Kind::DropCopy => {
             arity(2)?;
             Effect::DropCopy { sid: sid(0)?, vid: vid(1)? }
         }
-        "scan" => {
+        Kind::Scan => {
             arity(2)?;
             Effect::Scan { sid: sid(0)?, store: f[1].clone() }
         }
-        "visit_end" => {
+        Kind::VisitEnd => {
             arity(1)?;
             Effect::VisitEnd { sid: sid(0)? }
         }
-        "answer" => {
+        Kind::Answer => {
             arity(3)?;
             Effect::Answer { sid: sid(0)?, what: word(&f[1])?.to_owned(), cause: opt_word(&f[2])? }
         }
-        "doom" => {
+        Kind::Doom => {
             arity(1)?;
             Effect::Doom { sid: sid(0)? }
         }
-        "return" => {
+        Kind::Return => {
             arity(2)?;
             Effect::Return { sid: sid(0)?, vid: vid(1)? }
         }
-        "end" => {
+        Kind::End => {
             arity(2)?;
             Effect::End { sid: sid(0)? }
         }
-        other => return Err(format!("no effect kind {other:?}")),
     })
 }
 
@@ -296,8 +393,9 @@ impl Trace {
     }
 
     fn line(&mut self, line: &str, place: &mut Place, verdict: &mut bool) -> Parsed<()> {
-        let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
-        if kind == "violation" {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let kind = spelled_as(&RECORDS, word).ok_or_else(|| format!("no record {word:?}"))?;
+        if let Record::Violation = kind {
             let found = violation(rest)?;
             match place {
                 Place::Step => self.last()?.found.push(found),
@@ -309,7 +407,7 @@ impl Trace {
         let tokens: Vec<&str> =
             if rest.is_empty() { Vec::new() } else { rest.split(' ').collect() };
         match kind {
-            "trace" => {
+            Record::Trace => {
                 if tokens.first().map(|t| t.parse::<i64>()) != Some(Ok(TRACE_FORMAT)) {
                     return Err(format!(
                         "format {:?}, this reader takes {TRACE_FORMAT}",
@@ -323,8 +421,8 @@ impl Trace {
                     Some(other) => return Err(format!("plant {other:?}")),
                 };
             }
-            "config" => self.config = config(&tokens)?,
-            "step" => {
+            Record::Config => self.config = config(&tokens)?,
+            Record::Step => {
                 let (tick, command) = tokens.split_first().ok_or("an empty step")?;
                 let command = command.iter().map(|t| parse_atom(t)).collect::<Parsed<Vec<_>>>()?;
                 let tick = int(&parse_atom(tick)?)?;
@@ -338,25 +436,25 @@ impl Trace {
                 });
                 *place = Place::Step;
             }
-            "result" => {}
-            "effect" => {
+            Record::Result => {}
+            Record::Effect => {
                 let atoms = tokens.iter().map(|t| parse_atom(t)).collect::<Parsed<Vec<_>>>()?;
                 let effect = effect(&atoms)?;
                 self.last()?.effects.push(effect);
             }
-            "counts" => self.last()?.seen.counts = counts(&tokens)?,
-            "queue" => {
+            Record::Counts => self.last()?.seen.counts = counts(&tokens)?,
+            Record::Queue => {
                 let queue: Parsed<Vec<Vid>> =
                     tokens.iter().map(|t| parse_atom(t).and_then(|a| int(&a))).collect();
                 self.last()?.seen.queue = queue?;
             }
-            "drained" => *place = Place::Drained,
-            "engaged" => {
+            Record::Drained => *place = Place::Drained,
+            Record::Engaged => {
                 let [key, count] = tokens[..] else { return Err("engaged takes two".into()) };
                 parse_atom(key)?;
                 self.engaged.insert(key.to_owned(), int(&parse_atom(count)?)?);
             }
-            "verdict" => {
+            Record::Verdict => {
                 *verdict = true;
                 self.red = match tokens[..] {
                     ["green"] => None,
@@ -366,7 +464,7 @@ impl Trace {
                     _ => return Err(format!("no verdict {rest:?}")),
                 };
             }
-            other => return Err(format!("no record {other:?}")),
+            Record::Violation => {}
         }
         Ok(())
     }
