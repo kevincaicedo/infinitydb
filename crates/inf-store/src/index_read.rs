@@ -10,8 +10,7 @@
 //! returns: the finding closes the index whatever the closure answers.
 
 use inf_alloc::{Arena, ArenaAddr};
-use inf_doc::limits::PATH_WALK_ENTRIES_MAX;
-use inf_doc::path::{EntryMeter, EvalLimits, eval};
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
 use inf_doc::{MatchValue, PathProgram};
 use inf_foundation::KeyHasher;
 
@@ -119,6 +118,10 @@ impl<'a> Members<'a> {
 /// Who an entry denotes (ADR-0139 D2 rule 5, ADR-0215 D5): matched with
 /// no wildcard, so a finding is never read as a member.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "shape: the fixed member array keeps a one-member group allocation-free"
+)]
 pub enum Resolved<'a> {
     /// The records that hold the entry's key, at least one.
     Members(Members<'a>),
@@ -186,9 +189,19 @@ impl<'a> IndexView<'a> {
     /// Who the entry `(key, entry_ref)` denotes. One member is taken to
     /// hold the key, as its maintenance wrote it; in a group of two or more
     /// each member's document is evaluated, so an alias that does not hold
-    /// the key is never served under it. `Empty` and `Over` are findings:
+    /// the key is never served under it, each evaluation charged to the
+    /// command's `meter` (ADR-0217 D6). `Empty` and `Over` are findings:
     /// the first one stands, and the caller's leg ends on it.
-    pub fn resolve(&mut self, key: &[u8], entry_ref: PkRef) -> Resolved<'a> {
+    ///
+    /// # Errors
+    /// The meter's [`EvalError`]: the statement's fuel is spent (ADR-0079
+    /// D6), a typed error for the statement, never a page end.
+    pub fn resolve(
+        &mut self,
+        key: &[u8],
+        entry_ref: PkRef,
+        meter: &mut EntryMeter,
+    ) -> Result<Resolved<'a>, EvalError> {
         let hash = entry_ref.to_raw();
         let (arena, hasher) = (self.arena, self.hasher);
         let (walk, _) =
@@ -196,7 +209,7 @@ impl<'a> IndexView<'a> {
         let view = match walk {
             AliasWalk::Complete(view) => view,
             AliasWalk::Over(limit) => {
-                return self.found(Finding::Over(limit), Resolved::Over(limit));
+                return Ok(self.found(Finding::Over(limit), Resolved::Over(limit)));
             }
         };
         let group = view.members().count();
@@ -210,17 +223,17 @@ impl<'a> IndexView<'a> {
                 members.count = 1;
                 break;
             }
-            if group >= 2 && !self.holds(member.root, key) {
+            if group >= 2 && !self.holds(member.root, key, meter)? {
                 continue;
             }
             members.members[members.count] = Some(member);
             members.count += 1;
         }
         if members.count == 0 {
-            return self.found(Finding::Stale, Resolved::Empty);
+            return Ok(self.found(Finding::Stale, Resolved::Empty));
         }
         members.members[..members.count].sort_unstable_by(|a, b| key_of(a).cmp(key_of(b)));
-        Resolved::Members(members)
+        Ok(Resolved::Members(members))
     }
 
     fn found(&mut self, finding: Finding, resolved: Resolved<'a>) -> Resolved<'a> {
@@ -243,22 +256,23 @@ impl<'a> IndexView<'a> {
         Some(IndexMember { key: record.key(), root, expire_at_ms: record.expire_at_ms() })
     }
 
-    /// Whether the document `root` holds `key` under the index's program.
-    /// Every stored state fits its holders' evaluation (ADR-0227 D15, I-M),
-    /// so an evaluation that stops is a defect; it is taken to hold, and the
-    /// statement's residual still judges the document.
-    fn holds(&self, root: MatchValue<'_>, key: &[u8]) -> bool {
+    /// Whether the document `root` holds `key` under the index's program,
+    /// charged to `meter`.
+    fn holds(
+        &self,
+        root: MatchValue<'_>,
+        key: &[u8],
+        meter: &mut EntryMeter,
+    ) -> Result<bool, EvalError> {
         let limits = EvalLimits { max_matches: self.max_matches };
-        let mut meter = EntryMeter::with_limit(PATH_WALK_ENTRIES_MAX);
-        let Ok(evaluation) = eval(self.program, root, &limits, &mut meter) else {
-            debug_assert!(false, "a stored document's evaluation fits its holders");
-            return true;
-        };
+        let evaluation = eval(self.program, root, &limits, meter)?;
         let mut buf = IndexKeyBuf::new();
-        evaluation.values().iter().any(|&value| {
-            matches!(match_key(self.key_type, value, &mut buf, &mut meter), Ok(Ok(())))
-                && buf.as_bytes() == key
-        })
+        for &value in evaluation.values() {
+            if match_key(self.key_type, value, &mut buf, meter)?.is_ok() && buf.as_bytes() == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

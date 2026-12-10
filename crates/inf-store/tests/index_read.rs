@@ -94,12 +94,14 @@ fn entry(ks: &mut Keyspace, v: i64, pk: &[u8]) {
 /// Every entry of the tree, each resolved: `Ok` its members' keys, or the
 /// refusal the gate answered.
 fn read_all(ks: &mut Keyspace, now_ms: u64) -> Result<Vec<Vec<Vec<u8>>>, IndexReadRefusal> {
+    #[allow(clippy::disallowed_methods, reason = "test: one meter a read, as a command's")]
+    let mut meter = inf_doc::path::EntryMeter::with_limit(1 << 22);
     let read = ks.with_index(NS, BINDING, now_ms, |view| {
         let mut out = Vec::new();
         let mut cursor = OrderedCursor::from_start();
         while let Some((key, entry_ref)) = view.tree().cursor_next(&mut cursor) {
             let key = key.to_vec();
-            match view.resolve(&key, entry_ref) {
+            match view.resolve(&key, entry_ref, &mut meter).expect("fuel") {
                 Resolved::Members(members) => {
                     out.push(members.iter().map(|m| m.key().to_vec()).collect());
                 }

@@ -1006,10 +1006,7 @@ impl CellIndexes {
 
     /// The window's reply for `id` as it stands: the gate's own answer.
     pub(crate) fn read_refusal(&self, id: IndexId) -> Option<IdxMaintRefusal> {
-        match self.table.read_gate(id)? {
-            Ok(_) => None,
-            Err(refusal) => Some(refusal),
-        }
+        self.table.read_gate(id)?.err()
     }
 
     /// A read's alias walk of `id` passed `limit`: the store's
