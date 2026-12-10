@@ -925,6 +925,17 @@ fn index_lifecycle_lines(text: &mut String, ks: &Keyspace, idx: &inf_store::IdxC
     push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
     // Rebuilds a loss or a degrade asked of the node (ADR-0216 D6).
     push(text, &format!("idx_rebuild_requests:{}", idx.rebuild_requests));
+    // The cell's own rebuild programs (ADR-0216 D6): started, refused (the
+    // request asked again after the cell's delay), and overtaken (the
+    // request moved before the send).
+    push(text, &format!("idx_rebuild_attempts:{}", idx.rebuild_attempts));
+    push(text, &format!("idx_rebuild_request_refused:{}", idx.rebuild_request_refused));
+    push(text, &format!("idx_rebuild_request_overtaken:{}", idx.rebuild_request_overtaken));
+    // Two gauges, folds at INFO: requests stuck on a spent counter, and
+    // requests asked that the slot or the cell's delay holds back.
+    let (stuck, waiting) = ks.idx_rebuild_gauges();
+    push(text, &format!("idx_rebuild_requests_stuck:{stuck}"));
+    push(text, &format!("idx_rebuild_requests_waiting:{waiting}"));
     // Stop marks (ADR-0227 D21): copies a mark parked, copies it spared
     // (their bit set), and two gauges: this cell's marks standing, and
     // converged copies whose word waits for the log.

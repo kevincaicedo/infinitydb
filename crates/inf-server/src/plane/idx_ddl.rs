@@ -11,7 +11,8 @@ use inf_fabric::IdxLeg;
 use inf_store::ddl::{IndexDeclared, IndexRebuilt, IndexRefusal, IndexRetired};
 use inf_store::{
     IdxCreateReserved, IdxDropReserved, IdxRebuildReserved, IndexError, IndexId, IndexKeyType,
-    IndexPair, IndexRebuild, IndexSpec, IndexState, Keyspace, NsId,
+    IndexPair, IndexRebuild, IndexSpec, IndexState, Keyspace, NsId, RebuildRecheck, RebuildStart,
+    RebuildUnapplied,
 };
 use inf_wire::{Domain, Refusal};
 
@@ -271,7 +272,7 @@ pub(super) async fn create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let here = shared.store.borrow_mut().idx_create_validate(spec.clone()).map(IdxReserved::Create);
     if let Some(refused) = validate_fan(shared, units, proto, here, leg_of).await {
         release_fan(shared, units, proto).await;
-        return refused;
+        return refused.into_reply(shared, proto);
     }
     let requested = control.request_index_create(declaration, id, generation);
     let receipt = match await_answer(shared, &control, requested).await {
@@ -313,7 +314,7 @@ pub(super) async fn drop_index<O: PlaneObserver + 'static, F: SegmentFs + Clone 
     let here = shared.store.borrow_mut().idx_drop_validate(pair).map(IdxReserved::Drop);
     if let Some(refused) = validate_fan(shared, units, proto, here, leg_of).await {
         release_fan(shared, units, proto).await;
-        return refused;
+        return refused.into_reply(shared, proto);
     }
     let requested = control.request_index_retire(&ticket, pair);
     let receipt = match await_answer(shared, &control, requested).await {
@@ -329,8 +330,53 @@ pub(super) async fn drop_index<O: PlaneObserver + 'static, F: SegmentFs + Clone 
     simple_reply(shared, proto, "OK")
 }
 
-/// `INF.IDX REBUILD` (ADR-0216 D3's program, D4): a new generation, and
-/// every cell's tree truncated in place and queued for its walk.
+/// Who asked a `REBUILD` program (ADR-0216 D6): a client, by name, or this
+/// cell's own request, which its MAINTAIN started at a generation.
+#[derive(Copy, Clone)]
+pub(super) enum RebuildSource<'a> {
+    Client { name: &'a [u8], ns: NsId },
+    Cell(RebuildStart),
+}
+
+/// Whose refusal ended a program before its swap: this cell's validate leg,
+/// a peer's (its reply, as the leg carried it), or the writer's.
+pub(super) enum RefusedBy {
+    Here(IndexError),
+    Peer(OwnedReply),
+    Writer(IndexRefusal),
+}
+
+impl RefusedBy {
+    /// The client's reply: a peer's as it came, the others by their tables.
+    fn into_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        self,
+        shared: &Shared<O, F>,
+        proto: Protocol,
+    ) -> OwnedReply {
+        match self {
+            RefusedBy::Here(e) => error_reply(shared, proto, index_error_text(&e)),
+            RefusedBy::Peer(reply) => reply,
+            RefusedBy::Writer(refusal) => error_reply(shared, proto, writer_refusal_text(refusal)),
+        }
+    }
+}
+
+/// A `REBUILD` program's end, a type the entry matches: the client's
+/// renders it, the cell's writes its request by it (`idx_rebuild_end`).
+pub(super) enum RebuildEnd {
+    /// The delta applied on every cell: the apply cleared every request.
+    Applied,
+    /// Refused before the swap; every reservation released.
+    Refused(RefusedBy),
+    /// The node's generation counter is spent; nothing reserved.
+    Spent,
+    /// The cell's request moved, under the ticket or at the send; nothing
+    /// sent to the writer.
+    Overtaken,
+}
+
+/// `INF.IDX REBUILD` (ADR-0216 D3's program, D4), the client's entry: its
+/// name parsed, the program run, its end rendered.
 pub(super) async fn rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -345,34 +391,108 @@ pub(super) async fn rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     let Some(control) = shared.control.borrow().clone() else {
         return error_reply(shared, proto, ERR_NO_CONTROL);
     };
-    let ticket = ticket(shared, &control).await;
-    let Some(pair) = pair_of(&shared.store.borrow(), ns, &name) else {
-        return error_reply(shared, proto, ERR_UNKNOWN);
+    let source = RebuildSource::Client { name: &name, ns };
+    match rebuild_program(shared, units, proto, &control, source).await {
+        RebuildEnd::Applied => simple_reply(shared, proto, "OK"),
+        RebuildEnd::Refused(by) => by.into_reply(shared, proto),
+        RebuildEnd::Spent => {
+            error_reply(shared, proto, Refusal::IdentityExhausted(Domain::Index).render())
+        }
+        // A client's source has no recheck, so nothing overtakes it.
+        RebuildEnd::Overtaken => error_reply(shared, proto, ERR_INTERNAL),
+    }
+}
+
+/// The `idx-rebuild` task's future (ADR-0233 D2): the cell's own `REBUILD`
+/// program for the request step (2) started, with no client and no reply.
+/// Its end writes the request; a refusal also sets the cell's retry delay,
+/// whatever the request reads, since the refused attempt took the ticket.
+/// The task's unit returns when the future ends.
+pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: Rc<Shared<O, F>>,
+    units: GateUnits,
+    start: RebuildStart,
+) {
+    let control = shared.control.borrow().clone();
+    let end = match control {
+        Some(control) => {
+            let source = RebuildSource::Cell(start);
+            rebuild_program(&shared, &units, Protocol::Resp2, &control, source).await
+        }
+        // Step (2) starts no program without the control plane.
+        None => RebuildEnd::Overtaken,
     };
-    let generation = match ticket.reserve_index_generation() {
-        Ok(generation) => generation,
-        Err(refusal) => return error_reply(shared, proto, refusal.render()),
+    let unapplied = match end {
+        RebuildEnd::Applied => return,
+        RebuildEnd::Refused(by) => {
+            if let RefusedBy::Peer(reply) = by {
+                shared.recycle_reply_buf(reply.into_bytes());
+            }
+            let due = shared.now.get().0.saturating_add(crate::limits::IDX_REBUILD_RETRY.0);
+            shared.idx_rebuild_due.set(Nanos(due));
+            RebuildUnapplied::Refused
+        }
+        RebuildEnd::Spent => RebuildUnapplied::Spent,
+        RebuildEnd::Overtaken => RebuildUnapplied::Overtaken,
+    };
+    shared.store.borrow_mut().idx_rebuild_end(start, unapplied);
+}
+
+/// `REBUILD`'s one program over its source (ADR-0216 D3, D4, D6): a new
+/// generation, and every cell's tree truncated in place and queued for its
+/// walk. The client's reads its pair under the ticket; the cell's names its
+/// request's and rechecks that it still reads `InFlight` at that generation
+/// under the ticket and at the send, so one loss runs one rebuild.
+async fn rebuild_program<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    control: &Arc<ControlHandle>,
+    source: RebuildSource<'_>,
+) -> RebuildEnd {
+    let ticket = ticket(shared, control).await;
+    let pair = match source {
+        RebuildSource::Client { name, ns } => match pair_of(&shared.store.borrow(), ns, name) {
+            Some(pair) => pair,
+            None => return RebuildEnd::Refused(RefusedBy::Here(IndexError::Unknown)),
+        },
+        RebuildSource::Cell(start) => {
+            if !shared.store.borrow().idx_rebuild_recheck(start, RebuildRecheck::Ticket) {
+                return RebuildEnd::Overtaken;
+            }
+            IndexPair { id: start.id, generation: start.generation }
+        }
+    };
+    let Ok(generation) = ticket.reserve_index_generation() else {
+        return RebuildEnd::Spent;
     };
     let rebuild = IndexRebuild { id: pair.id, old: pair.generation, new: generation.generation() };
     let leg_of = IdxLeg::ValidateRebuild { id: pair.id.0, old: rebuild.old, new: rebuild.new };
     let here = shared.store.borrow_mut().idx_rebuild_validate(rebuild).map(IdxReserved::Rebuild);
     if let Some(refused) = validate_fan(shared, units, proto, here, leg_of).await {
         release_fan(shared, units, proto).await;
-        return refused;
+        return RebuildEnd::Refused(refused);
+    }
+    // A stop mark's park after the ticket drops the request: nothing is sent.
+    if let RebuildSource::Cell(start) = source
+        && !shared.store.borrow().idx_rebuild_recheck(start, RebuildRecheck::Send)
+    {
+        release_fan(shared, units, proto).await;
+        return RebuildEnd::Overtaken;
     }
     let requested = control.request_index_rebuild(pair, generation);
-    let receipt = match await_answer(shared, &control, requested).await {
+    let receipt = match await_answer(shared, control, requested).await {
         Ok(receipt) => receipt,
         Err(refusal) => {
             release_fan(shared, units, proto).await;
-            return error_reply(shared, proto, writer_refusal_text(refusal));
+            return RebuildEnd::Refused(RefusedBy::Writer(refusal));
         }
     };
     apply_here(shared, Receipt::Rebuilt(&receipt));
     let new = IndexPair { id: pair.id, generation: rebuild.new };
     apply_fan(shared, units, proto, new, receipt.fan_epoch()).await;
     drop(ticket);
-    simple_reply(shared, proto, "OK")
+    RebuildEnd::Applied
 }
 
 /// The validate leg on every cell, the origin's (`here`) first; the first
@@ -384,13 +504,13 @@ async fn validate_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     proto: Protocol,
     here: Result<IdxReserved, IndexError>,
     leg_of: IdxLeg<'_>,
-) -> Option<OwnedReply> {
-    let mut first = hold(shared, here).err().map(|text| error_reply(shared, proto, text));
+) -> Option<RefusedBy> {
+    let mut first = hold(shared, here).err().map(RefusedBy::Here);
     for cell in super::scatter::peer_cells(shared) {
         match leg(shared, units, proto, cell, leg_of).await {
             LegReply::Ok => {}
             LegReply::Refused(reply) | LegReply::Rows(reply) if first.is_none() => {
-                first = Some(reply);
+                first = Some(RefusedBy::Peer(reply));
             }
             LegReply::Refused(reply) | LegReply::Rows(reply) => {
                 shared.recycle_reply_buf(reply.into_bytes());
@@ -452,8 +572,8 @@ async fn apply_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 fn hold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     validated: Result<IdxReserved, IndexError>,
-) -> Result<(), &'static str> {
-    let reserved = validated.map_err(|e| index_error_text(&e))?;
+) -> Result<(), IndexError> {
+    let reserved = validated?;
     let prior = shared.idx_reserved.replace(Some(reserved));
     debug_assert!(prior.is_none(), "one index DDL program holds the ticket");
     Ok(())
@@ -563,18 +683,18 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
                     let (id, ns, state) = (IndexId(id), NsId(ns), IndexState::Declared);
                     let spec = IndexSpec { id, generation, ns, name, program, key_type, state };
                     let checked = shared.store.borrow_mut().idx_create_validate(spec);
-                    hold(shared, checked.map(IdxReserved::Create))
+                    leg_text(hold(shared, checked.map(IdxReserved::Create)))
                 }),
             ),
             IdxLeg::ValidateDrop { id, generation } => {
                 let pair = IndexPair { id: IndexId(id), generation };
                 let checked = shared.store.borrow_mut().idx_drop_validate(pair);
-                refused(&mut w, hold(shared, checked.map(IdxReserved::Drop)))
+                refused(&mut w, leg_text(hold(shared, checked.map(IdxReserved::Drop))))
             }
             IdxLeg::ValidateRebuild { id, old, new } => {
                 let rebuild = IndexRebuild { id: IndexId(id), old, new };
                 let checked = shared.store.borrow_mut().idx_rebuild_validate(rebuild);
-                refused(&mut w, hold(shared, checked.map(IdxReserved::Rebuild)))
+                refused(&mut w, leg_text(hold(shared, checked.map(IdxReserved::Rebuild))))
             }
             IdxLeg::Apply { id, generation, epoch } => {
                 apply_leg(shared, IndexPair { id: IndexId(id), generation }, epoch);
@@ -597,6 +717,11 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         reply.clear();
         staged.push((from, token, StagedReply::Ok));
     }
+}
+
+/// A peer's validate leg's refusal, as its reply's text.
+fn leg_text(held: Result<(), IndexError>) -> Result<(), &'static str> {
+    held.map_err(|e| index_error_text(&e))
 }
 
 /// A validate leg's end on a peer: its refusal written, or nothing.

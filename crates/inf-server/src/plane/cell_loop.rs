@@ -1326,6 +1326,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 // Step (1): the board's stop marks, before the restarts and
                 // the pick (ADR-0227 D21 rule 1).
                 self.read_stop_marks(&mut store);
+                // Step (2): its spawn borrows the store, and the program's
+                // first poll too, so this borrow ends first.
+                drop(store);
+                self.start_idx_rebuild(cx);
+                let mut store = self.shared.store.borrow_mut();
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {
                     let slice = inf_store::BackfillBudget {
@@ -1384,6 +1389,26 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 }
             }
         }
+    }
+
+    /// Step (2) of the tick (ADR-0216 D6; ADR-0233 D2): where the cell
+    /// serves, has the control plane, and its retry delay is over (`now` at
+    /// or past it), and some request is asked, the next one's program starts
+    /// in the cell's one `idx-rebuild` slot. A cell past `Serving` starts
+    /// none: its requests go with the process (ADR-0231 D2's `Quiet` reads
+    /// connection slots, so a stop waits for no program).
+    #[cfg(feature = "doc")]
+    fn start_idx_rebuild(&self, cx: &mut LoopCx<'_>) {
+        if self.stop_phase() != StopPhase::Serving || cx.now < self.shared.idx_rebuild_due.get() {
+            return;
+        }
+        if self.shared.control.borrow().is_none() {
+            return;
+        }
+        if !self.shared.store.borrow().idx_rebuild_any_asked() {
+            return;
+        }
+        tasks::spawn_idx_rebuild(cx.executor, &self.shared);
     }
 
     /// The cell's durable log as this tick reads it: the last staged seq and

@@ -705,6 +705,16 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// ticket reserved, until its apply or release leg (ADR-0216 D3):
     /// one program holds the ticket, so one slot.
     idx_reserved: RefCell<Option<idx_ddl::IdxReserved>>,
+    /// The cell's retry delay for its own rebuild programs (ADR-0216 D6):
+    /// before this instant of the loop's injected clock step (2) starts
+    /// none, whichever request is next. A refused end alone writes it; 0 at
+    /// the start, so a cell never refused waits for nothing. Volatile, as
+    /// the requests are.
+    idx_rebuild_due: Cell<Nanos>,
+    /// The index id step (2) last started a program for: the next is the
+    /// first asked after it, wrapping.
+    #[cfg(feature = "doc")]
+    idx_rebuild_after: Cell<Option<inf_store::IndexId>>,
     /// The `inf_canary_ddl_fan_once` plant's marks read already.
     #[cfg(inf_canary_ddl_fan_once)]
     idx_marks_seen: Cell<Vec<(usize, u64)>>,
@@ -1369,6 +1379,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 control: RefCell::new(None),
                 ddl_waiters,
                 idx_reserved: RefCell::new(None),
+                idx_rebuild_due: Cell::new(Nanos(0)),
+                #[cfg(feature = "doc")]
+                idx_rebuild_after: Cell::new(None),
                 #[cfg(inf_canary_ddl_fan_once)]
                 idx_marks_seen: Cell::new(Vec::new()),
                 ckpt_waiters,

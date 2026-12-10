@@ -426,6 +426,71 @@ impl Keyspace {
         self.existing_store(ns).and_then(|s| s.idx.rebuild_request(id))
     }
 
+    /// Whether any request on this cell is asked: step (2)'s read, one
+    /// mask load a store (ADR-0216 D6), nothing more where none is.
+    #[must_use]
+    pub fn idx_rebuild_any_asked(&self) -> bool {
+        self.all_stores().any(|store| store.idx.rebuild_any_asked())
+    }
+
+    /// Step (2) (ADR-0216 D6), its slot's permit and unit granted: the first
+    /// asked request in ascending index id after `after`, wrapping, moves
+    /// `InFlight` and is counted an attempt. `None` where none is asked.
+    pub fn idx_rebuild_begin(&mut self, after: Option<IndexId>) -> Option<crate::RebuildStart> {
+        let mut pick: Option<(IndexId, bool, NsId)> = None;
+        for spec in self.indexes.iter() {
+            let Some(store) = self.existing_store(spec.ns) else { continue };
+            if store.idx.rebuild_request(spec.id) != Some(crate::RebuildRequest::Asked) {
+                continue;
+            }
+            // Ids past `after` first, then the wrapped ones, each ascending.
+            let wrapped = after.is_some_and(|after| spec.id <= after);
+            let better = pick.is_none_or(|(id, w, _)| (wrapped, spec.id) < (w, id));
+            if better {
+                pick = Some((spec.id, wrapped, spec.ns));
+            }
+        }
+        let (id, _, ns) = pick?;
+        let generation = self.existing_store_mut(ns)?.idx.rebuild_begin(id)?;
+        Some(crate::RebuildStart { ns, id, generation })
+    }
+
+    /// The cell's own program's recheck, under the ticket and at the send
+    /// (ADR-0216 D6): its request still reads `InFlight` at its generation.
+    #[must_use]
+    pub fn idx_rebuild_recheck(&self, start: crate::RebuildStart, at: crate::RebuildRecheck) -> bool {
+        // The plants: the program skips the recheck under the ticket, or at
+        // the send, so a moved request runs a second rebuild.
+        let skipped = match at {
+            crate::RebuildRecheck::Ticket => cfg!(inf_canary_ddl_request_skips_recheck),
+            crate::RebuildRecheck::Send => cfg!(inf_canary_ddl_send_skips_recheck),
+        };
+        skipped
+            || self
+                .existing_store(start.ns)
+                .is_some_and(|store| store.idx.rebuild_in_flight(start.id, start.generation))
+    }
+
+    /// The cell's own program's end that writes its request (ADR-0216 D6):
+    /// `Refused` asks again, `Spent` sticks, each only where the request
+    /// reads `InFlight` at the started generation; otherwise it is counted
+    /// overtaken. An `Applied` end writes nothing: the apply cleared it.
+    pub fn idx_rebuild_end(&mut self, start: crate::RebuildStart, end: crate::RebuildUnapplied) {
+        if let Some(store) = self.existing_store_mut(start.ns) {
+            store.idx.rebuild_end(start.id, start.generation, end);
+        }
+    }
+
+    /// The requests stuck and those asked on this cell, a fold at `INFO`
+    /// (`idx_rebuild_requests_stuck`, `idx_rebuild_requests_waiting`).
+    #[must_use]
+    pub fn idx_rebuild_gauges(&self) -> (u64, u64) {
+        self.all_stores().fold((0, 0), |(stuck, waiting), store| {
+            let (s, w) = store.idx.rebuild_gauges();
+            (stuck + s, waiting + w)
+        })
+    }
+
     /// `(ns, id)`'s state on this cell (ADR-0223 table 2): the read `LIST`
     /// renders. `None` until the store materializes or when undeclared.
     #[cfg(feature = "doc")]

@@ -1542,6 +1542,9 @@ ordered_rows=(
   # ADR-0216 D6: a REBUILD's apply clears the request with the veto. Planted, it keeps
   # both, and the request stands at the new generation, never walked.
   "inf_canary_ddl_apply_keeps_asked_with_veto crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
+  # ADR-0216 D5, D6: an asked or in-flight rebuild returns by itself, the cell's own program
+  # running it: CapacityBusy. Planted, it answers the limit, as before the program was built.
+  "inf_canary_ddl_asked_answers_limit crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks an asked rebuild runs by itself"
   # ADR-0216 D8: a boot walks every copy again from zero. Planted, a copy whose record META
   # read Ready is committed as loaded with no sidecar, empty and unwalked: a cut life's tree
   # is not its documents once Ready.
@@ -1606,6 +1609,9 @@ ordered_rows=(
   # ADR-0227 D21 rule 2: a copy that has read Ready stops alone and marks
   # nothing. Planted, the reporter ignores its bit.
   "inf_canary_ddl_reporter_ignores_bit crate-test inf-store test:index_maint_meter a_copy_that_read_ready_stops_alone_and_marks_nothing a copy that has read Ready marks nothing"
+  # ADR-0216 D6: the cell's own program rechecks its request under the ticket, so a request a
+  # client's REBUILD moved runs no second rebuild. Planted, the recheck is skipped.
+  "inf_canary_ddl_request_skips_recheck crate-test inf-store test:index_prospect a_moved_request_fails_the_programs_rechecks the ticket's recheck sees the request moved"
   # ADR-0227 D14: a restart owed is a rebuild that walks by itself, so its window
   # answers `CapacityBusy`. Planted, it answers the stopped window.
   "inf_canary_ddl_restart_answers_limit crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it its restart will walk"
@@ -1619,11 +1625,19 @@ ordered_rows=(
   "inf_canary_ddl_restart_never_starts crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a walk begun after the loss ended and reopened it"
   # The same at the wire: a first walk's loss through the plane's bracket.
   "inf_canary_ddl_restart_never_starts m45-backfill first-backfill-reopen:"
+  # ADR-0216 D6: the same recheck at the send, after the validate fan. Planted, it is skipped.
+  "inf_canary_ddl_send_skips_recheck crate-test inf-store test:index_prospect a_moved_request_fails_the_programs_rechecks the send's recheck sees the request moved"
   # ADR-0216 D6: the serving gate reads the veto. Planted, a parked tree is served.
   "inf_canary_ddl_serve_ignores_veto crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a read is refused"
+  # ADR-0216 D6: a spent generation counter sticks the request; no attempt follows. Planted,
+  # the end asks again, so attempts follow a refusal no retry clears.
+  "inf_canary_ddl_spent_counter_retries crate-test inf-store test:index_prospect a_cells_own_request_runs_in_flight_and_ends_by_its_program a spent counter asks nothing more"
   # ADR-0227 D21 rules 1-2 (its falsifier 14's control): a copy that stops on its own, its bit
   # clear, marks its generation, and every such copy elsewhere parks. Planted, no mark.
   "inf_canary_ddl_stop_reports_nothing crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready every copy that never read Ready is parked by the mark"
+  # ADR-0216 D5, D6: a stuck request answers LimitReached, as no retry clears it. Planted, it
+  # answers CapacityBusy, as if it returned by itself.
+  "inf_canary_ddl_stuck_answers_busy crate-test inf-store test:index_prospect a_cells_own_request_runs_in_flight_and_ends_by_its_program a stuck request answers the limit"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"
@@ -1744,10 +1758,10 @@ ordered_rows=(
   "inf_canary_gate_frees_on_drop m0-capacity gate-stale --close-leg orphan"
   # The fabric gate's holders are resident from its build (ADR-0177 D8 with A1), billed by the
   # idle row. Planted, the gate is built over 2 H: the idle node's resident memory a cell rises
-  # by H x s_h, 83,075 x 48 B at 4 cells, over the idle-resident tool's 256 KiB control a cell.
+  # by H x s_h, 83,076 x 48 B at 4 cells, over the idle-resident tool's 256 KiB control a cell.
   # The bytes are that product at the stride the plane's layout test prints; a stride that
   # moves moves them with it.
-  "inf_canary_gate_holders_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 3987600 --control-bytes-cell 262144 --plant-row fabric-gate-holders"
+  "inf_canary_gate_holders_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 3987648 --control-bytes-cell 262144 --plant-row fabric-gate-holders"
   # A fabric reserve takes one of its task's units, so a fan wider than 32 legs runs in windows
   # and the share's fans stay within the gate's holders (ADR-0177 D4). Planted, it grants
   # without a unit: each fan holds a holder a leg until its last is sent, and the gate fills.
@@ -2712,10 +2726,10 @@ ordered_rows=(
   # from the pool's build (ADR-0177 D5, D8 with A1), inside the gate row's per-cell remainder.
   # Planted, the pool and its array are built over (1 + k) T, k the fewest counts of T whose
   # node and entry bytes pass ten times the idle-resident tool's 256 KiB control a cell: the
-  # idle node's resident memory a cell rises by k x T x (s_node + s_entry), 12 x 2,825 x
+  # idle node's resident memory a cell rises by k x T x (s_node + s_entry), 12 x 2,826 x
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
-  "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712000 --control-bytes-cell 262144 --plant-row wait-nodes"
+  "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712960 --control-bytes-cell 262144 --plant-row wait-nodes"
   # A walk counts the holders alone (ADR-0223 D15). Planted, a queued or parked neighbour
   # that holds nothing is counted too, and the index that fits parks at the hopeless one.
   "inf_canary_walk_counts_neighbours crate-test inf-store test:index_maint_meter the_hopeless_index_parks_alone the build that fits parks at its neighbour's count"

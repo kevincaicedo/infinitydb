@@ -69,7 +69,9 @@ const WRITE_SET_LINEAR_MAX: usize = 64;
 mod bracket;
 #[cfg(feature = "doc")]
 pub use bracket::IndexBracket;
-pub use bracket::{IdxMaintRefusal, MaintMode, RebuildRequest};
+pub use bracket::{
+    IdxMaintRefusal, MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+};
 
 /// Maintenance counters (ADR-0227 D8; skip vocabulary ADR-0074 D6).
 /// Population: **cell** — one index on one store, or the store itself
@@ -167,6 +169,14 @@ pub struct IdxCounters {
     /// Rebuilds asked of the node: a loss on a `Ready` replica, a degrade of
     /// a converged tree (ADR-0216 D6).
     pub rebuild_requests: u64,
+    /// The cell's own rebuild programs started (ADR-0216 D6).
+    pub rebuild_attempts: u64,
+    /// Those a validate leg or the writer refused: the request asked again
+    /// after its cell's retry delay.
+    pub rebuild_request_refused: u64,
+    /// Those that found their request moved, under the ticket or at the
+    /// send, and ended with nothing sent.
+    pub rebuild_request_overtaken: u64,
     /// Copies a stop mark of their generation parked (ADR-0227 D21 rule 1).
     pub stop_parked: u64,
     /// Copies a mark of their generation found with their bit set, and left
@@ -210,6 +220,9 @@ impl IdxCounters {
         self.meter_removal_degraded += other.meter_removal_degraded;
         self.cell_restarts += other.cell_restarts;
         self.rebuild_requests += other.rebuild_requests;
+        self.rebuild_attempts += other.rebuild_attempts;
+        self.rebuild_request_refused += other.rebuild_request_refused;
+        self.rebuild_request_overtaken += other.rebuild_request_overtaken;
         self.stop_parked += other.stop_parked;
         self.stop_spared += other.stop_spared;
     }

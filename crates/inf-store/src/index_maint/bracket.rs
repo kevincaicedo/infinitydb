@@ -26,12 +26,14 @@ pub enum IdxMaintRefusal {
     /// time (ADR-0139 A1.1). A defect of the plane, never of the input.
     NoBracket,
     /// The bracket meets an index a lost bracket closed, and that index's
-    /// rebuild walks by itself: retrying succeeds once the walk ends on this
-    /// cell (ADR-0139 A1.4's fifth row).
+    /// rebuild runs by itself: its walk, its restart owed, or its rebuild
+    /// asked or in flight, which the cell's own program runs. Retrying
+    /// succeeds once the walk ends on this cell (ADR-0139 A1.4's fifth row).
     RebuildWindowWalking,
-    /// The same, where the rebuild cannot walk by itself: its walk is parked,
-    /// or its rebuild is asked with no program yet to run it. Retrying cannot
-    /// succeed until a rebuild runs (A1.4's sixth row).
+    /// The same, where the rebuild cannot run by itself: its walk is parked
+    /// by a degrade or a mark, or its rebuild is stuck on a spent generation
+    /// counter. Retrying cannot succeed until an operator's `REBUILD` or
+    /// `DROP` (A1.4's sixth row).
     RebuildWindowStopped,
 }
 
@@ -47,12 +49,57 @@ pub enum RebuildRequest {
     Owed,
     /// The replica read `Ready` at the loss, or a degrade vetoed the
     /// converged tree (ADR-0216 D6): the node-wide `Rebuild` delta (a new
-    /// generation) is asked for, every cell re-walking.
+    /// generation) is asked for, every cell re-walking. No program runs it
+    /// yet: the cell's MAINTAIN starts one when its slot is free and its
+    /// retry delay over.
     Asked,
+    /// The cell's own program runs this request, under the `idx-rebuild`
+    /// task's one slot: written only with that slot's permit granted, and
+    /// left by the program's end or by what clears every request.
+    InFlight,
+    /// The program found the node's generation counter spent: no retry
+    /// clears it, so no program follows until an operator's `DROP`.
+    Stuck,
     /// The loss parked this cell's walk of an index whose replica is not
     /// `Ready`: the cell's next tick requeues it at its generation, its walk
     /// waiting for its turn (ADR-0216 D5; ADR-0227 D21 rules 8, 9).
     Restart,
+}
+
+/// The request a cell's MAINTAIN started its own program for: owned
+/// identities, which the program holds across its suspensions and rechecks
+/// the request by (ADR-0216 D6).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RebuildStart {
+    /// The index's namespace.
+    pub ns: crate::NsId,
+    /// The index.
+    pub id: crate::IndexId,
+    /// The generation the program was started for.
+    pub generation: u64,
+}
+
+/// A cell's own program's end that writes its request: an apply clears the
+/// request itself, and an overtaken program writes nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RebuildUnapplied {
+    /// A validate leg or the writer refused: the request is asked again.
+    Refused,
+    /// The node's generation counter is spent: the request is stuck.
+    Spent,
+    /// The request moved before the delta was sent: nothing to write.
+    Overtaken,
+}
+
+/// Where the cell's own program rechecks its request (ADR-0216 D6): under
+/// the node's DDL ticket, before it reserves a generation, and at the send,
+/// after its validate fan answered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RebuildRecheck {
+    /// The ticket is taken.
+    Ticket,
+    /// The validate fan answered; the delta is not sent yet.
+    Send,
 }
 
 /// Assertion strictness for one maintenance pass (ADR-0072 D5: op

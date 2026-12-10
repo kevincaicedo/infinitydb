@@ -32,8 +32,8 @@ use inf_store::{
     ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
     IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
     JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor,
-    OrderedMapMemory, PathMutation, PkRef, RebuildRequest, SetExpire, SetOptions, StoreConfig,
-    WallAnchor, WriteClass, index_key_encode,
+    OrderedMapMemory, PathMutation, PkRef, RebuildRecheck, RebuildRequest, RebuildUnapplied,
+    SetExpire, SetOptions, StoreConfig, WallAnchor, WriteClass, index_key_encode,
 };
 
 const DB0: NsId = NsId(0);
@@ -284,8 +284,9 @@ fn a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted() {
 /// A bracket whose token is lost after its body wrote, on a store with two
 /// `Ready` indexes, its prune leaving `$.w` out (ADR-0227 D13's lost path):
 /// the guard's exit closes `$.v`, before any other begin, and asks for the
-/// node-wide rebuild. A bracket that meets `$.v` answers the stopped window
-/// before the rebuild's apply and the walking one while its walk runs; a path
+/// node-wide rebuild. A bracket that meets `$.v` answers the window as one
+/// whose rebuild runs by itself, asked before the apply (the cell's own
+/// program runs it) and walking after; a path
 /// write to `$.w` is admitted throughout. The walk's end reopens `$.v`, its
 /// tree equal to the model. Nothing degrades (I10): `degraded_trips` reads 0.
 /// The reds: an exit that leaves the loss to the next begin; a rebuild that
@@ -311,8 +312,9 @@ fn a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks() {
     assert_eq!(ks.idx_rebuild_request(DB0, IDX_W), Some(RebuildRequest::None));
     assert_eq!(ks.idx_degraded(DB0, IDX_W), Some(false), "the pruned index serves");
     let before = (tree(&ks, DB0, IDX_V), tree(&ks, DB0, IDX_W));
-    let stopped = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
-    assert_eq!(stopped, Err(IdxMaintRefusal::RebuildWindowStopped), "no rebuild walks yet");
+    let asked = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
+    let busy = Err(IdxMaintRefusal::RebuildWindowWalking);
+    assert_eq!(asked, busy, "an asked rebuild runs by itself: the cell's program");
     assert!(ks.db_mut(0).get(b"j", T0).is_none(), "the refused write ran no body");
     assert_eq!((tree(&ks, DB0, IDX_V), tree(&ks, DB0, IDX_W)), before, "nothing changed");
     let kept_off = attempt(&mut ks, DB0, b"k", Some(&w_path), r#"{"v":2,"w":3}"#);
@@ -338,6 +340,91 @@ fn a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks() {
     assert_eq!(total.degraded_trips, 0, "no live command degraded an index");
 }
 
+/// A loss on a `Ready` replica, on both of a store's indexes: the guard's
+/// exit asks both rebuilds. Answers the keyspace.
+fn two_asked() -> Keyspace {
+    let mut ks = fixture();
+    put(&mut ks, DB0, b"k", r#"{"v":1,"w":1}"#);
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let lost = ks.idx_bracket_begin(DB0, &[b"k"], None).expect("the pre-half admits");
+    set_doc(&mut ks, DB0, b"k", r#"{"v":2,"w":2}"#);
+    std::mem::forget(lost);
+    ks.idx_bracket_exit(DB0);
+    for id in [IDX_V, IDX_W] {
+        let asked = ks.idx_rebuild_request(DB0, id);
+        assert_eq!(asked, Some(RebuildRequest::Asked), "VACUOUS: {id:?} asked");
+    }
+    ks
+}
+
+/// The cell's own program's request (ADR-0216 D6): step (2) moves the first
+/// asked request `InFlight`, counted an attempt, and the rotation goes on
+/// past it; a refused end asks again, and the next start is the other
+/// index; a spent counter sticks it, answering the limit, and no attempt
+/// follows; a `REBUILD`'s apply clears a stuck request. The reds: a spent
+/// counter that asks again (attempts follow it); a stuck request answering
+/// `CapacityBusy` as if it returned by itself; an in-flight one the limit.
+#[test]
+fn a_cells_own_request_runs_in_flight_and_ends_by_its_program() {
+    let mut ks = two_asked();
+    assert!(ks.idx_rebuild_any_asked(), "step (2) reads an asked request");
+    assert_eq!(ks.idx_rebuild_gauges(), (0, 2), "two waiting");
+    let first = ks.idx_rebuild_begin(None).expect("an asked request starts");
+    assert_eq!((first.ns, first.id), (DB0, IDX_V), "the lowest id first");
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::InFlight));
+    let busy = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
+    let walking = Err(IdxMaintRefusal::RebuildWindowWalking);
+    assert_eq!(busy, walking, "an in-flight rebuild runs by itself");
+    assert!(ks.idx_rebuild_recheck(first, RebuildRecheck::Ticket), "it stands at its ticket");
+    ks.idx_rebuild_end(first, RebuildUnapplied::Refused);
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::Asked), "asked again");
+    let second = ks.idx_rebuild_begin(Some(first.id)).expect("the rotation goes on");
+    assert_eq!(second.id, IDX_W, "past the refused request");
+    ks.idx_rebuild_end(second, RebuildUnapplied::Spent);
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_W), Some(RebuildRequest::Stuck));
+    let third = ks.idx_rebuild_begin(Some(second.id)).expect("the rotation wraps");
+    assert_eq!(third.id, IDX_V, "wrapped to the asked one");
+    ks.idx_rebuild_end(third, RebuildUnapplied::Spent);
+    assert_eq!(ks.idx_rebuild_gauges(), (2, 0), "two stuck, none waiting");
+    assert!(!ks.idx_rebuild_any_asked(), "a spent counter asks nothing more");
+    assert_eq!(ks.idx_rebuild_begin(Some(third.id)), None, "a spent counter asks nothing more");
+    let stuck = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
+    let limit = Err(IdxMaintRefusal::RebuildWindowStopped);
+    assert_eq!(stuck, limit, "a stuck request answers the limit");
+    let total = ks.idx_counters_total();
+    let counts = (total.rebuild_attempts, total.rebuild_request_refused);
+    assert_eq!(counts, (3, 1), "three started, one refused");
+    assert_eq!(total.rebuild_request_overtaken, 0);
+    ks.idx_rebuild(IDX_V, 10).expect("an operator's REBUILD applies");
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::None), "it clears Stuck");
+}
+
+/// A request that moved while its program ran (ADR-0216 D6; the model's
+/// `request_overtaken`): a `REBUILD`'s apply clears it after step (2)
+/// started the program, so the recheck under the ticket and the one at the
+/// send both fail, and the end counts it overtaken and writes nothing; a
+/// stale refusal writes nothing either. The reds: a program that skips the
+/// recheck under the ticket, or at the send, would run a second rebuild.
+#[test]
+fn a_moved_request_fails_the_programs_rechecks() {
+    let mut ks = two_asked();
+    let start = ks.idx_rebuild_begin(None).expect("an asked request starts");
+    ks.idx_rebuild(IDX_V, 10).expect("a client's REBUILD overtakes it");
+    let moved = ks.idx_rebuild_request(DB0, IDX_V);
+    assert_eq!(moved, Some(RebuildRequest::None), "VACUOUS: the apply cleared it");
+    let ticket = ks.idx_rebuild_recheck(start, RebuildRecheck::Ticket);
+    assert!(!ticket, "the ticket's recheck sees the request moved");
+    let send = ks.idx_rebuild_recheck(start, RebuildRecheck::Send);
+    assert!(!send, "the send's recheck sees the request moved");
+    ks.idx_rebuild_end(start, RebuildUnapplied::Overtaken);
+    ks.idx_rebuild_end(start, RebuildUnapplied::Refused);
+    let after = ks.idx_rebuild_request(DB0, IDX_V);
+    assert_eq!(after, Some(RebuildRequest::None), "a stale end writes nothing");
+    let total = ks.idx_counters_total();
+    assert_eq!(total.rebuild_request_overtaken, 2, "both ends counted overtaken");
+    assert_eq!(total.rebuild_request_refused, 0, "a stale refusal is no refusal");
+}
+
 /// The backstop for an exit that did not look: a begin that finds its store's
 /// mark still set loses that bracket first, closing its indexes, and is then
 /// refused by the window it just opened; the span's exit asks the rebuilds.
@@ -350,6 +437,7 @@ fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
     set_doc(&mut ks, DB0, b"k", r#"{"v":2,"w":2}"#);
     std::mem::forget(lost);
     let refused = ks.idx_bracket_begin(DB0, &[b"j"], None);
+    // Inside the span the request is owed, which the exit settles: stopped.
     assert_eq!(refused.err(), Some(IdxMaintRefusal::RebuildWindowStopped), "the window refuses");
     assert_eq!(ks.idx_counters_total().bracket_lost, 1, "the begin found the mark");
     assert_eq!((closed(&ks, IDX_V), closed(&ks, IDX_W)), (1, 1));
