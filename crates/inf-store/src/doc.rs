@@ -27,6 +27,7 @@
 #[cfg(feature = "doc")]
 use crate::store::StoreMut;
 use crate::store::Unheld;
+#[cfg(feature = "doc")]
 use crate::store::retained;
 #[cfg(feature = "doc")]
 use crate::store::{Answer, ArenaKind, HeldArena, VersionKey};

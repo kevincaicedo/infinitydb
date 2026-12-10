@@ -127,7 +127,9 @@ impl<O: PlaneObserver> Observed<O> {
         self.observer.borrow_mut().on_execute(cell, origin, scope, argv, reply, now);
     }
 
-    /// `on_stream`, the step's batch drained first.
+    /// `on_stream`, the step's batch drained first: a stream is a document
+    /// read's, so the method is the `doc` feature's.
+    #[cfg(feature = "doc")]
     #[inline]
     pub(crate) fn stream(
         &self,
