@@ -534,8 +534,8 @@ mod tests {
         // the S streams a cap ends in one open; the bill's comment names their sum.
         let answers = super::super::stream_producer::ProducerOut::for_drain().bytes() as u64;
         let (pumps, grants) = super::super::stream_consumer::StreamWakes::for_drain().room();
-        let wakes = pumps * size_of::<inf_runtime::TaskId>()
-            + grants * size_of::<inf_foundation::CellId>();
+        let wakes =
+            pumps * size_of::<inf_runtime::TaskId>() + grants * size_of::<inf_foundation::CellId>();
         let capped = u64::from(streams.streams_max) * size_of::<inf_fabric::StreamId>() as u64;
         let rooms = answers + wakes as u64 + capped;
         println!(
