@@ -87,7 +87,8 @@ pub use index_maint::IndexBracket;
 pub use index_maint::{AttachState, ParkedBy, StopCause, WalkToken};
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
-    MaintMode, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
+    MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+    SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
 #[cfg(feature = "doc")]
 pub use index_maint::{MaintLimits, PathMutation, WriteClass};
@@ -96,13 +97,15 @@ pub use index_registry::validate_index_program;
 pub use index_registry::{
     FIRST_INDEX_GENERATION, FIRST_INDEX_ID, INDEX_PROGRAM_MAX, INDEXES_PER_NODE_MAX,
     IndexBindError, IndexError, IndexId, IndexMemory, IndexRegistry, IndexSpec, IndexState,
-    IndexTree, SidecarBootDecision, SidecarRebuildReason,
+    IndexTree, ReplicaState, SidecarBootDecision, SidecarRebuildReason, valid_index_name,
 };
 #[cfg(feature = "doc")]
 pub use index_sidecar::SidecarLoader;
 pub use index_sidecar::{SidecarBootInfo, SidecarBootRow};
 #[cfg(all(feature = "doc", any(test, feature = "test-support")))]
 pub use index_trim::AttachedTree;
+#[cfg(feature = "doc")]
+pub use index_trim::RECLAIM_QUEUE_RESIDENT_BYTES;
 pub use inf_alloc::ArenaConfig;
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;
@@ -110,12 +113,15 @@ pub use inf_foundation::{KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
-    ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, IdxBacking, Keyspace,
-    KeyspaceSeed, PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest,
-    TIERED_VA_LIMIT_DEFAULT, TieredCreateError, TieredUsage, TrimAllowance, drive_record,
+    ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, IdxBacking, IdxCreateReserved,
+    IdxDropReserved, IdxLog, IdxRebuildReserved, Keyspace, KeyspaceSeed, PressureConfig,
+    ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError,
+    TieredUsage, TrimAllowance, drive_record,
 };
 pub use live_set::{FileLiveSet, LiveSet};
-pub use ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, valid_ns_name};
+pub use ns::{
+    FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
+};
 pub use ordered::{
     AppendError, Fixed8, Keep, KeyScheme, Need, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
     OrderedMapBacking, OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,

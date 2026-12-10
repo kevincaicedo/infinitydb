@@ -91,7 +91,7 @@ impl IndexDeclaration {
         key_type: IndexKeyType,
     ) -> Result<IndexDeclaration, crate::index_registry::IndexError> {
         use crate::index_registry::{IndexError, validate_index_program};
-        if !crate::ns::valid_ns_name(&name) {
+        if !crate::index_registry::valid_index_name(&name) {
             return Err(IndexError::InvalidName);
         }
         validate_index_program(&program).map_err(IndexError::InvalidProgram)?;

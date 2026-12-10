@@ -393,7 +393,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         None
     };
     #[cfg(feature = "doc")]
-    let begun = match bracket.map(|path| shared.begin_bracket(ns, &keys, path.as_ref())) {
+    let begun = match bracket.map(|path| shared.begin_local_ns_bracket(ns, &keys, path.as_ref())) {
         Some(Err(refusal)) => {
             pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal.render())));
             return true;
@@ -786,7 +786,11 @@ const DDL_ID_NOT_NEXT: &str = "ERR internal: the namespace id is not the catalog
 
 /// Parks until the writer answers `requested` through its own slot
 /// (ADR-0189 D2): the word's edge wakes the DDL waitlist.
-async fn await_answer<R: Receipt, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+pub(super) async fn await_answer<
+    R: Receipt,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
     shared: &Rc<Shared<O, F>>,
     control: &ControlHandle,
     mut requested: Requested<R>,
@@ -1612,6 +1616,18 @@ pub(super) async fn send_fan_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + 
     let waiter = send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, stage).await?;
     legs.push(waiter);
     Ok(())
+}
+
+/// Sends one leg of an index DDL program to `to` (ADR-0216 D3)
+/// through the one send, and hands back its reply's wait.
+pub(super) async fn send_idx_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    to: CellId,
+    leg: inf_fabric::IdxLeg<'_>,
+) -> Sent<'u> {
+    let mut op = PointOp::idx_leg(FabricToken(0), leg);
+    send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, Staging::Point(&mut op)).await
 }
 
 /// `Apply`'s `cmd` byte: `{db:4 | proto:4}` (ADR-0009) — SELECT travels

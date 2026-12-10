@@ -12,11 +12,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::index_alias::AliasView;
-#[cfg(any(test, feature = "test-support"))]
 use crate::index_key::IndexKeyType;
-use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexTree};
-use crate::instance::InstanceStamp;
-use crate::limits::POOL_SPARE_CHUNKS_KEEP;
+use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexMemory, IndexTree};
+use crate::instance::{InstanceIssuer, InstanceStamp};
+use crate::limits::{IDX_RECLAIM_QUEUE_MAX, POOL_SPARE_CHUNKS_KEEP};
 use crate::ordered::{AppendError, Keep, OrderedMapError, PkRef};
 
 const _: () = assert!(INDEXES_PER_NODE_MAX <= u64::BITS as usize, "a mask bit an attach ordinal");
@@ -57,6 +56,12 @@ impl CellTrees {
 
     /// Chunks freed in the step that dropped their tree, and not a budget at
     /// a time.
+    /// Chunks a retired tree still held when it left the reclaim queue.
+    pub(crate) fn note_unsliced(&self, chunks: u64) {
+        let counts = &self.0;
+        counts.unsliced_drops.set(counts.unsliced_drops.get() + chunks);
+    }
+
     pub(crate) fn unsliced_drops(&self) -> u64 {
         self.0.unsliced_drops.get()
     }
@@ -211,6 +216,19 @@ impl MarkedTree {
         self.refresh();
     }
 
+    /// A `DROP`'s detach: the tree leaves its attach entry, emptied in
+    /// place, for a reclaim slot. An empty tree that owns nothing takes its
+    /// place for the entry's drop, so nothing is counted as dropped whole;
+    /// the shortfalls the tree counted are kept.
+    pub(crate) fn detach(mut self, issuer: &mut InstanceIssuer) -> IndexTree {
+        let counts = &self.store.cell.0;
+        counts.reserve_shorts.set(counts.reserve_shorts.get() + self.tree.reserve_shorts());
+        let key_type = if self.tree.fixed8() { IndexKeyType::I64 } else { IndexKeyType::Utf8 };
+        let mut tree = std::mem::replace(&mut self.tree, IndexTree::new(key_type, issuer.mint()));
+        tree.truncate(issuer.mint());
+        tree
+    }
+
     /// One trim step of at most `budget` allocations; answers those freed.
     pub(crate) fn trim_step(&mut self, budget: u32) -> u32 {
         debug_assert!(self.marked, "a step is a marked tree's");
@@ -246,6 +264,114 @@ impl Drop for MarkedTree {
         let counts = &self.store.cell.0;
         counts.unsliced_drops.set(counts.unsliced_drops.get() + self.tree.chunks());
         counts.reserve_shorts.set(counts.reserve_shorts.get() + self.tree.reserve_shorts());
+    }
+}
+
+/// A cell's retired trees (ADR-0216 D9): each tree a `DROP` detached is one
+/// entry, which owns its chunks until the last is freed, a budget at a time.
+/// A fixed array of [`IDX_RECLAIM_QUEUE_MAX`] slots with a count, never
+/// grown (ADR-0163 D2). The MAINTAIN trim steps its head before any marked
+/// tree.
+pub(crate) struct ReclaimQueue {
+    slots: [Option<IndexTree>; IDX_RECLAIM_QUEUE_MAX],
+    head: usize,
+    len: usize,
+    /// Chunks the queue's steps freed: a counter of this boot.
+    chunks_freed: u64,
+}
+
+/// The queue's resident bytes a cell (L5): its slot array sits inline in the
+/// cell's keyspace from boot, whether or not an index exists. The idle bill
+/// places it in its per-cell remainder.
+pub const RECLAIM_QUEUE_RESIDENT_BYTES: usize = core::mem::size_of::<ReclaimQueue>();
+
+impl Default for ReclaimQueue {
+    fn default() -> ReclaimQueue {
+        ReclaimQueue {
+            slots: [const { None }; IDX_RECLAIM_QUEUE_MAX],
+            head: 0,
+            len: 0,
+            chunks_freed: 0,
+        }
+    }
+}
+
+/// What one step of the queue's head came to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimStep {
+    /// Allocations freed, within the step's budget.
+    pub(crate) freed: u32,
+    /// The head left the queue: nothing a trim frees remains of it.
+    pub(crate) retired: bool,
+    /// Chunks the leaving entry still held, which a trim cannot free.
+    pub(crate) unsliced: u64,
+}
+
+impl ReclaimQueue {
+    /// Whether a `DROP`'s validate leg finds a slot. Under the DDL ticket
+    /// no other push comes before that program's apply, and a step only
+    /// frees one, so the slot it found stands until then.
+    pub(crate) fn has_room(&self) -> bool {
+        self.len < IDX_RECLAIM_QUEUE_MAX
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The entries, and the chunks they still hold.
+    pub(crate) fn backlog(&self) -> (u64, u64) {
+        let chunks = self.slots.iter().flatten().map(IndexTree::chunks).sum();
+        (self.len as u64, chunks)
+    }
+
+    pub(crate) fn chunks_freed(&self) -> u64 {
+        self.chunks_freed
+    }
+
+    /// The retired trees' bytes: the cell's until freed (ADR-0216 D12).
+    pub(crate) fn memory(&self) -> IndexMemory {
+        let mut total = IndexMemory::default();
+        for tree in self.slots.iter().flatten() {
+            total.absorb(tree.memory());
+        }
+        total
+    }
+
+    /// A `DROP`'s apply: the detached tree, emptied in place, takes the slot
+    /// its validate leg found free. `false` where none is: the caller's
+    /// defect, and the tree is dropped whole.
+    pub(crate) fn push(&mut self, tree: IndexTree) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        let at = (self.head + self.len) % IDX_RECLAIM_QUEUE_MAX;
+        debug_assert!(self.slots[at].is_none(), "a free slot holds no tree");
+        self.slots[at] = Some(tree);
+        self.len += 1;
+        true
+    }
+
+    /// One step of the head entry: at most `budget` allocations freed, no
+    /// spare kept. The entry leaves once a trim can free nothing more of it.
+    pub(crate) fn step(&mut self, budget: u32) -> ReclaimStep {
+        let none = ReclaimStep { freed: 0, retired: false, unsliced: 0 };
+        // The plant: the step frees nothing and keeps its entry.
+        if cfg!(inf_canary_ddl_reclaim_never_steps) {
+            return none;
+        }
+        let Some(tree) = self.slots[self.head].as_mut() else { return none };
+        let before = tree.chunks();
+        let freed = tree.trim_step(budget, 0);
+        self.chunks_freed += before.saturating_sub(tree.chunks());
+        if tree.trim_marked(0) {
+            return ReclaimStep { freed, ..none };
+        }
+        let unsliced = tree.chunks();
+        self.slots[self.head] = None;
+        self.head = (self.head + 1) % IDX_RECLAIM_QUEUE_MAX;
+        self.len -= 1;
+        ReclaimStep { freed, retired: true, unsliced }
     }
 }
 
@@ -329,6 +455,57 @@ mod tests {
             assert!(tree.remove(&key(i), &AliasView::unaliased_for_tests(at(i))));
         }
         assert!(tree.is_marked(), "the emptied heap's last chunks are spares");
+    }
+
+    /// A retired tree leaves the queue a budget at a time: each step frees at
+    /// most its budget, the queue keeps its entry until nothing is left, and
+    /// every chunk the tree held is freed by a step, none dropped whole.
+    #[test]
+    fn a_retired_tree_is_freed_a_budget_at_a_time() {
+        let mut issuer = InstanceIssuer::new();
+        let at = |i: u64| PkRef::from_key_hash(i);
+        let key = |i: u64| [[7u8; 40].as_slice(), &i.to_be_bytes()].concat();
+        let mut queue = ReclaimQueue::default();
+        let mut tree = IndexTree::new(IndexKeyType::Utf8, issuer.mint());
+        for i in 0..20_000 {
+            assert_eq!(tree.insert(&key(i), at(i)), Ok(true));
+        }
+        tree.truncate(issuer.mint());
+        let chunks = tree.chunks();
+        assert!(chunks > 8, "the fill took many chunks: {chunks}");
+        assert!(queue.push(tree));
+        assert_eq!(queue.backlog(), (1, chunks));
+        let mut steps = 0;
+        loop {
+            let step = queue.step(crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX);
+            assert!(step.freed <= crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX);
+            assert_eq!(step.unsliced, 0, "a truncated tree's chunks are all spares");
+            steps += 1;
+            assert!(steps < 100_000, "the queue frees its tree");
+            if step.retired {
+                break;
+            }
+            assert!(step.freed > 0, "a step that keeps its entry frees something");
+        }
+        assert!(steps > 1, "more than one step: the budget binds");
+        assert_eq!((queue.backlog(), queue.chunks_freed()), ((0, 0), chunks));
+        assert!(queue.is_empty() && queue.memory().idx_tree_bytes == 0);
+    }
+
+    /// The queue is a fixed array: the 65th tree finds no slot.
+    #[test]
+    fn the_queue_gives_back_a_tree_past_its_bound() {
+        let mut issuer = InstanceIssuer::new();
+        let mut queue = ReclaimQueue::default();
+        for _ in 0..IDX_RECLAIM_QUEUE_MAX {
+            assert!(queue.has_room());
+            assert!(queue.push(IndexTree::new(IndexKeyType::I64, issuer.mint())));
+        }
+        assert!(!queue.has_room());
+        assert!(!queue.push(IndexTree::new(IndexKeyType::I64, issuer.mint())));
+        assert_eq!(queue.backlog(), (IDX_RECLAIM_QUEUE_MAX as u64, 0));
+        let step = queue.step(0);
+        assert!(step.retired && step.freed == 0, "an empty tree leaves at once: {step:?}");
     }
 
     impl MarkedTree {

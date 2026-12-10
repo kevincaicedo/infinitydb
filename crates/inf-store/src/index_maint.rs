@@ -69,7 +69,9 @@ const WRITE_SET_LINEAR_MAX: usize = 64;
 mod bracket;
 #[cfg(feature = "doc")]
 pub use bracket::IndexBracket;
-pub use bracket::{IdxMaintRefusal, MaintMode, RebuildRequest};
+pub use bracket::{
+    IdxMaintRefusal, MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+};
 
 /// Maintenance counters (ADR-0227 D8; skip vocabulary ADR-0074 D6).
 /// Population: **cell** — one index on one store, or the store itself
@@ -161,6 +163,23 @@ pub struct IdxCounters {
     /// unless a test lowered the removal start, since every stored state
     /// fits its holders (I-M).
     pub meter_removal_degraded: u64,
+    /// Walks a loss parked that this cell's tick queued again at their
+    /// generation (ADR-0216 D5).
+    pub cell_restarts: u64,
+    /// Rebuilds asked of the node: a loss on a `Ready` replica, a degrade of
+    /// a converged tree (ADR-0216 D6).
+    pub rebuild_requests: u64,
+    /// The cell's own rebuild programs started (ADR-0216 D6).
+    pub rebuild_attempts: u64,
+    /// Those a validate leg or the writer refused: the request asked again
+    /// after its cell's retry delay.
+    pub rebuild_request_refused: u64,
+    /// Those that found their request moved, under the ticket or at the
+    /// send, and ended with nothing sent.
+    pub rebuild_request_overtaken: u64,
+    /// Copies a stop mark of their generation parked (ADR-0227 D21 rule 1).
+    /// A copy whose bit is set is never read against the board (rule 2).
+    pub stop_parked: u64,
 }
 
 impl IdxCounters {
@@ -197,6 +216,12 @@ impl IdxCounters {
         self.meter_refused += other.meter_refused;
         self.prospect_refused += other.prospect_refused;
         self.meter_removal_degraded += other.meter_removal_degraded;
+        self.cell_restarts += other.cell_restarts;
+        self.rebuild_requests += other.rebuild_requests;
+        self.rebuild_attempts += other.rebuild_attempts;
+        self.rebuild_request_refused += other.rebuild_request_refused;
+        self.rebuild_request_overtaken += other.rebuild_request_overtaken;
+        self.stop_parked += other.stop_parked;
     }
 
     #[cfg(feature = "doc")]
@@ -286,6 +311,18 @@ impl CellIndexes {
 
     #[inline]
     pub(crate) fn truncate_all(&mut self, _issuer: &mut crate::instance::InstanceIssuer) {}
+
+    /// No index, so no rebuild is asked.
+    #[inline]
+    pub(crate) fn rebuild_any_asked(&self) -> bool {
+        false
+    }
+
+    /// No index, so no request is stuck or waiting.
+    #[inline]
+    pub(crate) fn rebuild_gauges(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 #[cfg(all(test, feature = "doc"))]

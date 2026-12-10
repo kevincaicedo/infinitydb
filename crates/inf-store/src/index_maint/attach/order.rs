@@ -185,7 +185,7 @@ fn builds_kept(kept: Kept) -> bool {
 fn measured(state: AttachState) -> bool {
     match state {
         AttachState::Building(_) | AttachState::Loaded | AttachState::Converged => true,
-        AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed => false,
+        AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed(_) => false,
     }
 }
 
@@ -354,7 +354,7 @@ impl AttachTable {
             | AttachState::Loaded
             | AttachState::Converged
             | AttachState::Parked(_)
-            | AttachState::Vetoed => Role::Holder,
+            | AttachState::Vetoed(_) => Role::Holder,
         };
         Some(Measured { entry, states: &self.states, ord, role, owed: Owed::Evaluate })
     }
@@ -383,7 +383,7 @@ impl AttachTable {
                     }
                 }
                 // The plant: a parked build keeps its store's turn.
-                AttachState::Parked(_) | AttachState::Vetoed
+                AttachState::Parked(_) | AttachState::Vetoed(_)
                     if cfg!(inf_canary_parked_keeps_the_turn) =>
                 {
                     parked |= has_job(entry.id);
@@ -392,7 +392,7 @@ impl AttachTable {
                 | AttachState::Loaded
                 | AttachState::Converged
                 | AttachState::Parked(_)
-                | AttachState::Vetoed => {}
+                | AttachState::Vetoed(_) => {}
             }
         }
         // The plant: a second walk of the store begins beside the first.

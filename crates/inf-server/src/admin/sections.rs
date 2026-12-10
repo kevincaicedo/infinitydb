@@ -918,6 +918,38 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("log_segments_live:{}", node.log_segments_live.get()));
 }
 
+/// `INFO` — the index lifecycle's lines: restarts, rebuilds asked and stop
+/// marks (ADR-0216 D5, D6; ADR-0227 D21).
+fn index_lifecycle_lines(text: &mut String, ks: &Keyspace, idx: &inf_store::IdxCounters) {
+    // A loss's parked walks this cell queued again (ADR-0216 D5).
+    push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
+    // Rebuilds a loss or a degrade asked of the node (ADR-0216 D6).
+    push(text, &format!("idx_rebuild_requests:{}", idx.rebuild_requests));
+    // The cell's own rebuild programs (ADR-0216 D6): started, refused (the
+    // request asked again after the cell's delay), and overtaken (the
+    // request moved before the send).
+    push(text, &format!("idx_rebuild_attempts:{}", idx.rebuild_attempts));
+    push(text, &format!("idx_rebuild_request_refused:{}", idx.rebuild_request_refused));
+    push(text, &format!("idx_rebuild_request_overtaken:{}", idx.rebuild_request_overtaken));
+    // Two gauges, folds at INFO: requests stuck on a spent counter, and
+    // requests asked that the slot or the cell's delay holds back.
+    let (stuck, waiting) = ks.idx_rebuild_gauges();
+    push(text, &format!("idx_rebuild_requests_stuck:{stuck}"));
+    push(text, &format!("idx_rebuild_requests_waiting:{waiting}"));
+    // Stop marks (ADR-0227 D21): copies a mark parked, and two gauges: this
+    // cell's marks standing, and converged copies whose word waits for the
+    // log. A copy whose bit is set reads no mark, so none is spared by one.
+    push(text, &format!("idx_stop_parked:{}", idx.stop_parked));
+    #[cfg(feature = "doc")]
+    {
+        let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
+        push(text, &format!("idx_stop_marks:{marks}"));
+        push(text, &format!("idx_words_waiting_log:{}", ks.idx_words_waiting_log()));
+    }
+    #[cfg(not(feature = "doc"))]
+    let _ = ks;
+}
+
 /// `INFO` — the index stat lines.
 fn index_stat_lines(text: &mut String, ks: &Keyspace) {
     // ADR-0227 D8: index-maintenance counters, cell-scope fold
@@ -946,6 +978,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
         push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
+        index_lifecycle_lines(text, ks, &idx);
         push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
         push(text, &format!("idx_bracket_commits:{}", idx.bracket_commits));
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
@@ -974,6 +1007,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         let backing = ks.idx_backing();
         push(text, &format!("idx_trim_allocations:{}", backing.trim_allocations));
         push(text, &format!("idx_tree_unsliced_drops:{}", backing.tree_unsliced_drops));
+        push(text, &format!("idx_reclaim_entries:{}", backing.reclaim_entries));
+        push(text, &format!("idx_reclaim_chunks_freed:{}", backing.reclaim_chunks_freed));
         push(text, &format!("idx_reserve_short:{}", backing.reserve_short));
         push(text, &format!("idx_heap_free_bytes:{}", backing.heap_free_bytes));
         push(text, &format!("idx_heap_pinned_bytes:{}", backing.heap_pinned_bytes));

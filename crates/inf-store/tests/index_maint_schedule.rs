@@ -535,6 +535,9 @@ struct Index {
     closed: bool,
     /// What the judge saw stop it, while it stays stopped.
     stopped: Option<Stopped>,
+    /// A loss parked its walk while its replica was not `Ready`: the next
+    /// tick requeues it (ADR-0216 D5), unless a mark or a requeue came first.
+    restart_owed: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -555,6 +558,7 @@ struct Engaged {
     loss_walking: u64,
     restart: u64,
     restart_converged: u64,
+    tick_restart: u64,
     rebuild_walking: u64,
     own_measure: u64,
     /// Writes that parked the building index at their admit.
@@ -883,7 +887,7 @@ impl Judge {
         let waits = |phase: Option<AttachState>| {
             matches!(
                 phase,
-                Some(AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed)
+                Some(AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed(_))
             )
         };
         let of_store = self.indexes.iter().filter(|ix| ix.store == store && ix.kept);
@@ -1798,7 +1802,9 @@ impl Judge {
         let mut stopped = 0u64;
         for ix in self.indexes.iter_mut().filter(|ix| ix.store == store) {
             let (judged, phase) = match before[&ix.id] {
-                Some(AttachState::Converged) => (Stopped::Vetoed, AttachState::Vetoed),
+                Some(AttachState::Converged) => {
+                    (Stopped::Vetoed, AttachState::Vetoed(StopCause::Over))
+                }
                 Some(AttachState::Building(_)) => {
                     (Stopped::Parked(over), AttachState::Parked(over))
                 }
@@ -2036,7 +2042,16 @@ impl Judge {
             state: IndexState::Declared,
         })
         .expect("declare");
-        let ix = Index { id, store, path, generation, kept: false, closed: false, stopped: None };
+        let ix = Index {
+            id,
+            store,
+            path,
+            generation,
+            kept: false,
+            closed: false,
+            stopped: None,
+            restart_owed: false,
+        };
         self.indexes.push(ix);
     }
 
@@ -2052,7 +2067,7 @@ impl Judge {
         ks.idx_rebuild(IndexId(id), generation).expect("a ready index rebuilds");
         engaged.rebuild_walking += u64::from(matches!(before[&id], Some(AttachState::Building(_))));
         let ix = &mut self.indexes[at];
-        (ix.generation, ix.stopped) = (generation, None);
+        (ix.generation, ix.stopped, ix.restart_owed) = (generation, None, false);
     }
 
     fn lose(
@@ -2083,6 +2098,10 @@ impl Judge {
                     engaged.loss_walking += 1;
                     ix.stopped = Some(Stopped::Parked(ParkedBy::Stop(StopCause::Loss)));
                     ix.closed = true;
+                    // The replica's state is the registry's: a replica that
+                    // read `Ready` asks the node-wide rebuild instead.
+                    let replica = ks.idx_registry().cell_state(IndexId(ix.id));
+                    ix.restart_owed = replica != Some(IndexState::Ready);
                 }
                 Some(AttachState::Converged) => {
                     ix.stopped = Some(Stopped::Vetoed);
@@ -2126,7 +2145,8 @@ impl Judge {
             }
             _ => ParkedBy::Mark(CellId(cell)),
         };
-        (ix.stopped, ix.kept) = (Some(Stopped::Parked(by)), false);
+        // A mark drops the restart owed (ADR-0227 D21 rule 3).
+        (ix.stopped, ix.kept, ix.restart_owed) = (Some(Stopped::Parked(by)), false, false);
         Ok(())
     }
 
@@ -2135,15 +2155,19 @@ impl Judge {
         let ix = &mut self.indexes[at];
         let owed = matches!(
             before[&ix.id],
-            Some(AttachState::Parked(ParkedBy::Stop(StopCause::Loss)) | AttachState::Vetoed)
+            Some(
+                AttachState::Parked(ParkedBy::Stop(StopCause::Loss))
+                    | AttachState::Vetoed(StopCause::Loss)
+            )
         );
         if !owed {
             return;
         }
         engaged.restart += 1;
-        engaged.restart_converged += u64::from(before[&ix.id] == Some(AttachState::Vetoed));
+        engaged.restart_converged +=
+            u64::from(before[&ix.id] == Some(AttachState::Vetoed(StopCause::Loss)));
         ks.idx_restart(ns(ix.store), IndexId(ix.id));
-        ix.stopped = None;
+        (ix.stopped, ix.restart_owed) = (None, false);
     }
 
     fn tick(
@@ -2153,6 +2177,15 @@ impl Judge {
         budget: BackfillBudget,
         engaged: &mut Engaged,
     ) -> TestCaseResult {
+        // The tick's restarts come before its picks (ADR-0216 D5; ADR-0227
+        // D21 rule 9): each restart owed is queued, then judged as queued.
+        let mut requeued = before.clone();
+        for ix in self.indexes.iter_mut().filter(|ix| ix.restart_owed) {
+            requeued.insert(ix.id, Some(AttachState::Queued));
+            (ix.stopped, ix.restart_owed) = (None, false);
+            engaged.tick_restart += 1;
+        }
+        let before = &requeued;
         let counted = ks.idx_counters_total().prune_counted;
         let struck = |ks: &Keyspace, ix: &Index| {
             ks.idx_counters(ns(ix.store), IndexId(ix.id)).map_or(0, |c| c.kept_struck)
@@ -2280,7 +2313,7 @@ impl Judge {
                         prop_assert!(tree.is_empty(), "a slice walked after its copy's park");
                     }
                 }
-                (Some(Stopped::Vetoed), AttachState::Vetoed) => {}
+                (Some(Stopped::Vetoed), AttachState::Vetoed(_)) => {}
                 (None, AttachState::Queued) => {
                     prop_assert!(tree.is_empty(), "queued index {} holds entries", ix.id);
                 }
@@ -2443,6 +2476,7 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("loss_walking", engaged.loss_walking),
         ("restart", engaged.restart),
         ("restart_converged", engaged.restart_converged),
+        ("tick_restart", engaged.tick_restart),
         ("rebuild_walking", engaged.rebuild_walking),
         ("own_measure", engaged.own_measure),
         ("noted_parks", engaged.noted_parks),

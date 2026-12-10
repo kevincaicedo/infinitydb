@@ -190,18 +190,21 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # Idle RSS bill, N = 4 cells: receive pools pinned by fixed-buffer
 # registration N × 4096 × 4 KiB = 64 MiB; mesh ring slots N(N−1) × 4096 ×
 # 64 B = 3 MiB; io_uring SQ + CQ N × 4096 × 96 B = 1.5 MiB; per-cell
-# remainder 4 MiB × N = 16 MiB; per-node remainder 16 MiB; task slots
+# remainder 4 MiB × N = 16 MiB, which holds the wait pool and its entries and
+# the index reclaim queue's slot array, 22,560 B a cell, inline in each cell's
+# keyspace from boot; per-node remainder 16 MiB; task slots
 # N × Σ_j (W_j × stride_j + D_j × 2 KiB), each class j in chunks of
 # c_j = c(stride_j) slots, W_j its cap T_j rounded up to whole chunks and
-# D_j its directories, none for a one-chunk class (ADR-0177 A1.1, ADR-0194
+# D_j its directories, none for a one-chunk class (ADR-0233 D8, ADR-0194
 # A1): conn T 2,500, 3,104 B, c 16, W 2,512, D 1: 7,799,296 B; ns-apply 3,
 # 1,504 B, c 32: 48,128 B; owner-pub 1, 1,232 B, c 32: 39,424 B; gated 1,
 # 96 B, c 64: 6,144 B; compact 64, 200 B, c 64: 12,800 B; shadow 256,
-# 264 B, c 64, D 1: 69,632 B; 7,975,424 B a cell, 30.424 MiB; gate holders
+# 264 B, c 64, D 1: 69,632 B; idx-rebuild 1, 1,240 B, c 32: 39,680 B;
+# 8,015,104 B a cell, 30.575 MiB; gate holders
 # N × (W(H) × stride + D(H) × 2 KiB), every slot of each 64-slot chunk and
-# each directory written at the build (ADR-0177 D8 with A1.1): H 83,075
-# (2,500 × 32 + 3 units and 3 × 1,024 orphans), 48 B, W 83,136, D 7:
-# 4,004,864 B a cell, 15.278 MiB. Σ 146.201 MiB, rounded up to 0.01 MiB.
+# each directory written at the build (ADR-0233 D8): H 83,076
+# (2,500 × 32 + 3 + 1 units and 3 × 1,024 orphans), 48 B, W 83,136, D 7:
+# 4,004,864 B a cell, 15.278 MiB. Σ 146.353 MiB, rounded up to 0.01 MiB.
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
@@ -210,7 +213,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
-threshold = 146.21
+threshold = 146.36
 comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
@@ -245,7 +248,7 @@ measured_by = "gate-run m1: durable 4-cell node, walked after each warm boot's i
 # the io-properties identity check with no probe, topology); per cell in
 # parallel 7 ms (ring 1, pool + pin of 16 MiB 5, keyspace 1), and the
 # executor's class slabs and task headers each cell writes at boot,
-# 8,051,008 B at the pool's 16 MiB in 5 ms, 2.40 ms; empty recovery 5 ms
+# 8,051,264 B at the pool's 16 MiB in 5 ms, 2.40 ms; empty recovery 5 ms
 # (MANIFEST, the stop checkpoint, no replayed frame, boot GC); first reply
 # 1 ms; and the boot's slack audit, which reads the two retained log
 # segments' unwritten tails through the page cache, holes included:

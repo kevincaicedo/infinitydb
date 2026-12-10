@@ -20,8 +20,8 @@ both, plus a namespace-bound fan-out/tier lane
 (`tests/compat/tests/node_diff.rs`); node-topology deviations are pinned
 byte-exact there, never silently excused.
 
-**Corpus:** 698 compared executions · 79 documented deviations · 0 tolerated failures.
-**Surface:** 91 commands — 41 full · 45 partial · 0 stub · 2 extension · 3 internal.
+**Corpus:** 698 compared executions · 84 documented deviations · 0 tolerated failures.
+**Surface:** 92 commands — 41 full · 45 partial · 0 stub · 3 extension · 3 internal.
 
 Status vocabulary: `full` = behavior-contract equivalent (recorded deviations
 are representational: ordering, identity payloads, opaque cursors/art);
@@ -129,6 +129,7 @@ live keys.
 | `JSON.OBJLEN` | partial | M3 | readonly fast | -2 | 6 | 6 | S21 RESP2/RESP3 corpus exact; past the family's entry limit it is refused, where RedisJSON answers |
 | `JSON.MERGE` | partial | M3 | write denyoom | 4 | 12 | 12 | RFC 7386 at the selected value; null members inside object patches delete keys, while a path-targeted null is literal (ADR-0042 D6); retaining overlaps use one immutable snapshot rather than RedisJSON cascade semantics; missing keys create at the root only; on a database with an index it can be refused as JSON.SET's note lists, before it changes anything |
 | `JSON.DEBUG` | partial | M3 | readonly fast | 3 | 4 | 4 | MEMORY reports InfinityDB-attributed record + external document bytes; missing-key and allocator-specific RedisJSON parity are intentionally not claimed |
+| `INF.IDX` | extension | M4.5 |  | -2 | 0 | 0 | a command-table row (ADR-0143 A2.1): an InfinityDB extension, its forms' deviations below |
 
 ## Documented deviations (the allowlist, verbatim)
 
@@ -277,6 +278,14 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 - RedisJSON RESP2 `edge-debug-memory`: InfinityDB reports canonical document attribution; RedisJSON reports module allocator bytes
 - RedisJSON RESP3 `s15-debug-missing`: missing document: InfinityDB returns null; RedisJSON returns integer 0
 - RedisJSON RESP3 `edge-debug-memory`: InfinityDB reports canonical document attribution; RedisJSON reports module allocator bytes
+
+### `INF.IDX`
+
+- InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; the program needs the node control plane, which the planeless compat candidate lacks (infinityd's index_ddl test pins the live replies)
+- InfinityDB extension (M4.5-S10): the node's fold of every cell's rows
+- InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's tree detached into its reclaim queue and freed by MAINTAIN after the reply
+- InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree truncated in place and walked again
+- InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases are not supported`, a product boundary with no expiry
 
 ### The `JSON.*` family
 

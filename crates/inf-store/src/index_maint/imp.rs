@@ -6,12 +6,11 @@ use core::num::NonZeroU32;
 
 use inf_doc::path::EvalLimits;
 use inf_doc::{MatchValue, PathProgram, TapeDoc};
-use inf_foundation::{KeyHasher, fault};
+use inf_foundation::{CellId, KeyHasher, fault};
 
 use super::{
     BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
-    RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
-    programs_disjoint,
+    SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX, programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
@@ -36,6 +35,7 @@ use crate::record::MAX_KEY_LEN;
 use crate::store::{CellStore, CopyResult, OpError, record_at};
 
 mod count;
+mod requests;
 mod scratch;
 mod walk;
 
@@ -46,18 +46,6 @@ use scratch::{BuildShare, BuildSum, MaintScratch, ScratchMark, Span, Spans};
 /// The counters with the window's gauge read now.
 fn counters_now(entry: &AttachedIndex) -> IdxCounters {
     IdxCounters { lost_rebuilding: u64::from(entry.lost_rebuild()), ..*entry.counters() }
-}
-
-/// Whether a bracket that meets this closed index waits on a walk that
-/// runs by itself: the veto is down only once the rebuild's apply queued
-/// it. Up, the walk is parked, or the rebuild is asked with no program yet
-/// to run it (ADR-0227 D13).
-fn window_refusal(state: AttachState) -> IdxMaintRefusal {
-    if state.is_vetoed() {
-        IdxMaintRefusal::RebuildWindowStopped
-    } else {
-        IdxMaintRefusal::RebuildWindowWalking
-    }
 }
 
 /// The attach ordinal inside [`ScratchEntry::ord`]; the two bits
@@ -796,6 +784,12 @@ impl CellIndexes {
         self.scratch.open
     }
 
+    /// Room for one more attach entry, fallibly: a `CREATE`'s validate leg
+    /// (ADR-0216 D3).
+    pub(crate) fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.table.try_reserve_one()
+    }
+
     /// Installs one index queued (a `CREATE`'s apply, a boot's seed or a
     /// store's materialization), kept where the catalog held it `Ready`.
     /// `program_bytes` passed the ADR-0216 D11.4 gauntlet upstream —
@@ -816,11 +810,21 @@ impl CellIndexes {
         self.active = true;
     }
 
-    /// Removes one index and its tree (drop completion).
+    /// Tests' inline drop (a `DROP` detaches into a reclaim slot, ADR-0216 D9).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn remove(&mut self, id: IndexId) {
         debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
         self.table.remove(id);
         self.active = self.table.len() > 0;
+    }
+
+    /// `DROP`'s detach: the entry goes and its tree, emptied in place, is
+    /// the caller's, for the cell's reclaim queue (ADR-0216 D9).
+    pub(crate) fn detach(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> Option<IndexTree> {
+        debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
+        let tree = self.table.detach(id, issuer);
+        self.active = self.table.len() > 0;
+        tree
     }
 
     /// The marked trees' ordinals.
@@ -853,9 +857,14 @@ impl CellIndexes {
     /// Queues `id` again: a `REBUILD`'s apply (the catalog bumped the
     /// generation) or the cell's restart of a loss. The window stays: a
     /// lost bracket's index reopens only where the walk this starts ends
-    /// (ADR-0216 D3, D6).
-    pub(crate) fn requeue(&mut self, id: IndexId, how: Requeue, issuer: &mut InstanceIssuer) {
-        self.table.requeue(id, how, issuer);
+    /// (ADR-0216 D3, D6). Answers whether it was queued.
+    pub(crate) fn requeue(
+        &mut self,
+        id: IndexId,
+        how: Requeue,
+        issuer: &mut InstanceIssuer,
+    ) -> bool {
+        self.table.requeue(id, how, issuer)
     }
 
     /// `id`'s state on this store.
@@ -869,8 +878,8 @@ impl CellIndexes {
     }
 
     /// The walk `token` of `id` ended: converged (ADR-0216 D7).
-    pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken) -> WalkEnd {
-        self.table.walk_ends(id, token)
+    pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken, staged: u64) -> WalkEnd {
+        self.table.walk_ends(id, token, staged)
     }
 
     /// Whether the walk `token` still walks its index here.
@@ -893,7 +902,7 @@ impl CellIndexes {
     pub(crate) fn park_by_mark(
         &mut self,
         (id, generation): (IndexId, u64),
-        marker: inf_foundation::CellId,
+        marker: CellId,
         issuer: &mut InstanceIssuer,
     ) -> bool {
         self.table.park_by_mark(id, generation, marker, issuer)
@@ -918,20 +927,13 @@ impl CellIndexes {
         self.table.set_converged(id);
     }
 
-    /// The rebuild a lost bracket asked for `id`.
-    pub(crate) fn rebuild_request(&self, id: IndexId) -> Option<RebuildRequest> {
-        self.table.entry(id).map(|e| e.rebuild())
+    pub(crate) fn read_mark(&mut self, m: (IndexId, u64), by: CellId, i: &mut InstanceIssuer) {
+        self.table.read_mark(m, by, i);
     }
 
-    /// Settles each request a loss left owed, by the catalog's state at
-    /// that loss (ADR-0227 D13): an index `Ready` there asks for
-    /// the node-wide rebuild; any other asks nothing, since a walk in
-    /// flight parks at the loss, and `rebuild` takes only `Ready`.
-    pub(crate) fn settle_rebuild_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
-        if self.table.lost() == 0 {
-            return;
-        }
-        self.table.settle_requests(catalog_ready);
+    /// [`AttachTable::word`]; a mark's read, [`AttachTable::read_mark`].
+    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64, bool)> {
+        self.table.word(id)
     }
 
     /// Arms or disarms replay-time maintenance (ADR-0227 D7).
@@ -974,7 +976,7 @@ impl CellIndexes {
                 self.table.mark_loaded(id);
             }
         }
-        self.table.discard_loaded();
+        self.table.discard_loaded(StopCause::Sweep);
         self.stop_plan(Half::Removal(0), StopCause::Sweep);
     }
 
@@ -1113,7 +1115,7 @@ impl CellIndexes {
                 continue;
             }
             if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
-                refusal = Some(window_refusal(self.table.state_at(ord)));
+                refusal = Some(self.table.window_refusal(ord));
             }
         }
         match refusal {

@@ -1127,6 +1127,10 @@ impl MemoryBoard {
 pub struct IndexBoard {
     /// `cells × INDEX_SLOTS` ready-generation words, row-major by cell.
     slots: Vec<AtomicU64>,
+    /// The `stops` column beside the words (ADR-0227 D21 rule 1): the
+    /// generation at which this cell's copy stopped on its own with its bit
+    /// clear, 0 else; one writer a (cell, slot), as a word.
+    stops: Vec<AtomicU64>,
     cells: u16,
     /// A slot's durably `Ready` generation, 0 for none (ADR-0216 D20): the
     /// catalog writer's book, written by the writer alone.
@@ -1142,6 +1146,7 @@ impl IndexBoard {
         let n = usize::from(cells) * INDEX_SLOTS;
         IndexBoard {
             slots: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            stops: (0..n).map(|_| AtomicU64::new(0)).collect(),
             cells,
             hints: [const { AtomicU64::new(0) }; INDEX_SLOTS],
         }
@@ -1160,9 +1165,10 @@ impl IndexBoard {
         self.at(cell, slot).store(generation, Ordering::Release);
     }
 
-    /// Clears this cell's report (drop teardown / rebuild start).
+    /// Clears this cell's report and its stop mark at `slot`.
     pub fn clear(&self, cell: u16, slot: usize) {
         self.at(cell, slot).store(0, Ordering::Release);
+        self.stop_at(cell, slot).store(0, Ordering::Release);
     }
 
     /// The generation `cell` last reported ready for `slot` (0 = none).

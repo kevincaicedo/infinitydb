@@ -68,6 +68,7 @@ use crate::wheel::ExpiryBudget;
 use crate::write_accounting::{WriteAccountingTotals, WriteAmpSummary};
 
 mod index;
+pub use index::{IdxCreateReserved, IdxDropReserved, IdxRebuildReserved};
 mod tiering;
 mod trim;
 
@@ -186,6 +187,15 @@ fn trim_budget(max_evictions: u32, spent: &EvictStats) -> u32 {
 }
 
 /// One cell's keyspace: default dbs + named-namespace registry + pressure.
+/// The cell's durable log at a MAINTAIN tick, as the plane passes it in.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdxLog {
+    /// The last durable seq staged on the cell.
+    pub staged: u64,
+    /// Every seq at or below it is durable.
+    pub durable: u64,
+}
+
 pub struct Keyspace {
     dbs: [Option<Box<CellStore>>; DEFAULT_DBS],
     cfg: StoreConfig,
@@ -249,6 +259,11 @@ pub struct Keyspace {
     /// (ADR-0139 D1). Consulted at DDL/MAINTAIN rate only — the mutation
     /// path reads a cached flag (S04).
     indexes: IndexRegistry,
+    /// The cell's log as the plane read it for this MAINTAIN tick: the last
+    /// staged durable seq and the watermark (ADR-0227 D21 rule 5). 0 and 0
+    /// on a cell that has staged nothing, so its words wait for nothing.
+    #[cfg(feature = "doc")]
+    pub(crate) idx_log: IdxLog,
     /// Per-cell backfill jobs (M4.5-S05, ADR-0216 D16): volatile by design —
     /// nothing here is durable or recovery-load-bearing; boot re-derives
     /// jobs from the seeded registry (D15: crash ⇒ restart the walk).
@@ -286,6 +301,9 @@ pub struct Keyspace {
     /// Allocations trims freed this boot.
     #[cfg(feature = "doc")]
     trim_allocations: u64,
+    /// The trees `DROP` retired, until their chunks are freed (ADR-0216 D9).
+    #[cfg(feature = "doc")]
+    idx_reclaim: crate::index_trim::ReclaimQueue,
     /// The debug walk: the last tree read, the entries earned since, and the
     /// walks so far.
     #[cfg(all(feature = "doc", debug_assertions))]
@@ -401,6 +419,8 @@ impl Keyspace {
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
             indexes: IndexRegistry::default(),
+            #[cfg(feature = "doc")]
+            idx_log: IdxLog::default(),
             backfill: Vec::new(),
             backfill_docs_total: 0,
             backfill_inserted_total: 0,
@@ -414,6 +434,8 @@ impl Keyspace {
             trim_at: None,
             #[cfg(feature = "doc")]
             trim_allocations: 0,
+            #[cfg(feature = "doc")]
+            idx_reclaim: crate::index_trim::ReclaimQueue::default(),
             #[cfg(all(feature = "doc", debug_assertions))]
             walk_at: None,
             #[cfg(all(feature = "doc", debug_assertions))]
@@ -537,6 +559,9 @@ impl Keyspace {
             total.live_records += r.live_records;
             total.docs_live += r.docs_live;
         }
+        let retired = self.idx_reclaim_memory();
+        total.idx_tree_bytes += retired.idx_tree_bytes;
+        total.idx_slack_bytes += retired.idx_slack_bytes;
         total
     }
 
@@ -619,7 +644,7 @@ impl Keyspace {
 
     /// [`store_and_issuer`](Self::store_and_issuer) **iff already
     /// materialized**.
-    fn existing_store_and_issuer(
+    pub(crate) fn existing_store_and_issuer(
         &mut self,
         ns: NsId,
     ) -> Option<(&mut CellStore, &mut InstanceIssuer)> {
@@ -629,6 +654,21 @@ impl Keyspace {
             self.named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
         };
         store.map(|store| (store, &mut self.issuer))
+    }
+
+    /// `ns`'s store, the issuer and the registry, borrowed apart: a step
+    /// that moves a copy and its cell machine together.
+    #[cfg(feature = "doc")]
+    pub(crate) fn store_issuer_registry(
+        &mut self,
+        ns: NsId,
+    ) -> Option<(&mut CellStore, &mut InstanceIssuer, &mut IndexRegistry)> {
+        let store = if ns.0 < FIRST_NAMED_NS_ID {
+            self.dbs[ns.0 as usize].as_deref_mut()
+        } else {
+            self.named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
+        };
+        store.map(|store| (store, &mut self.issuer, &mut self.indexes))
     }
 
     /// One budgeted expiry MAINTAIN slice across every materialized store
@@ -769,7 +809,8 @@ impl Keyspace {
     /// through the S04 removal hook, never directly.
     pub fn used_bytes(&self) -> u64 {
         let named: u64 = self.named_stores.iter().map(|e| e.store.used_bytes()).sum();
-        let idx: u64 = self.all_stores().map(|s| s.idx_memory().idx_tree_bytes).sum();
+        let idx: u64 = self.all_stores().map(|s| s.idx_memory().idx_tree_bytes).sum::<u64>()
+            + self.idx_reclaim_memory().idx_tree_bytes;
         self.dbs().map(|(_, s)| s.used_bytes()).sum::<u64>() + named + idx
     }
 

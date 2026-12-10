@@ -20,7 +20,7 @@ use inf_sim::coldstorm::ColdLeg;
 use inf_sim::driver::{self, Exit, Fold, Shard, Sweep, Verify};
 use inf_sim::net::Plant;
 use inf_sim::{
-    CloseLeg, Leg, LegValue, RecoveryScenario, ScenarioRow, SeedClass, SpecVariant, Sweeps,
+    CloseLeg, Landing, Leg, LegValue, RecoveryScenario, ScenarioRow, SeedClass, SpecVariant, Sweeps,
 };
 use inf_sim::{
     CombinedScenario, DurableScenario, EpochMarksLeg, ExtentWindowLeg, LedgerWedgeLeg, Scenario,
@@ -343,6 +343,50 @@ fn main() {
                 report.trace_hash
             );
             print_census(report.cap_rows_checked, report.cap_rows_crossed);
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // The M4.5-S10 DDL scenario: `INF.IDX`'s programs judged by a naive
+    // lifecycle model at each quiet point, and three cuts (ADR-0216 D3 to D7).
+    if scenario_name == "m45-ddl" {
+        let run_one = |seed| inf_sim::run_ddl_scenario(&inf_sim::DdlScenario::m45_ddl(seed));
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m45-ddl seed {seed:#x}: rows {:?}, {} quiet checks, \
+                 {} trees compared, {} boots, cuts {:?}, {} steps, hash {:#018x}",
+                report.rows,
+                report.quiet_checks,
+                report.trees_compared,
+                report.boots,
+                report.cuts,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
+    // The DDL programs' power cuts (ADR-0216 D3 to D8): one life a seed, its
+    // cut drawn from the programs' stages, the boot judged by the model.
+    if scenario_name == "m45-ddl-cut" {
+        let run_one =
+            |seed| inf_sim::run_ddl_cut_scenario(&inf_sim::DdlScenario::m45_ddl_cut(seed));
+        if let Some(sweep) = &sweep {
+            let fold = DdlCutFold::default();
+            std::process::exit(driver::run_sweep("m45-ddl-cut", sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m45-ddl-cut seed {seed:#x}: cut {:?}, {} quiet checks, {} \
+                 trees compared, {} boots, {} steps, hash {:#018x}",
+                report.landing,
+                report.quiet_checks,
+                report.trees_compared,
+                report.boots,
+                report.scheduler_steps,
+                report.trace_hash
+            );
             Ok(())
         });
         std::process::exit(exit.code());
@@ -2217,6 +2261,93 @@ impl Fold for PushOrderFold {
 
     fn shard_end_clauses(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// `m45-ddl-cut`'s shard: each drawn cut point and where it landed.
+#[derive(Default)]
+struct DdlCutFold {
+    drawn: [u64; CUT_POINTS_COUNT],
+    landed: [u64; CUT_POINTS_COUNT],
+    walk: u64,
+    log: u64,
+    flipped: u64,
+}
+
+const CUT_POINTS_COUNT: usize = inf_sim::index_ddl::CUT_POINTS.len();
+/// Draws of a point past which its window must have been met in the shard.
+const CUT_DRAWS_JUDGED: u64 = 8;
+/// Draws of the walking points past which a cut must have met a word
+/// waiting for its log.
+const WALK_DRAWS_JUDGED: u64 = 32;
+/// Draws of the walking points past which a cut must have met a copy still
+/// walking: about one in eight lands there (800 seeds: 11 of about 95), so a
+/// shard misses all of 160 about once in 10⁹ shards.
+const WALK_LANDING_DRAWS_JUDGED: u64 = 160;
+
+impl Fold for DdlCutFold {
+    type Report = inf_sim::DdlReport;
+
+    fn absorb(&mut self, report: &Self::Report) {
+        let Some((label, landing)) = report.landing else { return };
+        let points = inf_sim::index_ddl::CUT_POINTS;
+        let Some(at) = points.iter().position(|p| *p == label) else { return };
+        self.drawn[at] += 1;
+        match landing {
+            Landing::Exact => self.landed[at] += 1,
+            Landing::Missed => {}
+            Landing::Walk => (self.landed[at], self.walk) = (self.landed[at] + 1, self.walk + 1),
+            Landing::Log => (self.landed[at], self.log) = (self.landed[at] + 1, self.log + 1),
+            Landing::Flipped => {
+                (self.landed[at], self.flipped) = (self.landed[at] + 1, self.flipped + 1);
+            }
+        }
+    }
+
+    fn coverage(&self) -> String {
+        let points = inf_sim::index_ddl::CUT_POINTS;
+        let cuts: Vec<String> = (0..CUT_POINTS_COUNT)
+            .map(|i| format!("{} {}/{}", points[i], self.landed[i], self.drawn[i]))
+            .collect();
+        let Self { walk, log, flipped, .. } = self;
+        format!(
+            "cuts landed/drawn [{}]; walking cuts: {walk} in a walk, {log} at a word waiting \
+             for its log, {flipped} after the flip",
+            cuts.join(", ")
+        )
+    }
+
+    fn manifest_tail(&self) -> String {
+        let Self { walk, log, flipped, .. } = self;
+        let drawn: u64 = self.drawn.iter().sum();
+        let landed: u64 = self.landed.iter().sum();
+        format!("cuts_drawn={drawn} cuts_landed={landed} walk={walk} log={log} flipped={flipped}")
+    }
+
+    fn shard_end_clauses(&self) -> Vec<String> {
+        let points = inf_sim::index_ddl::CUT_POINTS;
+        let mut clauses: Vec<String> = (0..CUT_POINTS_COUNT)
+            .filter(|&i| self.drawn[i] >= CUT_DRAWS_JUDGED && self.landed[i] == 0)
+            .map(|i| {
+                format!(
+                    "VACUOUS m45-ddl-cut: {} drawn {} times, never inside its window",
+                    points[i], self.drawn[i]
+                )
+            })
+            .collect();
+        let walking: u64 = (0..CUT_POINTS_COUNT)
+            .filter(|&i| points[i].starts_with("walking/"))
+            .map(|i| self.drawn[i])
+            .sum();
+        if walking >= WALK_LANDING_DRAWS_JUDGED && self.walk == 0 {
+            clauses.push(format!("VACUOUS m45-ddl-cut: {walking} walking cuts, none in a walk"));
+        }
+        if walking >= WALK_DRAWS_JUDGED && self.log == 0 {
+            clauses.push(format!(
+                "VACUOUS m45-ddl-cut: {walking} walking cuts, none at a word waiting for its log"
+            ));
+        }
+        clauses
     }
 }
 
