@@ -22,8 +22,9 @@
 //! `everysec`, cut between a walk's end and its log's sync and again after
 //! the sync (no durable `Ready` before it, and none kept over a document
 //! after the boot), and a loss during a first walk cut while its restart is
-//! owed. Two wide lives follow, one cell and two: every index the node may
-//! hold, lost at once on one cell. Every row asserts its own engagement.
+//! owed. Three wide lives follow, each a loss at once on one cell: every
+//! index the node may hold at one cell and at two, and one index at 64 cells.
+//! Every row asserts its own engagement.
 //!
 //! `m45-ddl-cut` ([`cut`]) is the sweep's half: one life a seed, its power cut
 //! drawn from the programs' stages.
@@ -525,11 +526,10 @@ fn corpus(
     ns_id(node, ns)
 }
 
-fn run_observed(
-    scenario: &DdlScenario,
-    observer: TraceObserver,
-    life: fn(&mut Run<'_>, Node),
-) -> DdlReport {
+/// A life of a scenario: its rows, run on the node the setup booted.
+type Life = fn(&mut Run<'_>, Node);
+
+fn run_observed(scenario: &DdlScenario, observer: TraceObserver, life: Life) -> DdlReport {
     let mut run = Run {
         scenario,
         rng: SplitMix64::new(scenario.seed ^ 0x1D_D1),
@@ -1418,26 +1418,29 @@ fn stop_starts_none(run: &mut Run<'_>, node: &mut Node) {
     run.report.rows.push("stop-starts-none");
 }
 
-/// Documents of a wide life's corpus: enough that each cell owns some.
-const WIDE_DOCS: u64 = 64;
+/// Documents a cell of a wide life's corpus: enough that each cell owns some.
+const WIDE_DOCS: u64 = 32;
 
-/// A wide life (ADR-0216 D6; ADR-0233 D2): every index the node may hold,
-/// `INDEXES_PER_NODE_MAX`, declared on one path, then a loss on the last
-/// cell over all of them in one write. Its one slot runs the programs one at
-/// a time, never two in flight, a start each, until every index is `Ready`
-/// again at the generations the starts' order gives. At one cell the
-/// programs send no leg.
-fn wide(run: &mut Run<'_>, mut node: Node) {
+/// A wide life (ADR-0216 D6; ADR-0233 D2): `INDEXES` indexes declared on one
+/// path, then a loss on the last cell over all of them in one write. Its one
+/// slot runs the programs one at a time, never two in flight, a start each,
+/// none refused or overtaken, until every index is `Ready` again on every
+/// cell at the generations the programs applied in. At one cell the programs
+/// send no leg; at `N` cells each fan sends `N − 1`, one at a time.
+fn wide<const INDEXES: usize>(run: &mut Run<'_>, mut node: Node) {
     let cell = run.scenario.cells - 1;
-    let row = if cell == 0 { "own-wide-one-cell" } else { "own-wide" };
+    let row = match run.scenario.cells {
+        1 => "own-wide-one-cell",
+        2 => "own-wide",
+        _ => "own-wide-many-cells",
+    };
     let mut client = MiniClient::connect(&mut node, usize::from(cell));
     let Some(ns) = corpus(run, &mut node, &mut client, b"wd", b"always") else { return };
     if let Some(catalog) = meta(&run.disk) {
         run.model.next_id = catalog.index.next_id;
         run.model.next_generation = catalog.index.next_generation;
     }
-    let names: Vec<Vec<u8>> =
-        (0..inf_store::INDEXES_PER_NODE_MAX).map(|n| format!("w{n}").into_bytes()).collect();
+    let names: Vec<Vec<u8>> = (0..INDEXES).map(|n| format!("w{n}").into_bytes()).collect();
     for name in &names {
         let reply = run.call(&mut node, &mut client, &create_argv(name, b"wd", PATH));
         run.expect_reply(row, &reply, b"+OK\r\n");
@@ -1493,6 +1496,15 @@ fn wide_round(
         let attempts = counters(node).rebuild_attempts - before.rebuild_attempts;
         let none = requests.iter().all(|r| *r == Some(RebuildRequest::None));
         if none && node.control.ddl_holder().is_none() && attempts == ids.len() as u64 {
+            let after = counters(node);
+            let moved = [
+                after.rebuild_request_refused - before.rebuild_request_refused,
+                after.rebuild_request_overtaken - before.rebuild_request_overtaken,
+            ];
+            if moved != [0, 0] {
+                let what = format!("{row}: refused and overtaken moved {moved:?}, not [0, 0]");
+                run.report.violations.push(what);
+            }
             return wide_order(run, node, ids, row);
         }
         if !run.step(node) {
@@ -1527,10 +1539,17 @@ pub fn run_ddl_scenario(scenario: &DdlScenario) -> DdlReport {
     let observer = TraceObserver::default();
     let mut report = run_observed(scenario, observer.clone(), rows);
     report.state_hash = observer.seal().state_hash;
-    // The wide lives: one cell, whose programs send no leg, and two.
-    for cells in [1, 2] {
-        let life = DdlScenario { cells, docs: WIDE_DOCS, ..*scenario };
-        let part = run_observed(&life, TraceObserver::default(), wide);
+    // The wide lives: one cell, whose programs send no leg, and two, each
+    // with every index a node holds; 64 cells, one index, whose program's
+    // fans each send 63 legs, one at a time.
+    let lives: [(u16, Life); 3] = [
+        (1, wide::<{ inf_store::INDEXES_PER_NODE_MAX }>),
+        (2, wide::<{ inf_store::INDEXES_PER_NODE_MAX }>),
+        (64, wide::<1>),
+    ];
+    for (cells, life_of) in lives {
+        let life = DdlScenario { cells, docs: WIDE_DOCS * u64::from(cells), ..*scenario };
+        let part = run_observed(&life, TraceObserver::default(), life_of);
         report.violations.extend(part.violations);
         report.rows.extend(part.rows);
         report.quiet_checks += part.quiet_checks;
