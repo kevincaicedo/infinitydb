@@ -302,3 +302,62 @@ fn a_documents_shell_rewritten_beside_its_body_engages_no_edit_pair() {
     assert!(port.violations.is_empty(), "{:?}", port.violations);
     assert_eq!(port.engaged().get("[unheld,edit]"), Some(&2), "{:?}", port.engaged());
 }
+
+/// A stream's books leave at the end of the batch that holds its `Ended`:
+/// a consumed stream's and a cancelled one's at once, a released one's keys
+/// kept until its reply's check takes them; an effect naming its owner
+/// after that is red. Red when a stream's books outlive it.
+#[test]
+fn a_streams_books_leave_with_its_end() {
+    let mut port = Port::default();
+    let cell = CellId(0);
+    port.on_retained(
+        cell,
+        RetainedStep::Command,
+        &[opened(1), captured(1, 100, 7)],
+        &holding(1, 0),
+    );
+    port.on_retained(cell, RetainedStep::Ask, &[asked(1)], &holding(1, 0));
+    let pulled = [RetainedEffect::Pulled { owner: owner(1) }];
+    port.on_retained(cell, RetainedStep::Pull, &pulled, &holding(1, 0));
+    let end = |slot: u32, addr: u64| {
+        [
+            RetainedEffect::Ended { owner: owner(slot), capped: None },
+            RetainedEffect::Returned { owner: owner(slot), version: at(addr) },
+        ]
+    };
+    port.on_retained(cell, RetainedStep::Last, &end(1, 100), &holding(0, 0));
+    assert_eq!(port.streams_booked(), 0, "a consumed stream leaves the books");
+    // Cancelled: its books leave in the cancel's batch.
+    port.on_retained(
+        cell,
+        RetainedStep::Command,
+        &[opened(2), captured(2, 200, 8)],
+        &holding(1, 0),
+    );
+    port.on_retained(cell, RetainedStep::Cancel, &end(2, 200), &holding(0, 0));
+    assert_eq!(port.streams_booked(), 0, "a cancelled stream leaves the books");
+    // Released: its store dropped under it, its next serve ends it with no
+    // pull; its key waits for its reply's check, which takes it once.
+    port.on_retained(
+        cell,
+        RetainedStep::Command,
+        &[opened(3), captured(3, 300, 9)],
+        &holding(1, 0),
+    );
+    let flush = [RetainedEffect::StoreDropped { store: Lent::Db(0), instance: 1 }];
+    port.on_retained(cell, RetainedStep::Command, &flush, &holding(1, 0));
+    port.on_retained(cell, RetainedStep::Pull, &end(3, 300), &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.streams_booked(), 1, "the released read's key, its reply not judged");
+    assert!(port.take_released(9), "the released read's key");
+    assert!(!port.take_released(9), "taken once");
+    assert_eq!(port.streams_booked(), 0, "nothing left booked");
+    // An effect naming an owner past its end names no stream: red.
+    port.on_retained(cell, RetainedStep::Ask, &[asked(1)], &holding(0, 0));
+    assert!(
+        port.violations.iter().any(|(_, v)| v.contains("which has no stream")),
+        "{:?}",
+        port.violations
+    );
+}

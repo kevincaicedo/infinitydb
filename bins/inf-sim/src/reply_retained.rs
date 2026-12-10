@@ -536,7 +536,7 @@ impl Run {
         let mut whole = format!("${}\r\n", expect.json.len()).into_bytes();
         whole.extend_from_slice(&expect.json);
         whole.extend_from_slice(b"\r\n");
-        let released = self.tap.borrow().port.released.contains(&expect.key_hash);
+        let released = self.tap.borrow_mut().port.take_released(expect.key_hash);
         if reply == whole.as_slice() {
             self.tap.borrow_mut().reached.replies_whole += 1;
         } else if reply.first() == Some(&b'-') && released {
@@ -672,6 +672,9 @@ impl Run {
         }
         let begun = self.tap.borrow().begun[self.owner];
         for (reader, (_, key)) in readers.iter().zip(keys) {
+            // The port keeps a released read by its key: one a key at a time.
+            let reading = |c: &Client| c.expect.as_ref().is_some_and(|e| e.key == *key);
+            assert!(!self.clients.iter().any(reading), "one held read of a key at a time");
             let json = self.documents.get(*key).expect("a held read's key holds a set document");
             let key_hash = self.cells[self.owner].plane.key_hash_for_sim(0, key).expect("db 0");
             let client = &self.clients[*reader];
@@ -720,8 +723,11 @@ impl Run {
         for reader in readers {
             let Client { cell, fd, .. } = self.clients[*reader];
             self.cells[cell].net.borrow_mut().client_reset(fd);
-            // A reset reader's reply is never read: nothing to judge.
-            self.clients[*reader].expect = None;
+            // A reset reader's reply is never read: nothing to judge, and its
+            // key leaves the released reads.
+            if let Some(expect) = self.clients[*reader].expect.take() {
+                self.tap.borrow_mut().port.take_released(expect.key_hash);
+            }
         }
         let fds: Vec<RawFd> = readers.iter().map(|reader| self.clients[*reader].fd).collect();
         let closed = |run: &Run| fds.iter().all(|fd| run.cells[other].net.borrow().closed(*fd));
