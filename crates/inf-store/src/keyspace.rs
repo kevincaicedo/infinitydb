@@ -2409,6 +2409,65 @@ fn lent_of(ns: NsId) -> Lent {
     if ns.0 < FIRST_NAMED_NS_ID { Lent::Db(ns.0 as usize) } else { Lent::Named(ns) }
 }
 
+/// The retained account's harness forwarders (REPLY-BYTES-oracle §1.6):
+/// the cell's hold table with the keyspace's fold of its death counters.
+#[cfg(feature = "test-support")]
+impl Keyspace {
+    /// `evicted_keys`, and `expired_lazy` + `expired_active` (which counts
+    /// the sweep's reaps): the counters the cause register moves with.
+    fn retained_counts(&self) -> (u64, u64) {
+        let stats = self.stats();
+        (stats.evicted_keys, stats.expired_lazy + stats.expired_active)
+    }
+
+    /// Arms the cell's effect log at `bound` effects a step.
+    pub fn arm_retained(&mut self, bound: usize) {
+        self.holds.arm_retained(bound);
+    }
+
+    /// The step's drain: `seen` hears the batch and the read when the
+    /// batch holds an effect, or `always`.
+    pub fn drain_retained(
+        &mut self,
+        now_ms: u64,
+        always: bool,
+        seen: impl FnOnce(&[crate::RetainedEffect], &crate::RetainedRead),
+    ) {
+        let counts = self.retained_counts();
+        self.holds.drain_retained(now_ms, counts, always, seen);
+    }
+
+    /// The account read between iterations.
+    pub fn retained_read(&mut self, now_ms: u64) -> crate::RetainedRead {
+        let counts = self.retained_counts();
+        self.holds.retained_read(now_ms, counts).clone()
+    }
+
+    /// Whether the account has a Queued version: a release turn's drain
+    /// is handed even empty then (ADR-0229 A2 rule 4).
+    #[must_use]
+    pub fn retained_queued(&self) -> bool {
+        self.holds.retained_queued()
+    }
+
+    /// The test's retained cap, on an empty account.
+    pub fn set_retained_cap_for_sim(&mut self, bytes: u64) {
+        self.holds.set_retained_cap_for_sim(bytes);
+    }
+
+    /// The test's MAINTAIN turn count, on an empty account.
+    pub fn set_reply_turn_for_sim(&mut self, versions: u64) {
+        self.holds.set_reply_turn_for_sim(versions);
+    }
+
+    /// The keyed hash a death entry's `Retired` carries for `key` of
+    /// database `db`: `None` where the store is not materialized.
+    #[must_use]
+    pub fn key_hash_for_sim(&self, db: usize, key: &[u8]) -> Option<u64> {
+        self.db(db).map(|store| store.hash_key(key))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3225,64 +3284,5 @@ mod tests {
         assert_eq!(ks.db_mut(0).len(), 2, "digest must not reap");
         // Before the deadline both entries count.
         assert_eq!(ks.state_digest(now).entries, 2);
-    }
-}
-
-/// The retained account's harness forwarders (REPLY-BYTES-oracle §1.6):
-/// the cell's hold table with the keyspace's fold of its death counters.
-#[cfg(feature = "test-support")]
-impl Keyspace {
-    /// `evicted_keys`, and `expired_lazy` + `expired_active` (which counts
-    /// the sweep's reaps): the counters the cause register moves with.
-    fn retained_counts(&self) -> (u64, u64) {
-        let stats = self.stats();
-        (stats.evicted_keys, stats.expired_lazy + stats.expired_active)
-    }
-
-    /// Arms the cell's effect log at `bound` effects a step.
-    pub fn arm_retained(&mut self, bound: usize) {
-        self.holds.arm_retained(bound);
-    }
-
-    /// The step's drain: `seen` hears the batch and the read when the
-    /// batch holds an effect, or `always`.
-    pub fn drain_retained(
-        &mut self,
-        now_ms: u64,
-        always: bool,
-        seen: impl FnOnce(&[crate::RetainedEffect], &crate::RetainedRead),
-    ) {
-        let counts = self.retained_counts();
-        self.holds.drain_retained(now_ms, counts, always, seen);
-    }
-
-    /// The account read between iterations.
-    pub fn retained_read(&mut self, now_ms: u64) -> crate::RetainedRead {
-        let counts = self.retained_counts();
-        self.holds.retained_read(now_ms, counts).clone()
-    }
-
-    /// Whether the account has a Queued version: a release turn's drain
-    /// is handed even empty then (ADR-0229 A2 rule 4).
-    #[must_use]
-    pub fn retained_queued(&self) -> bool {
-        self.holds.retained_queued()
-    }
-
-    /// The test's retained cap, on an empty account.
-    pub fn set_retained_cap_for_sim(&mut self, bytes: u64) {
-        self.holds.set_retained_cap_for_sim(bytes);
-    }
-
-    /// The test's MAINTAIN turn count, on an empty account.
-    pub fn set_reply_turn_for_sim(&mut self, versions: u64) {
-        self.holds.set_reply_turn_for_sim(versions);
-    }
-
-    /// The keyed hash a death entry's `Retired` carries for `key` of
-    /// database `db`: `None` where the store is not materialized.
-    #[must_use]
-    pub fn key_hash_for_sim(&self, db: usize, key: &[u8]) -> Option<u64> {
-        self.db(db).map(|store| store.hash_key(key))
     }
 }
