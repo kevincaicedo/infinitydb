@@ -1399,7 +1399,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// connection slots, so a stop waits for no program).
     #[cfg(feature = "doc")]
     fn start_idx_rebuild(&self, cx: &mut LoopCx<'_>) {
-        if self.stop_phase() != StopPhase::Serving || cx.now < self.shared.idx_rebuild_due.get() {
+        // The plant: a stopping cell starts programs as a serving one does.
+        let stopping =
+            self.stop_phase() != StopPhase::Serving && !cfg!(inf_canary_ddl_stopping_cell_starts);
+        if stopping || cx.now < self.shared.idx_rebuild_due.get() {
             return;
         }
         if self.shared.control.borrow().is_none() {

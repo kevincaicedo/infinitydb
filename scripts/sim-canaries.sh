@@ -1603,6 +1603,9 @@ ordered_rows=(
   # ADR-0216 D3 step 2: a validate leg changes nothing but its reservation. Planted, it
   # applies its verb, and a program another cell refuses leaves it declared.
   "inf_canary_ddl_refused_applies crate-test inf-store test:index_prospect a_released_create_leaves_the_cell_as_it_was a released validate leg declared nothing"
+  # ADR-0216 D6: a refused program delays its cell's next by its retry delay on the loop's
+  # clock. Planted, the refusal sets no delay, and the next program starts at once.
+  "inf_canary_ddl_refused_sets_no_delay m45-ddl own-refused: the next program"
   # ADR-0216 D3: a refused program's release fan ends every cell's reservation.
   # Planted, it leaves the origin's.
   "inf_canary_ddl_release_skips_cell m45-ddl reservation-ends:"
@@ -1612,6 +1615,9 @@ ordered_rows=(
   # ADR-0216 D6: the cell's own program rechecks its request under the ticket, so a request a
   # client's REBUILD moved runs no second rebuild. Planted, the recheck is skipped.
   "inf_canary_ddl_request_skips_recheck crate-test inf-store test:index_prospect a_moved_request_fails_the_programs_rechecks the ticket's recheck sees the request moved"
+  # The same at the wire: a client's REBUILD takes the ticket first, and the cell's program
+  # finds its request gone. Planted, it rebuilds a second time.
+  "inf_canary_ddl_request_skips_recheck m45-ddl own-race:"
   # ADR-0227 D14: a restart owed is a rebuild that walks by itself, so its window
   # answers `CapacityBusy`. Planted, it answers the stopped window.
   "inf_canary_ddl_restart_answers_limit crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it its restart will walk"
@@ -1635,6 +1641,9 @@ ordered_rows=(
   # ADR-0227 D21 rules 1-2 (its falsifier 14's control): a copy that stops on its own, its bit
   # clear, marks its generation, and every such copy elsewhere parks. Planted, no mark.
   "inf_canary_ddl_stop_reports_nothing crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready every copy that never read Ready is parked by the mark"
+  # ADR-0233 OD-5 (a): a cell past Serving starts no program of its own. Planted, a stopping
+  # cell starts one at its delay's end.
+  "inf_canary_ddl_stopping_cell_starts m45-ddl stop-starts-none: cell 1 started"
   # ADR-0216 D5, D6: a stuck request answers LimitReached, as no retry clears it. Planted, it
   # answers CapacityBusy, as if it returned by itself.
   "inf_canary_ddl_stuck_answers_busy crate-test inf-store test:index_prospect a_cells_own_request_runs_in_flight_and_ends_by_its_program a stuck request answers the limit"

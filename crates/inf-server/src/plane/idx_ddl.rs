@@ -429,7 +429,11 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
                 shared.recycle_reply_buf(reply.into_bytes());
             }
             let due = shared.now.get().0.saturating_add(crate::limits::IDX_REBUILD_RETRY.0);
-            shared.idx_rebuild_due.set(Nanos(due));
+            // The plant: the refusal sets no delay, so the cell's next
+            // program starts at its next tick.
+            if !cfg!(inf_canary_ddl_refused_sets_no_delay) {
+                shared.idx_rebuild_due.set(Nanos(due));
+            }
             RebuildUnapplied::Refused
         }
         RebuildEnd::Spent => RebuildUnapplied::Spent,
