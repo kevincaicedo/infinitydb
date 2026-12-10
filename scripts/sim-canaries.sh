@@ -2034,6 +2034,9 @@ ordered_rows=(
   # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
   # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
   "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
+  # error, never `Done`. Planted, the stuck arms close the page `Done`.
+  "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model an_open_bound_with_nothing_consumed_is_stuck_not_done assertion"
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"

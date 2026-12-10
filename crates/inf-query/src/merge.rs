@@ -87,6 +87,10 @@ pub enum Step {
     Refill { cell: CellId, from: Option<(OrderKey, Seek)> },
     /// The page is complete.
     Close(PageClose),
+    /// The page's progress invariant broke: an open bound with nothing
+    /// consumed. The statement's error (`-ERR internal: query page`), never
+    /// its end: a page that held a candidate does not close as `Done`.
+    Stuck,
 }
 
 struct Leg {
@@ -235,6 +239,15 @@ impl Merge {
         let left_under = self.head().is_some_and(|(item, _)| {
             bound.as_ref().is_none_or(|s| s.as_ref().is_some_and(|s| item.at <= *s))
         });
+        // The two arms with nothing consumed under an open bound cannot be
+        // reached from legs the codec admits (an open leg names its
+        // frontier); they answer the statement's error, never its end.
+        // The plant: the stuck arms end the statement, as `Done`.
+        let stuck = if cfg!(inf_canary_merge_stuck_closes_done) {
+            Step::Close(PageClose::Done)
+        } else {
+            Step::Stuck
+        };
         let close = match (bound, left_under) {
             _ if limit_spent => PageClose::Done,
             (None, false) => PageClose::Done,
@@ -242,17 +255,11 @@ impl Merge {
                 (Some(s), _) => PageClose::Resume(s),
                 // A leg that consumed nothing: resume where the page did.
                 (None, Some(last)) => PageClose::Resume(last),
-                (None, None) => {
-                    debug_assert!(false, "a page with a candidate consumes one");
-                    return Step::Close(PageClose::Done);
-                }
+                (None, None) => return stuck,
             },
             (_, true) => match self.last.clone() {
                 Some(last) => PageClose::Resume(last),
-                None => {
-                    debug_assert!(false, "a page with a candidate consumes one");
-                    PageClose::Done
-                }
+                None => return stuck,
             },
         };
         Step::Close(close)

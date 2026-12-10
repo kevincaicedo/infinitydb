@@ -364,6 +364,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_match_cap_sweeps)',
     'cfg(inf_canary_merge_own_cell_after)',
     'cfg(inf_canary_merge_past_safe_bound)',
+    'cfg(inf_canary_merge_stuck_closes_done)',
     'cfg(inf_canary_mini_skips_guard)',
     'cfg(inf_canary_move_at_ceiling)',
     'cfg(inf_canary_move_count_ordinal)',

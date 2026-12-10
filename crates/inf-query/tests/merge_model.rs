@@ -152,6 +152,7 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
                     merge.refilled(leg(world, usize::from(cell.0), from, left));
                 }
                 Step::Close(close) => break close,
+                Step::Stuck => panic!("a world's legs never leave the merge stuck"),
             }
         };
         match close {
@@ -259,4 +260,16 @@ fn an_item_over_b_on_an_empty_page_is_emitted_alone() {
     let mut merge = Merge::new(legs, room, 0);
     assert!(matches!(merge.step(), Step::Emit(LegItem { at: a, .. }) if a == at(1)));
     assert_eq!(merge.step(), Step::Close(PageClose::Resume(at(1))), "alone, then W");
+}
+
+/// An open leg that consumed nothing, with no refill left and nothing
+/// emitted: the merge answers its typed `Stuck`, the statement's error,
+/// never `Done`, which would end a range that still holds entries.
+#[test]
+fn an_open_bound_with_nothing_consumed_is_stuck_not_done() {
+    let legs =
+        vec![LegPage { cell: CellId(0), end: PageEnd::Budget, items: vec![], frontier: None }];
+    let room = PageRoom { items: 10, limit_remaining: None, bytes: 10 };
+    let mut merge = Merge::new(legs, room, 0);
+    assert_eq!(merge.step(), Step::Stuck);
 }
