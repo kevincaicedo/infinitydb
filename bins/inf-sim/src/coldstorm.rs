@@ -786,7 +786,7 @@ fn mutate_round(world: &mut World, rng: &mut SplitMix64, ops: &mut u64, budget: 
     if issued_after != issued_before {
         world.violation(
             Clause::here(),
-            "mutation round issued a cold read (§3.3 index-only rule broken)".into(),
+            "mutation round issued a cold read: the write path reads the index only".into(),
         );
     }
 }
