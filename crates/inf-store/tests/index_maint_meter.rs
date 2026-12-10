@@ -3728,8 +3728,9 @@ fn a_run_of_deaths_is_one_budget_a_tick() {
 /// converge, reads the mark at step (1) before its pick: its copy parks by
 /// the mark, never walks, unkept, and stays parked (ADR-0227 D21 rules 1 to
 /// 3, and its falsifier 14). A third copy that has read `Ready` is
-/// spared, counted once. Planted, the stop reports nothing and B converges
-/// (`inf_canary_ddl_stop_reports_nothing`, falsifier 14's control).
+/// spared, never read against the board. Planted, the stop reports nothing
+/// and B converges (`inf_canary_ddl_stop_reports_nothing`, falsifier 14's
+/// control).
 #[test]
 fn a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready() {
     let json = format!(r#"{{"a":{},"b":{}}}"#, array(60, "0"), array(60, "1"));

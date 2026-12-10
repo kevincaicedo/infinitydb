@@ -1351,9 +1351,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 if let Some(control) = self.shared.control.borrow().as_ref() {
                     let board = control.index_board();
                     let cell = self.shared.cell.0;
-                    // Step (4): the whole row every tick (ADR-0216 D7; ADR-0227
-                    // D21 rule 1), its words and its stop marks, 0 where none
-                    // is reported: it makes the D17 rank rule self-healing.
+                    // Step (4): the row as this tick reports it (ADR-0216 D7;
+                    // ADR-0227 D21 rule 1), its words and its stop marks, 0
+                    // where none is reported, each stored only where it
+                    // changed: it makes the D17 rank rule self-healing.
                     // The ranks are derived once for the tick's reads.
                     let ranks = store.idx_slot_ranks();
                     let mut words = [0u64; crate::control::INDEX_SLOTS];

@@ -662,7 +662,7 @@ fn apply_store(
 /// apply is a defect under the ticket, and the node stops (ADR-0189 D4).
 /// A `DROP` or a `REBUILD` takes its generation's word and stop mark off this
 /// cell's row (ADR-0227 D21 rule 1); every other word stands, and the next
-/// tick writes the whole row again (ADR-0216 D7).
+/// tick's step (4) stores each word and mark that changed (ADR-0216 D7).
 fn apply_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     receipt: Receipt<'_>,
