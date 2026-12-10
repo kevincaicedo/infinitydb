@@ -55,6 +55,8 @@ const STEPS_MAX: u64 = 400_000;
 /// hands out in this life, so no program meets it.
 const HOST_INDEX: IndexId = IndexId(63);
 const RESERVE: &[u8] = b"-OOM index reservation refused\r\n";
+/// `CapacityBusy(Index)`: a write meeting an index whose rebuild is asked.
+const BUSY: &[u8] = b"-TRYAGAIN index capacity in use\r\n";
 /// The path every index of both scenarios declares: a string in every
 /// document (the corpus's `price` is a number, which a `string` index never
 /// holds), so each tree holds an entry a document.
@@ -691,19 +693,18 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
 
 /// Cell 1's own programs, one at a time (ADR-0216 D6; ADR-0233 D2): a loss
 /// on its two `Ready` indexes asks both, and its one slot runs them in turn,
-/// the next after the id it last started, wrapping. Then the same with the
-/// first program's validate leg refused (`idx_validate_refuse`), the cell's
-/// client keeping it busy: no program starts there until its retry delay has
-/// passed on the loop's clock, and the other index's program is the next.
+/// the next after the id it last started, wrapping. Then the refused rounds,
+/// the client's race from either side, and the slot behind the ticket.
 fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     let id = |run: &Run<'_>, name: &[u8]| run.model.live.get(name).map(|e| e.id);
     let (Some(first), Some(tag)) = (id(run, b"first"), id(run, b"tag")) else {
         return run.report.violations.push("own-two VACUOUS: first and tag not both live".into());
     };
+    let ids = [first, tag];
     // Cell 1 last started `first`'s program (loss-on-ready), so `tag` runs
     // first, then `first`: two generations, in that order, which the quiet
     // point reads off the catalog and every cell.
-    let Some(trace) = own_round(run, node, c1, (ns, [first, tag]), ("own-two", false)) else {
+    let Some(trace) = own_round(run, node, c1, (ns, ids), ("own-two", false)) else {
         return;
     };
     if trace.refused_at.is_some() {
@@ -716,44 +717,88 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
     if run.red() {
         return;
     }
-    // `tag`'s program, next after `first`, is refused at cell 1's own leg,
-    // the first validate the program runs; `first`'s follows the delay.
+    let shipped = inf_server::limits::IDX_REBUILD_RETRY;
+    // `tag`'s program, next after `first`, is the one refused.
+    refused_round(run, node, c1, (ns, ids, tag), ("own-refused", shipped));
+    if run.red() {
+        return;
+    }
+    client_first(run, node, c1, (ns, ids));
+    if run.red() {
+        return;
+    }
+    // R1's control leg: the same round with the delay at its floor.
+    let floor = inf_server::limits::IDX_REBUILD_RETRY_MIN;
+    // After own-race's `tag`, `first`'s program is the one refused.
+    refused_round(run, node, c1, (ns, ids, first), ("own-refused-floor", floor));
+    if run.red() {
+        return;
+    }
+    cell_first(run, node, c1, (ns, ids));
+    if run.red() {
+        return;
+    }
+    slot_behind_ticket(run, node, c1, (ns, ids));
+}
+
+/// The name the model holds `id` under.
+fn name_of(model: &Model, id: IndexId) -> Option<Vec<u8>> {
+    model.live.iter().find(|(_, expect)| expect.id == id).map(|(name, _)| name.clone())
+}
+
+/// The next program's validate leg refused once (`idx_validate_refuse`), the
+/// cell's client keeping it busy: no program starts there until cell 1's
+/// retry delay has passed on the loop's clock, however many MAINTAIN passes
+/// ran, and the other index's program is the next, the rotation going on
+/// past the `refused` one; the refused index's follows. `retry` is the delay
+/// the round sets on cell 1 and reads the program's start against; the
+/// shipped delay stands again after it.
+fn refused_round(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, ids, refused): (NsId, [IndexId; 2], IndexId),
+    (row, retry): (&'static str, Nanos),
+) {
+    if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
+        let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
+        return run.report.violations.push(what);
+    }
+    // The program refused is the first started, at cell 1's own leg.
     fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
-    let traced = own_round(run, node, c1, (ns, [first, tag]), ("own-refused", true));
+    let traced = own_round(run, node, c1, (ns, ids), (row, true));
     fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
-    let Some(trace) = traced else { return };
-    // The first start seen after the refusal: `first`'s, the rotation going
-    // on past the refused `tag`.
+    let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
+    let (Some(trace), Ok(())) = (traced, shipped) else { return };
+    // The first start seen after the refusal.
     let next = trace.refused_at.and_then(|(at, ..)| trace.starts.get(at).copied());
     let (Some((_, before, after)), Some((id, quiet_at, started_at))) = (trace.refused_at, next)
     else {
         let starts: Vec<IndexId> = trace.starts.iter().map(|s| s.0).collect();
-        let what =
-            format!("own-refused VACUOUS: refused {:?}, starts {starts:?}", trace.refused_at);
+        let what = format!("{row} VACUOUS: refused {:?}, starts {starts:?}", trace.refused_at);
         return run.report.violations.push(what);
     };
-    if id != first {
-        run.report.violations.push(format!("own-refused: {id:?} started next, not {first:?}"));
+    if id == refused {
+        run.report.violations.push(format!("{row}: the refused {id:?} started next"));
     }
     // The refusal fell in (before, after]; the delay runs from it.
-    let retry = inf_server::limits::IDX_REBUILD_RETRY.0;
+    let retry = retry.0;
     if started_at.0 < before.0 + retry {
-        let early = format!("own-refused: the next program at {started_at:?}, before {retry} ns");
+        let early = format!("{row}: the next program at {started_at:?}, before {retry} ns");
         run.report.violations.push(early);
     }
     // A hang bound past the delay: four steps of the clock.
     if quiet_at.0 > after.0 + retry + 4 * run.scenario.step_ns_max {
-        let late = format!("own-refused: no program by {quiet_at:?}, past the delay's end");
+        let late = format!("{row}: no program by {quiet_at:?}, past the delay's end");
         run.report.violations.push(late);
     }
-    run.model.rebuild(b"first");
-    run.model.rebuild(b"tag");
-    quiet(run, node, "own-refused");
-    run.report.rows.push("own-refused");
-    if run.red() {
-        return;
+    for id in [id, refused] {
+        if let Some(name) = name_of(&run.model, id) {
+            run.model.rebuild(&name);
+        }
     }
-    client_first(run, node, c1, (ns, [first, tag]));
+    quiet(run, node, row);
+    run.report.rows.push(row);
 }
 
 /// A client's `REBUILD` racing the cell's own (ADR-0216 D6): the lost write and the
@@ -818,6 +863,167 @@ fn client_first(
     run.model.rebuild(b"tag");
     quiet(run, node, "own-race");
     run.report.rows.push("own-race");
+}
+
+/// A loss on cell 1 over `ids` by a write of `value` the plane loses the
+/// bracket of: both asked there. `false` with the row's violation.
+fn lose_on_cell1(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (row, value): (&str, &[u8]),
+) -> bool {
+    let lost = node.plane(1).keyspace().idx_counters_total().bracket_lost;
+    node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
+    let key = run.key_on(1);
+    let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.tag", value]);
+    run.expect_reply(row, &reply, b"+OK\r\n");
+    let engaged = node.plane(1).keyspace().idx_counters_total().bracket_lost == lost + 1;
+    if !engaged {
+        run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
+    }
+    engaged && !run.red()
+}
+
+/// The index of `ids` whose request on cell 1 reads `want`, the first.
+fn reading(node: &Node, (ns, ids): (NsId, [IndexId; 2]), want: RebuildRequest) -> Option<IndexId> {
+    let ks = node.plane(1).keyspace();
+    ids.into_iter().find(|id| ks.idx_rebuild_request(ns, *id) == Some(want))
+}
+
+/// The cell's program first (ADR-0216 D6): a loss on cell 1 asks both, its
+/// program for the next index takes the ticket, and only then a client of
+/// cell 0 asks a `REBUILD` of that index. The cell's program applies; the
+/// client's reads its pair under the ticket and moves a second generation,
+/// `+OK`; nothing is overtaken, and the other index's program runs too.
+fn cell_first(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, ids): (NsId, [IndexId; 2]),
+) {
+    let counters = |node: &Node| node.plane(1).keyspace().idx_counters_total();
+    let before = counters(node);
+    if !lose_on_cell1(run, node, c1, ("cell-first", b"\"cell-first\"")) {
+        return;
+    }
+    let holds = |node: &Node| {
+        node.control.ddl_holder() == Some(1)
+            && reading(node, (ns, ids), RebuildRequest::InFlight).is_some()
+    };
+    if !run.until(node, "cell-first VACUOUS: cell 1's program never held the ticket", holds) {
+        return;
+    }
+    let raced = reading(node, (ns, ids), RebuildRequest::InFlight).unwrap_or(ids[0]);
+    let other = if raced == ids[0] { ids[1] } else { ids[0] };
+    let (Some(name), Some(other_name)) = (name_of(&run.model, raced), name_of(&run.model, other))
+    else {
+        return run.report.violations.push("cell-first: an index the model lacks".into());
+    };
+    let mut c0 = MiniClient::connect(node, 0);
+    let reply = run.call(node, &mut c0, &[b"INF.IDX", b"REBUILD", &name, b"ON", b"dd"]);
+    run.expect_reply("cell-first: the client's rebuild", &reply, b"+OK\r\n");
+    let ended = |node: &Node| {
+        node.control.ddl_holder().is_none()
+            && counters(node).rebuild_attempts == before.rebuild_attempts + 2
+            && ids.iter().all(|id| {
+                node.plane(1).keyspace().idx_rebuild_request(ns, *id) == Some(RebuildRequest::None)
+            })
+    };
+    if !run.until(node, "cell-first: the programs", ended) {
+        return;
+    }
+    let after = counters(node);
+    let moved = [
+        after.rebuild_request_overtaken - before.rebuild_request_overtaken,
+        after.rebuild_request_refused - before.rebuild_request_refused,
+    ];
+    if moved != [0, 0] {
+        let what = format!("cell-first: overtaken and refused moved {moved:?}, not [0, 0]");
+        run.report.violations.push(what);
+    }
+    // Three generations: the other index's program ran before the race,
+    // between its two moves or after them, as the slot and the ticket's
+    // waits served it.
+    let ks = node.plane(1).keyspace();
+    let other_at = ks.idx_registry().get_by_id(other).map(|s| s.generation);
+    drop(ks);
+    let order: [&[u8]; 3] = match other_at.map(|g| g.wrapping_sub(run.model.next_generation)) {
+        Some(0) => [&other_name, &name, &name],
+        Some(1) => [&name, &other_name, &name],
+        _ => [&name, &name, &other_name],
+    };
+    for name in order {
+        run.model.rebuild(name);
+    }
+    quiet(run, node, "cell-first");
+    run.report.rows.push("cell-first");
+}
+
+/// The slot behind the ticket (ADR-0233 D2): a client of cell 0 `CREATE`s,
+/// its program holding the ticket while the writer's answer is held; a loss
+/// on cell 1 asks both indexes, cell 1's one program parks on the ticket and
+/// the other request waits asked, and a write meeting them answers
+/// `CapacityBusy(Index)`. Released, the `CREATE` applies, then both
+/// programs in order; the index it made is dropped after.
+fn slot_behind_ticket(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, ids): (NsId, [IndexId; 2]),
+) {
+    let attempts = node.plane(1).keyspace().idx_counters_total().rebuild_attempts;
+    let mut c0 = MiniClient::connect(node, 0);
+    node.hold_inbox = true;
+    c0.send(node, &create_argv(b"slot", b"dd", PATH));
+    let held = |node: &Node| node.control.ddl_holder() == Some(0);
+    let behind = |node: &Node| {
+        held(node)
+            && reading(node, (ns, ids), RebuildRequest::InFlight).is_some()
+            && reading(node, (ns, ids), RebuildRequest::Asked).is_some()
+    };
+    let parked = run.until(node, "slot VACUOUS: the CREATE never held the ticket", held)
+        && lose_on_cell1(run, node, c1, ("slot", b"\"slot\""))
+        && run.until(node, "slot VACUOUS: no program parked behind the ticket", behind);
+    if parked {
+        let key = run.key_on(1);
+        let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.tag", b"\"waits\""]);
+        run.expect_reply("slot: a write meeting the asked index", &reply, BUSY);
+    }
+    let order = [RebuildRequest::InFlight, RebuildRequest::Asked]
+        .map(|want| reading(node, (ns, ids), want).and_then(|id| name_of(&run.model, id)));
+    node.hold_inbox = false;
+    if !parked || run.red() {
+        return;
+    }
+    let mut created = None;
+    for _ in 0..STEPS_MAX {
+        created = c0.recv(node);
+        if created.is_some() || !run.step(node) {
+            break;
+        }
+    }
+    run.expect_reply("slot: create", &created.unwrap_or_default(), b"+OK\r\n");
+    let ended = |node: &Node| {
+        node.control.ddl_holder().is_none()
+            && node.plane(1).keyspace().idx_counters_total().rebuild_attempts == attempts + 2
+    };
+    if !run.until(node, "slot: the programs", ended) {
+        return;
+    }
+    run.model.create(b"slot", ns);
+    for name in order.into_iter().flatten() {
+        run.model.rebuild(&name);
+    }
+    quiet(run, node, "slot");
+    let reply = run.call(node, &mut c0, &[b"INF.IDX", b"DROP", b"slot", b"ON", b"dd"]);
+    run.expect_reply("slot: drop", &reply, b"+OK\r\n");
+    run.model.live.remove(b"slot".as_slice());
+    let done =
+        |node: &Node| (0..2).all(|c| node.plane(c).keyspace().idx_reclaim_backlog() == (0, 0));
+    run.until(node, "slot: reclaim", done);
+    quiet(run, node, "slot: dropped");
+    run.report.rows.push("slot");
 }
 
 /// What one round of cell 1's own programs showed, read at each step: each
