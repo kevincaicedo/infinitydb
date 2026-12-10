@@ -430,8 +430,8 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             let reached = &report.reached;
             println!(
-                "inf-sim: scenario m45-reply-retained seed {seed:#x}: K39 frees {}, high water {} B \
-                 of bound {} B; held retirements {}, served {}, marked {}, turns freeing {}, \
+                "inf-sim: scenario m45-reply-retained seed {seed:#x}: K39 frees {}, high water \
+                 {} B of bound {} B; held retirements {}, served {}, marked {}, turns freeing {}, \
                  log high water {}; engaged {:?}; counters unread: kept, result, reserve; \
                  {} steps, hash {:#018x}",
                 reached.k39_frees,
