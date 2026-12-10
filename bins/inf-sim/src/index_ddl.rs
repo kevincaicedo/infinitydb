@@ -14,12 +14,16 @@
 //! then an operator's `REBUILD`; a first walk's stop on one cell, which parks
 //! every copy by its mark, then a `REBUILD`; a copy a `CREATE`'s apply installs
 //! after its cell read a peer's mark (the test host's per-cell apply); a
-//! `DROP` and its reclaim. Then three power cuts, each followed by a boot that
-//! must agree with the model: the log behind the catalog under `everysec`, cut
-//! between a walk's end and its log's sync and again after the sync (no
-//! durable `Ready` before it, and none kept over a document after the boot),
-//! and a loss during a first walk cut while its restart is owed. Every row
-//! asserts its own engagement.
+//! `DROP` and its reclaim. Cell 1's own programs (ADR-0216 D6): two asked
+//! at once, a refused one at the shipped retry delay and at its floor, a
+//! client's `REBUILD` racing from either side, and the slot behind the ticket
+//! a client's `CREATE` holds. Then three power cuts, each followed by a boot
+//! that must agree with the model: the log behind the catalog under
+//! `everysec`, cut between a walk's end and its log's sync and again after
+//! the sync (no durable `Ready` before it, and none kept over a document
+//! after the boot), and a loss during a first walk cut while its restart is
+//! owed. Two wide lives follow, one cell and two: every index the node may
+//! hold, lost at once on one cell. Every row asserts its own engagement.
 //!
 //! `m45-ddl-cut` ([`cut`]) is the sweep's half: one life a seed, its power cut
 //! drawn from the programs' stages.
@@ -1414,10 +1418,127 @@ fn stop_starts_none(run: &mut Run<'_>, node: &mut Node) {
     run.report.rows.push("stop-starts-none");
 }
 
+/// Documents of a wide life's corpus: enough that each cell owns some.
+const WIDE_DOCS: u64 = 64;
+
+/// A wide life (ADR-0216 D6; ADR-0233 D2): every index the node may hold,
+/// `INDEXES_PER_NODE_MAX`, declared on one path, then a loss on the last
+/// cell over all of them in one write. Its one slot runs the programs one at
+/// a time, never two in flight, a start each, until every index is `Ready`
+/// again at the generations the starts' order gives. At one cell the
+/// programs send no leg.
+fn wide(run: &mut Run<'_>, mut node: Node) {
+    let cell = run.scenario.cells - 1;
+    let row = if cell == 0 { "own-wide-one-cell" } else { "own-wide" };
+    let mut client = MiniClient::connect(&mut node, usize::from(cell));
+    let Some(ns) = corpus(run, &mut node, &mut client, b"wd", b"always") else { return };
+    if let Some(catalog) = meta(&run.disk) {
+        run.model.next_id = catalog.index.next_id;
+        run.model.next_generation = catalog.index.next_generation;
+    }
+    let names: Vec<Vec<u8>> =
+        (0..inf_store::INDEXES_PER_NODE_MAX).map(|n| format!("w{n}").into_bytes()).collect();
+    for name in &names {
+        let reply = run.call(&mut node, &mut client, &create_argv(name, b"wd", PATH));
+        run.expect_reply(row, &reply, b"+OK\r\n");
+        run.model.create(name, ns);
+        if run.red() {
+            return;
+        }
+    }
+    quiet(run, &mut node, row);
+    let ids: Vec<IndexId> =
+        names.iter().filter_map(|n| run.model.live.get(n)).map(|e| e.id).collect();
+    let Some(order) = wide_round(run, &mut node, &mut client, (ns, &ids), row) else { return };
+    for id in order {
+        if let Some(name) = name_of(&run.model, id) {
+            run.model.rebuild(&name);
+        }
+    }
+    quiet(run, &mut node, row);
+    run.report.rows.push(row);
+}
+
+/// The wide life's loss on its last cell, then steps until every request
+/// there has ended, never two in flight at a step, a program started for
+/// each: the indexes in the order their programs applied, read off their
+/// generations (one program a generation, each above the loss's).
+fn wide_round(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    client: &mut MiniClient,
+    (ns, ids): (NsId, &[IndexId]),
+    row: &str,
+) -> Option<Vec<IndexId>> {
+    let cell = usize::from(run.scenario.cells - 1);
+    let counters = |node: &Node| node.plane(cell).keyspace().idx_counters_total();
+    let before = counters(node);
+    node.plane_mut(cell).plant_index_bracket(BracketPlant::TokenLost);
+    let key = run.key_on(run.scenario.cells - 1);
+    let reply = run.call(node, client, &[b"JSON.SET", &key, b"$.tag", b"\"wide\""]);
+    run.expect_reply(row, &reply, b"+OK\r\n");
+    if counters(node).bracket_lost != before.bracket_lost + 1 {
+        run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
+        return None;
+    }
+    for _ in 0..STEPS_MAX {
+        let ks = node.plane(cell).keyspace();
+        let requests: Vec<_> = ids.iter().map(|id| ks.idx_rebuild_request(ns, *id)).collect();
+        drop(ks);
+        let flying = requests.iter().filter(|r| **r == Some(RebuildRequest::InFlight)).count();
+        if flying > 1 {
+            run.report.violations.push(format!("{row}: {flying} programs in flight"));
+            return None;
+        }
+        let attempts = counters(node).rebuild_attempts - before.rebuild_attempts;
+        let none = requests.iter().all(|r| *r == Some(RebuildRequest::None));
+        if none && node.control.ddl_holder().is_none() && attempts == ids.len() as u64 {
+            return wide_order(run, node, ids, row);
+        }
+        if !run.step(node) {
+            return None;
+        }
+    }
+    run.report.violations.push(format!("{row}: stalled before its programs ended"));
+    None
+}
+
+/// The indexes in the order their programs applied: by generation, each
+/// past the model's last, or the row's violation.
+fn wide_order(run: &mut Run<'_>, node: &Node, ids: &[IndexId], row: &str) -> Option<Vec<IndexId>> {
+    let ks = node.plane(usize::from(run.scenario.cells - 1)).keyspace();
+    let mut moved: Vec<(u64, IndexId)> = ids
+        .iter()
+        .filter_map(|id| ks.idx_registry().get_by_id(*id).map(|s| (s.generation, *id)))
+        .filter(|(generation, _)| *generation >= run.model.next_generation)
+        .collect();
+    drop(ks);
+    if moved.len() != ids.len() {
+        let what = format!("{row}: {} of {} indexes moved a generation", moved.len(), ids.len());
+        run.report.violations.push(what);
+        return None;
+    }
+    moved.sort_unstable();
+    Some(moved.into_iter().map(|(_, id)| id).collect())
+}
+
 #[must_use]
 pub fn run_ddl_scenario(scenario: &DdlScenario) -> DdlReport {
     let observer = TraceObserver::default();
     let mut report = run_observed(scenario, observer.clone(), rows);
     report.state_hash = observer.seal().state_hash;
+    // The wide lives: one cell, whose programs send no leg, and two.
+    for cells in [1, 2] {
+        let life = DdlScenario { cells, docs: WIDE_DOCS, ..*scenario };
+        let part = run_observed(&life, TraceObserver::default(), wide);
+        report.violations.extend(part.violations);
+        report.rows.extend(part.rows);
+        report.quiet_checks += part.quiet_checks;
+        report.trees_compared += part.trees_compared;
+        report.boots += part.boots;
+        report.scheduler_steps += part.scheduler_steps;
+        report.trace_hash =
+            inf_foundation::hash64(&part.trace_hash.to_le_bytes(), report.trace_hash);
+    }
     report
 }
