@@ -669,8 +669,10 @@ impl CellFabric {
                 }
             }
         }
+        // A caller may drain without a budget (`usize::MAX`): the bound
+        // saturates there.
         debug_assert!(
-            drained_total <= max + DRAIN_FRAMES_PAST_BUDGET_MAX,
+            drained_total <= max.saturating_add(DRAIN_FRAMES_PAST_BUDGET_MAX),
             "a drain returns at most one chunk past its budget"
         );
         if drained_total >= max && visited < peers {
