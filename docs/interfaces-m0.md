@@ -1193,6 +1193,19 @@ sentence as "typed error on every command").
 > when it reads its end of stream; the compatibility matrix's `QUIT` and
 > `CLIENT` rows state the differences (ADR-0196 D6, A1.6).
 
+> **Accepted 2026-12-09, implementation open — ADR-0229 A2:** under
+> `inf-server`'s `test-support` feature alone, `PlaneObserver` gains
+> `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
+> &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
+> `RetainedEffect` and `RetainedRead` exist only there. In every build
+> `RetainedStep` names the engine step a batch belongs to, its variants
+> the table of A2's design record (§1.3), and the plane holds its observer
+> as `Observed<O>`, whose `execute`, `stream` and `retained` take the step
+> their call site names and are the only way to the observer. Under the
+> feature each drains the cell's effect log before the event it forwards;
+> without it each forwards with no drain (ADR-0229 A2 rules 1, 3). Not
+> built.
+
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in
 /// infinityd, kqueue dev tier, SimDriver in inf-sim). Conn slab keyed
