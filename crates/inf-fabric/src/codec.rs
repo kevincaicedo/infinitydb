@@ -1011,14 +1011,12 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&token.0.to_le_bytes());
             encode_idx_leg(leg, out);
         }
-        Op::QueryOp { token, leg } => {
-            out.extend_from_slice(&token.0.to_le_bytes());
-            encode_query_leg(leg, out);
-        }
+        Op::QueryOp { token, leg } => encode_query_leg(*token, leg, out),
     }
 }
 
-fn encode_query_leg(leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
+fn encode_query_leg(token: FabricToken, leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
+    out.extend_from_slice(&token.0.to_le_bytes());
     match *leg {
         QueryLeg::Range { program, resume, items, limit } => {
             out.push(QUERY_LEG_RANGE);
@@ -1389,14 +1387,10 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
             let result = reader.stream_result()?;
             Op::StreamResult { progress, stream, sequence, result }
         }
-        OP_IDX_LEG => {
-            let token = reader.token()?;
-            Op::IdxLeg { token, leg: reader.idx_leg()? }
-        }
-        OP_QUERY_OP => {
-            let token = reader.token()?;
-            Op::QueryOp { token, leg: reader.query_leg()? }
-        }
+        // A struct expression evaluates its fields in the order written:
+        // the token, then the leg.
+        OP_IDX_LEG => Op::IdxLeg { token: reader.token()?, leg: reader.idx_leg()? },
+        OP_QUERY_OP => Op::QueryOp { token: reader.token()?, leg: reader.query_leg()? },
         other => return Err(CodecError::UnknownOp(other)),
     };
     if !reader.buf.is_empty() {
