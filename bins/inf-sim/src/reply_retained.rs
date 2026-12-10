@@ -42,7 +42,7 @@
 //! retirements, and FB16's, served steps, marked `Next`s and turns that
 //! free, each at least one a seed, else `VACUOUS`; so is each phase's own
 //! clause, the case its canaries read apart, and each counter of the
-//! engagement set S0 owes (`ENGAGEMENT_SET`).
+//! engagement set (`ENGAGEMENT_SET`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -115,7 +115,8 @@ const BYTES_DOC_BYTES: usize = 1_120_000;
 const _: () = assert!((BYTES_DOCS - 1) * BYTES_DOC_BYTES >= MAX_VAL_LEN);
 const _: () = assert!((BYTES_DOCS - 2) * (BYTES_DOC_BYTES + (16 << 10)) < MAX_VAL_LEN);
 const _: () = assert!(TURN_DOC_BYTES * (TURN_COUNT as usize + 1) < K39_CAP_BYTES as usize);
-/// The engagement set S0 owes (`REPLY-BYTES-oracle` §1.7), each counter
+/// The engagement set: every retirement cause, held and unheld, and each
+/// cap, revocation, store, turn and flush counter the port keeps, each
 /// above zero on every seed, else `VACUOUS`. Each pair is the port's
 /// `[held|unheld,cause]`.
 const ENGAGEMENT_SET: [&str; 19] = [
@@ -824,8 +825,9 @@ fn queued_at_once(run: &mut Run, writer: usize, keys: &[Vec<u8>], bytes: usize) 
     run.reset_readers(&readers);
 }
 
-/// OQ-4's leg at a count of 4, then the `maintain-bytes` leg at the boot
-/// cap and the const's turn (`REPLY-BYTES-oracle` §1.7).
+/// The turn's count leg at a count of 4, then the `maintain-bytes` leg at
+/// the boot cap and the const's turn: a turn stops at its count, or once
+/// its frees pass one maximum value's bytes.
 fn turns(run: &mut Run, writer: usize, tag: &str) {
     let keys: Vec<Vec<u8>> =
         (0..=TURN_COUNT).map(|i| format!("{tag}:turn:{i}").into_bytes()).collect();
@@ -906,10 +908,11 @@ impl Run {
         }
         for counter in ENGAGEMENT_SET {
             if reached.engaged.get(counter).is_none_or(|count| *count <= 0) {
-                // `unengaged-` names the clause apart from the engaged map a
-                // plain run prints.
-                let text =
-                    format!("VACUOUS reply-retained: unengaged-{counter} — no step engaged it");
+                // The clause's name is the counter's apart from the engaged
+                // map a plain run prints, in plain word characters: `[held,
+                // eviction]` reads `unengaged-held-eviction`.
+                let name = counter.trim_matches(['[', ']']).replace(',', "-");
+                let text = format!("VACUOUS reply-retained: unengaged-{name} — no step engaged it");
                 self.violations.push(text);
             }
         }
