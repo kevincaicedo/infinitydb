@@ -756,7 +756,7 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
     client_first(run, node, c1, (ns, [first, tag]));
 }
 
-/// A client's `REBUILD` racing the cell's own (§6): the lost write and the
+/// A client's `REBUILD` racing the cell's own (ADR-0216 D6): the lost write and the
 /// client's `REBUILD first`, pipelined and delivered whole, run in one
 /// iteration before cell 1's MAINTAIN, so the client's program takes the
 /// ticket first; the cell's program for `first` then finds its request
