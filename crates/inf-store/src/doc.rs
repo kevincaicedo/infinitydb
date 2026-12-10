@@ -28,7 +28,6 @@
 use crate::store::StoreMut;
 use crate::store::Unheld;
 #[cfg(feature = "doc")]
-#[cfg(feature = "doc")]
 use crate::store::{Answer, HeldArena, LiveBody};
 #[cfg(feature = "doc")]
 use inf_alloc::{Arena, ArenaAddr};
