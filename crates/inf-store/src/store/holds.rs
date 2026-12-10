@@ -30,8 +30,8 @@ use std::rc::Rc;
 
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapError, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
-    MapRetired, Retiring, SlabReserved, SlotId, Taken, WrapWithProof,
+    Admission, Cap, CapCensus, CapError, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
+    MapRetired, SlabBuilt, SlabReserved, SlabRetired, SlotId, Taken, WrapWithProof,
 };
 use inf_foundation::time::Nanos;
 use inf_log::NsId;
@@ -1345,12 +1345,12 @@ fn build_slab<T>(
     let mut builder = CappedSlab::builder(cap, census)?;
     loop {
         builder = match builder.step() {
-            Built::More(next) => next,
-            Built::Live(slab) => return Ok(slab),
-            Built::Refused(mut retiring, refused) => loop {
+            SlabBuilt::More(next) => next,
+            SlabBuilt::Live(slab) => return Ok(slab),
+            SlabBuilt::Refused(mut retiring, refused) => loop {
                 retiring = match retiring.step() {
-                    Retiring::More(next) => next,
-                    Retiring::Done => return Err(refused),
+                    SlabRetired::More(next) => next,
+                    SlabRetired::Done => return Err(refused),
                 };
             },
         };
@@ -1391,8 +1391,8 @@ fn retire_slab<T>(slab: CappedSlab<T, u32, WrapWithProof>) {
     let mut retiring = slab.retire();
     loop {
         retiring = match retiring.step() {
-            Retiring::More(next) => next,
-            Retiring::Done => return,
+            SlabRetired::More(next) => next,
+            SlabRetired::Done => return,
         };
     }
 }
