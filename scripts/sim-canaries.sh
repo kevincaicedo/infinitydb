@@ -1648,6 +1648,9 @@ ordered_rows=(
   # ADR-0216 D5, D6: a stuck request answers LimitReached, as no retry clears it. Planted, it
   # answers CapacityBusy, as if it returned by itself.
   "inf_canary_ddl_stuck_answers_busy crate-test inf-store test:index_prospect a_cells_own_request_runs_in_flight_and_ends_by_its_program a stuck request answers the limit"
+  # The same plant at the wire: cell 0's own program ends on the spent generation counter, and
+  # both protocols' writes into the stopped window answer TRYAGAIN, not the limit.
+  "inf_canary_ddl_stuck_answers_busy m45-backfill stopped-window:"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"
@@ -2783,8 +2786,9 @@ ordered_rows=(
   # (ADR-0139 A1.1). Planted, the window refuses the whole store.
   "inf_canary_window_refuses_store crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the prune keeps off"
   # The window's reply is split by its walk's state (ADR-0139 A1.4): `TRYAGAIN` only while a walk
-  # will reopen the index. Planted, the stopped window answers `TRYAGAIN` too, and the admit wire
-  # leg reads the stopped rows' bytes from both protocols' clients.
+  # will reopen the index. Planted, the stopped window (a lost bracket's request stuck on the
+  # spent generation counter) answers `TRYAGAIN` too, and the admit wire leg reads the stopped
+  # rows' bytes from both protocols' clients.
   "inf_canary_window_reply_unsplit m45-backfill stopped-window:"
   # It settles with legs out behind it, which it keeps. Planted, they are lost.
   "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs and CHANNELS behind 30 GETs"
