@@ -81,8 +81,10 @@ pub enum Step {
     /// Fetch the stub at this position, first in T on an empty page; answer
     /// [`Merge::stub_rejected`] or [`Merge::stub_streamed`].
     FetchStub(OrderKey),
-    /// Ask `cell`'s leg again from its frontier; answer [`Merge::refilled`].
-    Refill { cell: CellId, after: Option<OrderKey> },
+    /// Ask `cell`'s leg again from its frontier `F`, by the seek
+    /// [`seek_for`] sends `F`'s own cell (`Within`); `None` while the leg
+    /// consumed nothing. Answer [`Merge::refilled`].
+    Refill { cell: CellId, from: Option<(OrderKey, Seek)> },
     /// The page is complete.
     Close(PageClose),
 }
@@ -205,7 +207,12 @@ impl Merge {
         let leg = &self.legs[at];
         if leg.page.end == PageEnd::Budget && self.refills_left > 0 && self.room_left() {
             self.refills_left -= 1;
-            return Step::Refill { cell: leg.page.cell, after: leg.page.frontier.clone() };
+            let cell = leg.page.cell;
+            let from = leg.page.frontier.clone().map(|f| {
+                let seek = seek_for(&f, cell);
+                (f, seek)
+            });
+            return Step::Refill { cell, from };
         }
         self.close()
     }

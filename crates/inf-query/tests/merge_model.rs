@@ -48,12 +48,30 @@ struct World {
     limit: Option<u32>,
 }
 
-/// One leg on `cell` from `from` (exclusive, in T), as a scatter leg runs.
-fn leg(world: &World, cell: usize, from: Option<&OrderKey>, limit_left: Option<u32>) -> LegPage {
+/// Whether a leg that seeks `seek` from `p` meets `doc`, at the tree's
+/// entries as the pager does: `After` past `p`'s entry, `At` at it, and
+/// `Within` at it with the group's records through `p.pk` passed.
+fn met(doc: &Doc, (p, seek): (&OrderKey, Seek)) -> bool {
+    let (entry, at) = ((&doc.at.key, doc.at.entry_ref), (&p.key, p.entry_ref));
+    match seek {
+        Seek::After => entry > at,
+        Seek::At => entry >= at,
+        Seek::Within => entry > at || (entry == at && doc.at.pk > p.pk),
+    }
+}
+
+/// One leg on `cell` from `from`, by the seek it is sent, as a scatter leg
+/// runs.
+fn leg(
+    world: &World,
+    cell: usize,
+    from: Option<(&OrderKey, Seek)>,
+    limit_left: Option<u32>,
+) -> LegPage {
     let mut items = Vec::new();
     let mut frontier = None;
     let mut end = PageEnd::Exhausted;
-    let docs = world.cells[cell].iter().filter(|d| from.is_none_or(|f| d.at > *f));
+    let docs = world.cells[cell].iter().filter(|d| from.is_none_or(|from| met(d, from)));
     for (examined, doc) in docs.enumerate() {
         if examined == 2 * world.chunk || items.len() == world.chunk {
             end = PageEnd::Budget;
@@ -85,12 +103,9 @@ fn leg(world: &World, cell: usize, from: Option<&OrderKey>, limit_left: Option<u
     LegPage { cell: CellId(u16::try_from(cell).expect("cells")), end, items, frontier }
 }
 
-/// The leg's resume point on `cell` for `W`: after `W`'s entry under its
-/// cell, within it on its own, at it above, which by T is after `W` on
-/// every cell.
-fn from_w(w: &OrderKey, cell: usize) -> &OrderKey {
-    let _seek: Seek = seek_for(w, CellId(u16::try_from(cell).expect("cells")));
-    w
+/// The seek the next page sends `cell` from `W`.
+fn sent(w: &OrderKey, cell: usize) -> (&OrderKey, Seek) {
+    (w, seek_for(w, CellId(u16::try_from(cell).expect("cells"))))
 }
 
 fn find<'w>(world: &'w World, at: &OrderKey) -> &'w Doc {
@@ -115,7 +130,7 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
         }
         let room = PageRoom { limit_remaining: left, ..world.room };
         let legs =
-            (0..world.cells.len()).map(|c| leg(world, c, w.as_ref().map(|w| from_w(w, c)), left));
+            (0..world.cells.len()).map(|c| leg(world, c, w.as_ref().map(|w| sent(w, c)), left));
         let mut merge = Merge::new(legs.collect(), room, world.refill_rounds);
         let before = out.len();
         let close = loop {
@@ -130,10 +145,11 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
                     tally.stubs += 1;
                     merge.stub_rejected();
                 }
-                Step::Refill { cell, after } => {
+                Step::Refill { cell, from } => {
                     tally.refills += 1;
                     let left = left.map(|l| l - merge.emitted());
-                    merge.refilled(leg(world, usize::from(cell.0), after.as_ref(), left));
+                    let from = from.as_ref().map(|(f, seek)| (f, *seek));
+                    merge.refilled(leg(world, usize::from(cell.0), from, left));
                 }
                 Step::Close(close) => break close,
             }

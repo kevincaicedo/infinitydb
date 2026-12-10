@@ -2020,6 +2020,9 @@ ordered_rows=(
   # primary key (ADR-0141 D2, D4). Planted, it seeks after the entry and the group's later
   # records are lost.
   "inf_canary_merge_own_cell_after crate-test inf-query test:leg ws_own_cell_resumes_within_its_group_after_its_record later record is read"
+  # The model's legs honour the seek they are sent; planted, the own cell's After loses a group's
+  # later records and the pages are not the naive answer.
+  "inf_canary_merge_own_cell_after crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
   # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
   # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
   "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
