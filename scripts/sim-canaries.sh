@@ -2274,6 +2274,7 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_merge_is_charged_its_sites_and_its_index_once entries charged"
   "inf_canary_path_meter_off crate-test inf-doc test:apply_plan_alloc a_merge_that_changes_nothing_is_charged_at_every_site past the ceiling"
   "inf_canary_path_meter_off crate-test inf-query lib two_paths_of_one_predicate_spend_one_meter two paths, one meter"
+  "inf_canary_page_seek_after_only crate-test inf-query test:count_paging a_seek_at_a_pair_meets_it_and_after_passes_it At at (7, 5)"
   "inf_canary_path_meter_off crate-test inf-query lib a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left entries charged"
   "inf_canary_path_meter_off crate-test inf-query lib a_compare_reached_many_times_spends_the_meter an equal string at many arrivals"
   "inf_canary_path_meter_off crate-test inf-query lib fuel_and_the_meter_end_an_evaluation_apart entries charged"

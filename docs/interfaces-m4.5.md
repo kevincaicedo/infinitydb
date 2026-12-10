@@ -423,13 +423,16 @@ Status column tracks arrival.
   holds the residual's `PredicateVm` pools pre-decoded (the S08 cold
   path lives in the cache, not per execution). Rejections are never
   cached.
-- **Page step (ADR-0080 D4):** `inf_query::page::RangePager` — seek
-  (resume pair or lower edge; `OrderedCursor::resume_after`, new,
-  additive — mid-key exact), upper-edge check, scan-budget bound
-  (entries **scanned**, not matched), statement-`LIMIT` countdown,
-  resume production. S11 drives it per page and owns doc resolution,
-  TTL filtering, wire assembly, and yields; `COUNT(*)` pages return
-  {matched, scanned} — the DynamoDB `Count`/`ScannedCount` register.
+- **Page step (ADR-0141 D3, D4):** `inf_query::page::RangePager` — the
+  resume-key length gate, the seek (`Seek::After` or `Seek::At` a
+  `(key, ref)` pair, clamped to the lower edge;
+  `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
+  the scan quota (entries **examined**, not matched), then `peek` of a
+  candidate. `consume(peeked, verdict)` is the only call that moves the
+  frontier `F`, so a match the caller could not take is met again by the
+  next page; a page ends `PageEnd::{Exhausted, Limit, Budget}`, and only
+  `Budget` has a next page. S11 drives it per leg and owns resolution,
+  TTL filtering, the merge, wire assembly and yields.
 - **Scan consent:** the `FROM ns.SCAN` grammar and
   `AccessStep::Scan` compile here (grammar is one contract); S14 owns
   execution, rate limits, and the storm proof. `SCAN` is a reserved

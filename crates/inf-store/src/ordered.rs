@@ -1697,6 +1697,17 @@ impl OrderedCursor {
         cursor
     }
 
+    /// Cursor at the exact `(key, entry_ref)` pair or the first one after
+    /// it: a page's seek on a cell above the resume bound's, where the pair
+    /// itself is not yet consumed (ADR-0141 D4's `At`).
+    pub fn resume_at(key: &[u8], entry_ref: PkRef) -> OrderedCursor {
+        let mut cursor = OrderedCursor::from_start();
+        cursor.key_buf.extend_from_slice(key);
+        cursor.pos = CursorPos::AtOrAfter;
+        cursor.entry_ref = entry_ref.0;
+        cursor
+    }
+
     /// The next pair, or `None` past the end. A cursor at the end stays
     /// valid: pairs inserted later beyond the resume point will be
     /// returned by subsequent calls (the M1 SCAN posture).

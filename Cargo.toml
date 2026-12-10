@@ -88,6 +88,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_admit_moveless_word)',
     'cfg(inf_canary_admit_reserves_nothing)',
     'cfg(inf_canary_alias_blind)',
+    'cfg(inf_canary_page_seek_after_only)',
     'cfg(inf_canary_alias_members_share_walk)',
     'cfg(inf_canary_alias_no_rehash)',
     'cfg(inf_canary_attach_defect_once)',
