@@ -458,7 +458,11 @@ impl Keyspace {
     /// The cell's own program's recheck, under the ticket and at the send
     /// (ADR-0216 D6): its request still reads `InFlight` at its generation.
     #[must_use]
-    pub fn idx_rebuild_recheck(&self, start: crate::RebuildStart, at: crate::RebuildRecheck) -> bool {
+    pub fn idx_rebuild_recheck(
+        &self,
+        start: crate::RebuildStart,
+        at: crate::RebuildRecheck,
+    ) -> bool {
         // The plants: the program skips the recheck under the ticket, or at
         // the send, so a moved request runs a second rebuild.
         let skipped = match at {
