@@ -148,8 +148,30 @@ pub struct LiveBody {
     store: StoreKey,
     record: ArenaAddr,
     payload: DocPayload,
-    /// The key the open's `Captured` books this body's version to.
+}
+
+/// A live body as an open's capture takes it ([`StoreMut::open_body`]):
+/// the body, and the key its `Captured` books the body's version to. Apart
+/// from [`LiveBody`], which a stream keeps, so a key a test build logs
+/// widens no producer slot the idle bill counts.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenBody {
+    body: LiveBody,
     log_key: LogKey,
+}
+
+impl OpenBody {
+    /// The body the stream keeps and reads.
+    #[must_use]
+    pub fn body(&self) -> LiveBody {
+        self.body
+    }
+
+    /// The version a hold on the body names.
+    #[must_use]
+    pub fn version(&self) -> VersionKey {
+        self.body.version()
+    }
 }
 
 impl LiveBody {
@@ -2344,9 +2366,15 @@ impl<'a> StoreMut<'a> {
     /// which a read answers absent and captures nothing for.
     pub fn live_body(&mut self, key: &[u8], now: Nanos) -> Option<LiveBody> {
         let (record, len) = self.resolve(key, now)?;
-        let log_key = self.log_key(key);
         let payload = crate::doc::payload_of(&self.store.arena, record, len);
-        Some(LiveBody { store: self.store_key(), record, payload, log_key })
+        Some(LiveBody { store: self.store_key(), record, payload })
+    }
+
+    /// [`Self::live_body`] as an open asks for it, with the key its capture
+    /// books the version to (ADR-0229 A2).
+    pub fn open_body(&mut self, key: &[u8], now: Nanos) -> Option<OpenBody> {
+        let body = self.live_body(key, now)?;
+        Some(OpenBody { body, log_key: self.log_key(key) })
     }
 
     /// The key the open's `Captured` books its version to (ADR-0229 A2),
@@ -3550,7 +3578,7 @@ mod tests {
         let (addr, len) = store.resolve(b"tape", NOW).expect("stored");
         let payload = payload_of(&store.store.arena, addr, len);
         assert!(matches!(payload, DocPayload::Blob { .. }), "a tape");
-        let body = store.live_body(b"tape", NOW).expect("stored");
+        let body = store.open_body(b"tape", NOW).expect("stored");
         assert_eq!(body.version().arena, ArenaKind::Doc, "the hold names the blob");
         let ask = OpenAsk { kind: StreamKind::Read, versions: &[body], own_bytes: 0 };
         let reader = store.open_stream(&ask, &mut |_| {}).expect("an open with room");
@@ -3559,7 +3587,7 @@ mod tests {
         let receipt = CanonicalDoc::validate(&next).expect("canonical");
         store.json_set(b"next", &receipt, JsonSetOptions::default(), NOW).expect("json set");
         assert_eq!(store.pull(&reader), Pulled::Sources, "no cap took the read's source");
-        let lent = store.doc_bytes(body).map(<[u8]>::to_vec);
+        let lent = store.doc_bytes(body.body()).map(<[u8]>::to_vec);
         assert!(lent.as_deref() == Some(held.as_slice()), "lent the document it captured");
         let charged = store.cell().holds().retained_charge_bytes();
         assert!(charged >= PAD as u64, "the body is charged at its bytes, {charged} B");

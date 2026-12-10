@@ -304,7 +304,8 @@ impl StreamMark {
         opts: &SerializeOpts<'_>,
         now: Nanos,
     ) -> WholeOpen {
-        let Some(body) = store.live_body(key, now) else { return WholeOpen::Inline };
+        let Some(open) = store.open_body(key, now) else { return WholeOpen::Inline };
+        let body = open.body();
         let Some(emit) = measure(store, body, opts) else { return WholeOpen::Inline };
         let header = BulkHeader::of(emit.length());
         let frame = header.frame_bytes(emit.length());
@@ -322,7 +323,7 @@ impl StreamMark {
         } else {
             StreamSource::heap_bytes(&emit, &options)
         };
-        let versions = [body];
+        let versions = [open];
         let ask = OpenAsk { kind: StreamKind::Read, versions: &versions, own_bytes };
         let source = StreamSource {
             request_token: self.request_token.get(),

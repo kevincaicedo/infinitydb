@@ -17,7 +17,7 @@
 //! and the reader's cap rule frees Queued, then stalled versions.
 
 use super::{
-    Body, CellHolds, CellLend, Entry, EntryId, EntryState, LiveBody, Own, OwnerId, OwnerMark,
+    Body, CellHolds, CellLend, Entry, EntryId, EntryState, OpenBody, Own, OwnerId, OwnerMark,
     StaleOrder, StreamKind, StreamOwner, entry, table_mut,
 };
 use crate::limits::REPLY_HOLD_REFERENCES_MAX;
@@ -35,9 +35,9 @@ pub struct OpenAsk<'k> {
     /// outside L, so the reference clause never refuses it.
     pub kind: StreamKind,
     /// The live bodies its capture takes, one a naming of a key: n, at
-    /// most 1,024, each from [`crate::StoreMut::live_body`] in this
+    /// most 1,024, each from [`crate::StoreMut::open_body`] in this
     /// Prepared, so a hold names the body's version and no other.
-    pub versions: &'k [LiveBody],
+    pub versions: &'k [OpenBody],
     /// The bytes the read will own (a cold value, a copy), zero for none.
     pub own_bytes: u64,
 }
@@ -463,7 +463,7 @@ mod tests {
         REPLY_RETAINED_CHARGE_BYTES_MIN as MIN,
     };
     use crate::store::{
-        CellHolds, Lent, LiveBody, Pulled, SetOptions, StoreConfig, StreamKind, StreamLimits,
+        CellHolds, Lent, OpenBody, Pulled, SetOptions, StoreConfig, StreamKind, StreamLimits,
         StreamOwner,
     };
     use crate::{Keyspace, KeyspaceSeed};
@@ -500,16 +500,16 @@ mod tests {
         keys
     }
 
-    fn versions(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<LiveBody> {
+    fn versions(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<OpenBody> {
         let mut store = ks.lend(DB).expect("db 0");
-        keys.iter().map(|key| store.live_body(key, NOW).expect("stored")).collect()
+        keys.iter().map(|key| store.open_body(key, NOW).expect("stored")).collect()
     }
 
     /// An open of `kind` capturing `versions`, with the streams a cap ended.
     fn open_ask(
         ks: &mut Keyspace,
         kind: StreamKind,
-        versions: &[LiveBody],
+        versions: &[OpenBody],
         own_bytes: u64,
     ) -> (Result<StreamOwner, Refused>, Vec<Ended>) {
         let ask = OpenAsk { kind, versions, own_bytes };
