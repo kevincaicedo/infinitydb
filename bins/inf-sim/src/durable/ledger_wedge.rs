@@ -44,6 +44,7 @@
 //! (which no fdatasync names after the arming), and a 1 ms hold (too short
 //! for sixteen frames to land behind the seal).
 
+use crate::driver::Clause;
 use std::collections::BTreeSet;
 
 use super::*;
@@ -293,18 +294,21 @@ impl LedgerWedge {
     pub(crate) fn judge(&self, seed: u64, node: &Node, report: &mut DurableReport) {
         let stats = node.plane(0).durable_stats().unwrap_or_default();
         report.ledger_wedge = Some(self.report(&stats));
-        if let Some(vacuous) = self.vacuity(report) {
-            report.violations.push(format!("VACUOUS seed {seed:#x}: {vacuous}"));
+        if let Some((clause, vacuous)) = self.vacuity(report) {
+            report.violations.push(clause, format!("VACUOUS seed {seed:#x}: {vacuous}"));
             return;
         }
         let admitted = self.leg.ids_admitted();
         if self.appeared.len() > admitted {
-            report.violations.push(format!(
-                "LEDGER WEDGE VIOLATION seed {seed:#x}: wedge-ids-over — {} segment id(s) \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "LEDGER WEDGE VIOLATION seed {seed:#x}: wedge-ids-over — {} segment id(s) \
                  appeared inside the hold, {admitted} admitted: {:?}",
-                self.appeared.len(),
-                self.appeared
-            ));
+                    self.appeared.len(),
+                    self.appeared
+                ),
+            );
         }
         let counted = stats.frame_waits_ledger;
         let uncounted = match self.leg {
@@ -312,48 +316,53 @@ impl LedgerWedge {
             LedgerWedgeLeg::Control => counted > 0,
         };
         if uncounted {
-            report.violations.push(format!(
-                "LEDGER WEDGE VIOLATION seed {seed:#x}: wedge-hold-uncounted — the {} leg read \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "LEDGER WEDGE VIOLATION seed {seed:#x}: wedge-hold-uncounted — the {} leg read \
                  frame_waits_ledger {counted}",
-                self.leg.name()
-            ));
+                    self.leg.name()
+                ),
+            );
         }
         let cap = u64::from(inf_log::limits::FSYNC_LEDGER_ENTRIES);
         if report.fsync_entries_max > cap {
-            report.violations.push(format!(
-                "LEDGER WEDGE VIOLATION seed {seed:#x}: wedge-ledger-over — {} unfolded ledger \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "LEDGER WEDGE VIOLATION seed {seed:#x}: wedge-ledger-over — {} unfolded ledger \
                  entries against the cap of {cap}",
-                report.fsync_entries_max
-            ));
+                    report.fsync_entries_max
+                ),
+            );
         }
     }
 
-    /// The first vacuity clause that fails, by its token.
-    fn vacuity(&self, report: &DurableReport) -> Option<String> {
+    /// The first vacuity clause that fails: the line that decides it, and
+    /// its token and reading.
+    fn vacuity(&self, report: &DurableReport) -> Option<(Clause, String)> {
         match (&self.arming, self.armed_at) {
             (Arming::Unreached(why), _) => {
-                return Some(format!("wedge-arming-unreached — {why}"));
+                return Some((Clause::here(), format!("wedge-arming-unreached — {why}")));
             }
             (Arming::Waiting | Arming::Read { .. }, None) => {
-                return Some(
-                    "wedge-arming-unreached — no class-upgrade rotation read before the cut"
-                        .to_owned(),
-                );
+                let text = "wedge-arming-unreached — no class-upgrade rotation read before the cut";
+                return Some((Clause::here(), text.to_owned()));
             }
             (Arming::Waiting | Arming::Read { .. }, Some(_)) => {}
         }
         if self.engaged_at.is_none() {
-            return Some(
-                "wedge-hold-unengaged — the driver held no fdatasync while armed".to_owned(),
-            );
+            let text = "wedge-hold-unengaged — the driver held no fdatasync while armed";
+            return Some((Clause::here(), text.to_owned()));
         }
         let window = u64::from(inf_log::limits::WRITE_THROUGH_WINDOW_ENTRIES);
         if self.leg == LedgerWedgeLeg::Main && report.write_through_entries_max < window {
-            return Some(format!(
+            let text = format!(
                 "wedge-window-unreached — {} unfolded write-through tickets at most, under the \
                  window of {window}",
                 report.write_through_entries_max
-            ));
+            );
+            return Some((Clause::here(), text));
         }
         None
     }

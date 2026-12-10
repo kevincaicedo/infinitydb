@@ -5,6 +5,7 @@
 //! and the `DBSIZE`-shaped drain (A3).
 
 use super::*;
+use crate::driver::Clause;
 
 impl Run {
     /// One reconciliation (ADR-0093 D4) played by the harness: the
@@ -13,10 +14,13 @@ impl Run {
     /// impossible while the slot is live) is a violation.
     fn reconcile_ticket(&mut self, life: &mut Life, ticket: inf_store::ShadowTicket, when: &str) {
         let Some(image) = read_cold_record(&self.disk, &life.flush, ticket.cold.to_raw()) else {
-            self.report.violations.push(format!(
-                "{when}: shadow twin at {} unreadable while its slot is live",
-                ticket.cold.to_raw()
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "{when}: shadow twin at {} unreadable while its slot is live",
+                    ticket.cold.to_raw()
+                ),
+            );
             life.table.shadow_read_failed(ticket.cold);
             return;
         };
@@ -25,9 +29,10 @@ impl Run {
             inf_store::ShadowVerdict::SameKey => {
                 self.report.shadow_same_key += 1;
                 if !same_key {
-                    self.report
-                        .violations
-                        .push(format!("{when}: same-key verdict on a collision twin"));
+                    self.report.violations.push(
+                        Clause::here(),
+                        format!("{when}: same-key verdict on a collision twin"),
+                    );
                 }
             }
             inf_store::ShadowVerdict::Collision => {
@@ -36,9 +41,10 @@ impl Run {
                 // is a wrong comparison.
                 self.report.shadow_collision += 1;
                 if same_key {
-                    self.report
-                        .violations
-                        .push(format!("{when}: collision verdict on a same-key twin"));
+                    self.report.violations.push(
+                        Clause::here(),
+                        format!("{when}: collision verdict on a same-key twin"),
+                    );
                 }
             }
             inf_store::ShadowVerdict::Stale | inf_store::ShadowVerdict::Deferred => {}
@@ -81,19 +87,23 @@ impl Run {
             return;
         }
         let Some(image) = read_cold_record(&self.disk, &life.flush, ticket.cold.to_raw()) else {
-            self.report.violations.push(format!(
-                "{when}: shadow twin at {} unreadable while its slot is live",
-                ticket.cold.to_raw()
-            ));
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "{when}: shadow twin at {} unreadable while its slot is live",
+                    ticket.cold.to_raw()
+                ),
+            );
             return;
         };
         let same_key = self.twin_is_winner_key(life, &ticket, &image);
         match life.table.verify_shadow(ticket.hash, ticket.cold, &image) {
             inf_store::ShadowVerdict::SameKey => {
                 if !same_key {
-                    self.report
-                        .violations
-                        .push(format!("{when}: same-key verdict on a collision twin"));
+                    self.report.violations.push(
+                        Clause::here(),
+                        format!("{when}: same-key verdict on a collision twin"),
+                    );
                 }
                 self.twin_origin_markers(life, &ticket);
                 RecordView::ColdDisplace { ns: NS, old_addr: ticket.cold.to_raw() }
@@ -104,9 +114,10 @@ impl Run {
             inf_store::ShadowVerdict::Collision => {
                 self.report.shadow_collision += 1;
                 if same_key {
-                    self.report
-                        .violations
-                        .push(format!("{when}: collision verdict on a same-key twin"));
+                    self.report.violations.push(
+                        Clause::here(),
+                        format!("{when}: collision verdict on a same-key twin"),
+                    );
                 }
             }
             inf_store::ShadowVerdict::Stale | inf_store::ShadowVerdict::Deferred => {}
@@ -194,22 +205,22 @@ impl Run {
         for ticket in life.table.shadow_unverified_tickets() {
             let Some(image) = read_cold_record(&self.disk, &life.flush, ticket.cold.to_raw())
             else {
-                self.report.violations.push(format!(
-                    "{when}: drain — shadow twin at {} unreadable",
-                    ticket.cold.to_raw()
-                ));
+                self.report.violations.push(
+                    Clause::here(),
+                    format!("{when}: drain — shadow twin at {} unreadable", ticket.cold.to_raw()),
+                );
                 return;
             };
             let same_key = self.twin_is_winner_key(life, &ticket, &image);
             match life.table.verify_shadow(ticket.hash, ticket.cold, &image) {
-                inf_store::ShadowVerdict::SameKey if !same_key => self
-                    .report
-                    .violations
-                    .push(format!("{when}: drain — same-key verdict on a collision twin")),
-                inf_store::ShadowVerdict::Collision if same_key => self
-                    .report
-                    .violations
-                    .push(format!("{when}: drain — collision verdict on a same-key twin")),
+                inf_store::ShadowVerdict::SameKey if !same_key => self.report.violations.push(
+                    Clause::here(),
+                    format!("{when}: drain — same-key verdict on a collision twin"),
+                ),
+                inf_store::ShadowVerdict::Collision if same_key => self.report.violations.push(
+                    Clause::here(),
+                    format!("{when}: drain — collision verdict on a same-key twin"),
+                ),
                 inf_store::ShadowVerdict::Collision => self.report.shadow_collision += 1,
                 inf_store::ShadowVerdict::SameKey
                 | inf_store::ShadowVerdict::Stale
@@ -218,18 +229,22 @@ impl Run {
         }
         self.report.shadow_drain_checks += 1;
         if life.table.shadow_unverified() != 0 {
-            self.report
-                .violations
-                .push(format!("{when}: drain left {} unverified", life.table.shadow_unverified()));
+            self.report.violations.push(
+                Clause::here(),
+                format!("{when}: drain left {} unverified", life.table.shadow_unverified()),
+            );
         }
         if life.table.len() != self.model.len() {
-            self.report.violations.push(format!(
-                "{when}: DBSIZE EXACTNESS VIOLATION — len {} vs model {} with {} verified \
+            self.report.violations.push(
+                Clause::here(),
+                format!(
+                    "{when}: DBSIZE EXACTNESS VIOLATION — len {} vs model {} with {} verified \
                  tickets open",
-                life.table.len(),
-                self.model.len(),
-                life.table.shadow_pending()
-            ));
+                    life.table.len(),
+                    self.model.len(),
+                    life.table.shadow_pending()
+                ),
+            );
         }
     }
 
@@ -318,7 +333,7 @@ impl Run {
                     want += PAGE;
                 }
                 if life.table.space().flushed() <= winner {
-                    self.report.violations.push(format!(
+                    self.report.violations.push(Clause::here(), format!(
                         "HELD ROW VACUOUS: the winner at {} is still above the flushed watermark \
                          {} after {i} filler writes and a maintain round",
                         winner.to_raw(),
@@ -337,9 +352,10 @@ impl Run {
             let before = life.table.shadow_pending();
             self.reconcile(life, 16, when);
             if life.table.shadow_pending() >= before {
-                self.report.violations.push(format!(
-                    "{when}: reconciliation made no progress with {before} tickets open"
-                ));
+                self.report.violations.push(
+                    Clause::here(),
+                    format!("{when}: reconciliation made no progress with {before} tickets open"),
+                );
                 return;
             }
         }

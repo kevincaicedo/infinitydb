@@ -53,7 +53,7 @@ use inf_store::{
 };
 
 use crate::backfill::{BackfillScenario, base, cell_tree, cell_truth};
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::durable::{MiniClient, Node, TraceObserver, boot, build_disk};
 
 const DIR: &str = "node";
@@ -195,14 +195,14 @@ impl Run<'_> {
         match node.step(&mut self.rng, &self.clock, &self.disk, self.scenario.step_ns_max) {
             Ok(()) => true,
             Err(err) => {
-                self.report.violations.push(format!("step failed: {err}"));
+                self.report.violations.push(Clause::here(), format!("step failed: {err}"));
                 false
             }
         }
     }
 
     /// Steps until `done`; a stall past the bound is the row's violation.
-    fn until(&mut self, node: &mut Node, row: &str, done: impl Fn(&Node) -> bool) -> bool {
+    fn until(&mut self, node: &mut Node, row: &'static str, done: impl Fn(&Node) -> bool) -> bool {
         for _ in 0..STEPS_MAX {
             if done(node) {
                 return true;
@@ -211,7 +211,7 @@ impl Run<'_> {
                 return false;
             }
         }
-        self.report.violations.push(format!("{row}: stalled before its predicate"));
+        self.report.violations.push_named(row, "stalled before its predicate".to_owned());
         false
     }
 
@@ -224,13 +224,16 @@ impl Run<'_> {
         }
     }
 
-    fn expect_reply(&mut self, row: &str, reply: &[u8], want: &[u8]) {
+    fn expect_reply(&mut self, row: &'static str, reply: &[u8], want: &[u8]) {
         if reply != want {
-            self.report.violations.push(format!(
-                "{row}: answered {:?}, not {:?}",
-                String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(want)
-            ));
+            self.report.violations.push_named(
+                row,
+                format!(
+                    "answered {:?}, not {:?}",
+                    String::from_utf8_lossy(reply),
+                    String::from_utf8_lossy(want)
+                ),
+            );
         }
     }
 
@@ -240,7 +243,7 @@ impl Run<'_> {
         !self.report.violations.is_empty()
     }
 
-    fn reboot(&mut self, what: &str) -> Option<Node> {
+    fn reboot(&mut self, what: &'static str) -> Option<Node> {
         self.report.boots += 1;
         let base = base(&BackfillScenario {
             seed: self.scenario.seed,
@@ -251,7 +254,7 @@ impl Run<'_> {
         match boot(&base, PathBuf::from(DIR), &self.disk, &self.clock, &self.observer) {
             Ok(mut node) => self.until(&mut node, what, Node::ready).then_some(node),
             Err(err) => {
-                self.report.violations.push(format!("{what}: boot failed: {err}"));
+                self.report.violations.push_named(what, format!("boot failed: {err}"));
                 None
             }
         }
@@ -317,7 +320,7 @@ fn settled(node: &Node, cells: u16, expect: &Expect) -> bool {
 
 /// The quiet point: no ticket held and every expected index settled, then
 /// the model compared with the catalog, each cell's rows and the board.
-fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
+fn quiet(run: &mut Run<'_>, node: &mut Node, row: &'static str) {
     let cells = run.scenario.cells;
     let expects: Vec<Expect> = run.model.live.values().copied().collect();
     let done = |node: &Node| {
@@ -328,7 +331,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
         // Name what did not settle: the holder, and each index whose cells
         // read otherwise than the model.
         let holder = node.control.ddl_holder();
-        run.report.violations.push(format!("{row}: the DDL ticket's holder {holder:?}"));
+        run.report.violations.push_named(row, format!("the DDL ticket's holder {holder:?}"));
         for expect in expects.iter().filter(|expect| !settled(node, cells, expect)) {
             let reads: Vec<_> = (0..cells)
                 .map(|cell| {
@@ -339,7 +342,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
                     (spec.map(|s| (s.generation, s.state)), phase, request)
                 })
                 .collect();
-            run.report.violations.push(format!("{row}: {expect:?} unsettled: {reads:?}"));
+            run.report.violations.push_named(row, format!("{expect:?} unsettled: {reads:?}"));
         }
         return;
     }
@@ -356,7 +359,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
         compare_cell(&run.model, node, cell, &mut found);
     }
     for line in found {
-        run.report.violations.push(format!("{row}: {line}"));
+        run.report.violations.push_named(row, line);
     }
     trees_hold(run, node, row);
 }
@@ -365,7 +368,7 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
 /// is the derivation off its cell's documents (ADR-0216 D8: a boot walks
 /// every copy again). A copy whose documents derive nothing compares empty
 /// sets: the row's `VACUOUS`, never its green.
-fn trees_hold(run: &mut Run<'_>, node: &Node, row: &str) {
+fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
     let program = compile(PATH).expect("a path");
     let now = run.clock.now();
     for (name, expect) in &run.model.live {
@@ -382,13 +385,17 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &str) {
             let truth = cell_truth(&ks, expect.ns, &program, IndexKeyType::Utf8, now);
             run.report.trees_compared += 1;
             if truth.is_empty() {
-                run.report.violations.push(format!(
-                    "tree-truth VACUOUS: {row}: cell {cell}'s {label} has no entry to compare"
-                ));
+                run.report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "tree-truth VACUOUS: {row}: cell {cell}'s {label} has no entry to compare"
+                    ),
+                );
             } else if cell_tree(&ks, expect.ns, expect.id) != truth {
-                run.report.violations.push(format!(
-                    "tree-truth: {row}: cell {cell}'s {label} is not its documents'"
-                ));
+                run.report.violations.push(
+                    Clause::here(),
+                    format!("tree-truth: {row}: cell {cell}'s {label} is not its documents'"),
+                );
             }
         }
     }
@@ -522,7 +529,9 @@ fn corpus(
         let (key, doc) = (key_of(i), doc_of(i));
         let reply = run.call(node, client, &[b"JSON.SET", &key, b"$", &doc]);
         if reply != b"+OK\r\n" {
-            run.report.violations.push(format!("setup: corpus write answered {reply:?}"));
+            run.report
+                .violations
+                .push(Clause::here(), format!("setup: corpus write answered {reply:?}"));
             return None;
         }
     }
@@ -666,7 +675,10 @@ fn loss_on_ready(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: Ns
     let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.tag", b"\"lost\""]);
     run.expect_reply("loss-on-ready: the lost write", &reply, b"+OK\r\n");
     if node.plane(1).keyspace().idx_counters_total().bracket_lost != lost + 1 {
-        return run.report.violations.push("loss-on-ready VACUOUS: no bracket was lost".into());
+        return run
+            .report
+            .violations
+            .push(Clause::here(), "loss-on-ready VACUOUS: no bracket was lost".into());
     }
     let _ = ns;
     run.model.rebuild(b"first");
@@ -674,7 +686,7 @@ fn loss_on_ready(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: Ns
     let started = node.plane(1).keyspace().idx_counters_total().rebuild_attempts - attempts;
     if started != 1 {
         let what = format!("loss-on-ready: cell 1 started {started} programs of its own, not 1");
-        run.report.violations.push(what);
+        run.report.violations.push(Clause::here(), what);
     }
     let reply = run.call(node, c1, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
     run.expect_reply("loss-on-ready: rebuild", &reply, b"+OK\r\n");
@@ -721,7 +733,10 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
 fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     let id = |run: &Run<'_>, name: &[u8]| run.model.live.get(name).map(|e| e.id);
     let (Some(first), Some(tag)) = (id(run, b"first"), id(run, b"tag")) else {
-        return run.report.violations.push("own-two VACUOUS: first and tag not both live".into());
+        return run
+            .report
+            .violations
+            .push(Clause::here(), "own-two VACUOUS: first and tag not both live".into());
     };
     let ids = [first, tag];
     // Cell 1 last started `first`'s program (own-one), so `tag` runs
@@ -732,17 +747,20 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
         return;
     };
     if !trace.refusals.is_empty() {
-        run.report.violations.push("own-two: a program was refused".into());
+        run.report.violations.push(Clause::here(), "own-two: a program was refused".into());
     }
     // R2: the second program starts within one tick of the first's end.
     match (trace.ends.first(), trace.starts.get(1)) {
         (Some(&end), Some(second)) if second.tick > end + 1 => {
             let what =
                 format!("own-two: the second started at tick {}, the first ended", second.tick);
-            run.report.violations.push(format!("{what} at {end}"));
+            run.report.violations.push(Clause::here(), format!("{what} at {end}"));
         }
         (Some(_), Some(_)) => {}
-        _ => run.report.violations.push(format!("own-two VACUOUS: ends {:?}", trace.ends)),
+        _ => run
+            .report
+            .violations
+            .push(Clause::here(), format!("own-two VACUOUS: ends {:?}", trace.ends)),
     }
     run.model.rebuild(b"tag");
     run.model.rebuild(b"first");
@@ -801,11 +819,14 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
 /// read at the ask's step or the next, never before it.
 fn own_one(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     let Some(first) = run.model.live.get(b"first".as_slice()).map(|e| e.id) else {
-        return run.report.violations.push("own-one VACUOUS: first not live".into());
+        return run
+            .report
+            .violations
+            .push(Clause::here(), "own-one VACUOUS: first not live".into());
     };
     if run.model.live.len() != 1 {
         let what = format!("own-one VACUOUS: {} indexes live, not 1", run.model.live.len());
-        return run.report.violations.push(what);
+        return run.report.violations.push(Clause::here(), what);
     }
     let Some(trace) = own_round(run, node, c1, (ns, [first]), ("own-one", false, Refusals::None))
     else {
@@ -814,13 +835,13 @@ fn own_one(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     match (trace.asked, trace.starts.as_slice()) {
         (Some(asked), [start]) if start.tick < asked || start.tick > asked + 1 => {
             let what = format!("own-one: the program started at tick {}, asked", start.tick);
-            run.report.violations.push(format!("{what} at {asked}"));
+            run.report.violations.push(Clause::here(), format!("{what} at {asked}"));
         }
         (Some(_), [_]) => {}
         _ => {
             let (asked, starts) = (trace.asked, &trace.starts);
             let what = format!("own-one VACUOUS: asked {asked:?}, starts {starts:?}");
-            run.report.violations.push(what);
+            run.report.violations.push(Clause::here(), what);
         }
     }
     run.model.rebuild(b"first");
@@ -849,8 +870,8 @@ fn refused_round(
     (row, retry, busy): (&'static str, Nanos, bool),
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
-        let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
-        return run.report.violations.push(what);
+        let what = format!("the delay {retry:?} refused below its floor {floor:?}");
+        return run.report.violations.push_named(row, what);
     }
     let traced = own_round(run, node, c1, (ns, ids), (row, busy, Refusals::Once));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
@@ -859,14 +880,14 @@ fn refused_round(
     let (Some(next), Some(refused)) = (after_refusal(&trace, 0), refused) else {
         let starts: Vec<IndexId> = trace.starts.iter().map(|s| s.id).collect();
         let what = format!("{row} VACUOUS: refused {:?}, starts {starts:?}", trace.refusals);
-        return run.report.violations.push(what);
+        return run.report.violations.push(Clause::named(row), what);
     };
     let (next, bounds) = next;
     if expect.is_some_and(|expect| expect != refused) {
-        run.report.violations.push(format!("{row}: {refused:?} refused, not {expect:?}"));
+        run.report.violations.push_named(row, format!("{refused:?} refused, not {expect:?}"));
     }
     if next.id == refused {
-        run.report.violations.push(format!("{row}: the refused {refused:?} started next"));
+        run.report.violations.push_named(row, format!("the refused {refused:?} started next"));
     }
     delay_bounds(run, row, bounds, next, retry);
     for id in [next.id, refused] {
@@ -895,8 +916,8 @@ fn held_round(
     (row, retry): (&'static str, Nanos),
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
-        let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
-        return run.report.violations.push(what);
+        let what = format!("the delay {retry:?} refused below its floor {floor:?}");
+        return run.report.violations.push_named(row, what);
     }
     let traced = own_round(run, node, c1, (ns, ids), (row, false, Refusals::Held));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
@@ -909,22 +930,28 @@ fn held_round(
         trace.ends.get(1),
     ) else {
         let what = format!("{row} VACUOUS: starts {order:?}, refusals {:?}", trace.refusals);
-        return run.report.violations.push(what);
+        return run.report.violations.push(Clause::named(row), what);
     };
     if order != [held, other.id, held, held] {
-        run.report.violations.push(format!("{row}: starts {order:?}, not held, other, held, held"));
+        run.report
+            .violations
+            .push_named(row, format!("starts {order:?}, not held, other, held, held"));
     }
     delay_bounds(run, row, first, other, retry);
     if let Some(next) = trace.starts.get(2) {
         if next.tick > other_end + 1 {
-            let what = format!("{row}: the held index's next attempt {} ticks after", next.tick);
-            run.report.violations.push(format!("{what} the other's end at {other_end}"));
+            let what = format!("the held index's next attempt {} ticks after", next.tick);
+            run.report.violations.push_named(row, format!("{what} the other's end at {other_end}"));
         }
         if next.at.0 < first.0.0 + retry.0 {
-            run.report.violations.push(format!("{row}: two refused attempts within one delay"));
+            run.report
+                .violations
+                .push_named(row, "two refused attempts within one delay".to_owned());
         }
         if next.at.0 > first.1.0 + 2 * retry.0 {
-            run.report.violations.push(format!("{row}: the held index waited past two delays"));
+            run.report
+                .violations
+                .push_named(row, "the held index waited past two delays".to_owned());
         }
     }
     delay_bounds(run, row, second, third, retry);
@@ -978,22 +1005,27 @@ fn client_first(
     let ok = b"+OK\r\n".to_vec();
     if replies != [ok.clone(), ok] || !ended(node) {
         let what = format!("own-race: replies {replies:?}, the programs ended {}", ended(node));
-        return run.report.violations.push(what);
+        return run.report.violations.push(Clause::here(), what);
     }
     let after = counters(node);
     if after.bracket_lost != before.bracket_lost + 1 {
-        return run.report.violations.push("own-race VACUOUS: no bracket was lost".into());
+        return run
+            .report
+            .violations
+            .push(Clause::here(), "own-race VACUOUS: no bracket was lost".into());
     }
     // An overtaken program delays nothing: only a refusal sets the cell's
     // delay, so `tag`'s program follows at once.
     let took = run.clock.now().0 - sent_at.0;
     if took >= inf_server::limits::IDX_REBUILD_RETRY.0 {
-        run.report.violations.push(format!("own-race: the programs took {took} ns, a delay"));
+        run.report
+            .violations
+            .push(Clause::here(), format!("own-race: the programs took {took} ns, a delay"));
     }
     let overtaken = after.rebuild_request_overtaken - before.rebuild_request_overtaken;
     if overtaken != 1 {
         let what = format!("own-race: {overtaken} of cell 1's programs overtaken, not 1");
-        run.report.violations.push(what);
+        run.report.violations.push(Clause::here(), what);
     }
     run.model.rebuild(b"first");
     run.model.rebuild(b"tag");
@@ -1007,7 +1039,7 @@ fn lose_on_cell1(
     run: &mut Run<'_>,
     node: &mut Node,
     c1: &mut MiniClient,
-    (row, value): (&str, &[u8]),
+    (row, value): (&'static str, &[u8]),
 ) -> bool {
     let lost = node.plane(1).keyspace().idx_counters_total().bracket_lost;
     node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
@@ -1016,7 +1048,9 @@ fn lose_on_cell1(
     run.expect_reply(row, &reply, b"+OK\r\n");
     let engaged = node.plane(1).keyspace().idx_counters_total().bracket_lost == lost + 1;
     if !engaged {
-        run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
+        run.report
+            .violations
+            .push(Clause::named(row), format!("{row} VACUOUS: no bracket was lost"));
     }
     engaged && !run.red()
 }
@@ -1054,7 +1088,10 @@ fn cell_first(
     let other = if raced == ids[0] { ids[1] } else { ids[0] };
     let (Some(name), Some(other_name)) = (name_of(&run.model, raced), name_of(&run.model, other))
     else {
-        return run.report.violations.push("cell-first: an index the model lacks".into());
+        return run
+            .report
+            .violations
+            .push(Clause::here(), "cell-first: an index the model lacks".into());
     };
     let mut c0 = MiniClient::connect(node, 0);
     let reply = run.call(node, &mut c0, &[b"INF.IDX", b"REBUILD", &name, b"ON", b"dd"]);
@@ -1076,7 +1113,7 @@ fn cell_first(
     ];
     if moved != [0, 0] {
         let what = format!("cell-first: overtaken and refused moved {moved:?}, not [0, 0]");
-        run.report.violations.push(what);
+        run.report.violations.push(Clause::here(), what);
     }
     // Three generations: the other index's program ran before the race,
     // between its two moves or after them, as the slot and the ticket's
@@ -1256,7 +1293,7 @@ fn own_round<const N: usize>(
     node: &mut Node,
     c1: &mut MiniClient,
     (ns, ids): (NsId, [IndexId; N]),
-    (row, busy, planted): (&str, bool, Refusals),
+    (row, busy, planted): (&'static str, bool, Refusals),
 ) -> Option<OwnTrace> {
     let before = node.plane(1).keyspace().idx_counters_total();
     let crossed = slot_crossings(node);
@@ -1273,13 +1310,15 @@ fn own_round<const N: usize>(
     let trace = round_steps(run, node, c1, (ns, ids), (row, busy, planted, attempts, &before));
     fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
     if node.plane(1).keyspace().idx_counters_total().bracket_lost != before.bracket_lost + 1 {
-        run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
+        run.report
+            .violations
+            .push(Clause::named(row), format!("{row} VACUOUS: no bracket was lost"));
         return None;
     }
     let crossings = slot_crossings(node) - crossed;
     if crossings != 0 {
-        let what = format!("{row}: the idx-rebuild-tasks row crossed {crossings} times, not 0");
-        run.report.violations.push(what);
+        let what = format!("the idx-rebuild-tasks row crossed {crossings} times, not 0");
+        run.report.violations.push_named(row, what);
     }
     trace
 }
@@ -1299,7 +1338,7 @@ fn round_steps<const N: usize>(
     node: &mut Node,
     c1: &mut MiniClient,
     (ns, ids): (NsId, [IndexId; N]),
-    (row, busy, planted, attempts, before): (&str, bool, Refusals, u64, &IdxCounters),
+    (row, busy, planted, attempts, before): (&'static str, bool, Refusals, u64, &IdxCounters),
 ) -> Option<OwnTrace> {
     let mut trace =
         OwnTrace { asked: None, starts: Vec::new(), ends: Vec::new(), refusals: Vec::new() };
@@ -1317,7 +1356,7 @@ fn round_steps<const N: usize>(
         drop(ks);
         let flying = requests.map(|r| r == Some(RebuildRequest::InFlight));
         if flying.iter().filter(|f| **f).count() > 1 {
-            run.report.violations.push(format!("{row}: two programs in flight on cell 1"));
+            run.report.violations.push_named(row, "two programs in flight on cell 1".to_owned());
             return None;
         }
         if trace.asked.is_none() && moved.rebuild_requests > before.rebuild_requests {
@@ -1354,7 +1393,7 @@ fn round_steps<const N: usize>(
             return None;
         }
     }
-    run.report.violations.push(format!("{row}: stalled before its programs ended"));
+    run.report.violations.push_named(row, "stalled before its programs ended".to_owned());
     None
 }
 
@@ -1383,21 +1422,21 @@ fn after_refusal(trace: &OwnTrace, n: usize) -> Option<(Start, (Nanos, Nanos))> 
 /// from the refusal's later bound: it starts within one tick of the delay.
 fn delay_bounds(
     run: &mut Run<'_>,
-    row: &str,
+    row: &'static str,
     (before, after): (Nanos, Nanos),
     next: Start,
     retry: Nanos,
 ) {
     if next.at.0 < before.0 + retry.0 {
-        let early = format!("{row}: {:?} started at {:?}, before {} ns", next.id, next.at, retry.0);
-        run.report.violations.push(early);
+        let early = format!("{:?} started at {:?}, before {} ns", next.id, next.at, retry.0);
+        run.report.violations.push_named(row, early);
     }
     if next.prev.0 >= after.0 + retry.0 {
         let late = format!(
-            "{row}: {:?} started at {:?}, an iteration at {:?} past the delay's end before it",
+            "{:?} started at {:?}, an iteration at {:?} past the delay's end before it",
             next.id, next.at, next.prev
         );
-        run.report.violations.push(late);
+        run.report.violations.push_named(row, late);
     }
 }
 
@@ -1420,7 +1459,10 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
     fault::arm(inf_store::fault::IDX_BACKFILL_TRIP, FaultSpec::Nth(1));
     if let Err(refused) = node.plane_mut(1).idx_declare_here(spec.clone()) {
         fault::disarm(inf_store::fault::IDX_BACKFILL_TRIP);
-        return run.report.violations.push(format!("fan-once: cell 1 refused {refused:?}"));
+        return run
+            .report
+            .violations
+            .push(Clause::here(), format!("fan-once: cell 1 refused {refused:?}"));
     }
     let marked = |node: &Node| {
         let ks = node.plane(1).keyspace();
@@ -1437,7 +1479,10 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
         run.step(node);
     }
     if let Err(refused) = node.plane_mut(0).idx_declare_here(spec) {
-        return run.report.violations.push(format!("fan-once: cell 0 refused {refused:?}"));
+        return run
+            .report
+            .violations
+            .push(Clause::here(), format!("fan-once: cell 0 refused {refused:?}"));
     }
     for _ in 0..256 {
         run.step(node);
@@ -1446,14 +1491,18 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
     let phase = node.plane(0).keyspace().idx_phase(ns, HOST_INDEX);
     match phase {
         Some(AttachState::Parked(ParkedBy::Mark(CellId(1)))) => {}
-        Some(AttachState::Parked(ParkedBy::Mark(by))) => run
-            .report
-            .violations
-            .push(format!("park-cause: cell 0's copy parked by cell 1's mark names cell {}", by.0)),
-        _ => run.report.violations.push(format!(
-            "fan-once: cell 0's copy, installed after its read of cell 1's mark, reads {phase:?}, \
-             not parked by it"
-        )),
+        Some(AttachState::Parked(ParkedBy::Mark(by))) => {
+            let text =
+                format!("park-cause: cell 0's copy parked by cell 1's mark names cell {}", by.0);
+            run.report.violations.push(Clause::here(), text);
+        }
+        _ => {
+            let text = format!(
+                "fan-once: cell 0's copy, installed after its read of cell 1's mark, reads \
+                 {phase:?}, not parked by it"
+            );
+            run.report.violations.push(Clause::here(), text);
+        }
     }
     run.trace.extend_from_slice(b"fan-once");
     run.report.rows.push("fan-once");
@@ -1496,7 +1545,9 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
         }
     }
     let Some(cell) = waited else {
-        run.report.violations.push("log-behind-catalog VACUOUS: no word waited for its log".into());
+        run.report
+            .violations
+            .push(Clause::here(), "log-behind-catalog VACUOUS: no word waited for its log".into());
         return Some(node);
     };
     {
@@ -1505,15 +1556,20 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
         let word = node.control.index_board().cell_ready_generation(cell, slot);
         let state = ks.idx_registry().get_by_id(expect.id).map(|s| s.state);
         if word != 0 || state == Some(IndexState::Ready) {
-            run.report.violations.push(format!(
-                "log-behind-catalog: cell {cell}'s word {word}, state {state:?} before the sync"
-            ));
+            run.report.violations.push(
+                Clause::here(),
+                format!(
+                    "log-behind-catalog: cell {cell}'s word {word}, state {state:?} before the sync"
+                ),
+            );
         }
     }
     let durable = meta(&run.disk)
         .and_then(|c| c.index.entries.iter().find(|s| s.id == expect.id).map(|s| s.state));
     if durable == Some(IndexState::Ready) {
-        run.report.violations.push("log-behind-catalog: a durable Ready before the sync".into());
+        run.report
+            .violations
+            .push(Clause::here(), "log-behind-catalog: a durable Ready before the sync".into());
     }
     drop((c0, c1));
     let mut node = run.cut(node, "walk-end-before-sync")?;
@@ -1530,16 +1586,22 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
 
 /// At the boot: every cell agrees with `META` on the index, and its copy is
 /// kept over its documents (`was_ready`) only where the `Ready` was durable.
-fn after_boot(run: &mut Run<'_>, node: &mut Node, what: &str, expect: Expect, durable: bool) {
+fn after_boot(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    what: &'static str,
+    expect: Expect,
+    durable: bool,
+) {
     let in_meta = meta(&run.disk)
         .and_then(|c| c.index.entries.iter().find(|s| s.id == expect.id).map(|s| s.state));
     if (in_meta == Some(IndexState::Ready)) != durable {
-        run.report.violations.push(format!("{what}: META reads {in_meta:?} at the boot"));
+        run.report.violations.push_named(what, format!("META reads {in_meta:?} at the boot"));
     }
     for cell in 0..2usize {
         let kept = node.plane(cell).keyspace().idx_registry().was_ready(expect.id);
         if kept != Some(durable) {
-            run.report.violations.push(format!("{what}: cell {cell} boots was_ready {kept:?}"));
+            run.report.violations.push_named(what, format!("cell {cell} boots was_ready {kept:?}"));
         }
     }
 }
@@ -1570,7 +1632,7 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
         return run
             .report
             .violations
-            .push(format!("restart: cell 0's {:?} reads {at:?}", expect.id));
+            .push(Clause::here(), format!("restart: cell 0's {:?} reads {at:?}", expect.id));
     }
     // Delivered whole, the write runs in cell 0's next iteration, before its
     // MAINTAIN: the walk is still walking.
@@ -1683,7 +1745,7 @@ fn stop_starts_none(run: &mut Run<'_>, node: &mut Node) {
     let (_, asked) = node.plane(1).keyspace().idx_rebuild_gauges();
     if asked == 0 {
         let none = "stop-starts-none VACUOUS: nothing asked at the stop";
-        return run.report.violations.push(none.into());
+        return run.report.violations.push(Clause::here(), none.into());
     }
     let attempts = counters(node).rebuild_attempts;
     node.plane_mut(1).request_stop();
@@ -1696,12 +1758,12 @@ fn stop_starts_none(run: &mut Run<'_>, node: &mut Node) {
     }
     if node.plane(1).stop_phase() == inf_server::StopPhase::Serving {
         let serving = "stop-starts-none VACUOUS: cell 1 still serves";
-        return run.report.violations.push(serving.into());
+        return run.report.violations.push(Clause::here(), serving.into());
     }
     let started = counters(node).rebuild_attempts - attempts;
     if started != 0 {
         let what = format!("stop-starts-none: cell 1 started {started} programs after its stop");
-        run.report.violations.push(what);
+        run.report.violations.push(Clause::here(), what);
     }
     run.report.rows.push("stop-starts-none");
 }
@@ -1759,7 +1821,7 @@ fn wide_round(
     node: &mut Node,
     client: &mut MiniClient,
     (ns, ids): (NsId, &[IndexId]),
-    row: &str,
+    row: &'static str,
 ) -> Option<Vec<IndexId>> {
     let cell = usize::from(run.scenario.cells - 1);
     let counters = |node: &Node| node.plane(cell).keyspace().idx_counters_total();
@@ -1769,7 +1831,9 @@ fn wide_round(
     let reply = run.call(node, client, &[b"JSON.SET", &key, b"$.tag", b"\"wide\""]);
     run.expect_reply(row, &reply, b"+OK\r\n");
     if counters(node).bracket_lost != before.bracket_lost + 1 {
-        run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
+        run.report
+            .violations
+            .push(Clause::named(row), format!("{row} VACUOUS: no bracket was lost"));
         return None;
     }
     for _ in 0..STEPS_MAX {
@@ -1778,7 +1842,7 @@ fn wide_round(
         drop(ks);
         let flying = requests.iter().filter(|r| **r == Some(RebuildRequest::InFlight)).count();
         if flying > 1 {
-            run.report.violations.push(format!("{row}: {flying} programs in flight"));
+            run.report.violations.push_named(row, format!("{flying} programs in flight"));
             return None;
         }
         let attempts = counters(node).rebuild_attempts - before.rebuild_attempts;
@@ -1790,8 +1854,8 @@ fn wide_round(
                 after.rebuild_request_overtaken - before.rebuild_request_overtaken,
             ];
             if moved != [0, 0] {
-                let what = format!("{row}: refused and overtaken moved {moved:?}, not [0, 0]");
-                run.report.violations.push(what);
+                let what = format!("refused and overtaken moved {moved:?}, not [0, 0]");
+                run.report.violations.push_named(row, what);
             }
             return wide_order(run, node, ids, row);
         }
@@ -1799,13 +1863,18 @@ fn wide_round(
             return None;
         }
     }
-    run.report.violations.push(format!("{row}: stalled before its programs ended"));
+    run.report.violations.push_named(row, "stalled before its programs ended".to_owned());
     None
 }
 
 /// The indexes in the order their programs applied: by generation, each
 /// past the model's last, or the row's violation.
-fn wide_order(run: &mut Run<'_>, node: &Node, ids: &[IndexId], row: &str) -> Option<Vec<IndexId>> {
+fn wide_order(
+    run: &mut Run<'_>,
+    node: &Node,
+    ids: &[IndexId],
+    row: &'static str,
+) -> Option<Vec<IndexId>> {
     let ks = node.plane(usize::from(run.scenario.cells - 1)).keyspace();
     let mut moved: Vec<(u64, IndexId)> = ids
         .iter()
@@ -1814,8 +1883,8 @@ fn wide_order(run: &mut Run<'_>, node: &Node, ids: &[IndexId], row: &str) -> Opt
         .collect();
     drop(ks);
     if moved.len() != ids.len() {
-        let what = format!("{row}: {} of {} indexes moved a generation", moved.len(), ids.len());
-        run.report.violations.push(what);
+        let what = format!("{} of {} indexes moved a generation", moved.len(), ids.len());
+        run.report.violations.push_named(row, what);
         return None;
     }
     moved.sort_unstable();

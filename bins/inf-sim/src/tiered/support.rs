@@ -3,6 +3,7 @@
 //! `SCAN` walk, and reboot-until-ready.
 
 use super::*;
+use crate::driver::Clause;
 use crate::durable::RoundTrip;
 use crate::limits::{SCAN_ORACLE_READS_MIN, SCAN_PAGE_SLOTS};
 
@@ -218,40 +219,7 @@ pub(super) fn pump_writers(
         writer.rx.extend_from_slice(&bytes);
         while let Some(n) = reply_len(&writer.rx) {
             let reply: Vec<u8> = writer.rx.drain(..n).collect();
-            if writer.setup {
-                if reply != b"+OK\r\n" {
-                    report.violations.push(format!("writer {}: USE answered {reply:?}", writer.id));
-                }
-                writer.setup = false;
-                continue;
-            }
-            let Some(pending) = writer.inflight.take() else {
-                report
-                    .violations
-                    .push(format!("writer {}: unsolicited reply {reply:?}", writer.id));
-                continue;
-            };
-            if reply != pending.expect {
-                report.violations.push(format!(
-                    "REPLY VIOLATION writer {} key {:?}: expected {}, got {}",
-                    writer.id,
-                    String::from_utf8_lossy(&pending.key),
-                    preview(&pending.expect),
-                    preview(&reply)
-                ));
-            }
-            if pending.mutates {
-                let ops = writer.ledger.entry(pending.key.clone()).or_default();
-                let rec = ops.last_mut().expect("sent op has a ledger entry");
-                rec.acked_at = Some(clock.now());
-                if let Some(value) = &pending.state_after {
-                    note_acked_record(report, scenario.cells, &pending.key, value);
-                } else if reply == b":1\r\n" && is_aged_key(&pending.key) {
-                    report.aged_deletes_acked += 1;
-                }
-            }
-            writer.replied += 1;
-            report.commands_done += 1;
+            take_reply(writer, &reply, scenario, clock, report);
         }
         if writer.setup || writer.inflight.is_some() || writer.sent >= writer.quota {
             continue;
@@ -274,6 +242,57 @@ pub(super) fn pump_writers(
         progress += 1;
     }
     progress
+}
+
+/// One whole reply to `writer`: its `USE`'s answer, else the in-flight
+/// command's, held to that command's exact expectation; a mutation's ack is
+/// stamped on its ledger entry and noted in the report.
+fn take_reply(
+    writer: &mut Writer,
+    reply: &[u8],
+    scenario: &TieredScenario,
+    clock: &Rc<VirtualClock>,
+    report: &mut TieredNodeReport,
+) {
+    if writer.setup {
+        if reply != b"+OK\r\n" {
+            report
+                .violations
+                .push(Clause::here(), format!("writer {}: USE answered {reply:?}", writer.id));
+        }
+        writer.setup = false;
+        return;
+    }
+    let Some(pending) = writer.inflight.take() else {
+        report
+            .violations
+            .push(Clause::here(), format!("writer {}: unsolicited reply {reply:?}", writer.id));
+        return;
+    };
+    if reply != pending.expect {
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "REPLY VIOLATION writer {} key {:?}: expected {}, got {}",
+                writer.id,
+                String::from_utf8_lossy(&pending.key),
+                preview(&pending.expect),
+                preview(reply)
+            ),
+        );
+    }
+    if pending.mutates {
+        let ops = writer.ledger.entry(pending.key.clone()).or_default();
+        let rec = ops.last_mut().expect("sent op has a ledger entry");
+        rec.acked_at = Some(clock.now());
+        if let Some(value) = &pending.state_after {
+            note_acked_record(report, scenario.cells, &pending.key, value);
+        } else if reply == b":1\r\n" && is_aged_key(&pending.key) {
+            report.aged_deletes_acked += 1;
+        }
+    }
+    writer.replied += 1;
+    report.commands_done += 1;
 }
 
 /// Phase 6a (F-L04-02): see the call site. `Err` is a harness failure
@@ -319,51 +338,66 @@ pub(super) fn tier_read_fault_probe(
                 .map_err(|err| format!("probe retry GET {key:?}: {err}"))?
                 .ok_or_else(|| format!("probe retry GET {key:?} stalled"))?;
             if reply == cold_io {
-                report.violations.push(format!(
-                    "TIER-READ FAULT STICKS seed {seed:#x} key {:?}: one armed EIO, the retry \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "TIER-READ FAULT STICKS seed {seed:#x} key {:?}: one armed EIO, the retry \
                      failed too",
-                    String::from_utf8_lossy(key)
-                ));
+                        String::from_utf8_lossy(key)
+                    ),
+                );
                 continue;
             }
         }
         if &reply != want {
-            report.violations.push(format!(
-                "TIER-READ PROBE VIOLATION seed {seed:#x} key {:?}: audit observed {}, probe \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "TIER-READ PROBE VIOLATION seed {seed:#x} key {:?}: audit observed {}, probe \
                  read {}",
-                String::from_utf8_lossy(key),
-                preview(want),
-                preview(&reply)
-            ));
+                    String::from_utf8_lossy(key),
+                    preview(want),
+                    preview(&reply)
+                ),
+            );
         }
     }
     report.tier_read_faults_fired = disk.faults_fired() - faults_before;
     report.tier_read_faults_unconsumed = disk.clear_faults();
     if report.tier_read_faults_fired == 0 {
-        report.violations.push(format!(
-            "TIER-READ FAULT ARM VACUOUS seed {seed:#x}: {armed} tier files armed, the probe's \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-READ FAULT ARM VACUOUS seed {seed:#x}: {armed} tier files armed, the probe's \
              {} reads consumed none",
-            observed.len()
-        ));
+                observed.len()
+            ),
+        );
         return Ok(());
     }
     if report.tier_read_error_replies != report.tier_read_faults_fired {
-        report.violations.push(format!(
-            "TIER-READ FAULT FOLDED seed {seed:#x}: {} device errors fired, {} typed replies \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-READ FAULT FOLDED seed {seed:#x}: {} device errors fired, {} typed replies \
              reached the client (F-L04-02 / L06-02: a device error is never a miss or a value)",
-            report.tier_read_faults_fired, report.tier_read_error_replies
-        ));
+                report.tier_read_faults_fired, report.tier_read_error_replies
+            ),
+        );
     }
     // The operator's witness: one increment per fault (cell scoped, summed).
     let errors_after = info_sum(node, rng, clock, disk, scenario, &["tiering_cold_read_errors"])
         .map_err(|err| format!("cold-read error scrape: {err}"))?[0];
     if errors_after - errors_before != report.tier_read_faults_fired {
-        report.violations.push(format!(
-            "TIER-READ FAULT UNCOUNTED seed {seed:#x}: {} device errors fired, \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "TIER-READ FAULT UNCOUNTED seed {seed:#x}: {} device errors fired, \
              tiering_cold_read_errors rose by {}",
-            report.tier_read_faults_fired,
-            errors_after - errors_before
-        ));
+                report.tier_read_faults_fired,
+                errors_after - errors_before
+            ),
+        );
     }
     Ok(())
 }
@@ -703,13 +737,16 @@ fn count_page(
             report.scan_pages_judged += 1;
             report.scan_pages_violating += 1;
             let PageReads { cell_reads, cell_read_steps, .. } = reads;
-            report.violations.push(format!(
-                "SCAN BATCHING VIOLATION: cell {cell} page at cursor {cursor}: its device took \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "SCAN BATCHING VIOLATION: cell {cell} page at cursor {cursor}: its device took \
                  {cell_reads} tier reads in {cell_read_steps} entries, one a read \
                  (scan-one-read-an-entry; {cold} intents on the cell across the page) — one \
                  device round trip per \
                  key, never a batch (F-L17-13, L3 / ADR-0055 D1)"
-            ));
+                ),
+            );
         }
     }
 }
@@ -828,6 +865,7 @@ pub(super) fn finish(
         inf_foundation::fault::disarm(inf_log::fault::TIER_DIR_OPEN_FAIL);
         if report.dir_open_faults_fired == 0 {
             report.violations.push(
+                Clause::here(),
                 "DIR-OPEN FAULT ROW VACUOUS: the point was armed and no tier file was created"
                     .to_owned(),
             );

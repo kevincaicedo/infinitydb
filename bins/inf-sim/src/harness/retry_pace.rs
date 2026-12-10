@@ -109,17 +109,19 @@ impl RetryPace {
         breaches
     }
 
-    /// Each armed point's engagement, else `VACUOUS`.
-    pub(crate) fn engagement(&self) -> Vec<String> {
+    /// Each armed point not engaged, with its `VACUOUS` line: the point
+    /// names the line's clause, so each point's line prints.
+    pub(crate) fn engagement(&self) -> Vec<(&'static str, String)> {
         self.armed
             .iter()
             .filter(|point| !self.engaged.contains(point))
-            .map(|point| {
-                format!(
+            .map(|&point| {
+                let line = format!(
                     "VACUOUS RETRY-PACE: no {point} failure on a path a later unlink removed \
                      ({} retries judged)",
                     self.retries
-                )
+                );
+                (point, line)
             })
             .collect()
     }

@@ -35,7 +35,7 @@ use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, SlotRouter, StoreConfig};
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 
 const CELLS: u16 = 3;
@@ -274,7 +274,10 @@ impl Subscriber {
             };
         if !answers {
             let label = &self.label;
-            reds.push(format!("{label}: wire.reply_order: {frame:?} where {wanted:?} is answered"));
+            reds.push(
+                Clause::here(),
+                format!("{label}: wire.reply_order: {frame:?} where {wanted:?} is answered"),
+            );
             return;
         }
         self.answered += 1;
@@ -293,17 +296,21 @@ impl Subscriber {
     fn message(&mut self, name: Name, payload: &str, reds: &mut Violations) {
         let label = &self.label;
         let Some(place) = self.place(Subscribe(name)) else {
-            reds.push(format!("{label}: a push for no subscription"));
+            reds.push(Clause::here(), format!("{label}: a push for no subscription"));
             return;
         };
         if self.answered < place {
-            reds.push(format!("{label}: order.after_earlier: {payload} ahead of an owed reply"));
+            reds.push(
+                Clause::here(),
+                format!("{label}: order.after_earlier: {payload} ahead of an owed reply"),
+            );
             return;
         }
         if self.confirmed[at(name)].is_none() || self.left[at(name)] {
-            reds.push(format!(
-                "{label}: order.confirm_first: {payload} and no standing confirmation"
-            ));
+            reds.push(
+                Clause::here(),
+                format!("{label}: order.confirm_first: {payload} and no standing confirmation"),
+            );
             return;
         }
         if let Ok(id) = payload.parse::<usize>() {
@@ -316,7 +323,10 @@ impl Subscriber {
         // A push of its payload with no `PUBLISH` of its own is the same red.
         let answered = self.place(Publish).filter(|publish| *publish >= place);
         if answered.is_none_or(|publish| self.answered <= publish) {
-            reds.push(format!("{label}: order.self_after_reply: {payload} ahead of its reply"));
+            reds.push(
+                Clause::here(),
+                format!("{label}: order.self_after_reply: {payload} ahead of its reply"),
+            );
             return;
         }
         self.own_frames += 1;
@@ -586,8 +596,10 @@ impl Run {
             if drift > 0 && !cell.drifted {
                 cell.drifted = true;
                 let step = self.step;
-                self.violations
-                    .push(format!("cell {index} step {step}: numsub.drift: {drift} at rest"));
+                self.violations.push(
+                    Clause::here(),
+                    format!("cell {index} step {step}: numsub.drift: {drift} at rest"),
+                );
             }
         }
         for (cell, stalled) in self.cells.iter().zip(skipped) {
@@ -620,7 +632,8 @@ impl Run {
         (0..SETTLE_ROUNDS).for_each(|_| self.step(false));
         let hello = self.recv(cell, fd);
         if resp3 != (frame_len(&hello) == Some(hello.len())) {
-            self.violations.push(format!("connection {fd}: HELLO read {} bytes", hello.len()));
+            self.violations
+                .push(Clause::here(), format!("connection {fd}: HELLO read {} bytes", hello.len()));
         }
         fd
     }
@@ -826,7 +839,8 @@ impl Run {
         let counts = numsub_counts(&raw, &episode.names);
         let (Some(asked), Some(counts)) = (episode.asker.asked.take(), counts) else {
             let text = String::from_utf8_lossy(&raw).into_owned();
-            self.violations.push(format!("asker: wire.reply_order: {text:?} is no NUMSUB's"));
+            self.violations
+                .push(Clause::here(), format!("asker: wire.reply_order: {text:?} is no NUMSUB's"));
             return;
         };
         for (name, count) in [N, M].into_iter().zip(counts) {
@@ -841,7 +855,7 @@ impl Run {
             let lower: usize = lower.iter().sum();
             if !(lower..=upper).contains(&count) {
                 let step = self.step;
-                self.violations.push(format!(
+                self.violations.push(Clause::here(), format!(
                     "asker step {step}: numsub.bounds: {name:?} is {count}, not {lower} to {upper}"
                 ));
             }
@@ -890,10 +904,13 @@ impl Run {
             }
             let judged = !excluded(subscribers, number, &published[publish]);
             if judged && !subscriber.received.contains(&publish) {
-                violations.push(format!(
-                    "{}: order.no_hold: publish {publish} is counted and not on the wire",
-                    subscriber.label
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "{}: order.no_hold: publish {publish} is counted and not on the wire",
+                        subscriber.label
+                    ),
+                );
             }
             false
         });
@@ -931,12 +948,16 @@ impl Run {
 
     fn judge(&mut self, episode: &Episode) {
         if episode.asker.asked.is_some() {
-            self.violations.push("asker: wire.complete: a NUMSUB is unanswered".to_string());
+            self.violations
+                .push(Clause::here(), "asker: wire.complete: a NUMSUB is unanswered".to_string());
         }
         for (number, subscriber) in episode.subscribers.iter().enumerate() {
             let Subscriber { label, .. } = subscriber;
             if !subscriber.done() || episode.counted != episode.published.len() {
-                self.violations.push(format!("{label}: wire.complete: a command is unanswered"));
+                self.violations.push(
+                    Clause::here(),
+                    format!("{label}: wire.complete: a command is unanswered"),
+                );
                 continue;
             }
             self.reached.own_frames += subscriber.own_frames;
@@ -950,7 +971,7 @@ impl Run {
                 let reached = subscriber.reached_by(published);
                 let judged = !excluded(&episode.subscribers, number, published);
                 if got > 1 || (got == 0 && judged && reached) {
-                    self.violations.push(format!(
+                    self.violations.push(Clause::here(), format!(
                         "{label}: order.reach_after_confirm: publish {publish} received {got} times"
                     ));
                 }
@@ -966,7 +987,7 @@ impl Run {
                 self.reached.unsub_missed += 1;
                 let before = &subscriber.received[..subscriber.received_before_left];
                 if before.iter().any(|id| *id > missed) {
-                    self.violations.push(format!(
+                    self.violations.push(Clause::here(), format!(
                         "{label}: order.unsub_point: publish {missed} missed it and a later one's \
                          push precedes its unsubscribe"
                     ));
@@ -988,7 +1009,8 @@ impl Run {
         for (index, cell) in self.cells.iter().enumerate() {
             let (_, _, bytes) = cell.plane.pubsub_gauges();
             if bytes != 0 {
-                self.violations.push(format!("cell {index}: {bytes} pub/sub bytes at rest"));
+                self.violations
+                    .push(Clause::here(), format!("cell {index}: {bytes} pub/sub bytes at rest"));
             }
         }
     }
@@ -1021,8 +1043,8 @@ impl Run {
             ("ended-in-window", reached.ended_in_window),
         ] {
             if count == 0 {
-                self.violations
-                    .push(format!("VACUOUS push-order: {clause} — reached by no episode"));
+                let text = format!("VACUOUS push-order: {clause} — reached by no episode");
+                self.violations.push(Clause::named(clause), text);
             }
         }
     }

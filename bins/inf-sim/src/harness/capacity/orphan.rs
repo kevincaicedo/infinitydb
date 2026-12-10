@@ -13,6 +13,7 @@
 //! iteration of Z between the `KEYS` and the error's read, else `VACUOUS orphan-unengaged`,
 //! and an unengaged leg judges neither the holder nor the late reply.
 
+use crate::driver::Clause;
 use inf_store::NsSpec;
 
 use super::{CELLS, Rig, X, Y, Z, encode};
@@ -65,7 +66,7 @@ fn orphan_with(seed: u64, held: Option<usize>) -> Rig {
     rig.read("orphan_replies", orphans);
     judge_after_release(&mut rig, client);
     if !engaged {
-        rig.violate(format!(
+        rig.violate(Clause::here(), format!(
             "VACUOUS orphan-unengaged: the harness ran {z_ran} iteration(s) of cell {Z} between \
              the KEYS and its reply's read"
         ));
@@ -80,14 +81,20 @@ fn preconditions(rig: &mut Rig, client: usize, name: &[u8]) -> bool {
     let use_ok = bound == b"+OK\r\n";
     if !use_ok {
         let text = String::from_utf8_lossy(&bound).into_owned();
-        rig.violate(format!("orphan-use-refused: cell {X}'s client read {text:?} binding it"));
+        rig.violate(
+            Clause::here(),
+            format!("orphan-use-refused: cell {X}'s client read {text:?} binding it"),
+        );
     }
     let peer = rig.admitted(Y);
     let refused = rig.call(peer, &[b"INF.NS", b"USE", name]);
     let peer_lacks = refused.starts_with(b"-");
     if !peer_lacks {
         let text = String::from_utf8_lossy(&refused).into_owned();
-        rig.violate(format!("orphan-peer-holds: cell {Y}'s client read {text:?} binding it"));
+        rig.violate(
+            Clause::here(),
+            format!("orphan-peer-holds: cell {Y}'s client read {text:?} binding it"),
+        );
     }
     use_ok && peer_lacks
 }
@@ -97,17 +104,23 @@ fn preconditions(rig: &mut Rig, client: usize, name: &[u8]) -> bool {
 fn judge_error_read(rig: &mut Rig, reply: &[u8], engaged: bool) {
     if reply != PEER_ERROR {
         let text = String::from_utf8_lossy(reply).into_owned();
-        rig.violate(format!(
-            "keys-reply-wrong: cell {X}'s client read {text:?}, not cell {Y}'s error whole"
-        ));
+        rig.violate(
+            Clause::here(),
+            format!(
+                "keys-reply-wrong: cell {X}'s client read {text:?}, not cell {Y}'s error whole"
+            ),
+        );
     }
     let holders = rig.plane(X).suspended();
     rig.read("holders_at_the_error", holders as u64);
     if engaged && holders != 1 {
-        rig.violate(format!(
-            "orphan-holder-freed: cell {X} holds {holders} holder(s) while cell {Z} holds the \
+        rig.violate(
+            Clause::here(),
+            format!(
+                "orphan-holder-freed: cell {X} holds {holders} holder(s) while cell {Z} holds the \
              dropped leg's request, not its one"
-        ));
+            ),
+        );
     }
 }
 
@@ -116,12 +129,18 @@ fn judge_error_read(rig: &mut Rig, reply: &[u8], engaged: bool) {
 fn judge_after_release(rig: &mut Rig, client: usize) {
     let left = rig.plane(X).suspended();
     if left != 0 {
-        rig.violate(format!("orphan-holder-kept: cell {X} holds {left} holder(s) once settled"));
+        rig.violate(
+            Clause::here(),
+            format!("orphan-holder-kept: cell {X} holds {left} holder(s) once settled"),
+        );
     }
     let pong = rig.call(client, &[b"PING"]);
     if pong != b"+PONG\r\n" {
         let text = String::from_utf8_lossy(&pong).into_owned();
-        rig.violate(format!("orphan-conn-unanswered: cell {X}'s client read {text:?} to a PING"));
+        rig.violate(
+            Clause::here(),
+            format!("orphan-conn-unanswered: cell {X}'s client read {text:?} to a PING"),
+        );
     }
 }
 

@@ -19,7 +19,7 @@
 //! Every event folds into `trace_hash`; `--verify-determinism` runs the
 //! scenario twice and requires hash identity (L7).
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -407,26 +407,29 @@ fn run_life(
         match answer {
             Some((value, version, served_cold)) => {
                 if value != want.value {
-                    report
-                        .violations
-                        .push(format!("value mismatch for {}", String::from_utf8_lossy(key)));
+                    report.violations.push(
+                        Clause::here(),
+                        format!("value mismatch for {}", String::from_utf8_lossy(key)),
+                    );
                 }
                 if version != want.version {
-                    report
-                        .violations
-                        .push(format!("version mismatch for {}", String::from_utf8_lossy(key)));
+                    report.violations.push(
+                        Clause::here(),
+                        format!("version mismatch for {}", String::from_utf8_lossy(key)),
+                    );
                 }
                 if !served_cold || !suspended {
-                    report
-                        .violations
-                        .push(format!("demoted key served warm: {}", String::from_utf8_lossy(key)));
+                    report.violations.push(
+                        Clause::here(),
+                        format!("demoted key served warm: {}", String::from_utf8_lossy(key)),
+                    );
                 }
                 report.cold_reads += 1;
                 report.trace_hash = hash64(&value, report.trace_hash ^ u64::from(version));
             }
-            None => {
-                report.violations.push(format!("lost record: {}", String::from_utf8_lossy(key)))
-            }
+            None => report
+                .violations
+                .push(Clause::here(), format!("lost record: {}", String::from_utf8_lossy(key))),
         }
     }
 
@@ -443,7 +446,7 @@ fn run_life(
             let TieredLookup::Cold(old) = table.lookup(&key, hash, &[]) else {
                 // Already promoted by an earlier update this round: RAM.
                 let TieredLookup::Ram(old) = table.lookup(&key, hash, &[]) else {
-                    report.violations.push("update lost its key".into());
+                    report.violations.push(Clause::here(), "update lost its key".into());
                     continue;
                 };
                 let (old_len, old_version) = {
@@ -459,7 +462,9 @@ fn run_life(
             let placed =
                 table.update(&key, &value, hash, old, old_len, want.version).expect("fits");
             if table.space().resolve(placed) != AddrClass::Mutable {
-                report.violations.push("promotion did not land in the mutable region".into());
+                report
+                    .violations
+                    .push(Clause::here(), "promotion did not land in the mutable region".into());
             }
             report.promotions += 1;
             ledger_out.push((key, value));
@@ -472,11 +477,13 @@ fn run_life(
             match answer {
                 Some((value, _, served_cold)) => {
                     if served_cold || suspended {
-                        report.violations.push("promoted key still served cold".into());
+                        report
+                            .violations
+                            .push(Clause::here(), "promoted key still served cold".into());
                     }
                     report.trace_hash = hash64(&value, report.trace_hash);
                 }
-                None => report.violations.push("promoted key lost".into()),
+                None => report.violations.push(Clause::here(), "promoted key lost".into()),
             }
         }
     }
@@ -485,7 +492,7 @@ fn run_life(
     report.state.keyspace(&ctx.ks, inf_foundation::time::Nanos(0));
     report.state.disk(disk);
     if ctx.pool.reconcile().is_err() {
-        report.violations.push("aligned-pool lease leak".into());
+        report.violations.push(Clause::here(), "aligned-pool lease leak".into());
     }
     drain_violations(core::slice::from_ref(ctx.driver.net()), &mut report.violations);
     (tail, flush.next_file_id())

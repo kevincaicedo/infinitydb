@@ -2,7 +2,7 @@
 //! deadlines, and the idle timeout oracle.
 
 use super::*;
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 // ---- admission + idle phase (ADR-0123, ADR-0193) ------------------------------
 
@@ -117,7 +117,7 @@ impl HotRaise {
             let reply: Vec<u8> = self.rx.drain(..n).collect();
             let want = &self.expected[self.answered].1;
             if &reply != want {
-                violations.push(format!(
+                violations.push(Clause::here(), format!(
                     "hot-raise: reply {} to a raise past the boot capacity read {:?}, want {:?}",
                     self.answered,
                     String::from_utf8_lossy(&reply),
@@ -254,7 +254,7 @@ pub(super) fn drive_idle_phase(
                 match c.kind {
                     IdleKind::Plain if closed => {
                         if idle_for < lower {
-                            violations.push(format!(
+                            violations.push(Clause::here(), format!(
                                 "idle client {i}: reaped after {} ns, before its {} ns deadline",
                                 idle_for.0, timeout.0
                             ));
@@ -263,16 +263,19 @@ pub(super) fn drive_idle_phase(
                         report.idle_closed += 1;
                     }
                     IdleKind::Plain if idle_for > upper => {
-                        violations.push(format!(
-                            "idle client {i}: still open {} ns past its {} ns deadline",
-                            idle_for.0 - timeout.0,
-                            timeout.0
-                        ));
+                        violations.push(
+                            Clause::here(),
+                            format!(
+                                "idle client {i}: still open {} ns past its {} ns deadline",
+                                idle_for.0 - timeout.0,
+                                timeout.0
+                            ),
+                        );
                         net.client_close(c.fd);
                         c.state = IdleState::Closed { at: now };
                     }
                     IdleKind::Subscriber if closed => {
-                        violations.push(format!(
+                        violations.push(Clause::here(), format!(
                             "idle subscriber {i}: closed by the server after {} ns — subscribers \
                              are exempt from `timeout`",
                             idle_for.0

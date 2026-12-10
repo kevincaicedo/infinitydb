@@ -88,7 +88,7 @@ use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{CallResult, DiskCall, StallConfig};
 use inf_server::CkptTarget;
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::durable::{
     DurableScenario, MiniClient, Node, STALL_STEPS, TraceObserver, boot, build_disk, is_tier_file,
     m2_stall_config,
@@ -384,12 +384,12 @@ fn name(prefix: &str, index: u32) -> Vec<u8> {
 }
 
 impl Run {
-    /// Records a violation, the caller's line its check, while the report
+    /// Records a violation of the caller's clause, while the report
     /// holds fewer than 16.
     #[track_caller]
-    fn fail(&mut self, message: String) {
+    fn fail(&mut self, clause: Clause, message: String) {
         if self.report.violations.len() < 16 {
-            self.report.violations.push(message);
+            self.report.violations.push(clause, message);
         }
     }
 
@@ -400,31 +400,37 @@ impl Run {
         self.node
             .step(&mut self.rng, &self.clock, &self.disk, self.step_ns_max)
             .map_err(|e| format!("step failed: {e}"))?;
-        for breach in self.drops.judge(&self.disk) {
-            self.fail(breach);
+        for (clause, breach) in self.drops.judge(&self.disk) {
+            self.fail(clause, breach);
         }
         for breach in self.pace.judge(&self.disk) {
-            self.fail(breach);
+            self.fail(Clause::here(), breach);
         }
         for breach in self.creates.judge(&self.disk) {
-            self.fail(breach);
+            self.fail(Clause::here(), breach);
         }
         for breach in self.window.observe(&self.disk) {
-            self.fail(breach);
+            self.fail(Clause::here(), breach);
         }
         let bound = self.report.leg.bound();
         for (shard, dirs) in self.disk.open_ns_dirs() {
             self.report.open_dirs_max = self.report.open_dirs_max.max(dirs);
             if dirs > bound {
-                self.fail(format!(
-                    "LIFETIMES: {dirs} ns directories hold open files under {shard}, above \
+                self.fail(
+                    Clause::here(),
+                    format!(
+                        "LIFETIMES: {dirs} ns directories hold open files under {shard}, above \
                      {bound}"
-                ));
+                    ),
+                );
             }
         }
         let closed = self.disk.closed_fd_ops();
         if closed > 0 {
-            self.fail(format!("CUSTODY: {closed} driver ops named a closed descriptor"));
+            self.fail(
+                Clause::here(),
+                format!("CUSTODY: {closed} driver ops named a closed descriptor"),
+            );
         }
         Ok(())
     }
@@ -610,11 +616,14 @@ impl Run {
     fn accepted(&mut self, client: &mut MiniClient, name: &[u8]) -> Result<(), String> {
         let id = self.ns_id(client, name)?;
         if id != self.last_committed + 1 {
-            self.fail(format!(
-                "IDS: CREATE {} took id {id} after the last committed {}",
-                String::from_utf8_lossy(name),
-                self.last_committed
-            ));
+            self.fail(
+                Clause::here(),
+                format!(
+                    "IDS: CREATE {} took id {id} after the last committed {}",
+                    String::from_utf8_lossy(name),
+                    self.last_committed
+                ),
+            );
         }
         self.last_committed = id;
         self.report.creates_ok += 1;
@@ -627,11 +636,14 @@ impl Run {
         let name = argv[2];
         let reply = self.call(client, argv)?;
         if !ALLOWED.contains(&reply.as_slice()) {
-            self.fail(format!(
-                "REPLY: CREATE {} answered {:?}",
-                String::from_utf8_lossy(name),
-                String::from_utf8_lossy(&reply)
-            ));
+            self.fail(
+                Clause::here(),
+                format!(
+                    "REPLY: CREATE {} answered {:?}",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
         }
         if reply == OK {
             self.accepted(client, name)?;
@@ -729,7 +741,7 @@ impl Run {
         self.drops.recovered(&self.disk);
         self.creates.recovered(&self.disk);
         for breach in self.window.begin_life(&self.disk) {
-            self.fail(breach);
+            self.fail(Clause::here(), breach);
         }
         Ok(())
     }
@@ -797,7 +809,10 @@ fn fill(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     if reply == LIMIT {
         run.report.refused_limit += 1;
     } else {
-        run.fail(format!("VACUOUS: the 65th tiered CREATE answered {reply:?}, not the limit"));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS: the 65th tiered CREATE answered {reply:?}, not the limit"),
+        );
     }
     Ok(())
 }
@@ -867,10 +882,10 @@ fn extent_cycle(
     let set = run.reply(&mut writer)?;
     let get = run.reply(&mut reader)?;
     if set != OK && !set.starts_with(b"-") {
-        run.fail(format!("REPLY: the held barrier's SET answered {set:?}"));
+        run.fail(Clause::here(), format!("REPLY: the held barrier's SET answered {set:?}"));
     }
     if !get.starts_with(b"$") && !get.starts_with(b"-") {
-        run.fail(format!("REPLY: the held extent read's GET answered {get:?}"));
+        run.fail(Clause::here(), format!("REPLY: the held extent read's GET answered {get:?}"));
     }
     Ok(())
 }
@@ -916,7 +931,7 @@ fn pinned_cycle(
     for mut reader in readers {
         let got = run.reply(&mut reader)?;
         if !got.starts_with(b"$") && !got.starts_with(b"-") {
-            run.fail(format!("REPLY: a held cold read's GET answered {got:?}"));
+            run.fail(Clause::here(), format!("REPLY: a held cold read's GET answered {got:?}"));
         }
     }
     Ok(())
@@ -985,10 +1000,13 @@ fn held_worker_cycle(
 fn held_worker_accepted(run: &mut Run, id: u32, while_: &str) {
     let left = run.tier_files_of(id);
     if left > 0 {
-        run.fail(format!(
-            "HELD-WORKER: the successor's CREATE answered +OK {while_}, {left} tier files of \
+        run.fail(
+            Clause::here(),
+            format!(
+                "HELD-WORKER: the successor's CREATE answered +OK {while_}, {left} tier files of \
              dropped namespace {id} still on the disk"
-        ));
+            ),
+        );
     }
 }
 
@@ -1139,19 +1157,28 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     let left = bill.d.iter().filter(|path| on_disk.contains(*path)).count();
     let label = window.label;
     if left > 0 {
-        run.fail(format!(
-            "{label}-BOUND: {left} of {} files left after {steps} steps (F {}, c {})",
-            bill.files, bill.files, bill.shards
-        ));
+        run.fail(
+            Clause::named(label),
+            format!(
+                "{label}-BOUND: {left} of {} files left after {steps} steps (F {}, c {})",
+                bill.files, bill.files, bill.shards
+            ),
+        );
     }
     for path in bill.r0.iter().filter(|path| on_disk.contains(*path)) {
-        run.fail(format!(
-            "RETIRE-R0: {} a landed swap retired is on the disk after {label}'s {steps} steps",
-            path.display()
-        ));
+        run.fail(
+            Clause::here(),
+            format!(
+                "RETIRE-R0: {} a landed swap retired is on the disk after {label}'s {steps} steps",
+                path.display()
+            ),
+        );
     }
     if bill.files == 0 {
-        run.fail(format!("VACUOUS {label}-BOUND: the window opened with no file to retire"));
+        run.fail(
+            Clause::named(label),
+            format!("VACUOUS {label}-BOUND: the window opened with no file to retire"),
+        );
     }
     Ok(())
 }
@@ -1164,10 +1191,13 @@ fn retire_window(run: &mut Run) {
     for id in dropped {
         let left = run.tier_files_of(id);
         if left > 0 {
-            run.fail(format!(
-                "RETIRE-WINDOW: {left} tier files of dropped namespace {id} on the disk once \
+            run.fail(
+                Clause::here(),
+                format!(
+                    "RETIRE-WINDOW: {left} tier files of dropped namespace {id} on the disk once \
                  every dropped owner drained"
-            ));
+                ),
+            );
         } else {
             run.report.window_dropped += 1;
         }
@@ -1259,7 +1289,10 @@ fn disconnect(
     if open {
         run.report.disconnects += 1;
     } else {
-        run.fail(format!("VACUOUS: the {caught:?} disconnect closed after its program ended"));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS: the {caught:?} disconnect closed after its program ended"),
+        );
     }
     run.step_until("the disconnected CREATE's end", |run| {
         run.node.control.ddl_holder().is_none() && run.node.frozen.is_none()
@@ -1270,13 +1303,19 @@ fn disconnect(
         run.last_committed += 1;
         run.refused.push(name.to_vec());
         if !served.is_empty() {
-            run.fail(format!("a refused {caught:?} disconnect is served on cells {served:?}"));
+            run.fail(
+                Clause::here(),
+                format!("a refused {caught:?} disconnect is served on cells {served:?}"),
+            );
         }
         return Ok(());
     }
     run.accepted(admin, name)?;
     if served.len() != usize::from(run.report.cells) {
-        run.fail(format!("a {caught:?} disconnect is served on cells {served:?} only"));
+        run.fail(
+            Clause::here(),
+            format!("a {caught:?} disconnect is served on cells {served:?} only"),
+        );
     }
     Ok(())
 }
@@ -1344,7 +1383,7 @@ fn tombstones_to(
     for round in 0..SETTLE_ROUNDS {
         let live = tombstones(run, admin)?;
         if live > ceiling {
-            run.fail(format!("ns_drop_tombstones read {live}, above {ceiling}"));
+            run.fail(Clause::here(), format!("ns_drop_tombstones read {live}, above {ceiling}"));
         }
         if live == want {
             return Ok(round);
@@ -1375,11 +1414,17 @@ fn peer_refusal(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     run.report.tombstones_after_rollback = after;
     let settled = run.report.tombstones_settled;
     if after != settled + 1 {
-        run.fail(format!("ns_drop_tombstones read {after} after the rollback, not {settled} + 1"));
+        run.fail(
+            Clause::here(),
+            format!("ns_drop_tombstones read {after} after the rollback, not {settled} + 1"),
+        );
     }
     let served = run.served_on(b"r00")?;
     if !served.is_empty() {
-        run.fail(format!("a CREATE refused at a peer's leg is served on cells {served:?}"));
+        run.fail(
+            Clause::here(),
+            format!("a CREATE refused at a peer's leg is served on cells {served:?}"),
+        );
     }
     run.create_until_ok(admin, b"p00")?;
     tombstones_to(run, admin, settled, settled + 1, rounds + 1).map(|_| ())
@@ -1399,7 +1444,7 @@ fn new_run(
         Ok(node) => node,
         Err(err) => {
             let mut report = report;
-            report.violations.push(format!("boot failed: {err}"));
+            report.violations.push(Clause::here(), format!("boot failed: {err}"));
             return Err(Box::new(report));
         }
     };
@@ -1435,7 +1480,7 @@ fn run_observed(seed: u64, leg: LifetimesLeg, observer: TraceObserver) -> NsLife
         Err(report) => return finish(*report, &observer, &clock),
     };
     if let Err(err) = phases(&mut run) {
-        run.fail(err);
+        run.fail(Clause::here(), err);
         return finish(run.report, &observer, &clock);
     }
     match leg {
@@ -1484,7 +1529,7 @@ fn reboot(
         Ok(node) => node,
         Err(err) => {
             let mut report = report;
-            report.violations.push(format!("reboot after the cut refused: {err}"));
+            report.violations.push(Clause::here(), format!("reboot after the cut refused: {err}"));
             return finish(report, observer, clock);
         }
     };
@@ -1507,7 +1552,7 @@ fn reboot(
         reboot_r0,
     };
     if let Err(err) = after_cut(&mut run) {
-        run.fail(err);
+        run.fail(Clause::here(), err);
     }
     engagement(&mut run);
     finish(fold_report(run), observer, clock)
@@ -1565,15 +1610,16 @@ fn fold_report(run: Run) -> NsLifetimesReport {
 }
 
 /// The pace and create-fault legs' engagement: the retry-pace oracle's points,
-/// the failed-create oracle's points.
+/// the failed-create oracle's points. One line records every point left
+/// unengaged, so each point names its clause.
 fn leg_engagement(run: &mut Run) {
     let vacuous = match run.report.leg {
         LifetimesLeg::Pace | LifetimesLeg::Disk => run.pace.engagement(),
         LifetimesLeg::CreateFault => run.creates.engagement(),
         LifetimesLeg::Full | LifetimesLeg::Control => Vec::new(),
     };
-    for what in vacuous {
-        run.fail(what);
+    for (point, what) in vacuous {
+        run.fail(Clause::named(point), what);
     }
 }
 
@@ -1625,9 +1671,10 @@ fn pace_leg(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     inf_foundation::fault::disarm_all();
     gone?;
     if fired != [1, 1] {
-        run.fail(format!(
-            "VACUOUS RETRY-PACE: the pace leg's points fired {fired:?}, not once each"
-        ));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS RETRY-PACE: the pace leg's points fired {fired:?}, not once each"),
+        );
     }
     run.report.unlink_failures += fired[1];
     run.wait_positions(0)
@@ -1699,14 +1746,17 @@ fn create_fault_leg(run: &mut Run, admin: &mut MiniClient) -> Result<(), String>
     dropped_with_residue_out(run, admin, inf_log::fault::TIER_CREATE_FAIL, 5)?;
     run.idle(SETTLE_GAP_STEPS)?;
     for breach in run.creates.left_files(&run.disk) {
-        run.fail(breach);
+        run.fail(Clause::here(), breach);
     }
     if run.creates.residue_unlink_retries < 2 {
-        run.fail(format!(
-            "VACUOUS FAILED-CREATE: {} residue unlinks failed, not one on a Live and one on a \
+        run.fail(
+            Clause::here(),
+            format!(
+                "VACUOUS FAILED-CREATE: {} residue unlinks failed, not one on a Live and one on a \
              Draining position",
-            run.creates.residue_unlink_retries
-        ));
+                run.creates.residue_unlink_retries
+            ),
+        );
     }
     run.report.failed_creates = run.creates.failed_creates;
     Ok(())
@@ -1781,7 +1831,10 @@ fn dropped_with_residue_out(
     if let Some(id) = id
         && run.tier_files_of(id) > 0
     {
-        run.fail(format!("FAILED-CREATE: a file of {id}, dropped with its residue out, is left"));
+        run.fail(
+            Clause::here(),
+            format!("FAILED-CREATE: a file of {id}, dropped with its residue out, is left"),
+        );
     }
     Ok(())
 }
@@ -1898,18 +1951,21 @@ fn disk_charge(
         let reply = run.call(client, &[b"SET", &key, &value])?;
         let now = disk_tier_bytes(run, 0, id);
         if !reply.starts_with(b"-DISKFULL") {
-            run.fail(format!(
-                "RETIRE-CHARGE: a write answered {:?} at a budget of the sim disk's {actual} \
+            run.fail(
+                Clause::here(),
+                format!(
+                    "RETIRE-CHARGE: a write answered {:?} at a budget of the sim disk's {actual} \
                  bytes, the retired file failing its unlink on the disk",
-                String::from_utf8_lossy(&reply)
-            ));
+                    String::from_utf8_lossy(&reply)
+                ),
+            );
             return Ok(());
         }
         let expected = format!("(used={now} budget={actual})");
         if String::from_utf8_lossy(&reply).contains(&expected) {
             run.report.disk_full_refusals += 1;
         } else {
-            run.fail(format!(
+            run.fail(Clause::here(), format!(
                 "RETIRE-CHARGE: the refusal {:?} counts other than the sim disk's {now} bytes of \
                  the namespace's tier files",
                 String::from_utf8_lossy(&reply)
@@ -1938,7 +1994,10 @@ fn disk_release(run: &mut Run, client: &mut MiniClient, id: u32) -> Result<(), S
         }
         run.idle(SETTLE_GAP_STEPS)?;
     }
-    run.fail("RETIRE-CHARGE: admission never reopened once the retired file was gone".to_string());
+    run.fail(
+        Clause::here(),
+        "RETIRE-CHARGE: admission never reopened once the retired file was gone".to_string(),
+    );
     Ok(())
 }
 
@@ -1946,14 +2005,20 @@ fn disk_release(run: &mut Run, client: &mut MiniClient, id: u32) -> Result<(), S
 /// files under cell 0's shard are its 63 namespaces.
 fn control_checks(run: &mut Run) {
     if run.report.refused_busy + run.report.refused_limit > 0 {
-        run.fail(format!(
-            "CONTROL: {} tiered CREATEs refused below the limit",
-            run.report.refused_busy + run.report.refused_limit
-        ));
+        run.fail(
+            Clause::here(),
+            format!(
+                "CONTROL: {} tiered CREATEs refused below the limit",
+                run.report.refused_busy + run.report.refused_limit
+            ),
+        );
     }
     let dirs = run.dirs_on(0);
     if dirs != LIFETIMES - 1 {
-        run.fail(format!("VACUOUS: {dirs} directories hold open files under shard-0, not 63"));
+        run.fail(
+            Clause::here(),
+            format!("VACUOUS: {dirs} directories hold open files under shard-0, not 63"),
+        );
     }
 }
 
@@ -1965,19 +2030,25 @@ fn after_cut(run: &mut Run) -> Result<(), String> {
     for name in &live {
         let served = run.served_on(name)?;
         if served.len() != usize::from(run.report.cells) {
-            run.fail(format!(
-                "after the cut {} is served on cells {served:?} only",
-                String::from_utf8_lossy(name)
-            ));
+            run.fail(
+                Clause::here(),
+                format!(
+                    "after the cut {} is served on cells {served:?} only",
+                    String::from_utf8_lossy(name)
+                ),
+            );
         }
     }
     for name in run.refused.clone() {
         let served = run.served_on(&name)?;
         if !served.is_empty() {
-            run.fail(format!(
-                "after the cut the refused {} is served on cells {served:?}",
-                String::from_utf8_lossy(&name)
-            ));
+            run.fail(
+                Clause::here(),
+                format!(
+                    "after the cut the refused {} is served on cells {served:?}",
+                    String::from_utf8_lossy(&name)
+                ),
+            );
         }
     }
     let mut admin = MiniClient::connect(&mut run.node, 0);
@@ -2077,7 +2148,10 @@ fn reboot_window(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     close_window(run, &window)?;
     run.reboot_r0 = window.bill.r0;
     if r0_empty {
-        run.fail("VACUOUS RETIRE-R0: the window after the cut opened with no R0 file".to_string());
+        run.fail(
+            Clause::here(),
+            "VACUOUS RETIRE-R0: the window after the cut opened with no R0 file".to_string(),
+        );
     }
     Ok(())
 }
@@ -2141,7 +2215,7 @@ fn retire_stop(run: &mut Run) {
             .filter(|path| path.components().any(|part| part.as_os_str() == dir.as_str()))
             .count();
         if left > 0 {
-            run.fail(format!(
+            run.fail(Clause::here(), format!(
                 "RETIRE-STOP: {left} tier files of namespace {id}, dropped in this life, on the \
                  disk after the graceful stop"
             ));
@@ -2150,15 +2224,21 @@ fn retire_stop(run: &mut Run) {
     let r0_left: Vec<PathBuf> =
         run.reboot_r0.iter().filter(|path| on_disk.contains(*path)).cloned().collect();
     for path in r0_left {
-        run.fail(format!("RETIRE-STOP: R0's {} on the disk after the stop", path.display()));
+        run.fail(
+            Clause::here(),
+            format!("RETIRE-STOP: R0's {} on the disk after the stop", path.display()),
+        );
     }
     run.report.stop_dropped_read = dropped.len() as u64;
     if !run.report.stop_drained || dropped.is_empty() {
-        run.fail(format!(
-            "VACUOUS RETIRE-STOP: the stop drained {}, {} dropped namespaces read",
-            run.report.stop_drained,
-            dropped.len()
-        ));
+        run.fail(
+            Clause::here(),
+            format!(
+                "VACUOUS RETIRE-STOP: the stop drained {}, {} dropped namespaces read",
+                run.report.stop_drained,
+                dropped.len()
+            ),
+        );
     }
 }
 
@@ -2178,24 +2258,31 @@ fn engagement(run: &mut Run) {
         (r.churn_cycles == u64::from(CHURN), "the churn ran every cycle"),
         (r.disconnects == 4, "every disconnect closed with its program running"),
     ];
-    let missed: Vec<&str> = clauses.iter().filter(|(met, _)| !met).map(|(_, what)| *what).collect();
+    let missed: Vec<&'static str> =
+        clauses.iter().filter(|(met, _)| !met).map(|(_, what)| *what).collect();
     for what in missed {
-        run.fail(format!("VACUOUS: not met: {what}"));
+        run.fail(Clause::named(what), format!("VACUOUS: not met: {what}"));
     }
     if let Some(vacuous) = run.drops.engagement() {
-        run.fail(vacuous);
+        run.fail(Clause::here(), vacuous);
     }
     if let Some(vacuous) = run.drops.step_engagement() {
-        run.fail(vacuous);
+        run.fail(Clause::here(), vacuous);
     }
     if run.report.window_files == 0 {
-        run.fail("VACUOUS RETIRE-BOUND: the full pass's window had no file to retire".to_string());
+        run.fail(
+            Clause::here(),
+            "VACUOUS RETIRE-BOUND: the full pass's window had no file to retire".to_string(),
+        );
     }
     if run.report.window_dropped == 0 {
-        run.fail("VACUOUS RETIRE-WINDOW: no dropped namespace was read at the window".to_string());
+        run.fail(
+            Clause::here(),
+            "VACUOUS RETIRE-WINDOW: no dropped namespace was read at the window".to_string(),
+        );
     }
-    for vacuous in run.pace.engagement() {
-        run.fail(vacuous);
+    for (point, vacuous) in run.pace.engagement() {
+        run.fail(Clause::named(point), vacuous);
     }
 }
 
@@ -2584,5 +2671,39 @@ mod tests {
             "the run's own oracles: {:?}",
             run.report.violations
         );
+    }
+
+    /// One line records every unengaged point's `VACUOUS` line, each under
+    /// its point's clause (ADR-0234 D9): past the run's first five entries,
+    /// each leg's second point still prints as the first of its clause. A
+    /// line that keyed both points by itself would fold the second into the
+    /// crossing line's count, and the run would print six lines and a count.
+    #[test]
+    fn each_unengaged_points_vacuous_line_prints_past_the_first_five() {
+        const SEED: u64 = 0x2;
+        let pace = [inf_log::fault::TIER_CLOSE_FAIL, inf_log::fault::TIER_UNLINK_FAIL];
+        let create = [inf_log::fault::TIER_CREATE_FAIL, inf_log::fault::TIER_CREATE_POST_FAIL];
+        for (leg, points) in [(LifetimesLeg::Pace, pace), (LifetimesLeg::CreateFault, create)] {
+            let scenario = scenario(SEED, leg);
+            let clock = Rc::new(VirtualClock::new(Nanos(1)));
+            let observer = TraceObserver::default();
+            let Ok(mut run) = new_run(&scenario, SEED, leg, &observer, &clock) else {
+                panic!("{leg:?}: the node's boot was refused");
+            };
+            if leg == LifetimesLeg::Pace {
+                for point in points {
+                    run.pace.armed(point);
+                }
+            }
+            for index in 0..5 {
+                run.fail(Clause::here(), format!("an earlier violation {index}"));
+            }
+            leg_engagement(&mut run);
+            let lines = run.report.violations.printed_lines();
+            assert_eq!(lines.len(), 7, "{leg:?}: {lines:#?}");
+            for (line, point) in lines[5..].iter().zip(points) {
+                assert!(line.contains(&format!(" {point} ")), "{leg:?}, {point}: {line}");
+            }
+        }
     }
 }

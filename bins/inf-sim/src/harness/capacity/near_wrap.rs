@@ -6,6 +6,7 @@
 //! such takes, which reads the generation its publish stamped (`key-wrap-unengaged`).
 
 use super::{CELLS, Rig, encode, names_on};
+use crate::driver::Clause;
 
 /// A mesh of 8 data credits a peer, on rings with the reply headroom the plane's mesh check
 /// reads.
@@ -57,10 +58,13 @@ fn near_wrap_at(seed: u64, first_generation: Option<u32>) -> Rig {
         let exact = replies.iter().skip(1).take(ROUNDS).filter(|reply| **reply == owed).count();
         rig.read("near_wrap_exact", exact as u64);
         if exact < ROUNDS {
-            rig.violate(format!(
-                "fan-reply-lost: cell {cell}'s reader read {exact} exact of its {ROUNDS} fans' \
+            rig.violate(
+                Clause::here(),
+                format!(
+                    "fan-reply-lost: cell {cell}'s reader read {exact} exact of its {ROUNDS} fans' \
                  replies ({read} read)"
-            ));
+                ),
+            );
         }
     }
     rig.settle();
@@ -68,10 +72,13 @@ fn near_wrap_at(seed: u64, first_generation: Option<u32>) -> Rig {
         let wraps = wrapped_takes(&rig, cell);
         rig.read("holders_past_the_field", wraps);
         if wraps == 0 {
-            rig.violate(format!(
-                "VACUOUS key-wrap-unengaged: cell {cell}'s gate took no holder past the key's \
+            rig.violate(
+                Clause::here(),
+                format!(
+                    "VACUOUS key-wrap-unengaged: cell {cell}'s gate took no holder past the key's \
                  generation field"
-            ));
+                ),
+            );
         }
     }
     rig

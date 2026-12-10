@@ -5,6 +5,7 @@
 //! case reads the shard's own files, as the runner does; a case that reads
 //! printed lines runs this test binary again on itself in a child process.
 
+use crate::driver::Clause;
 use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -102,7 +103,8 @@ fn single_leg(leg: &str) -> Exit {
         "agree" => run_single(7, Verify::Twin, stub(|_, _| {}), |_| Ok(())),
         "durable" => run_single(7, Verify::Twin, durable_twins(), |_| Ok(())),
         "violated" => {
-            let run_one = stub(|r, _| r.violations.push("planted: a key lost".to_owned()));
+            let run_one =
+                stub(|r, _| r.violations.push(Clause::here(), "planted: a key lost".to_owned()));
             run_single(7, Verify::Twin, run_one, |_| Ok(()))
         }
         _ => Exit::Usage,
@@ -264,8 +266,8 @@ fn a_violation_the_twin_reproduces_is_written_and_the_shard_goes_on() {
     let run_one = |seed: u64| {
         let mut report = Stub::clean(seed);
         if seed == 0x100 {
-            report.violations.push("planted: a key lost".to_owned());
-            report.violations.push("second".to_owned());
+            report.violations.push(Clause::here(), "planted: a key lost".to_owned());
+            report.violations.push(Clause::here(), "second".to_owned());
         }
         report
     };
@@ -288,7 +290,7 @@ fn a_violation_the_twin_does_not_reproduce_is_a_divergence() {
         calls.set(calls.get() + 1);
         let mut report = Stub::clean(seed);
         if calls.get() == 1 {
-            report.violations.push("once".to_owned());
+            report.violations.push(Clause::here(), "once".to_owned());
         }
         report
     };
@@ -417,7 +419,7 @@ fn seven_failing(out: Option<&Path>) -> Exit {
     let run_one = |seed: u64| {
         let mut report = Stub::clean(seed);
         let text = if seed == 0x106 { "x".repeat(3_000) } else { format!("seed {seed:#x} failed") };
-        report.violations.push(text);
+        report.violations.push(Clause::here(), text);
         report
     };
     run_sweep("stub", &sweep_of(7, out), StubFold::default(), run_one)
@@ -482,7 +484,7 @@ fn panicking_shard(leg: &str, out: &Path) -> Exit {
         assert!(seed != panics_at, "{}", planted_message());
         let mut report = Stub::clean(seed);
         if after_seven {
-            report.violations.push(format!("seed {seed:#x} failed"));
+            report.violations.push(Clause::here(), format!("seed {seed:#x} failed"));
         }
         report
     };

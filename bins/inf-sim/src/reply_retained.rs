@@ -72,7 +72,7 @@ use inf_store::{
     FreedBody, KeyspaceSeed, MAX_VAL_LEN, RetainedEffect, RetainedRead, SlotRouter, StoreConfig,
 };
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use crate::harness::BINARY_MESH;
 use crate::harness::retained::adapter::{Cause, Port};
 use crate::harness::retained::oracle::Letter;
@@ -544,11 +544,14 @@ impl Run {
         } else {
             let key = String::from_utf8_lossy(&expect.key);
             let head = String::from_utf8_lossy(&reply[..reply.len().min(24)]);
-            self.violations.push(format!(
-                "reply.held_read: client {index}'s JSON.GET of {key} answered {length} B \
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "reply.held_read: client {index}'s JSON.GET of {key} answered {length} B \
                  ({head:?}…), not the {} B document set (Released seen: {released})",
-                expect.json.len()
-            ));
+                    expect.json.len()
+                ),
+            );
         }
         self.clients[index].expect = None;
     }
@@ -598,7 +601,8 @@ impl Run {
         let start = self.step;
         while !done(self) {
             if self.step - start >= PHASE_STEPS_MAX {
-                self.violations.push(format!("hang.{what}: not reached past the bound"));
+                self.violations
+                    .push(Clause::here(), format!("hang.{what}: not reached past the bound"));
                 return false;
             }
             self.iterate(held);
@@ -776,10 +780,13 @@ fn k39(run: &mut Run, writer: usize, tag: &str) {
         (reached.k39_frees, reached.k39_high_water, reached.k39_bound) = (frees, high, bound);
     }
     if high > bound {
-        run.violations.push(format!(
-            "retained.bound: K39's high water {high} B past the cap and the largest charge \
+        run.violations.push(
+            Clause::here(),
+            format!(
+                "retained.bound: K39's high water {high} B past the cap and the largest charge \
              {bound} B"
-        ));
+            ),
+        );
     }
     // An address reused: while the readers wait, new documents of the same
     // size are written, so a body freed under a live read is taken again
@@ -1070,7 +1077,7 @@ impl Run {
         ] {
             if !engaged {
                 let text = format!("VACUOUS reply-retained: {clause} — reached by no step");
-                self.violations.push(text);
+                self.violations.push(Clause::named(clause), text);
             }
         }
         for counter in ENGAGEMENT_SET {
@@ -1080,7 +1087,7 @@ impl Run {
                 // eviction]` reads `unengaged-held-eviction`.
                 let name = counter.trim_matches(['[', ']']).replace(',', "-");
                 let text = format!("VACUOUS reply-retained: unengaged-{name} — no step engaged it");
-                self.violations.push(text);
+                self.violations.push(Clause::named(counter), text);
             }
         }
     }
@@ -1126,23 +1133,9 @@ pub fn run_reply_retained_scenario(seed: u64) -> ReplyRetainedReport {
     }
 }
 
-/// A port violation under its property's own check: a run prints each
-/// check's first line whatever came before it, so each push here is its
-/// own line of source, one a property, and a property broken after another
-/// is still printed.
+/// A port violation under its property's clause: a run prints each clause's
+/// first line whatever came before it, so a property broken after another is
+/// still printed.
 fn push_property(violations: &mut Violations, letter: Letter, text: String) {
-    match letter {
-        Letter::B => violations.push(text),
-        Letter::F => violations.push(text),
-        Letter::H => violations.push(text),
-        Letter::L => violations.push(text),
-        Letter::M => violations.push(text),
-        Letter::O => violations.push(text),
-        Letter::P => violations.push(text),
-        Letter::R => violations.push(text),
-        Letter::T => violations.push(text),
-        Letter::V => violations.push(text),
-        Letter::W => violations.push(text),
-        Letter::X => violations.push(text),
-    }
+    violations.push(Clause::named(letter.name()), text);
 }

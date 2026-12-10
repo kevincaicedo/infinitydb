@@ -29,7 +29,7 @@
 //! Each class counts its own engagement (`held_steps`, `checkpoint_in_wait`),
 //! and a cut that did not land where its class says is a violation.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -236,7 +236,10 @@ impl World {
         report.skipped_unknown_ns += skips;
         if skips > 0 {
             let seed = self.seed;
-            report.violations.push(format!("seed {seed:#x}: {skips} untombstoned unknown skips"));
+            report.violations.push(
+                Clause::here(),
+                format!("seed {seed:#x}: {skips} untombstoned unknown skips"),
+            );
         }
         Ok(node)
     }
@@ -286,10 +289,13 @@ fn stale_fold(
     if report.stale_fold_epochs != 1 {
         let seed = world.seed;
         let epochs = report.stale_fold_epochs;
-        report.violations.push(format!(
-            "STALE-FOLD seed {seed:#x}: the DROP at the cap issued {epochs} checkpoint epochs \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "STALE-FOLD seed {seed:#x}: the DROP at the cap issued {epochs} checkpoint epochs \
              with every tombstone ready: it paced"
-        ));
+            ),
+        );
     }
     Ok(())
 }
@@ -339,10 +345,13 @@ fn lagging_arm(
     let stale = node.control.ddl_notices_stale();
     if stale != 0 {
         let seed = world.seed;
-        report.violations.push(format!(
-            "NOTICE-STALE seed {seed:#x}: ns_ddl_notices_stale is {stale}: a notice retired \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "NOTICE-STALE seed {seed:#x}: ns_ddl_notices_stale is {stale}: a notice retired \
              another DDL"
-        ));
+            ),
+        );
     }
     Ok(())
 }
@@ -365,17 +374,20 @@ fn watch_window(
     report: &mut NsDropWindowReport,
     client: &mut MiniClient,
     name: &[u8],
-    (tag, what): (&str, &str),
+    (tag, what): (&'static str, &str),
 ) -> Result<(), String> {
     let seed = world.seed;
     for _ in 0..STALL_STEPS {
         world.step(node, report)?;
         if names(&world.meta()?, name) {
             let name = String::from_utf8_lossy(name);
-            report.violations.push(format!(
-                "{tag} seed {seed:#x}: META names '{name}' inside {what}'s window: a lagging \
+            report.violations.push(
+                Clause::named(tag),
+                format!(
+                    "{tag} seed {seed:#x}: META names '{name}' inside {what}'s window: a lagging \
                  export brought it back"
-            ));
+                ),
+            );
             return Ok(());
         }
         if client.recv(node).is_some() {
@@ -510,18 +522,24 @@ fn audit_ledger(
         let used = world.call(node, report, &mut reader, &[b"INF.NS", b"USE", LEDGER])?;
         if !keeps {
             if used == b"+OK\r\n" {
-                report.violations.push(format!(
-                    "seed {seed:#x} ({:?}): cell {cell} serves 'ledger' after a cut past the \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "seed {seed:#x} ({:?}): cell {cell} serves 'ledger' after a cut past the \
                      DROP's answer",
-                    report.cut
-                ));
+                        report.cut
+                    ),
+                );
             }
             continue;
         }
         if used != b"+OK\r\n" {
-            report.violations.push(format!(
-                "seed {seed:#x}: cell {cell} lost 'ledger' after a cut before the DROP's answer"
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "seed {seed:#x}: cell {cell} lost 'ledger' after a cut before the DROP's answer"
+                ),
+            );
             continue;
         }
         for key in keys {
@@ -530,11 +548,14 @@ fn audit_ledger(
                 report.keys_served += 1;
             } else {
                 let key = String::from_utf8_lossy(key);
-                report.violations.push(format!(
-                    "DROP-WINDOW-LOSS seed {seed:#x}: acked key {key} lost after a cut before \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "DROP-WINDOW-LOSS seed {seed:#x}: acked key {key} lost after a cut before \
                      the DROP's answer (cell {cell} read {:?})",
-                    String::from_utf8_lossy(&got)
-                ));
+                        String::from_utf8_lossy(&got)
+                    ),
+                );
             }
         }
     }
@@ -575,7 +596,10 @@ fn run_phases(
     let stale = node.control.ddl_notices_stale();
     if stale != 0 {
         let seed = world.seed;
-        report.violations.push(format!("seed {seed:#x}: {stale} stale notices after the reboot"));
+        report.violations.push(
+            Clause::here(),
+            format!("seed {seed:#x}: {stale} stale notices after the reboot"),
+        );
     }
     drop(node);
     Ok(())
@@ -612,7 +636,7 @@ fn run_observed(seed: u64, observer: &TraceObserver) -> NsDropWindowReport {
         skipped_unknown_ns: 0,
     };
     if let Err(err) = run_phases(&mut world, &scenario, observer, &mut report) {
-        report.violations.push(format!("seed {seed:#x}: {err}"));
+        report.violations.push(Clause::here(), format!("seed {seed:#x}: {err}"));
     }
     inf_foundation::fault::disarm_all();
     report.trace = observer.trace_bytes();

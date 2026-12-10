@@ -1,21 +1,25 @@
-//! A run's violations, each with the check that raised it (ADR-0195
-//! A1.1).
+//! A run's violations, each with the check and the clause that raised it
+//! (ADR-0234 D9).
 //!
-//! A violation is its text and its *check*: the source location of the
-//! `push` that recorded it, which `#[track_caller]` hands the one
-//! constructor. A function that records a violation for its caller carries
-//! the attribute too, so the check is the caller's line. The compiler, not
-//! a string, names the check: no entry exists without one, and an entry
-//! moved between lists keeps it (`extend` and `append` take a `Violations`,
-//! and no conversion from strings exists).
+//! A violation is its text, its *check* and its *clause*. The check is the
+//! source location of the `push` that recorded it, which `#[track_caller]`
+//! hands the one constructor. The clause is a typed argument of `push`,
+//! given beside the text and never parsed from it: [`Clause::here`], the
+//! line that decided the violation, or [`Clause::named`], a token, where one
+//! line records several clauses by what a table or a caller passes. A
+//! function that records a violation for its caller takes the caller's
+//! clause as an argument, so its callers stay apart whatever its attributes.
+//! The compiler, not a string, names both: no entry exists without them, and
+//! an entry moved between lists keeps them (`extend` and `append` take a
+//! `Violations`, and no conversion from strings exists).
 //!
 //! The list keeps every entry: in-process readers see them all. Only what a
 //! single run prints is bounded ([`Violations::printed_lines`]): every entry
 //! among the run's first [`VIOLATIONS_PRINTED_FIRST`] or the first of its
-//! check, in raise order, then one crossing line that counts the rest by
-//! check. A witness that is a fixed part of its check's message is printed
-//! whatever the run's order and count, and the first entries are printed as
-//! a capped path printed them before.
+//! check and clause, in raise order, then one crossing line that counts the
+//! rest by check and clause. A witness that is a fixed part of its clause's
+//! message is printed whatever the run's order and count, and the first
+//! entries are printed as a capped path printed them before.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,11 +35,44 @@ pub struct Violations {
     entries: Vec<Entry>,
 }
 
-/// One violation: its text and the check that raised it.
+/// The clause a violation breaks. With the check, it keys what a single run
+/// prints: the first entry of each check and clause is printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Clause(ClauseName);
+
+/// What names a clause: the source line that decided it, or a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ClauseName {
+    Line { file: &'static str, line: u32, column: u32 },
+    Token(&'static str),
+}
+
+impl Clause {
+    /// The clause the caller's line decides: a push, or a call of a function
+    /// that records a violation for its caller, whose line records one
+    /// clause whatever its text says.
+    #[track_caller]
+    #[must_use]
+    pub fn here() -> Clause {
+        let at = Location::caller();
+        Clause(ClauseName::Line { file: at.file(), line: at.line(), column: at.column() })
+    }
+
+    /// The clause `token` names, for a line that records several clauses by
+    /// what a table or its caller passes: one token, one clause, however
+    /// many lines push it.
+    #[must_use]
+    pub const fn named(token: &'static str) -> Clause {
+        Clause(ClauseName::Token(token))
+    }
+}
+
+/// One violation: its text, the check that raised it and its clause.
 #[derive(Clone)]
 struct Entry {
     text: String,
     check: &'static Location<'static>,
+    clause: Clause,
 }
 
 impl Violations {
@@ -45,10 +82,19 @@ impl Violations {
         Violations { entries: Vec::new() }
     }
 
-    /// Records one violation; its check is the caller's source location.
+    /// Records one violation of `clause`; its check is the caller's source
+    /// location.
     #[track_caller]
-    pub fn push(&mut self, text: String) {
-        self.entries.push(Entry { text, check: Location::caller() });
+    pub fn push(&mut self, clause: Clause, text: String) {
+        self.entries.push(Entry { text, check: Location::caller(), clause });
+    }
+
+    /// Records one violation of the clause `token` names, its text
+    /// `<token>: <rest>`, so the token printed is the clause keyed; its
+    /// check is the caller's source location.
+    #[track_caller]
+    pub fn push_named(&mut self, token: &'static str, rest: String) {
+        self.push(Clause::named(token), format!("{token}: {rest}"));
     }
 
     /// Moves every entry of `other` here, each with its check.
@@ -92,22 +138,24 @@ impl Violations {
     }
 
     /// The lines a single run prints: every entry that is among the first
-    /// [`VIOLATIONS_PRINTED_FIRST`] or is the first of its check, in raise
-    /// order, `inf-sim: ORACLE VIOLATION: <text>` each, the text through the
-    /// line writer. If an entry was left out, one crossing line follows:
-    /// `inf-sim: <n> more violations not printed: <m> from the check of line
-    /// <j>, …`, one clause for each check with entries left out, in the
-    /// order of its first printed line `j` (counted among the printed
-    /// lines). With nothing left out there is no crossing line.
+    /// [`VIOLATIONS_PRINTED_FIRST`] or is the first of its check and clause,
+    /// in raise order, `inf-sim: ORACLE VIOLATION: <text>` each, the text
+    /// through the line writer. If an entry was left out, one crossing line
+    /// follows: `inf-sim: <n> more violations not printed: <m> from the check
+    /// of line <j>, …`, one part for each check and clause with entries left
+    /// out, in the order of its first printed line `j` (counted among the
+    /// printed lines). With nothing left out there is no crossing line.
     #[must_use]
     pub fn printed_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        // A check's place in `left_out`, and per check its first printed
-        // line and the entries left out, in the order of that line.
-        let mut checks: BTreeMap<(&str, u32, u32), usize> = BTreeMap::new();
+        // A check and clause's place in `left_out`, and per check and clause
+        // its first printed line and the entries left out, in the order of
+        // that line.
+        let mut checks: BTreeMap<((&str, u32, u32), Clause), usize> = BTreeMap::new();
         let mut left_out: Vec<(usize, usize)> = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
-            let check = (entry.check.file(), entry.check.line(), entry.check.column());
+            let at = (entry.check.file(), entry.check.line(), entry.check.column());
+            let check = (at, entry.clause);
             let seen = checks.get(&check).copied();
             if index < VIOLATIONS_PRINTED_FIRST || seen.is_none() {
                 let mut line = String::from("inf-sim: ORACLE VIOLATION: ");
@@ -157,7 +205,7 @@ impl fmt::Debug for Violations {
 
 #[cfg(test)]
 mod tests {
-    use super::Violations;
+    use super::{Clause, Violations};
 
     /// Six entries from one check, one from a second and a 3,000-byte text
     /// with a control byte from a third: the first five print, then each
@@ -167,10 +215,10 @@ mod tests {
     fn a_run_prints_its_first_five_and_each_checks_first_then_counts_the_rest() {
         let mut violations = Violations::new();
         for i in 0..6 {
-            violations.push(format!("check A entry {i}"));
+            violations.push(Clause::here(), format!("check A entry {i}"));
         }
-        violations.push("check B entry".to_owned());
-        violations.push(format!("check C \u{1}{}", "c".repeat(3_000)));
+        violations.push(Clause::here(), "check B entry".to_owned());
+        violations.push(Clause::here(), format!("check C \u{1}{}", "c".repeat(3_000)));
         let lines = violations.printed_lines();
         assert_eq!(lines.len(), 8, "{lines:#?}");
         for (i, line) in lines.iter().take(5).enumerate() {
@@ -190,7 +238,7 @@ mod tests {
     fn five_entries_print_whole_with_no_crossing_line() {
         let mut violations = Violations::new();
         for i in 0..5 {
-            violations.push(format!("entry {i}"));
+            violations.push(Clause::here(), format!("entry {i}"));
         }
         let lines = violations.printed_lines();
         assert_eq!(lines.len(), 5, "{lines:#?}");
@@ -206,8 +254,8 @@ mod tests {
         let mut first = Violations::new();
         let mut second = Violations::new();
         for i in 0..4 {
-            first.push(format!("first {i}"));
-            second.push(format!("second {i}"));
+            first.push(Clause::here(), format!("first {i}"));
+            second.push(Clause::here(), format!("second {i}"));
         }
         let mut merged = Violations::new();
         merged.extend(first);
@@ -219,13 +267,62 @@ mod tests {
         assert_eq!(lines[5], "inf-sim: 3 more violations not printed: 3 from the check of line 5");
     }
 
+    /// One push line that records two clauses by the token its table passes:
+    /// six entries of the first, then one of the second, which prints as
+    /// the first of its clause though it comes past the first five.
+    #[test]
+    fn a_named_clause_past_the_first_five_prints_from_a_shared_line() {
+        let mut violations = Violations::new();
+        for token in ["held-first"; 6].into_iter().chain(["held-second"]) {
+            violations.push(Clause::named(token), format!("{token}: broken"));
+        }
+        let lines = violations.printed_lines();
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert_eq!(lines[5], "inf-sim: ORACLE VIOLATION: held-second: broken");
+        assert_eq!(lines[6], "inf-sim: 1 more violations not printed: 1 from the check of line 1");
+    }
+
+    /// A token pushed by name opens its text and keys its clause: one push
+    /// line of two tokens prints the second past the first five, and the
+    /// check is the line that called `push_named`.
+    #[test]
+    fn a_token_pushed_by_name_opens_its_text_and_keys_its_clause() {
+        let mut violations = Violations::new();
+        for token in ["held-first"; 6].into_iter().chain(["held-second"]) {
+            violations.push_named(token, "broken".to_owned());
+        }
+        let lines = violations.printed_lines();
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert_eq!(lines[0], "inf-sim: ORACLE VIOLATION: held-first: broken");
+        assert_eq!(lines[5], "inf-sim: ORACLE VIOLATION: held-second: broken");
+        assert_eq!(lines[6], "inf-sim: 1 more violations not printed: 1 from the check of line 1");
+    }
+
+    /// A function that records for its callers, without `#[track_caller]`,
+    /// keeps each caller apart by the clause it is handed: the check is the
+    /// function's one push line, and the clause is each caller's line.
+    #[test]
+    fn a_helper_keeps_its_callers_apart_by_their_clause() {
+        fn record(violations: &mut Violations, clause: Clause, text: String) {
+            violations.push(clause, text);
+        }
+        let mut violations = Violations::new();
+        for i in 0..6 {
+            record(&mut violations, Clause::here(), format!("first caller {i}"));
+        }
+        record(&mut violations, Clause::here(), "second caller".to_owned());
+        let lines = violations.printed_lines();
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert_eq!(lines[5], "inf-sim: ORACLE VIOLATION: second caller");
+    }
+
     /// `Debug` prints the texts as a `Vec<String>` does, and the readers
     /// outside the crate read the texts.
     #[test]
     fn debug_and_the_readers_see_the_texts() {
         let mut violations = Violations::new();
-        violations.push("a \"quoted\" one".to_owned());
-        violations.push(String::from("two"));
+        violations.push(Clause::here(), "a \"quoted\" one".to_owned());
+        violations.push(Clause::here(), String::from("two"));
         let strings = vec!["a \"quoted\" one".to_owned(), "two".to_owned()];
         assert_eq!(format!("{violations:?}"), format!("{strings:?}"));
         assert_eq!(violations.first(), Some("a \"quoted\" one"));
