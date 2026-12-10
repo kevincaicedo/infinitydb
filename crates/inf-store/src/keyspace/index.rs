@@ -554,31 +554,37 @@ impl Keyspace {
         self.idx_log = log;
     }
 
-    /// Step (1) of the tick (ADR-0227 D21 rules 1, 2): each copy whose
-    /// generation a stop mark names is parked by the lowest marking cell,
-    /// its bit clear; a copy whose bit is set is spared. `marker(slot,
-    /// generation)` reads the board. A copy parked already keeps its cause,
-    /// but a loss's, and a boot's loaded tree waits for its commit.
+    /// Step (1) of the tick (ADR-0227 D21 rules 1, 2): each copy whose bit
+    /// is clear and whose generation a stop mark names is parked by the
+    /// lowest marking cell. The bit is read first: a copy that has read
+    /// `Ready` is never read against the board, so no mark reaches it and
+    /// the steady state reads no board word (`marker(slot, generation)`
+    /// scans every cell's). A copy parked already keeps its cause, but a
+    /// loss's, and a boot's loaded tree waits for its commit.
     #[cfg(feature = "doc")]
     pub fn idx_marks_read(
         &mut self,
         ranks: &crate::IdxSlotRanks,
         marker: impl Fn(usize, u64) -> Option<inf_foundation::CellId>,
     ) {
-        let mut named = [(NsId(0), IndexId(0), 0u64, false, inf_foundation::CellId(0)); 64];
+        let mut named = [(NsId(0), IndexId(0), 0u64, inf_foundation::CellId(0)); 64];
         let mut count = 0;
-        for spec in self.indexes.iter() {
+        for (spec, served) in self.indexes.iter_with_served() {
+            // The plant: the reader ignores its own bit, and parks a copy
+            // that has served (OD-A1-4 (c)).
+            if served && !cfg!(inf_canary_ddl_fan_parks_served) {
+                continue;
+            }
             let Some(slot) = ranks.slot(spec.id) else { continue };
             let Some(by) = marker(slot, spec.generation) else { continue };
-            let served = self.indexes.served(spec.id).unwrap_or(false);
             if let Some(row) = named.get_mut(count) {
-                *row = (spec.ns, spec.id, spec.generation, served, by);
+                *row = (spec.ns, spec.id, spec.generation, by);
                 count += 1;
             }
         }
-        for &(ns, id, generation, served, by) in &named[..count] {
+        for &(ns, id, generation, by) in &named[..count] {
             if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-                store.idx.read_mark((id, generation, served), by, issuer);
+                store.idx.read_mark((id, generation), by, issuer);
             }
         }
     }

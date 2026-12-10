@@ -936,11 +936,10 @@ fn index_lifecycle_lines(text: &mut String, ks: &Keyspace, idx: &inf_store::IdxC
     let (stuck, waiting) = ks.idx_rebuild_gauges();
     push(text, &format!("idx_rebuild_requests_stuck:{stuck}"));
     push(text, &format!("idx_rebuild_requests_waiting:{waiting}"));
-    // Stop marks (ADR-0227 D21): copies a mark parked, copies it spared
-    // (their bit set), and two gauges: this cell's marks standing, and
-    // converged copies whose word waits for the log.
+    // Stop marks (ADR-0227 D21): copies a mark parked, and two gauges: this
+    // cell's marks standing, and converged copies whose word waits for the
+    // log. A copy whose bit is set reads no mark, so none is spared by one.
     push(text, &format!("idx_stop_parked:{}", idx.stop_parked));
-    push(text, &format!("idx_stop_spared:{}", idx.stop_spared));
     #[cfg(feature = "doc")]
     {
         let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();

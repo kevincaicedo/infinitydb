@@ -178,10 +178,8 @@ pub struct IdxCounters {
     /// send, and ended with nothing sent.
     pub rebuild_request_overtaken: u64,
     /// Copies a stop mark of their generation parked (ADR-0227 D21 rule 1).
+    /// A copy whose bit is set is never read against the board (rule 2).
     pub stop_parked: u64,
-    /// Copies a mark of their generation found with their bit set, and left
-    /// as they were (rule 2).
-    pub stop_spared: u64,
 }
 
 impl IdxCounters {
@@ -224,7 +222,6 @@ impl IdxCounters {
         self.rebuild_request_refused += other.rebuild_request_refused;
         self.rebuild_request_overtaken += other.rebuild_request_overtaken;
         self.stop_parked += other.stop_parked;
-        self.stop_spared += other.stop_spared;
     }
 
     #[cfg(feature = "doc")]

@@ -221,12 +221,21 @@ impl IndexBoard {
 
     /// The tick's step (4) on `cell`'s row (ADR-0216 D7, ADR-0227 D21): each
     /// slot's word and mark as this tick reports them, 0 where it reports
-    /// none, so a word or a mark no longer reported is cleared.
-    pub fn publish_row(&self, cell: u16, words: &[u64; INDEX_SLOTS], marks: &[u64; INDEX_SLOTS]) {
+    /// none, so a word or a mark no longer reported is cleared. A word is
+    /// stored only where it changed, so the steady state rewrites no line
+    /// the other cells' reads share. Answers the words stored.
+    pub fn publish_row(
+        &self,
+        cell: u16,
+        words: &[u64; INDEX_SLOTS],
+        marks: &[u64; INDEX_SLOTS],
+    ) -> u32 {
+        let mut stored = 0;
         for slot in 0..INDEX_SLOTS {
-            self.at(cell, slot).store(words[slot], Ordering::Release);
-            self.stop_at(cell, slot).store(marks[slot], Ordering::Release);
+            stored += store_changed(self.at(cell, slot), words[slot]);
+            stored += store_changed(self.stop_at(cell, slot), marks[slot]);
         }
+        stored
     }
 
     /// The stop mark `cell` holds at `slot` (0 = none).
@@ -285,6 +294,16 @@ impl IndexBoard {
             word.store(book.hint(slot), Ordering::Release);
         }
     }
+}
+
+/// Stores `value` in `word` where it differs, answering 1, else 0. A row has
+/// one writer, its cell, so its own last store is what the load reads.
+fn store_changed(word: &AtomicU64, value: u64) -> u32 {
+    if word.load(Ordering::Relaxed) == value {
+        return 0;
+    }
+    word.store(value, Ordering::Release);
+    1
 }
 
 impl DdlGauges {
@@ -505,5 +524,22 @@ mod tests {
         assert_eq!(board.marked_by(slot, stopped), Some(1), "the lowest marking cell answers");
         assert_eq!(board.marked_by(slot, stopped + 1), None, "a mark parks no other generation");
         assert_eq!(board.marked_by(slot + 1, stopped), None, "nor another slot");
+    }
+
+    /// A row is stored where it changed (ADR-0227 D21 rule 1): a tick that
+    /// reports what the last reported stores no word, so the steady state
+    /// rewrites no line a reader shares; a word that moves is stored alone.
+    #[test]
+    fn a_row_stores_only_the_words_that_changed() {
+        let board = IndexBoard::new(2);
+        let (mut words, mut marks) = ([0u64; super::INDEX_SLOTS], [0u64; super::INDEX_SLOTS]);
+        words[3] = 9;
+        marks[4] = 8;
+        assert_eq!(board.publish_row(1, &words, &marks), 2, "the first report stores both");
+        assert_eq!(board.publish_row(1, &words, &marks), 0, "the same row stores nothing");
+        words[3] = 0;
+        assert_eq!(board.publish_row(1, &words, &marks), 1, "a word that moves is stored");
+        assert_eq!(board.cell_ready_generation(1, 3), 0, "and reads as stored");
+        assert_eq!(board.marked_by(4, 8), Some(1), "the mark that did not move stands");
     }
 }

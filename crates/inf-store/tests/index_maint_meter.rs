@@ -3765,11 +3765,18 @@ fn a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready() {
     let mut served = cell(false);
     settle(&mut served, &[1, 2], 16);
     served.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
+    // The bit is read before the board: a copy that has read `Ready` costs
+    // no board read, every pass, in the steady state.
+    let board_reads = std::cell::Cell::new(0u32);
+    let counted = |s: usize, generation: u64| {
+        board_reads.set(board_reads.get() + u32::from(s == slot));
+        board(s, generation)
+    };
     for _ in 0..3 {
-        served.idx_marks_read(&served.idx_slot_ranks(), board);
+        served.idx_marks_read(&served.idx_slot_ranks(), counted);
     }
     assert_eq!(phase(&served, 2), AttachState::Converged, "a copy that read Ready is spared");
-    assert_eq!(served.idx_counters_total().stop_spared, 1, "spared, counted once a generation");
+    assert_eq!(board_reads.get(), 0, "a copy that read Ready is never read against the board");
     let stale = |s: usize, generation: u64| (s == slot && generation == 1).then_some(CellId(0));
     let mut other = cell(false);
     other.idx_marks_read(&other.idx_slot_ranks(), stale);

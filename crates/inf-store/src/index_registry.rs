@@ -800,6 +800,13 @@ impl IndexRegistry {
         self.entries.iter().map(|e| &e.spec)
     }
 
+    /// Every declaration with its bit, `served` (ADR-0227 D17): one pass,
+    /// where a [`served`](Self::served) a declaration would search again.
+    #[cfg(feature = "doc")]
+    pub(crate) fn iter_with_served(&self) -> impl Iterator<Item = (&IndexSpec, bool)> {
+        self.entries.iter().map(|e| (&e.spec, e.served))
+    }
+
     /// Every declaration with this cell's machine state, in the registry's
     /// order: a position in it is the one [`spec_at`](Self::spec_at) reads.
     pub(crate) fn iter_with_cell_state(&self) -> impl Iterator<Item = (&IndexSpec, IndexState)> {

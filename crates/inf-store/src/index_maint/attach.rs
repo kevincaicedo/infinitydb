@@ -152,8 +152,6 @@ pub(crate) struct AttachedIndex {
     /// The cell's last staged durable seq when its walk ended; its word
     /// waits for the log's watermark to reach it (ADR-0227 D21 rule 5).
     walk_end: u64,
-    /// The generation of the last mark found sparing this copy, counted once.
-    spared_at: u64,
     counters: IdxCounters,
 }
 
@@ -400,7 +398,6 @@ impl AttachTable {
             lost_rebuild: false,
             rebuild: RebuildRequest::None,
             walk_end: 0,
-            spared_at: 0,
             counters: IdxCounters::default(),
         });
         self.states.recount(OrdinalMove::Install(if kept { Kept::Yes } else { Kept::No }));
@@ -782,27 +779,19 @@ impl AttachTable {
         true
     }
 
-    /// The tick's read of a mark naming `(id, generation)` (ADR-0227 D21 rules
-    /// 1, 2): a copy whose bit is `served` is spared, counted once a
-    /// generation; another is parked by `by`, but a boot's loaded tree, which
-    /// waits for its commit, and a copy parked already, but by a loss.
+    /// The tick's read of a mark naming `(id, generation)` for a copy whose
+    /// bit is clear (ADR-0227 D21 rules 1, 2; the keyspace reads the bit
+    /// first): it is parked by `by`, but a boot's loaded tree, which waits
+    /// for its commit, and a copy parked already, but by a loss.
     pub(crate) fn read_mark(
         &mut self,
-        (id, generation, served): (IndexId, u64, bool),
+        (id, generation): (IndexId, u64),
         by: CellId,
         issuer: &mut InstanceIssuer,
     ) {
         let Some(at) = self.find(id).filter(|&at| self.entries[at].generation == generation) else {
             return;
         };
-        // The plant: the reader ignores its own bit, and parks a copy that has
-        // served (OD-A1-4 (c)).
-        if served && !cfg!(inf_canary_ddl_fan_parks_served) {
-            let entry = &mut self.entries[at];
-            entry.counters.stop_spared += u64::from(entry.spared_at != generation);
-            entry.spared_at = generation;
-            return;
-        }
         let parked = match self.states.state(at) {
             AttachState::Loaded | AttachState::Parked(ParkedBy::Mark(_)) => true,
             AttachState::Parked(ParkedBy::Stop(cause)) => cause != StopCause::Loss,

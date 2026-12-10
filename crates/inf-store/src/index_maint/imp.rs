@@ -922,12 +922,7 @@ impl CellIndexes {
         self.table.set_converged(id);
     }
 
-    pub(crate) fn read_mark(
-        &mut self,
-        m: (IndexId, u64, bool),
-        by: CellId,
-        i: &mut InstanceIssuer,
-    ) {
+    pub(crate) fn read_mark(&mut self, m: (IndexId, u64), by: CellId, i: &mut InstanceIssuer) {
         self.table.read_mark(m, by, i);
     }
 
