@@ -186,12 +186,13 @@ const PACK_SEAL_FRAMES: u32 = 64;
 /// Slots consumed per `consume_batch` call inside `drain` — small, so the
 /// frame budget is re-checked between chunks.
 const DRAIN_SLOT_CHUNK: usize = 8;
-/// Frames one [`CellFabric::drain`] can return past its budget: the budget
-/// is read between chunks of [`DRAIN_SLOT_CHUNK`] slots, each slot at most
-/// [`PACK_SEAL_FRAMES`] frames, so a chunk begun one frame under the budget
-/// returns at most this many more (511). A room kept one entry a drained
-/// frame holds the budget plus this, or it grows under legal load.
-pub const DRAIN_FRAMES_PAST_BUDGET_MAX: usize = DRAIN_SLOT_CHUNK * PACK_SEAL_FRAMES as usize - 1;
+/// Frames one [`CellFabric::drain`] can return past its budget (504). The
+/// budget is read between chunks; a chunk begun `r` frames under it takes
+/// at most `min(r, DRAIN_SLOT_CHUNK)` slots of at most [`PACK_SEAL_FRAMES`]
+/// frames each, so it passes the budget by at most `min(r, 8) × 64 − r`,
+/// largest at `r = 8`: eight slots of 64, 8 × 63. A room kept one entry a
+/// drained frame holds the budget plus this, or it grows under legal load.
+pub const DRAIN_FRAMES_PAST_BUDGET_MAX: usize = DRAIN_SLOT_CHUNK * (PACK_SEAL_FRAMES as usize - 1);
 const _: () = assert!(DRAIN_SLOT_CHUNK > 0 && PACK_SEAL_FRAMES > 0, "a chunk drains a frame");
 
 /// Per-destination outbound state.
