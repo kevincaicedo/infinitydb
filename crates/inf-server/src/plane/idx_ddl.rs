@@ -903,7 +903,7 @@ impl CellFacts {
     #[cfg(feature = "doc")]
     fn read(ks: &Keyspace, spec: &inf_store::IndexSpec) -> CellFacts {
         use inf_store::{AttachState, ParkedBy, StopCause};
-        // `parked` renders what parked a copy (§1's cause); a copy in any
+        // `parked` renders the cause `Parked` carries; a copy in any
         // other state, a vetoed one included, is parked by nothing.
         let (parked, parked_by) = match ks.idx_phase(spec.ns, spec.id) {
             Some(AttachState::Parked(ParkedBy::Mark(cell))) => ("stop_mark", Some(cell)),

@@ -819,7 +819,7 @@ fn refused_round(
 }
 
 /// A refusal held on one of the two indexes asked on a quiet cell, `A` = 2
-/// (I22; the member's §6 refusal row): the held index's first attempt is
+/// (ADR-0216 D6, I22): the held index's first attempt is
 /// refused, the other's program is the next, at the first tick past the
 /// cell's delay; the held index's next attempt, refused again, follows the
 /// other's end within one tick, at most one refused attempt a delay, and
@@ -1277,7 +1277,7 @@ fn after_refusal(trace: &OwnTrace, n: usize) -> Option<(Start, (Nanos, Nanos))> 
     trace.starts.get(seen).map(|start| (*start, (before, after)))
 }
 
-/// R1's two bounds on the program a refusal held back (the member's R1): it
+/// R1's two bounds on the program a refusal held back (ADR-0216 D6): it
 /// starts at an iteration whose clock is past the cell's delay from the
 /// refusal's iteration, and no iteration before it reached the delay's end
 /// from the refusal's later bound: it starts within one tick of the delay.
