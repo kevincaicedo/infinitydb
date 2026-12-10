@@ -1610,15 +1610,16 @@ fn fold_report(run: Run) -> NsLifetimesReport {
 }
 
 /// The pace and create-fault legs' engagement: the retry-pace oracle's points,
-/// the failed-create oracle's points.
+/// the failed-create oracle's points. One line records every point left
+/// unengaged, so each point names its clause.
 fn leg_engagement(run: &mut Run) {
     let vacuous = match run.report.leg {
         LifetimesLeg::Pace | LifetimesLeg::Disk => run.pace.engagement(),
         LifetimesLeg::CreateFault => run.creates.engagement(),
         LifetimesLeg::Full | LifetimesLeg::Control => Vec::new(),
     };
-    for what in vacuous {
-        run.fail(Clause::here(), what);
+    for (point, what) in vacuous {
+        run.fail(Clause::named(point), what);
     }
 }
 
@@ -2280,8 +2281,8 @@ fn engagement(run: &mut Run) {
             "VACUOUS RETIRE-WINDOW: no dropped namespace was read at the window".to_string(),
         );
     }
-    for vacuous in run.pace.engagement() {
-        run.fail(Clause::here(), vacuous);
+    for (point, vacuous) in run.pace.engagement() {
+        run.fail(Clause::named(point), vacuous);
     }
 }
 
@@ -2670,5 +2671,39 @@ mod tests {
             "the run's own oracles: {:?}",
             run.report.violations
         );
+    }
+
+    /// One line records every unengaged point's `VACUOUS` line, each under
+    /// its point's clause (ADR-0234 D9): past the run's first five entries,
+    /// each leg's second point still prints as the first of its clause. A
+    /// line that keyed both points by itself would fold the second into the
+    /// crossing line's count, and the run would print six lines and a count.
+    #[test]
+    fn each_unengaged_points_vacuous_line_prints_past_the_first_five() {
+        const SEED: u64 = 0x2;
+        let pace = [inf_log::fault::TIER_CLOSE_FAIL, inf_log::fault::TIER_UNLINK_FAIL];
+        let create = [inf_log::fault::TIER_CREATE_FAIL, inf_log::fault::TIER_CREATE_POST_FAIL];
+        for (leg, points) in [(LifetimesLeg::Pace, pace), (LifetimesLeg::CreateFault, create)] {
+            let scenario = scenario(SEED, leg);
+            let clock = Rc::new(VirtualClock::new(Nanos(1)));
+            let observer = TraceObserver::default();
+            let Ok(mut run) = new_run(&scenario, SEED, leg, &observer, &clock) else {
+                panic!("{leg:?}: the node's boot was refused");
+            };
+            if leg == LifetimesLeg::Pace {
+                for point in points {
+                    run.pace.armed(point);
+                }
+            }
+            for index in 0..5 {
+                run.fail(Clause::here(), format!("an earlier violation {index}"));
+            }
+            leg_engagement(&mut run);
+            let lines = run.report.violations.printed_lines();
+            assert_eq!(lines.len(), 7, "{leg:?}: {lines:#?}");
+            for (line, point) in lines[5..].iter().zip(points) {
+                assert!(line.contains(&format!(" {point} ")), "{leg:?}, {point}: {line}");
+            }
+        }
     }
 }
