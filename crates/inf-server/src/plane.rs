@@ -711,6 +711,11 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// the start, so a cell never refused waits for nothing. Volatile, as
     /// the requests are.
     idx_rebuild_due: Cell<Nanos>,
+    /// The delay a refusal sets `idx_rebuild_due` by: the shipped
+    /// `IDX_REBUILD_RETRY` unless a test host set another, never below its
+    /// floor (`ServerPlane::set_idx_rebuild_retry`).
+    #[cfg(feature = "test-support")]
+    idx_rebuild_retry: Cell<Nanos>,
     /// The index id step (2) last started a program for: the next is the
     /// first asked after it, wrapping.
     #[cfg(feature = "doc")]
@@ -1380,6 +1385,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 ddl_waiters,
                 idx_reserved: RefCell::new(None),
                 idx_rebuild_due: Cell::new(Nanos(0)),
+                #[cfg(feature = "test-support")]
+                idx_rebuild_retry: Cell::new(crate::limits::IDX_REBUILD_RETRY),
                 #[cfg(feature = "doc")]
                 idx_rebuild_after: Cell::new(None),
                 #[cfg(inf_canary_ddl_fan_once)]
@@ -2383,6 +2390,23 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let generation = spec.generation + 1;
         store.idx_rebuild(id, generation)?;
         Ok(generation)
+    }
+
+    /// Sets the delay this cell's next refusal of its own rebuild program
+    /// waits (ADR-0216 D6): a test host reads the same rows at the delay's
+    /// floor, the control leg of the shipped delay's.
+    ///
+    /// # Errors
+    /// The floor, [`IDX_REBUILD_RETRY_MIN`](crate::limits::IDX_REBUILD_RETRY_MIN),
+    /// for a delay below it; nothing is set.
+    #[cfg(feature = "test-support")]
+    pub fn set_idx_rebuild_retry(&mut self, delay: Nanos) -> Result<(), Nanos> {
+        let floor = crate::limits::IDX_REBUILD_RETRY_MIN;
+        if delay < floor {
+            return Err(floor);
+        }
+        self.shared.idx_rebuild_retry.set(delay);
+        Ok(())
     }
 
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump

@@ -428,7 +428,7 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
             if let RefusedBy::Peer(reply) = by {
                 shared.recycle_reply_buf(reply.into_bytes());
             }
-            let due = shared.now.get().0.saturating_add(crate::limits::IDX_REBUILD_RETRY.0);
+            let due = shared.now.get().0.saturating_add(retry_delay(&shared).0);
             // The plant: the refusal sets no delay, so the cell's next
             // program starts at its next tick.
             if !cfg!(inf_canary_ddl_refused_sets_no_delay) {
@@ -440,6 +440,23 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
         RebuildEnd::Overtaken => RebuildUnapplied::Overtaken,
     };
     shared.store.borrow_mut().idx_rebuild_end(start, unapplied);
+}
+
+/// The delay a refusal of the cell's own program holds its next one back
+/// by: `IDX_REBUILD_RETRY` as shipped, a test host's setting at or above the
+/// floor under `test-support`.
+#[cfg(feature = "test-support")]
+fn retry_delay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) -> Nanos {
+    shared.idx_rebuild_retry.get()
+}
+
+#[cfg(not(feature = "test-support"))]
+fn retry_delay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    _shared: &Shared<O, F>,
+) -> Nanos {
+    crate::limits::IDX_REBUILD_RETRY
 }
 
 /// `REBUILD`'s one program over its source (ADR-0216 D3, D4, D6): a new
