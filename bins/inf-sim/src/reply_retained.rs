@@ -906,7 +906,10 @@ impl Run {
         }
         for counter in ENGAGEMENT_SET {
             if reached.engaged.get(counter).is_none_or(|count| *count <= 0) {
-                let text = format!("VACUOUS reply-retained: {counter} — engaged by no step");
+                // `unengaged-` names the clause apart from the engaged map a
+                // plain run prints.
+                let text =
+                    format!("VACUOUS reply-retained: unengaged-{counter} — no step engaged it");
                 self.violations.push(text);
             }
         }
