@@ -577,3 +577,43 @@ fn a_freed_route_slot_is_granted_to_the_pump_that_asked_first() {
         assert!(remote == local, "each reply is the local reply, byte for byte");
     }
 }
+
+/// A `DEL` under a held remote read keeps the body the read holds (ADR-0229
+/// D9): for a document over the inline bound the hold names the document
+/// arena's blob, not the record that points at it, so the `DEL` retires the
+/// blob Held and a same-sized document set next takes other bytes. The
+/// client reads the document it asked for, byte for byte, and the stream
+/// ends at its last chunk. A hold on the record alone lets the `DEL` free
+/// the blob inline: the next document takes its bytes, and the stream sends
+/// that document's text or ends lost.
+#[test]
+fn a_delete_under_a_held_remote_read_keeps_the_body_it_reads() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(256);
+    let (in_use, _, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!(in_use, 1, "engagement: the read's stream is open past its first chunk");
+    let before = rig.written(1, LOCAL).len();
+    rig.send(1, LOCAL, &frame(&[b"DEL", &key]));
+    assert_eq!(read_reply(&mut rig, 1, LOCAL, before, 4), b":1\r\n");
+    let mut owner = rig.cells[1].plane.shared.store.borrow_mut();
+    let charged = owner.db_mut(0).cell_mut().holds().retained_charge_bytes();
+    drop(owner);
+    assert!(charged > 0, "engagement: the DEL retired the read's version Held");
+    // The same length in other bytes: its blob takes a freed blob's place.
+    let other = rig.key_on(1, "other");
+    let before = rig.written(1, LOCAL).len();
+    let next = document().to_ascii_uppercase();
+    send_pieces(&mut rig, 1, LOCAL, &frame(&[b"JSON.SET", &other, b"$", &next]));
+    assert_eq!(read_reply(&mut rig, 1, LOCAL, before, 5), b"+OK\r\n");
+    rig.hold_sends(0, REMOTE, false);
+    let remote = read_settled(&mut rig, 0, REMOTE, local.len());
+    let heard = rig.cells[1].plane.shared.observer.get();
+    assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 1, 0), "the stream ran to its end");
+    drop(heard);
+    assert!(remote == local, "the client reads the document it asked for, byte for byte");
+}
