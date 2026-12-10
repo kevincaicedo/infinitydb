@@ -190,7 +190,9 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # Idle RSS bill, N = 4 cells: receive pools pinned by fixed-buffer
 # registration N × 4096 × 4 KiB = 64 MiB; mesh ring slots N(N−1) × 4096 ×
 # 64 B = 3 MiB; io_uring SQ + CQ N × 4096 × 96 B = 1.5 MiB; per-cell
-# remainder 4 MiB × N = 16 MiB; per-node remainder 16 MiB; task slots
+# remainder 4 MiB × N = 16 MiB, which holds the wait pool and its entries and
+# the index reclaim queue's slot array, 22,560 B a cell, inline in each cell's
+# keyspace from boot; per-node remainder 16 MiB; task slots
 # N × Σ_j (W_j × stride_j + D_j × 2 KiB), each class j in chunks of
 # c_j = c(stride_j) slots, W_j its cap T_j rounded up to whole chunks and
 # D_j its directories, none for a one-chunk class (ADR-0233 D8, ADR-0194

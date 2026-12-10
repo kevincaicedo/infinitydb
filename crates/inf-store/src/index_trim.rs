@@ -280,6 +280,11 @@ pub(crate) struct ReclaimQueue {
     chunks_freed: u64,
 }
 
+/// The queue's resident bytes a cell (L5): its slot array sits inline in the
+/// cell's keyspace from boot, whether or not an index exists. The idle bill
+/// places it in its per-cell remainder.
+pub const RECLAIM_QUEUE_RESIDENT_BYTES: usize = core::mem::size_of::<ReclaimQueue>();
+
 impl Default for ReclaimQueue {
     fn default() -> ReclaimQueue {
         ReclaimQueue {

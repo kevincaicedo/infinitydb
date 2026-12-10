@@ -478,10 +478,22 @@ mod tests {
              entries {entries} B a cell; pool and entries {} B a cell",
             pool + entries
         );
+        // The index reclaim queue's slot array (ADR-0216 D9): inline in each cell's keyspace
+        // from boot, in the per-cell remainder beside the pool; the bill's comment names it.
+        let reclaim = inf_store::RECLAIM_QUEUE_RESIDENT_BYTES as u64;
+        println!(
+            "the_idle_bill_and_its_plants_follow_the_strides: reclaim queue {reclaim} B a cell"
+        );
+        assert!((1_000..1_000_000).contains(&reclaim), "the comment's figure has one group");
+        let grouped = format!("{},{:03}", reclaim / 1_000, reclaim % 1_000);
         assert!(
-            pool + entries < REMAINDER_BYTES_CELL,
-            "the pool's {pool} B and its entries' {entries} B a cell pass the per-cell \
-             remainder, {REMAINDER_BYTES_CELL} B"
+            gates.contains(&format!("reclaim queue's slot array, {grouped} B a cell")),
+            "the bill's comment does not name the reclaim queue's {grouped} B a cell"
+        );
+        assert!(
+            pool + entries + reclaim < REMAINDER_BYTES_CELL,
+            "the pool's {pool} B, its entries' {entries} B and the reclaim queue's {reclaim} B \
+             a cell pass the per-cell remainder, {REMAINDER_BYTES_CELL} B"
         );
         // The oversized-pool canary: the pool and its entry array over (1 + k) T, k the fewest
         // counts of T whose node and entry bytes pass ten times the idle-resident tool's
