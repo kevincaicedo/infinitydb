@@ -404,24 +404,19 @@ pub(super) async fn rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
 }
 
 /// The `idx-rebuild` task's future (ADR-0233 D2): the cell's own `REBUILD`
-/// program for the request step (2) started, with no client and no reply.
-/// Its end writes the request; a refusal also sets the cell's retry delay,
-/// whatever the request reads, since the refused attempt took the ticket.
-/// The task's unit returns when the future ends.
+/// program for the request step (2) started, with no client and no reply,
+/// over the control plane step (2) read. Its end writes the request; a
+/// refusal also sets the cell's retry delay, whatever the request reads,
+/// since the refused attempt took the ticket. The cell's slot reads held
+/// until the future ends, on every path; the task's unit returns then too.
 pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: Rc<Shared<O, F>>,
     units: GateUnits,
-    start: RebuildStart,
+    (start, control): (RebuildStart, Arc<ControlHandle>),
 ) {
-    let control = shared.control.borrow().clone();
-    let end = match control {
-        Some(control) => {
-            let source = RebuildSource::Cell(start);
-            rebuild_program(&shared, &units, Protocol::Resp2, &control, source).await
-        }
-        // Step (2) starts no program without the control plane.
-        None => RebuildEnd::Overtaken,
-    };
+    let _slot = SlotHeld::hold(&shared.idx_rebuild_held);
+    let source = RebuildSource::Cell(start);
+    let end = rebuild_program(&shared, &units, Protocol::Resp2, &control, source).await;
     let unapplied = match end {
         RebuildEnd::Applied => return,
         RebuildEnd::Refused(by) => {
@@ -440,6 +435,25 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
         RebuildEnd::Overtaken => RebuildUnapplied::Overtaken,
     };
     shared.store.borrow_mut().idx_rebuild_end(start, unapplied);
+}
+
+/// The cell's one `idx-rebuild` slot read held (ADR-0233 D2): set where the
+/// task's future begins, cleared by this guard's drop wherever it ends, so
+/// step (2) asks the class for no permit while the slot holds a task.
+struct SlotHeld<'a>(&'a Cell<bool>);
+
+impl<'a> SlotHeld<'a> {
+    fn hold(held: &'a Cell<bool>) -> SlotHeld<'a> {
+        debug_assert!(!held.get(), "one idx-rebuild task a cell");
+        held.set(true);
+        SlotHeld(held)
+    }
+}
+
+impl Drop for SlotHeld<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, F> {

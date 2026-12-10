@@ -1392,26 +1392,29 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// Step (2) of the tick (ADR-0216 D6; ADR-0233 D2): where the cell
-    /// serves, has the control plane, and its retry delay is over (`now` at
-    /// or past it), and some request is asked, the next one's program starts
-    /// in the cell's one `idx-rebuild` slot. A cell past `Serving` starts
-    /// none: its requests go with the process (ADR-0231 D2's `Quiet` reads
-    /// connection slots, so a stop waits for no program).
+    /// serves, its one `idx-rebuild` slot holds no task, it has the control
+    /// plane, its retry delay is over (`now` at or past it) and some request
+    /// is asked, the next one's program starts in that slot, over the
+    /// control plane read here. A cell past `Serving` starts none: its
+    /// requests go with the process (ADR-0231 D2's `Quiet` reads connection
+    /// slots, so a stop waits for no program). A held slot asks the class
+    /// for no permit, so its census row counts no pass.
     #[cfg(feature = "doc")]
     fn start_idx_rebuild(&self, cx: &mut LoopCx<'_>) {
         // The plant: a stopping cell starts programs as a serving one does.
         let stopping =
             self.stop_phase() != StopPhase::Serving && !cfg!(inf_canary_ddl_stopping_cell_starts);
-        if stopping || cx.now < self.shared.idx_rebuild_due.get() {
+        if stopping || self.shared.idx_rebuild_held.get() {
             return;
         }
-        if self.shared.control.borrow().is_none() {
+        if cx.now < self.shared.idx_rebuild_due.get() {
             return;
         }
+        let Some(control) = self.shared.control.borrow().clone() else { return };
         if !self.shared.store.borrow().idx_rebuild_any_asked() {
             return;
         }
-        tasks::spawn_idx_rebuild(cx.executor, &self.shared);
+        tasks::spawn_idx_rebuild(cx.executor, &self.shared, control);
     }
 
     /// The cell's durable log as this tick reads it: the last staged seq and

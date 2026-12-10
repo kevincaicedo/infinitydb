@@ -250,6 +250,7 @@ pub(super) fn spawn_shadow<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
 pub(super) fn spawn_idx_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     executor: &mut CellExecutor,
     shared: &Rc<Shared<O, F>>,
+    control: std::sync::Arc<crate::control::ControlHandle>,
 ) {
     let Some(permit) = granted(executor.reserve(shared.tasks.idx_rebuild.0)) else { return };
     // `gate_units` counts the class's unit at every cell count, one cell too.
@@ -262,7 +263,7 @@ pub(super) fn spawn_idx_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone
     let Some(start) = begun else { return };
     shared.idx_rebuild_after.set(Some(start.id));
     let shared = Rc::clone(shared);
-    let _ = permit.poll_immediate(move || idx_ddl::cell_rebuild(shared, units, start));
+    let _ = permit.poll_immediate(move || idx_ddl::cell_rebuild(shared, units, (start, control)));
 }
 
 #[cfg(test)]

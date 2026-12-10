@@ -719,6 +719,11 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// first asked after it, wrapping.
     #[cfg(feature = "doc")]
     idx_rebuild_after: Cell<Option<inf_store::IndexId>>,
+    /// Whether the cell's one `idx-rebuild` slot holds a task (ADR-0233 D2):
+    /// written by the task's own guard alone, set as its future begins and
+    /// cleared as it ends, so step (2) asks no permit while it runs.
+    #[cfg(feature = "doc")]
+    idx_rebuild_held: Cell<bool>,
     /// The `inf_canary_ddl_fan_once` plant's marks read already.
     #[cfg(inf_canary_ddl_fan_once)]
     idx_marks_seen: Cell<Vec<(usize, u64)>>,
@@ -1388,6 +1393,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 idx_rebuild_retry: Cell::new(crate::limits::IDX_REBUILD_RETRY),
                 #[cfg(feature = "doc")]
                 idx_rebuild_after: Cell::new(None),
+                #[cfg(feature = "doc")]
+                idx_rebuild_held: Cell::new(false),
                 #[cfg(inf_canary_ddl_fan_once)]
                 idx_marks_seen: Cell::new(Vec::new()),
                 ckpt_waiters,
