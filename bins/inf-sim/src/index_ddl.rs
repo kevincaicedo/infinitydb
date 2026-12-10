@@ -1207,6 +1207,45 @@ struct OwnTrace {
     refusals: Vec<(usize, Nanos, Nanos)>,
 }
 
+/// What [`round_steps`] carries from one step to the next: each request read
+/// in flight, the program running, and cell 1's attempts counted.
+struct Cursor<const N: usize> {
+    was: [bool; N],
+    running: Option<usize>,
+    attempts: u64,
+}
+
+impl OwnTrace {
+    /// One step's starts and ends. A start is a request newly in flight, or,
+    /// where an attempt was counted and none is new, the one in flight again:
+    /// a program started at the step its index's last attempt ended, which no
+    /// edge shows. A program ends at the first step its request is out of
+    /// flight and the ticket is free or the next has started.
+    fn note_starts<const N: usize>(
+        &mut self,
+        cursor: &mut Cursor<N>,
+        (ids, flying, attempts, free): ([IndexId; N], [bool; N], u64, bool),
+        (tick, at, prev): (u64, Nanos, Nanos),
+    ) {
+        let begun = attempts > cursor.attempts;
+        let started = (0..N)
+            .find(|&i| flying[i] && !cursor.was[i])
+            .or_else(|| (0..N).find(|&i| begun && flying[i]));
+        let restarted = started.is_some() && started == cursor.running;
+        if let Some(i) = cursor.running
+            && (restarted || !flying[i] && (free || started.is_some()))
+        {
+            self.ends.push(tick);
+            cursor.running = None;
+        }
+        if let Some(i) = started {
+            self.starts.push(Start { id: ids[i], at, prev, tick });
+            cursor.running = Some(i);
+        }
+        (cursor.was, cursor.attempts) = (flying, attempts);
+    }
+}
+
 /// A loss on cell 1 over `ids`, then steps until every request there has
 /// ended, `planted` refusals among its programs. `busy` keeps cell 1's client
 /// sending, so its MAINTAIN runs beside a client. While a program holds the
@@ -1265,8 +1304,7 @@ fn round_steps<const N: usize>(
     let mut trace =
         OwnTrace { asked: None, starts: Vec::new(), ends: Vec::new(), refusals: Vec::new() };
     let (mut then, mut prev) = (run.clock.now(), run.clock.now());
-    let mut was = [false; N];
-    let mut running: Option<usize> = None;
+    let mut cursor = Cursor { was: [false; N], running: None, attempts: before.rebuild_attempts };
     // One command out at a time, each read before the row ends: the lost
     // write first, then a `PING` at a time on a busy cell.
     let mut pinging = true;
@@ -1285,26 +1323,16 @@ fn round_steps<const N: usize>(
         if trace.asked.is_none() && moved.rebuild_requests > before.rebuild_requests {
             trace.asked = Some(tick);
         }
-        let started = (0..N).find(|&at| flying[at] && !was[at]);
-        let free = node.control.ddl_holder().is_none() || started.is_some();
-        if let Some(at) = running
-            && !flying[at]
-            && free
-        {
-            trace.ends.push(tick);
-            running = None;
-        }
-        if let Some(at) = started {
-            trace.starts.push(Start { id: ids[at], at: then, prev, tick });
-            running = Some(at);
-        }
-        was = flying;
+        // A refusal first: a start seen at its step is the refused program's next.
         if moved.rebuild_request_refused - before.rebuild_request_refused
             > trace.refusals.len() as u64
         {
             trace.refusals.push((trace.starts.len(), then, now));
             held_plant(run, planted, trace.refusals.len());
         }
+        let free = node.control.ddl_holder().is_none();
+        let read = (ids, flying, moved.rebuild_attempts, free);
+        trace.note_starts(&mut cursor, read, (tick, then, prev));
         let ended = node.control.ddl_holder().is_none()
             && moved.rebuild_attempts == attempts
             && requests.iter().all(|r| *r == Some(RebuildRequest::None));
