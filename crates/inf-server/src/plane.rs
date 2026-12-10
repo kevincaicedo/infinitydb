@@ -804,6 +804,11 @@ const PENDING_HIGH_WATER: usize = 1024;
 const PENDING_LOW_WATER: usize = 64;
 /// Max fabric ops drained per FABRIC-IN step (bounded drain).
 const FABRIC_DRAIN_MAX: usize = 1024;
+/// The frames one FABRIC-IN drain at [`FABRIC_DRAIN_MAX`] can return, the
+/// fabric's packed overshoot past its budget included: the room each
+/// buffer kept one entry a drained frame reserves at the build, so none
+/// grows under legal load (L5).
+const FABRIC_DRAIN_FRAMES_MAX: usize = FABRIC_DRAIN_MAX + inf_fabric::DRAIN_FRAMES_PAST_BUDGET_MAX;
 /// Replies (of any kind) awaiting in-order emission per connection; locals
 /// executed eagerly behind a slow remote stage their bytes here.
 const PENDING_REPLIES_MAX: usize = 256;
@@ -1415,9 +1420,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             parse_stage: Vec::new(),
             parse_stage_bytes: Vec::new(),
             staged_replies: Vec::new(),
-            stream_wakes: stream_consumer::StreamWakes::with_capacity(FABRIC_DRAIN_MAX),
+            stream_wakes: stream_consumer::StreamWakes::for_drain(),
             #[cfg(feature = "doc")]
-            producer_out: stream_producer::ProducerOut::with_capacity(FABRIC_DRAIN_MAX),
+            producer_out: stream_producer::ProducerOut::for_drain(),
             #[cfg(test)]
             reverse_replies: false,
             #[cfg(test)]

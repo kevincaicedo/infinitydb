@@ -406,12 +406,12 @@ pub(in crate::plane) struct ProducerOut {
 }
 
 impl ProducerOut {
-    /// Room for one drain's `frames` answers and one chunk, before the cell
-    /// serves.
-    pub(in crate::plane) fn with_capacity(frames: usize) -> ProducerOut {
+    /// Room for one drain's answers, one a frame up to the drain's frame
+    /// bound, never its budget, and one chunk, before the cell serves.
+    pub(in crate::plane) fn for_drain() -> ProducerOut {
         ProducerOut {
             chunk: Vec::with_capacity(REPLY_CHUNK_BYTES_MAX),
-            answers: Vec::with_capacity(frames),
+            answers: Vec::with_capacity(crate::plane::FABRIC_DRAIN_FRAMES_MAX),
         }
     }
 
@@ -644,7 +644,46 @@ mod tests {
 
     use inf_fabric::{FabricToken, StreamId};
 
-    use super::StreamMark;
+    use inf_fabric::{CellFabric, Mesh, MeshConfig, Op};
+    use inf_foundation::{CellId, KeySlot};
+
+    use super::{ProducerOut, StreamMark};
+    use crate::plane::{FABRIC_DRAIN_MAX, stream_consumer::StreamWakes};
+
+    /// Stages `slots` packed slots of `frames` frames each toward cell 0.
+    fn stage(from: &mut CellFabric, slots: usize, frames: usize) {
+        for _ in 0..slots {
+            for _ in 0..frames {
+                let token = from.next_token();
+                let op = Op::Read { token, slot: KeySlot::of_key(b"k"), key: b"k" };
+                from.send(CellId(0), &op).expect("a data credit");
+            }
+            from.flush();
+        }
+    }
+
+    /// One drain at the plane's budget returns up to one chunk of packed
+    /// slots past it, and FABRIC-IN keeps one answer and one wake a drained
+    /// frame: each room holds the drain's frame bound, so neither grows
+    /// under legal load. Slots of 8 frames bring the drain to 1,016, a
+    /// chunk under the budget; the next chunk is 8 slots of 64 frames.
+    #[test]
+    fn a_drains_room_holds_its_frames_past_the_budget() {
+        let mesh = MeshConfig { ring_capacity: 4096, data_credits: 2040, progress_credits: 1 };
+        let mut cells = Mesh::new(2, mesh);
+        let mut from = cells.pop().expect("cell 1");
+        let mut into = cells.pop().expect("cell 0");
+        stage(&mut from, 120, 8);
+        stage(&mut from, 8, 7);
+        stage(&mut from, 8, 64);
+        let drained = into.drain(FABRIC_DRAIN_MAX, |_, _| {});
+        assert!(drained > FABRIC_DRAIN_MAX, "the drain passes its budget: {drained}");
+        let answers = ProducerOut::for_drain().answers.capacity();
+        assert!(drained <= answers, "{drained} answers past the room of {answers}");
+        let (pumps, grants) = StreamWakes::for_drain().room();
+        assert!(drained <= pumps, "{drained} pump wakes past their room of {pumps}");
+        assert!(drained <= grants, "{drained} grants past their room of {grants}");
+    }
 
     /// The streams a cap ends in one open, at most S, are noted in room the
     /// build reserved (ADR-0229 D3, D9: the producer allocates nothing after

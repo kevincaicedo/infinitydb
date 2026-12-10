@@ -32,7 +32,10 @@ pub use codec::{
     StreamLength, StreamResult, WriteFlags, decode, encode, encoded_len,
 };
 #[cfg(not(loom))]
-pub use mesh::{CellFabric, FabricStats, Mesh, MeshConfig, NoProgressCredit, SendError};
+pub use mesh::{
+    CellFabric, DRAIN_FRAMES_PAST_BUDGET_MAX, FabricStats, Mesh, MeshConfig, NoProgressCredit,
+    SendError,
+};
 pub use msg::{FabricMsg, FabricToken, INLINE_MSG_CAP};
 pub use ring::{
     Consumer, Permit, Producer, RETAINED_RING_SLOTS, Reservation, RetainedConsumer,

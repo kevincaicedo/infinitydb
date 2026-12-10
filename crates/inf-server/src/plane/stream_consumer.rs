@@ -269,9 +269,17 @@ pub(super) struct StreamWakes {
 }
 
 impl StreamWakes {
-    /// Room for one pass's frames, before the cell serves.
-    pub(super) fn with_capacity(frames: usize) -> StreamWakes {
+    /// Room for one pass's frames, before the cell serves: the drain's
+    /// frame bound, never its budget.
+    pub(super) fn for_drain() -> StreamWakes {
+        let frames = super::FABRIC_DRAIN_FRAMES_MAX;
         StreamWakes { pumps: Vec::with_capacity(frames), grants: Vec::with_capacity(frames) }
+    }
+
+    /// The pumps' and the grants' rooms, as reserved.
+    #[cfg(test)]
+    pub(super) fn room(&self) -> (usize, usize) {
+        (self.pumps.capacity(), self.grants.capacity())
     }
 
     /// Wakes each pump by id and each granted peer's list head, in the
