@@ -11325,6 +11325,21 @@ fn drop_wait_origin_tier_witness(dir: &std::path::Path) -> (bool, usize) {
     (manifest.tier_ns(16).is_some(), refs)
 }
 
+/// The tier files' names under cell `cell`'s `shard-k/ns-16/cold`.
+fn drop_wait_tier_file_names(
+    dir: &std::path::Path,
+    cell: u16,
+) -> std::collections::BTreeSet<String> {
+    let cold = dir.join(format!("shard-{cell}")).join("ns-16").join("cold");
+    std::fs::read_dir(&cold)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| inf_log::parse_tier_file_name(name).is_some())
+        .collect()
+}
+
 /// Files under `shard-k/ns-16/cold` per cell: (tier files, blob extents
 /// live or quarantined).
 fn drop_wait_cold_files(dir: &std::path::Path) -> Vec<(usize, usize)> {
@@ -11730,8 +11745,10 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     let hold = Arc::new(AtomicBool::new(true));
     let node = Node::start_durable_with_held_catalog(2, &dir, hold, CkptTrigger::Manual);
     let control = Arc::clone(node.control.as_ref().expect("a durable node"));
-    let before = drop_wait_cold_files(&dir);
-    assert!(before[0].0 > 0, "VACUOUS: cell 0 has no tier file of ns 16: {before:?}");
+    // Names, not counts: the tier cell may open a file after this read,
+    // which a count would read as a file unlinked.
+    let before = drop_wait_tier_file_names(&dir, 0);
+    assert!(!before.is_empty(), "VACUOUS: cell 0 has no tier file of ns 16");
     let mut gauges = conn_on_cell(&node, 0);
     let deadline = Instant::now() + Duration::from_secs(10);
     while tier_cell_files_and_rounds(&mut gauges).0 == 0 {
@@ -11751,8 +11768,14 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
     // tier cell keeps every file.
     assert_eq!(drop_wait_use_on(&node, 0, b"cold"), "+OK", "the origin serves it until its swap");
     assert!(tier_cell_files_and_rounds(&mut gauges).0 > 0, "cell 0's tier cell let go its files");
+    let held_names = drop_wait_tier_file_names(&dir, 0);
+    let unlinked: Vec<&String> = before.difference(&held_names).collect();
+    assert!(
+        unlinked.is_empty(),
+        "cell 0 unlinked tier files {unlinked:?} before its swap was durable; at the hold \
+         {held_names:?}"
+    );
     let held = drop_wait_cold_files(&dir);
-    assert_eq!(held[0].0, before[0].0, "cell 0 unlinked a tier file before its swap was durable");
     node.land_held_persists(1);
     read_exactly(&mut dropper, b"+OK\r\n");
     let deadline = Instant::now() + Duration::from_secs(10);
