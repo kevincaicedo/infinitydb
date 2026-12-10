@@ -762,18 +762,47 @@ impl CellStore {
 /// leg, which holds the arena and this store apart.
 #[cfg(feature = "doc")]
 impl DocStore {
-    /// Canonical plain bytes of a resolved document record.
+    /// Canonical plain bytes of a resolved document record: the whole form
+    /// of [`write_frozen`](Self::write_frozen), into a buffer of its own.
     pub(crate) fn frozen_bytes(&self, view: RecordView<'_>) -> Result<Vec<u8>, OpError> {
+        let mut out = Vec::new();
+        self.write_frozen(view, &mut out, &mut FreezeScratch::default())?;
+        Ok(out)
+    }
+
+    /// [`frozen_bytes`](Self::frozen_bytes) appended at the end of `out`,
+    /// exactly [`canonical_len`](Self::canonical_len) bytes: a tape copied
+    /// or uninterned, a tree frozen with `scratch`'s frames. The bytes
+    /// before them stay; on an error `out` is cut back to its length before
+    /// the call.
+    pub(crate) fn write_frozen(
+        &self,
+        view: RecordView<'_>,
+        out: &mut Vec<u8>,
+        scratch: &mut FreezeScratch,
+    ) -> Result<(), OpError> {
         debug_assert_eq!(view.type_tag(), TypeTag::JsonDoc);
         let value = view.value();
-        match value[0] {
-            FORM_INLINE | FORM_TAPE => Ok(self.plain_bytes(view)),
+        let stored: &[u8] = match value[0] {
+            FORM_INLINE => &value[VALUE_PREFIX_LEN..],
+            FORM_TAPE => {
+                let (addr, len) = decode_tape_handle(value);
+                self.arena.bytes(addr, len as usize)
+            }
             FORM_TREE => {
                 let (root, mem, _) = decode_tree_handle(value);
-                ArenaDoc::from_parts(root, mem).freeze(&self.arena).map_err(op_from_doc)
+                let doc = ArenaDoc::from_parts(root, mem);
+                return doc.freeze_append(&self.arena, out, scratch).map_err(op_from_doc);
             }
             form => unreachable!("store-written form byte is 0..=2, got {form}"),
+        };
+        #[cfg(feature = "doc-intern-keys")]
+        if stored[3] & inf_doc::FLAG_INTERNED != 0 {
+            inf_doc::intern::unintern_append(stored, out);
+            return Ok(());
         }
+        out.extend_from_slice(stored);
+        Ok(())
     }
 
     /// Canonical plain idoc length without materializing an uninterned

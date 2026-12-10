@@ -1,6 +1,13 @@
 //! An `INF.QL` leg on its cell (ADR-0141 D3, D4; ADR-0142 A1.3): a peer's
 //! `QueryOp` answered by one synchronous call of the store's index gate,
-//! its page encoded as the leg reply's bytes.
+//! its page written as the leg reply's bytes.
+//!
+//! The reply is written once into the plane's one leg frame, reused leg
+//! after leg: a gap for the head, each match's stored bytes written by the
+//! store as the leg consumes it, then the head, known last, right-aligned
+//! in the gap. It is pasted into the reply once, from the head's first
+//! byte, through the writer's one door for encoded bytes. A leg that errs
+//! drops the frame whole before its error line: nothing of it is pasted.
 //!
 //! The program is the peer's bytes, so it is validated here, where it
 //! enters; a program that is not an index range of documents is a protocol
@@ -10,27 +17,71 @@
 
 use core::num::NonZeroU32;
 
+use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
-    ItemBody, LegEnd, LegPosition, LegRefusal, PageItem, PageReply, QueryLeg, QueryResume,
-    QuerySeek, encode_page_reply, page_item_len,
+    HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply, PageReplyWriter, QueryLeg,
+    QueryResume, QuerySeek, encode_page_reply, page_item_len,
 };
 use inf_query::access::{AccessProgram, AccessStep, Projection};
-use inf_query::leg::{LegBody, LegError, LegPage, LegRequest, LegResume, run_leg};
+use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, run_leg};
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
-use inf_store::{IdxMaintRefusal, IndexBinding, IndexReadRefusal};
+use inf_store::{IndexBinding, IndexReadRefusal};
 use inf_wire::Refusal;
 
 use super::*;
-use crate::limits::QL_LEG_BYTES_MAX;
+use crate::limits::{QL_LEG_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
+
+/// The plane's one leg frame, reused leg after leg on its cell: the reply's
+/// bytes and the freeze frames a tree-form match borrows. Its capacity is
+/// at most one chunk, `QL_LEG_HEADER_BYTES_MAX` + `QL_LEG_BYTES_MAX`.
+#[derive(Default)]
+pub(super) struct LegFrame {
+    bytes: Vec<u8>,
+    freeze: FreezeScratch,
+}
 
 /// What a leg answers its coordinator.
 enum Answer {
-    Page(LegPage),
-    Refused(LegRefusal),
-    /// The statement's typed error, as its reply's line.
+    /// The leg's page reply, `bytes[start..]` of the frame.
+    Frame(usize),
+    /// The statement's typed error, as its reply's line; the frame dropped.
     Error(&'static str),
+}
+
+/// A leg's sink: the codec's step writer over the plane's leg frame.
+struct FrameSink<'f> {
+    writer: PageReplyWriter<'f>,
+    freeze: &'f mut FreezeScratch,
+    /// The reply's first byte, once the leg closed its page.
+    start: Option<Result<usize, HeadOverGap>>,
+}
+
+impl LegSink for FrameSink<'_> {
+    fn inline(
+        &mut self,
+        key: &[u8],
+        pk: &[u8],
+        stored_len: usize,
+    ) -> (&mut Vec<u8>, &mut FreezeScratch) {
+        (self.writer.inline_item(LegPosition { key, pk }, stored_len), &mut *self.freeze)
+    }
+
+    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) {
+        self.writer.stub_item(LegPosition { key, pk }, stored_len);
+    }
+
+    fn close(&mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) {
+        let end = match end {
+            PageEnd::Exhausted => LegEnd::Exhausted,
+            PageEnd::Limit => LegEnd::Limit,
+            PageEnd::Budget => LegEnd::Budget,
+        };
+        let frontier = frontier.map(|(key, pk)| LegPosition { key, pk });
+        debug_assert!(self.start.is_none(), "a leg closes its page once");
+        self.start = Some(self.writer.finish(end, frontier));
+    }
 }
 
 /// Answers a peer's `QueryOp` leg into `scratch`, staged for its `Reply`.
@@ -43,7 +94,8 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
     let QueryLeg::Range { program, resume, items, limit } = leg;
-    let Some(answer) = answer(shared, program, resume, items, limit) else {
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    let Some(answer) = answer(shared, program, resume, items, limit, &mut frame) else {
         staged.push((from, token, StagedReply::Refused));
         return;
     };
@@ -52,11 +104,14 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let mut w = RespWriter::new(reply, Protocol::Resp2);
     match answer {
         Answer::Error(text) => w.error(text),
-        Answer::Refused(refusal) => {
-            let page = PageReply { end: LegEnd::Refused(refusal), frontier: None, items: vec![] };
-            w.encoded(&encoded(&page));
+        Answer::Frame(at) => {
+            let bytes = &frame.bytes[at..];
+            debug_assert!(
+                bytes.len() <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
+                "a leg's reply travels inline, one chunk"
+            );
+            w.encoded(bytes);
         }
-        Answer::Page(page) => w.encoded(&encoded(&reply_of(&page))),
     }
     let outcome = reply.outcome();
     staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
@@ -70,6 +125,7 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     resume: Option<QueryResume<'_>>,
     items: u32,
     limit: Option<NonZeroU32>,
+    frame: &mut LegFrame,
 ) -> Option<Answer> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
     let (binding, lo, hi) = match access.step {
@@ -99,19 +155,39 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
-    let read = shared
-        .store
-        .borrow_mut()
-        .with_index(access.ns, binding, request.now_ms, |view| run_leg(view, &request, &mut meter));
+    let LegFrame { bytes, freeze } = frame;
+    bytes.clear();
+    let read = shared.store.borrow_mut().with_index(access.ns, binding, request.now_ms, |view| {
+        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX);
+        let mut sink = FrameSink { writer, freeze, start: None };
+        run_leg(view, &request, &mut meter, &mut sink).map(|()| sink.start)
+    });
     Some(match read {
         // No store of the namespace or no copy of the index here: no entry.
-        Ok(None) => {
-            Answer::Page(LegPage { end: PageEnd::Exhausted, frontier: None, items: vec![] })
+        Ok(None) => whole(bytes, LegEnd::Exhausted),
+        Ok(Some(Ok(Some(Ok(start))))) => Answer::Frame(start),
+        Ok(Some(Ok(Some(Err(HeadOverGap)) | None))) => {
+            debug_assert!(false, "a leg's head fits its bound, and a page it ran is closed");
+            dropped(bytes, ERR_LEG_INTERNAL)
         }
-        Ok(Some(Ok(page))) => Answer::Page(page),
-        Ok(Some(Err(error))) => Answer::Error(error_text(error)),
-        Err(refusal) => refused(refusal),
+        Ok(Some(Err(error))) => dropped(bytes, error_text(error)),
+        Err(refusal) => refused(refusal, bytes),
     })
+}
+
+/// A page with no position as the frame's whole reply: an empty range, or a
+/// refusal. What the leg wrote before is dropped.
+fn whole(bytes: &mut Vec<u8>, end: LegEnd) -> Answer {
+    bytes.clear();
+    encode_page_reply(&PageReply { end, frontier: None, items: Vec::new() }, bytes);
+    Answer::Frame(0)
+}
+
+/// The statement's error line, the frame dropped whole: a store read or a
+/// freeze that failed partway leaves nothing of the leg to paste.
+fn dropped(bytes: &mut Vec<u8>, line: &'static str) -> Answer {
+    bytes.clear();
+    Answer::Error(line)
 }
 
 fn seek_of(seek: QuerySeek) -> Seek {
@@ -125,24 +201,21 @@ fn seek_of(seek: QuerySeek) -> Seek {
 /// A gate's refusal as the leg's typed end: the binding gone is `Unbound`;
 /// a window's by its reply class (`exec::index_refusal`); an alias walk
 /// past a limit `LimitReached`, the index left open.
-fn refused(refusal: IndexReadRefusal) -> Answer {
-    match refusal {
-        IndexReadRefusal::Binding(_) => Answer::Refused(LegRefusal::Unbound),
-        IndexReadRefusal::AliasOver { .. } => Answer::Refused(LegRefusal::LimitReached),
-        IndexReadRefusal::Window(window) => window_answer(window),
-    }
-}
-
-fn window_answer(window: IdxMaintRefusal) -> Answer {
-    match crate::exec::index_refusal(window) {
-        Refusal::CapacityBusy(_) => Answer::Refused(LegRefusal::CapacityBusy),
-        Refusal::LimitReached(_) => Answer::Refused(LegRefusal::LimitReached),
-        // A read's window is a rebuild's: neither class answers one.
-        Refusal::ResourceRefused(_) | Refusal::IdentityExhausted(_) => {
-            debug_assert!(false, "a read's window refuses busy or at a limit");
-            Answer::Error(ERR_LEG_INTERNAL)
-        }
-    }
+fn refused(refusal: IndexReadRefusal, bytes: &mut Vec<u8>) -> Answer {
+    let refusal = match refusal {
+        IndexReadRefusal::Binding(_) => LegRefusal::Unbound,
+        IndexReadRefusal::AliasOver { .. } => LegRefusal::LimitReached,
+        IndexReadRefusal::Window(window) => match crate::exec::index_refusal(window) {
+            Refusal::CapacityBusy(_) => LegRefusal::CapacityBusy,
+            Refusal::LimitReached(_) => LegRefusal::LimitReached,
+            // A read's window is a rebuild's: neither class answers one.
+            Refusal::ResourceRefused(_) | Refusal::IdentityExhausted(_) => {
+                debug_assert!(false, "a read's window refuses busy or at a limit");
+                return dropped(bytes, ERR_LEG_INTERNAL);
+            }
+        },
+    };
+    whole(bytes, LegEnd::Refused(refusal))
 }
 
 const ERR_LEG_INTERNAL: &str = "ERR internal: query leg";
@@ -161,38 +234,6 @@ fn error_text(error: LegError) -> &'static str {
         // only a planted resolver that records none reaches here.
         LegError::Found => ERR_LEG_INTERNAL,
     }
-}
-
-/// The codec's form of a leg's page.
-fn reply_of(page: &LegPage) -> PageReply<'_> {
-    let end = match page.end {
-        PageEnd::Exhausted => LegEnd::Exhausted,
-        PageEnd::Limit => LegEnd::Limit,
-        PageEnd::Budget => LegEnd::Budget,
-    };
-    let frontier = page.frontier.as_ref().map(|(key, pk)| LegPosition { key, pk });
-    let items = page
-        .items
-        .iter()
-        .map(|item| PageItem {
-            at: LegPosition { key: &item.key, pk: &item.pk },
-            body: match &item.body {
-                LegBody::Inline(bytes) => ItemBody::Inline(bytes),
-                LegBody::Stub { stored_len } => ItemBody::Stub { stored_len: *stored_len },
-            },
-        })
-        .collect();
-    PageReply { end, frontier, items }
-}
-
-fn encoded(page: &PageReply<'_>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(inf_fabric::page_reply_len(page));
-    encode_page_reply(page, &mut out);
-    debug_assert!(
-        out.len() <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
-        "a leg's reply travels inline, one chunk"
-    );
-    out
 }
 
 #[cfg(test)]

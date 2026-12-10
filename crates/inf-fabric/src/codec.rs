@@ -1061,50 +1061,149 @@ fn encode_query_leg(token: FabricToken, leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
 }
 
 /// Appends `page`'s bytes to `out`: its end, its frontier, then its items.
+/// The whole-reply form of [`PageReplyWriter`], the layout's one writer: a
+/// gap of exactly the head's length, so the head lands where it starts.
 pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
-    debug_assert!(
-        !matches!(page.end, LegEnd::Refused(_))
-            || (page.frontier.is_none() && page.items.is_empty()),
-        "a refused leg carries no position"
-    );
     debug_assert_eq!(page_shape(page), Ok(()), "a leg's page has its shape");
-    out.push(match page.end {
+    let base = out.len();
+    let mut writer = PageReplyWriter::begin(out, page_head_len(page.frontier, page.items.len()));
+    for item in &page.items {
+        match item.body {
+            ItemBody::Inline(bytes) => {
+                writer.inline_item(item.at, bytes.len()).extend_from_slice(bytes);
+            }
+            ItemBody::Stub { stored_len } => writer.stub_item(item.at, stored_len),
+        }
+    }
+    let start = writer.finish(page.end, page.frontier);
+    debug_assert_eq!(start, Ok(base), "an exact gap holds the head where the reply starts");
+}
+
+/// A leg's page reply written in steps into one frame the caller reuses
+/// (ADR-0024 A1.2): a gap for the head, then each item as the leg consumes
+/// it, its stored bytes appended by their owner straight into the frame;
+/// then the head (end, frontier, item count), known last, right-aligned in
+/// the gap. The reply is `out[start..]`, `start` the head's first byte, in
+/// [`encode_page_reply`]'s layout, which [`decode_page_reply`] reads.
+pub struct PageReplyWriter<'b> {
+    out: &'b mut Vec<u8>,
+    /// The gap's first byte in `out`, and its length.
+    base: usize,
+    gap: usize,
+    items: usize,
+    stubs: usize,
+    /// Where the open inline item's body ends, once its owner wrote it.
+    body_end: Option<usize>,
+}
+
+/// The head did not fit the gap [`PageReplyWriter::begin`] left: the
+/// caller's head bound is not the frontier's. The frame is not a reply.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct HeadOverGap;
+
+impl<'b> PageReplyWriter<'b> {
+    /// A writer that appends to `out` behind a gap of `head_bytes_max`, the
+    /// longest head the caller's leg can end with.
+    pub fn begin(out: &'b mut Vec<u8>, head_bytes_max: usize) -> PageReplyWriter<'b> {
+        let base = out.len();
+        out.resize(base.saturating_add(head_bytes_max), 0);
+        PageReplyWriter { out, base, gap: head_bytes_max, items: 0, stubs: 0, body_end: None }
+    }
+
+    /// Opens an inline item at `at` whose stored bytes are `stored_len`
+    /// long: its position, tag and length are written, and the caller
+    /// appends exactly those bytes to the frame returned.
+    pub fn inline_item(&mut self, at: LegPosition<'_>, stored_len: usize) -> &mut Vec<u8> {
+        self.close_body();
+        encode_position(at, self.out);
+        self.out.push(ITEM_INLINE);
+        varint::encode_u64(stored_len as u64, self.out);
+        self.body_end = Some(self.out.len().saturating_add(stored_len));
+        self.items = self.items.saturating_add(1);
+        self.out
+    }
+
+    /// A stub at `at`: its position and stored length alone.
+    pub fn stub_item(&mut self, at: LegPosition<'_>, stored_len: u64) {
+        self.close_body();
+        encode_position(at, self.out);
+        self.out.push(ITEM_STUB);
+        self.out.extend_from_slice(&stored_len.to_le_bytes());
+        self.items = self.items.saturating_add(1);
+        self.stubs = self.stubs.saturating_add(1);
+    }
+
+    /// Writes the head right-aligned in the gap and returns the reply's
+    /// first byte in `out`.
+    ///
+    /// # Errors
+    /// [`HeadOverGap`] when the head is longer than the gap.
+    pub fn finish(
+        &mut self,
+        end: LegEnd,
+        frontier: Option<LegPosition<'_>>,
+    ) -> Result<usize, HeadOverGap> {
+        self.close_body();
+        debug_assert_eq!(
+            head_shape(end, frontier.is_some(), self.items, self.stubs),
+            Ok(()),
+            "a leg's page has its shape"
+        );
+        let tail = self.out.len();
+        let head_len = page_head_len(frontier, self.items);
+        let start = (self.base.saturating_add(self.gap)).checked_sub(head_len);
+        let Some(start) = start.filter(|&start| start >= self.base) else {
+            return Err(HeadOverGap);
+        };
+        // The plant: the head at the gap's first byte, so the gap's spare
+        // bytes stand between it and the items.
+        let start = if cfg!(inf_canary_page_head_left_aligned) { self.base } else { start };
+        self.out.push(end_tag(end));
+        match frontier {
+            None => self.out.push(FRONTIER_NONE),
+            Some(at) => {
+                self.out.push(FRONTIER_SOME);
+                encode_position(at, self.out);
+            }
+        }
+        varint::encode_u64(self.items as u64, self.out);
+        debug_assert_eq!(self.out.len().checked_sub(tail), Some(head_len), "the head's length");
+        self.out.copy_within(tail.., start);
+        self.out.truncate(tail);
+        Ok(start)
+    }
+
+    /// The open inline item's body is whole: its owner wrote exactly the
+    /// length its prefix states.
+    fn close_body(&mut self) {
+        if let Some(end) = self.body_end.take() {
+            debug_assert_eq!(self.out.len(), end, "an item's body is its stated length");
+        }
+    }
+}
+
+fn end_tag(end: LegEnd) -> u8 {
+    match end {
         LegEnd::Exhausted => LEG_END_EXHAUSTED,
         LegEnd::Limit => LEG_END_LIMIT,
         LegEnd::Budget => LEG_END_BUDGET,
         LegEnd::Refused(LegRefusal::Unbound) => LEG_END_UNBOUND,
         LegEnd::Refused(LegRefusal::CapacityBusy) => LEG_END_CAPACITY_BUSY,
         LegEnd::Refused(LegRefusal::LimitReached) => LEG_END_LIMIT_REACHED,
-    });
-    match page.frontier {
-        None => out.push(FRONTIER_NONE),
-        Some(at) => {
-            out.push(FRONTIER_SOME);
-            encode_position(at, out);
-        }
     }
-    varint::encode_u64(page.items.len() as u64, out);
-    for item in &page.items {
-        encode_position(item.at, out);
-        match item.body {
-            ItemBody::Inline(bytes) => {
-                out.push(ITEM_INLINE);
-                encode_bytes(bytes, out);
-            }
-            ItemBody::Stub { stored_len } => {
-                out.push(ITEM_STUB);
-                out.extend_from_slice(&stored_len.to_le_bytes());
-            }
-        }
-    }
+}
+
+/// The bytes of a page reply's head: its end and frontier tags, the
+/// frontier, and the item count's varint.
+fn page_head_len(frontier: Option<LegPosition<'_>>, items: usize) -> usize {
+    let frontier = frontier.map_or(0, |at| at.encoded_len());
+    (1usize + 1).saturating_add(frontier).saturating_add(varint_len(items as u64))
 }
 
 /// The bytes [`encode_page_reply`] writes for `page`.
 #[must_use]
 pub fn page_reply_len(page: &PageReply<'_>) -> usize {
-    let frontier = page.frontier.map_or(0, |at| at.encoded_len());
-    let mut len =
-        (1usize + 1).saturating_add(frontier).saturating_add(varint_len(page.items.len() as u64));
+    let mut len = page_head_len(page.frontier, page.items.len());
     for item in &page.items {
         len = len.saturating_add(item.encoded_len());
     }
@@ -1475,19 +1574,28 @@ pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
 /// frontier, items imply one, and a stub is the leg's one item, on which it
 /// ended `Budget`. The decoder refuses another shape; the encoder asserts it.
 fn page_shape(page: &PageReply<'_>) -> Result<(), CodecError> {
-    let open = match page.end {
+    let stubs = page.items.iter().filter(|item| matches!(item.body, ItemBody::Stub { .. }));
+    head_shape(page.end, page.frontier.is_some(), page.items.len(), stubs.count())
+}
+
+/// [`page_shape`] over a head's facts, so the step writer asserts what the
+/// decoder refuses. A refused leg carries no position.
+fn head_shape(end: LegEnd, frontier: bool, items: usize, stubs: usize) -> Result<(), CodecError> {
+    let open = match end {
         LegEnd::Budget | LegEnd::Limit => true,
         LegEnd::Exhausted | LegEnd::Refused(_) => false,
     };
-    if open && page.frontier.is_none() {
+    if matches!(end, LegEnd::Refused(_)) && (frontier || items > 0) {
+        return Err(CodecError::RefusedLegCarries);
+    }
+    if open && !frontier {
         return Err(CodecError::OpenLegWithoutFrontier);
     }
-    if !page.items.is_empty() && page.frontier.is_none() {
+    if items > 0 && !frontier {
         return Err(CodecError::ItemsWithoutFrontier);
     }
-    let stubs = page.items.iter().filter(|item| matches!(item.body, ItemBody::Stub { .. }));
-    let alone = page.items.len() == 1 && page.end == LegEnd::Budget;
-    if stubs.count() > 0 && !alone {
+    let alone = items == 1 && end == LegEnd::Budget;
+    if stubs > 0 && !alone {
         return Err(CodecError::StubNotAlone);
     }
     Ok(())
@@ -2346,7 +2454,39 @@ mod tests {
         encode_page_reply(page, &mut out);
         assert_eq!(out.len(), page_reply_len(page), "the measure is the encoder's length");
         assert_eq!(decode_page_reply(&out).as_ref(), Ok(page));
+        assert_eq!(stepped(page, 7), out, "the step writer's reply is the whole form's bytes");
         out
+    }
+
+    /// `page` written in steps behind a frame's earlier bytes, in a gap
+    /// `slack` bytes wider than its head: the reply from the start
+    /// `finish` returns.
+    fn stepped(page: &PageReply<'_>, slack: usize) -> Vec<u8> {
+        let mut frame = b"earlier".to_vec();
+        let gap = page_head_len(page.frontier, page.items.len()) + slack;
+        let mut writer = PageReplyWriter::begin(&mut frame, gap);
+        for item in &page.items {
+            match item.body {
+                ItemBody::Inline(bytes) => {
+                    writer.inline_item(item.at, bytes.len()).extend_from_slice(bytes);
+                }
+                ItemBody::Stub { stored_len } => writer.stub_item(item.at, stored_len),
+            }
+        }
+        let start = writer.finish(page.end, page.frontier).expect("the gap holds the head");
+        assert_eq!(&frame[..7], b"earlier", "the frame's earlier bytes stay");
+        frame[start..].to_vec()
+    }
+
+    /// A head longer than the gap the writer left is refused typed, never
+    /// written over the items.
+    #[test]
+    fn a_head_over_its_gap_is_refused() {
+        let at = LegPosition { key: b"key", pk: b"doc:1" };
+        let mut frame = Vec::new();
+        let mut writer = PageReplyWriter::begin(&mut frame, 4);
+        writer.inline_item(at, 2).extend_from_slice(b"\x01\x02");
+        assert_eq!(writer.finish(LegEnd::Budget, Some(at)), Err(HeadOverGap));
     }
 
     /// Every end with its frontier and inline items, an exhausted leg that

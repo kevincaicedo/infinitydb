@@ -11,12 +11,13 @@
 //! put in by hand, so each tree is exactly what the row names. The oracle is
 //! the row's own list of `(pk, value)` and the stored bytes `JSON.SET` took.
 
+use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, compile};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_query::access::RangeEdge;
-use inf_query::leg::{LegBody, LegError, LegPage, LegRequest, LegResume, run_leg};
+use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, run_leg};
 use inf_query::merge::{OrderKey, seek_for};
 use inf_query::page::PageEnd;
 use inf_store::{
@@ -99,12 +100,80 @@ fn request<'r>(lo: &'r RangeEdge, hi: &'r RangeEdge) -> LegRequest<'r> {
     }
 }
 
+/// A match as the test reads it back from its sink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LegBody {
+    Inline(Vec<u8>),
+    Stub { stored_len: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegItem {
+    key: Vec<u8>,
+    pk: Vec<u8>,
+    body: LegBody,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegPage {
+    end: PageEnd,
+    frontier: Frontier,
+    items: Vec<LegItem>,
+}
+
+/// The test's sink: one frame the store writes every inline match into, as
+/// the server's does; each match's bytes are read back from the frame at
+/// the next call. `closed` counts closes, which the leg makes exactly once.
+#[derive(Default)]
+struct Collect {
+    frame: Vec<u8>,
+    freeze: FreezeScratch,
+    open: Option<(Vec<u8>, Vec<u8>, usize)>,
+    items: Vec<LegItem>,
+    closed: Vec<(PageEnd, Frontier)>,
+}
+
+type Frontier = Option<(Vec<u8>, Vec<u8>)>;
+
+impl Collect {
+    fn settle(&mut self) {
+        if let Some((key, pk, at)) = self.open.take() {
+            let body = LegBody::Inline(self.frame[at..].to_vec());
+            self.items.push(LegItem { key, pk, body });
+        }
+    }
+}
+
+impl LegSink for Collect {
+    fn inline(&mut self, key: &[u8], pk: &[u8], _: usize) -> (&mut Vec<u8>, &mut FreezeScratch) {
+        self.settle();
+        self.open = Some((key.to_vec(), pk.to_vec(), self.frame.len()));
+        (&mut self.frame, &mut self.freeze)
+    }
+
+    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) {
+        self.settle();
+        let body = LegBody::Stub { stored_len };
+        self.items.push(LegItem { key: key.to_vec(), pk: pk.to_vec(), body });
+    }
+
+    fn close(&mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) {
+        self.settle();
+        self.closed.push((end, frontier.map(|(k, p)| (k.to_vec(), p.to_vec()))));
+    }
+}
+
 fn leg(ks: &mut Keyspace, request: &LegRequest<'_>) -> Result<LegPage, LegError> {
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
-    let read =
-        ks.with_index(NS, BINDING, request.now_ms, |view| run_leg(view, request, &mut meter));
-    read.expect("the binding holds and the copy serves").expect("the store and its copy exist")
+    let mut sink = Collect::default();
+    let read = ks.with_index(NS, BINDING, request.now_ms, |view| {
+        run_leg(view, request, &mut meter, &mut sink)
+    });
+    read.expect("the binding holds and the copy serves").expect("the store and its copy exist")?;
+    assert_eq!(sink.closed.len(), 1, "a leg that answers closes its page once");
+    let (end, frontier) = sink.closed.pop().expect("closed once");
+    Ok(LegPage { end, frontier, items: sink.items })
 }
 
 fn pks(page: &LegPage) -> Vec<Vec<u8>> {
@@ -127,6 +196,26 @@ fn a_leg_buffers_its_matches_in_order_as_stored_bytes() {
     assert_eq!(pks(&page), vec![b"b".to_vec(), b"c".to_vec()]);
     assert_eq!(page.items[0].body, LegBody::Inline(stored(2)));
     assert_eq!(page.frontier, Some((enc(3), b"c".to_vec())));
+}
+
+/// The leg writes every match into one frame, each match's bytes once, in
+/// T: the frame is the matches' stored bytes back to back, nothing else.
+#[test]
+fn a_leg_writes_its_matches_once_into_one_frame() {
+    let docs: [(&[u8], i64, Option<Nanos>); 3] =
+        [(b"a", 1, None), (b"b", 2, None), (b"c", 3, None)];
+    let mut ks = fixture(&docs);
+    let (lo, hi) = (RangeEdge::Unbounded, RangeEdge::Unbounded);
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    let mut sink = Collect::default();
+    let request = request(&lo, &hi);
+    let read = ks.with_index(NS, BINDING, request.now_ms, |view| {
+        run_leg(view, &request, &mut meter, &mut sink)
+    });
+    read.expect("serves").expect("exists").expect("a page");
+    let expected: Vec<u8> = [stored(1), stored(2), stored(3)].concat();
+    assert_eq!(sink.frame, expected, "each match written once, in T, into the one frame");
 }
 
 #[test]

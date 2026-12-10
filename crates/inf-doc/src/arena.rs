@@ -394,6 +394,41 @@ impl ArenaDoc {
         Ok(&scratch.out)
     }
 
+    /// Canonical freeze appended at the end of `out`, the walk's frames
+    /// from `scratch`: the bytes before it stay, and the tape is
+    /// `out[len_before..]`. An index leg writes a document's stored bytes
+    /// into its reply's frame this way, with no buffer of its own. On an
+    /// error `out` is cut back to its length before the call.
+    ///
+    /// # Errors
+    /// The [`DocError`] that stopped the freeze.
+    pub fn freeze_append(
+        &self,
+        arena: &Arena,
+        out: &mut Vec<u8>,
+        scratch: &mut FreezeScratch,
+    ) -> Result<(), DocError> {
+        let base = out.len();
+        let builder_stack = core::mem::take(&mut scratch.builder_stack);
+        let mut walk_stack = core::mem::take(&mut scratch.walk_stack);
+        walk_stack.clear();
+        let mut builder = TapeBuilder::appending(
+            core::mem::take(out),
+            builder_stack,
+            crate::limits::DOC_BYTES_MAX,
+        );
+        let result = freeze_walk(arena, self.root, &mut builder, &mut walk_stack);
+        let (mut bytes, builder_stack) =
+            if result.is_ok() { builder.finish_recycled() } else { builder.into_recycled() };
+        if result.is_err() {
+            bytes.truncate(base);
+        }
+        *out = bytes;
+        scratch.builder_stack = builder_stack;
+        scratch.walk_stack = walk_stack;
+        result
+    }
+
     /// Release the whole tree. Consumes the document; accounting must
     /// return to zero (asserted — a leak here is a bug, not a condition).
     pub fn free(mut self, arena: &mut Arena) {

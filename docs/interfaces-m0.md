@@ -747,9 +747,14 @@ pub enum Op<'a> {
 // A query leg's answer: why it ended (Exhausted | Limit | Budget |
 // Refused(Unbound | CapacityBusy | LimitReached)), its frontier (key, pk) and its
 // items (key, pk, stored bytes or a stub's stored length); a refused leg carries
-// no position. decode_page_reply is total; encode_page_reply is its one writer.
+// no position. decode_page_reply is total. PageReplyWriter is its one writer, in
+// steps: a gap for the head, each item as the leg consumes it (its stored bytes
+// appended by their owner into the frame), then the head right-aligned in the gap;
+// encode_page_reply is its whole-reply form.
 pub struct PageReply<'a> { pub end: LegEnd, pub frontier: Option<LegPosition<'a>>,
                            pub items: Vec<PageItem<'a>> }
+pub struct PageReplyWriter<'b> { /* begin(out, head_bytes_max), inline_item, stub_item,
+                                    finish(end, frontier) -> Result<start, HeadOverGap> */ }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
                        Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
     // ErrorReply: tag 7; ErrCode::EmptyReply: 5; StreamReady: tag 6

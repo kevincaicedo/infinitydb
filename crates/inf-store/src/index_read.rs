@@ -65,7 +65,7 @@ pub struct IndexMember<'a> {
     key: &'a [u8],
     root: MatchValue<'a>,
     expire_at_ms: Option<u64>,
-    /// The record, for [`IndexView::stored_bytes`].
+    /// The record, for [`IndexView::write_stored`].
     addr: ArenaAddr,
 }
 
@@ -197,13 +197,22 @@ impl<'a> IndexView<'a> {
         self.docs.canonical_len(record_at(self.arena, member.addr))
     }
 
-    /// `member`'s canonical plain bytes, as `JSON.GET` reads them: the tape
-    /// copied, uninterned, or a tree frozen.
+    /// Appends `member`'s canonical plain bytes, as `JSON.GET` reads them,
+    /// to `out`: exactly [`stored_len`](Self::stored_len) bytes, the tape
+    /// copied or uninterned, or a tree frozen with `scratch`'s frames. The
+    /// bytes before them stay, so a leg writes each match once, into its
+    /// reply's frame.
     ///
     /// # Errors
-    /// The store's [`OpError`](crate::OpError) for a tree it cannot freeze.
-    pub fn stored_bytes(&self, member: &IndexMember<'a>) -> Result<Vec<u8>, crate::OpError> {
-        self.docs.frozen_bytes(record_at(self.arena, member.addr))
+    /// The store's [`OpError`](crate::OpError) for a tree it cannot freeze;
+    /// `out` is then cut back to its length before the call.
+    pub fn write_stored(
+        &self,
+        member: &IndexMember<'a>,
+        out: &mut Vec<u8>,
+        scratch: &mut inf_doc::FreezeScratch,
+    ) -> Result<(), crate::OpError> {
+        self.docs.write_frozen(record_at(self.arena, member.addr), out, scratch)
     }
 
     /// The finding the gate applies, if this read made one.

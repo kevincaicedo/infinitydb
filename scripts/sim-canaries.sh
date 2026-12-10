@@ -2204,6 +2204,9 @@ ordered_rows=(
   # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
   # Planted, the gate reads no state, and a walking copy serves.
   "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
+  # A leg's reply is written in steps into one frame, its head right-aligned in its gap
+  # (ADR-0024 A1.2). Planted, the head at the gap's start, the spare bytes before the items.
+  "inf_canary_page_head_left_aligned crate-test inf-fabric lib page_replies_round_trip_at_their_measured_length the step writer's reply is the whole form's bytes"
   # ADR-0141 D3 step 4: a leg checks its range's upper edge before its scan quota. Planted, the
   # quota first: a quota spent at the range's last entry ends the page `Budget`.
   "inf_canary_page_quota_before_edge crate-test inf-query test:count_paging a_quota_spent_at_the_ranges_last_entry_ends_exhausted the range's end, not the quota's"

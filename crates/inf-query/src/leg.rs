@@ -2,8 +2,9 @@
 //! ADR-0142 D1, A1.3): the page step over the serving tree of one
 //! [`IndexView`], each entry resolved to the records it denotes, each
 //! record filtered by its deadline and the residual, and each match
-//! buffered as its stored bytes inside the leg's allowance or, first and
-//! over it, as a stub.
+//! handed to the leg's [`LegSink`] as it is consumed: its stored bytes,
+//! written once by the store into the sink's frame, inside the leg's
+//! allowance or, first and over it, as a stub.
 //!
 //! A leg counts at the record, not the entry: inside an alias group order
 //! and resume go by the full primary key (ADR-0141 D2), so the frontier `F`
@@ -21,6 +22,7 @@
     )
 )]
 
+use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, EvalError};
 use inf_store::{IndexMember, IndexView, OpError, Resolved};
 
@@ -62,30 +64,28 @@ pub struct LegRequest<'r> {
     pub now_ms: u64,
 }
 
-/// A buffered match's bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LegBody {
-    /// The record's canonical plain bytes.
-    Inline(Vec<u8>),
-    /// A first match over the allowance: its stored length alone.
-    Stub { stored_len: u64 },
-}
+/// Where a leg writes its page: each match as the leg consumes it, then
+/// its end and `F` once. The server's sink is the codec's step writer over
+/// one frame a leg, so a match's stored bytes are copied once, by the
+/// store, into the reply, and the leg allocates nothing a match.
+pub trait LegSink {
+    /// Opens a match at `(key, pk)` whose stored bytes are `stored_len`
+    /// long. The leg appends exactly those bytes to the frame returned,
+    /// through the store's writer and the freeze frames beside it.
+    fn inline(
+        &mut self,
+        key: &[u8],
+        pk: &[u8],
+        stored_len: usize,
+    ) -> (&mut Vec<u8>, &mut FreezeScratch);
 
-/// One match, at its position.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegItem {
-    pub key: Vec<u8>,
-    pub pk: Vec<u8>,
-    pub body: LegBody,
-}
+    /// A stub at `(key, pk)`: a first match over the leg's allowance, its
+    /// stored length alone.
+    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64);
 
-/// A leg's answer: why it ended, its frontier `F` (the last record it
-/// consumed, `None` while it consumed none), and its matches in T.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegPage {
-    pub end: PageEnd,
-    pub frontier: Option<(Vec<u8>, Vec<u8>)>,
-    pub items: Vec<LegItem>,
+    /// The leg's end and its frontier `F`, `(key, pk)` of the last record it
+    /// consumed (`None` while it consumed none): once, after its last match.
+    fn close(&mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>);
 }
 
 /// Why a leg answered no page. Each is the statement's typed error; `Found`
@@ -96,7 +96,8 @@ pub enum LegError {
     BadResumeKey,
     /// The residual's fuel or the command's meter is spent (ADR-0079 D6).
     Predicate(PredicateEvalError),
-    /// A tree-form document the store could not freeze.
+    /// A tree-form document the store could not freeze. Part of the match
+    /// may be in the sink's frame: the caller drops the frame whole.
     Store(OpError),
     /// An entry with no record, or an alias walk past a limit: the gate
     /// refuses the statement after the call returns.
@@ -118,15 +119,17 @@ enum Record {
     Matched,
 }
 
-/// Runs one leg on `view`'s tree. `meter` is the command's, one a leg.
+/// Runs one leg on `view`'s tree into `sink`. `meter` is the command's,
+/// one a leg. On `Ok` the sink was closed once; on an error it was not.
 ///
 /// # Errors
 /// [`LegError`]: the statement's typed error, or `Found` for the gate.
-pub fn run_leg(
+pub fn run_leg<S: LegSink>(
     view: &mut IndexView<'_>,
     request: &LegRequest<'_>,
     meter: &mut EntryMeter,
-) -> Result<LegPage, LegError> {
+    sink: &mut S,
+) -> Result<(), LegError> {
     debug_assert!(request.items >= 1, "a leg asks for an item");
     debug_assert!(request.limit_remaining != Some(0), "a spent LIMIT asks no leg");
     let resume = request.resume.map(|r| {
@@ -142,11 +145,14 @@ pub fn run_leg(
         .filter(|r| r.seek == Seek::Within)
         .zip(resume.as_ref())
         .map(|(r, (position, _))| (position.entry_ref, r.key, r.pk));
-    let mut leg = Leg { page: LegPage::default(), room: request.bytes_max };
+    let mut leg = Leg::new(sink, request.bytes_max);
     loop {
         let peeked = match pager.peek(view.tree()) {
             Ok(peeked) => peeked,
-            Err(end) => return Ok(leg.ended(end)),
+            Err(end) => {
+                leg.ended(end);
+                return Ok(());
+            }
         };
         let members = match view.resolve(peeked.key(), peeked.entry_ref(), meter)? {
             Resolved::Members(members) => members,
@@ -162,13 +168,15 @@ pub fn run_leg(
                 Record::Rejected => leg.pass(peeked.key(), member.key()),
                 Record::Matched => {
                     if let Some(end) = leg.buffer(view, &member, peeked.key(), request)? {
-                        return Ok(leg.ended(end));
+                        leg.ended(end);
+                        return Ok(());
                     }
                     verdict = Verdict::Matched;
                 }
             }
             if let Some(end) = leg.full(request) {
-                return Ok(leg.ended(end));
+                leg.ended(end);
+                return Ok(());
             }
         }
         pager.consume(peeked, verdict);
@@ -199,41 +207,57 @@ fn judge(
     Ok(if outcome.verdict { Record::Matched } else { Record::Rejected })
 }
 
-struct Leg {
-    page: LegPage,
+/// A leg in flight: its sink, `F` in one buffer a leg, the matches it
+/// handed the sink, and the allowance they left.
+struct Leg<'s, S: LegSink> {
+    sink: &'s mut S,
+    /// `F`'s key and pk, rewritten in place as records are consumed.
+    frontier_key: Vec<u8>,
+    frontier_pk: Vec<u8>,
+    consumed: bool,
+    held: u32,
     /// The reply's allowance its items have left.
     room: usize,
 }
 
-impl Default for LegPage {
-    fn default() -> LegPage {
-        LegPage { end: PageEnd::Exhausted, frontier: None, items: Vec::new() }
+impl<'s, S: LegSink> Leg<'s, S> {
+    fn new(sink: &'s mut S, room: usize) -> Leg<'s, S> {
+        Leg {
+            sink,
+            frontier_key: Vec::new(),
+            frontier_pk: Vec::new(),
+            consumed: false,
+            held: 0,
+            room,
+        }
     }
-}
 
-impl Leg {
-    fn ended(mut self, end: PageEnd) -> LegPage {
-        self.page.end = end;
-        self.page
+    fn ended(self, end: PageEnd) {
+        let frontier = self.consumed.then_some((&self.frontier_key[..], &self.frontier_pk[..]));
+        self.sink.close(end, frontier);
     }
 
     /// `F` passes a consumed record.
     fn pass(&mut self, key: &[u8], pk: &[u8]) {
-        self.page.frontier = Some((key.to_vec(), pk.to_vec()));
+        self.frontier_key.clear();
+        self.frontier_key.extend_from_slice(key);
+        self.frontier_pk.clear();
+        self.frontier_pk.extend_from_slice(pk);
+        self.consumed = true;
     }
 
     /// The leg holds its `LIMIT` left, or its chunk.
     fn full(&self, request: &LegRequest<'_>) -> Option<PageEnd> {
-        let held = u32::try_from(self.page.items.len()).unwrap_or(u32::MAX);
-        if request.limit_remaining.is_some_and(|left| held >= left) {
+        if request.limit_remaining.is_some_and(|left| self.held >= left) {
             return Some(PageEnd::Limit);
         }
-        (held >= request.items).then_some(PageEnd::Budget)
+        (self.held >= request.items).then_some(PageEnd::Budget)
     }
 
-    /// Buffers a match: its bytes inside the allowance; a stub when it is
-    /// the leg's first and over it (consumed, the leg ends); else the leg
-    /// ends before it, `F` behind it.
+    /// Hands a match to the sink: its bytes inside the allowance, written
+    /// by the store into the sink's frame; a stub when it is the leg's first
+    /// and over it (consumed, the leg ends); else the leg ends before it,
+    /// `F` behind it.
     fn buffer(
         &mut self,
         view: &IndexView<'_>,
@@ -245,13 +269,16 @@ impl Leg {
         let stored = usize::try_from(stored_len).unwrap_or(usize::MAX);
         let cost = (request.item_bytes)(key.len(), member.key().len(), Some(stored));
         if let Some(left) = self.room.checked_sub(cost) {
-            let bytes = view.stored_bytes(member).map_err(LegError::Store)?;
-            debug_assert_eq!(bytes.len(), stored, "the stored length is the bytes'");
+            let (frame, freeze) = self.sink.inline(key, member.key(), stored);
+            let before = frame.len();
+            view.write_stored(member, frame, freeze).map_err(LegError::Store)?;
+            let written = frame.len().checked_sub(before);
+            debug_assert_eq!(written, Some(stored), "the stored length is the bytes'");
             self.room = left;
-            self.push(key, member.key(), LegBody::Inline(bytes));
+            self.handed(key, member.key());
             return Ok(None);
         }
-        if !self.page.items.is_empty() {
+        if self.held > 0 {
             // The plant: `F` passes the match that did not fit, so the
             // coordinator's resume skips it.
             if cfg!(inf_canary_leg_passes_unfit) {
@@ -259,12 +286,18 @@ impl Leg {
             }
             return Ok(Some(PageEnd::Budget));
         }
-        self.push(key, member.key(), LegBody::Stub { stored_len: u64::from(stored_len) });
+        self.sink.stub(key, member.key(), u64::from(stored_len));
+        self.handed(key, member.key());
         Ok(Some(PageEnd::Budget))
     }
 
-    fn push(&mut self, key: &[u8], pk: &[u8], body: LegBody) {
+    /// A match the sink holds: consumed, and counted toward the chunk.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: `full` ends the leg once `held` reaches `items`, a `u32`"
+    )]
+    fn handed(&mut self, key: &[u8], pk: &[u8]) {
         self.pass(key, pk);
-        self.page.items.push(LegItem { key: key.to_vec(), pk: pk.to_vec(), body });
+        self.held += 1;
     }
 }
