@@ -27,6 +27,8 @@ mod index_alias;
 mod index_backfill;
 mod index_key;
 mod index_maint;
+#[cfg(feature = "doc")]
+mod index_read;
 mod index_registry;
 mod index_sidecar;
 #[cfg(feature = "doc")]
@@ -92,6 +94,8 @@ pub use index_maint::{
 };
 #[cfg(feature = "doc")]
 pub use index_maint::{MaintLimits, PathMutation, WriteClass};
+#[cfg(feature = "doc")]
+pub use index_read::{IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, Resolved};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{

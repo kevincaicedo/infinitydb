@@ -2174,10 +2174,22 @@ ordered_rows=(
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
+  # A read's alias walk past a limit refuses LimitReached and nothing rebuilds (ADR-0215 D5).
+  # Planted, the walk takes the stale entry's lost path, and the read answers the window.
+  "inf_canary_page_alias_over_rebuilds crate-test inf-store test:index_read an_alias_walk_past_a_limit_refuses_and_closes_nothing the first read logs"
+  # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
+  # Planted, the gate reads no state, and a walking copy serves.
+  "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
+  # An entry of an alias group is its holder's alone: each member's document is evaluated
+  # (ADR-0139 D2 rule 5). Planted, the first hash match is taken, whatever it holds.
+  "inf_canary_page_resolver_first_match crate-test inf-store test:index_read two_aliases_of_two_values_resolve_each_to_its_own_holder each entry its holder's"
   # A page resumes at a pair or strictly after it (ADR-0141 D4: a cell above the resume
   # bound's cell seeks at it). Planted, the seek at a pair is the seek after it, and the
   # pair itself is passed.
   "inf_canary_page_seek_after_only crate-test inf-query test:count_paging a_seek_at_a_pair_meets_it_and_after_passes_it At at (7, 5)"
+  # A read that meets an entry with no member refuses and closes the index (ADR-0215 D5).
+  # Planted, the empty group is stepped over and the page is served.
+  "inf_canary_page_stale_stepped_over crate-test inf-store test:index_read an_entry_with_no_member_refuses_and_closes_the_index the stale entry refuses the read"
   # ADR-0229 D7 (K16): a fan leg draws on the general bytes and waits there.
   "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
   # In DST (ADR-0229 F11): two cells publish maximum messages to each other's channels and the

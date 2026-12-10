@@ -920,7 +920,7 @@ fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
     w.array_header(registry.len());
     for spec in registry.iter() {
         let cell_state = registry.cell_state(spec.id).map_or("-", IndexState::name);
-        let memory = ks.idx_tree(spec.ns, spec.id).map(|tree| tree.memory());
+        let memory = ks.idx_tree_memory(spec.ns, spec.id);
         let (entries, bytes) = memory.map_or((0, 0), |m| (m.entries, m.total_bytes()));
         let facts = CellFacts::read(ks, spec);
         w.array_header(28);

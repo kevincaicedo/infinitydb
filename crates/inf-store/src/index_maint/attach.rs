@@ -11,10 +11,12 @@ use inf_doc::PathProgram;
 use inf_foundation::CellId;
 
 use super::{IdxCounters, IdxMaintRefusal, RebuildRequest, RebuildUnapplied};
+use crate::index_alias::AliasLimit;
 use crate::index_key::IndexKeyType;
 use crate::index_registry::{IndexId, IndexTree, ReplicaState};
 use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
+use crate::limits::QL_ALIAS_LOG_INTERVAL_MS;
 
 mod order;
 mod states;
@@ -134,6 +136,13 @@ pub(crate) enum WalkEnd {
     TokenDead,
 }
 
+/// A serving index's parts, borrowed for one read (ADR-0215 D5).
+pub(crate) struct ServingIndex<'t> {
+    pub(crate) tree: &'t IndexTree,
+    pub(crate) key_type: IndexKeyType,
+    pub(crate) program: &'t PathProgram,
+}
+
 /// One attached index: the maintenance-facing copy of its registry entry
 /// (ADR-0227 D1) and this store's tree for it. Its state and *kept* bit are
 /// the table's [`EntryStates`], at its ordinal.
@@ -153,6 +162,9 @@ pub(crate) struct AttachedIndex {
     /// waits for the log's watermark to reach it (ADR-0227 D21 rule 5).
     walk_end: u64,
     counters: IdxCounters,
+    /// When a read last logged each alias limit's crossing (groups,
+    /// re-hashes, members), in the caller's clock ms (ADR-0215 D5). Volatile.
+    alias_logged_ms: [Option<u64>; 3],
 }
 
 impl AttachedIndex {
@@ -351,6 +363,72 @@ impl AttachTable {
         }
     }
 
+    /// A read's gate on this store (ADR-0215 D5): the index serves where
+    /// it is converged, or loaded by a boot's sidecar, and no loss closed
+    /// it. Every other state answers the bracket window's reply: what a
+    /// closed index tells a client is decided once, by
+    /// [`window_refusal`](Self::window_refusal). `None` when undeclared.
+    pub(crate) fn read_gate(
+        &self,
+        id: IndexId,
+    ) -> Option<Result<ServingIndex<'_>, IdxMaintRefusal>> {
+        let ord = self.find(id)?;
+        if !self.serves(ord) {
+            return Some(Err(self.window_refusal(ord)));
+        }
+        let entry = &self.entries[ord];
+        Some(Ok(ServingIndex {
+            tree: &entry.tree,
+            key_type: entry.key_type,
+            program: &entry.program,
+        }))
+    }
+
+    fn serves(&self, ord: usize) -> bool {
+        // The plant (K26): the gate reads no state, so a closed index serves.
+        if cfg!(inf_canary_page_closed_serves) {
+            return true;
+        }
+        let open = self.lost & (1u64 << ord) == 0;
+        match self.states.state(ord) {
+            AttachState::Converged | AttachState::Loaded => open,
+            AttachState::Queued
+            | AttachState::Building(_)
+            | AttachState::Parked(_)
+            | AttachState::Vetoed(_) => false,
+        }
+    }
+
+    /// A read met an entry of `id` with no member (ADR-0215 D5): the lost
+    /// path for this one index on this store, counted apart from a lost
+    /// bracket's. The caller settles the request and reads the reply.
+    pub(crate) fn read_found_stale(&mut self, id: IndexId) {
+        let Some(ord) = self.find(id) else { return };
+        self.entries[ord].counters.stale_reads += 1;
+        self.stop(ord, StopCause::Loss);
+    }
+
+    /// A read's alias walk of `id` passed `limit` (ADR-0215 D5): counted on
+    /// the entry; nothing closes. Whether this read's log line is due: the
+    /// first, or one `QL_ALIAS_LOG_INTERVAL_MS` after the last for the same
+    /// limit.
+    pub(crate) fn read_found_over(&mut self, id: IndexId, limit: AliasLimit, now_ms: u64) -> bool {
+        let Some(ord) = self.find(id) else { return false };
+        let entry = &mut self.entries[ord];
+        let (count, slot) = match limit {
+            AliasLimit::Groups => (&mut entry.counters.alias_over_reads_groups, 0),
+            AliasLimit::Rehashes => (&mut entry.counters.alias_over_reads_rehashes, 1),
+            AliasLimit::Members => (&mut entry.counters.alias_over_reads_members, 2),
+        };
+        *count += 1;
+        let due = entry.alias_logged_ms[slot]
+            .is_none_or(|at| now_ms.saturating_sub(at) >= QL_ALIAS_LOG_INTERVAL_MS);
+        if due {
+            entry.alias_logged_ms[slot] = Some(now_ms);
+        }
+        due
+    }
+
     /// The key type of the entry at `ord`.
     pub(crate) fn key_type_at(&self, ord: usize) -> IndexKeyType {
         self.entries[ord].key_type
@@ -400,6 +478,7 @@ impl AttachTable {
             rebuild: RebuildRequest::None,
             walk_end: 0,
             counters: IdxCounters::default(),
+            alias_logged_ms: [None; 3],
         });
         self.states.recount(OrdinalMove::Install(if kept { Kept::Yes } else { Kept::No }));
     }

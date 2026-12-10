@@ -38,6 +38,12 @@ pub const IDX_ALIAS_REHASH_MAX: usize = 16;
 /// allocates nothing. Crossing (a 9th view member) ⇒ `AliasWalk::Over`.
 pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 
+/// The least time between two log lines for one (index, limit) on a cell
+/// when a read's alias walk passes that limit (ADR-0215 D5): a read inside
+/// the interval writes no line, and its counters still move. Owner: the
+/// index's attach entry's stamp, by the caller's injected clock.
+pub const QL_ALIAS_LOG_INTERVAL_MS: u64 = 60_000;
+
 /// Entries one bracket phase may hold, the holders', the kept and the
 /// building index's summed (ADR-0227 D5, D15). Owner: the bracket's sums.
 /// Crossing: step 4 refuses the write typed, `ERR index limit reached`,

@@ -134,7 +134,7 @@ impl SidecarLoader {
                         // Pair assertion against the writer's count:
                         // the tree began empty and every append landed.
                         debug_assert_eq!(
-                            ks.idx_tree(ns, id).map(|t| t.len()),
+                            ks.tree_of(ns, id).map(|t| t.len()),
                             Some(loaded),
                             "a loaded stream's cardinality equals its tree's"
                         );
