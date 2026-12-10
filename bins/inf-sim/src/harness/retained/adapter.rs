@@ -383,13 +383,9 @@ fn walk(
     // beside one is that document's shell.
     let bodies: BTreeSet<u64> = batch
         .iter()
-        .filter_map(|effect| match effect {
-            RetainedEffect::Retired { version, key_hash, .. }
-                if version.arena == ArenaKind::Doc =>
-            {
-                Some(*key_hash)
-            }
-            _ => None,
+        .filter_map(|effect| {
+            let RetainedEffect::Retired { version, key_hash, .. } = effect else { return None };
+            (version.arena == ArenaKind::Doc).then_some(*key_hash)
         })
         .collect();
     let mut open: Option<Open> = None;

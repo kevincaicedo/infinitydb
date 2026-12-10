@@ -568,7 +568,9 @@ impl Run {
         sorted.dedup();
         assert_eq!(sorted.len(), keys.len(), "no command names a key twice");
         let plane = &self.cells[self.owner].plane;
-        let whole = argv.len() == 4 && argv[0] == b"JSON.SET" && argv[2] == b"$";
+        // An overwrite at the root path, `<command> key $ value`: the
+        // scenario's whole `JSON.SET`, the one command of that shape it sends.
+        let whole = op == W && argv.len() == 4 && argv[2] == b"$";
         for key in keys {
             // Every store of the cell hashes with the one hasher its config
             // names, so database 0's hash is the key's in any database.
@@ -580,9 +582,12 @@ impl Run {
                 Some(Cause::Delete) => port.kept.remove(&hash),
                 Some(Cause::Expiry | Cause::Eviction) | None => false,
             };
+            // A whole set is the document a held read answers; an edit or a
+            // delete leaves none known. A deadline's re-copy, an overwrite in
+            // the ledger, keeps the value.
             if whole {
                 self.documents.insert(key.to_vec(), argv[3].to_vec());
-            } else if op.is_some() && !matches!(argv[0], b"EXPIRE" | b"PEXPIRE") {
+            } else if matches!(op, Some(Cause::Edit | Cause::Delete)) {
                 self.documents.remove(*key);
             }
         }
