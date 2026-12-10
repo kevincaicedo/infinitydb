@@ -17,8 +17,8 @@
 //! and the reader's cap rule frees Queued, then stalled versions.
 
 use super::{
-    Body, CellHolds, CellLend, Entry, EntryId, EntryState, Own, OwnerId, OwnerMark, StaleOrder,
-    StreamKind, StreamOwner, VersionKey, entry, table_mut,
+    Body, CellHolds, CellLend, Entry, EntryId, EntryState, LiveBody, Own, OwnerId, OwnerMark,
+    StaleOrder, StreamKind, StreamOwner, entry, table_mut,
 };
 use crate::limits::REPLY_HOLD_REFERENCES_MAX;
 use crate::store::ArenaKind;
@@ -34,9 +34,10 @@ pub struct OpenAsk<'k> {
     /// A [`StreamKind::Snapshot`] takes its one hold from the reserve
     /// outside L, so the reference clause never refuses it.
     pub kind: StreamKind,
-    /// The live versions its capture takes, one a naming of a key: n, at
-    /// most 1,024, each from [`crate::StoreMut::live_body`] in this Prepared.
-    pub versions: &'k [VersionKey],
+    /// The live bodies its capture takes, one a naming of a key: n, at
+    /// most 1,024, each from [`crate::StoreMut::live_body`] in this
+    /// Prepared, so a hold names the body's version and no other.
+    pub versions: &'k [LiveBody],
     /// The bytes the read will own (a cold value, a copy), zero for none.
     pub own_bytes: u64,
 }
@@ -290,8 +291,8 @@ impl CellLend<'_> {
                 instance: own.key.instance.get(),
             }
         );
-        for version in ask.versions {
-            self.holds.capture(&owner, *version, snapshot);
+        for body in ask.versions {
+            self.holds.capture(&owner, body.version(), snapshot);
         }
         if ask.own_bytes > 0 {
             self.charge_own(own, &owner, ask.own_bytes);
@@ -462,8 +463,8 @@ mod tests {
         REPLY_RETAINED_CHARGE_BYTES_MIN as MIN,
     };
     use crate::store::{
-        CellHolds, Lent, Pulled, SetOptions, StoreConfig, StreamKind, StreamLimits, StreamOwner,
-        VersionKey,
+        CellHolds, Lent, LiveBody, Pulled, SetOptions, StoreConfig, StreamKind, StreamLimits,
+        StreamOwner, VersionKey,
     };
     use crate::{Keyspace, KeyspaceSeed};
 
@@ -499,16 +500,16 @@ mod tests {
         keys
     }
 
-    fn versions(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<VersionKey> {
+    fn versions(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<LiveBody> {
         let mut store = ks.lend(DB).expect("db 0");
-        keys.iter().map(|key| store.live_body(key, NOW).expect("stored").version()).collect()
+        keys.iter().map(|key| store.live_body(key, NOW).expect("stored")).collect()
     }
 
     /// An open of `kind` capturing `versions`, with the streams a cap ended.
     fn open_ask(
         ks: &mut Keyspace,
         kind: StreamKind,
-        versions: &[VersionKey],
+        versions: &[LiveBody],
         own_bytes: u64,
     ) -> (Result<StreamOwner, Refused>, Vec<Ended>) {
         let ask = OpenAsk { kind, versions, own_bytes };
@@ -674,12 +675,16 @@ mod tests {
         let owner = opened.expect("room");
         holds(&mut ks).stream_asked(&owner);
         assert_eq!(
-            holds(&mut ks).asked_of(twice[0]),
+            holds(&mut ks).asked_of(twice[0].version()),
             Some(2),
             "a key named twice is counted twice"
         );
         assert_eq!(ks.pull(DB, &owner), Pulled::Sources);
-        assert_eq!(holds(&mut ks).asked_of(twice[0]), Some(0), "the serve takes both off");
+        assert_eq!(
+            holds(&mut ks).asked_of(twice[0].version()),
+            Some(0),
+            "the serve takes both off"
+        );
     }
 
     /// A write row's snapshot takes its hold from the reserve outside L: at

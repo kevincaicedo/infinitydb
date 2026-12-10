@@ -322,7 +322,7 @@ impl StreamMark {
         } else {
             StreamSource::heap_bytes(&emit, &options)
         };
-        let versions = [body.version()];
+        let versions = [body];
         let ask = OpenAsk { kind: StreamKind::Read, versions: &versions, own_bytes };
         let source = StreamSource {
             request_token: self.request_token.get(),

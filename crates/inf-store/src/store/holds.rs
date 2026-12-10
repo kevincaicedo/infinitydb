@@ -3447,7 +3447,7 @@ mod tests {
         assert!(matches!(payload, DocPayload::Blob { .. }), "a tape");
         let body = store.live_body(b"tape", NOW).expect("stored");
         assert_eq!(body.version().arena, ArenaKind::Doc, "the hold names the blob");
-        let ask = OpenAsk { kind: StreamKind::Read, versions: &[body.version()], own_bytes: 0 };
+        let ask = OpenAsk { kind: StreamKind::Read, versions: &[body], own_bytes: 0 };
         let reader = store.open_stream(&ask, &mut |_| {}).expect("an open with room");
 
         assert!(store.del(b"tape", NOW), "deleted under the read");
