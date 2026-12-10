@@ -219,6 +219,12 @@ impl Arena {
 > calls it at a sync's completion and at the head of each LOG step, at
 > most `ACK_WAKES_PER_TURN` (1,024) between two LOG steps of a cell.
 
+> **Accepted 2026-12-09, implementation open — ADR-0233:** ADR-0177 is superseded whole by
+> ADR-0233, which restates its D1 to D8 with both amendments; the two ADR-0177 notes above
+> read ADR-0233's decisions of the same numbers. ADR-0233 adds one task class, `idx-rebuild`:
+> a cell's own index rebuild program, one slot a cell with one fabric gate unit, made by
+> MAINTAIN under a permit and ending with its program. No line of the sketch below moves.
+
 > **Accepted 2026-10-19, built — ADR-0003 A1:** a standard
 > `Waker` is thread-safe. Its data names a `Sync` wake bridge whose only
 > atomics are its foreign lane's; on its own cell's thread a waker
