@@ -1854,17 +1854,19 @@ impl CellLend<'_> {
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
 
-    /// An in-place rewrite through `unheld` committed, its body now
-    /// `bytes()` long: the act's one `Edited` (I35), whatever lane wrote.
-    /// `bytes` is read only when the log is armed.
+    /// An in-place rewrite through `unheld` of `key`'s record or body
+    /// committed, its body now `bytes()` long: the act's one `Edited` (I35),
+    /// whatever lane wrote. The key is a parameter so no lane logs an edit
+    /// the port cannot pair with its document's other version. `bytes` is
+    /// read only when the log is armed.
     #[cfg_attr(
         not(feature = "test-support"),
-        expect(unused_variables, reason = "the bytes are the log's alone")
+        expect(unused_variables, reason = "the key and the bytes are the log's alone")
     )]
-    pub(crate) fn edited(&mut self, unheld: &Unheld, bytes: impl FnOnce() -> u64) {
+    pub(crate) fn edited(&mut self, unheld: &Unheld, key: LogKey, bytes: impl FnOnce() -> u64) {
         retained!(
             self.holds,
-            RetainedEffect::Edited { version: unheld.key.into(), bytes: bytes() }
+            RetainedEffect::Edited { version: unheld.key.into(), bytes: bytes(), key_hash: key.0 }
         );
         unheld.restored();
     }
@@ -2377,15 +2379,15 @@ impl<'a> StoreMut<'a> {
         Some(OpenBody { body, log_key: self.log_key(key) })
     }
 
-    /// The key the open's `Captured` books its version to (ADR-0229 A2),
-    /// hashed only when the log is armed.
+    /// The key an open's `Captured` or an in-place rewrite's `Edited` books
+    /// its version to (ADR-0229 A2), hashed only when the log is armed.
     #[cfg(feature = "test-support")]
-    fn log_key(&mut self, key: &[u8]) -> LogKey {
+    pub(crate) fn log_key(&mut self, key: &[u8]) -> LogKey {
         LogKey(if self.lend.retained_log().armed() { self.hash_key(key) } else { 0 })
     }
 
     #[cfg(not(feature = "test-support"))]
-    fn log_key(&mut self, _: &[u8]) -> LogKey {
+    pub(crate) fn log_key(&mut self, _: &[u8]) -> LogKey {
         LogKey
     }
 
@@ -3595,5 +3597,47 @@ mod tests {
         store.lend.holds.end_stream(reader);
         assert_eq!(ks.release_retained_turn().versions_freed, 1, "the body, freed once");
         assert_eq!(ks.db_mut(0).cell().holds().retained_charge_bytes(), 0);
+    }
+
+    /// Write access through an `Unheld` for `k`'s record: the proof, owing
+    /// its `Edited` once the bytes are written.
+    #[cfg(feature = "test-support")]
+    fn write_through_unheld(ks: &mut Keyspace) -> super::Unheld {
+        use crate::store::SetOptions;
+
+        let mut store = ks.db_mut(0);
+        store.set(b"k", b"value", SetOptions::default(), Nanos(1)).expect("set");
+        let (addr, len) = store.resolve(b"k", Nanos(1)).expect("stored");
+        let Answer::Unheld(unheld) = store.answer_record(addr) else { panic!("no hold") };
+        store.store.arena.bytes_mut(&unheld, len)[len - 1] = b'w';
+        unheld
+    }
+
+    fn keyspace() -> Keyspace {
+        Keyspace::new(StoreConfig::default(), &CapCensus::new(CellId(0)).0)
+    }
+
+    /// I35's guard: a proof dropped owing the `Edited` of a write through it
+    /// stops a test build, so an in-place lane that skips its edit is red in
+    /// every test that runs it. Green only while the guard stands.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[should_panic(expected = "logged no Edited")]
+    fn a_write_through_an_unheld_dropped_without_its_edit_stops() {
+        let mut ks = keyspace();
+        let unheld = write_through_unheld(&mut ks);
+        drop(unheld);
+    }
+
+    /// The control: the same write, its `Edited` committed, drops clean.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_write_through_an_unheld_with_its_edit_drops_clean() {
+        let mut ks = keyspace();
+        let unheld = write_through_unheld(&mut ks);
+        let mut store = ks.db_mut(0);
+        let key = store.log_key(b"k");
+        store.lend.edited(&unheld, key, || 5);
+        drop(unheld);
     }
 }

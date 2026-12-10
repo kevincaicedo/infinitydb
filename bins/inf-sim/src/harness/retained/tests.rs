@@ -272,3 +272,92 @@ fn a_freed_version_leaves_the_books_once_no_stream_names_it() {
     assert!(port.violations.is_empty(), "{:?}", port.violations);
     assert_eq!(port.books(), 0, "three versions freed, none left in the books");
 }
+
+fn edited(version: EffectKey, key_hash: u64) -> RetainedEffect {
+    RetainedEffect::Edited { version, bytes: 10, key_hash }
+}
+
+/// A document's record rewritten in place beside its body's retirement or
+/// rewrite is its shell too (a tape overwritten to an inline value; a tape
+/// rewritten in place, record and blob): judged as a version, it engages
+/// no `[unheld,edit]`. A record edited alone is an
+/// inline document's body, and engages it. Red when the rule takes only a
+/// `Retired` shell.
+#[test]
+fn a_documents_shell_rewritten_beside_its_body_engages_no_edit_pair() {
+    let mut port = Port::default();
+    port.ledger.insert(7, Some(Cause::Overwrite));
+    let mut batch = vec![edited(at(100), 7)];
+    batch.extend(retired(body(200), RetiredCause::Step, 7));
+    port.on_retained(CellId(0), RetainedStep::Command, &batch, &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.engaged().get("[unheld,edit]"), None, "{:?}", port.engaged());
+    assert_eq!(port.engaged().get("[unheld,overwrite]"), Some(&1), "{:?}", port.engaged());
+    // Both rewritten in place: the body's edit alone engages the pair.
+    let both = [edited(at(300), 8), edited(body(400), 8)];
+    port.on_retained(CellId(0), RetainedStep::Command, &both, &holding(0, 0));
+    assert_eq!(port.engaged().get("[unheld,edit]"), Some(&1), "{:?}", port.engaged());
+    // An inline document's record is its body: no shell.
+    port.on_retained(CellId(0), RetainedStep::Command, &[edited(at(500), 9)], &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.engaged().get("[unheld,edit]"), Some(&2), "{:?}", port.engaged());
+}
+
+/// A stream's books leave at the end of the batch that holds its `Ended`:
+/// a consumed stream's and a cancelled one's at once, a released one's keys
+/// kept until its reply's check takes them; an effect naming its owner
+/// after that is red. Red when a stream's books outlive it.
+#[test]
+fn a_streams_books_leave_with_its_end() {
+    let mut port = Port::default();
+    let cell = CellId(0);
+    port.on_retained(
+        cell,
+        RetainedStep::Command,
+        &[opened(1), captured(1, 100, 7)],
+        &holding(1, 0),
+    );
+    port.on_retained(cell, RetainedStep::Ask, &[asked(1)], &holding(1, 0));
+    let pulled = [RetainedEffect::Pulled { owner: owner(1) }];
+    port.on_retained(cell, RetainedStep::Pull, &pulled, &holding(1, 0));
+    let end = |slot: u32, addr: u64| {
+        [
+            RetainedEffect::Ended { owner: owner(slot), capped: None },
+            RetainedEffect::Returned { owner: owner(slot), version: at(addr) },
+        ]
+    };
+    port.on_retained(cell, RetainedStep::Last, &end(1, 100), &holding(0, 0));
+    assert_eq!(port.streams_booked(), 0, "a consumed stream leaves the books");
+    // Cancelled: its books leave in the cancel's batch.
+    port.on_retained(
+        cell,
+        RetainedStep::Command,
+        &[opened(2), captured(2, 200, 8)],
+        &holding(1, 0),
+    );
+    port.on_retained(cell, RetainedStep::Cancel, &end(2, 200), &holding(0, 0));
+    assert_eq!(port.streams_booked(), 0, "a cancelled stream leaves the books");
+    // Released: its store dropped under it, its next serve ends it with no
+    // pull; its key waits for its reply's check, which takes it once.
+    port.on_retained(
+        cell,
+        RetainedStep::Command,
+        &[opened(3), captured(3, 300, 9)],
+        &holding(1, 0),
+    );
+    let flush = [RetainedEffect::StoreDropped { store: Lent::Db(0), instance: 1 }];
+    port.on_retained(cell, RetainedStep::Command, &flush, &holding(1, 0));
+    port.on_retained(cell, RetainedStep::Pull, &end(3, 300), &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.streams_booked(), 1, "the released read's key, its reply not judged");
+    assert!(port.take_released(9), "the released read's key");
+    assert!(!port.take_released(9), "taken once");
+    assert_eq!(port.streams_booked(), 0, "nothing left booked");
+    // An effect naming an owner past its end names no stream: red.
+    port.on_retained(cell, RetainedStep::Ask, &[asked(1)], &holding(0, 0));
+    assert!(
+        port.violations.iter().any(|(_, v)| v.contains("which has no stream")),
+        "{:?}",
+        port.violations
+    );
+}

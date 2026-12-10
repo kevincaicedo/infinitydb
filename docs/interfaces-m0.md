@@ -738,6 +738,17 @@ pub enum Op<'a> {
                  action: StreamAction },            // Next | Cancel
     StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
                    result: StreamResult<'a> },      // Chunk | Cancelled | Stale | Released(cause)
+    /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
+    /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
+    IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
+}
+pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
+    ValidateCreate { id: u32, generation: u64, ns: u32, key_type: u8,
+                     name: &'a [u8], program: &'a [u8] },          // 1
+    Apply { id: u32, generation: u64, epoch: u64 },                 // 2
+    Release, List,                                                  // 3, 4
+    ValidateDrop { id: u32, generation: u64 },                      // 5
+    ValidateRebuild { id: u32, old: u64, new: u64 },                // 6
 }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
                        Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
