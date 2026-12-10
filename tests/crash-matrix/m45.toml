@@ -51,6 +51,11 @@
 #                              noted; a `SET` and a `DEL` park it
 #                              `Shortage`, an `EXPIRE` leaves it to
 #                              converge to a fresh tree, the holder exact
+#   freeze-fail-cuts-frame-back — a tree-form record's freeze into a query
+#                              leg's frame fails after its bytes are
+#                              written: the store's error answered, the
+#                              frame cut back to its bytes before the
+#                              call, nothing of the record kept
 
 # No memfs-tier rows here, so the runner executes none; the key is
 # required by the schema.
@@ -157,3 +162,11 @@ point = "idx_admit_build_refuse"
 tier = "node"
 test = "inf-store::index_maint_meter::a_refused_build_share_is_noted_at_every_admit"
 expect = "admit-build-shortage-noted"
+
+# A query leg's freeze of a tree-form record fails part-way, its bytes written:
+# the leg's frame keeps only what it held before the record.
+[[row]]
+point = "idx_leg_freeze_fail"
+tier = "node"
+test = "inf-store::index_read::a_freeze_that_fails_into_a_frame_cuts_the_frame_back"
+expect = "freeze-fail-cuts-frame-back"

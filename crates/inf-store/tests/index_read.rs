@@ -14,6 +14,9 @@
 
 #![cfg(feature = "doc")]
 
+#[path = "../../../tests/crash-matrix/receipt.rs"]
+mod receipt;
+
 use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
@@ -244,4 +247,5 @@ fn a_freeze_that_fails_into_a_frame_cuts_the_frame_back() {
     let (failed, frame) = write(true);
     assert!(failed.is_err(), "the freeze failed");
     assert_eq!(frame, b"earlier", "the frame is cut back to its bytes before the call");
+    receipt::verified("idx_leg_freeze_fail", "freeze-fail-cuts-frame-back");
 }
