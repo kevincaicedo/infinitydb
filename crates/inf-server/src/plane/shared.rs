@@ -312,7 +312,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         now: Nanos,
     ) -> bool {
         // The command's batch, its Prepared's cap ends among it, leaves at
-        // its first event (REPLY-BYTES-oracle §1.3, row 1).
+        // its first event.
         let observer = &self.observer;
         let step = RetainedStep::Command;
         for stream in self.producer.take_capped() {

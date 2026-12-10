@@ -38,8 +38,8 @@ pub trait PlaneObserver {
     fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>);
 
     /// One engine step's batch of the cell's retained account and the
-    /// account read at its drain (ADR-0229 A2 rule 1; REPLY-BYTES-oracle
-    /// §1.3). Under `test-support` alone; empty unless an observer reads it.
+    /// account read at its drain (ADR-0229 A2 rule 1). Under
+    /// `test-support` alone; empty unless an observer reads it.
     #[cfg(feature = "test-support")]
     fn on_retained(
         &mut self,
@@ -52,7 +52,7 @@ pub trait PlaneObserver {
 }
 
 /// The engine step a drained batch of the retained account belongs to,
-/// as REPLY-BYTES-oracle §1.3's table lists it (ADR-0229 A2 rule 2). It
+/// as its variants list them (ADR-0229 A2 rule 2). It
 /// exists in every build, since each call site names it; a shipped build
 /// ignores it (rule 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub enum RetainedStep {
 }
 
 /// The plane's observer, reached through the drain alone (ADR-0229 A2
-/// rule 3; REPLY-BYTES-oracle I36): each method drains the cell's effect
+/// rule 3): each method drains the cell's effect
 /// log before the event it forwards. It has no `Deref`, `DerefMut` or
 /// `&mut O` accessor and implements no `PlaneObserver`, so an event that
 /// skips the drain does not compile. Without `test-support` its

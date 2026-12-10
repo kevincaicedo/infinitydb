@@ -280,7 +280,7 @@ impl CellLend<'_> {
             let n = CellHolds::references_asked(ask);
             self.end_reference_owners(n, Some(owner.id()), ended);
         }
-        // `admit` precedes the open's own `alloc` and its links (§1.2).
+        // `admit` precedes the open's own `alloc` and its links.
         retained!(
             self.holds,
             RetainedEffect::Opened {

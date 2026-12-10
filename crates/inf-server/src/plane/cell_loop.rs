@@ -1139,7 +1139,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 &mut deaths,
             );
             self.expiry_lag = stats.lag_ms;
-            // The slice's batch: writer sub-steps (REPLY-BYTES-oracle §1.3).
+            // The slice's batch: writer sub-steps.
             drain_step(&self.shared, RetainedStep::ExpirySlice, cx.now, false);
             // Fires (each one bounded group walk, whatever it reaped — the
             // unit `max_fires` budgets) and sweep reaps are foreground-
@@ -1258,7 +1258,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             });
             self.push_close(cx, key, close.flatten());
         }
-        // What no step drained, counted unattributed (§1.3, last row).
+        // What no step drained, counted unattributed.
         drain_step(&self.shared, RetainedStep::Iteration, cx.now, false);
     }
 
@@ -1836,7 +1836,7 @@ fn record_cold_receipt(
 }
 
 /// A drain with no event: a MAINTAIN slice's, a turn's, the iteration's
-/// (REPLY-BYTES-oracle §1.3); nothing without `test-support`.
+/// (ADR-0229 A2 rule 4); nothing without `test-support`.
 #[inline]
 fn drain_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,

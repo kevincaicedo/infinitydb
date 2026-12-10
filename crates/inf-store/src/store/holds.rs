@@ -625,10 +625,10 @@ pub struct CellHolds {
     /// The last retiring step's work (FM2's counter).
     last_retirement: StepWork,
     /// The effect log and its cause register, the harness's to arm
-    /// (REPLY-BYTES-oracle §1.1): absent from a shipped build (I38).
+    /// (ADR-0229 A2): absent from a shipped build.
     #[cfg(feature = "test-support")]
     effects: effects::EffectLog,
-    /// A MAINTAIN turn's count, the test's setter's (§1.6, OQ-4).
+    /// A MAINTAIN turn's count, the test's setter's.
     #[cfg(feature = "test-support")]
     releases_per_turn: u64,
 }
@@ -784,7 +784,7 @@ impl CellHolds {
     pub fn end_stream(&mut self, owner: StreamOwner) {
         let at = owner.id();
         // The model's `_end`: its end first, then its returns, then its own
-        // free (REPLY-BYTES-oracle §1.2, RV-RBO-02).
+        // free.
         #[cfg(feature = "test-support")]
         let capped = self.effects.capped.take();
         retained!(self, RetainedEffect::Ended { owner: EffectOwner::of(at), capped });
@@ -1180,7 +1180,7 @@ impl CellHolds {
 }
 
 /// A MAINTAIN turn's count without the feature: the const, so the shipped
-/// loop reads what it read before (REPLY-BYTES-oracle §1.6, RV-RBO-11).
+/// loop reads what it read before.
 #[cfg(not(feature = "test-support"))]
 impl CellHolds {
     #[inline]
@@ -1189,8 +1189,8 @@ impl CellHolds {
     }
 }
 
-/// The harness's half of the retained account (REPLY-BYTES-oracle §1.1,
-/// §1.6): the log armed, drained and read, and the test's cap and turn.
+/// The harness's half of the retained account (ADR-0229 A2): the log
+/// armed, drained and read, and the test's cap and turn.
 #[cfg(feature = "test-support")]
 impl CellHolds {
     fn releases_per_turn(&self) -> u64 {
@@ -1198,7 +1198,7 @@ impl CellHolds {
     }
 
     /// The `Returned` of each hold record `owner`'s list walks, before the
-    /// table returns them (§1.2: the table cannot reach the log).
+    /// table returns them: the table cannot reach the log.
     fn push_returns(&mut self, owner: &StreamOwner) {
         if !self.effects.armed() {
             return;
@@ -1216,7 +1216,7 @@ impl CellHolds {
         }
     }
 
-    /// Arms the log at `bound` effects a step (OQ-5: the scenario's alone).
+    /// Arms the log at `bound` effects a step, in the scenario that reads it.
     pub fn arm_retained(&mut self, bound: usize) {
         // R, the cap over the least charge, and the one a step retires.
         let r = self.retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1;
@@ -1224,7 +1224,7 @@ impl CellHolds {
         self.effects.arm(bound, queue);
     }
 
-    /// The drain (§1.3): the step's batch and the read, handed to `seen`
+    /// The drain: the step's batch and the read, handed to `seen`
     /// when the batch holds an effect or `always`; then the log is empty.
     /// `counts` is the keyspace's fold, `(evicted, expired)`.
     pub fn drain_retained(
@@ -1290,7 +1290,7 @@ impl CellHolds {
         self.retained_charge_bytes == 0 && self.retained_versions() == (0, 0)
     }
 
-    /// The test's cap (§1.6, I40): only on an empty account, at least the
+    /// The test's cap: only on an empty account, at least the
     /// least charge. The table stays as built.
     pub fn set_retained_cap_for_sim(&mut self, bytes: u64) {
         assert!(self.retained_empty(), "the retained cap moves on an empty account alone");
@@ -1298,7 +1298,7 @@ impl CellHolds {
         self.retained_cap_bytes = bytes;
     }
 
-    /// The test's turn count (§1.6, OQ-4): 1 to the const, on an empty
+    /// The test's turn count: 1 to the const, on an empty
     /// account.
     pub fn set_reply_turn_for_sim(&mut self, versions: u64) {
         assert!(self.retained_empty(), "the turn's count moves on an empty account alone");

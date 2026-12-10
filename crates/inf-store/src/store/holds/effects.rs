@@ -1,7 +1,7 @@
-//! The retained account's effect log (REPLY-BYTES-oracle §1.1, §1.2): what
+//! The retained account's effect log: what
 //! the cell's hold table did, one act an effect, in the model's effect
 //! order, armed by the harness alone and drained by the plane at each
-//! step's end. It exists under `test-support` only (I38): without the
+//! step's end. It exists under `test-support` only: without the
 //! feature `retained!` expands to nothing, and `retained_cause!` and
 //! `retained_key!` to their death alone, so no effect is built, no branch
 //! compiled and no type of the log named.
@@ -13,7 +13,7 @@ pub use imp::{
 
 /// Pushes one effect into `$holds`'s log (a `CellHolds` or a `CellLend`)
 /// when the harness armed it: one load and one branch unarmed, the effect
-/// built only when armed (§1.1).
+/// built only when armed.
 #[cfg(feature = "test-support")]
 macro_rules! retained {
     (lend $lend:expr, $effect:expr) => {
@@ -36,7 +36,7 @@ macro_rules! retained {
 }
 pub(crate) use retained;
 
-/// The cause register's guard (§1.3 (1)): `$death`, a death that moves an
+/// The cause register's guard: `$death`, a death that moves an
 /// expired- or evicted-key counter, retires under `$cause`, and the
 /// register reads `Step` again after it.
 #[cfg(feature = "test-support")]
@@ -57,7 +57,7 @@ macro_rules! retained_cause {
 pub(crate) use retained_cause;
 
 /// The death entry's key hash for the `Retired` its retirement pushes
-/// (§1.3 (1), RV-RBO-06): set at each choke point a retirement passes,
+/// (ADR-0229 A2): set at each choke point a retirement passes,
 /// where the hash is in hand. Evaluated only when the log is armed.
 #[cfg(feature = "test-support")]
 macro_rules! retained_key {
@@ -80,7 +80,7 @@ mod imp {
     use crate::store::{ArenaKind, EndCause, Refused, StreamKind};
 
     /// A version's identity as the log reports it: a [`VersionKey`]'s parts,
-    /// plain, so the port keys its books by them (§1.4).
+    /// plain, so the port keys its books by them.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct EffectKey {
         pub store: Lent,
@@ -101,7 +101,7 @@ mod imp {
     }
 
     /// An owner record's handle: its slot and generation. It names a stream
-    /// from its `Opened` to the batch that holds its `Ended` (§1.4).
+    /// from its `Opened` to the batch that holds its `Ended`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct EffectOwner {
         pub slot: u32,
@@ -114,7 +114,7 @@ mod imp {
         }
     }
 
-    /// A `Retired`'s cause, the register's (§1.3 (1)).
+    /// A `Retired`'s cause, the register's.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RetiredCause {
         Step,
@@ -129,7 +129,7 @@ mod imp {
         Own(EffectOwner),
     }
 
-    /// One act of the retained account, one model kind each (§1.2's table).
+    /// One act of the retained account, one kind of the model's each.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RetainedEffect {
         /// `unlink`: a version leaves its key; `bytes` as its free releases
@@ -162,8 +162,8 @@ mod imp {
         Pulled { owner: EffectOwner },
     }
 
-    /// The cell's retained account read at a drain (§1.6). S0 fills two of
-    /// the model's five counts; kept, result and reserve read `None` (§1.5).
+    /// The cell's retained account read at a drain. S0 fills two of
+    /// the model's five counts; kept, result and reserve read `None`.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct RetainedRead {
         pub charge_bytes: u64,
@@ -192,7 +192,7 @@ mod imp {
     }
 
     /// The log: reserved once to the bound the harness arms it with, never
-    /// grown; full is a stop (I37). It carries the cause register.
+    /// grown; full is a stop. It carries the cause register.
     #[derive(Debug)]
     pub struct EffectLog {
         armed: bool,
@@ -235,7 +235,7 @@ mod imp {
             self.armed
         }
 
-        /// One effect in: a full log stops the cell, never drops (I37).
+        /// One effect in: a full log stops the cell, never drops.
         pub(crate) fn push(&mut self, effect: RetainedEffect) {
             assert!(
                 self.effects.len() < self.bound,

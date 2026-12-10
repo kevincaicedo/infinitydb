@@ -2409,7 +2409,7 @@ fn lent_of(ns: NsId) -> Lent {
     if ns.0 < FIRST_NAMED_NS_ID { Lent::Db(ns.0 as usize) } else { Lent::Named(ns) }
 }
 
-/// The retained account's harness forwarders (REPLY-BYTES-oracle §1.6):
+/// The retained account's harness forwarders:
 /// the cell's hold table with the keyspace's fold of its death counters.
 #[cfg(feature = "test-support")]
 impl Keyspace {
