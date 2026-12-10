@@ -2314,7 +2314,7 @@ ordered_rows=(
   "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
   # ADR-0229 A2, in m45-reply-retained (the port fed by the armed effect log): step_arm's
   # drain removed, its Asked lands in the serve's or a command's batch, the step-kind table.
-  "inf_canary_reply_ask_merged m45-reply-retained retained.counters"
+  "inf_canary_reply_ask_merged m45-reply-retained carries.Asked"
   # The retained cap's order is the cell's, over every store (ADR-0229 D9; ADR-0224 D1).
   # Planted, a victim in another store is left for that store's next step, and the step ends
   # with the account over its cap.
@@ -2355,7 +2355,7 @@ ordered_rows=(
   "inf_canary_reply_early_bulk_header crate-test inf-server lib a_stream_lost_before_its_first_byte_answers_one_whole_tryagain one whole refusal"
   # ADR-0229 A2: the held payload's Retired left out of the effect log; in m45-reply-retained
   # the store's charge reads above the port's books.
-  "inf_canary_reply_effect_log_drops m45-reply-retained retained.counters"
+  "inf_canary_reply_effect_log_drops m45-reply-retained counts"
   # A stream's open asks own bytes for what its emitter keeps, the least charge for a nested
   # document, before any step (ADR-0229 D9, I23). Planted, the open asks nothing for the
   # emitter, so the stream of a document two containers deep is charged nothing.
@@ -2392,6 +2392,10 @@ ordered_rows=(
   # An open refused at the count cap spends no identity (I34). Planted, the counter rises before
   # the capacity test.
   "inf_canary_reply_ident_refused_spends crate-test inf-server lib an_open_refused_at_the_count_cap_moves_no_counter spends no identity"
+  # A held read's hold names its value's body, the version its stream reads (ADR-0229 D9).
+  # Planted, it names a document's record, the body is freed inline under the read and taken
+  # by the next document: in m45-reply-retained the reader's reply is not the document it read.
+  "inf_canary_reply_live_body_shell m45-reply-retained reply.held_read"
   # A stream's receiver is reserved to one chunk before its first Next, so no chunk's arrival
   # allocates (ADR-0229 D4, D8). Planted, the open reserves nothing and the first chunk grows it.
   "inf_canary_reply_next_before_reservation crate-test inf-server lib the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return the receiver is counted from the open"
@@ -2449,11 +2453,12 @@ ordered_rows=(
   # charge (ADR-0229 D9). Planted, the source's bytes go uncharged, and a value over the least
   # charge is charged the least charge alone.
   "inf_canary_reply_source_uncharged crate-test inf-store lib a_held_version_is_charged_at_its_retirement_what_its_free_releases charged what its free releases"
-  # In m45-reply-retained: K39's held 256 KiB documents charged the least charge.
-  "inf_canary_reply_source_uncharged m45-reply-retained retained.counters"
+  # In m45-reply-retained: K39's held 256 KiB documents charged the least charge; the cell's
+  # counts read below the port's.
+  "inf_canary_reply_source_uncharged m45-reply-retained counts"
   # ADR-0229 A2: a serve's drains skipped; its Pulled lands in another step's batch, red on
   # the step-kind table in m45-reply-retained.
-  "inf_canary_reply_step_merged m45-reply-retained retained.counters"
+  "inf_canary_reply_step_merged m45-reply-retained carries.Pulled"
   # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
   # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
   # node reads the same plant by hand (no row kind runs it against a planted node).
@@ -2537,6 +2542,10 @@ ordered_rows=(
   # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
   # unattributed batch in m45-reply-retained.
   "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
+  # A vacuity plant: m45-reply-retained's unheld expiring and evicted documents skipped; a
+  # document's record retired beside its body is out of the pairs, so the unheld pairs read
+  # VACUOUS on the first of them.
+  "inf_canary_reply_unheld_docs_skipped m45-reply-retained unengaged-unheld-expiry"
   # A victim's named store is found by its id (ADR-0229 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"

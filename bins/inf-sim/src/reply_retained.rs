@@ -3,7 +3,10 @@
 //! cell's effect log armed at its build; each drained batch goes through the
 //! port (`harness::retained`), whose violations are the run's.
 //!
-//! The seed draws the owner cell; the other is the consumer. On the owner
+//! The seed draws the owner cell, the other the consumer, and each
+//! scheduler step's cell order; a driver's predicate is read after each
+//! cell's iteration, so a cell is held from the iteration after the one
+//! that made it true, in either order. On the owner
 //! the cap is lowered to 1 MiB and the turn's count to 4 before the first
 //! command. Its own driver, one command at a time, settled, none naming a
 //! key twice (asserted), records each command's op by key hash, the port's
@@ -17,7 +20,9 @@
 //!    consumer is held from the step its six opens are begun until one
 //!    `DEL` of the six ends on the owner. B's bound: the owner's high water
 //!    at most the cap and the largest charge the step retired; liveness, the
-//!    `DEL`'s step frees at least twice (`VACUOUS`).
+//!    `DEL`'s step frees at least twice (`VACUOUS`). Six documents of the
+//!    same size are then written under the hold: a body freed under a live
+//!    read would be taken again.
 //! 2. **Floor.** Under a 256 KiB cap, held documents whose bodies are under
 //!    the least charge, retired to the cap, then a larger one: its step frees
 //!    at its bound, ⌈its charge ÷ the least charge⌉, two or more.
@@ -28,8 +33,9 @@
 //!    the cap: the rule frees a Queued version first, in database 1.
 //! 5. **Flush.** A nested and a flat document's reads held across `FLUSHDB`.
 //! 6. **Expiry.** A held and an unheld document given a 1 ms deadline.
-//! 7. **Writes.** Unheld overwrite, edit and delete; a held overwrite and a
-//!    held edit.
+//! 7. **Writes.** Unheld overwrite, edit, `JSON.NUMINCRBY` and delete; a
+//!    held overwrite, edit and `JSON.NUMINCRBY`, its number past the first
+//!    chunk.
 //! 8. **Turns.** Five held versions Queued in one pass under the turn of 4:
 //!    one turn frees 4. At the boot cap and the const's turn, sixteen whose
 //!    payload passes `MAX_VAL_LEN` by one version: one turn frees fifteen
@@ -37,7 +43,8 @@
 //! 9. **Eviction.** A held and an unheld document with a deadline under
 //!    `volatile-random` and a `maxmemory` of 1 B, both evicted.
 //!
-//! Each phase settles until the owner's account is empty; at the run's end
+//! Each held read's reply is its document whole, or a refusal of a stream
+//! the port saw `Released`. Each phase settles until the owner's account is empty; at the run's end
 //! every cell's port reads its drained check. FB15's liveness, held
 //! retirements, and FB16's, served steps, marked `Next`s and turns that
 //! free, each at least one a seed, else `VACUOUS`; so is each phase's own
@@ -67,7 +74,7 @@ use inf_store::{
 
 use crate::driver::Violations;
 use crate::harness::BINARY_MESH;
-use crate::harness::retained::adapter::Port;
+use crate::harness::retained::adapter::{Cause, Port};
 use crate::harness::retained::oracle::Letter;
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
@@ -142,6 +149,12 @@ const ENGAGEMENT_SET: [&str; 19] = [
 ];
 const PHASE_STEPS_MAX: u64 = 200_000;
 
+/// The ledger's causes as the driver writes them: `EXPIRE` and `PEXPIRE`
+/// re-copy a record, an overwrite of it.
+const W: Option<Cause> = Some(Cause::Overwrite);
+const E: Option<Cause> = Some(Cause::Edit);
+const D: Option<Cause> = Some(Cause::Delete);
+
 type Plane = ServerPlane<Tap, StdSegmentFs>;
 
 /// What the run reached: the liveness counters and K39's readings.
@@ -170,6 +183,10 @@ pub struct Reached {
     pub turns_leaving_queued: u64,
     /// The owner's evicted keys in the eviction phase.
     pub evicted: u64,
+    /// Held reads whose reply was their document whole, or a refusal of a
+    /// stream the port saw `Released`.
+    pub replies_whole: u64,
+    pub replies_refused: u64,
     pub log_high_water: u64,
     pub engaged: BTreeMap<String, i64>,
 }
@@ -324,6 +341,18 @@ struct Client {
     rx: Vec<u8>,
     owed: usize,
     received: usize,
+    /// A held read's reply, judged against the document the scenario set.
+    expect: Option<Expect>,
+}
+
+/// What a held read's reply must be: its key's document, or a refusal once
+/// the port saw its stream `Released`.
+struct Expect {
+    /// The reply's place among the client's replies.
+    reply: usize,
+    key: Vec<u8>,
+    key_hash: u64,
+    json: Vec<u8>,
 }
 
 struct Run {
@@ -339,6 +368,14 @@ struct Run {
     /// The owner's retained cap as its table was built, before the run
     /// lowered it.
     boot_cap: u64,
+    /// The seed's draw of each step's cell order.
+    order: SplitMix64,
+    /// The cells of the step under way not yet run, in its order.
+    pending: Vec<usize>,
+    /// Each cell's iterations run.
+    ran: [u64; CELLS as usize],
+    /// Each key's document as the scenario last set it whole.
+    documents: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 fn cell_id(cell: usize) -> CellId {
@@ -426,6 +463,10 @@ fn boot(seed: u64, tap: &Rc<RefCell<Seen>>) -> Run {
         owner,
         keys: 0,
         boot_cap,
+        order: SplitMix64::new(seed ^ 0x2E7A_0DE5),
+        pending: Vec::new(),
+        ran: [0; CELLS as usize],
+        documents: BTreeMap::new(),
     }
 }
 
@@ -434,54 +475,116 @@ impl Run {
         1 - self.owner
     }
 
-    /// One scheduler step: every cell but `held` runs an iteration, the
-    /// consumer before the owner, then every client reads. So what the owner
-    /// sends in a step reaches the consumer in the next, whichever cell the
-    /// seed made the owner: a stream begun in a step has no `Next` in the
-    /// owner's ring while the consumer is held from the following one.
-    fn step(&mut self, held: Option<usize>) {
-        self.step += 1;
-        for index in [self.other(), self.owner] {
-            if held != Some(index) {
-                let cell = &mut self.cells[index];
-                cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
-            }
+    /// One cell's iteration, the next in its step's order, `held` skipped.
+    /// A step's order is drawn from the seed as it begins; as it ends the
+    /// clock advances and every client reads. A driver's predicate is read
+    /// after each iteration, so a cell is held from the iteration after the
+    /// one that made its predicate true, in either order.
+    fn iterate(&mut self, held: Option<usize>) {
+        if self.pending.is_empty() {
+            self.step += 1;
+            let first = usize::try_from(self.order.next_u64() % u64::from(CELLS)).expect("a cell");
+            self.pending = (0..self.cells.len()).map(|i| (first + i) % self.cells.len()).collect();
         }
+        let index = self.pending.remove(0);
+        if held != Some(index) {
+            let cell = &mut self.cells[index];
+            cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
+            self.ran[index] += 1;
+        }
+        if self.pending.is_empty() {
+            self.end_step();
+        }
+    }
+
+    /// The rest of the step under way, or one whole step.
+    fn step(&mut self, held: Option<usize>) {
+        self.iterate(held);
+        while !self.pending.is_empty() {
+            self.iterate(held);
+        }
+    }
+
+    fn end_step(&mut self) {
         self.clock.advance(Nanos(STEP_NS));
-        for (index, client) in self.clients.iter_mut().enumerate() {
+        for index in 0..self.clients.len() {
+            let client = &mut self.clients[index];
             let bytes = self.cells[client.cell].net.borrow_mut().client_recv(client.fd);
             client.rx.extend_from_slice(&bytes);
-            while let Some(length) = reply_len(&client.rx) {
+            while let Some(length) = reply_len(&self.clients[index].rx) {
+                let client = &self.clients[index];
                 let folded =
                     [self.step, index as u64, length as u64, hash64(&client.rx[..length], 7)];
                 let folded: Vec<u8> = folded.iter().flat_map(|w| w.to_le_bytes()).collect();
                 self.trace = hash64(&folded, self.trace);
+                self.judge_reply(index, length);
+                let client = &mut self.clients[index];
                 client.received += 1;
                 client.rx.drain(..length);
             }
         }
     }
 
+    /// A held read's reply: its key's document, whole, or a refusal of a
+    /// stream the port saw `Released`; anything else is red.
+    fn judge_reply(&mut self, index: usize, length: usize) {
+        let client = &self.clients[index];
+        let Some(expect) = client.expect.as_ref().filter(|e| e.reply == client.received) else {
+            return;
+        };
+        let reply = &client.rx[..length];
+        let mut whole = format!("${}\r\n", expect.json.len()).into_bytes();
+        whole.extend_from_slice(&expect.json);
+        whole.extend_from_slice(b"\r\n");
+        let released = self.tap.borrow().port.released.contains(&expect.key_hash);
+        if reply == whole.as_slice() {
+            self.tap.borrow_mut().reached.replies_whole += 1;
+        } else if reply.first() == Some(&b'-') && released {
+            self.tap.borrow_mut().reached.replies_refused += 1;
+        } else {
+            let key = String::from_utf8_lossy(&expect.key);
+            let head = String::from_utf8_lossy(&reply[..reply.len().min(24)]);
+            self.violations.push(format!(
+                "reply.held_read: client {index}'s JSON.GET of {key} answered {length} B \
+                 ({head:?}…), not the {} B document set (Released seen: {released})",
+                expect.json.len()
+            ));
+        }
+        self.clients[index].expect = None;
+    }
+
     fn connect(&mut self, cell: usize) -> usize {
         let fd = self.cells[cell].net.borrow_mut().connect();
-        self.clients.push(Client { cell, fd, rx: Vec::new(), owed: 0, received: 0 });
+        self.clients.push(Client { cell, fd, rx: Vec::new(), owed: 0, received: 0, expect: None });
         (0..16).for_each(|_| self.step(None));
         self.clients.len() - 1
     }
 
     /// Sends one command, its keys named once each (asserted), each key's
     /// op in the port's ledger.
-    fn send(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: &'static str) {
+    fn send(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: Option<Cause>) {
         let mut sorted = keys.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), keys.len(), "no command names a key twice");
         let plane = &self.cells[self.owner].plane;
+        let whole = argv.len() == 4 && argv[0] == b"JSON.SET" && argv[2] == b"$";
         for key in keys {
             // Every store of the cell hashes with the one hasher its config
             // names, so database 0's hash is the key's in any database.
             let hash = plane.key_hash_for_sim(0, key).expect("database 0 is built");
-            self.tap.borrow_mut().port.ledger.insert(hash, op);
+            let port = &mut self.tap.borrow_mut().port;
+            port.ledger.insert(hash, op);
+            match op {
+                Some(Cause::Overwrite | Cause::Edit) => port.kept.insert(hash),
+                Some(Cause::Delete) => port.kept.remove(&hash),
+                Some(Cause::Expiry | Cause::Eviction) | None => false,
+            };
+            if whole {
+                self.documents.insert(key.to_vec(), argv[3].to_vec());
+            } else if op.is_some() && !matches!(argv[0], b"EXPIRE" | b"PEXPIRE") {
+                self.documents.remove(*key);
+            }
         }
         let Client { cell, fd, owed, .. } = &mut self.clients[client];
         *owed += 1;
@@ -489,6 +592,8 @@ impl Run {
     }
 
     /// Steps until `done`, within the phase's bound; red past it.
+    /// Iterates until `done`, read after each cell's iteration, within the
+    /// phase's bound of steps; red past it.
     fn drive(&mut self, what: &str, held: Option<usize>, done: impl Fn(&Run) -> bool) -> bool {
         let start = self.step;
         while !done(self) {
@@ -496,7 +601,7 @@ impl Run {
                 self.violations.push(format!("hang.{what}: not reached past the bound"));
                 return false;
             }
-            self.step(held);
+            self.iterate(held);
         }
         true
     }
@@ -507,7 +612,7 @@ impl Run {
     }
 
     /// One command to its reply.
-    fn command(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: &'static str) {
+    fn command(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: Option<Cause>) {
         self.keys += keys.len();
         assert!(self.keys <= KEYS_PER_CELL_MAX, "at most 1,024 keys a cell, the log's bound");
         self.send(client, argv, keys, op);
@@ -548,7 +653,13 @@ impl Run {
         }
         let begun = self.tap.borrow().begun[self.owner];
         for (reader, (_, key)) in readers.iter().zip(keys) {
-            self.send(*reader, &[b"JSON.GET", key], &[key], "read");
+            let json = self.documents.get(*key).expect("a held read's key holds a set document");
+            let key_hash = self.cells[self.owner].plane.key_hash_for_sim(0, key).expect("db 0");
+            let client = &self.clients[*reader];
+            let expect =
+                Expect { reply: client.owed, key: key.to_vec(), key_hash, json: json.clone() };
+            self.clients[*reader].expect = Some(expect);
+            self.send(*reader, &[b"JSON.GET", key], &[key], None);
         }
         let owner = self.owner;
         let want = begun + keys.len() as u64;
@@ -557,7 +668,7 @@ impl Run {
     }
 
     /// The owner's command `argv`, the consumer held, to its reply.
-    fn under_hold(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: &'static str) {
+    fn under_hold(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: Option<Cause>) {
         let other = self.other();
         self.send(client, argv, keys, op);
         self.drive("held-command", Some(other), |run| run.replied(client));
@@ -565,7 +676,7 @@ impl Run {
 
     /// `SELECT db` on `client`'s connection, to its reply, `held` held.
     fn select(&mut self, client: usize, db: &[u8], held: Option<usize>) {
-        self.send(client, &[b"SELECT", db], &[], "select");
+        self.send(client, &[b"SELECT", db], &[], None);
         self.drive("select", held, |run| run.replied(client));
     }
 
@@ -578,7 +689,7 @@ impl Run {
         held: Option<usize>,
     ) -> Watch {
         self.tap.borrow_mut().watch = Some(Watch::default());
-        self.send(client, argv, keys, "delete");
+        self.send(client, argv, keys, D);
         self.drive("watched", held, |run| run.replied(client));
         self.tap.borrow_mut().watch.take().unwrap_or_default()
     }
@@ -593,10 +704,11 @@ impl Run {
         }
         let fds: Vec<RawFd> = readers.iter().map(|reader| self.clients[*reader].fd).collect();
         let closed = |run: &Run| fds.iter().all(|fd| run.cells[other].net.borrow().closed(*fd));
-        // One step more: the closing iteration's FABRIC-OUT sends the cancels.
+        // One consumer iteration more: the closing one's FABRIC-OUT sends the
+        // cancels.
         self.drive("reset", Some(owner), closed) && {
-            self.step(Some(owner));
-            true
+            let ran = self.ran[other];
+            self.drive("reset-cancels", Some(owner), |run| run.ran[other] > ran)
         }
     }
 
@@ -621,7 +733,7 @@ fn k39(run: &mut Run, writer: usize, tag: &str) {
     let keys: Vec<Vec<u8>> = (0..K39_DOCS).map(|i| format!("{tag}:k39:{i}").into_bytes()).collect();
     let body = doc(K39_DOC_BYTES, false);
     for key in &keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     if run.hold_reads(&keys).is_none() {
         return;
@@ -642,6 +754,14 @@ fn k39(run: &mut Run, writer: usize, tag: &str) {
              {bound} B"
         ));
     }
+    // An address reused: while the readers wait, new documents of the same
+    // size are written, so a body freed under a live read is taken again
+    // and its reader reads another document (each held reply is judged).
+    let refill = format!("\"{}\"", "b".repeat(K39_DOC_BYTES)).into_bytes();
+    for i in 0..K39_DOCS {
+        let key = format!("{tag}:k39:refill:{i}").into_bytes();
+        run.under_hold(writer, &[b"JSON.SET", &key, b"$", &refill], &[&key], W);
+    }
     run.settle("k39");
 }
 
@@ -655,16 +775,16 @@ fn floor(run: &mut Run, writer: usize, tag: &str) {
     let large = format!("{tag}:floor:large").into_bytes();
     let body = format!("\"{}\"", "\\u0001".repeat(FLOOR_SMALL_CHARS)).into_bytes();
     for key in &small {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     let body = doc(FLOOR_LARGE_BYTES, false);
-    run.command(writer, &[b"JSON.SET", &large, b"$", &body], &[&large], "overwrite");
+    run.command(writer, &[b"JSON.SET", &large, b"$", &body], &[&large], W);
     let mut keys = small.clone();
     keys.push(large.clone());
     if run.hold_reads(&keys).is_some() {
         let other = run.other();
         let (argv, named) = del_of(&small);
-        run.under_hold(writer, &argv, &named, "delete");
+        run.under_hold(writer, &argv, &named, D);
         let watch = run.watched(writer, &[b"DEL", &large], &[&large], Some(other));
         let bound = watch.charge.div_ceil(REPLY_RETAINED_CHARGE_BYTES_MIN);
         let reached = &mut run.tap.borrow_mut().reached;
@@ -684,17 +804,17 @@ fn stores(run: &mut Run, writer: usize, tag: &str) {
         (0..STORES_DOCS).map(|i| format!("{tag}:db0:{i}").into_bytes()).collect();
     let body = doc(K39_DOC_BYTES, false);
     run.select(writer, b"1", None);
-    run.command(writer, &[b"JSON.SET", &other_db, b"$", &body], &[&other_db], "overwrite");
+    run.command(writer, &[b"JSON.SET", &other_db, b"$", &body], &[&other_db], W);
     run.select(writer, b"0", None);
     for key in &keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     let mut reads: Vec<(&[u8], &[u8])> = vec![(b"1", &other_db)];
     reads.extend(keys.iter().map(|key| (&b"0"[..], key.as_slice())));
     if run.hold_reads_in(&reads).is_some() {
         let other = run.other();
         run.select(writer, b"1", Some(other));
-        run.under_hold(writer, &[b"DEL", &other_db], &[&other_db], "delete");
+        run.under_hold(writer, &[b"DEL", &other_db], &[&other_db], D);
         run.select(writer, b"0", Some(other));
         let (argv, named) = del_of(&keys);
         let watch = run.watched(writer, &argv, &named, Some(other));
@@ -717,11 +837,11 @@ fn queue(run: &mut Run, writer: usize, tag: &str) {
     let body = doc(QUEUE_DOC_BYTES, false);
     run.select(writer, b"1", None);
     for key in &queued {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     run.select(writer, b"0", None);
     let body = doc(QUEUE_HELD_BYTES, false);
-    run.command(writer, &[b"JSON.SET", &held, b"$", &body], &[&held], "overwrite");
+    run.command(writer, &[b"JSON.SET", &held, b"$", &body], &[&held], W);
     let mut reads: Vec<(&[u8], &[u8])> =
         queued.iter().map(|key| (&b"1"[..], key.as_slice())).collect();
     reads.push((b"0", &held));
@@ -729,7 +849,7 @@ fn queue(run: &mut Run, writer: usize, tag: &str) {
         let other = run.other();
         run.select(writer, b"1", Some(other));
         let (argv, named) = del_of(&queued);
-        run.under_hold(writer, &argv, &named, "delete");
+        run.under_hold(writer, &argv, &named, D);
         run.select(writer, b"0", Some(other));
         if run.reset_readers(&readers[..QUEUE_DOCS]) {
             let watch = run.watched(writer, &[b"DEL", &held], &[&held], None);
@@ -749,7 +869,7 @@ fn flush(run: &mut Run, writer: usize, tag: &str) {
     let flat = format!("{tag}:flush:flat").into_bytes();
     for (key, nest) in [(&nested, true), (&flat, false)] {
         let body = doc(K39_DOC_BYTES, nest);
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     if run.hold_reads(&[nested, flat]).is_some() {
         // `FLUSHDB` is every cell's, the consumer's too: it is held until
@@ -757,7 +877,7 @@ fn flush(run: &mut Run, writer: usize, tag: &str) {
         let (owner, other) = (run.owner, run.other());
         run.tap.borrow_mut().reached.flush_held_reads = run.read(owner).holds_live;
         let dropped = run.tap.borrow().dropped[owner];
-        run.send(writer, &[b"FLUSHDB"], &[], "flush");
+        run.send(writer, &[b"FLUSHDB"], &[], None);
         run.drive("flush", Some(other), |run| run.tap.borrow().dropped[owner] > dropped);
         run.drive("flush-reply", None, |run| run.replied(writer));
     }
@@ -769,21 +889,29 @@ fn expiry(run: &mut Run, writer: usize, tag: &str) {
     let held = format!("{tag}:exp:held").into_bytes();
     let unheld = format!("{tag}:exp:unheld").into_bytes();
     let body = doc(K39_DOC_BYTES, false);
-    for key in [&held, &unheld] {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+    let keys = unheld_docs(&held, &unheld);
+    let expired = keys.len() as u64;
+    for &key in &keys {
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     if run.hold_reads(std::slice::from_ref(&held)).is_some() {
-        for key in [&held, &unheld] {
+        for &key in &keys {
             let deadline = run.clock.now().0 / 1_000_000 + 1;
             let hash = run.cells[run.owner].plane.key_hash_for_sim(0, key).expect("database 0");
             run.tap.borrow_mut().port.deadlines.insert(hash, deadline);
-            run.under_hold(writer, &[b"PEXPIRE", key, b"1"], &[key], "expire");
+            run.under_hold(writer, &[b"PEXPIRE", key, b"1"], &[key], W);
         }
         let owner = run.owner;
         let other = run.other();
-        run.drive("expiry", Some(other), |run| run.read(owner).expired_keys >= 2);
+        run.drive("expiry", Some(other), |run| run.read(owner).expired_keys >= expired);
     }
     run.settle("expiry");
+}
+
+/// A phase's held and unheld document; the vacuity plant keeps the held
+/// one alone, so the unheld pairs are engaged by no body.
+fn unheld_docs<'a>(held: &'a [u8], unheld: &'a [u8]) -> Vec<&'a [u8]> {
+    if cfg!(inf_canary_reply_unheld_docs_skipped) { vec![held] } else { vec![held, unheld] }
 }
 
 /// Unheld overwrite, edit and delete; then an overwrite and an edit of two
@@ -791,20 +919,27 @@ fn expiry(run: &mut Run, writer: usize, tag: &str) {
 /// never edits held bytes in place).
 fn writes(run: &mut Run, writer: usize, tag: &str) {
     let key = format!("{tag}:w").into_bytes();
-    run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":1}"], &[&key], "overwrite");
-    run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":2}"], &[&key], "overwrite");
-    run.command(writer, &[b"JSON.SET", &key, b"$.a", b"3"], &[&key], "edit");
-    run.command(writer, &[b"DEL", &key], &[&key], "delete");
+    run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":1}"], &[&key], W);
+    run.command(writer, &[b"JSON.SET", &key, b"$", b"{\"a\":2}"], &[&key], W);
+    run.command(writer, &[b"JSON.SET", &key, b"$.a", b"3"], &[&key], E);
+    run.command(writer, &[b"JSON.NUMINCRBY", &key, b"$.a", b"1"], &[&key], E);
+    run.command(writer, &[b"DEL", &key], &[&key], D);
     run.settle("writes");
     let over = format!("{tag}:hw:over").into_bytes();
     let edit = format!("{tag}:hw:edit").into_bytes();
+    let incr = format!("{tag}:hw:incr").into_bytes();
     let body = format!("{{\"a\":1,\"pad\":\"{}\"}}", "a".repeat(K39_DOC_BYTES)).into_bytes();
     for key in [&over, &edit] {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
-    if run.hold_reads(&[over.clone(), edit.clone()]).is_some() {
-        run.under_hold(writer, &[b"JSON.SET", &over, b"$", b"1"], &[&over], "overwrite");
-        run.under_hold(writer, &[b"JSON.SET", &edit, b"$.a", b"2"], &[&edit], "edit");
+    // The scalar lane's number past the first chunk: patched in place under
+    // its read, the read's later chunks would carry the new number.
+    let tail = format!("{{\"pad\":\"{}\",\"a\":1}}", "a".repeat(K39_DOC_BYTES)).into_bytes();
+    run.command(writer, &[b"JSON.SET", &incr, b"$", &tail], &[&incr], W);
+    if run.hold_reads(&[over.clone(), edit.clone(), incr.clone()]).is_some() {
+        run.under_hold(writer, &[b"JSON.SET", &over, b"$", b"1"], &[&over], W);
+        run.under_hold(writer, &[b"JSON.SET", &edit, b"$.a", b"2"], &[&edit], E);
+        run.under_hold(writer, &[b"JSON.NUMINCRBY", &incr, b"$.a", b"1"], &[&incr], E);
     }
     run.settle("held-writes");
 }
@@ -816,11 +951,11 @@ fn writes(run: &mut Run, writer: usize, tag: &str) {
 fn queued_at_once(run: &mut Run, writer: usize, keys: &[Vec<u8>], bytes: usize) {
     let body = doc(bytes, false);
     for key in keys {
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
     }
     let Some(readers) = run.hold_reads(keys) else { return };
     for key in keys {
-        run.under_hold(writer, &[b"JSON.SET", key, b"$", b"1"], &[key], "overwrite");
+        run.under_hold(writer, &[b"JSON.SET", key, b"$", b"1"], &[key], W);
     }
     run.reset_readers(&readers);
 }
@@ -853,20 +988,24 @@ fn eviction(run: &mut Run, writer: usize, tag: &str) {
     run.owner_limits(run.boot_cap, TURN_COUNT);
     let held = format!("{tag}:ev:held").into_bytes();
     let unheld = format!("{tag}:ev:unheld").into_bytes();
-    for (key, bytes) in [(&held, EVICTED_HELD_BYTES), (&unheld, K39_DOC_BYTES)] {
+    let keys = unheld_docs(&held, &unheld);
+    let evictions = keys.len() as u64;
+    for &key in &keys {
+        let bytes = if key == held.as_slice() { EVICTED_HELD_BYTES } else { K39_DOC_BYTES };
         let body = doc(bytes, false);
-        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], "overwrite");
-        run.command(writer, &[b"EXPIRE", key, b"86400"], &[key], "expire");
+        run.command(writer, &[b"JSON.SET", key, b"$", &body], &[key], W);
+        run.command(writer, &[b"EXPIRE", key, b"86400"], &[key], W);
     }
     if run.hold_reads(std::slice::from_ref(&held)).is_some() {
         let (owner, other) = (run.owner, run.other());
         let evicted = run.read(owner).evicted_keys;
         let policy: [&[u8]; 4] = [b"CONFIG", b"SET", b"maxmemory-policy", b"volatile-random"];
-        run.command(writer, &policy, &[], "config");
+        run.command(writer, &policy, &[], None);
         run.tap.borrow_mut().port.eviction_phase = true;
-        run.command(writer, &[b"CONFIG", b"SET", b"maxmemory", b"1"], &[], "config");
-        run.drive("eviction", Some(other), |run| run.read(owner).evicted_keys >= evicted + 2);
-        run.command(writer, &[b"CONFIG", b"SET", b"maxmemory", b"0"], &[], "config");
+        run.command(writer, &[b"CONFIG", b"SET", b"maxmemory", b"1"], &[], None);
+        let want = evicted + evictions;
+        run.drive("eviction", Some(other), |run| run.read(owner).evicted_keys >= want);
+        run.command(writer, &[b"CONFIG", b"SET", b"maxmemory", b"0"], &[], None);
         run.tap.borrow_mut().port.eviction_phase = false;
         run.tap.borrow_mut().reached.evicted = run.read(owner).evicted_keys - evicted;
     }
@@ -900,6 +1039,7 @@ impl Run {
             ("turn-frees", reached.turns_freeing > 0),
             ("turn-leaves-queued", reached.turns_leaving_queued > 0),
             ("eviction-both", reached.evicted >= 2),
+            ("held-replies-whole", reached.replies_whole > 0),
         ] {
             if !engaged {
                 let text = format!("VACUOUS reply-retained: {clause} — reached by no step");
