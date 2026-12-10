@@ -212,7 +212,11 @@ async fn leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         OwnedOutcome::Ok => LegReply::Ok,
         OwnedOutcome::Reply(reply) if reply.is_error() => LegReply::Refused(reply),
         OwnedOutcome::Reply(reply) => LegReply::Rows(reply),
-        OwnedOutcome::Int(_) | OwnedOutcome::Nil | OwnedOutcome::Bool(_) | OwnedOutcome::Err(_) => {
+        OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)
+        | OwnedOutcome::Stream { .. } => {
             LegReply::Refused(error_reply(shared, proto, ERR_INTERNAL))
         }
     }

@@ -561,7 +561,8 @@ impl PlaneFabric {
                 | Op::ApplyNs { .. }
                 | Op::Batch { .. }
                 | Op::AdoptConn { .. }
-                | Op::StreamStep { .. } => {}
+                | Op::StreamStep { .. }
+                | Op::IdxLeg { .. } => {}
             }
             f(from, op, routed);
         })

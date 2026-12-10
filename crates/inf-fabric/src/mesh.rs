@@ -228,7 +228,8 @@ impl Outbound {
             | Op::ApplyNs { .. }
             | Op::Batch { .. }
             | Op::AdoptConn { .. }
-            | Op::StreamStep { .. } => {}
+            | Op::StreamStep { .. }
+            | Op::IdxLeg { .. } => {}
         }
     }
 

@@ -482,7 +482,8 @@ pub(in crate::plane) fn route_stream_step<
         | Op::Batch { .. }
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
-        | Op::StreamResult { .. }) => Some(other),
+        | Op::StreamResult { .. }
+        | Op::IdxLeg { .. }) => Some(other),
     }
 }
 

@@ -319,7 +319,8 @@ pub(super) fn route_stream_result<
         | Op::Batch { .. }
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
-        | Op::StreamStep { .. }) => Some(other),
+        | Op::StreamStep { .. }
+        | Op::IdxLeg { .. }) => Some(other),
     }
 }
 
