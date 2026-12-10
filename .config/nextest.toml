@@ -62,6 +62,18 @@ filter = 'binary_id(inf-server::node_e2e) & test(=a_checkpoint_holding_a_value_a
 threads-required = "num-test-threads"
 priority = 100
 
+# Run alone, first: the verdict holds while the device delivers the model's rate.
+[[profile.default.overrides]]
+filter = 'binary_id(inf-server::node_e2e) & test(=a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write)'
+threads-required = "num-test-threads"
+priority = 100
+
+# Run alone, first: the verdict holds while the device delivers the model's rate.
+[[profile.default.overrides]]
+filter = 'binary_id(inf-server::node_e2e) & test(=two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write)'
+threads-required = "num-test-threads"
+priority = 100
+
 # Run alone, first: the verdict needs eight fill episodes in one 100 ms window.
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::timer_owners) & test(=a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell)'
@@ -112,10 +124,6 @@ priority = 48
 [[profile.default.overrides]]
 filter = 'binary_id(inf-server::recover_replay_steps) & test(=the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal)'
 priority = 42
-
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::node_e2e) & test(=a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write)'
-priority = 39
 
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::replay_spill) & test(=a_tail_above_every_cells_window_boots_under_fsync_always)'

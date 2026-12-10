@@ -6224,6 +6224,10 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
 /// with sustained backlogs on the overrun-shape model (40 MB/s, 20 MB/s
 /// a cell); the heavy one's lasts at least ten bounds (192 MiB at about
 /// 8 MB/s).
+// nextest-alone: 7-19 s. Its verdict, every write answered `+OK` within the
+// tail-stall timeouts and no ready group waiting past n × T_c, holds while
+// the device and the cell deliver the model's rate, which the device and CPU
+// that sibling test processes take would move (ADR-0200 D7).
 #[test]
 fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -6237,7 +6241,10 @@ fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
 
 /// R3-exit, leg two: the `1mb` namespace under a light steady load
 /// beside the `8mb` one's backlog.
-// nextest-long: 39 s
+// nextest-alone: 39-52 s. Its verdict, every write answered `+OK` within the
+// tail-stall timeouts and no ready group waiting past n × T_c, holds while
+// the device and the cell deliver the model's rate, which the device and CPU
+// that sibling test processes take would move (ADR-0200 D7).
 #[test]
 fn a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
