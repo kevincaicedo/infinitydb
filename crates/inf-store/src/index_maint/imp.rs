@@ -857,9 +857,14 @@ impl CellIndexes {
     /// Queues `id` again: a `REBUILD`'s apply (the catalog bumped the
     /// generation) or the cell's restart of a loss. The window stays: a
     /// lost bracket's index reopens only where the walk this starts ends
-    /// (ADR-0216 D3, D6).
-    pub(crate) fn requeue(&mut self, id: IndexId, how: Requeue, issuer: &mut InstanceIssuer) {
-        self.table.requeue(id, how, issuer);
+    /// (ADR-0216 D3, D6). Answers whether it was queued.
+    pub(crate) fn requeue(
+        &mut self,
+        id: IndexId,
+        how: Requeue,
+        issuer: &mut InstanceIssuer,
+    ) -> bool {
+        self.table.requeue(id, how, issuer)
     }
 
     /// `id`'s state on this store.

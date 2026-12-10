@@ -663,8 +663,9 @@ impl Keyspace {
     /// copy is queued at its generation, its walk waiting for its turn.
     #[cfg(feature = "doc")]
     pub fn idx_restart(&mut self, ns: NsId, id: IndexId) {
-        if let Some((store, issuer, registry)) = self.store_issuer_registry(ns) {
-            store.idx.requeue(id, crate::index_maint::Requeue::Restart, issuer);
+        if let Some((store, issuer, registry)) = self.store_issuer_registry(ns)
+            && store.idx.requeue(id, crate::index_maint::Requeue::Restart, issuer)
+        {
             // The cell machine walks again with its copy (ADR-0216 D5).
             let restarted = registry.restart_cell(id);
             debug_assert!(restarted.is_ok(), "an attached index is registered");

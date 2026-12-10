@@ -298,7 +298,8 @@ impl AttachTable {
         self.asked
     }
 
-    /// The one write of a request: the asked mask moves with it.
+    /// The one write of a request: the asked mask moves with it. Every
+    /// write of `rebuild` is this call, so the pair never drifts.
     fn set_request(&mut self, at: usize, request: RebuildRequest) {
         self.entries[at].rebuild = request;
         let bit = 1u64 << at;
@@ -446,11 +447,18 @@ impl AttachTable {
     /// A `REBUILD`'s apply (any state) or the cell's restart of a loss
     /// (`Parked(Stop(Loss))` or `Vetoed` alone): queued, its tree emptied in
     /// place, *kept* as it was, a walk's token dropped with its state.
-    pub(crate) fn requeue(&mut self, id: IndexId, how: Requeue, issuer: &mut InstanceIssuer) {
-        let Some(at) = self.find(id) else { return };
-        let entry = &mut self.entries[at];
+    /// Answers whether the copy was queued: `false` where `id` is not here,
+    /// or a restart finds no loss's park or veto (a defect, counted).
+    pub(crate) fn requeue(
+        &mut self,
+        id: IndexId,
+        how: Requeue,
+        issuer: &mut InstanceIssuer,
+    ) -> bool {
+        let Some(at) = self.find(id) else { return false };
         match how {
             Requeue::Rebuild(generation) => {
+                let entry = &mut self.entries[at];
                 debug_assert!(generation > entry.generation, "a rebuild raises the generation");
                 entry.generation = generation;
                 // The request goes with the old generation, on every cell
@@ -460,16 +468,16 @@ impl AttachTable {
                 if !cfg!(inf_canary_ddl_apply_keeps_asked)
                     && !cfg!(inf_canary_ddl_apply_keeps_asked_with_veto)
                 {
-                    entry.rebuild = RebuildRequest::None;
-                    self.asked &= !(1u64 << at);
+                    self.set_request(at, RebuildRequest::None);
                 }
+                let entry = &mut self.entries[at];
                 // The plant: the apply keeps the request and its veto, so the
                 // request stands at the new generation, never walked.
                 if cfg!(inf_canary_ddl_apply_keeps_asked_with_veto)
                     && entry.rebuild == RebuildRequest::Asked
                 {
                     entry.empty(issuer);
-                    return;
+                    return true;
                 }
                 if cfg!(inf_canary_ddl_apply_clears_window) {
                     entry.lost_rebuild = false;
@@ -492,24 +500,25 @@ impl AttachTable {
                         | AttachState::Vetoed(StopCause::Loss)
                 );
                 if !lossy {
-                    return self.defect("a restart requeues a loss's park or veto alone");
+                    self.defect("a restart requeues a loss's park or veto alone");
+                    return false;
                 }
                 // The plant: the restart moves the generation, as a rebuild.
                 if cfg!(inf_canary_restart_raises_generation) {
-                    entry.generation += 1;
+                    self.entries[at].generation += 1;
                 }
-                entry.rebuild = RebuildRequest::None;
-                self.asked &= !(1u64 << at);
-                entry.empty(issuer);
+                self.set_request(at, RebuildRequest::None);
+                self.entries[at].empty(issuer);
                 // The plant: the restart keeps the loss's veto, so no walk
                 // begins and the copy stays closed.
                 if cfg!(inf_canary_ddl_restart_keeps_veto) {
-                    return;
+                    return true;
                 }
             }
         }
         self.refresh_lost();
         self.states.set_state(at, AttachState::Queued);
+        true
     }
 
     /// The store's turn begins this index's walk: the one way into
@@ -639,14 +648,13 @@ impl AttachTable {
     /// its cause, a converged one is vetoed, a loaded one discards every
     /// loaded tree. A loss closes the index whatever its state.
     pub(crate) fn stop(&mut self, ord: usize, cause: StopCause) {
-        let entry = &mut self.entries[ord];
         let state = self.states.state(ord);
         if cause == StopCause::Loss {
-            entry.lost_rebuild = true;
+            self.entries[ord].lost_rebuild = true;
             // One request an index: a request standing (a degrade's, a
             // restart owed) answers this loss too.
-            if entry.rebuild == RebuildRequest::None {
-                entry.rebuild = RebuildRequest::Owed;
+            if self.entries[ord].rebuild == RebuildRequest::None {
+                self.set_request(ord, RebuildRequest::Owed);
             }
             self.lost |= 1 << ord;
         }
@@ -966,7 +974,12 @@ impl AttachTable {
                 continue;
             }
             let id = self.entries[at].id;
-            self.requeue(id, Requeue::Restart, issuer);
+            // A restart that queues nothing (a defect, counted) clears its
+            // request and counts no restart, so no tick repeats it.
+            if !self.requeue(id, Requeue::Restart, issuer) {
+                self.set_request(at, RebuildRequest::None);
+                continue;
+            }
             on_restart(id);
             self.entries[at].counters.cell_restarts += 1;
             restarts += 1;
