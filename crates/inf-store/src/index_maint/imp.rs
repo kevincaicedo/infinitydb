@@ -981,7 +981,9 @@ impl CellIndexes {
         self.stop_plan(Half::Removal(0), StopCause::Sweep);
     }
 
-    /// The serving veto: `Some(true)` while parked or vetoed.
+    /// The serving veto: `Some(true)` while parked or vetoed (tests and the
+    /// simulator; a read's gate is `read_gate`).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_vetoed(&self, id: IndexId) -> Option<bool> {
         self.table.state(id).map(AttachState::is_vetoed)
     }
