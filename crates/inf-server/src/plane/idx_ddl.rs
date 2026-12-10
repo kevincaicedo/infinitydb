@@ -473,6 +473,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.idx_rebuild_retry.set(delay);
         Ok(())
     }
+
+    /// The cell's fsync watermark as its durable plane holds it (every seq
+    /// at or below it is durable), `None` without one: a test host's read
+    /// for the index word's wait, apart from the copy each MAINTAIN tick
+    /// hands the keyspace (ADR-0227 D21 rule 5).
+    #[cfg(feature = "test-support")]
+    pub fn durable_seq(&self) -> Option<u64> {
+        use crate::durable::ack_class::AckClasses;
+        self.shared.durable.borrow().as_ref().map(AckClasses::durable_seq)
+    }
 }
 
 /// The delay a refusal of the cell's own program holds its next one back
