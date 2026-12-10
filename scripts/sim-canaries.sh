@@ -1581,6 +1581,10 @@ ordered_rows=(
   # M4.5-S10 K8: `INF.IDX LIST` is a node fold. The fold answers
   # from its own cell alone, so a peer's declaration is missing from it.
   "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"
+  # ADR-0227 D21 rule 5 across a power cut, judged by the durable plane's own watermark: META
+  # reads Ready while a copy's walk end is not durable. Planted, the tick hands the keyspace its
+  # last staged seq as the watermark, so the word stands before the log's sync.
+  "inf_canary_ddl_log_staged_as_durable m45-ddl-cut was-ready-unsynced: --sweep 96 --seed 0xD5EE0000"
   # ADR-0227 D13 step 3: a loss on a Ready replica asks the node-wide rebuild.
   # Planted, it asks nothing.
   "inf_canary_ddl_loss_asks_nothing crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks Ready: asked"

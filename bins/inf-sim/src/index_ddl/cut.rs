@@ -492,13 +492,16 @@ fn walking(
 
 /// At the cut: a copy of an index `META` reads `Ready` at its generation has
 /// its walk's end durable (ADR-0227 D21 rule 5): the boot keeps it
-/// (`was_ready`) only over that end.
+/// (`was_ready`) only over that end. The watermark is the durable plane's
+/// own, not the copy the tick hands the keyspace, which this check judges.
 fn at_the_cut(run: &mut Run<'_>, node: &Node, label: &str, book: &IndexCatalog) {
     for spec in book.entries.iter().filter(|spec| spec.state == IndexState::Ready) {
         for cell in 0..usize::from(run.scenario.cells) {
+            let durable = node.plane(cell).durable_seq().unwrap_or(0);
             let ks = node.plane(cell).keyspace();
             let same = ks.idx_registry().get_by_id(spec.id).map(|s| s.generation);
-            if same == Some(spec.generation) && ks.idx_word_waits_log(spec.ns, spec.id) {
+            let unsynced = ks.idx_walk_end(spec.ns, spec.id).is_some_and(|end| end > durable);
+            if same == Some(spec.generation) && unsynced {
                 run.report.violations.push(format!(
                     "was-ready-unsynced: {label}: META reads {:?} Ready while cell {cell}'s \
                      walk end is not durable",

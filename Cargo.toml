@@ -189,6 +189,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ddl_fan_once)',
     'cfg(inf_canary_ddl_fan_parks_served)',
     'cfg(inf_canary_ddl_list_one_cell)',
+    'cfg(inf_canary_ddl_log_staged_as_durable)',
     'cfg(inf_canary_ddl_loss_asks_nothing)',
     'cfg(inf_canary_ddl_loss_keeps_serving)',
     'cfg(inf_canary_ddl_loss_reads_cell_scope)',

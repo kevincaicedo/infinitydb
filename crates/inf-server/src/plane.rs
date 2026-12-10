@@ -2090,6 +2090,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.durable.borrow().as_ref().map(DurableCell::stats)
     }
 
+    /// The cell's fsync watermark as its durable plane holds it (every seq
+    /// at or below it is durable), `None` without one: a test host's read,
+    /// apart from the copy each MAINTAIN tick hands the keyspace.
+    #[cfg(feature = "test-support")]
+    pub fn durable_seq(&self) -> Option<u64> {
+        use crate::durable::ack_class::AckClasses;
+        self.shared.durable.borrow().as_ref().map(AckClasses::durable_seq)
+    }
+
     /// The tier-flush gauges as the last tiered MAINTAIN flushed them
     /// (the simulator's turn oracles read them between scheduler steps);
     /// all zero on a cell that never created a tiered namespace.

@@ -1423,7 +1423,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     fn idx_log(&self) -> inf_store::IdxLog {
         use crate::durable::ack_class::AckClasses;
         self.shared.durable.borrow().as_ref().map_or(inf_store::IdxLog::default(), |durable| {
-            inf_store::IdxLog { staged: durable.staged_seq(), durable: durable.durable_seq() }
+            let staged = durable.staged_seq();
+            // The plant: the tick hands the keyspace its last staged seq as
+            // the watermark, so a word stands before its log's sync.
+            let synced = if cfg!(inf_canary_ddl_log_staged_as_durable) {
+                staged
+            } else {
+                durable.durable_seq()
+            };
+            inf_store::IdxLog { staged, durable: synced }
         })
     }
 

@@ -643,6 +643,16 @@ impl Keyspace {
         Some(open && synced)
     }
 
+    /// The walk end `(ns, id)`'s copy waits for its log to reach, where its
+    /// word's window is open (ADR-0227 D21 rule 5): a test host compares it
+    /// with the durable plane's own watermark.
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn idx_walk_end(&self, ns: NsId, id: IndexId) -> Option<u64> {
+        let (open, walk_end, _) = self.existing_store(ns)?.idx.word(id)?;
+        open.then_some(walk_end)
+    }
+
     /// Converged copies whose word waits for the log (`idx_words_waiting_log`).
     #[cfg(feature = "doc")]
     pub fn idx_words_waiting_log(&self) -> u64 {
