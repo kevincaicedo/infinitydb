@@ -785,9 +785,13 @@ pub(super) async fn list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             continue;
         }
         // Canary `inf_canary_ddl_list_one_cell` (K8): the fold answers from
-        // its own cell alone.
+        // its own cell alone, each peer's element a cell's shape holding
+        // nothing, so the reader meets the missing rows, not a malformed one.
         if cfg!(inf_canary_ddl_list_one_cell) {
-            write_cell_empty(cell, &mut w);
+            w.array_header(3);
+            w.int(i64::from(cell.0));
+            w.array_header(0);
+            write_reclaim((0, 0), &mut w);
             continue;
         }
         match leg(shared, units, proto, cell, IdxLeg::List).await {
@@ -840,7 +844,12 @@ fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
         w.int(saturating(bytes));
         facts.write(registry.served(spec.id).unwrap_or(false), w);
     }
-    let (retired, chunks) = ks.idx_reclaim_backlog();
+    write_reclaim(ks.idx_reclaim_backlog(), w);
+}
+
+/// A cell element's reclaim block: the retired trees and chunks its queue
+/// holds.
+fn write_reclaim((retired, chunks): (u64, u64), w: &mut RespWriter<'_>) {
     w.array_header(4);
     w.bulk(b"entries");
     w.int(saturating(retired));
@@ -906,7 +915,8 @@ impl CellFacts {
     }
 }
 
-/// The canary's element: the cell, and nothing of it.
+/// A peer's element when its leg answered no rows: the cell, and nothing of
+/// it.
 fn write_cell_empty(cell: CellId, w: &mut RespWriter<'_>) {
     w.array_header(3);
     w.int(i64::from(cell.0));
