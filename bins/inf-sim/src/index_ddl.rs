@@ -16,8 +16,9 @@
 //! after its cell read a peer's mark (the test host's per-cell apply); a
 //! `DROP` and its reclaim. Cell 1's own programs (ADR-0216 D6): two asked
 //! at once, a refused one at the shipped retry delay and at its floor, a
-//! client's `REBUILD` racing from either side, and the slot behind the ticket
-//! a client's `CREATE` holds. Then three power cuts, each followed by a boot
+//! client's `REBUILD` racing from either side, the slot behind the ticket a
+//! client's `CREATE` holds, a refused one on a quiet cell, and a refusal held
+//! on one of two. Then three power cuts, each followed by a boot
 //! that must agree with the model: the log behind the catalog under
 //! `everysec`, cut between a walk's end and its log's sync and again after
 //! the sync (no durable `Ready` before it, and none kept over a document
@@ -697,8 +698,10 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
 
 /// Cell 1's own programs, one at a time (ADR-0216 D6; ADR-0233 D2): a loss
 /// on its two `Ready` indexes asks both, and its one slot runs them in turn,
-/// the next after the id it last started, wrapping. Then the refused rounds,
-/// the client's race from either side, and the slot behind the ticket.
+/// the next after the id it last started, wrapping, the second within one
+/// tick of the first's end. Then the refused rounds on a busy cell, the
+/// client's race from either side, the slot behind the ticket, a refused
+/// round on a quiet cell and a refusal held on one of the two.
 fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsId) {
     let id = |run: &Run<'_>, name: &[u8]| run.model.live.get(name).map(|e| e.id);
     let (Some(first), Some(tag)) = (id(run, b"first"), id(run, b"tag")) else {
@@ -708,11 +711,22 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
     // Cell 1 last started `first`'s program (loss-on-ready), so `tag` runs
     // first, then `first`: two generations, in that order, which the quiet
     // point reads off the catalog and every cell.
-    let Some(trace) = own_round(run, node, c1, (ns, ids), ("own-two", false)) else {
+    let Some(trace) = own_round(run, node, c1, (ns, ids), ("own-two", false, Refusals::None))
+    else {
         return;
     };
-    if trace.refused_at.is_some() {
+    if !trace.refusals.is_empty() {
         run.report.violations.push("own-two: a program was refused".into());
+    }
+    // R2: the second program starts within one tick of the first's end.
+    match (trace.ends.first(), trace.starts.get(1)) {
+        (Some(&end), Some(second)) if second.tick > end + 1 => {
+            let what =
+                format!("own-two: the second started at tick {}, the first ended", second.tick);
+            run.report.violations.push(format!("{what} at {end}"));
+        }
+        (Some(_), Some(_)) => {}
+        _ => run.report.violations.push(format!("own-two VACUOUS: ends {:?}", trace.ends)),
     }
     run.model.rebuild(b"tag");
     run.model.rebuild(b"first");
@@ -723,7 +737,7 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
     }
     let shipped = inf_server::limits::IDX_REBUILD_RETRY;
     // `tag`'s program, next after `first`, is the one refused.
-    refused_round(run, node, c1, (ns, ids, tag), ("own-refused", shipped));
+    refused_round(run, node, c1, (ns, ids, Some(tag)), ("own-refused", shipped, true));
     if run.red() {
         return;
     }
@@ -734,7 +748,7 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
     // R1's control leg: the same round with the delay at its floor.
     let floor = inf_server::limits::IDX_REBUILD_RETRY_MIN;
     // After own-race's `tag`, `first`'s program is the one refused.
-    refused_round(run, node, c1, (ns, ids, first), ("own-refused-floor", floor));
+    refused_round(run, node, c1, (ns, ids, Some(first)), ("own-refused-floor", floor, true));
     if run.red() {
         return;
     }
@@ -743,6 +757,15 @@ fn own_programs(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: NsI
         return;
     }
     slot_behind_ticket(run, node, c1, (ns, ids));
+    if run.red() {
+        return;
+    }
+    // R1's quiet leg: the shipped delay on a cell no client keeps busy.
+    refused_round(run, node, c1, (ns, ids, None), ("own-refused-quiet", shipped, false));
+    if run.red() {
+        return;
+    }
+    held_round(run, node, c1, (ns, ids));
 }
 
 /// The name the model holds `id` under.
@@ -750,53 +773,97 @@ fn name_of(model: &Model, id: IndexId) -> Option<Vec<u8>> {
     model.live.iter().find(|(_, expect)| expect.id == id).map(|(name, _)| name.clone())
 }
 
-/// The next program's validate leg refused once (`idx_validate_refuse`), the
-/// cell's client keeping it busy: no program starts there until cell 1's
+/// The next program's validate leg refused once (`idx_validate_refuse`), its
+/// cell busy with its client or quiet: no program starts there until cell 1's
 /// retry delay has passed on the loop's clock, however many MAINTAIN passes
-/// ran, and the other index's program is the next, the rotation going on
-/// past the `refused` one; the refused index's follows. `retry` is the delay
-/// the round sets on cell 1 and reads the program's start against; the
-/// shipped delay stands again after it.
+/// ran, and one starts within one tick of it (R1); the other index's program
+/// is the next, the rotation going on past the refused one (`expect`, or the
+/// first started where the row leaves the rotation's place unnamed); the
+/// refused index's follows. `retry` is the delay the round sets on cell 1;
+/// the shipped delay stands again after it.
 fn refused_round(
     run: &mut Run<'_>,
     node: &mut Node,
     c1: &mut MiniClient,
-    (ns, ids, refused): (NsId, [IndexId; 2], IndexId),
-    (row, retry): (&'static str, Nanos),
+    (ns, ids, expect): (NsId, [IndexId; 2], Option<IndexId>),
+    (row, retry, busy): (&'static str, Nanos, bool),
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
         let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
         return run.report.violations.push(what);
     }
-    // The program refused is the first started, at cell 1's own leg.
-    fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
-    let traced = own_round(run, node, c1, (ns, ids), (row, true));
-    fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
+    let traced = own_round(run, node, c1, (ns, ids), (row, busy, Refusals::Once));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
     let (Some(trace), Ok(())) = (traced, shipped) else { return };
-    // The first start seen after the refusal.
-    let next = trace.refused_at.and_then(|(at, ..)| trace.starts.get(at).copied());
-    let (Some((_, before, after)), Some((id, quiet_at, started_at))) = (trace.refused_at, next)
-    else {
-        let starts: Vec<IndexId> = trace.starts.iter().map(|s| s.0).collect();
-        let what = format!("{row} VACUOUS: refused {:?}, starts {starts:?}", trace.refused_at);
+    let refused = trace.starts.first().map(|start| start.id);
+    let (Some(next), Some(refused)) = (after_refusal(&trace, 0), refused) else {
+        let starts: Vec<IndexId> = trace.starts.iter().map(|s| s.id).collect();
+        let what = format!("{row} VACUOUS: refused {:?}, starts {starts:?}", trace.refusals);
         return run.report.violations.push(what);
     };
-    if id == refused {
-        run.report.violations.push(format!("{row}: the refused {id:?} started next"));
+    let (next, bounds) = next;
+    if expect.is_some_and(|expect| expect != refused) {
+        run.report.violations.push(format!("{row}: {refused:?} refused, not {expect:?}"));
     }
-    // The refusal fell in (before, after]; the delay runs from it.
-    let retry = retry.0;
-    if started_at.0 < before.0 + retry {
-        let early = format!("{row}: the next program at {started_at:?}, before {retry} ns");
-        run.report.violations.push(early);
+    if next.id == refused {
+        run.report.violations.push(format!("{row}: the refused {refused:?} started next"));
     }
-    // A hang bound past the delay: four steps of the clock.
-    if quiet_at.0 > after.0 + retry + 4 * run.scenario.step_ns_max {
-        let late = format!("{row}: no program by {quiet_at:?}, past the delay's end");
-        run.report.violations.push(late);
+    delay_bounds(run, row, bounds, next, retry);
+    for id in [next.id, refused] {
+        if let Some(name) = name_of(&run.model, id) {
+            run.model.rebuild(&name);
+        }
     }
-    for id in [id, refused] {
+    quiet(run, node, row);
+    run.report.rows.push(row);
+}
+
+/// A refusal held on one of the two indexes asked on a quiet cell, `A` = 2
+/// (I22; the member's §6 refusal row): the held index's first attempt is
+/// refused, the other's program is the next, at the first tick past the
+/// cell's delay; the held index's next attempt, refused again, follows the
+/// other's end within one tick, at most one refused attempt a delay, and
+/// within two delays of its first refusal; its third starts within one tick
+/// of the delay from its second. Two generations: the other's, the held one's.
+fn held_round(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, ids): (NsId, [IndexId; 2]),
+) {
+    let row = "own-refused-held";
+    let Some(trace) = own_round(run, node, c1, (ns, ids), (row, false, Refusals::Held)) else {
+        return;
+    };
+    let retry = inf_server::limits::IDX_REBUILD_RETRY.0;
+    let order: Vec<IndexId> = trace.starts.iter().map(|s| s.id).collect();
+    let (Some(held), Some((other, first)), Some((third, second)), Some(&other_end)) = (
+        trace.starts.first().map(|s| s.id),
+        after_refusal(&trace, 0),
+        after_refusal(&trace, 1),
+        trace.ends.get(1),
+    ) else {
+        let what = format!("{row} VACUOUS: starts {order:?}, refusals {:?}", trace.refusals);
+        return run.report.violations.push(what);
+    };
+    if order != [held, other.id, held, held] {
+        run.report.violations.push(format!("{row}: starts {order:?}, not held, other, held, held"));
+    }
+    delay_bounds(run, row, first, other, Nanos(retry));
+    if let Some(next) = trace.starts.get(2) {
+        if next.tick > other_end + 1 {
+            let what = format!("{row}: the held index's next attempt {} ticks after", next.tick);
+            run.report.violations.push(format!("{what} the other's end at {other_end}"));
+        }
+        if next.at.0 < first.0.0 + retry {
+            run.report.violations.push(format!("{row}: two refused attempts within one delay"));
+        }
+        if next.at.0 > first.1.0 + 2 * retry {
+            run.report.violations.push(format!("{row}: the held index waited past two delays"));
+        }
+    }
+    delay_bounds(run, row, second, third, Nanos(retry));
+    for id in [other.id, held] {
         if let Some(name) = name_of(&run.model, id) {
             run.model.rebuild(&name);
         }
@@ -1030,72 +1097,150 @@ fn slot_behind_ticket(
     run.report.rows.push("slot");
 }
 
-/// What one round of cell 1's own programs showed, read at each step: each
-/// start's index with the clock before and at the step it was first seen,
-/// and the bounds of the refusal's step, if one was.
+/// The refusals a round of cell 1's own programs plants on its validate legs
+/// (`idx_validate_refuse`): none; the first program's; or held, the first
+/// program's and the refused index's next attempt, the other index's program
+/// running between them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusals {
+    None,
+    Once,
+    Held,
+}
+
+impl Refusals {
+    fn count(self) -> u64 {
+        match self {
+            Refusals::None => 0,
+            Refusals::Once => 1,
+            Refusals::Held => 2,
+        }
+    }
+}
+
+/// One start of cell 1's programs: its index, the clock of the iteration that
+/// started it and of the one before, and the step it was seen at. A step runs
+/// one loop iteration of each cell, so a step is one of cell 1's ticks.
+#[derive(Clone, Copy, Debug)]
+struct Start {
+    id: IndexId,
+    at: Nanos,
+    prev: Nanos,
+    tick: u64,
+}
+
+/// What one round of cell 1's own programs showed, read at each step.
 struct OwnTrace {
-    starts: Vec<(IndexId, Nanos, Nanos)>,
-    /// The starts seen before it, and the clock before and at its step.
-    refused_at: Option<(usize, Nanos, Nanos)>,
+    starts: Vec<Start>,
+    /// Each program's end: the step its request had left `InFlight` and the
+    /// ticket was free, or the next program had started.
+    ends: Vec<u64>,
+    /// Each refusal: the starts seen before it, and the clock of the iteration
+    /// it was seen after and the clock after it.
+    refusals: Vec<(usize, Nanos, Nanos)>,
 }
 
 /// A loss on cell 1 over `ids`, then steps until every request there has
-/// ended; at every step at most one of them is in flight (I18). `busy`
-/// keeps cell 1's client sending, so its MAINTAIN runs every iteration.
+/// ended, `planted` refusals among its programs. `busy` keeps cell 1's client
+/// sending, so its MAINTAIN runs beside a client. While a program holds the
+/// cell's one slot, step (2) asks the class for no permit, so the
+/// `idx-rebuild-tasks` census row counts no crossing.
 fn own_round(
     run: &mut Run<'_>,
     node: &mut Node,
     c1: &mut MiniClient,
     (ns, ids): (NsId, [IndexId; 2]),
-    (row, busy): (&str, bool),
+    (row, busy, planted): (&str, bool, Refusals),
 ) -> Option<OwnTrace> {
-    let counters = |node: &Node| node.plane(1).keyspace().idx_counters_total();
-    let before = counters(node);
-    // The call's own rounds run cell 1's MAINTAIN, so a program may start,
-    // or be refused, before the loop below reads: its bounds start here.
-    let mut then = run.clock.now();
+    let before = node.plane(1).keyspace().idx_counters_total();
+    let crossed = slot_crossings(node);
+    if planted != Refusals::None {
+        fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
+    }
     node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
     let key = run.key_on(1);
     let value = format!("\"{row}\"");
-    let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.tag", value.as_bytes()]);
-    run.expect_reply(row, &reply, b"+OK\r\n");
-    if counters(node).bracket_lost != before.bracket_lost + 1 {
+    // Sent, not called: the steps that run the lost write run cell 1's
+    // MAINTAIN too, so the trace reads from the send.
+    c1.send(node, &[b"JSON.SET", &key, b"$.tag", value.as_bytes()]);
+    let attempts = before.rebuild_attempts + 2 + planted.count();
+    let refused = before.rebuild_request_refused;
+    let trace = round_steps(run, node, c1, (ns, ids), (row, busy, planted, attempts, refused));
+    fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
+    if node.plane(1).keyspace().idx_counters_total().bracket_lost != before.bracket_lost + 1 {
         run.report.violations.push(format!("{row} VACUOUS: no bracket was lost"));
         return None;
     }
-    let refusals = u64::from(busy);
-    let mut trace = OwnTrace { starts: Vec::new(), refused_at: None };
+    let crossings = slot_crossings(node) - crossed;
+    if crossings != 0 {
+        let what = format!("{row}: the idx-rebuild-tasks row crossed {crossings} times, not 0");
+        run.report.violations.push(what);
+    }
+    trace
+}
+
+/// Cell 1's `idx-rebuild-tasks` census row's crossings: each a permit asked
+/// while its one slot held a task.
+fn slot_crossings(node: &Node) -> u64 {
+    node.plane(1).cap_census().row("idx-rebuild-tasks").map_or(0, |row| row.crossings)
+}
+
+/// The steps of [`own_round`] until cell 1's `attempts` have run and every
+/// request has ended: at every step at most one program in flight (I18), and
+/// each start, end and refusal traced. A held refusal's plant moves at each
+/// refusal ([`held_plant`]).
+fn round_steps(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    c1: &mut MiniClient,
+    (ns, ids): (NsId, [IndexId; 2]),
+    (row, busy, planted, attempts, refused): (&str, bool, Refusals, u64, u64),
+) -> Option<OwnTrace> {
+    let mut trace = OwnTrace { starts: Vec::new(), ends: Vec::new(), refusals: Vec::new() };
+    let (mut then, mut prev) = (run.clock.now(), run.clock.now());
     let mut was = [false; 2];
-    // One `PING` out at a time, each read before the row ends.
-    let mut pinging = false;
-    for _ in 0..STEPS_MAX {
+    let mut running: Option<usize> = None;
+    // One command out at a time, each read before the row ends: the lost
+    // write first, then a `PING` at a time on a busy cell.
+    let mut pinging = true;
+    let mut lost_write = true;
+    for tick in 0..STEPS_MAX {
         let now = run.clock.now();
         let ks = node.plane(1).keyspace();
         let requests = ids.map(|id| ks.idx_rebuild_request(ns, id));
+        let moved = ks.idx_counters_total();
+        drop(ks);
         let flying = requests.map(|r| r == Some(RebuildRequest::InFlight));
         if flying.iter().filter(|f| **f).count() > 1 {
             run.report.violations.push(format!("{row}: two programs in flight on cell 1"));
             return None;
         }
-        for (at, flies) in flying.into_iter().enumerate() {
-            if flies && !was[at] {
-                trace.starts.push((ids[at], then, now));
-            }
+        let started = (0..2).find(|&at| flying[at] && !was[at]);
+        let free = node.control.ddl_holder().is_none() || started.is_some();
+        if let Some(at) = running
+            && !flying[at]
+            && free
+        {
+            trace.ends.push(tick);
+            running = None;
+        }
+        if let Some(at) = started {
+            trace.starts.push(Start { id: ids[at], at: then, prev, tick });
+            running = Some(at);
         }
         was = flying;
-        let moved = ks.idx_counters_total();
-        if trace.refused_at.is_none()
-            && moved.rebuild_request_refused > before.rebuild_request_refused
-        {
-            trace.refused_at = Some((trace.starts.len(), then, now));
+        if moved.rebuild_request_refused - refused > trace.refusals.len() as u64 {
+            trace.refusals.push((trace.starts.len(), then, now));
+            held_plant(run, planted, trace.refusals.len());
         }
-        let attempts = 2 + refusals;
         let ended = node.control.ddl_holder().is_none()
-            && moved.rebuild_attempts == before.rebuild_attempts + attempts
+            && moved.rebuild_attempts == attempts
             && requests.iter().all(|r| *r == Some(RebuildRequest::None));
-        drop(ks);
-        if pinging && c1.recv(node).is_some() {
-            pinging = false;
+        if pinging && let Some(reply) = c1.recv(node) {
+            if lost_write {
+                run.expect_reply(row, &reply, b"+OK\r\n");
+            }
+            (pinging, lost_write) = (false, false);
         }
         if ended && !pinging {
             return Some(trace);
@@ -1104,13 +1249,56 @@ fn own_round(
             c1.send(node, &[b"PING"]);
             pinging = true;
         }
-        then = now;
+        (prev, then) = (then, now);
         if !run.step(node) {
             return None;
         }
     }
     run.report.violations.push(format!("{row}: stalled before its programs ended"));
     None
+}
+
+/// A held refusal's plant after its `refused`th refusal: after the first, the
+/// next `cells` validate legs pass (the other index's program asks every
+/// cell's) and the one after is refused, the held index's next attempt's own
+/// leg; after the second, or for a single refusal, none.
+fn held_plant(run: &Run<'_>, planted: Refusals, refused: usize) {
+    if planted == Refusals::Held && refused == 1 {
+        let next = FaultSpec::Nth(u64::from(run.scenario.cells) + 1);
+        fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, next);
+    } else {
+        fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
+    }
+}
+
+/// The start after refusal `n` and the refusal's clock bounds.
+fn after_refusal(trace: &OwnTrace, n: usize) -> Option<(Start, (Nanos, Nanos))> {
+    let &(seen, before, after) = trace.refusals.get(n)?;
+    trace.starts.get(seen).map(|start| (*start, (before, after)))
+}
+
+/// R1's two bounds on the program a refusal held back (the member's R1): it
+/// starts at an iteration whose clock is past the cell's delay from the
+/// refusal's iteration, and no iteration before it reached the delay's end
+/// from the refusal's later bound: it starts within one tick of the delay.
+fn delay_bounds(
+    run: &mut Run<'_>,
+    row: &str,
+    (before, after): (Nanos, Nanos),
+    next: Start,
+    retry: Nanos,
+) {
+    if next.at.0 < before.0 + retry.0 {
+        let early = format!("{row}: {:?} started at {:?}, before {} ns", next.id, next.at, retry.0);
+        run.report.violations.push(early);
+    }
+    if next.prev.0 >= after.0 + retry.0 {
+        let late = format!(
+            "{row}: {:?} started at {:?}, an iteration at {:?} past the delay's end before it",
+            next.id, next.at, next.prev
+        );
+        run.report.violations.push(late);
+    }
 }
 
 /// The stop races the apply fan (ADR-0227 D21 rule 1): cell 1's
