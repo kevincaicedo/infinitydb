@@ -190,7 +190,9 @@ pub(crate) struct StreamMark {
     armed: Cell<bool>,
     opened: Cell<Option<(OwnerGeneration, u64)>>,
     /// The streams a cap ended in the armed apply's open, for the apply's
-    /// observer: at most the cell's S, taken when the apply's events fire.
+    /// observer: at most the cell's S, in room the build reserved, cleared
+    /// and kept when the apply's events fire, so no open allocates
+    /// (ADR-0229 D3).
     capped: RefCell<Vec<StreamId>>,
 }
 
@@ -207,19 +209,24 @@ pub(crate) enum WholeOpen {
 }
 
 impl StreamMark {
-    /// The cell's S slots, built before it serves (ADR-0229 D3, D9).
+    /// The cell's S slots and the room for the S streams one open's cap
+    /// can end, built before it serves (ADR-0229 D3, D9).
     ///
     /// # Errors
-    /// [`ProducerStreams::new`]'s, before the cell serves.
+    /// [`ProducerStreams::new`]'s, before the cell serves; `Alloc` for the
+    /// room refused.
     pub(in crate::plane) fn build(streams_max: u32) -> Result<Rc<StreamMark>, CapError> {
         let producer = ProducerStreams::new(streams_max)?;
+        let mut capped = Vec::new();
+        let room = usize::try_from(streams_max).map_err(|_| CapError::Layout)?;
+        capped.try_reserve_exact(room).map_err(|_| CapError::Alloc)?;
         Ok(Rc::new(StreamMark {
             producer: RefCell::new(producer),
             request_token: Cell::new(FabricToken(0)),
             lent: Cell::new(Lent::Db(0)),
             armed: Cell::new(false),
             opened: Cell::new(None),
-            capped: RefCell::new(Vec::new()),
+            capped: RefCell::new(capped),
         }))
     }
 
@@ -268,9 +275,15 @@ impl StreamMark {
         Some((StreamId { request_token, owner_generation: generation.word() }, length))
     }
 
-    /// The streams a cap ended in the armed apply's open, taken.
-    pub(in crate::plane) fn take_capped(&self) -> Vec<StreamId> {
-        core::mem::take(&mut *self.capped.borrow_mut())
+    /// Each stream a cap ended in the armed apply's open, in the order the
+    /// cap ended them, then none: the room stays for the next open.
+    pub(in crate::plane) fn drain_capped(&self, mut each: impl FnMut(StreamId)) {
+        let count = self.capped.borrow().len();
+        for index in 0..count {
+            let stream = self.capped.borrow()[index];
+            each(stream);
+        }
+        self.capped.borrow_mut().clear();
     }
 
     /// The stream the armed apply's open took and its frame's bytes, taken.
@@ -323,7 +336,10 @@ impl StreamMark {
         let mut producer = self.producer.borrow_mut();
         let mut capped = |generation: OwnerGeneration, source: StreamSource| {
             let stream = source.stream(generation);
-            self.capped.borrow_mut().push(stream);
+            let mut capped = self.capped.borrow_mut();
+            // A cap ends at most S streams for one open: the build's room.
+            debug_assert!(capped.len() < capped.capacity(), "a capped stream past S");
+            capped.push(stream);
         };
         match producer.open(|mut ended| store.open_stream(&ask, &mut ended), source, &mut capped) {
             Ok(generation) => {
@@ -619,5 +635,43 @@ fn lent_store<'k>(keyspace: &'k mut inf_store::Keyspace, lent: Lent) -> Option<S
         Lent::Db(db) => Some(keyspace.db_mut(db)),
         Lent::Named(ns) => keyspace.ns_store_mut(ns),
         Lent::Cell => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+
+    use inf_fabric::{FabricToken, StreamId};
+
+    use super::StreamMark;
+
+    /// The streams a cap ends in one open, at most S, are noted in room the
+    /// build reserved (ADR-0229 D3, D9: the producer allocates nothing after
+    /// the cell's boot), and the walk that hands them to the observer
+    /// clears that room and keeps it: an open that caps streams, the first
+    /// or a later one, allocates nothing.
+    #[test]
+    fn the_capped_streams_are_noted_in_room_the_build_reserved() {
+        const S: u32 = 4;
+        let mark = StreamMark::build(S).expect("S slots");
+        let reserved = mark.capped.borrow().capacity();
+        assert!(reserved >= S as usize, "S entries reserved at the build, not {reserved}");
+        let base = mark.capped.borrow().as_ptr();
+        for round in 0..2u64 {
+            let streams: Vec<StreamId> = (1..=u64::from(S))
+                .map(|word| StreamId {
+                    request_token: FabricToken(round),
+                    owner_generation: NonZeroU64::new(word).expect("nonzero"),
+                })
+                .collect();
+            mark.capped.borrow_mut().extend_from_slice(&streams);
+            let mut seen = Vec::new();
+            mark.drain_capped(|stream| seen.push(stream));
+            assert_eq!(seen, streams, "round {round}: every capped stream, in its order");
+            assert!(mark.capped.borrow().is_empty(), "round {round}: none left");
+            let kept = mark.capped.borrow().as_ptr() == base;
+            assert!(kept, "round {round}: the reservation is kept");
+        }
     }
 }

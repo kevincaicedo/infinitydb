@@ -315,9 +315,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // its first event.
         let observer = &self.observer;
         let step = RetainedStep::Command;
-        for stream in self.producer.take_capped() {
+        self.producer.drain_capped(|stream| {
             observer.stream(&self.store, step, self.cell, now, StreamEvent::Abort { stream });
-        }
+        });
         let Some((stream, length_bytes)) = self.producer.opened_stream() else { return false };
         let begin = StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now };
         observer.stream(&self.store, step, self.cell, now, begin);
