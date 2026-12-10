@@ -292,7 +292,7 @@ impl CellLend<'_> {
             }
         );
         for body in ask.versions {
-            self.holds.capture(&owner, body.version(), snapshot);
+            self.holds.capture(&owner, body.version(), body.log_key, snapshot);
         }
         if ask.own_bytes > 0 {
             self.charge_own(own, &owner, ask.own_bytes);

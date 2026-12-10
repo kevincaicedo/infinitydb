@@ -753,3 +753,65 @@ fn same_class_blob_overwrite_rewrites_in_place() {
     reconcile(&s);
     assert_eq!(s.json_freeze(b"doc", now()).expect("ok").expect("present"), huge);
 }
+
+/// The scalar lane rewrites an unheld body in place, so it is the retained
+/// account's `edit`: each committed patch pushes one `Edited` naming the
+/// body, in every storage form (ADR-0229 A2, I35), and a probe that falls
+/// back pushes none. Red when the lane writes and logs nothing.
+#[test]
+fn a_scalar_patch_in_place_logs_one_edit_of_its_body() {
+    use inf_store::{ArenaKind, RetainedEffect};
+    let idoc = JsonParser::new().parse(br#"{"n":40,"enabled":false}"#).expect("fixture parses");
+    let number_path = compile(b"$.n").expect("path");
+    let forms = [
+        (StoreConfig::default(), ArenaKind::Record),
+        (
+            StoreConfig {
+                doc_inline_bytes_max: 0,
+                doc_morph_bytes_min: usize::MAX,
+                ..Default::default()
+            },
+            ArenaKind::Doc,
+        ),
+        (StoreConfig { doc_morph_bytes_min: 0, ..Default::default() }, ArenaKind::Doc),
+    ];
+    for (cfg, arena) in forms {
+        let mut keyspace = inf_store::Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        keyspace.arm_retained(64);
+        set(&mut keyspace.db_mut(0), b"doc", &idoc);
+        keyspace.drain_retained(1, false, |_, _| {});
+        for op in [ApplyOp::NumIncrBy(Number::I64(2)), ApplyOp::Toggle] {
+            let path = match op {
+                ApplyOp::Toggle => compile(b"$.enabled").expect("path"),
+                _ => number_path.clone(),
+            };
+            let verdict = keyspace.db_mut(0).json_patch_scalar(b"doc", &path, &op, now());
+            assert!(verdict.expect("patch").is_some(), "the document is present");
+            let mut edits = Vec::new();
+            keyspace.drain_retained(1, true, |batch, _| edits.extend_from_slice(batch));
+            let edit = match edits.as_slice() {
+                [RetainedEffect::Edited { version, bytes }] => Some((version.arena, *bytes)),
+                _ => None,
+            };
+            assert!(
+                edit.is_some_and(|(at, bytes)| at == arena && bytes > 0),
+                "one Edited of the {arena:?} body for {op:?}, read {edits:?}"
+            );
+        }
+        // A probe that falls back (the number's width changes) writes
+        // nothing and logs nothing.
+        let wide = keyspace.db_mut(0).json_patch_scalar(
+            b"doc",
+            &number_path,
+            &ApplyOp::NumIncrBy(Number::I64(1_000_000)),
+            now(),
+        );
+        assert!(wide.expect("patch").is_some(), "the document is present");
+        let mut effects = Vec::new();
+        keyspace.drain_retained(1, true, |batch, _| effects.extend_from_slice(batch));
+        assert!(effects.is_empty(), "a fallback logs nothing, read {effects:?}");
+    }
+}

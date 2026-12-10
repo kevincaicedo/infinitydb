@@ -56,7 +56,7 @@ use owners::{OwnerId, OwnerMark};
 
 #[cfg(feature = "test-support")]
 pub use effects::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
-pub(crate) use effects::{retained, retained_cause, retained_key};
+pub(crate) use effects::{LogKey, retained, retained_cause, retained_key};
 
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
 /// cell's hold table.
@@ -148,12 +148,19 @@ pub struct LiveBody {
     store: StoreKey,
     record: ArenaAddr,
     payload: DocPayload,
+    /// The key the open's `Captured` books this body's version to.
+    log_key: LogKey,
 }
 
 impl LiveBody {
     /// The version a hold on the body names.
     #[must_use]
     pub fn version(&self) -> VersionKey {
+        // The plant: the hold names the record, a document's shell, while
+        // its stream reads the body, which a retirement then frees inline.
+        if cfg!(inf_canary_reply_live_body_shell) {
+            return self.store.version(ArenaKind::Record, self.record.to_raw());
+        }
         let (arena, addr) = body_key(self.record, self.payload);
         self.store.version(arena, addr)
     }
@@ -191,17 +198,58 @@ pub enum Answer {
 }
 
 /// No reader holds the version it names: the proof an inline free or an
-/// in-place rewrite takes.
+/// in-place rewrite takes. Every write access a [`HeldArena`] grants
+/// through it owes the log its `Edited` (ADR-0229 A2, I35): the lane that
+/// wrote commits it ([`CellLend::edited`]) or states that no byte moved
+/// ([`Unheld::restored`]); under `test-support` a proof dropped with a
+/// write owed stops the cell, so no in-place lane can skip its edit.
 #[derive(Debug)]
 pub struct Unheld {
     key: VersionKey,
+    #[cfg(feature = "test-support")]
+    owed: std::cell::Cell<EditOwed>,
+}
+
+/// Whether a write through an [`Unheld`] awaits its `Edited`.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditOwed {
+    No,
+    Owed,
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for Unheld {
+    fn drop(&mut self) {
+        assert!(
+            std::thread::panicking() || self.owed.get() == EditOwed::No,
+            "an in-place write through an Unheld logged no Edited",
+        );
+    }
 }
 
 impl Unheld {
-    /// The version the answer names, for its log's `Retired` and `Edited`.
-    #[cfg(feature = "test-support")]
-    pub(crate) fn version(&self) -> VersionKey {
-        self.key
+    fn new(key: VersionKey) -> Unheld {
+        Unheld {
+            key,
+            #[cfg(feature = "test-support")]
+            owed: std::cell::Cell::new(EditOwed::No),
+        }
+    }
+
+    /// Write access granted through the proof: its edit is owed.
+    #[inline]
+    fn wrote(&self) {
+        #[cfg(feature = "test-support")]
+        self.owed.set(EditOwed::Owed);
+    }
+
+    /// Every byte written through the proof is as it was before: a probe
+    /// that declined before its first write, or a resize undone.
+    #[inline]
+    pub(crate) fn restored(&self) {
+        #[cfg(feature = "test-support")]
+        self.owed.set(EditOwed::No);
     }
 
     /// The address of the version the proof names, a record or a tape's
@@ -308,12 +356,17 @@ impl HeldArena {
     /// (`Arena::resize_in_place`), for a rewrite no reader can see.
     pub(crate) fn resize(&mut self, unheld: &Unheld, old: usize, new: usize) -> bool {
         self.own(unheld);
-        self.arena.resize_in_place(unheld.addr(), old, new)
+        let resized = self.arena.resize_in_place(unheld.addr(), old, new);
+        if resized {
+            unheld.wrote();
+        }
+        resized
     }
 
     /// The bytes of the version the proof names, to rewrite in place.
     pub(crate) fn bytes_mut(&mut self, unheld: &Unheld, len: usize) -> &mut [u8] {
         self.own(unheld);
+        unheld.wrote();
         self.arena.bytes_mut(unheld.addr(), len)
     }
 
@@ -337,6 +390,10 @@ impl HeldArena {
             (body.key.arena, body.key.addr),
             "the answer names another document's body",
         );
+        // An inline body is the record itself: its write is the body's.
+        if body.key.arena == ArenaKind::Record {
+            body.wrote();
+        }
         self.arena.bytes_mut(addr, len)
     }
 
@@ -344,6 +401,27 @@ impl HeldArena {
     /// its free: its root is the proof's.
     #[cfg(feature = "doc")]
     pub(crate) fn lend_tree(
+        &mut self,
+        unheld: &Unheld,
+        mem: inf_doc::DocMemReport,
+    ) -> (inf_doc::ArenaDoc, &mut Arena) {
+        unheld.wrote();
+        self.tree(unheld, mem)
+    }
+
+    /// The tree the proof names, with this arena, for its free: the proof
+    /// is spent, no edit owed.
+    #[cfg(feature = "doc")]
+    pub(crate) fn lend_tree_to_free(
+        &mut self,
+        unheld: Unheld,
+        mem: inf_doc::DocMemReport,
+    ) -> (inf_doc::ArenaDoc, &mut Arena) {
+        self.tree(&unheld, mem)
+    }
+
+    #[cfg(feature = "doc")]
+    fn tree(
         &mut self,
         unheld: &Unheld,
         mem: inf_doc::DocMemReport,
@@ -907,7 +985,7 @@ impl CellHolds {
     /// The act of a capture with no capacity test: a test's hold.
     #[cfg(test)]
     pub(crate) fn capture_act(&mut self, owner: &StreamOwner, key: VersionKey) {
-        self.capture(owner, key, false);
+        self.capture(owner, key, LogKey::NONE, false);
     }
 
     /// The counters of the caps an open meets and of a writer's step, the
@@ -931,7 +1009,7 @@ impl CellHolds {
         // The plant: the no-hold branch removed, so every free and rewrite
         // probes the table: the canary of the fast path's cost.
         if self.holds_live == 0 && !cfg!(inf_canary_reply_answer_probes_always) {
-            return Answer::Unheld(Unheld { key });
+            return Answer::Unheld(Unheld::new(key));
         }
         self.probe(key)
     }
@@ -940,7 +1018,7 @@ impl CellHolds {
         let listed = self.table.as_ref().and_then(|table| table.listed.get(key.listing_key()));
         match listed {
             Some(&entry) => Answer::Held(HeldMark { entry }),
-            None => Answer::Unheld(Unheld { key }),
+            None => Answer::Unheld(Unheld::new(key)),
         }
     }
 
@@ -1010,15 +1088,16 @@ impl CellHolds {
     /// found room: a hold record on the owner's list, and a served step,
     /// which stamps the version with the stall clock, shared or not
     /// (ADR-0229 D9, *Freshness*). A reserve hold is no reference.
-    fn capture(&mut self, owner: &StreamOwner, key: VersionKey, reserve: bool) {
+    fn capture(&mut self, owner: &StreamOwner, key: VersionKey, log_key: LogKey, reserve: bool) {
         retained!(
             self,
             RetainedEffect::Captured {
                 owner: EffectOwner::of(owner.id()),
                 version: key.into(),
-                key_hash: self.effects.key_hash,
+                key_hash: log_key.0,
             }
         );
+        let _ = log_key;
         let table = table_mut(&mut self.table);
         let now_ms = table.order.stall_ms();
         let at = match table.listed.get(key.listing_key()) {
@@ -1753,6 +1832,21 @@ impl CellLend<'_> {
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
 
+    /// An in-place rewrite through `unheld` committed, its body now
+    /// `bytes()` long: the act's one `Edited` (I35), whatever lane wrote.
+    /// `bytes` is read only when the log is armed.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(unused_variables, reason = "the bytes are the log's alone")
+    )]
+    pub(crate) fn edited(&mut self, unheld: &Unheld, bytes: impl FnOnce() -> u64) {
+        retained!(
+            self.holds,
+            RetainedEffect::Edited { version: unheld.key.into(), bytes: bytes() }
+        );
+        unheld.restored();
+    }
+
     /// Retires a record extent (ADR-0229 D9): unheld, freed inline; held,
     /// kept at its address, charged, out of its store's report, and the cap
     /// rule runs.
@@ -2250,10 +2344,21 @@ impl<'a> StoreMut<'a> {
     /// which a read answers absent and captures nothing for.
     pub fn live_body(&mut self, key: &[u8], now: Nanos) -> Option<LiveBody> {
         let (record, len) = self.resolve(key, now)?;
-        // The key the open's `Captured` books its version to (ADR-0229 A2).
-        retained_key!(self.lend, self.hash_key(key));
+        let log_key = self.log_key(key);
         let payload = crate::doc::payload_of(&self.store.arena, record, len);
-        Some(LiveBody { store: self.store_key(), record, payload })
+        Some(LiveBody { store: self.store_key(), record, payload, log_key })
+    }
+
+    /// The key the open's `Captured` books its version to (ADR-0229 A2),
+    /// hashed only when the log is armed.
+    #[cfg(feature = "test-support")]
+    fn log_key(&mut self, key: &[u8]) -> LogKey {
+        LogKey(if self.lend.retained_log().armed() { self.hash_key(key) } else { 0 })
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn log_key(&mut self, _: &[u8]) -> LogKey {
+        LogKey
     }
 
     /// The hold table's answer for the record at `addr`.

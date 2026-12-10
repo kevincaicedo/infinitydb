@@ -28,7 +28,6 @@
 use crate::store::StoreMut;
 use crate::store::Unheld;
 #[cfg(feature = "doc")]
-use crate::store::retained;
 #[cfg(feature = "doc")]
 use crate::store::{Answer, HeldArena, LiveBody};
 #[cfg(feature = "doc")]
@@ -341,6 +340,18 @@ pub(crate) struct DocStoreReport {
     pub scratch_bytes: u64,
 }
 
+/// A document body's bytes as its `Edited` names them: the record's for an
+/// inline body (the body is the record), the blob's for a tape, a tree's
+/// nodes and slack, as a retirement measures a payload.
+#[cfg(feature = "doc")]
+fn body_bytes(payload: DocPayload, record_len: usize) -> u64 {
+    match payload {
+        DocPayload::None | DocPayload::Inline { .. } => record_len as u64,
+        DocPayload::Blob { len, .. } => u64::from(len),
+        DocPayload::Tree { mem, .. } => (mem.node_bytes + mem.slack_bytes) as u64,
+    }
+}
+
 #[cfg(feature = "doc")]
 impl DocStore {
     /// The ADR-0043 scalar probe over the record at `(addr, len)` in
@@ -490,7 +501,7 @@ impl DocStore {
                 shift(&mut self.domain.intern_bytes, dict_len as usize, 0);
             }
             DocPayload::Tree { root, mem } => {
-                let (tree, arena) = self.arena.lend_tree(&unheld, mem);
+                let (tree, arena) = self.arena.lend_tree_to_free(unheld, mem);
                 debug_assert!(tree.root_ref() == root, "the answer names another tree");
                 tree.free(arena);
                 shift(&mut self.domain.arena_bytes, mem.node_bytes, 0);
@@ -977,7 +988,9 @@ impl StoreMut<'_> {
             admit,
             &unheld,
         );
-        let verdict = verdict.map_err(op_from_apply)?;
+        // A probe that errs, declines or is refused wrote nothing (ADR-0099
+        // A1): the write access it was lent leaves no edit.
+        let verdict = verdict.map_err(op_from_apply).inspect_err(|_| unheld.restored())?;
         match admitted {
             Some(Ok(InPlaceAdmit::Open(admit))) => {
                 debug_assert!(matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)));
@@ -985,9 +998,14 @@ impl StoreMut<'_> {
                 // The in-place lane's publishing write (ADR-0223 D5, step 5).
                 self.store.idx.publish(admit);
                 self.store.stats.json_scalar_patches_in_place += 1;
+                let arena = &self.store.arena;
+                self.lend.edited(&unheld, || body_bytes(payload_of(arena, addr, len), len));
             }
-            Some(Err(refusal)) => return Err(OpError::IndexMaintenance(refusal)),
-            Some(Ok(InPlaceAdmit::Declined)) | None => {}
+            Some(Err(refusal)) => {
+                unheld.restored();
+                return Err(OpError::IndexMaintenance(refusal));
+            }
+            Some(Ok(InPlaceAdmit::Declined)) | None => unheld.restored(),
         }
         Ok(Some(verdict))
     }
@@ -1328,13 +1346,8 @@ impl StoreMut<'_> {
         let (mut adoc, tree_arena) = self.store.docs.arena.lend_tree(&unheld, before);
         let outcome = edit(&mut adoc, tree_arena);
         let after = adoc.report();
-        retained!(
-            lend self.lend,
-            crate::store::RetainedEffect::Edited {
-                version: unheld.version().into(),
-                bytes: (after.node_bytes + after.slack_bytes) as u64,
-            }
-        );
+        // The tree is rewritten in both outcomes: a failure may have grown it.
+        self.lend.edited(&unheld, || (after.node_bytes + after.slack_bytes) as u64);
         // Physical accounting reconciles in both outcomes — the tree may
         // have grown before a failure; logical atomicity is S16's plan
         // phase (§3.4 R4), the store's guarantee is version/log untouched.
@@ -1483,13 +1496,6 @@ impl StoreMut<'_> {
                     let old_dict_len =
                         dict_len_of(self.store.docs.arena.bytes(blob_addr, old_blob_len));
                     if self.store.docs.arena.resize(&unheld, old_blob_len, stored.len()) {
-                        retained!(
-                            lend self.lend,
-                            crate::store::RetainedEffect::Edited {
-                                version: unheld.version().into(),
-                                bytes: stored.len() as u64,
-                            }
-                        );
                         let handle =
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);
@@ -1512,6 +1518,8 @@ impl StoreMut<'_> {
                                     dict_len as usize,
                                 );
                                 // One live document before and after: docs_live unchanged.
+                                // The edit is logged once its record committed.
+                                self.lend.edited(&unheld, || stored.len() as u64);
                                 Ok(())
                             }
                             Err(e) => {
@@ -1521,6 +1529,7 @@ impl StoreMut<'_> {
                                     old_blob_len,
                                 );
                                 debug_assert!(restored, "same-class blob resize is reversible");
+                                unheld.restored();
                                 Err(e)
                             }
                         };

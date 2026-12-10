@@ -74,6 +74,24 @@ macro_rules! retained_key {
 }
 pub(crate) use retained_key;
 
+/// The key hash a `Captured` books its version to (ADR-0229 A2), carried
+/// by the body its open read, so each capture of a many-key open names its
+/// own key. Without `test-support` it is empty: no hash is computed.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogKey(pub(crate) u64);
+#[cfg(not(feature = "test-support"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogKey;
+
+impl LogKey {
+    /// A capture no key names: a test's hold taken by the act alone.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) const NONE: LogKey = LogKey(0);
+    #[cfg(all(test, not(feature = "test-support")))]
+    pub(crate) const NONE: LogKey = LogKey;
+}
+
 #[cfg(feature = "test-support")]
 mod imp {
     use super::super::{Lent, VersionKey};

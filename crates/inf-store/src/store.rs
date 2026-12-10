@@ -48,7 +48,7 @@ pub use holds::{
 pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
 #[cfg(feature = "test-support")]
 pub use holds::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
-pub(crate) use holds::{retained, retained_cause, retained_key};
+pub(crate) use holds::{retained_cause, retained_key};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 

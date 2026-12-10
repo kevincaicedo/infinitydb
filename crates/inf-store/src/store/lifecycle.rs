@@ -26,7 +26,7 @@
 //! A rewrite that keeps its deadline changes nothing and pays nothing.
 
 use super::StoreMut;
-use super::{retained, retained_cause, retained_key};
+use super::{retained_cause, retained_key};
 use core::ops::Deref;
 
 use inf_alloc::Arena;
@@ -823,15 +823,9 @@ impl StoreMut<'_> {
             // replacement is a fresh allocation and it is retired Held.
             Some((addr, old_len)) => match self.answer_record(addr) {
                 Answer::Unheld(unheld) if self.store.arena.resize(&unheld, old_len, new_len) => {
-                    retained!(
-                        lend self.lend,
-                        crate::store::RetainedEffect::Edited {
-                            version: unheld.version().into(),
-                            bytes: new_len as u64,
-                        }
-                    );
                     self.overwrite_hook(hash, addr, spec.kind);
                     spec.write(self.store.arena.bytes_mut(&unheld, new_len));
+                    self.lend.edited(&unheld, || new_len as u64);
                     addr
                 }
                 // Unheld without room in place, or Held: a fresh copy.
