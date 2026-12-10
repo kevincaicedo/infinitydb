@@ -25,6 +25,8 @@ use std::path::Path;
 use inf_foundation::time::Nanos;
 use inf_log::fs::sim::{DiskCall, DiskPhase, SimDisk};
 
+use crate::driver::Clause;
+
 /// Tier-file unlinks one worker pass makes at most (the worker's jobs a
 /// pass, `inf_server::limits::RETIRE_WORKER_JOBS_PER_PASS`): the simulator
 /// runs one pass a step, so a step makes at most this many.
@@ -101,7 +103,11 @@ impl DropClause {
     }
 
     /// O3's per-step clause over one step's entries.
-    fn judge_step(&mut self, entries: &[inf_log::fs::sim::LoggedCall], breaches: &mut Vec<String>) {
+    fn judge_step(
+        &mut self,
+        entries: &[inf_log::fs::sim::LoggedCall],
+        breaches: &mut Vec<(Clause, String)>,
+    ) {
         let Some(step) = self.per_step.as_mut() else { return };
         if !step.judging {
             return;
@@ -115,20 +121,24 @@ impl DropClause {
             unlinks += 1;
             match entry.mark.map(|mark| mark.phase) {
                 Some(DiskPhase::Worker) => {}
-                phase @ (Some(DiskPhase::Cell(_)) | None) => breaches.push(format!(
-                    "RETIRE-STEP: {} unlinked under {phase:?}, not the worker's pass, after \
-                     recovery ({:?})",
-                    entry.path.display(),
-                    entry.call
-                )),
+                phase @ (Some(DiskPhase::Cell(_)) | None) => {
+                    let text = format!(
+                        "RETIRE-STEP: {} unlinked under {phase:?}, not the worker's pass, after \
+                         recovery ({:?})",
+                        entry.path.display(),
+                        entry.call
+                    );
+                    breaches.push((Clause::here(), text));
+                }
             }
         }
         step.unlinks_step_max = step.unlinks_step_max.max(unlinks);
         if unlinks > UNLINKS_PER_STEP_MAX {
-            breaches.push(format!(
+            let text = format!(
                 "RETIRE-STEP: {unlinks} tier-file unlinks in one step, above the pass's \
                  {UNLINKS_PER_STEP_MAX}"
-            ));
+            );
+            breaches.push((Clause::here(), text));
         }
     }
 
@@ -139,17 +149,19 @@ impl DropClause {
 
     /// Reads the unlink entries logged since the last call: each on a tier
     /// file of a namespace dropped before its mark must carry the worker's
-    /// mark. Returns each breach, and a log that overflowed.
-    pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<String> {
+    /// mark. Returns each breach, and a log that overflowed, each under the
+    /// clause of the line that decides it.
+    pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<(Clause, String)> {
         let entries = disk.logged_calls(self.next);
         self.next += entries.len();
         let mut breaches = Vec::new();
         if disk.calls_unlogged() > 0 {
-            breaches.push(format!(
+            let text = format!(
                 "DROP-CLAUSE: the disk's call log overflowed ({} calls unlogged): the clause \
                  cannot read every unlink",
                 disk.calls_unlogged()
-            ));
+            );
+            breaches.push((Clause::here(), text));
         }
         self.judge_step(&entries, &mut breaches);
         for entry in entries.iter().filter(|entry| entry.call == DiskCall::UnlinkTier) {
@@ -161,13 +173,16 @@ impl DropClause {
             }
             match mark.phase {
                 DiskPhase::Worker => self.engaged += 1,
-                DiskPhase::Cell(cell) => breaches.push(format!(
-                    "DROP-CLAUSE: cell {} unlinked {} of dropped namespace {ns} at {:?}, after \
-                     its DROP answered",
-                    cell.0,
-                    entry.path.display(),
-                    mark.at
-                )),
+                DiskPhase::Cell(cell) => {
+                    let text = format!(
+                        "DROP-CLAUSE: cell {} unlinked {} of dropped namespace {ns} at {:?}, \
+                         after its DROP answered",
+                        cell.0,
+                        entry.path.display(),
+                        mark.at
+                    );
+                    breaches.push((Clause::here(), text));
+                }
             }
         }
         breaches

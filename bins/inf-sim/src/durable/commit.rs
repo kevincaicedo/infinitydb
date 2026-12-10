@@ -103,10 +103,10 @@ impl CommitOracle {
                 && let Some(footer) = commits.footer
             {
                 report.ckpt_commits_judged += 1;
-                if let Some(what) = judge(cell, footer.end, commits.durable, disk) {
+                if let Some((clause, what)) = judge(cell, footer.end, commits.durable, disk) {
                     report
                         .violations
-                        .push(Clause::here(), format!("CKPT COMMIT seed {:#x} {what}", self.seed));
+                        .push(clause, format!("CKPT COMMIT seed {:#x} {what}", self.seed));
                 }
             }
             commits.open &= stats.manifests_published == commits.published;
@@ -142,33 +142,45 @@ fn owed(shard: &Path, list: &[SegmentId], disk: &SimDisk) -> Option<SegmentId> {
     list.iter().copied().find(|&id| !named(id))
 }
 
-/// What a commit says that its cell's log and disk do not hold.
-pub(super) fn judge(cell: usize, end: Option<u64>, durable: u64, disk: &SimDisk) -> Option<String> {
+/// What a commit says that its cell's log and disk do not hold, under the
+/// clause of the line that decides it.
+pub(super) fn judge(
+    cell: usize,
+    end: Option<u64>,
+    durable: u64,
+    disk: &SimDisk,
+) -> Option<(Clause, String)> {
     let Some(end) = end else {
-        return Some(format!(
-            "ckpt-captured: cell {cell}: the footer's last record is in no frame"
-        ));
+        let text = format!("ckpt-captured: cell {cell}: the footer's last record is in no frame");
+        return Some((Clause::here(), text));
     };
     if durable < end {
-        return Some(format!(
+        let text = format!(
             "ckpt-captured: cell {cell}: past the durable log: the footer's last record \
              ends at {end}, the log was durable through {durable}"
-        ));
+        );
+        return Some((Clause::here(), text));
     }
     let shard = shard_dir(cell);
     let named = match read_manifest(disk, &shard) {
         Ok(Some(named)) => named,
-        other => return Some(format!("ckpt-unnamed: cell {cell}: {other:?}")),
+        other => {
+            return Some((Clause::here(), format!("ckpt-unnamed: cell {cell}: {other:?}")));
+        }
     };
     let (listed, reach) = (named.segments.last().copied(), Lsn::from_u64(end).segment);
     if listed.is_none_or(|listed| listed < reach) {
-        return Some(format!(
+        let text = format!(
             "ckpt-list-short: cell {cell}: the list ends at {listed:?}, the footer's last \
              record is in {reach:?}"
-        ));
+        );
+        return Some((Clause::here(), text));
     }
     owed(&shard, &named.segments, disk).map(|id| {
-        format!("ckpt-list-owed: cell {cell}: the list names {id:?}, whose directory entry is owed")
+        let text = format!(
+            "ckpt-list-owed: cell {cell}: the list names {id:?}, whose directory entry is owed"
+        );
+        (Clause::here(), text)
     })
 }
 

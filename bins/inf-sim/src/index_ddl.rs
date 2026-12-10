@@ -879,7 +879,7 @@ fn refused_round(
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
         let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
-        return run.report.violations.push(Clause::here(), what);
+        return run.report.violations.push(Clause::named(row), what);
     }
     let traced = own_round(run, node, c1, (ns, ids), (row, busy, Refusals::Once));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
@@ -888,7 +888,7 @@ fn refused_round(
     let (Some(next), Some(refused)) = (after_refusal(&trace, 0), refused) else {
         let starts: Vec<IndexId> = trace.starts.iter().map(|s| s.id).collect();
         let what = format!("{row} VACUOUS: refused {:?}, starts {starts:?}", trace.refusals);
-        return run.report.violations.push(Clause::here(), what);
+        return run.report.violations.push(Clause::named(row), what);
     };
     let (next, bounds) = next;
     if expect.is_some_and(|expect| expect != refused) {
@@ -929,7 +929,7 @@ fn held_round(
 ) {
     if let Err(floor) = node.plane_mut(1).set_idx_rebuild_retry(retry) {
         let what = format!("{row}: the delay {retry:?} refused below its floor {floor:?}");
-        return run.report.violations.push(Clause::here(), what);
+        return run.report.violations.push(Clause::named(row), what);
     }
     let traced = own_round(run, node, c1, (ns, ids), (row, false, Refusals::Held));
     let shipped = node.plane_mut(1).set_idx_rebuild_retry(inf_server::limits::IDX_REBUILD_RETRY);
@@ -942,7 +942,7 @@ fn held_round(
         trace.ends.get(1),
     ) else {
         let what = format!("{row} VACUOUS: starts {order:?}, refusals {:?}", trace.refusals);
-        return run.report.violations.push(Clause::here(), what);
+        return run.report.violations.push(Clause::named(row), what);
     };
     if order != [held, other.id, held, held] {
         run.report.violations.push(
@@ -956,7 +956,7 @@ fn held_round(
             let what = format!("{row}: the held index's next attempt {} ticks after", next.tick);
             run.report
                 .violations
-                .push(Clause::here(), format!("{what} the other's end at {other_end}"));
+                .push(Clause::named(row), format!("{what} the other's end at {other_end}"));
         }
         if next.at.0 < first.0.0 + retry.0 {
             run.report
@@ -1333,7 +1333,7 @@ fn own_round<const N: usize>(
     let crossings = slot_crossings(node) - crossed;
     if crossings != 0 {
         let what = format!("{row}: the idx-rebuild-tasks row crossed {crossings} times, not 0");
-        run.report.violations.push(Clause::here(), what);
+        run.report.violations.push(Clause::named(row), what);
     }
     trace
 }
@@ -1448,14 +1448,14 @@ fn delay_bounds(
 ) {
     if next.at.0 < before.0 + retry.0 {
         let early = format!("{row}: {:?} started at {:?}, before {} ns", next.id, next.at, retry.0);
-        run.report.violations.push(Clause::here(), early);
+        run.report.violations.push(Clause::named(row), early);
     }
     if next.prev.0 >= after.0 + retry.0 {
         let late = format!(
             "{row}: {:?} started at {:?}, an iteration at {:?} past the delay's end before it",
             next.id, next.at, next.prev
         );
-        run.report.violations.push(Clause::here(), late);
+        run.report.violations.push(Clause::named(row), late);
     }
 }
 
@@ -1880,7 +1880,7 @@ fn wide_round(
             ];
             if moved != [0, 0] {
                 let what = format!("{row}: refused and overtaken moved {moved:?}, not [0, 0]");
-                run.report.violations.push(Clause::here(), what);
+                run.report.violations.push(Clause::named(row), what);
             }
             return wide_order(run, node, ids, row);
         }
@@ -1911,7 +1911,7 @@ fn wide_order(
     drop(ks);
     if moved.len() != ids.len() {
         let what = format!("{row}: {} of {} indexes moved a generation", moved.len(), ids.len());
-        run.report.violations.push(Clause::here(), what);
+        run.report.violations.push(Clause::named(row), what);
         return None;
     }
     moved.sort_unstable();

@@ -400,8 +400,8 @@ impl Run {
         self.node
             .step(&mut self.rng, &self.clock, &self.disk, self.step_ns_max)
             .map_err(|e| format!("step failed: {e}"))?;
-        for breach in self.drops.judge(&self.disk) {
-            self.fail(Clause::here(), breach);
+        for (clause, breach) in self.drops.judge(&self.disk) {
+            self.fail(clause, breach);
         }
         for breach in self.pace.judge(&self.disk) {
             self.fail(Clause::here(), breach);
@@ -1158,7 +1158,7 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     let label = window.label;
     if left > 0 {
         run.fail(
-            Clause::here(),
+            Clause::named(label),
             format!(
                 "{label}-BOUND: {left} of {} files left after {steps} steps (F {}, c {})",
                 bill.files, bill.files, bill.shards
@@ -1176,7 +1176,7 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     }
     if bill.files == 0 {
         run.fail(
-            Clause::here(),
+            Clause::named(label),
             format!("VACUOUS {label}-BOUND: the window opened with no file to retire"),
         );
     }

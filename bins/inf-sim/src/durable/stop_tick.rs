@@ -220,21 +220,26 @@ impl StopTick {
     pub(crate) fn judge(&self, seed: u64, node: &Node, cells: usize, report: &mut DurableReport) {
         let read = self.report(node, cells);
         report.stop_tick = Some(read.clone());
+        // Each clause is the line that decides it: one push records them all.
         let vacuous = if read.armed_at.is_none() {
-            Some("stop-tick-unheld — the stop never reached finish_stop".to_owned())
+            let text = "stop-tick-unheld — the stop never reached finish_stop";
+            Some((Clause::here(), text.to_owned()))
         } else if read.held_syncs_max == 0 {
-            Some("stop-tick-unheld — the driver held no log fdatasync while armed".to_owned())
+            let text = "stop-tick-unheld — the driver held no log fdatasync while armed";
+            Some((Clause::here(), text.to_owned()))
         } else if read.dirty_at_arming.is_empty() {
-            Some("stop-tick-uncovered — no cell's log was dirty at the arming".to_owned())
+            let text = "stop-tick-uncovered — no cell's log was dirty at the arming";
+            Some((Clause::here(), text.to_owned()))
         } else {
             read.dirty_at_arming.iter().find(|&&cell| read.covered_since[cell] == 0).map(|cell| {
-                format!(
+                let text = format!(
                     "stop-tick-uncovered — cell {cell} counted no covered tick since the arming"
-                )
+                );
+                (Clause::here(), text)
             })
         };
-        if let Some(vacuous) = vacuous {
-            report.violations.push(Clause::here(), format!("VACUOUS seed {seed:#x}: {vacuous}"));
+        if let Some((clause, vacuous)) = vacuous {
+            report.violations.push(clause, format!("VACUOUS seed {seed:#x}: {vacuous}"));
         }
     }
 }

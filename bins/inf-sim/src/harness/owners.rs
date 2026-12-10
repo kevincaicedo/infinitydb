@@ -21,35 +21,48 @@ use inf_server::ConnOwners;
 
 use crate::driver::{Clause, Violations};
 
+/// A breach of the clause `token` names: that clause and its text, which
+/// opens with the token, so the token printed is the clause keyed.
+fn breach(token: &'static str, counts: String) -> (Clause, String) {
+    (Clause::named(token), format!("{token}: {counts}"))
+}
+
 /// The per-step clauses on one cell's owners, with `clients` the runner's
 /// count of its clients on the cell that hold a slot (`None` where the
-/// runner holds no clients): the first one broken, as its token and counts.
-pub(crate) fn step_breach(owners: ConnOwners, clients: Option<usize>) -> Option<String> {
+/// runner holds no clients): the first one broken, as its clause and its
+/// token and counts.
+pub(crate) fn step_breach(owners: ConnOwners, clients: Option<usize>) -> Option<(Clause, String)> {
     let ConnOwners { held, retired, slots, share } = owners;
     let alive = held.checked_sub(retired);
     if alive.and_then(|alive| usize::try_from(alive).ok()) != Some(slots) {
-        return Some(format!(
-            "conn-tasks-unequal: {held} conn tasks held, {retired} of them Retired, {slots} slots"
+        return Some(breach(
+            "conn-tasks-unequal",
+            format!("{held} conn tasks held, {retired} of them Retired, {slots} slots"),
         ));
     }
     let share_slots = usize::try_from(share).unwrap_or(usize::MAX);
     if held > share || slots > share_slots {
-        return Some(format!("conn-over-share: {held} conn tasks, {slots} slots, share {share}"));
+        let counts = format!("{held} conn tasks, {slots} slots, share {share}");
+        return Some(breach("conn-over-share", counts));
     }
     match clients {
-        Some(clients) if clients > slots => Some(format!(
-            "conn-under-clients: {clients} clients hold a slot by their own reading, \
-             {slots} slots and {held} tasks held ({retired} Retired)"
+        Some(clients) if clients > slots => Some(breach(
+            "conn-under-clients",
+            format!(
+                "{clients} clients hold a slot by their own reading, {slots} slots and {held} \
+                 tasks held ({retired} Retired)"
+            ),
         )),
         Some(_) | None => None,
     }
 }
 
 /// The leak's clause at a settled node: no `conn` header Retired.
-pub(crate) fn settled_breach(owners: ConnOwners) -> Option<String> {
+pub(crate) fn settled_breach(owners: ConnOwners) -> Option<(Clause, String)> {
     let ConnOwners { held, retired, .. } = owners;
     (retired != 0).then(|| {
-        format!("conn-retired-kept: {retired} of {held} conn tasks Retired at a settled node")
+        let counts = format!("{retired} of {held} conn tasks Retired at a settled node");
+        breach("conn-retired-kept", counts)
     })
 }
 
@@ -74,16 +87,16 @@ impl OwnersJudge {
         clients: Option<usize>,
         at: &dyn std::fmt::Display,
     ) {
-        if let Some(breach) = step_breach(owners, clients) {
-            self.record(Clause::here(), cell, &breach, at);
+        if let Some((clause, breach)) = step_breach(owners, clients) {
+            self.record(clause, cell, &breach, at);
         }
     }
 
     /// The settled node's clause on `cell`'s owners ([`settled_breach`]),
     /// recorded as [`step`](Self::step)'s.
     pub(crate) fn settled(&mut self, cell: usize, owners: ConnOwners, at: &dyn std::fmt::Display) {
-        if let Some(breach) = settled_breach(owners) {
-            self.record(Clause::here(), cell, &breach, at);
+        if let Some((clause, breach)) = settled_breach(owners) {
+            self.record(clause, cell, &breach, at);
         }
     }
 
@@ -92,8 +105,8 @@ impl OwnersJudge {
         core::mem::take(&mut self.violations)
     }
 
-    /// Records a cell's first breach under its caller's clause, so a
-    /// per-step and a settled breach each print.
+    /// Records a cell's first breach under the clause its token names, so
+    /// each token's first breach prints, whichever cell breaks it.
     #[track_caller]
     fn record(&mut self, clause: Clause, cell: usize, breach: &str, at: &dyn std::fmt::Display) {
         if !self.breached[cell] {
@@ -111,8 +124,14 @@ mod tests {
         ConnOwners { held, retired, slots, share }
     }
 
-    fn token(breach: Option<String>) -> Option<String> {
-        breach.map(|text| text.split(':').next().unwrap_or_default().to_string())
+    /// A breach's clause and the token its text opens with.
+    fn token(breach: Option<(Clause, String)>) -> Option<(Clause, String)> {
+        breach.map(|(clause, text)| (clause, text.split(':').next().unwrap_or_default().into()))
+    }
+
+    /// The clause `token` names, and that token.
+    fn named(token: &'static str) -> Option<(Clause, String)> {
+        Some((Clause::named(token), token.to_string()))
     }
 
     /// The judge reads Retired apart: three held of which one Retired is two
@@ -121,19 +140,10 @@ mod tests {
     #[test]
     fn owners_judge_reads_retired_apart() {
         assert_eq!(step_breach(owners(3, 1, 2, 4), Some(2)), None, "green: alive = slots ≥ H");
-        assert_eq!(
-            token(step_breach(owners(3, 1, 3, 4), Some(2))).as_deref(),
-            Some("conn-tasks-unequal")
-        );
-        assert_eq!(
-            token(step_breach(owners(3, 1, 2, 4), Some(3))).as_deref(),
-            Some("conn-under-clients")
-        );
-        assert_eq!(
-            token(step_breach(owners(4, 0, 4, 3), None)).as_deref(),
-            Some("conn-over-share")
-        );
-        assert_eq!(token(settled_breach(owners(1, 1, 0, 4))).as_deref(), Some("conn-retired-kept"));
+        assert_eq!(token(step_breach(owners(3, 1, 3, 4), Some(2))), named("conn-tasks-unequal"));
+        assert_eq!(token(step_breach(owners(3, 1, 2, 4), Some(3))), named("conn-under-clients"));
+        assert_eq!(token(step_breach(owners(4, 0, 4, 3), None)), named("conn-over-share"));
+        assert_eq!(token(settled_breach(owners(1, 1, 0, 4))), named("conn-retired-kept"));
         assert_eq!(settled_breach(owners(2, 0, 2, 4)), None, "control: nothing Retired");
         let mut judge = OwnersJudge::new(2);
         judge.step(1, owners(3, 1, 3, 4), None, &"step 7");

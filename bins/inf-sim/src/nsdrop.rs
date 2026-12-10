@@ -374,7 +374,7 @@ fn watch_window(
     report: &mut NsDropWindowReport,
     client: &mut MiniClient,
     name: &[u8],
-    (tag, what): (&str, &str),
+    (tag, what): (&'static str, &str),
 ) -> Result<(), String> {
     let seed = world.seed;
     for _ in 0..STALL_STEPS {
@@ -382,7 +382,7 @@ fn watch_window(
         if names(&world.meta()?, name) {
             let name = String::from_utf8_lossy(name);
             report.violations.push(
-                Clause::here(),
+                Clause::named(tag),
                 format!(
                     "{tag} seed {seed:#x}: META names '{name}' inside {what}'s window: a lagging \
                  export brought it back"

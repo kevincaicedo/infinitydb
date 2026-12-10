@@ -869,13 +869,14 @@ impl Rig {
         }
     }
 
-    /// Every one of `names` is set, read by `reader`, else `token`.
-    fn expect_landed(&mut self, reader: usize, names: &[Vec<u8>], token: &str, who: &str) {
+    /// Every one of `names` is set, read by `reader`, else the clause
+    /// `token` names.
+    fn expect_landed(&mut self, reader: usize, names: &[Vec<u8>], token: &'static str, who: &str) {
         let landed = self.existing(reader, names);
         self.read("landed", landed as u64);
         if landed < names.len() {
             self.violate(
-                Clause::here(),
+                Clause::named(token),
                 format!("{token}: {landed} of {who}'s {} SETs ran", names.len()),
             );
         }
@@ -1424,7 +1425,10 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
             Form::Reset => "closed-queue-unengaged",
             Form::Fin => "sub-fin-unengaged",
         };
-        rig.violate(Clause::here(), format!("VACUOUS {token}: the close met no held pipeline"));
+        rig.violate(
+            Clause::named(token),
+            format!("VACUOUS {token}: the close met no held pipeline"),
+        );
     }
     rig
 }
@@ -1467,7 +1471,10 @@ fn registry_leg(seed: u64, form: Form) -> Rig {
             Form::Reset => "registry-unengaged",
             Form::Fin => "registry-fin-unengaged",
         };
-        rig.violate(Clause::here(), format!("VACUOUS {token}: the close met no held pipeline"));
+        rig.violate(
+            Clause::named(token),
+            format!("VACUOUS {token}: the close met no held pipeline"),
+        );
     }
     rig
 }

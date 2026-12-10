@@ -391,7 +391,7 @@ fn fault_cut(
         if client.recv(node).is_some() {
             run.report
                 .violations
-                .push(Clause::here(), format!("{point}: the verb answered before its cut"));
+                .push(Clause::named(point), format!("{point}: the verb answered before its cut"));
             return None;
         }
         run.report.scheduler_steps += 1;
@@ -399,12 +399,14 @@ fn fault_cut(
             Ok(()) => {}
             Err(_) if fault::fired(point) > fired => return Some(Landing::Exact),
             Err(err) => {
-                run.report.violations.push(Clause::here(), format!("{point}: step failed: {err}"));
+                run.report
+                    .violations
+                    .push(Clause::named(point), format!("{point}: step failed: {err}"));
                 return None;
             }
         }
     }
-    run.report.violations.push(Clause::here(), format!("{point}: the cut never fired"));
+    run.report.violations.push(Clause::named(point), format!("{point}: the cut never fired"));
     None
 }
 

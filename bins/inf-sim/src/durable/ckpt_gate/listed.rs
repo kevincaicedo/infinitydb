@@ -142,7 +142,7 @@ fn run(seed: u64, lands: Lands) -> Run {
     let committed = rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED);
     assert!(committed, "seed {seed}: the swap never committed");
     let named = read_manifest(&rig.fs.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
-    let commit = commit::judge(0, Some(end), end, &rig.fs.disk);
+    let commit = commit::judge(0, Some(end), end, &rig.fs.disk).map(|(_, what)| what);
     let owed = active_owed(&rig, &shard);
     rig.fs.disk.hold_barriers(None);
     let boot = match rig.cut_and_reboot() {

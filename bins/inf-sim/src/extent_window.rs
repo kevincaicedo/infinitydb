@@ -628,7 +628,7 @@ fn pump(
                 "extent-reply-wrong"
             };
             report.violations.push(
-                Clause::here(),
+                Clause::named(token),
                 format!(
                     "EXTENT WINDOW REPLY VIOLATION seed {seed:#x}: {token} — writer {} read {:?}",
                     writer.id,

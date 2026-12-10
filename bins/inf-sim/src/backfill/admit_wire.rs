@@ -96,7 +96,7 @@ impl Wire<'_> {
         &mut self,
         node: &mut Node,
         report: &mut BackfillReport,
-        (row, want): (&str, &[u8]),
+        (row, want): (&'static str, &[u8]),
         document: &[u8],
         mut arm: impl FnMut(&mut Node),
         mut engaged: impl FnMut(&Node, &IdxCounters) -> Option<String>,
@@ -113,13 +113,13 @@ impl Wire<'_> {
             judge(report, row, proto, &reply, want);
             if let Some(clause) = engaged(node, &counted) {
                 report.violations.push(
-                    Clause::here(),
+                    Clause::named(row),
                     format!("admit wire leg VACUOUS {row}: {which}: {clause}"),
                 );
             }
             if db0(node) != before {
                 report.violations.push(
-                    Clause::here(),
+                    Clause::named(row),
                     format!(
                         "admit wire leg {row}: {which}: the refused write changed cell 0's db 0"
                     ),
@@ -138,12 +138,12 @@ fn owned_key(router: &SlotRouter, row: &str, proto: usize) -> Vec<u8> {
 }
 
 /// The reply against the row's exact bytes.
-fn judge(report: &mut BackfillReport, row: &str, proto: usize, reply: &[u8], want: &[u8]) {
+fn judge(report: &mut BackfillReport, row: &'static str, proto: usize, reply: &[u8], want: &[u8]) {
     if reply != want {
         let (got, want) = (String::from_utf8_lossy(reply), String::from_utf8_lossy(want));
         let which = PROTOCOLS[proto];
         report.violations.push(
-            Clause::here(),
+            Clause::named(row),
             format!("admit wire leg {row}: {which} answered {got:?}, not {want:?}"),
         );
     }

@@ -1440,8 +1440,8 @@ fn drop_clause(
 ) -> Verdict {
     /// The idle steps the clause's engagement may take after the race.
     const DROP_CLAUSE_STEPS: u32 = 64;
-    for breach in clause.judge(cx.disk) {
-        cx.fail(Clause::here(), breach);
+    for (which, breach) in clause.judge(cx.disk) {
+        cx.fail(which, breach);
     }
     for _ in 0..DROP_CLAUSE_STEPS {
         if clause.engagement().is_none() {
@@ -1452,8 +1452,8 @@ fn drop_clause(
             return Err(());
         }
         cx.report.scheduler_steps += 1;
-        for breach in clause.judge(cx.disk) {
-            cx.fail(Clause::here(), breach);
+        for (which, breach) in clause.judge(cx.disk) {
+            cx.fail(which, breach);
         }
     }
     if let Some(vacuous) = clause.engagement() {
