@@ -1510,14 +1510,18 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
     let phase = node.plane(0).keyspace().idx_phase(ns, HOST_INDEX);
     match phase {
         Some(AttachState::Parked(ParkedBy::Mark(CellId(1)))) => {}
-        Some(AttachState::Parked(ParkedBy::Mark(by))) => run
-            .report
-            .violations
-            .push(Clause::here(), format!("park-cause: cell 0's copy parked by cell 1's mark names cell {}", by.0)),
-        _ => run.report.violations.push(Clause::here(), format!(
-            "fan-once: cell 0's copy, installed after its read of cell 1's mark, reads {phase:?}, \
-             not parked by it"
-        )),
+        Some(AttachState::Parked(ParkedBy::Mark(by))) => {
+            let text =
+                format!("park-cause: cell 0's copy parked by cell 1's mark names cell {}", by.0);
+            run.report.violations.push(Clause::here(), text);
+        }
+        _ => {
+            let text = format!(
+                "fan-once: cell 0's copy, installed after its read of cell 1's mark, reads \
+                 {phase:?}, not parked by it"
+            );
+            run.report.violations.push(Clause::here(), text);
+        }
     }
     run.trace.extend_from_slice(b"fan-once");
     run.report.rows.push("fan-once");

@@ -39,8 +39,8 @@ impl Model {
                         Some((
                             Clause::here(),
                             format!(
-                                "FALSE ABORT: T{} replied aborted ({reason}) but every owner published \
-                                 its leg",
+                                "FALSE ABORT: T{} replied aborted ({reason}) but every owner \
+                                 published its leg",
                                 i + 1
                             ),
                         ))
@@ -173,14 +173,16 @@ impl Model {
             None => (
                 Clause::here(),
                 format!(
-                    "DEPENDENT LEG: T{} aborted ({reason}) but the serial history commits its {label}",
+                    "DEPENDENT LEG: T{} aborted ({reason}) but the serial history \
+                     commits its {label}",
                     i + 1
                 ),
             ),
             Some(want) if want != reason => (
                 Clause::here(),
                 format!(
-                    "PROGRAM ORACLE: T{} aborted ({reason}) where the serial history aborts ({want})",
+                    "PROGRAM ORACLE: T{} aborted ({reason}) where the serial history \
+                     aborts ({want})",
                     i + 1
                 ),
             ),
