@@ -10,8 +10,7 @@ use inf_foundation::{CellId, KeyHasher, fault};
 
 use super::{
     BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
-    RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
-    programs_disjoint,
+    SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX, programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
@@ -27,7 +26,7 @@ use super::meter::{
     count_owed, eval_keys,
 };
 use super::verdict::{Role, Site, Verdict, verdict};
-use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree, ReplicaState};
+use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
 use crate::index_trim::{CellTrees, MarkedTree};
 use crate::instance::InstanceIssuer;
 use crate::limits::{BRACKET_KEY_BYTES_MAX, WRITE_SET_KEYS_MAX};
@@ -36,6 +35,7 @@ use crate::record::MAX_KEY_LEN;
 use crate::store::{CellStore, CopyResult, OpError, record_at};
 
 mod count;
+mod requests;
 mod scratch;
 mod walk;
 
@@ -922,25 +922,6 @@ impl CellIndexes {
         self.table.set_converged(id);
     }
 
-    /// The rebuild a lost bracket asked for `id`.
-    pub(crate) fn rebuild_request(&self, id: IndexId) -> Option<RebuildRequest> {
-        self.table.entry(id).map(|e| e.rebuild())
-    }
-
-    /// Settles each request a loss left owed, by this cell's replica at that
-    /// loss (ADR-0227 D13 step 3): a replica `Ready` asks for the node-wide
-    /// rebuild; a copy the loss itself parked or vetoed is the cell's to
-    /// restart (ADR-0216 D5).
-    pub(crate) fn settle_rebuild_requests(
-        &mut self,
-        replica: impl Fn(IndexId) -> Option<ReplicaState>,
-    ) {
-        if self.table.lost() == 0 {
-            return;
-        }
-        self.table.settle_requests(replica);
-    }
-
     pub(crate) fn read_mark(
         &mut self,
         m: (IndexId, u64, bool),
@@ -953,15 +934,6 @@ impl CellIndexes {
     /// [`AttachTable::word`]; a mark's read, [`AttachTable::read_mark`].
     pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64, bool)> {
         self.table.word(id)
-    }
-
-    /// The tick's restarts (ADR-0216 D5): answers how many it queued.
-    pub(crate) fn restart_owed(
-        &mut self,
-        issuer: &mut InstanceIssuer,
-        on_restart: &mut impl FnMut(IndexId),
-    ) -> u32 {
-        self.table.restart_owed(issuer, on_restart)
     }
 
     /// Arms or disarms replay-time maintenance (ADR-0227 D7).
