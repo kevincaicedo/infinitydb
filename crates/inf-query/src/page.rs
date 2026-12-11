@@ -10,6 +10,8 @@
 //! A page is bounded by entries **examined**, not matched: a selective
 //! residual never makes one page unbounded work (L6). A position is a pair,
 //! never a tree position: cursors re-seek, so rebalancing cannot break them.
+//! The pager knows no `LIMIT` and counts no match: a leg holds both, so the
+//! pager ends only at the range's end or its quota ([`ScanEnd`]).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -60,7 +62,9 @@ pub enum Seek {
 }
 
 /// Why a leg's page ended (ADR-0141 D3). Only `Exhausted` and `Limit` say
-/// no further page exists: a short page is never the range's end.
+/// no further page exists: a short page is never the range's end. The
+/// pager answers `Exhausted` or `Budget` ([`ScanEnd`]); `Limit` is the
+/// leg's, which holds the statement's `LIMIT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageEnd {
     /// The range ended: no entry past the frontier is in it.
@@ -72,13 +76,24 @@ pub enum PageEnd {
     Budget,
 }
 
-/// The caller's judgement of a peeked candidate.
+/// Why the pager shows no further candidate: the range's end or the scan
+/// quota, the two ends a scan has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// The candidate is buffered (or stubbed): it counts toward `LIMIT`.
-    Matched,
-    /// Rejected by the residual, or TTL-dead: passed.
-    Rejected,
+pub enum ScanEnd {
+    /// The range ended: no entry past the frontier is in it.
+    Exhausted,
+    /// The scan quota is spent; the frontier says where the next page
+    /// resumes.
+    Budget,
+}
+
+impl From<ScanEnd> for PageEnd {
+    fn from(end: ScanEnd) -> PageEnd {
+        match end {
+            ScanEnd::Exhausted => PageEnd::Exhausted,
+            ScanEnd::Budget => PageEnd::Budget,
+        }
+    }
 }
 
 /// The candidate [`RangePager::peek`] showed: a token, not a copy, since
@@ -107,15 +122,13 @@ pub struct RangePager {
     hi: RangeEdge,
     scan_quota: NonZeroU32,
     examined: u32,
-    matched: u32,
-    limit_remaining: Option<NonZeroU32>,
     /// The candidate shown and not yet consumed: a second `peek` shows it
     /// again, and the cursor does not move past it. Its key is `shown_key`.
     shown: Option<PkRef>,
     shown_key: Vec<u8>,
-    /// The page's end once the range ended (`Exhausted`) or the quota was
-    /// spent (`Budget`): the cursor is not read again.
-    ended: Option<PageEnd>,
+    /// The page's end once the range ended or the quota was spent: the
+    /// cursor is not read again.
+    ended: Option<ScanEnd>,
     /// `F`: the last consumed pair; `None` while nothing is consumed.
     frontier: Option<PagePosition>,
 }
@@ -125,10 +138,8 @@ impl RangePager {
     /// whichever is later. A resume pair is client input and may come from
     /// another statement over the same index, so a pair below `lo` seeds
     /// from `lo`: one clamp at the seek is a lower-edge check on every
-    /// candidate (ADR-0141 D3 step 2). `limit_remaining` is the statement's
-    /// `LIMIT` less the items earlier pages emitted (`None` = no `LIMIT`);
-    /// `scan_quota` bounds this page's work in entries examined; both are
-    /// nonzero by type, so a zero-work page and a spent `LIMIT` page nothing.
+    /// candidate (ADR-0141 D3 step 2). `scan_quota` bounds this page's work
+    /// in entries examined, nonzero by type, so no page is zero work.
     ///
     /// # Errors
     /// [`PageError::BadResumeKey`] for a resume key the key type refuses.
@@ -138,7 +149,6 @@ impl RangePager {
         resume: Option<(&PagePosition, Seek)>,
         key_type: IndexKeyType,
         scan_quota: NonZeroU32,
-        limit_remaining: Option<NonZeroU32>,
     ) -> Result<RangePager, PageError> {
         if let Some((r, _)) = resume
             && !edge_len_ok(r.key.len(), key_type)
@@ -169,8 +179,6 @@ impl RangePager {
             hi: hi.clone(),
             scan_quota,
             examined: 0,
-            matched: 0,
-            limit_remaining,
             shown: None,
             shown_key: Vec::new(),
             ended: None,
@@ -183,42 +191,38 @@ impl RangePager {
     /// same candidate again.
     ///
     /// # Errors
-    /// The [`PageEnd`] that stops the page: `Exhausted` past the range,
-    /// `Limit` once the leg holds the remaining `LIMIT`, `Budget` once the
-    /// scan quota is spent.
+    /// The [`ScanEnd`] that stops the page: `Exhausted` past the range,
+    /// `Budget` once the scan quota is spent.
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "bound: the quota check above returned unless `examined < scan_quota`"
     )]
-    pub fn peek(&mut self, tree: &IndexTree) -> Result<Peeked, PageEnd> {
+    pub fn peek(&mut self, tree: &IndexTree) -> Result<Peeked, ScanEnd> {
         if let Some(entry_ref) = self.shown {
             return Ok(Peeked { entry_ref });
         }
         if let Some(end) = self.ended {
             return Err(end);
         }
-        if self.limit_remaining.is_some_and(|left| self.matched >= left.get()) {
-            return Err(PageEnd::Limit);
-        }
         // ADR-0141 D3 step 4: the upper edge before the scan quota, so a
         // quota spent at the range's last entry ends the range, not the
         // page. The entry read past the quota is not examined.
         // The plant: the quota first, so the range's end costs one more page.
         if cfg!(inf_canary_page_quota_before_edge) && self.examined >= self.scan_quota.get() {
-            self.ended = Some(PageEnd::Budget);
-            return Err(PageEnd::Budget);
+            self.ended = Some(ScanEnd::Budget);
+            return Err(ScanEnd::Budget);
         }
         let Some((key, entry_ref)) = tree.cursor_next(&mut self.cursor) else {
-            self.ended = Some(PageEnd::Exhausted);
-            return Err(PageEnd::Exhausted);
+            self.ended = Some(ScanEnd::Exhausted);
+            return Err(ScanEnd::Exhausted);
         };
         if !self.hi.admits_from_above(key) {
-            self.ended = Some(PageEnd::Exhausted);
-            return Err(PageEnd::Exhausted);
+            self.ended = Some(ScanEnd::Exhausted);
+            return Err(ScanEnd::Exhausted);
         }
         if self.examined >= self.scan_quota.get() {
-            self.ended = Some(PageEnd::Budget);
-            return Err(PageEnd::Budget);
+            self.ended = Some(ScanEnd::Budget);
+            return Err(ScanEnd::Budget);
         }
         self.examined += 1;
         self.shown_key.clear();
@@ -235,19 +239,10 @@ impl RangePager {
         &self.shown_key
     }
 
-    /// Passes the candidate `peeked`: `F` moves to it, and a match counts
-    /// toward the leg's `LIMIT`.
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "bound: `matched < limit` or `matched < examined <= u32::MAX`, asserted"
-    )]
-    pub fn consume(&mut self, peeked: Peeked, verdict: Verdict) {
+    /// Passes the candidate `peeked`, matched or rejected: `F` moves to it.
+    pub fn consume(&mut self, peeked: Peeked) {
         let shown = self.shown.take();
         debug_assert_eq!(shown, Some(peeked.entry_ref), "consume takes the candidate peek showed");
-        if verdict == Verdict::Matched {
-            debug_assert!(self.matched < self.examined, "one match a candidate");
-            self.matched += 1;
-        }
         // `F` takes the shown key's buffer, and the next candidate's key is
         // written into `F`'s old one.
         match &mut self.frontier {
@@ -272,11 +267,5 @@ impl RangePager {
     #[must_use]
     pub fn examined(&self) -> u32 {
         self.examined
-    }
-
-    /// Candidates consumed as matches.
-    #[must_use]
-    pub fn matched(&self) -> u32 {
-        self.matched
     }
 }

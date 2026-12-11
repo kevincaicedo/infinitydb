@@ -428,10 +428,11 @@ Status column tracks arrival.
   `Seek::At` a `(key, ref)` pair, clamped to the lower edge;
   `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
   the scan quota (entries **examined**, not matched), then `peek` of a
-  candidate. `consume(peeked, verdict)` is the only call that moves the
-  frontier `F`, so a match the caller could not take is met again by the
-  next page; a page ends `PageEnd::{Exhausted, Limit, Budget}`, and only
-  `Budget` has a next page. The next page's seek from `W` = (key, pk) is
+  candidate. `consume(peeked)` is the only call that moves the frontier
+  `F`, so a match the caller could not take is met again by the next page.
+  The pager ends `ScanEnd::{Exhausted, Budget}`; it knows no `LIMIT`, which
+  the leg holds, so a leg's page ends `PageEnd::{Exhausted, Limit, Budget}`,
+  and only `Budget` has a next page. The next page's seek from `W` = (key, pk) is
   `merge::seek_for`'s: `After` on a cell under `W`'s, `Within` on `W`'s
   own (at the entry, its alias group's records up to `W.pk` passed by full
   primary key), `At` on a cell above.

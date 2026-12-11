@@ -1516,7 +1516,7 @@ ordered_rows=(
   # key bytes are left out, and a key past the key-bytes cap is admitted.
   "inf_canary_count_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_counted_index_sums_its_key_bytes a counted index's key bytes left the sum"
   # ADR-0024 A2.2: a count leg counts the members it matched, not the entries. Planted, the
-  # pager's matched entries are sent: two members of one entry count 1.
+  # leg counts entries with a match: two members of one entry count 1.
   "inf_canary_count_leg_counts_entries crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Exhausted, 2, 2)"
   # ADR-0024 A2.7: a count leg ends only between entries, so a resume after its position's
   # entry passes no member unread. Planted, the bound is checked after each member.

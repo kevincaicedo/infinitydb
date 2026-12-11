@@ -35,7 +35,7 @@ use inf_store::{IndexMember, IndexView, OpError, Resolved};
 
 use crate::access::RangeEdge;
 use crate::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
-use crate::page::{PageEnd, PageError, PagePosition, RangePager, Seek, Verdict};
+use crate::page::{PageEnd, PageError, PagePosition, RangePager, ScanEnd, Seek};
 use crate::predicate::{PredicateEvalError, PredicateVm};
 
 /// Where a leg starts: a position `(key, pk)`, the whole of one.
@@ -173,7 +173,7 @@ pub fn run_leg<S: LegSink>(
     });
     let resume_at = resume.as_ref().map(|(position, seek)| (position, *seek));
     let mut pager =
-        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), QL_SCAN_QUOTA, None)
+        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), QL_SCAN_QUOTA)
             .map_err(|PageError::BadResumeKey| LegError::BadResumeKey)?;
     let within = request
         .resume
@@ -184,14 +184,13 @@ pub fn run_leg<S: LegSink>(
     loop {
         let peeked = match pager.peek(view.tree()) {
             Ok(peeked) => peeked,
-            Err(end) => return Ok(leg.ended(end)),
+            Err(end) => return Ok(leg.ended(PageEnd::from(end))),
         };
         let key = pager.key_of(&peeked);
         let members = match view.resolve(key, peeked.entry_ref(), meter)? {
             Resolved::Members(members) => members,
             Resolved::Empty | Resolved::Over(_) => return Err(LegError::Found),
         };
-        let mut verdict = Verdict::Rejected;
         for member in members.iter() {
             let resumed =
                 within.filter(|(entry_ref, at, _)| *entry_ref == peeked.entry_ref() && *at == key);
@@ -203,14 +202,13 @@ pub fn run_leg<S: LegSink>(
                     if let Some(end) = leg.buffer(view, &member, key)? {
                         return Ok(leg.ended(end));
                     }
-                    verdict = Verdict::Matched;
                 }
             }
             if let Some(end) = leg.full(request) {
                 return Ok(leg.ended(end));
             }
         }
-        pager.consume(peeked, verdict);
+        pager.consume(peeked);
     }
 }
 
@@ -263,22 +261,12 @@ impl CountLeg {
         self.consumed = true;
     }
 
-    fn ended(mut self, end: PageEnd, pager: &RangePager) -> CountLeg {
+    fn ended(mut self, end: ScanEnd, pager: &RangePager) -> CountLeg {
         self.end = match end {
-            PageEnd::Exhausted => CountLegEnd::Exhausted,
-            PageEnd::Budget => CountLegEnd::Budget,
-            // A pager built with no `LIMIT` never answers `Limit`; the
-            // coordinator's reader refuses a `Budget` with its bound unspent.
-            PageEnd::Limit => {
-                debug_assert!(false, "a count leg asks no LIMIT");
-                CountLegEnd::Budget
-            }
+            ScanEnd::Exhausted => CountLegEnd::Exhausted,
+            ScanEnd::Budget => CountLegEnd::Budget,
         };
         self.examined = pager.examined();
-        // The plant: the pager's matched entries sent for the members.
-        if cfg!(inf_canary_count_leg_counts_entries) {
-            self.matched = pager.matched();
-        }
         self
     }
 }
@@ -305,7 +293,7 @@ pub fn run_count_leg(
         .map(|(key, pk)| PagePosition { key: key.to_vec(), entry_ref: view.entry_ref_of(pk) });
     let resume_at = resume.as_ref().map(|position| (position, Seek::After));
     let mut pager =
-        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), request.bound, None)
+        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), request.bound)
             .map_err(|PageError::BadResumeKey| LegError::BadResumeKey)?;
     let mut leg = CountLeg {
         end: CountLegEnd::Exhausted,
@@ -325,7 +313,7 @@ pub fn run_count_leg(
             Resolved::Members(members) => members,
             Resolved::Empty | Resolved::Over(_) => return Err(LegError::Found),
         };
-        let mut verdict = Verdict::Rejected;
+        let mut entry_matched = false;
         // No exit inside an entry: the member loop runs to the group's end.
         for member in members.iter() {
             let matched = match judge(&member, None, request.residual, meter)? {
@@ -335,18 +323,20 @@ pub fn run_count_leg(
                 Record::Matched => true,
             };
             leg.pass(key, member.key());
-            if matched {
+            // The plant: entries with a match counted for their members, so a
+            // group's second match is lost.
+            if matched && !(cfg!(inf_canary_count_leg_counts_entries) && entry_matched) {
                 leg.matched += 1;
-                verdict = Verdict::Matched;
             }
+            entry_matched |= matched;
             // The plant: the bound checked after each member, as the range
             // leg's `full` is, so a leg stops inside an entry.
             if cfg!(inf_canary_count_leg_stops_in_entry) && pager.examined() >= request.bound.get()
             {
-                return Ok(leg.ended(PageEnd::Budget, &pager));
+                return Ok(leg.ended(ScanEnd::Budget, &pager));
             }
         }
-        pager.consume(peeked, verdict);
+        pager.consume(peeked);
     }
 }
 

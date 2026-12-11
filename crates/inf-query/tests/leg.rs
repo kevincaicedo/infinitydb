@@ -22,7 +22,7 @@ use inf_query::leg::{
     run_count_leg, run_leg,
 };
 use inf_query::merge::{OrderKey, seek_for};
-use inf_query::page::PageEnd;
+use inf_query::page::{PageEnd, Seek};
 use inf_store::{
     COLLISION_KEY_PREFIX, IndexBinding, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec,
     IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId, PkRef, SetExpire, StoreConfig,
@@ -295,6 +295,38 @@ fn a_leg_ends_at_its_chunk_or_its_limit() {
     assert_eq!((page.end, pks(&page)), (PageEnd::Limit, vec![b"a".to_vec()]));
 }
 
+/// A statement's `LIMIT` bounds it across pages, not a page: each page's leg
+/// holds what the earlier pages left of it, resumed after the last page's
+/// frontier, and the page that reaches it ends `Limit` though the range
+/// holds more.
+#[test]
+fn a_limit_caps_the_total_across_pages() {
+    let keys: Vec<[u8; 1]> = (b'a'..=b'h').map(|key| [key]).collect();
+    let docs: Vec<(&[u8], i64, Option<Nanos>)> =
+        keys.iter().zip(1..).map(|(key, v)| (&key[..], v, None)).collect();
+    let mut ks = fixture(&docs);
+    let all = RangeEdge::Unbounded;
+    let (mut served, mut left, mut pages) = (Vec::new(), 5u32, 0);
+    let mut resume: Frontier = None;
+    let end = loop {
+        let mut page = request(&all, &all);
+        page.items = core::num::NonZeroU32::new(3).expect("three");
+        page.limit_remaining = core::num::NonZeroU32::new(left);
+        page.resume = resume.as_ref().map(|(key, pk)| LegResume { seek: Seek::After, key, pk });
+        let answer = leg(&mut ks, &page).expect("a page");
+        served.extend(pks(&answer));
+        left -= u32::try_from(answer.items.len()).expect("a page's items");
+        pages += 1;
+        if answer.end != PageEnd::Budget {
+            break answer.end;
+        }
+        resume = answer.frontier;
+    };
+    assert_eq!((end, pages), (PageEnd::Limit, 2), "LIMIT ends the statement, not the range");
+    let first_five: Vec<Vec<u8>> = keys[..5].iter().map(|key| key.to_vec()).collect();
+    assert_eq!(served, first_five, "LIMIT bounds the statement, not the page");
+}
+
 /// The frontier rule (ADR-0141 D4): a match that does not fit while the leg
 /// holds an item is not consumed, so the next page meets it. Planted
 /// (`leg_passes_unfit`), `F` passes it and the resume skips it.
@@ -427,8 +459,8 @@ fn count(ks: &mut Keyspace, resume: Option<(&[u8], &[u8])>, bound: u32, now: Nan
 /// entry's first member rejected (its deadline passed: `judge`'s `Rejected`,
 /// the residual's verdict too). A count leg counts members, not entries,
 /// ends only between entries, and resumed `After` its position reads no
-/// member twice. Planted, `count_leg_counts_entries` sends the pager's 2
-/// for the 3, and `count_leg_stops_in_entry` stops at bound 1 on the first
+/// member twice. Planted, `count_leg_counts_entries` counts the 2 entries
+/// with a match for the 3 members, and `count_leg_stops_in_entry` stops at bound 1 on the first
 /// member, so the resumed page passes the second: 2 over both pages.
 #[test]
 fn a_count_leg_counts_members_and_resumes_after_its_entry() {
