@@ -238,35 +238,57 @@ fn a_reply_in_a_buffer_past_one_chunk_is_held_within_one() {
     assert_eq!(node.query_gather_held_bytes.get(), gauge, "the capacity held and the positions");
 }
 
+/// A page's gather at `cells` cells, full at D2.3's count: a receiver a
+/// leg's reply of one inline item, but the reply at `stub_place`, its leg's
+/// one stub. With the stub's cell, pk and reply.
+fn full_with_stub(
+    node: &Rc<NodeInfo>,
+    derive: &Derive,
+    cells: u16,
+    stub_place: u32,
+) -> (Gather, CellId, Vec<u8>, ReplyHandle) {
+    let mut gather = gather(node, cells);
+    let mut stub = None;
+    for reply in 0..crate::limits::ql_page_receivers(cells).receivers() {
+        let cell = CellId(u16::try_from(reply % u32::from(cells)).expect("a cell"));
+        let pk = pk_on(derive, cell);
+        let bytes = if reply == stub_place { stub_at(&pk) } else { one_item(&pk, &tape("{}")) };
+        let page = gather.ingest(derive, (cell, None), bytes, &mut drop_buf).ok().expect("a page");
+        if let Some(Shipped::Stub { reply, .. }) = page.items().first().map(|i| i.shipped) {
+            stub = Some((cell, pk, reply));
+        }
+    }
+    let (cell, pk, handle) = stub.expect("the stub's leg");
+    (gather, cell, pk, handle)
+}
+
 /// A fetched stub takes its leg's receiver (ADR-0241 D2.3): the reuse
 /// arm's two steps over a page's gather at 1, 32 and 33 cells, each full at
-/// D2.3's count with the stub's leg among its receivers. The stub's
-/// receiver goes back and its capacity leaves the gauge; then the fetch's
-/// reply, in a buffer of two chunks, is held at the stub's place within one
-/// chunk, so the page holds its count and no more. A read past one chunk is
-/// no receiver of the gather: `Bound::FetchHere` takes the reply limit's
-/// receipt, which `measure_fetched` alone makes. The plant
-/// `inf_canary_ql_fetch_new_receiver` admits the fetch at a new place: past
-/// the count, at `hold`.
+/// D2.3's count, the stub's reply at the first place, the middle and the
+/// last: a first round holds its replies in settle order, so a release that
+/// vacates only the last place is caught. The stub's receiver goes back and
+/// its capacity leaves the gauge; then the fetch's reply, in a buffer of two
+/// chunks, is held at the stub's place within one chunk, so the page holds
+/// its count and no more, and its pair is read back from there. A fetch
+/// refused after the release (ADR-0241 D2.6) leaves the place empty: `held`
+/// answers `Stuck` there and the gather's drop leaves the gauge at its
+/// before-state. A read past one chunk is no receiver of the gather:
+/// `Bound::FetchHere` takes the reply limit's receipt, which
+/// `measure_fetched` alone makes. The plant `inf_canary_ql_fetch_new_receiver`
+/// admits the fetch at a new place: past the count, at `hold`.
 #[test]
 fn a_fetched_stub_takes_its_legs_receiver() {
     for cells in [1u16, 32, 33] {
         let derive = derive(cells);
-        let node = node();
-        let mut gather = gather(&node, cells);
         let count = crate::limits::ql_page_receivers(cells).receivers();
-        let mut stub = None;
-        for reply in 0..count {
-            let cell = CellId(u16::try_from(reply % u32::from(cells)).expect("a cell"));
-            let pk = pk_on(&derive, cell);
-            let bytes = if reply + 1 == count { stub_at(&pk) } else { one_item(&pk, &tape("{}")) };
-            let page =
-                gather.ingest(&derive, (cell, None), bytes, &mut drop_buf).ok().expect("a page");
-            if let Some(Shipped::Stub { reply, .. }) = page.items().first().map(|i| i.shipped) {
-                stub = Some((cell, pk, reply));
-            }
-        }
-        let (cell, pk, handle) = stub.expect("the stub's leg");
+        let stub_place = match cells {
+            1 => 0,
+            32 => count / 2,
+            _ => count - 1,
+        };
+        let node = node();
+        let (mut gather, cell, pk, handle) = full_with_stub(&node, &derive, cells, stub_place);
+        assert_eq!(handle.reply(), stub_place, "cells {cells}: the stub's reply its place");
         let full = node.query_gather_held_bytes.get();
         let stub_capacity = receiver(&gather, handle.reply()).capacity();
         let into = gather.release(handle, &mut drop_buf).ok().expect("its receiver released");
@@ -274,7 +296,7 @@ fn a_fetched_stub_takes_its_legs_receiver() {
         let record = LegPosition { key: b"k", pk: &pk };
         let at = FetchAt { sent: Some(record), record };
         let mut reply = Vec::with_capacity(2 * REPLY_CHUNK_BYTES_MAX);
-        reply.extend_from_slice(&fetched_at(&pk, &tape("{}")));
+        reply.extend_from_slice(&fetched_at(&pk, &tape(r#"{"fetched":1}"#)));
         let fetched = gather.fetch_ingest(&derive, (cell, at), (reply, into), &mut drop_buf);
         let Ok(Fetched::Inline(item)) = fetched else { panic!("cells {cells}: the fetch's item") };
         let receivers = gather.receivers.len();
@@ -288,6 +310,34 @@ fn a_fetched_stub_takes_its_legs_receiver() {
         );
         let on = node.query_gather_held_bytes.get();
         assert!(on >= released + held, "cells {cells}: the fetch's capacity on the gauge after");
+        let item = gather.held(item).ok().expect("the fetch's item held at the stub's place");
+        let mut pair = OpenReply::new(Vec::new());
+        gather.write_pair(item, &mut RespWriter::new(pair.reply(), Protocol::Resp2));
+        let mut want = format!("${}\r\n", pk.len()).into_bytes();
+        want.extend_from_slice(&pk);
+        want.extend_from_slice(b"\r\n$13\r\n{\"fetched\":1}\r\n");
+        assert_eq!(pair.finish().into_bytes(), want, "cells {cells}: the fetched document's pair");
+        drop(gather);
+        assert_eq!(node.query_gather_held_bytes.get(), 0, "cells {cells}: nothing after its drop");
+        // The fetch refused after the release: nothing held, its place empty.
+        let (mut gather, cell, pk, handle) = full_with_stub(&node, &derive, cells, stub_place);
+        let into = gather.release(handle, &mut drop_buf).ok().expect("its receiver released");
+        let released = node.query_gather_held_bytes.get();
+        let record = LegPosition { key: b"k", pk: &pk };
+        let at = FetchAt { sent: Some(record), record };
+        let end = LegEnd::Refused(LegRefusal::Unbound);
+        let mut reply = Vec::new();
+        encode_page_reply(&PageReply { end, frontier: None, items: Vec::new() }, &mut reply);
+        let fetched = gather.fetch_ingest(&derive, (cell, at), (reply, into), &mut drop_buf);
+        assert!(
+            matches!(fetched, Err(QlFailure::Refused(LegRefusal::Unbound))),
+            "cells {cells}: the fetch's refusal"
+        );
+        assert_eq!(node.query_gather_held_bytes.get(), released, "cells {cells}: nothing held");
+        let place = gather.held(ItemHandle::new(stub_place, 0));
+        assert!(matches!(place, Err(QlFailure::Stuck)), "cells {cells}: the stub's place empty");
+        drop(gather);
+        assert_eq!(node.query_gather_held_bytes.get(), 0, "cells {cells}: the before-state");
     }
 }
 
