@@ -311,3 +311,24 @@ fn a_freeze_that_fails_partway_clears_the_frame_before_the_error_line() {
     assert!(frame.bytes.is_empty(), "the frame is cleared");
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "and kept");
 }
+
+/// A gate's refusal maps to the leg's class by one match: the binding gone
+/// is `Unbound`; an alias walk past a limit `LimitReached`, the index open;
+/// a window by its reply class, a walking rebuild `CapacityBusy` and a
+/// stopped one `LimitReached`.
+#[test]
+fn a_gate_refusal_is_the_legs_class_by_its_reply() {
+    use inf_store::{AliasLimit, IdxMaintRefusal, IndexBindError, IndexReadRefusal};
+    let rows = [
+        (IndexReadRefusal::Binding(IndexBindError::UnknownIndex), LegRefusal::Unbound),
+        (
+            IndexReadRefusal::AliasOver { limit: AliasLimit::Members, log: false },
+            LegRefusal::LimitReached,
+        ),
+        (IndexReadRefusal::Window(IdxMaintRefusal::RebuildWindowWalking), LegRefusal::CapacityBusy),
+        (IndexReadRefusal::Window(IdxMaintRefusal::RebuildWindowStopped), LegRefusal::LimitReached),
+    ];
+    for (refusal, class) in rows {
+        assert_eq!(super::leg_refusal(refusal), Ok(class), "{refusal:?}");
+    }
+}

@@ -16,6 +16,7 @@ use inf_foundation::time::Clock;
 use inf_query::cursor::CursorKind;
 use inf_query::merge::Shipped;
 use inf_query::page::PageEnd;
+use inf_query::partiql::compile;
 use inf_store::{
     IndexBinding, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexState, JsonSetOptions,
     NsMode, NsSpec, index_key_encode,
@@ -415,6 +416,11 @@ fn three_cells() -> Rig {
 /// `INF.QL statement` on cell 0 by a task of `units` gate units, every
 /// cell run a round between polls until it answers.
 fn ql_under(rig: &mut Rig, units: u32, statement: &[u8]) -> Vec<u8> {
+    ql_reply_under(rig, units, statement).into_bytes()
+}
+
+/// [`ql_under`]'s whole reply, its outcome with it.
+fn ql_reply_under(rig: &mut Rig, units: u32, statement: &[u8]) -> OwnedReply {
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(units).expect("a task's units");
     let argv: [&[u8]; 2] = [b"INF.QL", statement];
@@ -422,7 +428,7 @@ fn ql_under(rig: &mut Rig, units: u32, statement: &[u8]) -> Vec<u8> {
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..64 {
         if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
-            return reply.into_bytes();
+            return reply;
         }
         rig.rounds(1);
     }
@@ -443,4 +449,156 @@ fn a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again() {
     assert!(wide.starts_with(b"*2\r\n$-1\r\n*12\r\n"), "six pairs and the null: {shown}");
     let narrow = ql_under(&mut rig, 1, statement);
     assert_eq!(narrow, wide, "the page under one unit is the page under 32");
+}
+
+/// Each failure's arm, so the rows below are held to cover every one: a
+/// new variant does not compile here until it has an arm, and `ARMS` and
+/// a row follow it.
+fn arm(failure: &QlFailure) -> usize {
+    match failure {
+        QlFailure::Syntax => 0,
+        QlFailure::Statement(_) => 1,
+        QlFailure::Cursor(CursorRefusal::BadCursor) => 2,
+        QlFailure::Cursor(CursorRefusal::StaleCursor) => 3,
+        QlFailure::Refused(LegRefusal::Unbound) => 4,
+        QlFailure::Refused(LegRefusal::CapacityBusy) => 5,
+        QlFailure::Refused(LegRefusal::LimitReached) => 6,
+        QlFailure::Leg(LegLine::Here(_)) => 7,
+        QlFailure::Leg(LegLine::Peer(_)) => 8,
+        QlFailure::LegInternal => 9,
+        QlFailure::Stuck => 10,
+        QlFailure::Send(_) => 11,
+        QlFailure::NotServed(_) => 12,
+    }
+}
+
+const ARMS: usize = 13;
+
+/// A reply a peer or a send answered whole: an error line, outcome `Error`.
+fn kept(line: &[u8]) -> OwnedReply {
+    OwnedReply::received(line.to_vec(), ReplyOutcome::Error).expect("bytes")
+}
+
+/// Every failure and the bytes it answers, one row an arm or more.
+fn every_failure(
+    shared: &Shared<impl PlaneObserver, impl SegmentFs + Clone>,
+) -> Vec<(QlFailure, Vec<u8>)> {
+    let error = compile(b"SELECT", &Catalog(&shared.store.borrow())).err().expect("refused");
+    let statement = format!("-ERR {error}\r\n").into_bytes();
+    let line = |text: &str| text.as_bytes().to_vec();
+    vec![
+        (QlFailure::Syntax, line("-ERR syntax error\r\n")),
+        (QlFailure::Statement(error), statement),
+        (QlFailure::Cursor(CursorRefusal::BadCursor), line("-ERR invalid cursor\r\n")),
+        (
+            QlFailure::Cursor(CursorRefusal::StaleCursor),
+            line("-ERR stale query, re-issue the statement\r\n"),
+        ),
+        (
+            QlFailure::Refused(LegRefusal::Unbound),
+            line("-ERR stale query, re-issue the statement\r\n"),
+        ),
+        (QlFailure::Refused(LegRefusal::CapacityBusy), line("-TRYAGAIN index capacity in use\r\n")),
+        (QlFailure::Refused(LegRefusal::LimitReached), line("-ERR index limit reached\r\n")),
+        (
+            QlFailure::Leg(LegLine::Here("ERR predicate fuel exhausted")),
+            line("-ERR predicate fuel exhausted\r\n"),
+        ),
+        (
+            QlFailure::Leg(LegLine::Peer(kept(b"-ERR predicate fuel exhausted\r\n"))),
+            line("-ERR predicate fuel exhausted\r\n"),
+        ),
+        (QlFailure::LegInternal, line("-ERR internal: query leg\r\n")),
+        (QlFailure::Stuck, line("-ERR internal: query page\r\n")),
+        (
+            QlFailure::Send(kept(b"-ERR cross-cell execution failed\r\n")),
+            line("-ERR cross-cell execution failed\r\n"),
+        ),
+        (
+            QlFailure::NotServed(NOT_SERVED_POINT),
+            line("-ERR 'inf.ql' a $key point is not served by this build\r\n"),
+        ),
+        (
+            QlFailure::NotServed(NOT_SERVED_SCAN),
+            line("-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n"),
+        ),
+        (
+            QlFailure::NotServed(NOT_SERVED_STUB),
+            line("-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n"),
+        ),
+    ]
+}
+
+/// Every failure answers its line byte for byte, in RESP2 and RESP3, as
+/// its reply's top-level frame, so its outcome is `Error`; a reply a peer
+/// or a send answered whole moves as itself, outcome and all, never pasted
+/// into a reply whose outcome reads `Success`. The plant
+/// `inf_canary_ql_kept_reply_pasted` pastes it: its outcome reads `Success`.
+#[test]
+fn every_failure_answers_its_line_with_outcome_error() {
+    let rig = Rig::with_namespaces(1, &[]);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let mut arms = [false; ARMS];
+        for (failure, want) in every_failure(&shared) {
+            let at = arm(&failure);
+            arms[at] = true;
+            let reply = failure.into_reply(&shared, proto);
+            let shown = String::from_utf8_lossy(reply.bytes()).into_owned();
+            assert_eq!(reply.bytes(), want, "arm {at}, {proto:?}: {shown}");
+            assert_eq!(
+                reply.outcome(),
+                ReplyOutcome::Error,
+                "arm {at}, {proto:?}: outcome {shown}"
+            );
+        }
+        assert!(arms.iter().all(|&hit| hit), "a row for every arm: {arms:?}");
+    }
+}
+
+/// A peer leg's error reply, as the fabric hands it over (outcome `Error`),
+/// is settled as the leg's line and answered as itself: the same bytes and
+/// outcome `Error` as it reaches the pump, never a `Success` that a nesting
+/// `EXEC`, a script or the error accounting would take for a page. The
+/// plant `inf_canary_ql_kept_reply_pasted` pastes it: `Success`.
+#[test]
+fn a_peer_legs_error_reaches_the_pump_as_an_error() {
+    let rig = Rig::with_namespaces(2, &[]);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let mut gather = gather(&node(), 2);
+    let line = b"-ERR predicate fuel exhausted\r\n";
+    let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)));
+    let failure = settled.err().expect("a peer's error is the leg's line");
+    assert!(matches!(failure, QlFailure::Leg(LegLine::Peer(_))));
+    let reply = failure.into_reply(&shared, Protocol::Resp3);
+    assert_eq!(reply.bytes(), line);
+    assert_eq!(reply.outcome(), ReplyOutcome::Error, "the relayed line is an error");
+    assert!(gather.receivers.is_empty(), "an error is no receiver");
+}
+
+/// A round with the index closed on one cell (a stale entry its read meets,
+/// `CapacityBusy`) and parked on another (`LimitReached`) answers the
+/// higher rank's line: a `LimitReached` beside a `CapacityBusy` never
+/// answers `TRYAGAIN`, since no retry passes a parked index.
+#[test]
+fn a_round_closed_on_one_cell_and_parked_on_another_answers_the_limit() {
+    let mut rig = three_cells();
+    {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        let gone = PkRef::from_key_hash(inf_foundation::KeyHasher::default().hash(b"doc:gone"));
+        let mut enc = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(3), &mut enc).expect("i64");
+        ks.idx_tree_insert(DOCS, BY_V, enc.as_bytes(), gone).expect("attached").expect("put");
+    }
+    {
+        let mut ks = rig.cells[2].plane.shared.store.borrow_mut();
+        assert!(ks.idx_park_by_mark((DOCS, BY_V, 1), CellId(0)), "cell 2's copy parks");
+    }
+    let reply = ql_reply_under(
+        &mut rig,
+        crate::limits::GATE_UNITS_PER_CONN_TASK,
+        b"SELECT * FROM docs WHERE v >= 0",
+    );
+    let shown = String::from_utf8_lossy(reply.bytes()).into_owned();
+    assert_eq!(reply.bytes(), b"-ERR index limit reached\r\n", "the round's line: {shown}");
 }

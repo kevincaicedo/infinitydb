@@ -22,6 +22,7 @@
 //! one chunk each (ADR-0142 A1.3), counted in its cell's gauges (L5).
 
 use core::num::{NonZeroU16, NonZeroU32};
+use std::borrow::Cow;
 
 use inf_doc::{SerializeOpts, serialize_into};
 use inf_fabric::{
@@ -69,16 +70,13 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     proto: Protocol,
     argv: &[&[u8]],
 ) -> OwnedReply {
-    let answered = statement(shared, units, proto, argv).await;
+    let page = match statement(shared, units, proto, argv).await {
+        Ok(page) => page,
+        Err(failure) => return failure.into_reply(shared, proto),
+    };
     let mut reply = OpenReply::new(shared.take_reply_buf());
-    let mut w = RespWriter::new(reply.reply(), proto);
-    match answered {
-        Ok(page) => {
-            page.write(&mut w);
-            page.recycle(shared);
-        }
-        Err(failure) => failure.write(shared, &mut w),
-    }
+    page.write(&mut RespWriter::new(reply.reply(), proto));
+    page.recycle(shared);
     reply.finish()
 }
 
@@ -260,38 +258,38 @@ enum QlFailure {
 }
 
 impl QlFailure {
-    /// The one match that writes an `INF.QL` error line.
-    fn write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    /// The one match that answers a failure: a reply another cell or the
+    /// send answered whole moves as itself, its outcome kept (ADR-0190 D1: a
+    /// whole reply is never pasted); every other failure is one error line,
+    /// written into a fresh reply as its top-level frame.
+    fn into_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         self,
         shared: &Shared<O, F>,
-        w: &mut RespWriter<'_>,
-    ) {
-        let text = match self {
-            QlFailure::Syntax => ERR_SYNTAX,
-            QlFailure::Statement(error) => {
-                w.error_bytes(format!("ERR {error}").as_bytes());
-                return;
+        proto: Protocol,
+    ) -> OwnedReply {
+        let text: Cow<'static, str> = match self {
+            QlFailure::Leg(LegLine::Peer(kept)) | QlFailure::Send(kept) => {
+                return kept_whole(shared, proto, kept);
             }
-            QlFailure::Cursor(CursorRefusal::BadCursor) => ERR_BAD_CURSOR,
-            QlFailure::Cursor(CursorRefusal::StaleCursor) => ERR_STALE,
-            QlFailure::Refused(LegRefusal::Unbound) => ERR_STALE,
+            QlFailure::Syntax => ERR_SYNTAX.into(),
+            QlFailure::Statement(error) => format!("ERR {error}").into(),
+            QlFailure::Cursor(CursorRefusal::BadCursor) => ERR_BAD_CURSOR.into(),
+            QlFailure::Cursor(CursorRefusal::StaleCursor) => ERR_STALE.into(),
+            QlFailure::Refused(LegRefusal::Unbound) => ERR_STALE.into(),
             QlFailure::Refused(LegRefusal::CapacityBusy) => {
-                Refusal::CapacityBusy(Domain::Index).render()
+                Refusal::CapacityBusy(Domain::Index).render().into()
             }
             QlFailure::Refused(LegRefusal::LimitReached) => {
-                Refusal::LimitReached(Domain::Index).render()
+                Refusal::LimitReached(Domain::Index).render().into()
             }
-            QlFailure::Leg(LegLine::Here(line)) => line,
-            QlFailure::Leg(LegLine::Peer(reply)) | QlFailure::Send(reply) => {
-                w.encoded(reply.bytes());
-                shared.recycle_reply_buf(reply.into_bytes());
-                return;
-            }
-            QlFailure::LegInternal => ERR_LEG_INTERNAL,
-            QlFailure::Stuck => ERR_PAGE_INTERNAL,
-            QlFailure::NotServed(line) => line,
+            QlFailure::Leg(LegLine::Here(line)) => line.into(),
+            QlFailure::LegInternal => ERR_LEG_INTERNAL.into(),
+            QlFailure::Stuck => ERR_PAGE_INTERNAL.into(),
+            QlFailure::NotServed(line) => line.into(),
         };
-        w.error(text);
+        let mut reply = OpenReply::new(shared.take_reply_buf());
+        RespWriter::new(reply.reply(), proto).error_bytes(text.as_bytes());
+        reply.finish()
     }
 
     /// A first round's refusals fold to one reply: a leg's error or
@@ -329,6 +327,23 @@ impl QlFailure {
             | QlFailure::NotServed(_) => {}
         }
     }
+}
+
+/// A reply answered whole, moved as itself. The plant
+/// `inf_canary_ql_kept_reply_pasted` pastes it into a fresh reply instead,
+/// whose outcome stays `Success` whatever the line says.
+fn kept_whole<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    proto: Protocol,
+    kept: OwnedReply,
+) -> OwnedReply {
+    if !cfg!(inf_canary_ql_kept_reply_pasted) {
+        return kept;
+    }
+    let mut pasted = OpenReply::new(shared.take_reply_buf());
+    RespWriter::new(pasted.reply(), proto).encoded(kept.bytes());
+    shared.recycle_reply_buf(kept.into_bytes());
+    pasted.finish()
 }
 
 /// The compiler's catalog over this cell's keyspace: catalog state only

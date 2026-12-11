@@ -2454,6 +2454,10 @@ ordered_rows=(
   # a cell and one a refill round (ADR-0142 A1.3): planted, each receiver
   # keeps twice its capacity and the cell's high-water passes that bound.
   "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
+  # A reply a peer leg or a send answered whole moves as itself, its outcome kept
+  # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error outcome"
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
   # A statement's last page carries the null cursor, never SCAN's "0".
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"

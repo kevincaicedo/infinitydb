@@ -496,6 +496,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_first_round_no_unit_refuses)',
     'cfg(inf_canary_ql_gather_foreign_pk)',
     'cfg(inf_canary_ql_gather_held_doubled)',
+    'cfg(inf_canary_ql_kept_reply_pasted)',
     'cfg(inf_canary_ql_page_end_zero)',
     'cfg(inf_canary_ql_round_rank_first)',
     'cfg(inf_canary_queue_bytes_unmarked)',
