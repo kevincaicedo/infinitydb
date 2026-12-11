@@ -3952,6 +3952,17 @@ canary_lane "$dir" "inf_canary_toothless clippy fake fake::Held"
 expect_red_because "canaries: a clippy row whose plant names nothing is not caught" "NOT CAUGHT: the planted build names no await held of fake::Held" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 canary_lane "$dir" "inf_canary_m clippy fake not-a-path"
 expect_red_because "canaries: a clippy row's entry is a path" "malformed row: inf_canary_m clippy fake not-a-path" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_TABLE_ONLY=1 INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+# A row is caught by its own entry's path: a planted build that names another
+# entry catches nothing for it, and a witness the plain build prints is no catch.
+canary_lane "$dir" "inf_canary_m clippy fake fake::Other"
+expect_red_because "canaries: a clippy row whose plant names another entry is not caught" "NOT CAUGHT: the planted build names no await held of fake::Other" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+dir="$work/canary-clippy-printed"
+mkdir -p "$dir"
+printf '%s\n' '#!/usr/bin/env bash' '[ "${1:-}" != --version ] || exit 0' \
+    "echo 'warning: holding a disallowed type across an await point \`fake::Held\`'" >"$dir/cargo"
+chmod +x "$dir/cargo"
+canary_lane "$dir" "inf_canary_m clippy fake fake::Held"
+expect_red_because "canaries: a clippy witness the plain build prints is no catch" "no catch possible: the plain build prints the witness 'holding a disallowed type across an await point \`fake::Held\`'" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 # The process-group premise: the lane's own table is read with its tree, and a
 # Rust file under crates/, bins/ or tests/ that spells a way out of a process
 # group is a scope error naming its line, each spelling, before any build.
