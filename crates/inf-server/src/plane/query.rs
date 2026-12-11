@@ -516,9 +516,19 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     #[cfg(inf_canary_ql_await_holding_listed)]
     super::pumps::YieldOnce::default().await;
     let cursor = PageCursor::of_merge(merged.close, &scope, limit, merge.emitted());
-    // A page that is one fetched document holds it alone: its gather's
-    // receivers go back first.
-    match merged.items {
+    rows_page(shared, gather, merged.items, cursor)
+}
+
+/// A rows page from its merge's close: its emitted items over its gather,
+/// or the one fetched document the page is alone, its gather's receivers
+/// gone back first (ADR-0241 D2.4).
+fn rows_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    gather: Gather,
+    items: PageItems,
+    cursor: Result<PageCursor, QlFailure>,
+) -> Result<Page, Broken> {
+    match items {
         PageItems::Rows(emitted) => {
             Ok(Page { cursor: cursor?, body: Body::Rows { gather, emitted } })
         }
