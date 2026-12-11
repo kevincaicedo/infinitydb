@@ -349,18 +349,17 @@ pub const QL_PAGE_FRAME_BYTES_MAX: usize = 4
 #[cfg(feature = "query")]
 const _: () = assert!(QL_PAGE_FRAME_BYTES_MAX == 1_788, "`*2`, a 1,768-character bulk, `*2000`");
 
-/// Receivers of one chunk a connection's statement may hold: its reply
-/// account, 2 MiB, over `REPLY_CHUNK_BYTES_MAX` (ADR-0142 A1.3). A page's
-/// legs and refills each take one. Owner: the page's assembly. Crossing:
-/// with none left for a refill the page ends short, with a cursor.
+/// Receivers of one chunk a connection's statement may hold (ADR-0142
+/// A1.3): its reply account's capacity term, one receiver a gate unit its
+/// connection task holds (ADR-0229 D8), or one a cell where there are more.
+/// A page's legs and refills each take one. Owner: the page's assembly.
+/// Crossing: with none left for a refill the page ends short, with a cursor.
 #[cfg(feature = "query")]
-pub const QL_RECEIVERS: u32 = 32;
+pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 
+// A one-cell page runs every refill round its receivers allow.
 #[cfg(feature = "query")]
-const _: () = assert!(
-    QL_RECEIVERS as usize * inf_fabric::limits::REPLY_CHUNK_BYTES_MAX == 2 << 20,
-    "a connection's reply account in chunks"
-);
+const _: () = assert!(QL_RECEIVERS > QL_REFILL_ROUNDS_MAX, "a cell's leg and every round");
 
 /// Refill rounds a page may run at most (ADR-0142 A1.3,
 /// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` - cells).
