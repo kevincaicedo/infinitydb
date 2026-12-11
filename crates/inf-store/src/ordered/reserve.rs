@@ -62,19 +62,21 @@ pub(super) enum Share {
     Held(Reservation),
 }
 
-/// The share a reservation's making admit found: an `Owned` one is restored
-/// when that admit is refused, with the epoch it was made at.
+/// The share a reservation's making admit found, restored when that admit is
+/// refused. An `Owned` one comes back with the reservation's epoch: nothing
+/// changes the tree between a bracket's admits (I16), so it is the epoch the
+/// skip was made at, and the reservation stays one word smaller a tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Prior {
     Unshared,
-    Owned { epoch: u64 },
+    Owned,
 }
 
 impl Prior {
-    fn share(self) -> Share {
+    fn share(self, epoch: u64) -> Share {
         match self {
             Prior::Unshared => Share::Unshared,
-            Prior::Owned { epoch } => Share::Owned { epoch },
+            Prior::Owned => Share::Owned { epoch },
         }
     }
 }
@@ -258,7 +260,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
                 return Ok(taken);
             }
             Share::Unshared => Prior::Unshared,
-            Share::Owned { epoch } => Prior::Owned { epoch: *epoch },
+            Share::Owned { epoch } => {
+                debug_assert!(*epoch == self.epoch, "I16: a tree moved between a bracket's admits");
+                Prior::Owned
+            }
         };
         let (drawn, last, epoch) = (Need::default(), None, self.epoch);
         let held = Reservation { need, before, heads, drawn, last, epoch, prior };
@@ -286,7 +291,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     pub fn undo(&mut self) {
         let restore = match &mut self.share {
             Share::Unshared => return,
-            Share::Owned { .. } => Prior::Unshared,
+            Share::Owned { epoch } => (Prior::Unshared, *epoch),
             Share::Held(held) => match held.last.take() {
                 Some(last) => {
                     held.need = last.need;
@@ -294,11 +299,11 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
                     self.give_back(last.before, last.heads);
                     return;
                 }
-                None => held.prior,
+                None => (held.prior, held.epoch),
             },
         };
         self.close(Keep::Nothing);
-        self.share = restore.share();
+        self.share = restore.0.share(restore.1);
     }
 
     /// The skip's reads, O(1); see [`FitState`].
