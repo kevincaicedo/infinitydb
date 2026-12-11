@@ -1333,7 +1333,7 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 > the interval cause only; the relocation-pressure cause is not built.
 
 > **Accepted 2026-12-11, implementation open — ADR-0236:** ADR-0236 states this section's rule in ADR-0180's place. A checkpoint's start conditions are judged in one order. One that can last until an operator acts has a typed cause: a root held for space, a tail with no next segment, a walk that aborted twice in a row, a section past its tier-file bound.
-> A request made or latched while a cause stands is answered refused, never left waiting; the request stands and is published once the cause ends. A root held for space refuses the epoch of a walk in flight too, once a retry of its held frame has failed.
+> A request made or latched while a cause stands is answered refused, never left waiting; the request stands and is published once the cause ends. A root held for space refuses the epoch of a walk in flight, and a request latched behind that walk, only once a retry of its held frame has failed; where the retry lands neither is refused.
 > When index segments land, the interval's record arm also counts each moved, promoted or settled record as up to 40 records. The relocation-pressure cause is not built.
 
 A begin needs `admit_marker` to answer `Fits`, or the kept marker of an
