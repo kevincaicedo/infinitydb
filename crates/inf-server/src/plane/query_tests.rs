@@ -483,7 +483,9 @@ fn kept(line: &[u8]) -> OwnedReply {
 fn every_failure(
     shared: &Shared<impl PlaneObserver, impl SegmentFs + Clone>,
 ) -> Vec<(QlFailure, Vec<u8>)> {
-    let error = compile(b"SELECT", &Catalog(&shared.store.borrow())).err().expect("refused");
+    let Err(error) = compile(b"SELECT", &Catalog(&shared.store.borrow())) else {
+        panic!("a statement the compiler refuses");
+    };
     let statement = format!("-ERR {error}\r\n").into_bytes();
     let line = |text: &str| text.as_bytes().to_vec();
     vec![
@@ -568,7 +570,7 @@ fn a_peer_legs_error_reaches_the_pump_as_an_error() {
     let mut gather = gather(&node(), 2);
     let line = b"-ERR predicate fuel exhausted\r\n";
     let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)));
-    let failure = settled.err().expect("a peer's error is the leg's line");
+    let Err(failure) = settled else { panic!("a peer's error is the leg's line") };
     assert!(matches!(failure, QlFailure::Leg(LegLine::Peer(_))));
     let reply = failure.into_reply(&shared, Protocol::Resp3);
     assert_eq!(reply.bytes(), line);

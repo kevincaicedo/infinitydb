@@ -530,6 +530,7 @@ I	1	crates/inf-server/src/json.rs	unreachable	toggle applies booleans	`mutate_wi
 I	1	crates/inf-server/src/json.rs	unreachable	toggle probe returns a boolean	the scalar-patch probe for a toggle returns `Toggled`/`Missing`/`Skipped`/`Unsupported`, never `Number`
 I	1	crates/inf-server/src/json.rs	unreachable	unconditional set applies	`SetCond::Always` never yields `Skipped` (the store's own `json_set` contract)
 I	2	crates/inf-server/src/key_hash.rs	expect	8 bytes	`bytes` is a `[u8; 16]`; `[..8]`/`[8..]` are 8-byte slices
+I	1	crates/inf-server/src/limits.rs	assert	an entry denotes at most an alias group's records	compile-time const assertion: the codec's `COUNT_ENTRY_MEMBERS_MAX`, the count reply reader's bound on records matched an examined entry, equals the store's `IDX_ALIAS_GROUP_MAX`; a violation fails the build — never executes
 I	1	crates/inf-server/src/limits.rs	assert	a peer's entries at the ceiling of credits fit one deque's backing	compile-time const assertion (ADR-0177 D6: 1,536 entries of at most 40 B in one deque's 64 KiB) — never executes
 I	1	crates/inf-server/src/limits.rs	assert	the shadow class holds every tiered namespace's reads in flight	a const assertion over two consts, `SHADOW_TASKS` and `TIER_MAINT_NAMESPACES` against `SHADOW_READS_IN_FLIGHT`: checked when the crate is built, never at run time
 I	1	crates/inf-server/src/limits.rs	assert	the rebuild retry delay is at least its floor	a const assertion over two consts, `IDX_REBUILD_RETRY` against `IDX_REBUILD_RETRY_MIN`: checked when the crate is built, never at run time

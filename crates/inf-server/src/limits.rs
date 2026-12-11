@@ -321,6 +321,12 @@ const QL_LEG_STUB_BYTES_MAX: usize =
     (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 1 + 8;
 #[cfg(feature = "query")]
 const _: () = assert!(QL_LEG_STUB_BYTES_MAX <= QL_LEG_BYTES_MAX, "a leg's first match fits a stub");
+// The count reply's reader bounds what a leg matched by the records its
+// examined entries denote, an alias group's view each.
+const _: () = assert!(
+    inf_fabric::limits::COUNT_ENTRY_MEMBERS_MAX as usize == inf_store::limits::IDX_ALIAS_GROUP_MAX,
+    "an entry denotes at most an alias group's records"
+);
 
 /// Bytes of a cell's `INF.QL` leg frame: the head's gap, the items under
 /// [`QL_LEG_BYTES_MAX`], and one head written at the tail before it is

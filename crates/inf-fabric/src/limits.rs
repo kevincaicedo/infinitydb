@@ -40,6 +40,12 @@ pub const DEFAULT_RING_CAPACITY: usize = 1024;
 /// reply streams in chunks; no reply is refused for its size here.
 pub const REPLY_CHUNK_BYTES_MAX: usize = 65_536;
 
+/// Records one index entry denotes at most, an alias group's view (the
+/// store's `IDX_ALIAS_GROUP_MAX`, const-asserted equal where both are
+/// seen): a count leg's reply matching more than this many a examined
+/// entry is refused by its reader, since no leg counts them.
+pub const COUNT_ENTRY_MEMBERS_MAX: u32 = 8;
+
 /// Bytes of a query leg's page head the step writer's gap may hold: a head
 /// is inside its reply, and a reply travels inline at most one chunk. Owner:
 /// the page writer, whose `begin` asserts its gap under it, so the gap's end

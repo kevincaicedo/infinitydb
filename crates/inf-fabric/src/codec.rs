@@ -40,7 +40,7 @@ use inf_foundation::{KeySlot, varint};
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use crate::limits::{PAGE_HEAD_BYTES_MAX, REPLY_CHUNK_BYTES_MAX};
+use crate::limits::{COUNT_ENTRY_MEMBERS_MAX, PAGE_HEAD_BYTES_MAX, REPLY_CHUNK_BYTES_MAX};
 use crate::msg::FabricToken;
 
 /// Wire version emitted and accepted by this codec.
@@ -694,6 +694,11 @@ impl PageItem<'_> {
     }
 }
 
+/// The fewest bytes a page item takes: an empty key's and pk's length
+/// varints, its tag, and an empty inline body's length varint (a stub's
+/// body is 8 bytes).
+const PAGE_ITEM_BYTES_MIN: usize = 2 * varint_len(0) + 1 + varint_len(0);
+
 /// The bytes [`encode_page_reply`] writes for an item of these lengths:
 /// its position, its tag, and its stored bytes (`Some`) or a stub's 8-byte
 /// length (`None`). A leg sizes its allowance by it before it copies.
@@ -807,8 +812,13 @@ pub enum CodecError {
     /// A count reply that examined more than its bound, or ended `Budget`
     /// under it.
     ExaminedOffBound,
-    /// A count reply that matched or examined with no position.
-    SpentLegWithoutPosition,
+    /// A count reply whose position does not follow what it examined: a
+    /// position is the last member of an examined entry, so a reply names
+    /// one exactly when it examined an entry.
+    PositionOffExamined,
+    /// A count reply that matched more records than its examined entries
+    /// denote (`COUNT_ENTRY_MEMBERS_MAX` an entry).
+    MatchedOverExamined,
 }
 
 impl fmt::Display for CodecError {
@@ -848,8 +858,11 @@ impl fmt::Display for CodecError {
             CodecError::ZeroItems => write!(f, "query leg asks for zero items"),
             CodecError::CountBound => write!(f, "count leg may examine no entry"),
             CodecError::ExaminedOffBound => write!(f, "count leg examined off its bound"),
-            CodecError::SpentLegWithoutPosition => {
-                write!(f, "count leg examined with no position")
+            CodecError::PositionOffExamined => {
+                write!(f, "count leg position does not follow what it examined")
+            }
+            CodecError::MatchedOverExamined => {
+                write!(f, "count leg matched more than its entries denote")
             }
         }
     }
@@ -1687,9 +1700,11 @@ pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
         other => return Err(CodecError::InvalidTag(other)),
     };
     let count = reader.varint()?;
+    // Each item takes at least `PAGE_ITEM_BYTES_MIN` bytes, so a count the
+    // bytes left cannot hold is refused before its items are allocated.
     let count = usize::try_from(count)
         .ok()
-        .filter(|&count| count <= reader.buf.len())
+        .filter(|&count| count <= reader.buf.len() / PAGE_ITEM_BYTES_MIN)
         .ok_or(CodecError::Truncated)?;
     if matches!(end, LegEnd::Refused(_)) && (frontier.is_some() || count > 0) {
         return Err(CodecError::RefusedLegCarries);
@@ -1810,8 +1825,9 @@ pub fn decode_count_reply(bytes: &[u8], bound: NonZeroU32) -> Result<CountReply<
 
 /// The shape a count leg answers (ADR-0024 A2.4), in the table's order: a
 /// refused leg carries nothing; it examined at most its bound, and all of it
-/// at `Budget`; a leg that matched or examined names its position. `bound`
-/// is the decoder's; the encoder, which has none, asserts the rest.
+/// at `Budget`; a leg names a position exactly when it examined an entry;
+/// it matched at most the records its entries denote. `bound` is the
+/// decoder's; the encoder, which has none, asserts the rest.
 fn count_shape(reply: &CountReply<'_>, bound: Option<NonZeroU32>) -> Result<(), CodecError> {
     let counted = reply.matched > 0 || reply.examined > 0;
     if matches!(reply.end, CountEnd::Refused(_)) && (reply.position.is_some() || counted) {
@@ -1823,8 +1839,13 @@ fn count_shape(reply: &CountReply<'_>, bound: Option<NonZeroU32>) -> Result<(), 
             return Err(CodecError::ExaminedOffBound);
         }
     }
-    if counted && reply.position.is_none() {
-        return Err(CodecError::SpentLegWithoutPosition);
+    if reply.position.is_some() != (reply.examined > 0) {
+        return Err(CodecError::PositionOffExamined);
+    }
+    // A `u32` times a `u32` is a `u64` with room: `checked_mul` never refuses.
+    let denoted = u64::from(reply.examined).checked_mul(u64::from(COUNT_ENTRY_MEMBERS_MAX));
+    if denoted.is_none_or(|denoted| u64::from(reply.matched) > denoted) {
+        return Err(CodecError::MatchedOverExamined);
     }
     Ok(())
 }
@@ -2128,6 +2149,46 @@ mod tests {
 
     /// The measure's varint width at each LEB128 byte boundary, read
     /// against the encoder it stands beside.
+    #[test]
+    fn a_page_item_is_at_least_its_least_bytes_and_a_count_past_them_is_refused() {
+        assert_eq!(page_item_len(0, 0, Some(0)), PAGE_ITEM_BYTES_MIN, "an empty inline item");
+        assert!(page_item_len(0, 0, None) > PAGE_ITEM_BYTES_MIN, "a stub is longer");
+        // A head claiming more items than its bytes hold at the least: no
+        // `Vec` of that many is allocated before the refusal.
+        let mut claim = vec![LEG_END_EXHAUSTED, FRONTIER_SOME, 0, 0];
+        varint::encode_u64(65_000, &mut claim);
+        claim.resize(claim.len() + 4 * 1_000, 0);
+        assert_eq!(decode_page_reply(&claim), Err(CodecError::Truncated));
+    }
+
+    #[test]
+    fn the_reply_seeds_reach_the_accepted_path_and_each_refusal() {
+        macro_rules! seed {
+            ($name:literal) => {
+                include_bytes!(concat!("../fuzz/seeds/fabric_codec/", $name)).as_slice()
+            };
+        }
+        assert!(decode_page_reply(seed!("page_reply_inline")).is_ok(), "an inline item");
+        assert!(decode_page_reply(seed!("page_reply_lone_stub")).is_ok(), "a lone stub");
+        let pages = [
+            (seed!("page_reply"), CodecError::StubNotAlone),
+            (seed!("page_reply_refused_carries"), CodecError::RefusedLegCarries),
+            (seed!("page_reply_open_no_frontier"), CodecError::OpenLegWithoutFrontier),
+            (seed!("page_reply_items_no_frontier"), CodecError::ItemsWithoutFrontier),
+        ];
+        for (bytes, error) in pages {
+            assert_eq!(decode_page_reply(bytes), Err(error));
+        }
+        let counts = [
+            (seed!("count_reply_position_unexamined"), CodecError::PositionOffExamined),
+            (seed!("count_reply_matched_over"), CodecError::MatchedOverExamined),
+        ];
+        for (bytes, error) in counts {
+            let bound = nz(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            assert_eq!(decode_count_reply(&bytes[4..], bound), Err(error));
+        }
+    }
+
     #[test]
     fn varint_len_is_the_encoders_width_at_every_boundary() {
         let mut values = vec![0, 1, u64::MAX];
@@ -2785,7 +2846,16 @@ mod tests {
         let under = reply(COUNT_END_BUDGET, true, 1, 1);
         assert_eq!(decode_count_reply(&under, bound), Err(CodecError::ExaminedOffBound));
         let lost = reply(COUNT_END_EXHAUSTED, false, 0, 1);
-        assert_eq!(decode_count_reply(&lost, bound), Err(CodecError::SpentLegWithoutPosition));
+        assert_eq!(decode_count_reply(&lost, bound), Err(CodecError::PositionOffExamined));
+        // A position is a member of an examined entry: none examined, none.
+        let unexamined = reply(COUNT_END_EXHAUSTED, true, 0, 0);
+        let off = Err(CodecError::PositionOffExamined);
+        assert_eq!(decode_count_reply(&unexamined, bound), off);
+        // At most an alias group's records an entry: 16 over two, not 17.
+        let most = reply(COUNT_END_BUDGET, true, 2 * COUNT_ENTRY_MEMBERS_MAX, 2);
+        assert!(decode_count_reply(&most, bound).is_ok());
+        let past = reply(COUNT_END_BUDGET, true, 2 * COUNT_ENTRY_MEMBERS_MAX + 1, 2);
+        assert_eq!(decode_count_reply(&past, bound), Err(CodecError::MatchedOverExamined));
         // The bound spent at the range's last entry: `Exhausted`, admitted.
         let last = reply(COUNT_END_EXHAUSTED, true, 2, 2);
         assert!(decode_count_reply(&last, bound).is_ok());
@@ -2968,7 +3038,7 @@ mod tests {
         assert_eq!(decode_page_reply(&[0, 2, 0]), Err(CodecError::InvalidTag(2)));
         assert_eq!(decode_page_reply(&[0, 0, 1]), Err(CodecError::Truncated));
         assert_eq!(decode_page_reply(&[0, 0, 0x80]), Err(CodecError::BadVarint));
-        assert_eq!(decode_page_reply(&[0, 0, 1, 0, 0, 2]), Err(CodecError::InvalidTag(2)));
+        assert_eq!(decode_page_reply(&[0, 0, 1, 0, 0, 2, 0]), Err(CodecError::InvalidTag(2)));
         assert_eq!(decode_page_reply(&[0, 0, 1, 0, 0, 1, 0]), Err(CodecError::Truncated));
         assert_eq!(decode_page_reply(&[0, 0, 0, 0]), Err(CodecError::TrailingBytes));
         assert_eq!(decode_page_reply(&[]), Err(CodecError::Truncated));
