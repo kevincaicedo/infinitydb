@@ -222,7 +222,7 @@ fn fetch_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<Answer> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
     let LegFrame { bytes, freeze } = frame;
-    Some(match fetch_read(shared, &access, at, (bytes, freeze), Allowance::OneLeg)? {
+    Some(match fetch_read(shared, &access, at, (bytes, freeze), &Allowance::OneLeg)? {
         Fetched::Page(start) => Answer::Frame(start),
         Fetched::Line(line) => dropped(bytes, line),
         Fetched::Unfit(record) => {
@@ -239,22 +239,24 @@ fn fetch_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// whole document's allowance, with no step between, so it is held and
 /// written as a local `JSON.GET` writes it: a document past the limit
 /// answers `JSON.GET`'s line on every cell. `Ok` the page reply's bytes,
-/// `Err` the statement's line; `None` for a pairing no coordinator sends.
+/// read within one leg's or whole with the limit's receipt, `Err` the
+/// statement's line; `None` for a pairing no coordinator sends.
 pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
     at: Option<LegPosition<'_>>,
-) -> Option<Result<Vec<u8>, &'static str>> {
+) -> Option<Result<HereRead, &'static str>> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
     let mut frame = shared.query_leg_frame.borrow_mut();
     let mut bytes = shared.take_reply_buf();
     let freeze = &mut frame.freeze;
-    let mut read = fetch_read(shared, &access, at, (&mut bytes, &mut *freeze), Allowance::OneLeg);
+    let mut allowance = Allowance::OneLeg;
+    let mut read = fetch_read(shared, &access, at, (&mut bytes, &mut *freeze), &allowance);
     if let Some(Fetched::Unfit(record)) = &read {
         read = match admit_whole(shared, access.ns, record) {
             Ok(within) => {
-                let whole = Allowance::Whole(within);
-                fetch_read(shared, &access, at, (&mut bytes, freeze), whole)
+                allowance = Allowance::Whole(within);
+                fetch_read(shared, &access, at, (&mut bytes, freeze), &allowance)
             }
             Err(line) => Some(Fetched::Line(line)),
         };
@@ -263,7 +265,10 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         Some(Fetched::Page(start)) => {
             // The head is right-aligned in its gap: the reply begins there.
             bytes.drain(..start);
-            return Some(Ok(bytes));
+            return Some(Ok(match allowance {
+                Allowance::OneLeg => HereRead::OneLeg(bytes),
+                Allowance::Whole(within) => HereRead::Whole(bytes, within),
+            }));
         }
         Some(Fetched::Line(line)) => Some(Err(line)),
         Some(Fetched::Unfit(_)) => {
@@ -297,6 +302,14 @@ fn admit_whole<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Err(ERR_LEG_INTERNAL)
         }
     }
+}
+
+/// What the coordinator's own fetch read (ADR-0241 D2.4): its page reply
+/// within one leg's bytes, held as a receiver of one chunk, or read whole
+/// with the reply limit's receipt, the one way to a bound past one chunk.
+pub(super) enum HereRead {
+    OneLeg(Vec<u8>),
+    Whole(Vec<u8>, WithinReplyLimit),
 }
 
 /// A fetch's allowance on its one item's stored bytes (ADR-0237 D8.4).
@@ -338,7 +351,7 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     access: &Access,
     at: Option<LegPosition<'_>>,
     (bytes, freeze): (&mut Vec<u8>, &mut FreezeScratch),
-    allowance: Allowance,
+    allowance: &Allowance,
 ) -> Option<Fetched> {
     let allowance = allowance.bytes();
     let residual = access.residual.as_ref().map(PredicateVm::new);

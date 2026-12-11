@@ -33,9 +33,9 @@ const DOCS: usize = 250;
 const PAGE_ITEMS: usize = 100;
 const RANGE: &str = "SELECT * FROM docs WHERE price >= 0";
 /// A leg reply's inline bound, `REPLY_CHUNK_BYTES_MAX`, the capacity a
-/// statement's receiver is billed at most (ADR-0142 A1.3).
+/// statement's receiver is billed at most (ADR-0241 D2.4).
 const CHUNK: u64 = 65_536;
-/// Refill rounds a page runs at most, below 32 cells.
+/// Refill rounds a page runs at most, below 30 cells (ADR-0241 D2.3).
 const REFILL_ROUNDS: u64 = 2;
 /// A position's key and pk in these tests: an `f64` index key of 9 bytes
 /// and a primary key of at most 16.
@@ -251,16 +251,19 @@ fn tripwire(c: &mut Conn, name: &str) -> u64 {
 
 /// The coordinator's held bytes after its statements, read on the cell
 /// they ran on: none held now, and the most one statement held is above 0
-/// (the instrument is live) and at most its receivers, a leg a cell and
-/// one a refill round of one chunk's capacity each (ADR-0142 A1.3), and
-/// the merge's copies of the positions it received: each document once and
-/// a frontier a reply, a key and a pk of at most `POSITION_BYTES_MAX`.
+/// (the instrument is live) and at most its receivers, D2.3's count of a
+/// leg a cell and one a refill round (ADR-0241 D2.3), of one chunk's
+/// capacity each, and the merge's copies of the positions it received: each
+/// document once and a frontier a reply, a key and a pk of at most
+/// `POSITION_BYTES_MAX`.
 fn held_within_receivers(c: &mut Conn, cells: u64) {
     assert_eq!(tripwire(c, "query_gather_held_bytes"), 0, "a statement's bytes leave with it");
     let held_max = tripwire(c, "query_gather_held_bytes_max");
     assert!(held_max > 0, "the statements ran here and held their legs' replies");
-    let positions = (DOCS as u64 + cells + REFILL_ROUNDS) * POSITION_BYTES_MAX;
-    let bound = (cells + REFILL_ROUNDS) * CHUNK + positions;
+    let cells_u16 = u16::try_from(cells).expect("a node's cells");
+    let receivers = u64::from(inf_server::limits::ql_page_receivers(cells_u16).receivers());
+    let positions = (DOCS as u64 + receivers) * POSITION_BYTES_MAX;
+    let bound = receivers * CHUNK + positions;
     assert!(held_max <= bound, "one statement held {held_max} B, past its receivers' {bound} B");
 }
 

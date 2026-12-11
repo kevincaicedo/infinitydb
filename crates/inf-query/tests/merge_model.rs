@@ -11,8 +11,8 @@
 
 use inf_foundation::CellId;
 use inf_query::merge::{
-    ItemHandle, LegItem, LegPage, LegPageRefused, Merge, OrderKey, PageClose, PageRoom, Shipped,
-    Step, seek_for,
+    ItemHandle, LegItem, LegPage, LegPageRefused, Merge, OrderKey, PageClose, PageRoom,
+    ReplyHandle, Shipped, Step, seek_for,
 };
 use inf_query::page::{PageEnd, Seek};
 use inf_store::PkRef;
@@ -98,7 +98,7 @@ fn leg(
             continue;
         }
         let body = if doc.large {
-            Shipped::Stub { stored_len: doc.encoded_len }
+            Shipped::Stub { stored_len: doc.encoded_len, reply: ReplyHandle::new(0) }
         } else {
             let handle = ItemHandle::new(0, u32::try_from(shipped.len()).expect("small"));
             shipped.push(doc.at.clone());
@@ -149,12 +149,12 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
         let close = loop {
             match merge.step() {
                 Step::Emit(handle) => out.push(shipped[handle.item() as usize].clone()),
-                Step::FetchStub(at) if find(world, &at).streams => {
+                Step::FetchStub { at, .. } if find(world, &at).streams => {
                     tally.stubs += 1;
                     merge.stub_streamed();
                     out.push(at);
                 }
-                Step::FetchStub(_) => {
+                Step::FetchStub { .. } => {
                     tally.stubs += 1;
                     merge.stub_rejected();
                 }
@@ -292,7 +292,10 @@ fn a_leg_page_out_of_t_or_past_its_frontier_is_refused() {
         cell: CellId(0),
         pk: vec![pk],
     };
-    let item = |pk: u8| LegItem { at: at(pk), shipped: Shipped::Stub { stored_len: 1 } };
+    let item = |pk: u8| LegItem {
+        at: at(pk),
+        shipped: Shipped::Stub { stored_len: 1, reply: ReplyHandle::new(0) },
+    };
     let page = |end, items, frontier| LegPage::new(CellId(0), end, items, frontier, None);
     let budget = PageEnd::Budget;
     assert_eq!(page(budget, vec![item(2), item(1)], Some(at(2))), Err(LegPageRefused::OutOfOrder));
@@ -336,7 +339,10 @@ fn the_last_item_of_a_refilled_leg_is_w_after_the_refill() {
     assert_eq!(merge.step(), Step::Emit(ItemHandle::new(0, 7)));
     let refill = Step::Refill { cell: CellId(0), from: at(1), seek: Seek::Within };
     assert_eq!(merge.step(), refill, "the setter's refill, its seek decided by the step");
-    let stub = LegItem { at: at(2), shipped: Shipped::Stub { stored_len: 100 } };
+    let stub = LegItem {
+        at: at(2),
+        shipped: Shipped::Stub { stored_len: 100, reply: ReplyHandle::new(0) },
+    };
     merge.refilled(
         LegPage::new(CellId(0), PageEnd::Budget, vec![stub], Some(at(2)), None).expect("a leg"),
     );
@@ -355,11 +361,15 @@ fn a_step_before_the_stubs_answer_is_stuck() {
         pk: vec![pk],
     };
     for end in [PageEnd::Budget, PageEnd::Exhausted] {
-        let stub = LegItem { at: at(1), shipped: Shipped::Stub { stored_len: 100 } };
+        let stub = LegItem {
+            at: at(1),
+            shipped: Shipped::Stub { stored_len: 100, reply: ReplyHandle::new(0) },
+        };
         let leg = LegPage::new(CellId(0), end, vec![stub], Some(at(1)), None).expect("a leg");
         let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
         let mut merge = Merge::new(vec![leg], room, 0);
-        assert_eq!(merge.step(), Step::FetchStub(at(1)), "the stub, first in T");
+        let fetch = Step::FetchStub { at: at(1), reply: ReplyHandle::new(0) };
+        assert_eq!(merge.step(), fetch, "the stub, first in T");
         assert_eq!(merge.step(), Step::Stuck, "a step before its answer, {end:?}");
     }
 }

@@ -416,18 +416,20 @@ const _: () = assert!(
     "a count page is under one chunk"
 );
 
-/// Receivers a connection's statement may hold (ADR-0142 A1.3): its reply
+/// Receivers a connection's statement may hold (ADR-0241 D2.3): its reply
 /// account's capacity term, one receiver a gate unit its connection task
-/// holds (ADR-0229 D8). A page holds one a cell for its legs, one a refill
-/// round and one for a fetched stub: cells + rounds + 1, rounds =
-/// min(`QL_REFILL_ROUNDS_MAX`, this − cells − 1) and none below zero, so
-/// cells + 1 at 31 cells or more, past this at 32 or more: a leg a cell is
-/// the page's floor. Each holds one leg's reply, at most one chunk, but the
-/// fetch run on the coordinator's own cell holds its head and one item of
-/// `QL_FETCH_HERE_BYTES_MAX`, for the one synchronous step from its read
-/// to the page's write; each is on `query_gather_held_bytes`. Owner: the
-/// page's assembly. Crossing: with none left for a refill the page ends
-/// short, with a cursor.
+/// holds (ADR-0229 D8). A page holds one a cell for its legs and one a
+/// refill round, [`ql_page_receivers`]: cells + rounds, rounds =
+/// min(`QL_REFILL_ROUNDS_MAX`, this − cells) and none below zero, so this
+/// from 30 cells to 32 and cells past them: a leg a cell is the page's
+/// floor. A fetched stub's reply takes its leg's receiver, which holds
+/// nothing the page reads once its position is in the merge. Each holds one
+/// leg's reply, at most one chunk, and is on `query_gather_held_bytes`; the
+/// fetch read whole on the coordinator's own cell is no receiver of the
+/// page but its own, billed beside them for the one synchronous step from
+/// its read to the page's write (D2.4). Owner: the page's assembly.
+/// Crossing: with none left for a refill the page ends short, with a
+/// cursor.
 #[cfg(feature = "query")]
 pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 
@@ -435,13 +437,63 @@ pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 #[cfg(feature = "query")]
 const _: () = assert!(QL_RECEIVERS > QL_REFILL_ROUNDS_MAX, "a cell's leg and every round");
 
-/// Refill rounds a page may run at most (ADR-0142 A1.3,
-/// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` − cells − 1),
-/// one receiver kept for a fetched stub.
-/// Owner: the page's assembly. Crossing: the page ends short, with a
-/// cursor.
+/// Refill rounds a page may run at most (ADR-0241 D2.3,
+/// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` − cells),
+/// [`ql_page_receivers`]'s. Owner: the page's assembly. Crossing: the page
+/// ends short, with a cursor.
 #[cfg(feature = "query")]
 pub const QL_REFILL_ROUNDS_MAX: u32 = 2;
+
+/// A page's refill rounds and the receivers it may hold at once, the one
+/// count its gather, its merge and its test read (ADR-0241 D2.3).
+#[cfg(feature = "query")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QlPageReceivers {
+    rounds: u32,
+    receivers: u32,
+}
+
+#[cfg(feature = "query")]
+impl QlPageReceivers {
+    /// Refill rounds the page may run.
+    #[must_use]
+    pub const fn rounds(self) -> u32 {
+        self.rounds
+    }
+
+    /// Receivers the page holds at once: a leg a cell, one a round.
+    #[must_use]
+    pub const fn receivers(self) -> u32 {
+        self.receivers
+    }
+
+    /// The same page with no refill round: a point's, which runs no merge.
+    /// [`ql_page_receivers`] is the one constructor, so its rounds are
+    /// within its receivers.
+    #[must_use]
+    pub const fn without_rounds(self) -> QlPageReceivers {
+        QlPageReceivers { rounds: 0, receivers: self.receivers - self.rounds }
+    }
+}
+
+/// A page's receivers at `cells` cells (ADR-0241 D2.3): a leg a cell, then
+/// min(`QL_REFILL_ROUNDS_MAX`, `QL_RECEIVERS` − cells) refill rounds, none
+/// below zero: 3 at 1 cell, `QL_RECEIVERS` from 30 cells to 32, cells
+/// past them, so never past max(`QL_RECEIVERS`, cells). A fetched stub
+/// takes its leg's receiver, so it adds none. Owner: the page's assembly.
+/// Crossing: with no round left the page ends short, with a cursor.
+#[cfg(feature = "query")]
+#[must_use]
+pub const fn ql_page_receivers(cells: u16) -> QlPageReceivers {
+    let cells = cells as u32;
+    // The plant: the count as it stood before the reuse arm, one receiver
+    // kept for a fetched stub, so a round fewer at 30 and 31 cells and
+    // cells + 1 from 32.
+    let (kept, spare) = if cfg!(inf_canary_ql_rounds_reserve_fetch) { (1, 1) } else { (0, 0) };
+    let left = QL_RECEIVERS.saturating_sub(cells + kept);
+    let rounds = if left < QL_REFILL_ROUNDS_MAX { left } else { QL_REFILL_ROUNDS_MAX };
+    QlPageReceivers { rounds, receivers: cells + rounds + spare }
+}
 
 /// The recovery step budget's price (ADR-0174 A1) of one boot file
 /// operation outside replay — in the start step's tier map, an open of an
@@ -1432,6 +1484,37 @@ mod tests {
             return Err("declared twice");
         }
         value.parse().map_err(|_| "not a number")
+    }
+
+    /// A page's receivers (ADR-0241 D2.3), read from the one count the
+    /// gather and the merge read, against the decision's own table: a leg a
+    /// cell and min(2, 32 − cells) rounds, never past max(32, cells). The
+    /// plant `inf_canary_ql_rounds_reserve_fetch` keeps a receiver for a
+    /// fetched stub: four at one cell, the first row.
+    #[cfg(feature = "query")]
+    #[test]
+    fn a_pages_receivers_are_a_leg_a_cell_and_its_rounds() {
+        // (cells, rounds, receivers), ADR-0241 D2.3's table and its edges.
+        let table: [(u16, u32, u32); 8] = [
+            (1, 2, 3),
+            (8, 2, 10),
+            (29, 2, 31),
+            (30, 2, 32),
+            (31, 1, 32),
+            (32, 0, 32),
+            (33, 0, 33),
+            (64, 0, 64),
+        ];
+        for (cells, rounds, receivers) in table {
+            let at = super::ql_page_receivers(cells);
+            let read = (at.rounds(), at.receivers());
+            assert_eq!(read, (rounds, receivers), "cells {cells}: D2.3's rounds and receivers");
+            let most = 32.max(u32::from(cells));
+            assert!(at.receivers() <= most, "cells {cells}: past max(32, cells)");
+            let point = at.without_rounds();
+            let read = (point.rounds(), point.receivers());
+            assert_eq!(read, (0, u32::from(cells)), "cells {cells}: a point's, no round");
+        }
     }
 
     /// The plane takes the server's stream limits through one helper, which

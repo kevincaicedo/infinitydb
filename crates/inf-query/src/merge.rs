@@ -59,6 +59,29 @@ impl ItemHandle {
     }
 }
 
+/// A stub's name at its receiver: the reply that shipped it, set by the
+/// receiver when the stub enters and handed back by [`Step::FetchStub`], so
+/// the fetch's reply takes that reply's place (ADR-0241 D2.3). The merge
+/// never reads it: a first round's replies are held in settle order, not
+/// cell order, so only the receiver can say which is the stub's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyHandle {
+    reply: u32,
+}
+
+impl ReplyHandle {
+    #[must_use]
+    pub fn new(reply: u32) -> ReplyHandle {
+        ReplyHandle { reply }
+    }
+
+    /// The reply that shipped the stub, in the receiver's order.
+    #[must_use]
+    pub fn reply(self) -> u32 {
+        self.reply
+    }
+}
+
 /// What a leg shipped for one match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shipped {
@@ -66,8 +89,9 @@ pub enum Shipped {
     /// of its reply bytes (ADR-0142 D1), `handle` its receiver's name for it.
     Inline { encoded_len: u64, handle: ItemHandle },
     /// A match over the leg's allowance, its first: a position and stored
-    /// length, fetched by a directed leg when it is first in T (ADR-0141 D4).
-    Stub { stored_len: u64 },
+    /// length, fetched by a directed leg when it is first in T (ADR-0141 D4);
+    /// `reply` its receiver's name for the reply that shipped it.
+    Stub { stored_len: u64, reply: ReplyHandle },
 }
 
 /// One match a leg buffered.
@@ -215,9 +239,10 @@ pub enum PageClose {
 pub enum Step {
     /// Send the item its receiver named so; it is consumed.
     Emit(ItemHandle),
-    /// Fetch the stub at this position, first in T on an empty page; answer
-    /// [`Merge::stub_rejected`] or [`Merge::stub_streamed`].
-    FetchStub(OrderKey),
+    /// Fetch the stub at `at`, first in T on an empty page, its reply taking
+    /// `reply`'s place; answer [`Merge::stub_rejected`] or
+    /// [`Merge::stub_streamed`].
+    FetchStub { at: OrderKey, reply: ReplyHandle },
     /// Ask `cell`'s leg again from its frontier `F`, by `seek`, the one
     /// [`seek_for`] gives `F`'s own cell (`Within`): this step is where a
     /// refill's seek is decided. Answer [`Merge::refilled`].
@@ -263,7 +288,7 @@ pub struct Merge {
 
 impl Merge {
     /// The first round: one leg a cell, each in T. `refill_rounds` is the
-    /// assembly's (ADR-0142 A1.3).
+    /// page's, of its receivers (ADR-0241 D2.3).
     #[must_use]
     pub fn new(legs: Vec<LegPage>, room: PageRoom, refill_rounds: u32) -> Merge {
         let legs = legs.into_iter().map(|page| Leg { page, next: 0 }).collect();
@@ -328,10 +353,10 @@ impl Merge {
             return self.close();
         }
         match shipped {
-            Shipped::Stub { .. } if self.emitted == 0 && !self.stub_fetched => {
+            Shipped::Stub { reply, .. } if self.emitted == 0 && !self.stub_fetched => {
                 self.stub_fetched = true;
                 let leg = &self.legs[at];
-                Step::FetchStub(leg.page.items[leg.next].at.clone())
+                Step::FetchStub { at: leg.page.items[leg.next].at.clone(), reply }
             }
             Shipped::Stub { .. } => self.close(),
             Shipped::Inline { encoded_len, handle } => {

@@ -2463,6 +2463,14 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # The coordinator's own fetch read whole is written in the step that read it, and its
+  # type and the types that carry it are clippy.toml's `await-holding-invalid-types`
+  # entries (ADR-0241 I2). Planted, each is held across an await: clippy names each entry.
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Body"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Fetched"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Merged"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
@@ -2470,10 +2478,17 @@ ordered_rows=(
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
   "inf_canary_ql_fetch_any_member crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, gone while an alias holds its entry"
+  # A page holds receivers of one chunk at every suspension; a document read whole on its
+  # coordinator's cell is written in that step (ADR-0241 D2.4). Planted, the page yields once
+  # holding the read, and a Pending reads it on the gauge.
+  "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_statement_holds_one_chunk_a_receiver_at_every_suspension B held at a Pending, past 655,360 B"
   # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
   # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, a match: its pair"
+  # A fetched stub's reply takes its leg's receiver, so a page holds D2.3's count (ADR-0241
+  # D2.3). Planted, the fetch takes a new receiver: past the count at one cell and at 32.
+  "inf_canary_ql_fetch_new_receiver crate-test inf-server lib a_fetched_stub_takes_its_legs_receiver past the page's receivers, D2.3's count"
   # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
   # Planted, it answers an absent record, consumed, and the page goes on without it.
   "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"
@@ -2490,8 +2505,10 @@ ordered_rows=(
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
   # A statement holds its legs' replies as receivers of one chunk each, a leg
-  # a cell and one a refill round (ADR-0142 A1.3): planted, each receiver
-  # keeps twice its capacity and the cell's high-water passes that bound.
+  # a cell and one a refill round, and a document read whole on its coordinator's
+  # cell within its own bound (ADR-0241 D2.3, D2.4): planted, each keeps twice its
+  # capacity, past its bound and the cell's high-water past the receivers'.
+  "inf_canary_ql_gather_held_doubled crate-test inf-server lib a_whole_read_in_a_buffer_past_its_bound_is_held_within_it past 16,779,798 B"
   "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
   # A reply a peer leg or a send answered whole moves as itself, its outcome kept
   # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
@@ -2507,6 +2524,9 @@ ordered_rows=(
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
+  # A page holds a leg a cell and min(2, 32 − cells) refill rounds: one count its gather,
+  # merge and test read (ADR-0241 D2.3). Planted, it keeps a receiver for a fetched stub.
+  "inf_canary_ql_rounds_reserve_fetch crate-test inf-server lib a_pages_receivers_are_a_leg_a_cell_and_its_rounds cells 1: D2.3's rounds and receivers"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue

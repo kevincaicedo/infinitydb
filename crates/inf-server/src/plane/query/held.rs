@@ -1,7 +1,8 @@
 //! A leg's reply held whole until its page is written, and the inline
-//! documents in it, each admitted where the reply enters (ADR-0142 A1.3):
+//! documents in it, each admitted where the reply enters (ADR-0241 D2.4):
 //! the reply at most one chunk long and held at most one chunk's capacity,
-//! or one whole stored document for a fetch run on its coordinator's cell;
+//! or one whole stored document for a fetch read whole on its coordinator's
+//! cell, under the reply limit's receipt alone;
 //! every position placed in T and held to its leg's cell; the page strictly
 //! in T, none of it past its frontier; and each inline document checked as a
 //! canonical tape and measured for `B`. The fields are this module's, so a
@@ -15,32 +16,35 @@ use inf_doc::{CanonicalDoc, LentEmit, LentMeasureStep, SerializeOpts, StepBudget
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{ItemBody, LegEnd, decode_page_reply};
 use inf_foundation::CellId;
-use inf_query::merge::{ItemHandle, LegItem, LegPage, OrderKey, Shipped};
+use inf_query::merge::{ItemHandle, LegItem, LegPage, OrderKey, ReplyHandle, Shipped};
 use inf_query::page::PageEnd;
 
 use super::{Derive, QlFailure, bulk_len};
 use crate::limits::{QL_FETCH_HERE_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
+use crate::plane::stream_producer::WithinReplyLimit;
 
 // A pooled buffer a leg's reply is copied into grows to at most one chunk,
 // since std doubles a buffer or takes the length asked and twice the largest
 // kept buffer is within one; `admit` checks the capacity it holds all the same.
 const _: () = assert!(2 * crate::plane::REPLY_POOL_BUF_CAP <= REPLY_CHUNK_BYTES_MAX);
 
-/// What a receiver may hold (ADR-0142 A1.3; ADR-0237 D8.4).
-#[derive(Clone, Copy, Debug)]
+/// What a reply may hold where it enters (ADR-0241 D2.4).
+#[derive(Debug)]
 pub(super) enum Bound {
-    /// A leg's reply, from a peer or this cell's leg frame: one chunk.
+    /// A leg's reply, from a peer or this cell's leg frame, and a fetch's
+    /// read within one leg's bytes, here or a peer's: one chunk.
     Chunk,
-    /// A fetch run on this cell: its head and its one item at its widest,
-    /// a whole stored document's (`QL_FETCH_HERE_BYTES_MAX`).
-    FetchHere,
+    /// A fetch read whole on this cell: its head and its one item at its
+    /// widest, a whole stored document's (`QL_FETCH_HERE_BYTES_MAX`). Its
+    /// one way in is the reply limit's receipt for that read.
+    FetchHere(WithinReplyLimit),
 }
 
 impl Bound {
-    fn bytes(self) -> usize {
+    fn bytes(&self) -> usize {
         match self {
             Bound::Chunk => REPLY_CHUNK_BYTES_MAX,
-            Bound::FetchHere => QL_LEG_HEADER_BYTES_MAX + QL_FETCH_HERE_BYTES_MAX,
+            Bound::FetchHere(_) => QL_LEG_HEADER_BYTES_MAX + QL_FETCH_HERE_BYTES_MAX,
         }
     }
 }
@@ -146,6 +150,13 @@ impl HeldReply {
     pub(super) fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
+
+    /// The reply's buffer taken for its pool, from a holder whose own drop
+    /// still runs: nothing of the reply is left to read.
+    pub(super) fn take_bytes(&mut self) -> Vec<u8> {
+        self.docs.clear();
+        core::mem::take(&mut self.bytes)
+    }
 }
 
 /// The page a leg's reply carries, each position placed in T and held to
@@ -178,7 +189,9 @@ fn page_of(
                 docs.push(doc);
                 Shipped::Inline { encoded_len, handle: ItemHandle::new(reply, index) }
             }
-            ItemBody::Stub { stored_len } => Shipped::Stub { stored_len },
+            ItemBody::Stub { stored_len } => {
+                Shipped::Stub { stored_len, reply: ReplyHandle::new(reply) }
+            }
         };
         items.push(LegItem { at, shipped });
     }
