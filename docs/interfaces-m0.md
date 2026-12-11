@@ -55,6 +55,9 @@ pub mod tripwire { /* frozen counter names */ }
 > `hash64` is the digest and places nothing. No signature of this block
 > changes; its two comments name ADR-0232.
 
+> **ADR-0239 (2026-12-11), implementation open:** the JSONPath program cache, one a cell, hashes a path's text with SipHash-1-3 under a key derived from the node's secret for that cache alone, so its buckets share no bits with key placement or the statement cache.
+> It refuses a text over the namespace's path limit before it looks it up or hashes it. Not built: until then it hashes with a fixed public function, the one table a client can fill for which the note above does not yet hold.
+
 ## 2. `inf-alloc` (implemented — the code is the spec)
 
 ```rust
