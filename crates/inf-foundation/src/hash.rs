@@ -268,6 +268,12 @@ impl KeyHasher {
     /// the `k1` prefix and `domain`, in that order. A table whose entries a
     /// client chooses places them by its own derived key, so its buckets
     /// share no bits with key placement or another table's.
+    ///
+    /// Both messages are hashed by the function that places store keys,
+    /// [`KeyHasher::hash`] under this secret, so a derived key equals the
+    /// placement hashes of two store keys a client can write. It stays
+    /// secret only while no interface reveals a key's full hash (ADR-0232
+    /// D5).
     #[must_use]
     pub fn derive<const N: usize>(&self, domain: &[u8; N]) -> KeyHasher {
         // Evaluated at each instantiation: a longer domain does not build.
