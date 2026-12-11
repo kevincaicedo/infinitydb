@@ -57,6 +57,9 @@ const REFUSED: &[u8] = b"-ERR path examined too many entries\r\n";
 /// `INFO stats`' count of commands a spent meter refused, cell scope.
 const REFUSED_COUNTER: &str = "json_path_walks_refused_cell:";
 
+/// `INFO stats`' count of the cell's path cache hits.
+const PATH_CACHE_HITS: &str = "path_cache_hits:";
+
 /// `$`-mode `JSON.GET` of no match.
 const EMPTY: &[u8] = b"$2\r\n[]\r\n";
 
@@ -133,9 +136,15 @@ impl Server {
     }
 
     /// The refusals each cell counts, summed; `None` when a cell's `INFO`
+    /// has no such line.
+    fn walks_refused(&self) -> Option<u64> {
+        self.cells_summed(REFUSED_COUNTER)
+    }
+
+    /// The counter `name` of each cell, summed; `None` when a cell's `INFO`
     /// has no such line. The counter is the cell's own, so one connection is
     /// read on each cell; 64 tries a cell reach it.
-    fn walks_refused(&self) -> Option<u64> {
+    fn cells_summed(&self, name: &str) -> Option<u64> {
         let mut counts = [None; CELLS];
         for _ in 0..64 * CELLS {
             let stats = self.connect().text(&[b"INFO"]);
@@ -143,7 +152,7 @@ impl Server {
                 stats.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
             };
             let cell = usize::try_from(field("cell:").expect("INFO names its cell")).expect("cell");
-            counts[cell] = Some(field(REFUSED_COUNTER));
+            counts[cell] = Some(field(name));
             if counts.iter().all(Option::is_some) {
                 return counts.into_iter().map(|count| count.expect("read above")).sum();
             }
@@ -607,4 +616,33 @@ fn pipelined_commands_within_the_ceiling_all_answer() {
         assert_eq!(client.reply(SETUP_BOUND, "a pipelined walk"), EMPTY, "walk {n}");
     }
     assert_none_refused(&server);
+}
+
+/// ADR-0239 D2.2, at the shipped topology: a node on a data directory, whose
+/// secret its first boot draws, keys every cell's path cache under that
+/// secret, so every cell's plane builds and `JSON.GET` answers as it did
+/// under the fixed hash. The third `$.a`, after `$.b`, is not the most
+/// recent entry, so it is a hashed hit, which the reply cannot show: the
+/// cells' summed hits rise by one across the four reads.
+#[test]
+fn the_keyed_path_cache_answers_as_before() {
+    let dir = dir("keyed-path-cache");
+    let server = Server::start(&dir);
+    assert!(dir.0.join("data").join("key-hash.toml").is_file(), "the boot drew its secret");
+    let mut client = server.connect();
+    client.ok(&[b"JSON.SET", b"k", b"$", br#"{"a":1,"b":"x"}"#]);
+    let before = server.cells_summed(PATH_CACHE_HITS).expect("INFO counts the path cache's hits");
+    let reads: [(&[u8], &[u8]); 4] = [
+        (b"$.a", b"$3\r\n[1]\r\n"),
+        (b"$.b", b"$5\r\n[\"x\"]\r\n"),
+        (b"$.a", b"$3\r\n[1]\r\n"),
+        (b".a", b"$1\r\n1\r\n"),
+    ];
+    for (path, expected) in reads {
+        let reply = client.call(&[b"JSON.GET", b"k", path], SETUP_BOUND, "a JSON.GET");
+        let shown_path = String::from_utf8_lossy(path);
+        assert_eq!(reply, expected, "JSON.GET k {shown_path} answered {}", shown(&reply));
+    }
+    let after = server.cells_summed(PATH_CACHE_HITS).expect("INFO counts the path cache's hits");
+    assert_eq!(after - before, 1, "the four reads' hashed hits");
 }

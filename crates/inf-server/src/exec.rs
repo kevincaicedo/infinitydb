@@ -1413,7 +1413,7 @@ fn execute_db(
             }
         }
         CommandId::InfPut => inf_move_put(argv, store, &cx.node, now, &mut w),
-        // ---- M3-S11/S12 · `JSON.*` document family (ADR-0041) ----
+        // ---- `JSON.*` document family (ADR-0239) ----
         CommandId::JsonSet
         | CommandId::JsonGet
         | CommandId::JsonMget
