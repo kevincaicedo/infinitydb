@@ -13,9 +13,10 @@
 //! enters; a range leg whose program is not an index range of documents, or
 //! a count leg whose program is not an index range's `COUNT(*)` or whose
 //! bound passes `QL_SCAN_QUOTA` (ADR-0024 A2.5), is a protocol refusal,
-//! never a page. A count leg's reply is its `CountReply`, written whole. A leg that reads nothing answers its refusal's
-//! class, typed, for the coordinator to compose the round's reply; a leg
-//! that errs answers the statement's error line, its outcome `Error`.
+//! never a page. A count leg's reply is its `CountReply`, written whole.
+//! A leg that reads nothing answers its refusal's class, typed, for the
+//! coordinator to compose the round's reply; a leg that errs answers the
+//! statement's error line, its outcome `Error`.
 
 use core::num::NonZeroU32;
 
