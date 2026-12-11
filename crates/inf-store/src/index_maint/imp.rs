@@ -478,6 +478,29 @@ fn mark_held(list: &mut [ScratchEntry], bytes: &[u8], ord: u16, key: &[u8]) -> u
     marked
 }
 
+/// Steps of the planted admit tax's chain, sized: the least the claim
+/// runner's sizing reads whose shift reaches 2.5 times its line (2 % of a
+/// row's figure) on every row the claim judges.
+#[cfg(inf_canary_admit_tax)]
+const ADMIT_TAX_STEPS: u32 = 8;
+
+/// The planted admit tax (`inf_canary_admit_tax`), a cost the admit's seeded
+/// claim must see: out of line, a dependent multiply chain between two
+/// fences, so it overlaps neither the settle's work before it nor after it,
+/// then the store's tally. Never in another build.
+#[cfg(inf_canary_admit_tax)]
+#[inline(never)]
+fn admit_tax(tally: &mut u64) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let mut value = core::hint::black_box(0x9E37_79B9_7F4A_7C15_u64);
+    for _ in 0..ADMIT_TAX_STEPS {
+        value = value.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5BD1_E995;
+    }
+    core::hint::black_box(value);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    *tally += 1;
+}
+
 /// The site an admit's reservation is judged at: the live lane's stage, or
 /// a replay.
 fn admit_site(lane: AdmitLane, stage: Stage) -> Site {
@@ -1665,6 +1688,8 @@ impl CellIndexes {
         mark: ScratchMark,
         staged: Result<Stage, IdxMaintRefusal>,
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
+        #[cfg(inf_canary_admit_tax)]
+        admit_tax(&mut self.store_counters.admit_taxed);
         let mut ins = Inserts::new();
         let refusal = match staged.map(|stage| (stage, self.stage_inserts(&mut ins))) {
             Ok((stage, false)) => {

@@ -1298,6 +1298,10 @@ ordered_rows=(
   # allocator (ADR-0139 D5, I4). Planted, the admit reserves nothing: a fresh tree's draws grow
   # its pools inside the window, and the per-thread counter sees them.
   "inf_canary_admit_reserves_nothing crate-test inf-store test:index_admit_alloc after_publication_the_trees_allocate_nothing the commit-half called the allocator"
+  # The admit's seeded claim judges a cost the settle adds (ADR-0227 F17). Planted, an out-of-line
+  # multiply chain between two fences runs in every settle and counts itself: one indexed write
+  # settles one admit, so the tally reads it.
+  "inf_canary_admit_tax crate-test inf-store test:index_admit_alloc an_indexed_write_settles_its_admit_untaxed the planted admit tax ran in the settle"
   # A walk counts the store's holders with the walking index, on one meter and the caps' sums
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.

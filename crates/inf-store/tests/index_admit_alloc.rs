@@ -127,3 +127,27 @@ fn after_publication_the_trees_allocate_nothing() {
     });
     assert!(control > 0, "the control is live: an in-place stage's commit-half evaluates");
 }
+
+/// The planted admit tax's tally: the settles it ran, in its build; else none.
+fn taxed(ks: &Keyspace) -> u64 {
+    #[cfg(inf_canary_admit_tax)]
+    return ks.idx_counters_total().admit_taxed;
+    #[cfg(not(inf_canary_admit_tax))]
+    {
+        let _ = ks;
+        0
+    }
+}
+
+/// One indexed `JSON.SET` settles one admit, where the planted admit tax
+/// (`inf_canary_admit_tax`) runs: its tally is the plant's reachability,
+/// absent in every other build, and red under the plant, where it reads the
+/// write. The admit count is the engagement.
+#[test]
+fn an_indexed_write_settles_its_admit_untaxed() {
+    let mut ks = fixture();
+    let (admits, taxed_before) = (ks.idx_counters_total().admit_calls, taxed(&ks));
+    after_publication(&mut ks, &[b"doc"], |s| json_set(s, b"doc", &doc(0..1)));
+    assert_eq!(ks.idx_counters_total().admit_calls, admits + 1, "VACUOUS: no admit settled");
+    assert_eq!(taxed(&ks) - taxed_before, 0, "the planted admit tax ran in the settle");
+}

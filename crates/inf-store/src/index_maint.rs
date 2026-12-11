@@ -152,6 +152,10 @@ pub struct IdxCounters {
     pub bracket_commits: u64,
     /// Admits refused `Reserve` at their trees' reservation.
     pub reserve_refused: u64,
+    /// Settles the planted admit tax ran (`inf_canary_admit_tax`): its
+    /// reachability, which reads 0 in every other build, where it is absent.
+    #[cfg(inf_canary_admit_tax)]
+    pub admit_taxed: u64,
     /// Kept bits a walk's end took from the indexes it struck (ADR-0227
     /// D18).
     pub kept_struck: u64,
@@ -224,6 +228,10 @@ impl IdxCounters {
         self.reserve_chunks += other.reserve_chunks;
         self.bracket_commits += other.bracket_commits;
         self.reserve_refused += other.reserve_refused;
+        #[cfg(inf_canary_admit_tax)]
+        {
+            self.admit_taxed += other.admit_taxed;
+        }
         self.kept_struck += other.kept_struck;
         self.attach_defects += other.attach_defects;
         self.prune_counted += other.prune_counted;
