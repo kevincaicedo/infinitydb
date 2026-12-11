@@ -2711,7 +2711,8 @@ mod tests {
 
     #[test]
     fn a_count_leg_refuses_a_zero_bound_and_a_seek_but_after() {
-        let leg = QueryLeg::Count { program: b"p", resume: Some(position(b"k", b"d")), bound: nz(3) };
+        let leg =
+            QueryLeg::Count { program: b"p", resume: Some(position(b"k", b"d")), bound: nz(3) };
         let mut out = Vec::new();
         encode(&Op::QueryOp { token: FabricToken(1), leg }, &mut out);
         let mut zero = out.clone();
@@ -2797,7 +2798,8 @@ mod tests {
     /// page's `Limit` among them (ADR-0024 A2.2).
     #[test]
     fn a_page_reply_and_a_count_reply_are_each_others_invalid_tag() {
-        let page = PageReply { end: LegEnd::Limit, frontier: Some(position(b"k", b"d")), items: vec![] };
+        let page =
+            PageReply { end: LegEnd::Limit, frontier: Some(position(b"k", b"d")), items: vec![] };
         let mut page_bytes = Vec::new();
         encode_page_reply(&page, &mut page_bytes);
         assert_eq!(

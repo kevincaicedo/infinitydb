@@ -327,7 +327,8 @@ pub fn run_count_leg(
             }
             // The plant: the bound checked after each member, as the range
             // leg's `full` is, so a leg stops inside an entry.
-            if cfg!(inf_canary_count_leg_stops_in_entry) && pager.examined() >= request.bound.get() {
+            if cfg!(inf_canary_count_leg_stops_in_entry) && pager.examined() >= request.bound.get()
+            {
                 return Ok(leg.ended(PageEnd::Budget, &pager));
             }
         }

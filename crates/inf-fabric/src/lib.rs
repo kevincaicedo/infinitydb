@@ -28,13 +28,11 @@ mod ring;
 
 pub use codec::{
     ApplyArgs, CODEC_VERSION, Chunk, CodecError, CountEnd, CountReply, ErrCode, HeadOverGap,
-    IdxLeg, ItemBody,
-    ItemRefused, LegEnd, LegPosition, LegRefusal, MAX_APPLY_ARGS, MAX_BATCH_OPS,
+    IdxLeg, ItemBody, ItemRefused, LegEnd, LegPosition, LegRefusal, MAX_APPLY_ARGS, MAX_BATCH_OPS,
     MAX_INLINE_APPLY_ARGS, Op, Outcome, PageItem, PageReply, PageReplyWriter, ProgressToken,
     QueryLeg, QueryResume, QuerySeek, ReleaseCause, StreamAction, StreamId, StreamLength,
     StreamResult, WriteFlags, count_reply_len, decode, decode_count_reply, decode_page_reply,
-    encode, encode_count_reply, encode_page_reply, encoded_len,
-    page_item_len, page_reply_len,
+    encode, encode_count_reply, encode_page_reply, encoded_len, page_item_len, page_reply_len,
 };
 #[cfg(not(loom))]
 pub use mesh::{

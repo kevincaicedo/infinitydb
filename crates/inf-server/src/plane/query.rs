@@ -112,7 +112,10 @@ impl PageCursor {
 
     /// The count drain's end: a leg's position on its own cell, the one
     /// form a count cursor holds (variant 2), or the last cell's end.
-    fn of_count(end: Option<(CellId, OrderKey)>, scope: &CursorScope) -> Result<PageCursor, QlFailure> {
+    fn of_count(
+        end: Option<(CellId, OrderKey)>,
+        scope: &CursorScope,
+    ) -> Result<PageCursor, QlFailure> {
         let Some((cell, at)) = end else { return Ok(PageCursor::Done) };
         let resume =
             CursorResume { key: &at.key, pk: &at.pk, limit_remaining: None, cell: Some(cell) };
@@ -143,9 +146,15 @@ struct Page {
 /// A page's body: the items it emits in T, each an index of the gather's
 /// held items, checked when the merge emitted it; or a count page's sums.
 enum Body {
-    Rows { gather: Gather, emitted: Vec<usize> },
+    Rows {
+        gather: Gather,
+        emitted: Vec<usize>,
+    },
     /// `count`: the documents matched; `scanned`: the entries examined.
-    Count { count: u32, scanned: u32 },
+    Count {
+        count: u32,
+        scanned: u32,
+    },
 }
 
 impl Page {
@@ -175,7 +184,10 @@ impl Page {
         match &self.body {
             Body::Rows { gather, emitted } => {
                 w.array_header(2 * emitted.len());
-                debug_assert!(frame_len(token, emitted.len()) <= QL_PAGE_FRAME_BYTES_MAX, "a frame");
+                debug_assert!(
+                    frame_len(token, emitted.len()) <= QL_PAGE_FRAME_BYTES_MAX,
+                    "a frame"
+                );
                 for &at in emitted {
                     gather.write_pair(at, w);
                 }

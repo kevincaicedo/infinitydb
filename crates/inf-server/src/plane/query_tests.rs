@@ -77,10 +77,7 @@ fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
     assert_eq!(node.query_gather_held_bytes.get(), capacity, "held now, by capacity");
     assert_eq!(node.query_gather_held_bytes_max.get(), capacity, "the high-water");
     let at = gather.held(handle).ok().expect("the handle the receiver set");
-    let page = Page {
-        cursor: PageCursor::Done,
-        body: Body::Rows { gather, emitted: vec![at] },
-    };
+    let page = Page { cursor: PageCursor::Done, body: Body::Rows { gather, emitted: vec![at] } };
     let mut whole = b"*2\r\n$-1\r\n*2\r\n".to_vec();
     whole.extend_from_slice(&want);
     assert_eq!(render(&page, Protocol::Resp2), whole);
@@ -131,10 +128,8 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let node = node();
     let mut done = gather(&node, 1);
     done.ingest(&derive, CellId(0), one_item(&pk, &tape("{}"))).ok().expect("a leg's page");
-    let done = Page {
-        cursor: PageCursor::Done,
-        body: Body::Rows { gather: done, emitted: vec![0] },
-    };
+    let done =
+        Page { cursor: PageCursor::Done, body: Body::Rows { gather: done, emitted: vec![0] } };
     let body = "*2\r\n$1\r\na\r\n$2\r\n{}\r\n";
     assert_eq!(render(&done, Protocol::Resp2), format!("*2\r\n$-1\r\n{body}").into_bytes());
     assert_eq!(render(&done, Protocol::Resp3), format!("*2\r\n_\r\n{body}").into_bytes());
@@ -151,8 +146,7 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let resume = CursorResume { key: b"k", pk: b"a", limit_remaining: None, cell: None };
     let token = cursor::encode(&scope, &resume).expect("a token");
     let text = token.as_str().to_owned();
-    let resume =
-        Page {
+    let resume = Page {
         cursor: PageCursor::Resume(token),
         body: Body::Rows { gather: gather(&node, 1), emitted: vec![] },
     };
@@ -252,10 +246,8 @@ fn a_count_page_is_the_cursor_then_its_count_then_what_it_scanned() {
     let done = Page { cursor: PageCursor::Done, body: Body::Count { count: 3, scanned: 2 } };
     assert_eq!(render(&done, Protocol::Resp2), b"*2\r\n$-1\r\n*2\r\n:3\r\n:2\r\n".to_vec());
     assert_eq!(render(&done, Protocol::Resp3), b"*2\r\n_\r\n*2\r\n:3\r\n:2\r\n".to_vec());
-    let longest = Page {
-        cursor: PageCursor::Done,
-        body: Body::Count { count: u32::MAX, scanned: u32::MAX },
-    };
+    let longest =
+        Page { cursor: PageCursor::Done, body: Body::Count { count: u32::MAX, scanned: u32::MAX } };
     // The null's 5 bytes give way to the longest cursor's bulk, 1,777 B.
     let null_page = render(&longest, Protocol::Resp2).len();
     assert_eq!(null_page - 5 + 1_777, QL_COUNT_PAGE_BYTES_MAX, "the fixed shape's bound");

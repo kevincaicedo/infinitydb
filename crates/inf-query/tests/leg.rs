@@ -359,12 +359,7 @@ fn group_key(group: u8, member: u8) -> Vec<u8> {
 }
 
 /// The count leg over `ks` from `resume`, at `bound`, its clock `now_ms`.
-fn count(
-    ks: &mut Keyspace,
-    resume: Option<(&[u8], &[u8])>,
-    bound: u32,
-    now_ms: u64,
-) -> CountLeg {
+fn count(ks: &mut Keyspace, resume: Option<(&[u8], &[u8])>, bound: u32, now_ms: u64) -> CountLeg {
     let all = RangeEdge::Unbounded;
     let bound = core::num::NonZeroU32::new(bound).expect("a leg may examine an entry");
     let request = CountRequest { lo: &all, hi: &all, residual: None, resume, bound, now_ms };

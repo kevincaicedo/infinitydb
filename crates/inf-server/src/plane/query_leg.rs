@@ -22,8 +22,8 @@ use core::num::NonZeroU32;
 use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
-    CountEnd, CountReply, HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply,
-    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
+    CountEnd, CountReply, HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply, PageReplyWriter,
+    QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
 };
 use inf_query::access::{AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
