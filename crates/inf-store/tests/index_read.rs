@@ -256,3 +256,34 @@ fn a_freeze_that_fails_into_a_frame_cuts_the_frame_back() {
     assert!(matches!(frozen, Ok(Some(_))), "and freezes the record whole");
     receipt::verified("idx_leg_freeze_fail", "freeze-fail-cuts-frame-back");
 }
+
+/// The leg's freeze point fires only where its bound is read, a tree-form
+/// record's freeze: armed, an inline record's leg write copies its bytes,
+/// succeeds, and leaves the point unfired, so a plant counted as engaged
+/// is one that failed a write.
+#[test]
+fn the_freeze_point_passes_a_record_that_is_not_a_tree() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let mut ks = fixture(&[(b"a", 1)]);
+    entry(&mut ks, 1, b"a");
+    #[allow(clippy::disallowed_methods, reason = "test: one meter a read, as a command's")]
+    let mut meter = inf_doc::path::EntryMeter::with_limit(1 << 22);
+    fault::arm(inf_store::fault::IDX_LEG_FREEZE_FAIL, FaultSpec::Always);
+    let read = ks.with_index(NS, BINDING, Nanos(0), |view| {
+        let members = match view.resolve(&enc(1), pk_ref(b"a"), &mut meter).expect("fuel") {
+            Resolved::Members(members) => members,
+            Resolved::Empty | Resolved::Over(_) => panic!("the entry holds its record"),
+        };
+        let member = members.iter().next().expect("one record");
+        let mut frame = Vec::new();
+        let mut scratch = inf_doc::FreezeScratch::default();
+        let written = view.write_stored(&member, &mut frame, &mut scratch);
+        (written, frame.len(), view.stored_len(&member))
+    });
+    let fired = fault::fired(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+    fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+    let (written, len, stored) = read.expect("serves").expect("the store and its copy exist");
+    assert_eq!(written, Ok(()), "an inline record's bytes are copied, not frozen");
+    assert_eq!(len, stored as usize);
+    assert_eq!(fired, 0, "the point fired on a write it did not fail");
+}
