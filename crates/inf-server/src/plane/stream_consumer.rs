@@ -533,9 +533,11 @@ pub(super) enum RelayHead {
     None,
     /// An `INF.QL` page's head, written into `out` with the first chunk,
     /// so a stream lost before its first byte leaves nothing of the page.
+    #[cfg(feature = "query")]
     Page(OwnedReply),
     /// A page that broke after its stream opened: the stream is cancelled
     /// unread, then this line answers.
+    #[cfg(feature = "query")]
     Cancel(OwnedReply),
 }
 
@@ -559,7 +561,9 @@ pub(super) async fn relay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     let Opened { stream: FetchStream { stream, to, entry }, head, proto } = opened;
     let (head, want, line) = match head {
         RelayHead::None => (None, StreamAction::Next, None),
+        #[cfg(feature = "query")]
         RelayHead::Page(head) => (Some(head), StreamAction::Next, None),
+        #[cfg(feature = "query")]
         RelayHead::Cancel(line) => (None, StreamAction::Cancel, Some(line)),
     };
     if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {

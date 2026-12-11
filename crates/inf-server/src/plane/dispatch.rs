@@ -27,6 +27,7 @@ pub(super) enum PendingReply<'u> {
     /// A stream an op already opened, holding the connection's stream
     /// entry: an `INF.QL` page whose document streams after its head, or a
     /// stream its page owes a Cancel (ADR-0237 D8.4).
+    #[cfg(feature = "query")]
     Opened(Box<super::stream_consumer::Opened>),
     /// A tagged remote `PUBLISH` (ADR-0101 D4): the count reply, then the
     /// publisher's own frames stashed under `seq` by the tagged fan leg
@@ -668,7 +669,9 @@ impl PendingReply<'_> {
     /// to its stream's end (ADR-0229 D5): the pump's one reading of it.
     fn holds_entry(&self) -> bool {
         match self {
-            PendingReply::Streamed { .. } | PendingReply::Opened(_) => true,
+            PendingReply::Streamed { .. } => true,
+            #[cfg(feature = "query")]
+            PendingReply::Opened(_) => true,
             PendingReply::Done(_)
             | PendingReply::Remote { .. }
             | PendingReply::Publish { .. }
@@ -1078,6 +1081,7 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
         PendingReply::Streamed { waiter, proto, to, entry } => {
             return stream_front(shared, key, waiter, proto, to, entry).await;
         }
+        #[cfg(feature = "query")]
         PendingReply::Opened(opened) => {
             return super::stream_consumer::relay(shared, key, *opened).await;
         }
