@@ -3288,7 +3288,7 @@ binary_flags_ok() {
 }
 
 # kind_deadline_s <kind>: a run's deadline in seconds on a row of that kind, `crate-test`,
-# `loom`, `binary` or a scenario's name, or, for the kind `build`, of each build the lane
+# `clippy`, `loom`, `binary` or a scenario's name, or, for the kind `build`, of each build the lane
 # runs. A deadline is a hang bound: it ends a run that would wait forever and never decides
 # pass or fail, so it sits far above the slowest run a sound build makes. A row kind's is 6
 # times the slowest row of that kind the lane timed on the dev box (24 cores, K = 4: the
@@ -3299,6 +3299,8 @@ binary_flags_ok() {
 # 2.5 or 5 times fewer cores, on slower ones; a hang then costs its shard minutes of the job's
 # 360.
 #   crate-test  96.2 s  inf_canary_recover_sweep_gone_counted's boot-at-size test   600 s
+#   clippy      18.4 s  inf_canary_ql_await_holding_listed's first row, its planted 600 s
+#                       check build cold, its plain one warm (2026-12-11)
 #   loom        58.6 s  inf_canary_post_rings_no_wake's model                      360 s
 #   scenario    88.3 s  inf_canary_foreign_segment's m2-recycle --sweep 64         540 s
 #   binary      91 s    idle-resident's run (its catch line's second figure, 90 or  600 s
@@ -3307,6 +3309,10 @@ binary_flags_ok() {
 #                       the runner many times over, and ends a build that cannot end
 # 2026-11-26: the four row kinds' values are the dev box's; each is to be read again from the
 # first timed nightly's `<label>: elapsed` lines, as 6 times its kind's slowest there.
+# The clippy kind departs from the rule: its two legs are check builds, which the lane builds
+# nothing ahead for, so its first row on the runner may hold two cold builds where the dev box
+# timed one, and 6 times 18.4 s (120 s) would hold a cold build to a run's slack. It keeps
+# the crate-test kind's 600 s until the first timed nightly's clippy rows are read the same way.
 # A row whose runs need more carries its own deadline, `deadline=<N>s` as its last word,
 # with the reason in its comment.
 kind_deadline_s() {
