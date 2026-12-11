@@ -93,6 +93,10 @@ fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
     let capacity = reply.capacity() as u64;
     let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
     assert_eq!(page.items().len(), 1);
+    // The item's and the frontier's key and pk, which the merge keeps.
+    let positions = 2 * (1 + pk.len() as u64);
+    assert_eq!(page.retained_bytes(), positions);
+    let capacity = capacity + positions;
     let mut want = format!("${}\r\n", pk.len()).into_bytes();
     want.extend_from_slice(&pk);
     want.extend_from_slice(b"\r\n$18\r\n{\"a\":[1,\"x\",null]}\r\n");
@@ -200,10 +204,11 @@ fn a_reply_in_a_buffer_past_one_chunk_is_held_within_one() {
     let mut gather = gather(&node, 2);
     let mut reply = Vec::with_capacity(2 * REPLY_CHUNK_BYTES_MAX);
     reply.extend_from_slice(&one_item(&pk, &tape("{}")));
-    gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
     let held = gather.receivers[0].capacity();
     assert!(held <= REPLY_CHUNK_BYTES_MAX as u64, "held at {held} B, past one chunk");
-    assert_eq!(node.query_gather_held_bytes.get(), held, "the gauge is the capacity held");
+    let gauge = held + page.retained_bytes();
+    assert_eq!(node.query_gather_held_bytes.get(), gauge, "the capacity held and the positions");
 }
 
 #[test]

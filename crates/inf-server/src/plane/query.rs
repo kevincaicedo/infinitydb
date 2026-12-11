@@ -799,7 +799,7 @@ impl Gather {
         let reply = u32::try_from(self.receivers.len()).map_err(|_| QlFailure::Stuck)?;
         match HeldReply::admit(bytes, derive, cell, reply) {
             Ok((held, page)) => {
-                self.hold(held);
+                self.hold(held, page.retained_bytes());
                 Ok(page)
             }
             Err((failure, bytes)) => {
@@ -810,15 +810,19 @@ impl Gather {
     }
 
     /// Holds a leg's reply as its receiver until the page is written, its
-    /// capacity added to the cell's held bytes and, past it, its high-water.
-    fn hold(&mut self, mut reply: HeldReply) {
+    /// capacity and `positions`, the bytes the merge keeps of its page's
+    /// positions (each at most the bytes it was copied from), added to the
+    /// cell's held bytes and, past them, its high-water. A refill's replaced
+    /// page is freed before its statement ends, so the sum is the most the
+    /// statement holds.
+    fn hold(&mut self, mut reply: HeldReply, positions: u64) {
         debug_assert!(self.receivers.len() < self.receivers_max, "a leg a cell, one a round");
         // The plant: a receiver keeps twice its reply's capacity, as a
         // buffer grown by doubling would, past the check `admit` made.
         if cfg!(inf_canary_ql_gather_held_doubled) {
             reply.grow_doubled();
         }
-        let capacity = reply.capacity();
+        let capacity = reply.capacity() + positions;
         self.held_bytes += capacity;
         let node = &self.node;
         node.query_gather_held_bytes.set(node.query_gather_held_bytes.get() + capacity);

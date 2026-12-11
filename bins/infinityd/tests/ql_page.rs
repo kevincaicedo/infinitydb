@@ -37,6 +37,9 @@ const RANGE: &str = "SELECT * FROM docs WHERE price >= 0";
 const CHUNK: u64 = 65_536;
 /// Refill rounds a page runs at most, below 32 cells.
 const REFILL_ROUNDS: u64 = 2;
+/// A position's key and pk in these tests: an `f64` index key of 9 bytes
+/// and a primary key of at most 16.
+const POSITION_BYTES_MAX: u64 = 32;
 
 fn unique() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -249,12 +252,15 @@ fn tripwire(c: &mut Conn, name: &str) -> u64 {
 /// The coordinator's held bytes after its statements, read on the cell
 /// they ran on: none held now, and the most one statement held is above 0
 /// (the instrument is live) and at most its receivers, a leg a cell and
-/// one a refill round of one chunk's capacity each (ADR-0142 A1.3).
+/// one a refill round of one chunk's capacity each (ADR-0142 A1.3), and
+/// the merge's copies of the positions it received: each document once and
+/// a frontier a reply, a key and a pk of at most `POSITION_BYTES_MAX`.
 fn held_within_receivers(c: &mut Conn, cells: u64) {
     assert_eq!(tripwire(c, "query_gather_held_bytes"), 0, "a statement's bytes leave with it");
     let held_max = tripwire(c, "query_gather_held_bytes_max");
     assert!(held_max > 0, "the statements ran here and held their legs' replies");
-    let bound = (cells + REFILL_ROUNDS) * CHUNK;
+    let positions = (DOCS as u64 + cells + REFILL_ROUNDS) * POSITION_BYTES_MAX;
+    let bound = (cells + REFILL_ROUNDS) * CHUNK + positions;
     assert!(held_max <= bound, "one statement held {held_max} B, past its receivers' {bound} B");
 }
 
