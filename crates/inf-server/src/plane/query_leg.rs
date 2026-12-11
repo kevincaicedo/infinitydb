@@ -12,7 +12,7 @@
 //! The program is the peer's bytes, so it is validated here, where it
 //! enters; a range leg whose program is not an index range of documents, or
 //! a count leg whose program is not an index range's `COUNT(*)` or whose
-//! bound passes `QL_SCAN_QUOTA` (ADR-0024 A2.5), is a protocol refusal,
+//! bound passes `QL_SCAN_QUOTA` (ADR-0237 D7.5), is a protocol refusal,
 //! never a page. A count leg's reply is its `CountReply`, written whole.
 //! A leg that reads nothing answers its refusal's class, typed, for the
 //! coordinator to compose the round's reply; a leg that errs answers the
@@ -266,9 +266,10 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             return Some(Ok(bytes));
         }
         Some(Fetched::Line(line)) => Some(Err(line)),
-        // No stored document passes the whole allowance
-        // (`QL_FETCH_HERE_BYTES_MAX`).
-        Some(Fetched::Unfit(_)) => Some(Err(ERR_LEG_INTERNAL)),
+        Some(Fetched::Unfit(_)) => {
+            debug_assert!(false, "no stored document's item passes the whole allowance");
+            Some(Err(ERR_LEG_INTERNAL))
+        }
         None => None,
     };
     shared.recycle_reply_buf(bytes);
@@ -303,9 +304,9 @@ enum Allowance {
     /// One leg's bytes, `QL_LEG_BYTES_MAX`, on every cell: a match past it
     /// is [`Fetched::Unfit`], which meets the reply limit before it travels.
     OneLeg,
-    /// One whole stored document, `QL_FETCH_HERE_BYTES_MAX`: the
-    /// coordinator's own fetch of a match the reply limit admitted, whose
-    /// receipt is the one way here.
+    /// One item at its widest, a whole stored document's,
+    /// `QL_FETCH_HERE_BYTES_MAX`: the coordinator's own fetch of a match the
+    /// reply limit admitted, whose receipt is the one way here.
     Whole(WithinReplyLimit),
 }
 
@@ -378,6 +379,11 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 Ok(Some(Ok(Some(closed)))) => Ok(closed),
                 Ok(Some(Ok(None))) => return None,
                 Ok(Some(Err(error))) => Err(error),
+                // The plant: the gate's refusal answered as an absent record,
+                // so the stub is consumed and its page goes on without it.
+                Err(_) if cfg!(inf_canary_ql_fetch_refused_absent) => {
+                    return Some(Fetched::Page(page_whole(bytes, LegEnd::Exhausted)));
+                }
                 Err(refusal) => {
                     return Some(match leg_refusal(refusal) {
                         Ok(refusal) => Fetched::Page(page_whole(bytes, LegEnd::Refused(refusal))),
@@ -416,7 +422,9 @@ fn open_fetched<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Answer {
     let now = shared.now.get();
     let mark = &shared.producer;
-    let (open, opened) = mark.under_mark(token, Lent::Named(ns), || {
+    // The mark's own record of the stream is taken with it: the open's
+    // answer carries the stream, so no answer reads one without the other.
+    let (open, _taken) = mark.under_mark(token, Lent::Named(ns), || {
         let open = match shared.store.borrow_mut().ns_store_mut(ns) {
             Some(mut store) => mark.open_fetched(&mut store, record, now),
             None => FetchOpen::Gone,
@@ -426,11 +434,11 @@ fn open_fetched<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         shared.observe_stream(ExecOrigin::Fabric(from), ExecScope::Ns(ns), argv, now);
         open
     });
-    match (open, opened) {
-        (FetchOpen::Opened, Some((stream, length))) => Answer::Stream(stream, length),
-        (FetchOpen::Refused, _) => Answer::Error(Refusal::CapacityBusy(Domain::Reply).render()),
-        (FetchOpen::TooLarge, _) => Answer::Error(crate::json::REPLY_TOO_LARGE),
-        (FetchOpen::Gone | FetchOpen::Opened, _) => {
+    match open {
+        FetchOpen::Opened(stream, length) => Answer::Stream(stream, length),
+        FetchOpen::Refused => Answer::Error(Refusal::CapacityBusy(Domain::Reply).render()),
+        FetchOpen::TooLarge => Answer::Error(crate::json::REPLY_TOO_LARGE),
+        FetchOpen::Gone => {
             debug_assert!(false, "a record judged a match opens with no step between");
             Answer::Error(ERR_LEG_INTERNAL)
         }
@@ -524,7 +532,7 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     })
 }
 
-/// A count leg's reply (ADR-0024 A2), or `None` for a bound over the quota
+/// A count leg's reply (ADR-0237 D7), or `None` for a bound over the quota
 /// or bytes that are no `COUNT(*)` over an index range.
 fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,

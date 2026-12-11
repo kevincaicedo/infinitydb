@@ -96,6 +96,9 @@ check:
     # document/path code and must keep compiling that way — warnings
     # denied since ADR-0125 A2 (a doc-only const warned here for months).
     cargo clippy -p inf-server -p inf-store --no-default-features -- -D warnings
+    # A documents server without the query engine: `query` needs `doc` and
+    # adds to it, so an item `query` alone uses is gated on `query`.
+    cargo clippy -p inf-server --no-default-features --features doc -- -D warnings
     cargo nextest run --no-fail-fast -p inf-server -p inf-store --no-default-features
     cargo test --doc -p inf-server -p inf-store --no-default-features
 

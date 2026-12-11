@@ -1515,10 +1515,10 @@ ordered_rows=(
   # A counted index's entries and key bytes join the half's sums (ADR-0223 D15). Planted, its
   # key bytes are left out, and a key past the key-bytes cap is admitted.
   "inf_canary_count_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_counted_index_sums_its_key_bytes a counted index's key bytes left the sum"
-  # ADR-0024 A2.2: a count leg counts the members it matched, not the entries. Planted, the
+  # ADR-0237 D7.2: a count leg counts the members it matched, not the entries. Planted, the
   # leg counts entries with a match: two members of one entry count 1.
   "inf_canary_count_leg_counts_entries crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Exhausted, 2, 2)"
-  # ADR-0024 A2.7: a count leg ends only between entries, so a resume after its position's
+  # ADR-0237 D7.2: a count leg ends only between entries, so a resume after its position's
   # entry passes no member unread. Planted, the bound is checked after each member.
   "inf_canary_count_leg_stops_in_entry crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Budget, 2, 2)"
   # ADR-0156 D1: a failed create spends no file id. Planted, the id moves
@@ -1972,6 +1972,9 @@ ordered_rows=(
   # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
   # Planted, the expired record is served.
   "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_past_its_deadline_is_absent_at_the_read a document past its deadline: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_judges_a_strings_deadline_before_its_type a string past its deadline: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock past its deadline at the read: absent"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2233,7 +2236,7 @@ ordered_rows=(
   # Planted, the gate reads no state, and a walking copy serves.
   "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
   # A leg's reply is written in steps into one frame, its head right-aligned in its gap
-  # (ADR-0024 A1.2). Planted, the head at the gap's start, the spare bytes before the items.
+  # (ADR-0237 D6.2). Planted, the head at the gap's start, the spare bytes before the items.
   "inf_canary_page_head_left_aligned crate-test inf-fabric lib page_replies_round_trip_at_their_measured_length the step writer's reply is the whole form's bytes"
   # An open leg names its frontier (ADR-0141 D4): the decoder refuses one that does not.
   # Planted, the shape rule admits it, and the next page has no place to resume.
@@ -2454,6 +2457,16 @@ ordered_rows=(
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
+  # entry's first member is served, so an alias holding the entry stands for a gone pk.
+  "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
+  # A peer's inline answer to a stub's fetch is the page's pair (ADR-0237 D8.4). Planted, it
+  # is read as no record, so a stub shrunk under one leg since its leg is dropped.
+  "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
+  # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
+  # Planted, it answers an absent record, consumed, and the page goes on without it.
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal a refused fetch answered a record"
   # A fetch judges its record by the legs' one residual at the read on its owner (ADR-0237
   # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"

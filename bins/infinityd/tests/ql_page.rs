@@ -508,7 +508,7 @@ fn drain_count(c: &mut Conn, statement: &str, resp3: bool, want: &[(usize, usize
 }
 
 /// `COUNT(*)` drains cell by cell on one `QL_SCAN_QUOTA` (2,048 entries) a
-/// page (ADR-0024 A2): cell 0's 100 prices end inside the first page's
+/// page (ADR-0237 D7): cell 0's 100 prices end inside the first page's
 /// quota, so it goes on to cell 1 on the 1,948 left and ends there with a
 /// cursor on cell 1; the next page resumes after that entry and ends the
 /// drain. `count` is the odd prices the residual keeps, `scanned` every
@@ -548,7 +548,7 @@ fn ql_page_count() {
     assert_eq!(c.call(&["INF.QL", none]), count_page(None, true, 0, 0), "an empty drain");
 }
 
-/// A count page at its longest cursor (ADR-0024 A2.3; ADR-0142 D4): its
+/// A count page at its longest cursor (ADR-0237 D7.3; ADR-0142 D4): its
 /// position is an index key of 1,024 bytes (`ORDERED_KEY_MAX`: a string of
 /// 1,023 bytes and its terminator) and a pk of 255 (`MAX_KEY_LEN`), the
 /// longest token, 1,324 bytes, so its bulk opens `$1768` and the page is at
@@ -652,10 +652,14 @@ fn key_on(prefix: &str, cell: usize, cells: usize) -> String {
 /// A `$key` point (ADR-0237 D8): from one connection, a key on each of four
 /// cells answers by its owner, never by the connection's cell. A live
 /// document the residual accepts is its one pair, the bytes `JSON.GET`
-/// answers; rejected, absent, expired, or a value that is not a document is
-/// no pair; the cursor is null. Its `COUNT(*)` is `[1, 1]` for a match,
-/// `[0, 1]` for a live record rejected or not a document, `[0, 0]` absent
-/// or expired. A token sent with a point is the invalid cursor's line; a
+/// answers; rejected, absent, or a value that is not a document is no
+/// pair; the cursor is null. Its `COUNT(*)` is `[1, 1]` for a match,
+/// `[0, 1]` for a live record rejected or not a document, `[0, 0]` absent.
+/// No row here reads an expired record: the node's expiry may reap one
+/// before its read, so such a row reads absent whether or not the read
+/// judges the deadline, and could not go red. The peer's tests read
+/// expired points on the rig's clock instead. A token sent with a point is
+/// the invalid cursor's line; a
 /// document past one leg's bytes is its pair too, its document streamed
 /// from its owner or written whole on the connection's cell, the bytes
 /// `JSON.GET` answers either way. RESP2 and RESP3, the same bytes but the
@@ -673,16 +677,11 @@ fn ql_page_point() {
     let mut c = Conn::open(server.port).expect("connect");
     assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
     for cell in 0..POINT_CELLS {
-        let (text, expiring) = (key_on("str", cell, POINT_CELLS), key_on("exp", cell, POINT_CELLS));
+        let text = key_on("str", cell, POINT_CELLS);
         assert_eq!(c.call(&["SET", &text, "hello"]), b"+OK\r\n");
-        assert_eq!(c.call(&["SET", &format!("{expiring}s"), "hello", "PX", "1"]), b"+OK\r\n");
-        let doc = r#"{"price":9}"#;
-        assert_eq!(c.call(&["JSON.SET", &expiring, "$", doc]), b"+OK\r\n");
-        assert_eq!(c.call(&["PEXPIRE", &expiring, "1"]), b":1\r\n");
         let over = key_on("big", cell, POINT_CELLS);
         assert_eq!(c.call(&["JSON.SET", &over, "$", &big]), b"+OK\r\n");
     }
-    std::thread::sleep(Duration::from_millis(20));
     let point = |key: &str, rest: &str| format!("SELECT * FROM docs WHERE $key = '{key}'{rest}");
     let count =
         |key: &str, rest: &str| format!("SELECT COUNT(*) FROM docs WHERE $key = '{key}'{rest}");
@@ -704,8 +703,6 @@ fn ql_page_point() {
             assert_eq!(rejected, none, "rejected, {at}");
             let absent = format!("nope:{cell}");
             assert_eq!(c.call(&["INF.QL", &point(&absent, "")]), none, "absent, {at}");
-            let expiring = key_on("exp", cell, POINT_CELLS);
-            assert_eq!(c.call(&["INF.QL", &point(&expiring, "")]), none, "expired, {at}");
             let text = key_on("str", cell, POINT_CELLS);
             assert_eq!(c.call(&["INF.QL", &point(&text, "")]), none, "not a document, {at}");
             let mut counted = |statement: String| c.call(&["INF.QL", &statement]);
@@ -714,8 +711,6 @@ fn ql_page_point() {
                 (counted(count(key, " AND price < 0")), (0, 1), "rejected"),
                 (counted(count(&text, "")), (0, 1), "not a document"),
                 (counted(count(&absent, "")), (0, 0), "absent"),
-                (counted(count(&expiring, "")), (0, 0), "an expired document"),
-                (counted(count(&format!("{expiring}s"), "")), (0, 0), "an expired string"),
             ];
             for (reply, (matched, scanned), what) in pages {
                 assert_eq!(reply, count_page(None, resp3, matched, scanned), "{what}, {at}");

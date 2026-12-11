@@ -150,7 +150,7 @@ fn count_leg(rig: &Rig, program: &[u8], bound: u32) -> Option<Vec<u8>> {
     }
 }
 
-/// A count leg is answered by its `CountReply` (ADR-0024 A2.2); a bound
+/// A count leg is answered by its `CountReply` (ADR-0237 D7.2); a bound
 /// over `QL_SCAN_QUOTA` (A2.5) and a program that projects documents are
 /// the peer's protocol refusals, never a count.
 #[test]
@@ -419,4 +419,86 @@ fn a_peer_point_reads_its_owners_record_and_refuses_what_no_point_sends() {
     assert_eq!(count(&mine, None, 2), None, "another bound");
     assert_eq!(count(&mine, Some(at), 1), None, "a resume");
     assert_eq!(count(&theirs, None, 1), None, "off its owner");
+}
+
+/// `value` set at `key` on cell 1, a document when it parses as one, live
+/// until `deadline`.
+fn set_until(rig: &Rig, key: &[u8], value: &str, deadline: Nanos) {
+    let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+    let now = rig.clock.now();
+    let expire = inf_store::SetExpire::At(deadline);
+    if value.starts_with('{') {
+        let doc = JsonParser::new().parse(value.as_bytes()).expect("json");
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        let opts = JsonSetOptions { expire, ..JsonSetOptions::default() };
+        ks.db_mut(0).json_set(key, &doc, opts, now).expect("set");
+    } else {
+        let opts = inf_store::SetOptions { expire, ..inf_store::SetOptions::default() };
+        ks.db_mut(0).set(key, value.as_bytes(), opts, now).expect("set");
+    }
+}
+
+/// A `$key` point's fetch and its count on cell 1 at `now`, its clock for
+/// the read with no round run, so no expiry pass reaps the record first;
+/// each on a key of its own, since a read reaps the expired record it saw.
+fn point_at(rig: &Rig, keys: (&[u8], &[u8]), now: Nanos) -> (Vec<u8>, (u32, u32)) {
+    use inf_fabric::{QueryLeg, decode_count_reply};
+    let shared = &rig.cells[1].plane.shared;
+    let before = shared.now.replace(now);
+    let program = point_program(keys.0, Projection::Documents);
+    let fetched = answered(rig, QueryLeg::Fetch { program: &program, at: None });
+    let program = point_program(keys.1, Projection::Count);
+    let bound = core::num::NonZeroU32::MIN;
+    let counted = answered(rig, QueryLeg::Count { program: &program, resume: None, bound });
+    shared.now.set(before);
+    let counted = counted.expect("a count");
+    let counted = decode_count_reply(&counted, bound).expect("read at bound 1");
+    (fetched.expect("a fetch's page"), (counted.matched, counted.examined))
+}
+
+/// A `$key` point judges its record at the read's clock (ADR-0237 D8.3):
+/// a document past its deadline, still in its store, is absent, `00 00
+/// 00` and `(0, 0)`, where before it it is its one item and `(1, 1)`. The
+/// point's read hands the record to `judge`, so the plant
+/// `inf_canary_leg_serves_expired` serves it: red; a read that expired the
+/// record first would stay green under that plant.
+#[test]
+fn a_peer_point_past_its_deadline_is_absent_at_the_read() {
+    use inf_fabric::{LegPosition, decode_fetch_reply};
+    let rig = Rig::new(2);
+    let deadline = Nanos(rig.clock.now().0 + 10_000_000);
+    let keys: Vec<Vec<u8>> = (0..4).map(|i| key_on(&rig, &format!("d{i}-"), 1)).collect();
+    for key in &keys {
+        set_until(&rig, key, r#"{"v":1}"#, deadline);
+    }
+    let (live, counted) = point_at(&rig, (&keys[0], &keys[1]), Nanos(deadline.0 - 1_000_000));
+    let page = decode_fetch_reply(&live, LegPosition { key: b"", pk: &keys[0] }).expect("a page");
+    assert_eq!((page.items.len(), counted), (1, (1, 1)), "before its deadline: a match");
+    let (expired, counted) = point_at(&rig, (&keys[2], &keys[3]), Nanos(deadline.0 + 1_000_000));
+    assert_eq!(expired, b"\x00\x00\x00", "a document past its deadline: absent");
+    assert_eq!(counted, (0, 0), "a document past its deadline: counted absent");
+}
+
+/// A point's deadline is judged before its type (ADR-0237 D8.3, OD-4): a
+/// string live is read and rejected, its position alone and `(0, 1)`; past
+/// its deadline it is absent, `00 00 00` and `(0, 0)`. The plant
+/// `inf_canary_leg_serves_expired` judges the expired string live: red.
+#[test]
+fn a_peer_point_judges_a_strings_deadline_before_its_type() {
+    use inf_fabric::{LegEnd, LegPosition, decode_fetch_reply};
+    let rig = Rig::new(2);
+    let deadline = Nanos(rig.clock.now().0 + 10_000_000);
+    let keys: Vec<Vec<u8>> = (0..4).map(|i| key_on(&rig, &format!("s{i}-"), 1)).collect();
+    for key in &keys {
+        set_until(&rig, key, "hello", deadline);
+    }
+    let (live, counted) = point_at(&rig, (&keys[0], &keys[1]), Nanos(deadline.0 - 1_000_000));
+    let at = LegPosition { key: b"", pk: &keys[0] };
+    let page = decode_fetch_reply(&live, at).expect("a page");
+    let shape = (page.end, page.frontier, page.items.len());
+    assert_eq!(shape, (LegEnd::Exhausted, Some(at), 0), "a live string: rejected");
+    assert_eq!(counted, (0, 1), "a live string: examined, not matched");
+    let (expired, counted) = point_at(&rig, (&keys[2], &keys[3]), Nanos(deadline.0 + 1_000_000));
+    assert_eq!(expired, b"\x00\x00\x00", "a string past its deadline: absent");
+    assert_eq!(counted, (0, 0), "a string past its deadline: counted absent");
 }

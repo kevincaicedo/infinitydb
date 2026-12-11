@@ -455,9 +455,10 @@ fn count(ks: &mut Keyspace, resume: Option<(&[u8], &[u8])>, bound: u32, now: Nan
     read.expect("the binding holds").expect("the store and its copy exist").expect("a count")
 }
 
-/// ADR-0024 A2.7's peer rows: two entries of two members each, the first
-/// entry's first member rejected (its deadline passed: `judge`'s `Rejected`,
-/// the residual's verdict too). A count leg counts members, not entries,
+/// The count leg's peer rows (ADR-0237 D7.2): two entries of two members
+/// each, the first entry's first member rejected (its deadline passed:
+/// `judge`'s `Expired`, consumed as rejected, as the residual's verdict
+/// is). A count leg counts members, not entries,
 /// ends only between entries, and resumed `After` its position reads no
 /// member twice. Planted, `count_leg_counts_entries` counts the 2 entries
 /// with a match for the 3 members, and `count_leg_stops_in_entry` stops at bound 1 on the first

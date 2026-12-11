@@ -95,7 +95,7 @@ const IDX_LEG_VALIDATE_DROP: u8 = 5;
 const IDX_LEG_VALIDATE_REBUILD: u8 = 6;
 
 /// A leg of an `INF.QL` page (ADR-0141 D3, D4): opcode 11 at codec v0
-/// (ADR-0024 A1.1).
+/// (ADR-0237 D6.1).
 const OP_QUERY_OP: u8 = 11;
 
 const QUERY_LEG_RANGE: u8 = 1;
@@ -117,7 +117,7 @@ const LEG_END_CAPACITY_BUSY: u8 = 4;
 const LEG_END_LIMIT_REACHED: u8 = 5;
 
 // A count reply's ends, outside the page reply's, so a body read by the
-// other reader is `InvalidTag` at its first byte (ADR-0024 A2.2).
+// other reader is `InvalidTag` at its first byte (ADR-0237 D7.2).
 const COUNT_END_EXHAUSTED: u8 = 8;
 const COUNT_END_BUDGET: u8 = 9;
 const COUNT_END_UNBOUND: u8 = 10;
@@ -656,7 +656,7 @@ pub enum ItemBody<'a> {
 }
 
 /// A count leg's answer, the bytes of the `Reply` to a [`QueryLeg::Count`]
-/// (ADR-0024 A2.2): why it ended, the last record it consumed, and what it
+/// (ADR-0237 D7.2): why it ended, the last record it consumed, and what it
 /// matched and examined. [`decode_count_reply`] is its only reader, under
 /// the bound the leg was sent.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -707,12 +707,23 @@ const PAGE_ITEM_BYTES_MIN: usize = 2 * varint_len(0) + 1 + varint_len(0);
 
 /// The bytes [`encode_page_reply`] writes for an item of these lengths:
 /// its position, its tag, and its stored bytes (`Some`) or a stub's 8-byte
-/// length (`None`). A leg sizes its allowance by it before it copies.
+/// length (`None`). A leg sizes its allowance by it before it copies, and
+/// a bound on a whole item is a `const` of it.
 #[must_use]
-pub fn page_item_len(key_len: usize, pk_len: usize, stored_len: Option<usize>) -> usize {
-    let prefixed = |len: usize| varint_len(len as u64).saturating_add(len);
-    let body = stored_len.map_or(8, prefixed);
-    prefixed(key_len).saturating_add(prefixed(pk_len)).saturating_add(1).saturating_add(body)
+pub const fn page_item_len(key_len: usize, pk_len: usize, stored_len: Option<usize>) -> usize {
+    let body = match stored_len {
+        Some(len) => prefixed_len(len),
+        None => 8,
+    };
+    prefixed_len(key_len)
+        .saturating_add(prefixed_len(pk_len))
+        .saturating_add(1)
+        .saturating_add(body)
+}
+
+/// A field's bytes behind its varint length prefix.
+const fn prefixed_len(len: usize) -> usize {
+    varint_len(len as u64).saturating_add(len)
 }
 
 impl Op<'_> {
@@ -1201,7 +1212,7 @@ pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
 }
 
 /// A leg's page reply written in steps into one frame the caller reuses
-/// (ADR-0024 A1.2): a gap for the head, then each item as the leg consumes
+/// (ADR-0237 D6.2): a gap for the head, then each item as the leg consumes
 /// it, its stored bytes appended by their owner straight into the frame;
 /// then the head (end, frontier, item count), known last, right-aligned in
 /// the gap. The reply is `out[start..]`, `start` the head's first byte, in
@@ -1846,7 +1857,7 @@ fn head_shape(end: LegEnd, frontier: bool, items: usize, stubs: usize) -> Result
     Ok(())
 }
 
-/// Appends `reply`'s bytes to `out` (ADR-0024 A2.2): its end, its position
+/// Appends `reply`'s bytes to `out` (ADR-0237 D7.2): its end, its position
 /// tag and the position, then `matched` and `examined`, each a
 /// little-endian `u32`. The one writer of a count reply.
 pub fn encode_count_reply(reply: &CountReply<'_>, out: &mut Vec<u8>) {
@@ -1883,7 +1894,7 @@ pub fn count_reply_len(reply: &CountReply<'_>) -> usize {
 /// # Errors
 /// A typed [`CodecError`] for bytes that are not one count reply under
 /// `bound`: the bytes first, then a refused leg that carries anything, a
-/// count off its bound, and a count with no position (ADR-0024 A2.4).
+/// count off its bound, and a count with no position (ADR-0237 D7.4).
 pub fn decode_count_reply(bytes: &[u8], bound: NonZeroU32) -> Result<CountReply<'_>, CodecError> {
     let mut reader = Reader { buf: bytes };
     let end = match reader.u8()? {
@@ -1909,7 +1920,7 @@ pub fn decode_count_reply(bytes: &[u8], bound: NonZeroU32) -> Result<CountReply<
     Ok(reply)
 }
 
-/// The shape a count leg answers (ADR-0024 A2.4), in the table's order: a
+/// The shape a count leg answers (ADR-0237 D7.4), in the table's order: a
 /// refused leg carries nothing; it examined at most its bound, and all of it
 /// at `Budget`; a leg names a position exactly when it examined an entry;
 /// it matched at most the records its entries denote. `bound` is the
@@ -3009,7 +3020,7 @@ mod tests {
         }
     }
 
-    /// ADR-0024 A2.4's rows, each its typed error, the bytes written apart
+    /// ADR-0237 D7.4's rows, each its typed error, the bytes written apart
     /// from the writer: end, position tag (and position), matched, examined.
     #[test]
     fn count_replies_refuse_a_shape_no_count_leg_sends() {
@@ -3051,7 +3062,7 @@ mod tests {
     }
 
     /// Each body's reader refuses the other's bytes at their first byte, a
-    /// page's `Limit` among them (ADR-0024 A2.2).
+    /// page's `Limit` among them (ADR-0237 D7.2).
     #[test]
     fn a_page_reply_and_a_count_reply_are_each_others_invalid_tag() {
         let page =

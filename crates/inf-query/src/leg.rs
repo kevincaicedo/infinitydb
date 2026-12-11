@@ -12,7 +12,7 @@
 //! stops inside a group leaves the group's entry unconsumed for the next
 //! leg's `Within` seek. It never serializes: the coordinator emits.
 //!
-//! A count leg ([`run_count_leg`], ADR-0024 A2) walks the same pager and
+//! A count leg ([`run_count_leg`], ADR-0237 D7) walks the same pager and
 //! buffers nothing: it judges every member of each entry it examines and
 //! ends only at `peek`, between entries, so its position is the last member
 //! of an entry it read whole and a next page resumes strictly after it.
@@ -215,7 +215,7 @@ pub fn run_leg<S: LegSink>(
     }
 }
 
-/// A count leg's question (ADR-0024 A2.1): no items and no `LIMIT`.
+/// A count leg's question (ADR-0237 D7.1): no items and no `LIMIT`.
 pub struct CountRequest<'r> {
     pub lo: &'r RangeEdge,
     pub hi: &'r RangeEdge,
@@ -274,7 +274,7 @@ impl CountLeg {
     }
 }
 
-/// Runs one count leg on `view`'s tree (ADR-0024 A2.2): every member of an
+/// Runs one count leg on `view`'s tree (ADR-0237 D7.2): every member of an
 /// examined entry is judged, a match counted, and the position moved at
 /// each; the leg ends only at the pager's `peek`, between entries, so no
 /// member of a read entry is left for a resume `After` it to pass.
@@ -388,10 +388,13 @@ pub fn judge_point<'p, 'a>(
     meter: &mut EntryMeter,
 ) -> Result<PointFate<'p, 'a>, LegError> {
     let view = match read {
-        PointRead::Absent | PointRead::NotDocument { expired: true } => {
+        PointRead::Absent => return Ok(PointFate::Absent),
+        // The plant: an expired record is judged live, so a string past its
+        // deadline reads as a live record that is no document.
+        PointRead::NotDocument { expired: true } if !cfg!(inf_canary_leg_serves_expired) => {
             return Ok(PointFate::Absent);
         }
-        PointRead::NotDocument { expired: false } => return Ok(PointFate::Rejected),
+        PointRead::NotDocument { .. } => return Ok(PointFate::Rejected),
         PointRead::Document(view) => view,
     };
     Ok(match judge(&view.member(), None, residual, meter)? {
@@ -493,7 +496,12 @@ pub fn run_stub_fetch<S: LegSink>(
     };
     // The full-key compare: a group of one is taken to hold its entry's
     // key, so its member is served only when it is the stub's own record.
-    let member = members.iter().find(|member| member.key() == pk);
+    // The plant: the group's first member is served, whoever it is.
+    let member = if cfg!(inf_canary_ql_fetch_any_member) {
+        members.iter().next()
+    } else {
+        members.iter().find(|member| member.key() == pk)
+    };
     let Some(member) = member else { return Ok(Some(sink.close(PageEnd::Exhausted, None))) };
     let at = Some((key, pk));
     // The plant: the fetch skips the residual, so a version rewritten to

@@ -31,7 +31,8 @@ const _: () = assert!(2 * crate::plane::REPLY_POOL_BUF_CAP <= REPLY_CHUNK_BYTES_
 pub(super) enum Bound {
     /// A leg's reply, from a peer or this cell's leg frame: one chunk.
     Chunk,
-    /// A fetch run on this cell: its head and one whole stored document.
+    /// A fetch run on this cell: its head and its one item at its widest,
+    /// a whole stored document's (`QL_FETCH_HERE_BYTES_MAX`).
     FetchHere,
 }
 

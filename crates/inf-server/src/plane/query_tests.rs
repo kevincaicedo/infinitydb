@@ -481,8 +481,6 @@ fn arm(failure: &QlFailure) -> usize {
         QlFailure::Stuck => 10,
         QlFailure::Send(_) => 11,
         QlFailure::NotServed(_) => 12,
-        // It answers its failure's line once its stream is cancelled.
-        QlFailure::Abandoned(_, failure) => arm(failure),
     }
 }
 
@@ -696,4 +694,234 @@ fn a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read() {
     assert_eq!(stub_fetch(&rig, 1, &program, &below, &pk), None, "a key outside the range");
     let theirs = rig.keys_on(0, "doc", 1).remove(0);
     assert_eq!(stub_fetch(&rig, 1, &program, &k, &theirs), None, "a pk off the peer");
+}
+
+/// `json` written at `key` on `cell` inside its index bracket, live until
+/// `deadline` if one is named.
+fn write_doc(rig: &Rig, cell: u16, key: &[u8], json: &str, deadline: Option<Nanos>) {
+    let mut ks = rig.cells[usize::from(cell)].plane.shared.store.borrow_mut();
+    let doc = tape(json);
+    let doc = CanonicalDoc::validate(&doc).expect("canonical");
+    let expire = deadline.map_or(inf_store::SetExpire::Clear, inf_store::SetExpire::At);
+    let opts = JsonSetOptions { expire, ..JsonSetOptions::default() };
+    ks.idx_bracket_enter(DOCS).expect("enter");
+    let bracket = ks.idx_bracket_begin(DOCS, &[key], None).expect("begin");
+    let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+    store.json_set(key, &doc, opts, rig.clock.now()).expect("set");
+    ks.idx_bracket_commit(DOCS, bracket);
+    ks.idx_bracket_exit(DOCS);
+}
+
+/// `key` deleted on `cell` inside its index bracket.
+fn delete_doc(rig: &Rig, cell: u16, key: &[u8]) {
+    let mut ks = rig.cells[usize::from(cell)].plane.shared.store.borrow_mut();
+    ks.idx_bracket_enter(DOCS).expect("enter");
+    let bracket = ks.idx_bracket_begin(DOCS, &[key], None).expect("begin");
+    let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+    assert!(store.del(key, rig.clock.now()), "deleted");
+    ks.idx_bracket_commit(DOCS, bracket);
+    ks.idx_bracket_exit(DOCS);
+}
+
+/// `v`'s index key.
+fn v_key(v: i64) -> Vec<u8> {
+    let mut buf = IndexKeyBuf::new();
+    index_key_encode(IndexKeyType::I64, IndexScalar::I64(v), &mut buf).expect("i64");
+    buf.as_bytes().to_vec()
+}
+
+/// A documents program over every `v` at `generation`, no residual.
+fn every_v(generation: u64) -> Vec<u8> {
+    use inf_query::access::{Access, RangeEdge, encode};
+    let (lo, hi) = (RangeEdge::Unbounded, RangeEdge::Unbounded);
+    let step =
+        AccessStep::IndexRange { index: BY_V, generation, key_type: IndexKeyType::I64, lo, hi };
+    let access =
+        Access { ns: DOCS, projection: Projection::Documents, limit: None, step, residual: None };
+    encode(&access).expect("a valid program").as_bytes().to_vec()
+}
+
+/// A stub's fetch reads its own member at the read's clock (ADR-0237 D8.2
+/// to D8.4), each row on the peer's own clock with no round run, so no
+/// expiry pass reaps a record before its read:
+/// - a member gone while an alias of its ref holds `k` (a forced ref
+///   collision, the entry standing for the alias) is absent: the member
+///   is found by its full key, never as its group's first;
+/// - a member deleted, its entry with it, is absent (the control: no
+///   entry, so no plant serves it);
+/// - a member past its deadline is absent, where before it it is its item;
+/// - a binding gone answers its gate's refusal, `Refused` by its class.
+///
+/// Planted, each row is red alone: `inf_canary_ql_fetch_any_member` serves
+/// the alias, `inf_canary_leg_serves_expired` the expired member, and
+/// `inf_canary_ql_fetch_refused_absent` answers the refusal as absent.
+#[test]
+fn a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock() {
+    use inf_fabric::{LegPosition, LegRefusal, decode_fetch_reply};
+    let rig = three_cells();
+    let program = every_v(1);
+    let fetch = |cell: u16, k: &[u8], pk: &[u8]| {
+        stub_fetch(&rig, cell, &program, k, pk).expect("a fetch's page")
+    };
+    let alias = |member: u8| {
+        let mut key = [0u8; 48];
+        key[..16].copy_from_slice(inf_store::COLLISION_KEY_PREFIX);
+        key[16..32].copy_from_slice(&[7; 16]);
+        key[32..].copy_from_slice(&[member; 16]);
+        key.to_vec()
+    };
+    let (gone, holder) = (alias(b'a'), alias(b'b'));
+    let router = rig.cells[0].plane.shared.router;
+    let peer = router.cell_of(inf_store::SlotRouter::slot_of(&gone)).0;
+    let hash = |key: &[u8]| inf_foundation::KeyHasher::default().hash(key);
+    assert_eq!(hash(&gone), hash(&holder), "the oracle collides the pair");
+    let k = v_key(50);
+    write_doc(&rig, peer, &gone, r#"{"v":50}"#, None);
+    write_doc(&rig, peer, &holder, r#"{"v":50}"#, None);
+    let at = LegPosition { key: &k, pk: &gone };
+    let both = fetch(peer, &k, &gone);
+    let both = decode_fetch_reply(&both, at).expect("its record");
+    assert_eq!(both.items.len(), 1, "a member of a group of two is its item");
+    delete_doc(&rig, peer, &gone);
+    let aliased = fetch(peer, &k, &gone);
+    assert_eq!(aliased, b"\x00\x00\x00", "gone while an alias holds its entry: absent");
+    // Deleted with its entry: no entry `(k, ref(pk))`, absent.
+    let deleted = rig.keys_on(1, "doc", 2).remove(1);
+    let k3 = v_key(3);
+    delete_doc(&rig, 1, &deleted);
+    assert_eq!(fetch(1, &k3, &deleted), b"\x00\x00\x00", "deleted: absent");
+    // A member past its deadline, read on the peer's clock before any reap.
+    let expiring = rig.keys_on(1, "exp", 1).remove(0);
+    let now = rig.clock.now();
+    let deadline = Nanos(now.0 + 10_000_000);
+    write_doc(&rig, 1, &expiring, r#"{"v":40}"#, Some(deadline));
+    let k40 = v_key(40);
+    let peer_now = &rig.cells[1].plane.shared.now;
+    peer_now.set(Nanos(deadline.0 - 1_000_000));
+    let at = LegPosition { key: &k40, pk: &expiring };
+    let live = fetch(1, &k40, &expiring);
+    let live = decode_fetch_reply(&live, at).expect("its record");
+    assert_eq!(live.items.len(), 1, "before its deadline: its item");
+    peer_now.set(Nanos(deadline.0 + 1_000_000));
+    let expired = fetch(1, &k40, &expiring);
+    peer_now.set(now);
+    assert_eq!(expired, b"\x00\x00\x00", "past its deadline at the read: absent");
+    // The binding gone: a program of the index's next generation.
+    let pk = rig.keys_on(1, "doc", 2).remove(0);
+    let k2 = v_key(2);
+    let unbound = stub_fetch(&rig, 1, &every_v(2), &k2, &pk).expect("a fetch's page");
+    let at = LegPosition { key: &k2, pk: &pk };
+    let page = decode_fetch_reply(&unbound, at).expect("a refused end");
+    let shape = (page.end, page.frontier, page.items.len());
+    assert_eq!(shape, (LegEnd::Refused(LegRefusal::Unbound), None, 0), "the gate's refusal");
+}
+
+/// Polls `future` with every cell run a round between polls until it is
+/// ready.
+fn polled<T>(rig: &mut Rig, future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..64 {
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        rig.rounds(1);
+    }
+    panic!("the future never answered");
+}
+
+/// A stub's fetch from the coordinator to a peer (ADR-0237 D8.4, D8.5): a
+/// document that now fits one leg's bytes (a stub shrunk under one leg
+/// since its leg) is the peer's inline item, held from its reply under one
+/// chunk and written as its pair, the document's own text; a binding gone
+/// at the peer is the gate's refusal, answered as the statement's line,
+/// never an absent record. The plants: `inf_canary_ql_fetch_inline_dropped`
+/// reads a peer's inline item as nothing, `inf_canary_ql_fetch_refused_absent`
+/// answers the refusal as absent.
+#[test]
+fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
+    use inf_fabric::LegPosition;
+    let mut rig = three_cells();
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = shared.gate.borrow().units(32).expect("a task's units");
+    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let pk = rig.keys_on(1, "doc", 2).remove(0);
+    let k = v_key(2);
+    write_doc(&rig, 1, &pk, &format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(70_000)), None);
+    write_doc(&rig, 1, &pk, r#"{"v":2,"small":true}"#, None);
+    let record = LegPosition { key: &k, pk: &pk };
+    let at = FetchAt { sent: Some(record), record };
+    let (program, stale) = (every_v(1), every_v(2));
+    let mut gather = gather(&node(), 3);
+    let fetched = polled(&mut rig, gather.fetch(&shared, &units, conn, CellId(1), &program, at));
+    let handle = match fetched {
+        Ok(Fetched::Inline(handle)) => handle,
+        Ok(Fetched::Nothing) => panic!("a peer's inline item read as nothing"),
+        Ok(Fetched::Stream(_)) => panic!("an item within one leg streamed"),
+        Err(_) => panic!("a peer's inline item refused"),
+    };
+    let pair = gather.receivers[handle.reply() as usize].pair(handle.item());
+    let mut text = Vec::new();
+    serialize_into(&pair.doc, &SerializeOpts::default(), &mut text);
+    assert_eq!((pair.pk, &text[..]), (&pk[..], &br#"{"v":2,"small":true}"#[..]), "its pair");
+    let refused = polled(&mut rig, gather.fetch(&shared, &units, conn, CellId(1), &stale, at));
+    let Err(failure) = refused else { panic!("a refused fetch answered a record") };
+    assert_eq!(arm(&failure), 4, "the gate's refusal, its class `Unbound`");
+    gather.recycle(&shared);
+}
+
+/// `argv` sent on `fd` of cell 0 in receive-buffer pieces, the node run
+/// until what it wrote after them ends with `tail`; those bytes.
+fn wire_call(rig: &mut Rig, fd: RawFd, argv: &[&[u8]], tail: &[u8]) -> Vec<u8> {
+    let before = rig.written(0, fd).len();
+    for piece in crate::plane::wire_rig::frame(argv).chunks(4_096) {
+        rig.send(0, fd, piece);
+        rig.rounds(1);
+    }
+    for _ in 0..4_096 {
+        if rig.written(0, fd)[before..].ends_with(tail) {
+            rig.rounds(4);
+            return rig.written(0, fd)[before..].to_vec();
+        }
+        rig.rounds(1);
+    }
+    let written = rig.written(0, fd);
+    panic!("no reply ending {tail:?}: {:?}", String::from_utf8_lossy(&written[before..]));
+}
+
+/// A page that breaks after its stub's stream opened (ADR-0237 D8.4;
+/// ADR-0229 D5): the stream is cancelled at the connection's head and the
+/// page's line answers, no byte of the document before it; the cancel's
+/// terminal result returns the connection's stream entry and the
+/// producer's slot. The fault point `ql_stream_abandoned` breaks the page
+/// there; its control, the same page unarmed, is the document's pair.
+#[test]
+fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
+    use inf_foundation::fault::{self, FaultSpec};
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "big");
+    let doc = format!(r#"{{"v":100,"pad":"{}"}}"#, "x".repeat(70_000));
+    write_doc(&rig, 1, &key, &doc, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let statement: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"];
+    let mut pair = format!("${}\r\n", doc.len()).into_bytes();
+    pair.extend_from_slice(doc.as_bytes());
+    pair.extend_from_slice(b"\r\n");
+    let served = wire_call(&mut rig, CONN, &statement, &pair);
+    assert!(served.starts_with(b"*2\r\n"), "the control: the page, its pair streamed");
+    assert_eq!(rig.cells[1].plane.reply_streams_for_sim(), (0, 1, 0), "one stream, ended");
+    fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
+    let line = b"-ERR internal: query page\r\n";
+    let broken = wire_call(&mut rig, CONN, &statement, line);
+    let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
+    fault::disarm_all();
+    assert_eq!(fired, 1, "the page broke after its stream opened");
+    assert_eq!(broken, line, "the page's line alone, after its stream's cancel");
+    let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the cancelled stream's slot is free");
+    let mut out = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    assert!(!out, "the connection's stream entry is free");
 }

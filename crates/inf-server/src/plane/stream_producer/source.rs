@@ -271,8 +271,13 @@ impl StreamMark {
     /// taken: the apply's observer reads it before its answer takes it.
     pub(in crate::plane) fn opened_stream(&self) -> Option<(StreamId, u64)> {
         let (generation, length) = self.opened.get()?;
+        Some((self.stream_of(generation), length))
+    }
+
+    /// The identity of the armed apply's stream at `generation`.
+    fn stream_of(&self, generation: OwnerGeneration) -> StreamId {
         let request_token = self.request_token.get();
-        Some((StreamId { request_token, owner_generation: generation.word() }, length))
+        StreamId { request_token, owner_generation: generation.word() }
     }
 
     /// Each stream a cap ended in the armed apply's open, in the order the
@@ -314,7 +319,7 @@ impl StreamMark {
             return WholeOpen::Inline;
         }
         match self.open_measured(store, open, emit, opts) {
-            Ok(()) => WholeOpen::Opened,
+            Ok(_) => WholeOpen::Opened,
             Err(Capped) => WholeOpen::Refused,
         }
     }
@@ -324,6 +329,7 @@ impl StreamMark {
     /// stored form passed one leg's bytes, so it opens whatever its frame's
     /// length, one chunk or more, once [`measure_fetched`] admits it; the
     /// caps refuse it as they refuse an open.
+    #[cfg(feature = "query")]
     pub(in crate::plane) fn open_fetched(
         &self,
         store: &mut StoreMut<'_>,
@@ -336,21 +342,21 @@ impl StreamMark {
             Err(Unmeasured::TooLarge) => return FetchOpen::TooLarge,
         };
         match self.open_measured(store, open, emit, &SerializeOpts::default()) {
-            Ok(()) => FetchOpen::Opened,
+            Ok((stream, length)) => FetchOpen::Opened(stream, length),
             Err(Capped) => FetchOpen::Refused,
         }
     }
 
     /// The open's capture and its slot, in one capacity test (ADR-0229 D9):
     /// the measured version held by a read hold, its frame's bytes kept for
-    /// the apply's `StreamReady`.
+    /// the apply's `StreamReady`. `Ok` the stream and its frame's bytes.
     fn open_measured(
         &self,
         store: &mut StoreMut<'_>,
         open: OpenBody,
         emit: LentEmit<Emit>,
         opts: &SerializeOpts<'_>,
-    ) -> Result<(), Capped> {
+    ) -> Result<(StreamId, u64), Capped> {
         let body = open.body();
         let header = BulkHeader::of(emit.length());
         let frame = header.frame_bytes(emit.length());
@@ -384,7 +390,7 @@ impl StreamMark {
         match producer.open(|mut ended| store.open_stream(&ask, &mut ended), source, &mut capped) {
             Ok(generation) => {
                 self.opened.set(Some((generation, frame)));
-                Ok(())
+                Ok((self.stream_of(generation), frame))
             }
             Err(_) => Err(Capped),
         }
@@ -397,11 +403,13 @@ struct Capped;
 /// A fetched document's version and its whole form's emitter, measured
 /// within its store's reply limit: [`measure_fetched`] is its one
 /// constructor.
+#[cfg(feature = "query")]
 pub(in crate::plane) struct FetchMeasured {
     open: OpenBody,
     emit: LentEmit<Emit>,
 }
 
+#[cfg(feature = "query")]
 impl FetchMeasured {
     /// The receipt that the reply limit admitted the document, for a fetch
     /// that writes it whole on its coordinator's own cell; the version and
@@ -414,10 +422,12 @@ impl FetchMeasured {
 /// A fetched document's whole form is within its store's reply limit: the
 /// one way to an allowance past one leg's bytes (ADR-0237 D8.4), built
 /// only by [`FetchMeasured::admitted`].
+#[cfg(feature = "query")]
 #[derive(Debug)]
 pub(in crate::plane) struct WithinReplyLimit(());
 
 /// [`measure_fetched`]'s refusal.
+#[cfg(feature = "query")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::plane) enum Unmeasured {
     /// The key holds no live document: no step between its judge and its
@@ -434,6 +444,7 @@ pub(in crate::plane) enum Unmeasured {
 /// the record's owner whichever cell asked: a peer's stream opens from what
 /// it admits, and the coordinator's own fetch writes the document whole
 /// only with its receipt, so a document answers one line on every cell.
+#[cfg(feature = "query")]
 pub(in crate::plane) fn measure_fetched(
     store: &mut StoreMut<'_>,
     key: &[u8],
@@ -449,10 +460,12 @@ pub(in crate::plane) fn measure_fetched(
 }
 
 /// [`StreamMark::open_fetched`]'s answer.
+#[cfg(feature = "query")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::plane) enum FetchOpen {
-    /// The stream is open; the leg's reply is its `StreamReady`.
-    Opened,
+    /// The stream is open, and its frame's bytes: the leg's reply is its
+    /// `StreamReady`.
+    Opened(StreamId, u64),
     /// The record its fetch judged is no longer a live document, which no
     /// step between the judge and the open makes possible.
     Gone,
