@@ -263,6 +263,17 @@ mod tests {
     use super::*;
     use crate::tape::TapeDoc;
 
+    /// A caller's body bound past `DOC_BYTES_MAX` is clamped where the
+    /// builder takes it, so no appending freeze writes a tape every reader
+    /// refuses; a bound under it stands.
+    #[test]
+    fn an_appending_builders_body_bound_is_at_most_doc_bytes_max() {
+        for (asked, kept) in [(usize::MAX, DOC_BYTES_MAX), (DOC_BYTES_MAX + 1, DOC_BYTES_MAX)] {
+            assert_eq!(TapeBuilder::appending(Vec::new(), Vec::new(), asked).max_body, kept);
+        }
+        assert_eq!(TapeBuilder::appending(vec![7], Vec::new(), 0).max_body, 0);
+    }
+
     #[test]
     fn builds_validating_documents() {
         let mut b = TapeBuilder::new();

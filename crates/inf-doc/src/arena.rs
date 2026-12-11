@@ -414,8 +414,9 @@ impl ArenaDoc {
     /// from `scratch`: the bytes before it stay, and the tape is
     /// `out[len_before..]`. An index leg writes a document's stored bytes
     /// into its reply's frame this way, with no buffer of its own. The body
-    /// is bounded by `body_bytes_max`, at most `DOC_BYTES_MAX`. On an error
-    /// `out` is cut back to its length before the call.
+    /// is bounded by `body_bytes_max`, which the builder clamps to
+    /// `DOC_BYTES_MAX`, so no bound writes a tape a reader refuses. On an
+    /// error `out` is cut back to its length before the call.
     ///
     /// # Errors
     /// The [`DocError`] that stopped the freeze: `TooLarge` past the bound.
