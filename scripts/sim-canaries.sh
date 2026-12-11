@@ -2462,9 +2462,10 @@ ordered_rows=(
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
   "inf_canary_ql_fetch_any_member crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, gone while an alias holds its entry"
-  # A peer's inline answer to a stub's fetch is the page's pair (ADR-0237 D8.4). Planted, it
-  # is read as no record, so a stub shrunk under one leg since its leg is dropped.
+  # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
+  # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
+  "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, a match: its pair"
   # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
   # Planted, it answers an absent record, consumed, and the page goes on without it.
   "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"

@@ -993,11 +993,12 @@ fn an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock() {
 /// so the residual refuses it, it is read and rejected, absent to the page;
 /// rewritten to a match under another index key, it is absent at its old
 /// entry and its item at its new one; a stub shrunk under one leg since its
-/// leg is its item, written as its pair, the version read. The plant
-/// `inf_canary_ql_fetch_unjudged` skips the residual: the rewritten version
-/// is served. The moved and shrunk rows are base rows: no plant reaches the
-/// entry's lookup, and `inf_canary_ql_fetch_inline_dropped` drops a peer's
-/// chunk alone, this cell holding its read whole either way.
+/// leg is its item, written as its pair, the version read. The plants:
+/// `inf_canary_ql_fetch_unjudged` skips the residual, so the rewritten
+/// version is served; `inf_canary_ql_fetch_inline_dropped` reads the inline
+/// item as no record, the match first. The moved and shrunk rows are base
+/// rows: no plant reaches the entry's lookup, and a shrunk stub, held whole
+/// here, takes a match's path, so the match row goes red first.
 #[test]
 fn an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it() {
     use inf_fabric::LegPosition;

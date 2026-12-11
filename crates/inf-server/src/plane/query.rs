@@ -1004,8 +1004,9 @@ impl Gather {
         }
         let page = self.ingest_under(derive, (cell, None), bytes, bound, recycle)?;
         let item = page.items().first().map(|item| item.shipped);
-        // The plant: a peer's inline item is read as no record.
-        let dropped = cfg!(inf_canary_ql_fetch_inline_dropped) && matches!(bound, Bound::Chunk);
+        // The plant: an inline item, a peer's chunk or a read here, is read
+        // as no record.
+        let dropped = cfg!(inf_canary_ql_fetch_inline_dropped);
         match item {
             None => Ok(Fetched::Nothing),
             Some(Shipped::Inline { .. }) if dropped => Ok(Fetched::Nothing),
