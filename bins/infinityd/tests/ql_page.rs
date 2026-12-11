@@ -513,6 +513,51 @@ fn ql_page_count() {
     assert_eq!(c.call(&["INF.QL", none]), count_page(None, true, 0, 0), "an empty drain");
 }
 
+/// A count page at its longest cursor (ADR-0024 A2.3; ADR-0142 D4): its
+/// position is an index key of 1,024 bytes (`ORDERED_KEY_MAX`: a string of
+/// 1,023 bytes and its terminator) and a pk of 255 (`MAX_KEY_LEN`), the
+/// longest token, 1,324 bytes, so its bulk opens `$1768` and the page is at
+/// most 1,811 B. Every document sits on the last cell, the long entry
+/// 2,048th by name, so one `QL_SCAN_QUOTA` ends the first page there; the
+/// token sent back is read, and the entry after it ends the drain.
+#[test]
+fn ql_page_cursor_bound() {
+    let server = start("cursor-bound", CELLS);
+    let tag = (0u32..)
+        .map(|t| format!("t{t}"))
+        .find(|t| cell_of(t.as_bytes(), CELLS) == CELLS - 1)
+        .expect("a tag on the last cell");
+    let quota = 2_048;
+    let doc = |price: usize, name: &str| format!("{{\"price\":{price},\"name\":\"{name}\"}}");
+    let mut docs: Vec<(String, String)> =
+        (0..quota - 1).map(|i| (format!("{{{tag}}}:{i}"), doc(i, &format!("a{i:04}")))).collect();
+    let stem = format!("{{{tag}}}:");
+    let long_pk = format!("{stem}{}", "k".repeat(255 - stem.len()));
+    assert_eq!(long_pk.len(), 255, "a pk of `MAX_KEY_LEN`");
+    docs.push((long_pk, doc(quota - 1, &format!("b{}", "x".repeat(1_022)))));
+    docs.push((format!("{stem}c"), doc(quota, "c")));
+    seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let create = ["INF.IDX", "CREATE", "by_name", "ON", "docs", "PATH", "$.name", "TYPE", "string"];
+    assert_eq!(c.call(&create), b"+OK\r\n");
+    let statement = "SELECT COUNT(*) FROM docs WHERE name >= 'a'";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let first = loop {
+        let reply = c.call(&["INF.QL", statement]);
+        if reply.starts_with(b"*2\r\n") {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the index never served: {reply:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(first.starts_with(b"*2\r\n$1768\r\n"), "the longest token's bulk");
+    let token = cursor_of(&first).expect("the quota ends the first page at the long entry");
+    assert_eq!(first, count_page(Some(&token), false, quota, quota), "the first page");
+    assert!(first.len() <= 1_811, "a count page of {} B, past its bound", first.len());
+    let rest = c.call_bytes(&[b"INF.QL", statement.as_bytes(), &token]);
+    assert_eq!(rest, count_page(None, false, 1, 1), "the entry after the token ends the drain");
+}
+
 /// The forms this build does not serve answer their line, byte for byte,
 /// before any frame: a `$key` point and a `.SCAN` statement (the stub's
 /// fetch is the last row of the not-served table: a document over one leg's
