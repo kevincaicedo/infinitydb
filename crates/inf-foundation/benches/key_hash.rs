@@ -15,11 +15,18 @@
 //! at 8 to 128 B it reads within 10 % of ADR-0232 D4's column, and its six
 //! ratios to that column lie within 5 % of their mean `r`. SipHash-1-3 is
 //! read against its bound times `r`, the raw figure beside it. A run that
-//! fails either spread prints `INVALID` and exits 2: re-run, never read.
-//! Every leg checks that its fold saw the hash at every call, or prints
-//! `VACUOUS` and the bench exits 1.
+//! fails either spread prints `INVALID`, no verdict, and exits 2: re-run,
+//! never read. Every leg checks that its fold saw the hash at every call, or
+//! prints `VACUOUS` and the bench exits 1 with no verdict.
 //!
-//!   cargo bench -p inf-foundation --bench key_hash
+//! `leg` is one code body an arm: never inlined, and both legs of an arm pass
+//! it the same closure value, so the 3 % rule compares time, not two copies'
+//! layout. A warm leg, read by nothing, runs before the first length, so no
+//! timed leg is the process's first. Run on one P-core thread whose SMT
+//! sibling is idle (ADR-0239 F3):
+//!
+//!   cargo bench -p inf-foundation --bench key_hash --no-run
+//!   taskset -c <cpu> cargo bench -p inf-foundation --bench key_hash
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -52,6 +59,7 @@ struct Leg {
 /// Nanoseconds a hash: the wall time of `ITERS` calls on one fixed key of
 /// `len` bytes, after `WARM_ITERS` warm calls. The fold adds every result,
 /// so it equals the key's hash times the calls only if each call reached it.
+#[inline(never)]
 fn leg(name: &str, len: usize, f: impl Fn(&[u8]) -> u64) -> Leg {
     let key: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(29).wrapping_add(3)).collect();
     let mut acc = 0u64;
@@ -127,15 +135,20 @@ fn control_ratio(control: &[(usize, f64)]) -> Option<f64> {
 
 fn main() {
     let hasher = KeyHasher::from_seed(0xC0FFEE);
+    // Each passed by value to every leg of its arm, the warm leg included: a
+    // reference or a second closure literal is another type, so another `leg`.
+    let control_hash = |k: &[u8]| hash64(k, 0x1AF1_D8A5_0DB5_EED1);
+    let sip_hash = |k: &[u8]| hasher.hash(k);
     println!("key_hash A/B (ADR-0232 D4): {ITERS} iterations per leg, legs interleaved");
+    leg("warm", 1, control_hash);
     let (mut live, mut agree) = (true, true);
     let (mut control, mut readings) = (Vec::new(), Vec::new());
     for &len in &LENGTHS {
         // Interleaved: A, B, A, B; an arm's figure is the midpoint of its two.
-        let a1 = leg("hash64", len, |k| hash64(k, 0x1AF1_D8A5_0DB5_EED1));
-        let b1 = leg("siphash13", len, |k| hasher.hash(k));
-        let a2 = leg("hash64", len, |k| hash64(k, 0x1AF1_D8A5_0DB5_EED1));
-        let b2 = leg("siphash13", len, |k| hasher.hash(k));
+        let a1 = leg("hash64", len, control_hash);
+        let b1 = leg("siphash13", len, sip_hash);
+        let a2 = leg("hash64", len, control_hash);
+        let b2 = leg("siphash13", len, sip_hash);
         live &= a1.live && b1.live && a2.live && b2.live;
         let (a, a_agree) = midpoint("hash64", len, &a1, &a2);
         let (b, b_agree) = midpoint("siphash13", len, &b1, &b2);
@@ -145,18 +158,20 @@ fn main() {
         readings.push((len, b));
     }
     let r = control_ratio(&control);
-    if let Some(r) = r {
-        println!("control r {r:.3} (hash64 over ADR-0232 D4's column, 8 to 128 B)");
-        for &(len, ns) in &readings {
-            let line = bound_ns(len) * r * (1.0 + F3_MARGIN);
-            let verdict = if ns <= line { "within" } else { "past" };
-            println!("siphash13 len {len:>4}: {ns:8.2} ns, F3's line {line:8.2} ns: {verdict}");
-        }
-    }
+    // A verdict is read only from a live run whose legs agree and whose
+    // control holds; any other run prints none, so its text is not a reading.
     if !live {
+        println!("VACUOUS run: no F3 reading");
         std::process::exit(1);
     }
-    if !agree || r.is_none() {
+    let Some(r) = r.filter(|_| agree) else {
+        println!("INVALID run: no F3 reading");
         std::process::exit(2);
+    };
+    println!("control r {r:.3} (hash64 over ADR-0232 D4's column, 8 to 128 B)");
+    for &(len, ns) in &readings {
+        let line = bound_ns(len) * r * (1.0 + F3_MARGIN);
+        let verdict = if ns <= line { "within" } else { "past" };
+        println!("siphash13 len {len:>4}: {ns:8.2} ns, F3's line {line:8.2} ns: {verdict}");
     }
 }
