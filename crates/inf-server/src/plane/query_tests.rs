@@ -741,14 +741,25 @@ fn every_v(generation: u64) -> Vec<u8> {
     encode(&access).expect("a valid program").as_bytes().to_vec()
 }
 
+/// A forced-collision key (ADR-0232 D3): every `member` has one hash, so
+/// two are aliases of one ref, and the shared hashtag routes them to one
+/// cell.
+fn collided(member: u8) -> Vec<u8> {
+    let mut key = [0u8; 48];
+    key[..16].copy_from_slice(inf_store::COLLISION_KEY_PREFIX);
+    key[16..32].copy_from_slice(&[7; 16]);
+    key[32..].copy_from_slice(&[member; 16]);
+    key.to_vec()
+}
+
 /// A stub's fetch reads its own member at the read's clock (ADR-0237 D8.2
 /// to D8.4), each row on the peer's own clock with no round run, so no
 /// expiry pass reaps a record before its read:
 /// - a member gone while an alias of its ref holds `k` (a forced ref
 ///   collision, the entry standing for the alias) is absent: the member
 ///   is found by its full key, never as its group's first;
-/// - a member deleted, its entry with it, is absent (the control: no
-///   entry, so no plant serves it);
+/// - a member deleted, its entry with it, is absent (a base row: with no
+///   entry no plant serves it);
 /// - a member past its deadline is absent, where before it it is its item;
 /// - a binding gone answers its gate's refusal, `Refused` by its class.
 ///
@@ -763,14 +774,7 @@ fn a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock() {
     let fetch = |cell: u16, k: &[u8], pk: &[u8]| {
         stub_fetch(&rig, cell, &program, k, pk).expect("a fetch's page")
     };
-    let alias = |member: u8| {
-        let mut key = [0u8; 48];
-        key[..16].copy_from_slice(inf_store::COLLISION_KEY_PREFIX);
-        key[16..32].copy_from_slice(&[7; 16]);
-        key[32..].copy_from_slice(&[member; 16]);
-        key.to_vec()
-    };
-    let (gone, holder) = (alias(b'a'), alias(b'b'));
+    let (gone, holder) = (collided(b'a'), collided(b'b'));
     let router = rig.cells[0].plane.shared.router;
     let peer = router.cell_of(inf_store::SlotRouter::slot_of(&gone)).0;
     let hash = |key: &[u8]| inf_foundation::KeyHasher::default().hash(key);
@@ -868,6 +872,164 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let Err(failure) = refused else { panic!("a refused fetch answered a record") };
     assert_eq!(arm(&failure), 4, "the gate's refusal, its class `Unbound`");
     gather.recycle(&shared);
+}
+
+/// What a fetch answered: absent, its inline item, a stream, or a failure
+/// by its `arm`.
+#[derive(Debug, PartialEq)]
+enum Answered {
+    Absent,
+    Item,
+    Streamed,
+    Failed(usize),
+}
+
+fn answered(fetched: &Result<Fetched, QlFailure>) -> Answered {
+    match fetched {
+        Ok(Fetched::Nothing) => Answered::Absent,
+        Ok(Fetched::Inline(_)) => Answered::Item,
+        Ok(Fetched::Stream(_)) => Answered::Streamed,
+        Err(failure) => Answered::Failed(arm(failure)),
+    }
+}
+
+/// A stub's fetch at `record` with `cell` its coordinator, the fetch's
+/// own-cell arm (ADR-0237 D8.4), in a gather of its own as a statement's:
+/// `fetch_here` reads it on that cell's clock and answers at the first
+/// poll, so no round runs and no expiry pass reaps a record before its
+/// read. What it answered, and an inline item's pair: its pk and its
+/// document's text.
+fn fetch_own(
+    rig: &Rig,
+    cell: u16,
+    program: &[u8],
+    record: inf_fabric::LegPosition<'_>,
+) -> (Answered, Option<(Vec<u8>, String)>) {
+    let shared = &rig.cells[usize::from(cell)].plane.shared;
+    let units = shared.gate.borrow().units(32).expect("a task's units");
+    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let at = FetchAt { sent: Some(record), record };
+    let mut gather = gather(&node(), 3);
+    let fetched = {
+        let fetch = pin!(gather.fetch(shared, &units, conn, CellId(cell), program, at));
+        match fetch.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(fetched) => fetched,
+            Poll::Pending => panic!("the own cell's fetch awaits nothing"),
+        }
+    };
+    let pair = match &fetched {
+        Ok(Fetched::Inline(handle)) => {
+            let pair = gather.receivers[handle.reply() as usize].pair(handle.item());
+            let mut text = Vec::new();
+            serialize_into(&pair.doc, &SerializeOpts::default(), &mut text);
+            Some((pair.pk.to_vec(), String::from_utf8(text).expect("a document's text")))
+        }
+        Ok(Fetched::Nothing | Fetched::Stream(_)) | Err(_) => None,
+    };
+    let answer = answered(&fetched);
+    gather.recycle(shared);
+    (answer, pair)
+}
+
+/// A stub's fetch on the coordinator's own cell reads its own member at the
+/// read's clock (ADR-0237 D8.2 to D8.4), the rows a peer's fetch answers:
+/// the coordinator is the cell the forced-collision hashtag routes to, so
+/// the alias pair is its own, and each row is read by `fetch_here` on its
+/// clock with no round run:
+/// - a member gone while an alias of its ref holds `k` is absent;
+/// - a member deleted, its entry with it, is absent where before it is its
+///   item (a base row: with no entry no plant serves it);
+/// - a member past its deadline is absent, where before it it is its item;
+/// - a binding gone answers its gate's refusal, the failure `Unbound`.
+///
+/// Planted, each row is red alone: `inf_canary_ql_fetch_any_member` serves
+/// the alias, `inf_canary_leg_serves_expired` the expired member, and
+/// `inf_canary_ql_fetch_refused_absent` answers the refusal as absent.
+#[test]
+fn an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock() {
+    use inf_fabric::LegPosition;
+    let rig = three_cells();
+    let (gone, holder) = (collided(b'a'), collided(b'b'));
+    let router = rig.cells[0].plane.shared.router;
+    let own = router.cell_of(inf_store::SlotRouter::slot_of(&gone)).0;
+    let hash = |key: &[u8]| inf_foundation::KeyHasher::default().hash(key);
+    assert_eq!(hash(&gone), hash(&holder), "the oracle collides the pair");
+    let (program, unbound) = (every_v(1), every_v(2));
+    let fetch = |program: &[u8], k: &[u8], pk: &[u8]| {
+        fetch_own(&rig, own, program, LegPosition { key: k, pk }).0
+    };
+    let k = v_key(50);
+    write_doc(&rig, own, &gone, r#"{"v":50}"#, None);
+    write_doc(&rig, own, &holder, r#"{"v":50}"#, None);
+    assert_eq!(fetch(&program, &k, &gone), Answered::Item, "own cell, a member of a group of two");
+    delete_doc(&rig, own, &gone);
+    let aliased = fetch(&program, &k, &gone);
+    assert_eq!(aliased, Answered::Absent, "own cell, gone while an alias holds its entry");
+    let [live, deleted] = <[Vec<u8>; 2]>::try_from(rig.keys_on(own, "doc", 2)).expect("two");
+    let (k_live, k_deleted) = (v_key(2 * i64::from(own)), v_key(2 * i64::from(own) + 1));
+    let before = fetch(&program, &k_deleted, &deleted);
+    assert_eq!(before, Answered::Item, "own cell, before its delete");
+    delete_doc(&rig, own, &deleted);
+    assert_eq!(fetch(&program, &k_deleted, &deleted), Answered::Absent, "own cell, deleted");
+    let expiring = rig.keys_on(own, "exp", 1).remove(0);
+    let now = rig.clock.now();
+    let deadline = Nanos(now.0 + 10_000_000);
+    write_doc(&rig, own, &expiring, r#"{"v":40}"#, Some(deadline));
+    let k40 = v_key(40);
+    let own_now = &rig.cells[usize::from(own)].plane.shared.now;
+    own_now.set(Nanos(deadline.0 - 1_000_000));
+    assert_eq!(fetch(&program, &k40, &expiring), Answered::Item, "own cell, before its deadline");
+    own_now.set(Nanos(deadline.0 + 1_000_000));
+    let expired = fetch(&program, &k40, &expiring);
+    own_now.set(now);
+    assert_eq!(expired, Answered::Absent, "own cell, past its deadline at the read");
+    let refused = fetch(&unbound, &k_live, &live);
+    assert_eq!(refused, Answered::Failed(4), "own cell, the gate's refusal, its class `Unbound`");
+}
+
+/// A stub's fetch on the coordinator's own cell judges its member at the
+/// read and holds what it read (ADR-0237 D8.3, D8.4), the rows a peer's
+/// fetch answers, on cell 0: a version that matches is its item; rewritten
+/// so the residual refuses it, it is read and rejected, absent to the page;
+/// rewritten to a match under another index key, it is absent at its old
+/// entry and its item at its new one; a stub shrunk under one leg since its
+/// leg is its item, written as its pair, the version read. The plants:
+/// `inf_canary_ql_fetch_unjudged` skips the residual, so the rewritten
+/// version is served; `inf_canary_ql_fetch_inline_dropped` reads the inline
+/// item as no record, the match first. The moved and shrunk rows are base
+/// rows: no plant reaches the entry's lookup, and a shrunk stub, held whole
+/// here, takes a match's path, so the match row goes red first.
+#[test]
+fn an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it() {
+    use inf_fabric::LegPosition;
+    let rig = three_cells();
+    let judged = {
+        let ks = rig.cells[0].plane.shared.store.borrow();
+        let statement = b"SELECT * FROM docs WHERE v >= 0 AND keep = 1";
+        compile(statement, &Catalog(&ks)).expect("compiles").program.as_bytes().to_vec()
+    };
+    let (pk, k) = (rig.key_on(0, "judged"), v_key(60));
+    let at = LegPosition { key: &k, pk: &pk };
+    write_doc(&rig, 0, &pk, r#"{"v":60,"keep":1}"#, None);
+    let pair = (pk.clone(), String::from(r#"{"v":60,"keep":1}"#));
+    let matched = fetch_own(&rig, 0, &judged, at);
+    assert_eq!(matched, (Answered::Item, Some(pair)), "own cell, a match: its pair");
+    write_doc(&rig, 0, &pk, r#"{"v":60,"keep":0}"#, None);
+    let rejected = fetch_own(&rig, 0, &judged, at).0;
+    assert_eq!(rejected, Answered::Absent, "own cell, rewritten to fail the residual");
+    write_doc(&rig, 0, &pk, r#"{"v":62,"keep":1}"#, None);
+    let moved = fetch_own(&rig, 0, &judged, at).0;
+    assert_eq!(moved, Answered::Absent, "own cell, moved off its entry");
+    let k62 = v_key(62);
+    let entry = fetch_own(&rig, 0, &judged, LegPosition { key: &k62, pk: &pk }).0;
+    assert_eq!(entry, Answered::Item, "own cell, a match at its new entry");
+    let (shrunk, k61) = (rig.key_on(0, "shrunk"), v_key(61));
+    let pad = "x".repeat(70_000);
+    write_doc(&rig, 0, &shrunk, &format!(r#"{{"v":61,"pad":"{pad}"}}"#), None);
+    write_doc(&rig, 0, &shrunk, r#"{"v":61,"small":true}"#, None);
+    let pair = (shrunk.clone(), String::from(r#"{"v":61,"small":true}"#));
+    let fetched = fetch_own(&rig, 0, &every_v(1), LegPosition { key: &k61, pk: &shrunk });
+    assert_eq!(fetched, (Answered::Item, Some(pair)), "own cell, shrunk under one leg: its pair");
 }
 
 /// `argv` sent on `fd` of cell 0 in receive-buffer pieces, the node run

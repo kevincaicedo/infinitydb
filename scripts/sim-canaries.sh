@@ -1975,6 +1975,7 @@ ordered_rows=(
   "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_past_its_deadline_is_absent_at_the_read a document past its deadline: absent"
   "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_judges_a_strings_deadline_before_its_type a string past its deadline: absent"
   "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock past its deadline at the read: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, past its deadline at the read"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2460,16 +2461,20 @@ ordered_rows=(
   # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
-  # A peer's inline answer to a stub's fetch is the page's pair (ADR-0237 D8.4). Planted, it
-  # is read as no record, so a stub shrunk under one leg since its leg is dropped.
+  "inf_canary_ql_fetch_any_member crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, gone while an alias holds its entry"
+  # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
+  # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
+  "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, a match: its pair"
   # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
   # Planted, it answers an absent record, consumed, and the page goes on without it.
   "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"
   "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal a refused fetch answered a record"
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, the gate's refusal"
   # A fetch judges its record by the legs' one residual at the read on its owner (ADR-0237
   # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"
+  "inf_canary_ql_fetch_unjudged crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, rewritten to fail the residual"
   # A first round whose send meets `NoUnit` with a leg in flight settles the
   # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
   "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
