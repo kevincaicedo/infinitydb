@@ -860,12 +860,13 @@ pub static MATRIX: &[Case] = &[
     ),
     skip(
         &["INF.QL", "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'"],
-        "InfinityDB deviation (M4.5-S11, until 2026-12-31): a document over one leg's stored \
-         bytes, a `$key` point's or a stub a range page meets, answers `ERR 'inf.ql' … is not \
-         served by this build`; a `.SCAN` statement answers the same until 2027-01-15. A `$key` \
-         point is otherwise served on its key's owner: its page is the record's one pair or \
-         none, the cursor null; its `COUNT(*)` is `[1, 1]` for a match, `[0, 1]` for a live \
-         record rejected or not a document, `[0, 0]` absent or expired",
+        "InfinityDB deviation (M4.5-S11, until 2027-01-15): a `.SCAN` statement answers `ERR \
+         'inf.ql' a .SCAN statement is not served by this build`. A `$key` point is served on its \
+         key's owner: its page is the record's one pair or none, the cursor null; its `COUNT(*)` \
+         is `[1, 1]` for a match, `[0, 1]` for a live record rejected or not a document, `[0, 0]` \
+         absent or expired. A document past one leg's stored bytes, a point's or a stub a range \
+         page meets, is fetched alone from its owner, its page that one pair, the document's \
+         bytes those `JSON.GET` answers",
     ),
     skip(
         &["INF.QL", "SELECT * FROM docs WHERE price >= 0"],
