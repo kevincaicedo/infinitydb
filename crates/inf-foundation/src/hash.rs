@@ -22,6 +22,8 @@
 //! of its contract: the digests it signs are persisted, so it may never
 //! change without an ADR.
 
+use crate::limits::KEY_DERIVE_DOMAIN_BYTES_MAX;
+
 /// Whether this build's [`KeyHasher`] carries the ADR-0232 D3 collision
 /// oracle (a 48-byte `{shadow-collide}` key hashes its first 32 bytes
 /// only). `true` in the store suite and the simulators, `false` in every
@@ -197,6 +199,13 @@ pub struct KeyHashId(u64);
 /// The fixed message whose SipHash under the secret is the identity.
 const KEY_HASH_ID_DOMAIN: &[u8] = b"infinitydb/key-hash-id/v1";
 
+/// The prefix of the message whose SipHash under the secret is a derived
+/// key's `k0`, and of its `k1` (ADR-0238 D5.1). Neither is the identity's
+/// message, whose prefix differs.
+const KEY_DERIVE_K0_PREFIX: &[u8; KEY_DERIVE_PREFIX_BYTES] = b"infinitydb/key-derive/v1/k0/";
+const KEY_DERIVE_K1_PREFIX: &[u8; KEY_DERIVE_PREFIX_BYTES] = b"infinitydb/key-derive/v1/k1/";
+const KEY_DERIVE_PREFIX_BYTES: usize = 28;
+
 impl KeyHashId {
     /// The 64-bit wire value (the MANIFEST carries it LE).
     #[must_use]
@@ -252,6 +261,27 @@ impl KeyHasher {
             return siphash13(self.k0, self.k1, &key[..32]);
         }
         siphash13(self.k0, self.k1, key)
+    }
+
+    /// A key for one table, derived from this secret under `domain`
+    /// (ADR-0238 D5.1): SipHash-1-3 of the `k0` prefix and `domain`, then of
+    /// the `k1` prefix and `domain`, in that order. A table whose entries a
+    /// client chooses places them by its own derived key, so its buckets
+    /// share no bits with key placement or another table's.
+    #[must_use]
+    pub fn derive<const N: usize>(&self, domain: &[u8; N]) -> KeyHasher {
+        // Evaluated at each instantiation: a longer domain does not build.
+        let message_bytes = const {
+            assert!(N <= KEY_DERIVE_DOMAIN_BYTES_MAX, "a derivation domain fits its message");
+            KEY_DERIVE_PREFIX_BYTES + N
+        };
+        let mut message = [0u8; KEY_DERIVE_PREFIX_BYTES + KEY_DERIVE_DOMAIN_BYTES_MAX];
+        message[KEY_DERIVE_PREFIX_BYTES..message_bytes].copy_from_slice(domain);
+        message[..KEY_DERIVE_PREFIX_BYTES].copy_from_slice(KEY_DERIVE_K0_PREFIX);
+        let k0 = siphash13(self.k0, self.k1, &message[..message_bytes]);
+        message[..KEY_DERIVE_PREFIX_BYTES].copy_from_slice(KEY_DERIVE_K1_PREFIX);
+        let k1 = siphash13(self.k0, self.k1, &message[..message_bytes]);
+        KeyHasher::from_keys(k0, k1)
     }
 }
 
@@ -421,6 +451,72 @@ mod tests {
             let mut std_hasher = std::hash::DefaultHasher::new();
             std_hasher.write(&data);
             assert_eq!(siphash13(0, 0, &data), std_hasher.finish(), "len {len}");
+        }
+    }
+
+    /// The two caches' derivation domains, spelled here so the known
+    /// answers share no constant with what they check.
+    const PATH_DOMAIN: &[u8; 28] = b"infinitydb/doc-path-cache/v1";
+    const STATEMENT_DOMAIN: &[u8; 32] = b"infinitydb/ql-statement-cache/v1";
+
+    /// ADR-0238 D5.1: a derived key is SipHash-1-3 of the `k0` prefix and
+    /// the domain, then of the `k1` prefix and the domain, under the secret.
+    /// At the zero secret the oracle is the standard library's SipHash-1-3,
+    /// which shares no code with `siphash`; at the default secret it is
+    /// `siphash13` of whole literal messages, which the test above pins. The
+    /// outputs swapped, or the domain left out of the message, is red here.
+    #[test]
+    fn derive_matches_its_known_answers() {
+        use std::hash::Hasher;
+        let std_sip = |prefix: &[u8], domain: &[u8]| {
+            let mut std_hasher = std::hash::DefaultHasher::new();
+            std_hasher.write(prefix);
+            std_hasher.write(domain);
+            std_hasher.finish()
+        };
+        let (k0_prefix, k1_prefix) =
+            (b"infinitydb/key-derive/v1/k0/", b"infinitydb/key-derive/v1/k1/");
+        let zero = KeyHasher::from_keys(0, 0);
+        let path = (std_sip(k0_prefix, PATH_DOMAIN), std_sip(k1_prefix, PATH_DOMAIN));
+        assert_eq!(zero.derive(PATH_DOMAIN).keys(), path, "the path domain, zero secret");
+        let statement =
+            (std_sip(k0_prefix, STATEMENT_DOMAIN), std_sip(k1_prefix, STATEMENT_DOMAIN));
+        assert_eq!(zero.derive(STATEMENT_DOMAIN).keys(), statement, "the statement domain");
+
+        let fixed = KeyHasher::default();
+        let (k0, k1) = fixed.keys();
+        let path = (
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k0/infinitydb/doc-path-cache/v1"),
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k1/infinitydb/doc-path-cache/v1"),
+        );
+        assert_eq!(fixed.derive(PATH_DOMAIN).keys(), path, "the path domain, default secret");
+        let statement = (
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k0/infinitydb/ql-statement-cache/v1"),
+            siphash13(k0, k1, b"infinitydb/key-derive/v1/k1/infinitydb/ql-statement-cache/v1"),
+        );
+        assert_eq!(fixed.derive(STATEMENT_DOMAIN).keys(), statement, "the statement domain");
+    }
+
+    /// ADR-0238 D5.1: two domains or two secrets never derive one key, and
+    /// a derived key is never its secret, nor names it: a derivation that
+    /// ignores its domain, or returns its input, is red here.
+    #[test]
+    fn derive_separates_domains_and_secrets() {
+        let secrets = [KeyHasher::default(), KeyHasher::from_seed(7), KeyHasher::from_keys(1, 2)];
+        let mut derived = Vec::new();
+        for secret in secrets {
+            let keys =
+                [secret.derive(PATH_DOMAIN), secret.derive(STATEMENT_DOMAIN), secret.derive(b"")];
+            for key in keys {
+                assert_ne!(key, secret, "a derived key is its secret");
+                assert_ne!(key.identity(), secret.identity(), "a derived key names its secret");
+            }
+            derived.extend(keys);
+        }
+        for (index, key) in derived.iter().enumerate() {
+            for other in &derived[index + 1..] {
+                assert_ne!(key, other, "two derivations share a key");
+            }
         }
     }
 

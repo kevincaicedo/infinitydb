@@ -226,3 +226,11 @@ pub const TIER_RETIRE_JOBS_PER_CELL: usize = 8;
 
 // The retained ring indexes its slots by mask.
 const _: () = assert!(TIER_RETIRE_JOBS_PER_CELL.is_power_of_two(), "ring slots are a power of two");
+
+/// Bytes of a domain [`KeyHasher::derive`](crate::KeyHasher::derive) takes
+/// (ADR-0238 D5.1): 36, so a 28-byte prefix and its domain fill one 64-byte
+/// message on the stack. Owner: `KeyHasher::derive`, whose domains are
+/// constants of the tables that call it. Crossing: a longer domain does not
+/// build; a `const` assertion fails where `cargo build` or `cargo test`
+/// instantiates the call (`cargo check` and clippy do not evaluate it).
+pub const KEY_DERIVE_DOMAIN_BYTES_MAX: usize = 36;
