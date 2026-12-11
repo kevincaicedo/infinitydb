@@ -45,6 +45,7 @@ use inf_wire::{Domain, Refusal};
 
 use self::query_leg::{ERR_LEG_INTERNAL, run_here};
 use super::ns_ddl::{SendRefused, send_query_leg};
+use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
 use super::*;
 use crate::limits::{
     QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS,
@@ -658,6 +659,12 @@ impl Gather {
                 match send_query_leg(shared, units, cell, leg).await {
                     Ok(waiter) => pending.push((cell, waiter)),
                     Err(SendRefused::NoUnit) if !pending.is_empty() => {
+                        // Canary: the arm answers the refusal arm's line.
+                        if cfg!(inf_canary_ql_first_round_no_unit_refuses) {
+                            let line = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
+                            answers[usize::from(cell.0)] = Some(Err(QlFailure::Send(line)));
+                            break;
+                        }
                         let (at, waiter) = pending.remove(0);
                         let settled = self.settle(shared, at, waiter.await);
                         answers[usize::from(at.0)] = Some(settled);

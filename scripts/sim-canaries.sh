@@ -2442,6 +2442,9 @@ ordered_rows=(
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A first round whose send meets `NoUnit` with a leg in flight settles the
+  # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
+  "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
   # The coordinator places a leg's position in T by its pk: a pk of another
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"

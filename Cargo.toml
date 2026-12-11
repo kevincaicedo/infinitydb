@@ -492,6 +492,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_push_unsub_at_dispatch)',
     'cfg(inf_canary_push_unsub_drops_cell)',
     'cfg(inf_canary_ql_count_swapped)',
+    'cfg(inf_canary_ql_first_round_no_unit_refuses)',
     'cfg(inf_canary_ql_gather_foreign_pk)',
     'cfg(inf_canary_ql_gather_held_doubled)',
     'cfg(inf_canary_ql_page_end_zero)',

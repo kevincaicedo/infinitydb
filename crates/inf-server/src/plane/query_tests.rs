@@ -3,15 +3,24 @@
 //! is no canonical tape, is the leg's internal error, never an item; an
 //! item is measured where it enters and serialized at emission; a page is
 //! `*2`, the cursor or the null, and its pairs; a first round's refusals
-//! fold by rank; a `LIMIT` spent is the page's `Stuck`, never no `LIMIT`.
+//! fold by rank, and one by a task of one gate unit settles its oldest leg
+//! and sends again; a `LIMIT` spent is the page's `Stuck`, never no `LIMIT`.
 
-use inf_doc::JsonParser;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use inf_doc::{CanonicalDoc, JsonParser};
 use inf_fabric::{PageItem, PageReply, encode_page_reply};
+use inf_foundation::time::Clock;
 use inf_query::cursor::CursorKind;
-use inf_store::{IndexId, IndexKeyType};
+use inf_store::{
+    IndexBinding, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexState, JsonSetOptions,
+    NsMode, NsSpec, index_key_encode,
+};
 use inf_wire::ReplyOutcome;
 
 use super::*;
+use crate::plane::wire_rig::Rig;
 
 fn derive(cells: u16) -> Derive {
     Derive {
@@ -275,4 +284,88 @@ fn a_count_page_at_its_longest_cursor_is_its_bound() {
     assert_eq!(token.as_bytes().len(), inf_query::limits::QL_CURSOR_TEXT_MAX, "`$1768`");
     let page = Page { cursor, body: Body::Count { count: u32::MAX, scanned: u32::MAX } };
     assert_eq!(render(&page, Protocol::Resp2).len(), QL_COUNT_PAGE_BYTES_MAX);
+}
+
+const DOCS: NsId = NsId(21);
+const BY_V: IndexId = IndexId(1);
+
+/// A three-cell rig whose `docs` namespace holds `{"v":v}` under two keys a
+/// cell, and a `$.v` index `Ready` and converged over them on every cell.
+fn three_cells() -> Rig {
+    let spec = NsSpec {
+        id: DOCS,
+        name: b"docs".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+    };
+    let rig = Rig::with_namespaces(3, &[spec]);
+    let now = rig.clock.now();
+    let path = inf_doc::path::compile(b"$.v").expect("path").as_bytes().to_vec();
+    for cell in 0..3u16 {
+        let docs: Vec<(Vec<u8>, i64)> = rig
+            .keys_on(cell, "doc", 2)
+            .into_iter()
+            .zip(0..)
+            .map(|(k, i)| (k, 2 * i64::from(cell) + i))
+            .collect();
+        let mut ks = rig.cells[usize::from(cell)].plane.shared.store.borrow_mut();
+        for (key, v) in &docs {
+            let doc = tape(&format!(r#"{{"v":{v}}}"#));
+            let doc = CanonicalDoc::validate(&doc).expect("canonical");
+            let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+            store.json_set(key, &doc, JsonSetOptions::default(), now).expect("set");
+        }
+        let (name, program) = (b"by-v".to_vec(), path.clone());
+        let (key_type, state) = (IndexKeyType::I64, IndexState::Declared);
+        let spec = IndexSpec { id: BY_V, generation: 1, ns: DOCS, name, program, key_type, state };
+        ks.idx_create(spec).expect("declare");
+        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
+        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Ready).expect("edge");
+        ks.idx_set_converged(DOCS, BY_V);
+        let binding = IndexBinding { id: BY_V, generation: 1 };
+        for (key, v) in &docs {
+            let at = ks.with_index(DOCS, binding, 0, |view| view.entry_ref_of(key));
+            let at = at.expect("serving").expect("the copy exists");
+            let mut enc = IndexKeyBuf::new();
+            index_key_encode(IndexKeyType::I64, IndexScalar::I64(*v), &mut enc).expect("i64");
+            ks.idx_tree_insert(DOCS, BY_V, enc.as_bytes(), at).expect("attached").expect("put");
+        }
+    }
+    rig
+}
+
+/// `INF.QL statement` on cell 0 by a task of `units` gate units, every
+/// cell run a round between polls until it answers.
+fn ql_under(rig: &mut Rig, units: u32, statement: &[u8]) -> Vec<u8> {
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = shared.gate.borrow().units(units).expect("a task's units");
+    let argv: [&[u8]; 2] = [b"INF.QL", statement];
+    let mut answer = pin!(ql(&shared, &units, Protocol::Resp2, &argv));
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..64 {
+        if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
+            return reply.into_bytes();
+        }
+        rig.rounds(1);
+    }
+    panic!("the statement never answered");
+}
+
+/// A first round at three cells by a task of one gate unit (ADR-0177 D4):
+/// the second peer's send meets `NoUnit` with the first leg in flight,
+/// settles that leg and sends again, so the page is the one a task of 32
+/// units answers, its control. The plant
+/// `inf_canary_ql_first_round_no_unit_refuses` answers the send's line.
+#[test]
+fn a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again() {
+    let mut rig = three_cells();
+    let statement = b"SELECT * FROM docs WHERE v >= 0";
+    let wide = ql_under(&mut rig, crate::limits::GATE_UNITS_PER_CONN_TASK, statement);
+    let shown = String::from_utf8_lossy(&wide).into_owned();
+    assert!(wide.starts_with(b"*2\r\n$-1\r\n*12\r\n"), "six pairs and the null: {shown}");
+    let narrow = ql_under(&mut rig, 1, statement);
+    assert_eq!(narrow, wide, "the page under one unit is the page under 32");
 }
