@@ -3980,17 +3980,18 @@ crate_test() {
 }
 
 # clippy_row <label> <cfg> <package[/features]> <path>: the package's library
-# under clippy, plain then planted, each leg under the row's deadline: the
-# plain build passes and names no await held of <path>, the planted one
-# names it (ADR-0241 I2).
+# under clippy, plain then planted, each leg one run under the row's deadline
+# (clippy builds as it lints: no build alone first, which `--no-run` would
+# be): the plain build passes and names no await held of <path>, the planted
+# one names it (ADR-0241 I2).
 clippy_row() {
   local label=$1 cfg=$2 spec=$3 path=$4 package=${3%%/*} status printed
   local witness="holding a disallowed type across an await point \`$path\`"
   local -a leg features=()
   if [ "$spec" != "$package" ]; then features=(--features "${spec#*/}"); fi
   echo "== canary $label: $spec's library under clippy on the plain build must name no $path"
-  leg_run "$row_deadline_s" "$row_deadline_from" "$control" "$CARGO" clippy -p "$package" --lib \
-    ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT"
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$control" "$CARGO" clippy -p "$package" \
+    --lib ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT"
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red plain "$run_late_s" "$run_late_whose" "$control"
@@ -4009,7 +4010,7 @@ clippy_row() {
   echo "== canary $label: $spec's library under clippy on the planted build must name $path"
   leg=(env "RUSTFLAGS=--cfg $cfg" "$CARGO" clippy -p "$package" --lib
     ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT/canary-$cfg")
-  leg_run "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
   elif grep -Fq -- "$witness" "$log"; then
