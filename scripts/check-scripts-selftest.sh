@@ -3884,12 +3884,14 @@ case "${RUSTFLAGS:-}" in
     *inf_canary_locked*) mkdir -p "$dir/release/locked" && : >"$dir/release/locked/unit" && chmod a-w "$dir/release/locked" ;;
     *inf_canary_interrupted*) kill -TERM "$PPID" ;;
 esac
+if [ "$1" = clippy ]; then
+    case " $* " in *" --no-run "*) echo "error: unexpected argument '--no-run' found"; exit 1 ;; esac
+fi
 case "$1:$planted:${RUSTFLAGS:-}" in
     build:no:*) printf '#!/usr/bin/env bash\necho "inf-sim: scenario fake-scenario: green"\n' >"$dir/release/inf-sim" ;;
     build:yes:*) printf '#!/usr/bin/env bash\necho "inf-sim: ORACLE VIOLATION: TOKEN VIOLATION seed 0x1 cell 0: the rule broke"\nexit 1\n' >"$dir/release/inf-sim" ;;
     test:no:* | test:yes:*inf_canary_toothless*) echo "test the_row ... ok"; exit 0 ;;
     test:yes:*) echo "panicked: WITNESS: a stale effect"; echo "test the_row ... FAILED"; exit 101 ;;
-    clippy:*:*) case " $* " in *" --no-run "*) echo "error: unexpected argument '--no-run' found"; exit 1 ;; esac ;;&
     clippy:no:* | clippy:yes:*inf_canary_toothless*) echo "    Checking fake"; exit 0 ;;
     clippy:yes:*) echo 'warning: holding a disallowed type across an await point `fake::Held`'; exit 0 ;;
 esac
