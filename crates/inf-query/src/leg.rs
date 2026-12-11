@@ -11,6 +11,11 @@
 //! it reports is the last record it consumed, `(key, pk)`, and a leg that
 //! stops inside a group leaves the group's entry unconsumed for the next
 //! leg's `Within` seek. It never serializes: the coordinator emits.
+//!
+//! A count leg ([`run_count_leg`], ADR-0024 A2) walks the same pager and
+//! buffers nothing: it judges every member of each entry it examines and
+//! ends only at `peek`, between entries, so its position is the last member
+//! of an entry it read whole and a next page resumes strictly after it.
 
 #![cfg_attr(
     not(test),
@@ -175,7 +180,8 @@ pub fn run_leg<S: LegSink>(
         for member in members.iter() {
             let resumed =
                 within.filter(|(entry_ref, at, _)| *entry_ref == peeked.entry_ref() && *at == key);
-            match judge(&member, resumed.map(|(_, _, pk)| pk), request, meter)? {
+            let resumed_pk = resumed.map(|(_, _, pk)| pk);
+            match judge(&member, resumed_pk, request.residual, request.now_ms, meter)? {
                 Record::Before => continue,
                 Record::Rejected => leg.pass(key, member.key()),
                 Record::Matched => {
@@ -193,12 +199,149 @@ pub fn run_leg<S: LegSink>(
     }
 }
 
+/// A count leg's question (ADR-0024 A2.1): no items and no `LIMIT`.
+pub struct CountRequest<'r> {
+    pub lo: &'r RangeEdge,
+    pub hi: &'r RangeEdge,
+    pub residual: Option<&'r PredicateVm>,
+    /// The last record a page's earlier leg consumed on this cell, `(key,
+    /// pk)`, sought strictly after its entry; `None`: the lower edge.
+    pub resume: Option<(&'r [u8], &'r [u8])>,
+    /// The entries the leg may examine: what its page has left of the quota.
+    pub bound: NonZeroU32,
+    pub now_ms: u64,
+}
+
+/// Why a count leg ended: it has no `LIMIT`, so no `Limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountLegEnd {
+    Exhausted,
+    /// The bound is spent.
+    Budget,
+}
+
+/// A count leg's answer: its end, its counts and its position, the last
+/// record it consumed, in one buffer a leg.
+#[derive(Debug)]
+pub struct CountLeg {
+    pub end: CountLegEnd,
+    /// Group members matched (ADR-0141 D2), not entries.
+    pub matched: u32,
+    /// Entries charged against the bound.
+    pub examined: u32,
+    key: Vec<u8>,
+    pk: Vec<u8>,
+    consumed: bool,
+}
+
+impl CountLeg {
+    /// `(key, pk)` of the last record consumed, `None` while none was.
+    #[must_use]
+    pub fn position(&self) -> Option<(&[u8], &[u8])> {
+        self.consumed.then_some((&self.key[..], &self.pk[..]))
+    }
+
+    fn pass(&mut self, key: &[u8], pk: &[u8]) {
+        self.key.clear();
+        self.key.extend_from_slice(key);
+        self.pk.clear();
+        self.pk.extend_from_slice(pk);
+        self.consumed = true;
+    }
+
+    fn ended(mut self, end: PageEnd, pager: &RangePager) -> CountLeg {
+        self.end = match end {
+            PageEnd::Exhausted => CountLegEnd::Exhausted,
+            PageEnd::Budget => CountLegEnd::Budget,
+            // A pager built with no `LIMIT` never answers `Limit`; the
+            // coordinator's reader refuses a `Budget` with its bound unspent.
+            PageEnd::Limit => {
+                debug_assert!(false, "a count leg asks no LIMIT");
+                CountLegEnd::Budget
+            }
+        };
+        self.examined = pager.examined();
+        // The plant: the pager's matched entries sent for the members.
+        if cfg!(inf_canary_count_leg_counts_entries) {
+            self.matched = pager.matched();
+        }
+        self
+    }
+}
+
+/// Runs one count leg on `view`'s tree (ADR-0024 A2.2): every member of an
+/// examined entry is judged, a match counted, and the position moved at
+/// each; the leg ends only at the pager's `peek`, between entries, so no
+/// member of a read entry is left for a resume `After` it to pass.
+///
+/// # Errors
+/// [`LegError`]: the statement's typed error, or `Found` for the gate.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: an entry holds at most the alias walk's members, so `matched` is at most \
+              members × the bound, a `u32` product the store's limits keep far under 2^32"
+)]
+pub fn run_count_leg(
+    view: &mut IndexView<'_>,
+    request: &CountRequest<'_>,
+    meter: &mut EntryMeter,
+) -> Result<CountLeg, LegError> {
+    let resume = request
+        .resume
+        .map(|(key, pk)| PagePosition { key: key.to_vec(), entry_ref: view.entry_ref_of(pk) });
+    let resume_at = resume.as_ref().map(|position| (position, Seek::After));
+    let mut pager =
+        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), request.bound, None)
+            .map_err(|PageError::BadResumeKey| LegError::BadResumeKey)?;
+    let mut leg = CountLeg {
+        end: CountLegEnd::Exhausted,
+        matched: 0,
+        examined: 0,
+        key: Vec::new(),
+        pk: Vec::new(),
+        consumed: false,
+    };
+    loop {
+        let peeked = match pager.peek(view.tree()) {
+            Ok(peeked) => peeked,
+            Err(end) => return Ok(leg.ended(end, &pager)),
+        };
+        let key = pager.key_of(&peeked);
+        let members = match view.resolve(key, peeked.entry_ref(), meter)? {
+            Resolved::Members(members) => members,
+            Resolved::Empty | Resolved::Over(_) => return Err(LegError::Found),
+        };
+        let mut verdict = Verdict::Rejected;
+        // No exit inside an entry: the member loop runs to the group's end.
+        for member in members.iter() {
+            let matched = match judge(&member, None, request.residual, request.now_ms, meter)? {
+                // A count leg resumes `After` an entry, so no member is before.
+                Record::Before => continue,
+                Record::Rejected => false,
+                Record::Matched => true,
+            };
+            leg.pass(key, member.key());
+            if matched {
+                leg.matched += 1;
+                verdict = Verdict::Matched;
+            }
+            // The plant: the bound checked after each member, as the range
+            // leg's `full` is, so a leg stops inside an entry.
+            if cfg!(inf_canary_count_leg_stops_in_entry) && pager.examined() >= request.bound.get() {
+                return Ok(leg.ended(PageEnd::Budget, &pager));
+            }
+        }
+        pager.consume(peeked, verdict);
+    }
+}
+
 /// A record's fate: before the resume position on its own entry, expired,
 /// refused by the residual, or a match.
 fn judge(
     member: &IndexMember<'_>,
     resumed_pk: Option<&[u8]>,
-    request: &LegRequest<'_>,
+    residual: Option<&PredicateVm>,
+    now_ms: u64,
     meter: &mut EntryMeter,
 ) -> Result<Record, LegError> {
     if resumed_pk.is_some_and(|pk| member.key() <= pk) {
@@ -206,12 +349,12 @@ fn judge(
     }
     // The store's rule: a record is expired once the clock is past its
     // deadline's millisecond.
-    let expired = member.expire_at_ms().is_some_and(|at| request.now_ms > at);
+    let expired = member.expire_at_ms().is_some_and(|at| now_ms > at);
     // The plant: an expired record is served under its stale entry.
     if expired && !cfg!(inf_canary_leg_serves_expired) {
         return Ok(Record::Rejected);
     }
-    let Some(residual) = request.residual else { return Ok(Record::Matched) };
+    let Some(residual) = residual else { return Ok(Record::Matched) };
     let outcome =
         residual.eval(member.root(), QL_PREDICATE_FUEL, meter).map_err(LegError::Predicate)?;
     Ok(if outcome.verdict { Record::Matched } else { Record::Rejected })

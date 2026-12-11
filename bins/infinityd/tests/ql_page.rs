@@ -439,3 +439,76 @@ fn ql_page_connection() {
     assert!(bound.call(&["MULTI"]).starts_with(b"-ERR unknown command"));
     assert_eq!(bound.call(&["INF.QL", &statement]), want);
 }
+
+/// A count page's literal: the frame, the cursor's bulk or the null, then
+/// `[count, scanned]`.
+fn count_page(cursor: Option<&[u8]>, resp3: bool, count: usize, scanned: usize) -> Vec<u8> {
+    let mut out = b"*2\r\n".to_vec();
+    match (cursor, resp3) {
+        (Some(token), _) => out.extend_from_slice(&bulk(token)),
+        (None, false) => out.extend_from_slice(b"$-1\r\n"),
+        (None, true) => out.extend_from_slice(b"_\r\n"),
+    }
+    out.extend_from_slice(format!("*2\r\n:{count}\r\n:{scanned}\r\n").as_bytes());
+    out
+}
+
+/// Drains a `COUNT(*)` statement, each page against its literal from
+/// `want`, the test's own `(count, scanned)` a page, and each cursor sent
+/// back unchanged; the last page's cursor is null.
+fn drain_count(c: &mut Conn, statement: &str, resp3: bool, want: &[(usize, usize)]) {
+    let mut token: Option<Vec<u8>> = None;
+    for (at, &(count, scanned)) in want.iter().enumerate() {
+        let mut parts: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        if let Some(token) = &token {
+            parts.push(token);
+        }
+        let reply = c.call_bytes(&parts);
+        let next = cursor_of(&reply);
+        let last = at + 1 == want.len();
+        assert_eq!(next.is_none(), last, "page {at}: {:?}", String::from_utf8_lossy(&reply));
+        assert_eq!(reply, count_page(next.as_deref(), resp3, count, scanned), "page {at}");
+        token = next;
+    }
+}
+
+/// `COUNT(*)` drains cell by cell on one `QL_SCAN_QUOTA` (2,048 entries) a
+/// page (ADR-0024 A2): cell 0's 100 prices end inside the first page's
+/// quota, so it goes on to cell 1 on the 1,948 left and ends there with a
+/// cursor on cell 1; the next page resumes after that entry and ends the
+/// drain. `count` is the odd prices the residual keeps, `scanned` every
+/// entry in range, each once. Then a range cell 0 holds nothing of: its leg
+/// costs the page nothing but a leg. The oracle is the test's own list.
+#[test]
+fn ql_page_count() {
+    let cells = 2;
+    let server = start("count", cells);
+    let tags: Vec<String> = (0..cells)
+        .map(|cell| {
+            let mut on = (0u32..).map(|t| format!("t{t}"));
+            on.find(|t| cell_of(t.as_bytes(), cells) == cell).expect("a tag on every cell")
+        })
+        .collect();
+    let (on_zero, total) = (100, 2_200);
+    let docs: Vec<(String, String)> = (0..total)
+        .map(|i| {
+            let tag = &tags[usize::from(i >= on_zero)];
+            (format!("{{{tag}}}:{i}"), format!("{{\"price\":{i},\"odd\":{}}}", i % 2))
+        })
+        .collect();
+    seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let odd = |prices: core::ops::Range<usize>| prices.filter(|i| i % 2 == 1).count();
+    let quota = 2_048;
+    // Page 1: cell 0's 100, then cell 1's first 1,948 by price; page 2 the rest.
+    let first = on_zero + (quota - on_zero);
+    let want = [(odd(0..first), quota), (odd(first..total), total - first)];
+    drain_count(&mut c, "SELECT COUNT(*) FROM docs WHERE price >= 0 AND odd = 1", false, &want);
+    // Cell 0 holds nothing at or over 100: an empty leg, then cell 1's.
+    assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+    let rest = total - on_zero;
+    let want = [(quota, quota), (rest - quota, rest - quota)];
+    drain_count(&mut c, "SELECT COUNT(*) FROM docs WHERE price >= 100", true, &want);
+    let none = "SELECT COUNT(*) FROM docs WHERE price > 100000";
+    assert_eq!(c.call(&["INF.QL", none]), count_page(None, true, 0, 0), "an empty drain");
+}

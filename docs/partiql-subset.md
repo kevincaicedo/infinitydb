@@ -260,8 +260,13 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   partial count plus a cursor, and clients sum the pages. Replies carry
   both the matched count and the scanned total — the DynamoDB
   `Count`/`ScannedCount` analogy: `Count` = documents matching the
-  statement in this page, `ScannedCount` = index entries examined for
-  it. `LIMIT` with `COUNT(*)` is rejected (§7 `paging`).
+  statement in this page, `ScannedCount` = what its access step
+  examined for it: index entries for a range, the one record for a
+  `$key` point (0 or 1), records for `.SCAN`. A count page is
+  `[cursor or null, [Count, ScannedCount]]`; it drains one cell at a
+  time on one quota of entries, resumes strictly after the last entry
+  it read, so summed over a statement `ScannedCount` counts each entry
+  in range once. `LIMIT` with `COUNT(*)` is rejected (§7 `paging`).
 - Pages observe per-cell read-committed state; cross-page snapshot
   semantics are documented with the execution surface (S11).
 

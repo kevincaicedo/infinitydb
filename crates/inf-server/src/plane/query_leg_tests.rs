@@ -122,6 +122,53 @@ fn a_leg_that_is_no_documents_range_is_refused() {
     assert_eq!(leg(&rig, b"\x01\x00"), None, "bytes that are no program");
 }
 
+/// A count leg through the fabric arm at `bound`: its staged reply's bytes,
+/// or `None` for a protocol refusal.
+fn count_leg(rig: &Rig, program: &[u8], bound: u32) -> Option<Vec<u8>> {
+    let bound = core::num::NonZeroU32::new(bound).expect("a count leg examines an entry");
+    let leg = inf_fabric::QueryLeg::Count { program, resume: None, bound };
+    let op = Op::QueryOp { token: FabricToken(1), leg };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let owner = &rig.cells[1].plane.shared;
+    let now = rig.clock.now();
+    super::fabric::handle_fabric_op(
+        owner,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => {
+            Some(scratch.as_bytes()[*start..*end].to_vec())
+        }
+        [(_, _, StagedReply::Refused)] => None,
+        other => panic!("one staged reply, bytes or refused: {}", other.len()),
+    }
+}
+
+/// A count leg is answered by its `CountReply` (ADR-0024 A2.2); a bound
+/// over `QL_SCAN_QUOTA` (A2.5) and a program that projects documents are
+/// the peer's protocol refusals, never a count.
+#[test]
+fn a_peer_count_leg_answers_its_counts_and_refuses_what_no_count_leg_sends() {
+    let rig = rig_with(&[(b"a", 2), (b"b", 1)]);
+    let quota = inf_query::limits::QL_SCAN_QUOTA;
+    let bytes = count_leg(&rig, &program(Projection::Count, 1), quota.get()).expect("a count");
+    let reply = inf_fabric::decode_count_reply(&bytes, quota).expect("the codec reads it");
+    assert_eq!(reply.end, inf_fabric::CountEnd::Exhausted);
+    assert_eq!((reply.matched, reply.examined), (2, 2));
+    assert_eq!(reply.position.map(|at| at.pk), Some(b"a".as_slice()), "the last record");
+    assert_eq!(count_leg(&rig, &program(Projection::Count, 1), quota.get() + 1), None);
+    assert_eq!(count_leg(&rig, &program(Projection::Documents, 1), 1), None);
+    let unbound = count_leg(&rig, &program(Projection::Count, 2), 1).expect("a typed end");
+    let unbound = inf_fabric::decode_count_reply(&unbound, quota).expect("the codec reads it");
+    assert_eq!(unbound.end, inf_fabric::CountEnd::Refused(LegRefusal::Unbound));
+}
+
 /// The leg through the fabric arm asking for `items`, from the range's
 /// lower edge: its staged reply's bytes.
 fn leg_of(rig: &Rig, program: &[u8], items: u32) -> Vec<u8> {

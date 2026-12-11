@@ -77,7 +77,10 @@ fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
     assert_eq!(node.query_gather_held_bytes.get(), capacity, "held now, by capacity");
     assert_eq!(node.query_gather_held_bytes_max.get(), capacity, "the high-water");
     let at = gather.held(handle).ok().expect("the handle the receiver set");
-    let page = Page { cursor: PageCursor::Done, gather, emitted: vec![at] };
+    let page = Page {
+        cursor: PageCursor::Done,
+        body: Body::Rows { gather, emitted: vec![at] },
+    };
     let mut whole = b"*2\r\n$-1\r\n*2\r\n".to_vec();
     whole.extend_from_slice(&want);
     assert_eq!(render(&page, Protocol::Resp2), whole);
@@ -128,7 +131,10 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let node = node();
     let mut done = gather(&node, 1);
     done.ingest(&derive, CellId(0), one_item(&pk, &tape("{}"))).ok().expect("a leg's page");
-    let done = Page { cursor: PageCursor::Done, gather: done, emitted: vec![0] };
+    let done = Page {
+        cursor: PageCursor::Done,
+        body: Body::Rows { gather: done, emitted: vec![0] },
+    };
     let body = "*2\r\n$1\r\na\r\n$2\r\n{}\r\n";
     assert_eq!(render(&done, Protocol::Resp2), format!("*2\r\n$-1\r\n{body}").into_bytes());
     assert_eq!(render(&done, Protocol::Resp3), format!("*2\r\n_\r\n{body}").into_bytes());
@@ -146,7 +152,10 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let token = cursor::encode(&scope, &resume).expect("a token");
     let text = token.as_str().to_owned();
     let resume =
-        Page { cursor: PageCursor::Resume(token), gather: gather(&node, 1), emitted: vec![] };
+        Page {
+        cursor: PageCursor::Resume(token),
+        body: Body::Rows { gather: gather(&node, 1), emitted: vec![] },
+    };
     let want = format!("*2\r\n${}\r\n{text}\r\n*0\r\n", text.len());
     assert_eq!(render(&resume, Protocol::Resp3), want.into_bytes());
     let longest = inf_query::limits::QL_CURSOR_TEXT_MAX;
@@ -161,6 +170,7 @@ fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
     let ask = |limit| Ask { program: b"p", chunk: QL_PAGE_ITEMS, limit: NonZeroU32::new(limit) };
     let limit_of = |leg: QueryLeg<'_>| match leg {
         QueryLeg::Range { limit, .. } => limit,
+        QueryLeg::Count { .. } => panic!("a page's leg is a range leg"),
     };
     let three = ask(3);
     assert_eq!(three.leg(None, 2).map(limit_of).ok(), Some(NonZeroU32::new(1)));
@@ -232,4 +242,45 @@ fn a_failure_the_fold_drops_gives_its_buffer_back() {
     let kept = fold(answers, &mut |buf| recycled.push(buf)).expect_err("a refused round");
     assert!(matches!(kept, QlFailure::Send(_)), "the first of rank 3 is kept");
     assert!(recycled.is_empty(), "a kept failure's buffer is the reply's");
+}
+
+/// A count page is the cursor or the null, then `[count, scanned]`, the same
+/// bytes in both protocols but for the null. The plant
+/// `inf_canary_ql_count_swapped` writes `scanned` first: this goes red.
+#[test]
+fn a_count_page_is_the_cursor_then_its_count_then_what_it_scanned() {
+    let done = Page { cursor: PageCursor::Done, body: Body::Count { count: 3, scanned: 2 } };
+    assert_eq!(render(&done, Protocol::Resp2), b"*2\r\n$-1\r\n*2\r\n:3\r\n:2\r\n".to_vec());
+    assert_eq!(render(&done, Protocol::Resp3), b"*2\r\n_\r\n*2\r\n:3\r\n:2\r\n".to_vec());
+    let longest = Page {
+        cursor: PageCursor::Done,
+        body: Body::Count { count: u32::MAX, scanned: u32::MAX },
+    };
+    // The null's 5 bytes give way to the longest cursor's bulk, 1,777 B.
+    let null_page = render(&longest, Protocol::Resp2).len();
+    assert_eq!(null_page - 5 + 1_777, QL_COUNT_PAGE_BYTES_MAX, "the fixed shape's bound");
+}
+
+/// A count page at its longest: a position of an `ORDERED_KEY_MAX` key and a
+/// `MAX_KEY_LEN` pk on its cell is a token of `QL_CURSOR_TEXT_MAX`
+/// characters, and the page `QL_COUNT_PAGE_BYTES_MAX` bytes.
+#[test]
+fn a_count_page_at_its_longest_cursor_is_its_bound() {
+    let scope = CursorScope {
+        statement_fp: 1,
+        kind: CursorKind::IndexCount,
+        key_type: IndexKeyType::Utf8,
+        ns: NsId(7),
+        index: IndexId(3),
+        generation: 5,
+        cells: NonZeroU16::new(2).expect("cells"),
+        limit: None,
+    };
+    let (key, pk) = (vec![b'k'; inf_store::ORDERED_KEY_MAX], vec![b'p'; inf_store::MAX_KEY_LEN]);
+    let at = OrderKey { key, entry_ref: inf_store::PkRef::from_key_hash(1), cell: CellId(1), pk };
+    let cursor = PageCursor::of_count(Some((CellId(1), at)), &scope).ok().expect("a token");
+    let PageCursor::Resume(token) = &cursor else { panic!("a count page with a cursor") };
+    assert_eq!(token.as_bytes().len(), inf_query::limits::QL_CURSOR_TEXT_MAX, "`$1768`");
+    let page = Page { cursor, body: Body::Count { count: u32::MAX, scanned: u32::MAX } };
+    assert_eq!(render(&page, Protocol::Resp2).len(), QL_COUNT_PAGE_BYTES_MAX);
 }

@@ -1515,6 +1515,12 @@ ordered_rows=(
   # A counted index's entries and key bytes join the half's sums (ADR-0223 D15). Planted, its
   # key bytes are left out, and a key past the key-bytes cap is admitted.
   "inf_canary_count_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_counted_index_sums_its_key_bytes a counted index's key bytes left the sum"
+  # ADR-0024 A2.2: a count leg counts the members it matched, not the entries. Planted, the
+  # pager's matched entries are sent: two members of one entry count 1.
+  "inf_canary_count_leg_counts_entries crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Exhausted, 2, 2)"
+  # ADR-0024 A2.7: a count leg ends only between entries, so a resume after its position's
+  # entry passes no member unread. Planted, the bound is checked after each member.
+  "inf_canary_count_leg_stops_in_entry crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Budget, 2, 2)"
   # ADR-0156 D1: a failed create spends no file id. Planted, the id moves
   # before `create_tier`, so the create after a failure names a fresh path.
   "inf_canary_create_id_spent_on_failure m4-ns-lifetimes FAILED-CREATE --lifetimes-leg create-fault"
@@ -2433,6 +2439,9 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # A count page's body is `[count, scanned]`. Planted, the two are swapped.
+  "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
+  "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
   # The coordinator places a leg's position in T by its pk: a pk of another
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"

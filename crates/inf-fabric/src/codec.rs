@@ -99,6 +99,8 @@ const IDX_LEG_VALIDATE_REBUILD: u8 = 6;
 const OP_QUERY_OP: u8 = 11;
 
 const QUERY_LEG_RANGE: u8 = 1;
+/// A count leg (ADR-0024 A2.1): a second leg kind under opcode 11.
+const QUERY_LEG_COUNT: u8 = 2;
 
 const RESUME_NONE: u8 = 0;
 const RESUME_AFTER: u8 = 1;
@@ -111,6 +113,14 @@ const LEG_END_BUDGET: u8 = 2;
 const LEG_END_UNBOUND: u8 = 3;
 const LEG_END_CAPACITY_BUSY: u8 = 4;
 const LEG_END_LIMIT_REACHED: u8 = 5;
+
+// A count reply's ends, outside the page reply's, so a body read by the
+// other reader is `InvalidTag` at its first byte (ADR-0024 A2.2).
+const COUNT_END_EXHAUSTED: u8 = 8;
+const COUNT_END_BUDGET: u8 = 9;
+const COUNT_END_UNBOUND: u8 = 10;
+const COUNT_END_CAPACITY_BUSY: u8 = 11;
+const COUNT_END_LIMIT_REACHED: u8 = 12;
 
 const FRONTIER_NONE: u8 = 0;
 const FRONTIER_SOME: u8 = 1;
@@ -556,6 +566,11 @@ pub enum QueryLeg<'a> {
         items: NonZeroU32,
         limit: Option<NonZeroU32>,
     },
+    /// A count page's leg (ADR-0024 A2.1): from `resume`, sought strictly
+    /// after its entry on the leg's own cell, or from the range's lower
+    /// edge, examining at most `bound` entries, what the page has left of
+    /// its quota. No items and no `LIMIT`: it buffers no match.
+    Count { program: &'a [u8], resume: Option<LegPosition<'a>>, bound: NonZeroU32 },
 }
 
 /// Where a leg starts: a position `(key, pk)`, the whole of one (ADR-0141
@@ -632,6 +647,31 @@ pub struct PageItem<'a> {
 pub enum ItemBody<'a> {
     Inline(&'a [u8]),
     Stub { stored_len: u64 },
+}
+
+/// A count leg's answer, the bytes of the `Reply` to a [`QueryLeg::Count`]
+/// (ADR-0024 A2.2): why it ended, the last record it consumed, and what it
+/// matched and examined. [`decode_count_reply`] is its only reader, under
+/// the bound the leg was sent.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct CountReply<'a> {
+    pub end: CountEnd,
+    /// The last record consumed, `(key, pk)`: present whenever an entry was
+    /// examined, since an examined entry holds a member the leg consumed.
+    pub position: Option<LegPosition<'a>>,
+    /// Group members matched (ADR-0141 D2), not entries.
+    pub matched: u32,
+    /// Index entries charged against the bound.
+    pub examined: u32,
+}
+
+/// Why a count leg ended: no `Limit`, by type, since a count has no `LIMIT`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CountEnd {
+    Exhausted,
+    /// The bound is spent.
+    Budget,
+    Refused(LegRefusal),
 }
 
 impl LegPosition<'_> {
@@ -762,6 +802,13 @@ pub enum CodecError {
     StubNotAlone,
     /// A query leg that asks for no item: a leg asks for at least one.
     ZeroItems,
+    /// A count leg that may examine no entry.
+    CountBound,
+    /// A count reply that examined more than its bound, or ended `Budget`
+    /// under it.
+    ExaminedOffBound,
+    /// A count reply that matched or examined with no position.
+    SpentLegWithoutPosition,
 }
 
 impl fmt::Display for CodecError {
@@ -799,6 +846,11 @@ impl fmt::Display for CodecError {
             CodecError::ItemsWithoutFrontier => write!(f, "query leg items have no frontier"),
             CodecError::StubNotAlone => write!(f, "query leg stub is not its leg's last item"),
             CodecError::ZeroItems => write!(f, "query leg asks for zero items"),
+            CodecError::CountBound => write!(f, "count leg may examine no entry"),
+            CodecError::ExaminedOffBound => write!(f, "count leg examined off its bound"),
+            CodecError::SpentLegWithoutPosition => {
+                write!(f, "count leg examined with no position")
+            }
         }
     }
 }
@@ -893,6 +945,10 @@ fn query_leg_len(leg: &QueryLeg<'_>) -> usize {
         QueryLeg::Range { program, resume, .. } => {
             let resume = resume.map_or(0, |r| bytes_len(r.key).saturating_add(bytes_len(r.pk)));
             (1usize + 4 + 4).saturating_add(bytes_len(program)).saturating_add(resume)
+        }
+        QueryLeg::Count { program, resume, .. } => {
+            let resume = resume.map_or(0, |r| r.encoded_len());
+            (1usize + 4).saturating_add(bytes_len(program)).saturating_add(resume)
         }
     }
 }
@@ -1060,6 +1116,18 @@ fn encode_query_leg(token: FabricToken, leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
             }
             out.extend_from_slice(&items.get().to_le_bytes());
             out.extend_from_slice(&limit.map_or(0, NonZeroU32::get).to_le_bytes());
+        }
+        QueryLeg::Count { program, resume, bound } => {
+            out.push(QUERY_LEG_COUNT);
+            encode_bytes(program, out);
+            match resume {
+                None => out.push(RESUME_NONE),
+                Some(at) => {
+                    out.push(RESUME_AFTER);
+                    encode_position(at, out);
+                }
+            }
+            out.extend_from_slice(&bound.get().to_le_bytes());
         }
     }
 }
@@ -1677,6 +1745,90 @@ fn head_shape(end: LegEnd, frontier: bool, items: usize, stubs: usize) -> Result
     Ok(())
 }
 
+/// Appends `reply`'s bytes to `out` (ADR-0024 A2.2): its end, its position
+/// tag and the position, then `matched` and `examined`, each a
+/// little-endian `u32`. The one writer of a count reply.
+pub fn encode_count_reply(reply: &CountReply<'_>, out: &mut Vec<u8>) {
+    debug_assert_eq!(count_shape(reply, None), Ok(()), "a count leg's shape");
+    out.push(match reply.end {
+        CountEnd::Exhausted => COUNT_END_EXHAUSTED,
+        CountEnd::Budget => COUNT_END_BUDGET,
+        CountEnd::Refused(LegRefusal::Unbound) => COUNT_END_UNBOUND,
+        CountEnd::Refused(LegRefusal::CapacityBusy) => COUNT_END_CAPACITY_BUSY,
+        CountEnd::Refused(LegRefusal::LimitReached) => COUNT_END_LIMIT_REACHED,
+    });
+    match reply.position {
+        None => out.push(FRONTIER_NONE),
+        Some(at) => {
+            out.push(FRONTIER_SOME);
+            encode_position(at, out);
+        }
+    }
+    out.extend_from_slice(&reply.matched.to_le_bytes());
+    out.extend_from_slice(&reply.examined.to_le_bytes());
+}
+
+/// The bytes [`encode_count_reply`] writes for `reply`.
+#[must_use]
+pub fn count_reply_len(reply: &CountReply<'_>) -> usize {
+    let position = reply.position.map_or(0, |at| at.encoded_len());
+    (1usize + 1 + 4 + 4).saturating_add(position)
+}
+
+/// Decodes one count leg's reply, read under `bound`, the bound the leg was
+/// sent. Total: any bytes and any bound answer a reply or a typed error; the
+/// shape is fixed, so nothing is allocated.
+///
+/// # Errors
+/// A typed [`CodecError`] for bytes that are not one count reply under
+/// `bound`: the bytes first, then a refused leg that carries anything, a
+/// count off its bound, and a count with no position (ADR-0024 A2.4).
+pub fn decode_count_reply(bytes: &[u8], bound: NonZeroU32) -> Result<CountReply<'_>, CodecError> {
+    let mut reader = Reader { buf: bytes };
+    let end = match reader.u8()? {
+        COUNT_END_EXHAUSTED => CountEnd::Exhausted,
+        COUNT_END_BUDGET => CountEnd::Budget,
+        COUNT_END_UNBOUND => CountEnd::Refused(LegRefusal::Unbound),
+        COUNT_END_CAPACITY_BUSY => CountEnd::Refused(LegRefusal::CapacityBusy),
+        COUNT_END_LIMIT_REACHED => CountEnd::Refused(LegRefusal::LimitReached),
+        other => return Err(CodecError::InvalidTag(other)),
+    };
+    let position = match reader.u8()? {
+        FRONTIER_NONE => None,
+        FRONTIER_SOME => Some(reader.position()?),
+        other => return Err(CodecError::InvalidTag(other)),
+    };
+    let matched = reader.u32_le()?;
+    let examined = reader.u32_le()?;
+    if !reader.buf.is_empty() {
+        return Err(CodecError::TrailingBytes);
+    }
+    let reply = CountReply { end, position, matched, examined };
+    count_shape(&reply, Some(bound))?;
+    Ok(reply)
+}
+
+/// The shape a count leg answers (ADR-0024 A2.4), in the table's order: a
+/// refused leg carries nothing; it examined at most its bound, and all of it
+/// at `Budget`; a leg that matched or examined names its position. `bound`
+/// is the decoder's; the encoder, which has none, asserts the rest.
+fn count_shape(reply: &CountReply<'_>, bound: Option<NonZeroU32>) -> Result<(), CodecError> {
+    let counted = reply.matched > 0 || reply.examined > 0;
+    if matches!(reply.end, CountEnd::Refused(_)) && (reply.position.is_some() || counted) {
+        return Err(CodecError::RefusedLegCarries);
+    }
+    if let Some(bound) = bound {
+        let spent = reply.examined == bound.get();
+        if reply.examined > bound.get() || (reply.end == CountEnd::Budget && !spent) {
+            return Err(CodecError::ExaminedOffBound);
+        }
+    }
+    if counted && reply.position.is_none() {
+        return Err(CodecError::SpentLegWithoutPosition);
+    }
+    Ok(())
+}
+
 /// Cursor over a frame payload; every read is bounds-checked and returns a
 /// typed error on truncation.
 struct Reader<'a> {
@@ -1807,6 +1959,18 @@ impl<'a> Reader<'a> {
                 let items = NonZeroU32::new(self.u32_le()?).ok_or(CodecError::ZeroItems)?;
                 let limit = NonZeroU32::new(self.u32_le()?);
                 Ok(QueryLeg::Range { program, resume, items, limit })
+            }
+            QUERY_LEG_COUNT => {
+                let program = self.bytes()?;
+                // A count leg's seek is `After` by its kind: `At` and
+                // `Within` are no count leg's (ADR-0024 A2.1).
+                let resume = match self.u8()? {
+                    RESUME_NONE => None,
+                    RESUME_AFTER => Some(self.position()?),
+                    other => return Err(CodecError::InvalidTag(other)),
+                };
+                let bound = NonZeroU32::new(self.u32_le()?).ok_or(CodecError::CountBound)?;
+                Ok(QueryLeg::Count { program, resume, bound })
             }
             other => Err(CodecError::InvalidTag(other)),
         }
@@ -2502,8 +2666,9 @@ mod tests {
         let fixed = HEADER_LEN + 8 + 1 + 2 + 1 + 4 + 4;
         assert_eq!((out[1], out.len()), (OP_QUERY_OP, fixed), "token, tag, program, seek, two u32");
         let mut bad = out.clone();
-        bad[HEADER_LEN + 8] = 2;
-        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(2)));
+        // Tags 1 and 2 are the range and count legs; 3 is no leg's.
+        bad[HEADER_LEN + 8] = 3;
+        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(3)));
         let mut bad = out.clone();
         bad[HEADER_LEN + 8 + 1 + 2] = 4;
         assert_eq!(decode(&bad), Err(CodecError::InvalidTag(4)));
@@ -2523,6 +2688,147 @@ mod tests {
 
     fn nz(n: u32) -> NonZeroU32 {
         NonZeroU32::new(n).expect("a nonzero count")
+    }
+
+    fn position<'a>(key: &'a [u8], pk: &'a [u8]) -> LegPosition<'a> {
+        LegPosition { key, pk }
+    }
+
+    #[test]
+    fn count_legs_round_trip_with_and_without_a_resume() {
+        let quota = nz(2048);
+        for leg in [
+            QueryLeg::Count { program: b"p", resume: None, bound: nz(1) },
+            QueryLeg::Count { program: b"p", resume: Some(position(b"k", b"doc:1")), bound: quota },
+        ] {
+            let op = Op::QueryOp { token: FabricToken(9), leg };
+            let mut out = Vec::new();
+            encode(&op, &mut out);
+            assert_eq!(out.len(), encoded_len(&op));
+            assert_eq!(decode(&out), Ok(op));
+        }
+    }
+
+    #[test]
+    fn a_count_leg_refuses_a_zero_bound_and_a_seek_but_after() {
+        let leg = QueryLeg::Count { program: b"p", resume: Some(position(b"k", b"d")), bound: nz(3) };
+        let mut out = Vec::new();
+        encode(&Op::QueryOp { token: FabricToken(1), leg }, &mut out);
+        let mut zero = out.clone();
+        let at = zero.len() - 4;
+        zero[at..].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode(&zero), Err(CodecError::CountBound));
+        // The resume tag sits after the token, the kind and the program.
+        let tag = HEADER_LEN + 8 + 1 + 1 + 1;
+        assert_eq!(out[tag], RESUME_AFTER);
+        for seek in [RESUME_AT, RESUME_WITHIN] {
+            let mut sought = out.clone();
+            sought[tag] = seek;
+            assert_eq!(decode(&sought), Err(CodecError::InvalidTag(seek)));
+        }
+    }
+
+    #[test]
+    fn count_replies_round_trip_at_each_end_at_their_length() {
+        let at = position(b"k", b"doc:1");
+        for reply in [
+            CountReply { end: CountEnd::Exhausted, position: None, matched: 0, examined: 0 },
+            CountReply { end: CountEnd::Exhausted, position: Some(at), matched: 3, examined: 2 },
+            CountReply { end: CountEnd::Budget, position: Some(at), matched: 1, examined: 2 },
+            CountReply {
+                end: CountEnd::Refused(LegRefusal::Unbound),
+                position: None,
+                matched: 0,
+                examined: 0,
+            },
+            CountReply {
+                end: CountEnd::Refused(LegRefusal::CapacityBusy),
+                position: None,
+                matched: 0,
+                examined: 0,
+            },
+            CountReply {
+                end: CountEnd::Refused(LegRefusal::LimitReached),
+                position: None,
+                matched: 0,
+                examined: 0,
+            },
+        ] {
+            let mut out = Vec::new();
+            encode_count_reply(&reply, &mut out);
+            assert_eq!(out.len(), count_reply_len(&reply));
+            assert_eq!(decode_count_reply(&out, nz(2)), Ok(reply));
+        }
+    }
+
+    /// ADR-0024 A2.4's rows, each its typed error, the bytes written apart
+    /// from the writer: end, position tag (and position), matched, examined.
+    #[test]
+    fn count_replies_refuse_a_shape_no_count_leg_sends() {
+        let reply = |end: u8, position: bool, matched: u32, examined: u32| {
+            let mut out = vec![end, u8::from(position)];
+            if position {
+                out.extend_from_slice(&[1, b'k', 1, b'd']);
+            }
+            out.extend_from_slice(&matched.to_le_bytes());
+            out.extend_from_slice(&examined.to_le_bytes());
+            out
+        };
+        let bound = nz(2);
+        let refused = reply(COUNT_END_UNBOUND, false, 1, 0);
+        assert_eq!(decode_count_reply(&refused, bound), Err(CodecError::RefusedLegCarries));
+        let placed = reply(COUNT_END_LIMIT_REACHED, true, 0, 0);
+        assert_eq!(decode_count_reply(&placed, bound), Err(CodecError::RefusedLegCarries));
+        let over = reply(COUNT_END_EXHAUSTED, true, 1, 3);
+        assert_eq!(decode_count_reply(&over, bound), Err(CodecError::ExaminedOffBound));
+        let under = reply(COUNT_END_BUDGET, true, 1, 1);
+        assert_eq!(decode_count_reply(&under, bound), Err(CodecError::ExaminedOffBound));
+        let lost = reply(COUNT_END_EXHAUSTED, false, 0, 1);
+        assert_eq!(decode_count_reply(&lost, bound), Err(CodecError::SpentLegWithoutPosition));
+        // The bound spent at the range's last entry: `Exhausted`, admitted.
+        let last = reply(COUNT_END_EXHAUSTED, true, 2, 2);
+        assert!(decode_count_reply(&last, bound).is_ok());
+        let mut trailing = reply(COUNT_END_EXHAUSTED, false, 0, 0);
+        trailing.push(0);
+        assert_eq!(decode_count_reply(&trailing, bound), Err(CodecError::TrailingBytes));
+    }
+
+    /// Each body's reader refuses the other's bytes at their first byte, a
+    /// page's `Limit` among them (ADR-0024 A2.2).
+    #[test]
+    fn a_page_reply_and_a_count_reply_are_each_others_invalid_tag() {
+        let page = PageReply { end: LegEnd::Limit, frontier: Some(position(b"k", b"d")), items: vec![] };
+        let mut page_bytes = Vec::new();
+        encode_page_reply(&page, &mut page_bytes);
+        assert_eq!(
+            decode_count_reply(&page_bytes, nz(1)),
+            Err(CodecError::InvalidTag(LEG_END_LIMIT))
+        );
+        let count =
+            CountReply { end: CountEnd::Exhausted, position: None, matched: 0, examined: 0 };
+        let mut count_bytes = Vec::new();
+        encode_count_reply(&count, &mut count_bytes);
+        assert_eq!(
+            decode_page_reply(&count_bytes),
+            Err(CodecError::InvalidTag(COUNT_END_EXHAUSTED))
+        );
+    }
+
+    /// The longest count reply, at the store's longest key and pk, is the
+    /// server's `QL_COUNT_LEG_REPLY_BYTES_MAX`, 1,293 B.
+    #[test]
+    fn the_longest_count_reply_is_its_bound() {
+        let key = [b'k'; 1024];
+        let pk = [b'p'; 255];
+        let reply = CountReply {
+            end: CountEnd::Budget,
+            position: Some(position(&key, &pk)),
+            matched: u32::MAX,
+            examined: u32::MAX,
+        };
+        let mut out = Vec::new();
+        encode_count_reply(&reply, &mut out);
+        assert_eq!(out.len(), 1_293);
     }
 
     #[test]

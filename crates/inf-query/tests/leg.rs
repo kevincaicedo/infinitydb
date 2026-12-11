@@ -17,7 +17,10 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_query::access::RangeEdge;
-use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, Unfit, run_leg};
+use inf_query::leg::{
+    CountLeg, CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit,
+    run_count_leg, run_leg,
+};
 use inf_query::merge::{OrderKey, seek_for};
 use inf_query::page::PageEnd;
 use inf_store::{
@@ -343,4 +346,70 @@ fn ws_own_cell_resumes_within_its_group_after_its_record() {
     let next = LegRequest { resume: Some(resume), ..request(&all, &all) };
     let page = leg(&mut ks, &next).expect("a page");
     assert_eq!(pks(&page), vec![y.clone(), b"z".to_vec()], "the group's later record is read");
+}
+
+/// A member of collision group `group`: every member of one group shares
+/// one entry ref, so two values make two entries of one group's refs.
+fn group_key(group: u8, member: u8) -> Vec<u8> {
+    let mut out = vec![0u8; 48];
+    out[..16].copy_from_slice(COLLISION_KEY_PREFIX);
+    out[16..32].copy_from_slice(&[group; 16]);
+    out[32..].copy_from_slice(&[member; 16]);
+    out
+}
+
+/// The count leg over `ks` from `resume`, at `bound`, its clock `now_ms`.
+fn count(
+    ks: &mut Keyspace,
+    resume: Option<(&[u8], &[u8])>,
+    bound: u32,
+    now_ms: u64,
+) -> CountLeg {
+    let all = RangeEdge::Unbounded;
+    let bound = core::num::NonZeroU32::new(bound).expect("a leg may examine an entry");
+    let request = CountRequest { lo: &all, hi: &all, residual: None, resume, bound, now_ms };
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    let read = ks.with_index(NS, BINDING, now_ms, |view| run_count_leg(view, &request, &mut meter));
+    read.expect("the binding holds").expect("the store and its copy exist").expect("a count")
+}
+
+/// ADR-0024 A2.7's peer rows: two entries of two members each, the first
+/// entry's first member rejected (its deadline passed: `judge`'s `Rejected`,
+/// the residual's verdict too). A count leg counts members, not entries,
+/// ends only between entries, and resumed `After` its position reads no
+/// member twice. Planted, `count_leg_counts_entries` sends the pager's 2
+/// for the 3, and `count_leg_stops_in_entry` stops at bound 1 on the first
+/// member, so the resumed page passes the second: 2 over both pages.
+#[test]
+fn a_count_leg_counts_members_and_resumes_after_its_entry() {
+    let (a1, a2, b1, b2) = (group_key(7, 1), group_key(7, 2), group_key(7, 3), group_key(7, 4));
+    let deadline = Some(Nanos(T0.0 + 1_000_000_000));
+    let docs: [(&[u8], i64, Option<Nanos>); 4] =
+        [(&a1, 5, deadline), (&a2, 5, None), (&b1, 6, None), (&b2, 6, None)];
+    let mut ks = fixture(&docs);
+    let now_ms = T0.0 / 1_000_000 + 2_000;
+    let whole = count(&mut ks, None, 2_048, now_ms);
+    assert_eq!((whole.end, whole.matched, whole.examined), (CountLegEnd::Exhausted, 3, 2));
+    let spent = count(&mut ks, None, 2, now_ms);
+    assert_eq!((spent.end, spent.matched, spent.examined), (CountLegEnd::Exhausted, 3, 2));
+    assert_eq!(spent.position(), Some((enc(6).as_slice(), b2.as_slice())), "the last member");
+    let first = count(&mut ks, None, 1, now_ms);
+    assert_eq!((first.end, first.matched, first.examined), (CountLegEnd::Budget, 1, 1));
+    let (key, pk) = first.position().expect("a spent leg names its position");
+    assert_eq!((key, pk), (enc(5).as_slice(), a2.as_slice()), "the first entry's last member");
+    let (key, pk) = (key.to_vec(), pk.to_vec());
+    let next = count(&mut ks, Some((&key, &pk)), 2_048, now_ms);
+    assert_eq!((next.end, next.matched, next.examined), (CountLegEnd::Exhausted, 2, 1));
+    assert_eq!(first.matched + next.matched, 3, "the pages sum to the whole drain's matched");
+}
+
+/// A count leg from no entry: `Exhausted`, nothing counted, no position.
+#[test]
+fn an_empty_count_leg_names_no_position() {
+    let docs: [(&[u8], i64, Option<Nanos>); 0] = [];
+    let mut ks = fixture(&docs);
+    let empty = count(&mut ks, None, 1, T0.0 / 1_000_000);
+    assert_eq!((empty.end, empty.matched, empty.examined), (CountLegEnd::Exhausted, 0, 0));
+    assert_eq!(empty.position(), None);
 }

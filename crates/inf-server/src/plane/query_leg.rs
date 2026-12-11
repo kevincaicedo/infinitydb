@@ -10,8 +10,10 @@
 //! drops the frame whole before its error line: nothing of it is pasted.
 //!
 //! The program is the peer's bytes, so it is validated here, where it
-//! enters; a program that is not an index range of documents is a protocol
-//! refusal, never a page. A leg that reads nothing answers its refusal's
+//! enters; a range leg whose program is not an index range of documents, or
+//! a count leg whose program is not an index range's `COUNT(*)` or whose
+//! bound passes `QL_SCAN_QUOTA` (ADR-0024 A2.5), is a protocol refusal,
+//! never a page. A count leg's reply is its `CountReply`, written whole. A leg that reads nothing answers its refusal's
 //! class, typed, for the coordinator to compose the round's reply; a leg
 //! that errs answers the statement's error line, its outcome `Error`.
 
@@ -20,11 +22,15 @@ use core::num::NonZeroU32;
 use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
-    HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply, PageReplyWriter, QueryLeg,
-    QueryResume, QuerySeek, encode_page_reply,
+    CountEnd, CountReply, HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply,
+    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
 };
 use inf_query::access::{AccessProgram, AccessStep, Projection};
-use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, Unfit, run_leg};
+use inf_query::leg::{
+    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, run_count_leg,
+    run_leg,
+};
+use inf_query::limits::QL_SCAN_QUOTA;
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
 use inf_store::{IndexBinding, IndexReadRefusal};
@@ -114,9 +120,8 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     scratch: &mut ReplyStream,
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
-    let QueryLeg::Range { program, resume, items, limit } = leg;
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let Some(answer) = answer(shared, program, resume, items, limit, &mut frame) else {
+    let Some(answer) = answer(shared, leg, &mut frame) else {
         staged.push((from, token, StagedReply::Refused));
         return;
     };
@@ -136,24 +141,39 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
 /// `QueryOp` gets, its reply's bytes read in place from the frame by
 /// `read`, or the statement's error line. The frame is borrowed for the
 /// call alone, so `read` decodes what it keeps before the leg returns.
-/// `None`: a program that is no leg of a documents page over an index range.
+/// `None`: a leg the peer refuses as a protocol error.
 pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
     shared: &Shared<O, F>,
     leg: QueryLeg<'_>,
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
 ) -> Option<T> {
-    let QueryLeg::Range { program, resume, items, limit } = leg;
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let answer = answer(shared, program, resume, items, limit, &mut frame)?;
+    let answer = answer(shared, leg, &mut frame)?;
     Some(match answer {
         Answer::Error(line) => read(Err(line)),
         Answer::Frame(at) => read(Ok(&frame.bytes[at..])),
     })
 }
 
-/// The leg's answer, or `None` for bytes that are no leg of a documents
-/// page over an index range.
+/// The leg's answer by its kind, or `None` for a protocol refusal.
 fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    leg: QueryLeg<'_>,
+    frame: &mut LegFrame,
+) -> Option<Answer> {
+    match leg {
+        QueryLeg::Range { program, resume, items, limit } => {
+            range_answer(shared, program, resume, items, limit, frame)
+        }
+        QueryLeg::Count { program, resume, bound } => {
+            count_answer(shared, program, resume, bound, frame)
+        }
+    }
+}
+
+/// A range leg's page, or `None` for bytes that are no leg of a documents
+/// page over an index range.
+fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
     resume: Option<QueryResume<'_>>,
@@ -199,8 +219,74 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             dropped(bytes, ERR_LEG_INTERNAL)
         }
         Ok(Some(Err(error))) => dropped(bytes, error_text(error)),
-        Err(refusal) => refused(refusal, bytes),
+        Err(refusal) => match leg_refusal(refusal) {
+            Ok(refusal) => whole(bytes, LegEnd::Refused(refusal)),
+            Err(line) => dropped(bytes, line),
+        },
     })
+}
+
+/// A count leg's reply (ADR-0024 A2), or `None` for a bound over the quota
+/// or bytes that are no `COUNT(*)` over an index range.
+fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    program: &[u8],
+    resume: Option<LegPosition<'_>>,
+    bound: NonZeroU32,
+    frame: &mut LegFrame,
+) -> Option<Answer> {
+    if bound > QL_SCAN_QUOTA {
+        return None;
+    }
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    let (binding, lo, hi) = match access.step {
+        AccessStep::IndexRange { index, generation, lo, hi, .. } => {
+            (IndexBinding { id: index, generation }, lo, hi)
+        }
+        AccessStep::PkGet { .. } | AccessStep::Scan => return None,
+    };
+    match access.projection {
+        Projection::Count => {}
+        Projection::Documents => return None,
+    }
+    let residual = access.residual.as_ref().map(PredicateVm::new);
+    let request = CountRequest {
+        lo: &lo,
+        hi: &hi,
+        residual: residual.as_ref(),
+        resume: resume.map(|at| (at.key, at.pk)),
+        bound,
+        now_ms: shared.now.get().0 / 1_000_000,
+    };
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let mut meter = EntryMeter::new();
+    let bytes = &mut frame.bytes;
+    bytes.clear();
+    let read = shared.store.borrow_mut().with_index(access.ns, binding, request.now_ms, |view| {
+        run_count_leg(view, &request, &mut meter)
+    });
+    let none = CountReply { end: CountEnd::Exhausted, position: None, matched: 0, examined: 0 };
+    let reply = match read {
+        // No store of the namespace or no copy of the index here: no entry.
+        Ok(None) => none,
+        Ok(Some(Ok(leg))) => {
+            let end = match leg.end {
+                CountLegEnd::Exhausted => CountEnd::Exhausted,
+                CountLegEnd::Budget => CountEnd::Budget,
+            };
+            let position = leg.position().map(|(key, pk)| LegPosition { key, pk });
+            let reply = CountReply { end, position, matched: leg.matched, examined: leg.examined };
+            encode_count_reply(&reply, bytes);
+            return Some(Answer::Frame(0));
+        }
+        Ok(Some(Err(error))) => return Some(dropped(bytes, error_text(error))),
+        Err(refusal) => match leg_refusal(refusal) {
+            Ok(refusal) => CountReply { end: CountEnd::Refused(refusal), ..none },
+            Err(line) => return Some(dropped(bytes, line)),
+        },
+    };
+    encode_count_reply(&reply, bytes);
+    Some(Answer::Frame(0))
 }
 
 /// A page with no position as the frame's whole reply: an empty range, or a
@@ -226,11 +312,12 @@ fn seek_of(seek: QuerySeek) -> Seek {
     }
 }
 
-/// A gate's refusal as the leg's typed end: the binding gone is `Unbound`;
-/// a window's by its reply class (`exec::index_refusal`); an alias walk
-/// past a limit `LimitReached`, the index left open.
-fn refused(refusal: IndexReadRefusal, bytes: &mut Vec<u8>) -> Answer {
-    let refusal = match refusal {
+/// A gate's refusal as the leg's typed class: the binding gone is
+/// `Unbound`; a window's by its reply class (`exec::index_refusal`); an
+/// alias walk past a limit `LimitReached`, the index left open. `Err`: the
+/// internal line, for a window no read meets.
+fn leg_refusal(refusal: IndexReadRefusal) -> Result<LegRefusal, &'static str> {
+    Ok(match refusal {
         IndexReadRefusal::Binding(_) => LegRefusal::Unbound,
         IndexReadRefusal::AliasOver { .. } => LegRefusal::LimitReached,
         IndexReadRefusal::Window(window) => match crate::exec::index_refusal(window) {
@@ -239,11 +326,10 @@ fn refused(refusal: IndexReadRefusal, bytes: &mut Vec<u8>) -> Answer {
             // A read's window is a rebuild's: neither class answers one.
             Refusal::ResourceRefused(_) | Refusal::IdentityExhausted(_) => {
                 debug_assert!(false, "a read's window refuses busy or at a limit");
-                return dropped(bytes, ERR_LEG_INTERNAL);
+                return Err(ERR_LEG_INTERNAL);
             }
         },
-    };
-    whole(bytes, LegEnd::Refused(refusal))
+    })
 }
 
 pub(super) const ERR_LEG_INTERNAL: &str = "ERR internal: query leg";

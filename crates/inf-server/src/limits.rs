@@ -349,6 +349,34 @@ pub const QL_PAGE_FRAME_BYTES_MAX: usize = 4
 #[cfg(feature = "query")]
 const _: () = assert!(QL_PAGE_FRAME_BYTES_MAX == 1_788, "`*2`, a 1,768-character bulk, `*2000`");
 
+/// Bytes of a count leg's reply (ADR-0024 A2.2): its end, its position's
+/// tag, the position at its longest, then `matched` and `examined`, each a
+/// `u32`. Owner: the coordinator, which refuses a longer reply as no leg's.
+#[cfg(feature = "query")]
+pub const QL_COUNT_LEG_REPLY_BYTES_MAX: usize =
+    1 + 1 + (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 4 + 4;
+#[cfg(feature = "query")]
+const _: () = assert!(QL_COUNT_LEG_REPLY_BYTES_MAX == 1_293, "a position, two tags, two counts");
+
+/// Bytes of an `INF.QL` count page: `*2`, the cursor's bulk at its longest,
+/// then `*2` and two integers of a `u32`'s ten digits. A fixed shape, under
+/// one chunk. Owner: the page writer. Crossing: none; const-asserted.
+#[cfg(feature = "query")]
+pub const QL_COUNT_PAGE_BYTES_MAX: usize = 4
+    + (1 + decimal_digits(inf_query::limits::QL_CURSOR_TEXT_MAX as u64)
+        + 2
+        + inf_query::limits::QL_CURSOR_TEXT_MAX
+        + 2)
+    + 4
+    + 2 * (1 + decimal_digits(u32::MAX as u64) + 2);
+#[cfg(feature = "query")]
+const _: () = assert!(QL_COUNT_PAGE_BYTES_MAX == 1_811, "`*2`, the cursor, `*2`, two `u32`s");
+#[cfg(feature = "query")]
+const _: () = assert!(
+    QL_COUNT_PAGE_BYTES_MAX <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
+    "a count page is under one chunk"
+);
+
 /// Receivers of one chunk a connection's statement may hold (ADR-0142
 /// A1.3): its reply account's capacity term, one receiver a gate unit its
 /// connection task holds (ADR-0229 D8), or one a cell where there are more.

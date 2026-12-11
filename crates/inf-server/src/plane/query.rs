@@ -4,7 +4,9 @@
 //! decoded and its documents checked and measured where they enter, the
 //! legs merged in the total order T under the safe bound, and one page
 //! written: `[cursor or null, [key, document, …]]`, the same bytes in RESP2
-//! and RESP3 but for the null.
+//! and RESP3 but for the null. A `COUNT(*)` over an index range is a count
+//! page instead: legs one at a time from the cursor's cell on one quota of
+//! entries (ADR-0024 A2), its body `[count, scanned]`.
 //!
 //! The page is decided before its first byte: the merge runs to its close,
 //! refilling the leg that set the bound, and only then is the frame written,
@@ -27,11 +29,12 @@ use inf_doc::{
 };
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{
-    ItemBody, LegEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek, decode_page_reply,
+    CountEnd, ItemBody, LegEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek,
+    decode_count_reply, decode_page_reply,
 };
 use inf_query::access::{AccessStep, Projection};
-use inf_query::cursor::{self, CursorRefusal, CursorResume, CursorScope, Token};
-use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS};
+use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
+use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
 use inf_query::merge::{
     ItemHandle, LegItem, LegPage, Merge, OrderKey, PageClose, PageRoom, Shipped, Step, seek_for,
 };
@@ -43,7 +46,10 @@ use inf_wire::{Domain, Refusal};
 use self::query_leg::{ERR_LEG_INTERNAL, run_here};
 use super::ns_ddl::{SendRefused, send_query_leg};
 use super::*;
-use crate::limits::{QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS, QL_REFILL_ROUNDS_MAX, decimal_digits};
+use crate::limits::{
+    QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS,
+    QL_REFILL_ROUNDS_MAX, decimal_digits,
+};
 
 // A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
 #[path = "query_leg.rs"]
@@ -53,8 +59,6 @@ const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
 const ERR_STALE: &str = "ERR stale query, re-issue the statement";
 const ERR_PAGE_INTERNAL: &str = "ERR internal: query page";
-const NOT_SERVED_COUNT: &str =
-    "ERR 'inf.ql' COUNT(*) over an index range is not served by this build";
 const NOT_SERVED_POINT: &str = "ERR 'inf.ql' a $key point is not served by this build";
 const NOT_SERVED_SCAN: &str = "ERR 'inf.ql' a .SCAN statement is not served by this build";
 const NOT_SERVED_STUB: &str =
@@ -73,7 +77,7 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     match answered {
         Ok(page) => {
             page.write(&mut w);
-            page.gather.recycle(shared);
+            page.recycle(shared);
         }
         Err(failure) => failure.write(shared, &mut w),
     }
@@ -105,6 +109,15 @@ impl PageCursor {
         let resume = CursorResume { key: &w.key, pk: &w.pk, limit_remaining, cell: None };
         cursor::encode(scope, &resume).map(PageCursor::Resume).map_err(|_| QlFailure::Stuck)
     }
+
+    /// The count drain's end: a leg's position on its own cell, the one
+    /// form a count cursor holds (variant 2), or the last cell's end.
+    fn of_count(end: Option<(CellId, OrderKey)>, scope: &CursorScope) -> Result<PageCursor, QlFailure> {
+        let Some((cell, at)) = end else { return Ok(PageCursor::Done) };
+        let resume =
+            CursorResume { key: &at.key, pk: &at.pk, limit_remaining: None, cell: Some(cell) };
+        cursor::encode(scope, &resume).map(PageCursor::Resume).map_err(|_| QlFailure::Stuck)
+    }
 }
 
 /// The statement's `LIMIT` left once `emitted` items are sent; `None`
@@ -121,19 +134,28 @@ fn limit_left(limit: Option<NonZeroU32>, emitted: u32) -> Result<Option<NonZeroU
     }
 }
 
-/// One page: its cursor and the items it emits in T, each an index of the
-/// gather's held items, checked when the merge emitted it.
+/// One page: its cursor and its body.
 struct Page {
     cursor: PageCursor,
-    gather: Gather,
-    emitted: Vec<usize>,
+    body: Body,
+}
+
+/// A page's body: the items it emits in T, each an index of the gather's
+/// held items, checked when the merge emitted it; or a count page's sums.
+enum Body {
+    Rows { gather: Gather, emitted: Vec<usize> },
+    /// `count`: the documents matched; `scanned`: the entries examined.
+    Count { count: u32, scanned: u32 },
 }
 
 impl Page {
-    /// The one page writer: `*2`, the cursor or the null, then the
-    /// body's pairs in T, each document serialized here from its stored
-    /// bytes. The frame is at most `QL_PAGE_FRAME_BYTES_MAX`.
+    /// The one page writer: `*2`, the cursor or the null, then the body:
+    /// its pairs in T, each document serialized here from its stored
+    /// bytes, or a count page's two integers. The frame is at most
+    /// `QL_PAGE_FRAME_BYTES_MAX`, a count page at most
+    /// `QL_COUNT_PAGE_BYTES_MAX`.
     fn write(&self, w: &mut RespWriter<'_>) {
+        let begin = w.buffered_bytes();
         w.array_header(2);
         let token = match &self.cursor {
             // The plant: the last page's cursor written as `SCAN`'s `"0"`.
@@ -150,10 +172,38 @@ impl Page {
                 token.as_bytes().len()
             }
         };
-        w.array_header(2 * self.emitted.len());
-        debug_assert!(frame_len(token, self.emitted.len()) <= QL_PAGE_FRAME_BYTES_MAX, "a frame");
-        for &at in &self.emitted {
-            self.gather.write_pair(at, w);
+        match &self.body {
+            Body::Rows { gather, emitted } => {
+                w.array_header(2 * emitted.len());
+                debug_assert!(frame_len(token, emitted.len()) <= QL_PAGE_FRAME_BYTES_MAX, "a frame");
+                for &at in emitted {
+                    gather.write_pair(at, w);
+                }
+            }
+            Body::Count { count, scanned } => {
+                w.array_header(2);
+                // The plant: the two integers swapped.
+                let (first, second) = if cfg!(inf_canary_ql_count_swapped) {
+                    (scanned, count)
+                } else {
+                    (count, scanned)
+                };
+                w.int(i64::from(*first));
+                w.int(i64::from(*second));
+                let written = w.buffered_bytes() - begin;
+                debug_assert!(written <= QL_COUNT_PAGE_BYTES_MAX, "a count page's fixed shape");
+            }
+        }
+    }
+
+    /// The page is written: a rows page's receivers go back to the pool.
+    fn recycle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        self,
+        shared: &Shared<O, F>,
+    ) {
+        match self.body {
+            Body::Rows { gather, .. } => gather.recycle(shared),
+            Body::Count { .. } => {}
         }
     }
 }
@@ -307,14 +357,12 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     let compiled = compile(text, &Catalog(&shared.store.borrow())).map_err(QlFailure::Statement)?;
     let access = &compiled.access;
-    match (&access.step, access.projection) {
-        (AccessStep::IndexRange { .. }, Projection::Documents) => {}
-        (AccessStep::IndexRange { .. }, Projection::Count) => {
-            return Err(QlFailure::NotServed(NOT_SERVED_COUNT));
-        }
+    let count = match (&access.step, access.projection) {
+        (AccessStep::IndexRange { .. }, Projection::Documents) => false,
+        (AccessStep::IndexRange { .. }, Projection::Count) => true,
         (AccessStep::PkGet { .. }, _) => return Err(QlFailure::NotServed(NOT_SERVED_POINT)),
         (AccessStep::Scan, _) => return Err(QlFailure::NotServed(NOT_SERVED_SCAN)),
-    }
+    };
     let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
     let scope = CursorScope::of_statement(text, access, cells).ok_or(QlFailure::Stuck)?;
     let resumed = match token {
@@ -323,6 +371,13 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         None => None,
     };
+    if count {
+        let program = compiled.program.as_bytes();
+        let drained = drain(shared, units, proto, program, resumed.as_ref()).await?;
+        let cursor = PageCursor::of_count(drained.end, &scope)?;
+        let body = Body::Count { count: drained.count, scanned: drained.scanned };
+        return Ok(Page { cursor, body });
+    }
     let limit = resumed.as_ref().map_or(scope.limit, |c| c.resume().limit_remaining);
     let w = resumed.as_ref().map(|c| c.resume()).map(|r| Derive::of(shared).order_key(r.key, r.pk));
     let ask = Ask {
@@ -338,7 +393,126 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let mut merge = Merge::new(legs, room, rounds);
     let (close, emitted) = gather.merge(shared, units, proto, &ask, &mut merge).await?;
     let cursor = PageCursor::of_merge(close, &scope, limit, merge.emitted())?;
-    Ok(Page { cursor, gather, emitted })
+    Ok(Page { cursor, body: Body::Rows { gather, emitted } })
+}
+
+/// A count page's drain: its sums and where it ends, a leg's position on its
+/// own cell, or `None` at the last cell's end.
+struct Drained {
+    count: u32,
+    scanned: u32,
+    end: Option<(CellId, OrderKey)>,
+}
+
+/// A count leg's answer at the coordinator, its position placed on its cell.
+struct Counted {
+    end: CountEnd,
+    position: Option<OrderKey>,
+    matched: u32,
+    examined: u32,
+}
+
+/// A count page (ADR-0024 A2; ADR-0141 D3): legs one at a time from the
+/// cursor's cell, the first resumed `After` its position and the rest from
+/// their range's lower edge, each sent what the page has left of one
+/// `QL_SCAN_QUOTA`. A leg that ends `Budget` ends the page at its position;
+/// one that ends `Exhausted` goes on to the next cell on the quota left, or
+/// ends the page at its position with none left, or the drain at the last
+/// cell. Each leg reads its own cell's state: a refusal refuses the page.
+async fn drain<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    program: &[u8],
+    resumed: Option<&Cursor>,
+) -> Result<Drained, QlFailure> {
+    let (mut cell, mut resume) = match resumed.map(Cursor::resume) {
+        Some(r) => (r.cell.ok_or(QlFailure::Stuck)?, Some((r.key, r.pk))),
+        None => (CellId(0), None),
+    };
+    let mut left = QL_SCAN_QUOTA.get();
+    let (mut count, mut scanned) = (0u32, 0u32);
+    // Bounded: each pass moves to a later cell or returns, so at most cells.
+    loop {
+        let bound = NonZeroU32::new(left).ok_or(QlFailure::Stuck)?;
+        let resume_at = resume.take().map(|(key, pk)| LegPosition { key, pk });
+        let leg = QueryLeg::Count { program, resume: resume_at, bound };
+        let counted = count_leg(shared, units, proto, cell, leg, bound).await?;
+        count = count.checked_add(counted.matched).ok_or(QlFailure::LegInternal)?;
+        scanned = scanned.checked_add(counted.examined).ok_or(QlFailure::LegInternal)?;
+        // The reader held `examined` to the bound sent.
+        left = left.checked_sub(counted.examined).ok_or(QlFailure::LegInternal)?;
+        let last = cell.0.checked_add(1) == Some(shared.cells);
+        let at_end = match (counted.end, left, last) {
+            (CountEnd::Refused(refusal), _, _) => return Err(QlFailure::Refused(refusal)),
+            (CountEnd::Budget, _, _) | (CountEnd::Exhausted, 0, false) => {
+                // A leg that examined an entry names its position.
+                let at = counted.position.ok_or(QlFailure::LegInternal)?;
+                Some((cell, at))
+            }
+            (CountEnd::Exhausted, _, true) => None,
+            (CountEnd::Exhausted, _, false) => {
+                cell = CellId(cell.0 + 1);
+                continue;
+            }
+        };
+        return Ok(Drained { count, scanned, end: at_end });
+    }
+}
+
+/// One count leg on `cell`, run here or sent and awaited, its reply read
+/// under the bound it was sent (ADR-0024 A2.2).
+async fn count_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    cell: CellId,
+    leg: QueryLeg<'_>,
+    bound: NonZeroU32,
+) -> Result<Counted, QlFailure> {
+    let derive = Derive::of(shared);
+    if cell == shared.cell {
+        let read = |answer: Result<&[u8], &'static str>| match answer {
+            Ok(bytes) => counted(&derive, cell, bytes, bound),
+            Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
+        };
+        return run_here(shared, leg, read).unwrap_or(Err(QlFailure::LegInternal));
+    }
+    let outcome = match send_query_leg(shared, units, cell, leg).await {
+        Ok(waiter) => waiter.await,
+        Err(refused) => return Err(QlFailure::Send(refused.into_reply(shared, proto))),
+    };
+    match outcome {
+        OwnedOutcome::Reply(reply) if reply.is_error() => Err(QlFailure::Leg(LegLine::Peer(reply))),
+        OwnedOutcome::Reply(reply) => {
+            let bytes = reply.into_bytes();
+            let read = counted(&derive, cell, &bytes, bound);
+            shared.recycle_reply_buf(bytes);
+            read
+        }
+        OwnedOutcome::Ok
+        | OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)
+        | OwnedOutcome::Stream { .. } => Err(QlFailure::LegInternal),
+    }
+}
+
+/// A count leg's reply where it enters: at most its longest, decoded under
+/// its bound, its position placed in T and held to the leg's cell.
+fn counted(
+    derive: &Derive,
+    cell: CellId,
+    bytes: &[u8],
+    bound: NonZeroU32,
+) -> Result<Counted, QlFailure> {
+    if bytes.len() > QL_COUNT_LEG_REPLY_BYTES_MAX {
+        return Err(QlFailure::LegInternal);
+    }
+    let reply = decode_count_reply(bytes, bound).map_err(|_| QlFailure::LegInternal)?;
+    let position = reply.position.map(|at| derive.at(cell, at)).transpose()?;
+    Ok(Counted { end: reply.end, position, matched: reply.matched, examined: reply.examined })
 }
 
 /// What every leg of a page is asked: the program, its chunk of items and
