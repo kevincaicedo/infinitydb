@@ -754,9 +754,12 @@ impl Keyspace {
     /// entry with no member takes the lost path for this index on this cell
     /// (closed, its rebuild asked for) and refuses by the window's state; an
     /// alias walk past a limit counts, may log, and refuses with nothing
-    /// closed. `Ok(None)`: this cell holds no store of `ns` or no copy of the
-    /// index, so no entry: the leg's range is empty here. `now_ms` is the
-    /// caller's injected clock, for the log line's interval.
+    /// closed. An expired record the read met is reaped by the store's
+    /// expiry path, whatever the closure answered. `Ok(None)`: this cell
+    /// holds no store of `ns` or no copy of the index, so no entry: the
+    /// leg's range is empty here. `now` is the caller's injected clock, the
+    /// read's one: a member is expired by it, and the log line's interval
+    /// is measured on it.
     ///
     /// # Errors
     /// [`IndexReadRefusal`], each a refusal of the statement.
@@ -765,7 +768,7 @@ impl Keyspace {
         &mut self,
         ns: NsId,
         binding: crate::IndexBinding,
-        now_ms: u64,
+        now: Nanos,
         read: impl FnOnce(&mut crate::IndexView<'_>) -> R,
     ) -> Result<Option<R>, crate::IndexReadRefusal> {
         use crate::IndexReadRefusal as Refused;
@@ -773,7 +776,7 @@ impl Keyspace {
         self.indexes
             .validate_binding(ns, binding.id, binding.generation)
             .map_err(Refused::Binding)?;
-        let (out, finding) = {
+        let (out, (finding, reaps)) = {
             let Some(store) = self.existing_store(ns) else { return Ok(None) };
             let parts = match store.idx.read_gate(binding.id) {
                 None => return Ok(None),
@@ -785,12 +788,17 @@ impl Keyspace {
                 &store.arena,
                 &store.index,
                 &store.docs,
-                store.cfg.hasher,
-                store.cfg.doc_max_path_matches,
+                (store.cfg.hasher, store.cfg.doc_max_path_matches),
+                now,
             );
             let out = read(&mut view);
-            (out, view.finding())
+            (out, view.into_found())
         };
+        if !reaps.is_empty()
+            && let Some(mut store) = self.existing_store_mut(ns)
+        {
+            store.reap_expired_listed(reaps, now);
+        }
         match finding {
             None => Ok(Some(out)),
             Some(Finding::Stale) => Err(self.idx_read_stale(ns, binding.id)),
@@ -800,7 +808,7 @@ impl Keyspace {
             }
             Some(Finding::Over(limit)) => {
                 let log = self.existing_store_mut(ns).is_some_and(|mut store| {
-                    store.idx_mut().read_found_over(binding.id, limit, now_ms)
+                    store.idx_mut().read_found_over(binding.id, limit, now.0 / 1_000_000)
                 });
                 Err(Refused::AliasOver { limit, log })
             }

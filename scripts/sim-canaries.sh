@@ -1886,6 +1886,9 @@ ordered_rows=(
   "inf_canary_idx_hint_patched crate-test inf-server lib cell_0_goes_quiet_after_a_rank_shift cell 0 still sends on a quiet node"
   # A payload whose book names a namespace its section lacks is swapped: no boot decodes it (D11.4).
   "inf_canary_idx_payload_ns_unchecked crate-test inf-server lib a_payload_names_only_namespaces_it_holds writer.ns_live"
+  # An expired record an index read meets is reaped after the read (ADR-0215 D5's gate);
+  # planted, none is listed, so the record stays until the wheel reaches it.
+  "inf_canary_idx_read_reaps_none crate-test inf-query test:leg an_expired_record_a_leg_meets_is_reaped_after_the_read the expired record met was reaped"
   # A readiness delta declares the pair it names, or acts past the generation it names (D20).
   "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
   "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"

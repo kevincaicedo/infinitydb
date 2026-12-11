@@ -45,7 +45,7 @@ fn rig_with(docs: &[(&[u8], i64)]) -> Rig {
     for (key, v) in docs {
         // The entry's ref is the cell's keyed hash of its key, as the view
         // derives a position's.
-        let entry_ref = ks.with_index(NsId(0), binding, 0, |view| view.entry_ref_of(key));
+        let entry_ref = ks.with_index(NsId(0), binding, Nanos(0), |view| view.entry_ref_of(key));
         let entry_ref = entry_ref.expect("serving").expect("the copy exists");
         ks.idx_tree_insert(NsId(0), ID, &enc(*v), entry_ref).expect("attached").expect("put");
     }
@@ -229,7 +229,7 @@ fn wide_rig() -> (Rig, Vec<u8>) {
     ks.idx_set_converged(NsId(0), WIDE);
     let binding = IndexBinding { id: WIDE, generation: 1 };
     for (pk, key) in &docs {
-        let entry_ref = ks.with_index(NsId(0), binding, 0, |view| view.entry_ref_of(pk));
+        let entry_ref = ks.with_index(NsId(0), binding, Nanos(0), |view| view.entry_ref_of(pk));
         let entry_ref = entry_ref.expect("serving").expect("the copy exists");
         ks.idx_tree_insert(NsId(0), WIDE, key, entry_ref).expect("attached").expect("put");
     }

@@ -201,13 +201,13 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         resume: resume.map(|r| LegResume { seek: seek_of(r.seek), key: r.key, pk: r.pk }),
         items,
         limit_remaining: limit,
-        now_ms: shared.now.get().0 / 1_000_000,
     };
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
-    let read = shared.store.borrow_mut().with_index(access.ns, binding, request.now_ms, |view| {
+    let now = shared.now.get();
+    let read = shared.store.borrow_mut().with_index(access.ns, binding, now, |view| {
         let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, QL_LEG_BYTES_MAX);
         run_leg(view, &request, &mut meter, FrameSink { writer, freeze })
     });
@@ -257,15 +257,16 @@ fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         residual: residual.as_ref(),
         resume: resume.map(|at| (at.key, at.pk)),
         bound,
-        now_ms: shared.now.get().0 / 1_000_000,
     };
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
     let bytes = &mut frame.bytes;
     bytes.clear();
-    let read = shared.store.borrow_mut().with_index(access.ns, binding, request.now_ms, |view| {
-        run_count_leg(view, &request, &mut meter)
-    });
+    let now = shared.now.get();
+    let read = shared
+        .store
+        .borrow_mut()
+        .with_index(access.ns, binding, now, |view| run_count_leg(view, &request, &mut meter));
     let none = CountReply { end: CountEnd::Exhausted, position: None, matched: 0, examined: 0 };
     let reply = match read {
         // No store of the namespace or no copy of the index here: no entry.

@@ -30,6 +30,11 @@ pub const QL_SCAN_QUOTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(2_048 - 1);
 // needs one more to consume one: a quota of 1 would end every such page
 // `Budget` with no position.
 const _: () = assert!(QL_SCAN_QUOTA.get() >= 2, "a resumed page reads its entry and one more");
+// A read lists, to reap after it, the expired records one leg's quota meets.
+const _: () = assert!(
+    QL_SCAN_QUOTA.get() as usize == inf_store::limits::IDX_READ_REAPS_MAX,
+    "a read's reap list is a leg's quota"
+);
 
 /// Bytes of an `INF.QL` cursor token before base64 (ADR-0142 D4, D7, A2.3)
 /// at its longest, a count drain's: the 24-byte header, `index_id` 4,

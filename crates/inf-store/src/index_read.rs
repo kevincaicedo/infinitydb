@@ -7,12 +7,15 @@
 //! nowhere else. Its closure holds a shared borrow of the store, so what a
 //! read finds (an entry with no member, an alias walk past a limit) is
 //! written down by the view and applied by the gate after the closure
-//! returns: the finding closes the index whatever the closure answers.
+//! returns: the finding closes the index whatever the closure answers. An
+//! expired record the read meets is listed the same way, and the gate reaps
+//! it by the store's expiry path after the closure returns.
 
 use inf_alloc::{Arena, ArenaAddr};
 use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
 use inf_doc::{MatchValue, PathProgram};
 use inf_foundation::KeyHasher;
+use inf_foundation::time::Nanos;
 
 use crate::doc::{DocStore, doc_root_at};
 use crate::index::Index;
@@ -21,8 +24,9 @@ use crate::index_key::{IndexKeyBuf, IndexKeyType};
 use crate::index_maint::IdxMaintRefusal;
 use crate::index_maint::match_key;
 use crate::index_registry::{IndexBindError, IndexTree};
-use crate::limits::IDX_ALIAS_GROUP_MAX;
+use crate::limits::{IDX_ALIAS_GROUP_MAX, IDX_READ_REAPS_MAX};
 use crate::ordered::PkRef;
+use crate::record::RecordView;
 use crate::store::record_at;
 
 /// The pair a statement compiled against (ADR-0142 D4's binding): a read
@@ -64,9 +68,10 @@ pub(crate) enum Finding {
 pub struct IndexMember<'a> {
     key: &'a [u8],
     root: MatchValue<'a>,
-    expire_at_ms: Option<u64>,
-    /// The record, for [`IndexView::write_stored`].
-    addr: ArenaAddr,
+    /// The record's bytes, for [`IndexView::write_stored`].
+    record: RecordView<'a>,
+    /// Whether the record is expired at the read's clock.
+    expired: bool,
 }
 
 impl<'a> IndexMember<'a> {
@@ -82,11 +87,13 @@ impl<'a> IndexMember<'a> {
         self.root
     }
 
-    /// The record's deadline in clock ms; a reader filters an expired one
-    /// as absent (TTL truth beats index staleness).
+    /// Whether the record is expired at the read's clock, the one the gate
+    /// was called with, by the store's one predicate (the deadline's
+    /// millisecond still serves it): a reader passes an expired record as
+    /// absent (TTL truth beats index staleness), and the gate reaps it.
     #[must_use]
-    pub fn expire_at_ms(&self) -> Option<u64> {
-        self.expire_at_ms
+    pub fn is_expired(&self) -> bool {
+        self.expired
     }
 }
 
@@ -145,7 +152,12 @@ pub struct IndexView<'a> {
     docs: &'a DocStore,
     hasher: KeyHasher,
     max_matches: u32,
+    /// The read's clock: a member is expired by it.
+    now: Nanos,
     finding: Option<Finding>,
+    /// Expired records met, at most `IDX_READ_REAPS_MAX`, for the gate to
+    /// reap after the call; allocated at the first one.
+    reaps: Vec<ArenaAddr>,
 }
 
 impl<'a> IndexView<'a> {
@@ -155,8 +167,8 @@ impl<'a> IndexView<'a> {
         arena: &'a Arena,
         index: &'a Index,
         docs: &'a DocStore,
-        hasher: KeyHasher,
-        max_matches: u32,
+        (hasher, max_matches): (KeyHasher, u32),
+        now: Nanos,
     ) -> IndexView<'a> {
         IndexView {
             tree,
@@ -167,7 +179,9 @@ impl<'a> IndexView<'a> {
             docs,
             hasher,
             max_matches,
+            now,
             finding: None,
+            reaps: Vec::new(),
         }
     }
 
@@ -194,7 +208,7 @@ impl<'a> IndexView<'a> {
     /// uninterned, a tree's as frozen, read without building either.
     #[must_use]
     pub fn stored_len(&self, member: &IndexMember<'a>) -> u32 {
-        self.docs.canonical_len(record_at(self.arena, member.addr))
+        self.docs.canonical_len(member.record)
     }
 
     /// Appends `member`'s canonical plain bytes, as `JSON.GET` reads them,
@@ -212,12 +226,13 @@ impl<'a> IndexView<'a> {
         out: &mut Vec<u8>,
         scratch: &mut inf_doc::FreezeScratch,
     ) -> Result<(), crate::OpError> {
-        self.docs.write_frozen(record_at(self.arena, member.addr), out, scratch)
+        self.docs.write_frozen(member.record, out, scratch)
     }
 
-    /// The finding the gate applies, if this read made one.
-    pub(crate) fn finding(&self) -> Option<Finding> {
-        self.finding
+    /// What the gate applies after the call: the finding, if this read made
+    /// one, and the expired records it listed.
+    pub(crate) fn into_found(self) -> (Option<Finding>, Vec<ArenaAddr>) {
+        (self.finding, self.reaps)
     }
 
     /// Who the entry `(key, entry_ref)` denotes. One member is taken to
@@ -284,10 +299,18 @@ impl<'a> IndexView<'a> {
 
     /// The record at `addr` as a member: `None` when it is no document,
     /// which holds no index key.
-    fn member(&self, addr: ArenaAddr) -> Option<IndexMember<'a>> {
+    /// An expired one is listed for the gate to reap, the first
+    /// `IDX_READ_REAPS_MAX` of them; the wheel reaps the rest.
+    fn member(&mut self, addr: ArenaAddr) -> Option<IndexMember<'a>> {
         let record = record_at(self.arena, addr);
         let root = doc_root_at(self.arena, self.docs, addr, record.encoded_len())?;
-        Some(IndexMember { key: record.key(), root, expire_at_ms: record.expire_at_ms(), addr })
+        let expired = record.is_expired(self.now);
+        // The plant: no expired record is listed, so none is reaped.
+        if expired && self.reaps.len() < IDX_READ_REAPS_MAX && !cfg!(inf_canary_idx_read_reaps_none)
+        {
+            self.reaps.push(addr);
+        }
+        Some(IndexMember { key: record.key(), root, record, expired })
     }
 
     /// Whether the document `root` holds `key` under the index's program,

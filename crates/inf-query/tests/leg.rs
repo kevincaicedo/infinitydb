@@ -100,7 +100,6 @@ fn request<'r>(lo: &'r RangeEdge, hi: &'r RangeEdge) -> LegRequest<'r> {
         resume: None,
         items: core::num::NonZeroU32::new(100).expect("a hundred"),
         limit_remaining: None,
-        now_ms: T0.0 / 1_000_000,
     }
 }
 
@@ -200,11 +199,21 @@ fn leg(ks: &mut Keyspace, request: &LegRequest<'_>) -> Result<LegPage, LegError>
     leg_in(ks, request, ROOM)
 }
 
-/// The leg into a sink whose allowance is `room`.
+/// The leg into a sink whose allowance is `room`, its clock `T0`.
 fn leg_in(ks: &mut Keyspace, request: &LegRequest<'_>, room: usize) -> Result<LegPage, LegError> {
+    leg_at(ks, request, room, T0)
+}
+
+/// The leg into a sink whose allowance is `room`, its read's clock `now`.
+fn leg_at(
+    ks: &mut Keyspace,
+    request: &LegRequest<'_>,
+    room: usize,
+    now: Nanos,
+) -> Result<LegPage, LegError> {
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
-    let read = ks.with_index(NS, BINDING, request.now_ms, |view| {
+    let read = ks.with_index(NS, BINDING, now, |view| {
         run_leg(view, request, &mut meter, Collect::with_room(room))
     });
     let sink = read.expect("the binding holds").expect("the store and its copy exist")?;
@@ -245,7 +254,7 @@ fn a_leg_writes_its_matches_once_into_one_frame() {
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
     let request = request(&lo, &hi);
-    let read = ks.with_index(NS, BINDING, request.now_ms, |view| {
+    let read = ks.with_index(NS, BINDING, T0, |view| {
         run_leg(view, &request, &mut meter, Collect::with_room(ROOM))
     });
     let sink = read.expect("serves").expect("exists").expect("a page");
@@ -311,19 +320,47 @@ fn a_first_match_no_stub_fits_is_unfit() {
 }
 
 /// TTL truth beats index staleness: an expired record under its entry is
-/// passed as rejected. Planted (`leg_serves_expired`), it is served.
+/// passed as rejected, by the store's one predicate at the read's clock:
+/// the deadline's millisecond still serves it, the next does not. Planted
+/// (`leg_serves_expired`), it is served.
 #[test]
 fn an_expired_record_is_passed_not_served() {
+    let deadline_ms = T0.0 / 1_000_000 + 1_000;
+    let deadline = Some(Nanos(deadline_ms * 1_000_000));
+    let docs: [(&[u8], i64, Option<Nanos>); 2] = [(b"a", 1, deadline), (b"b", 2, None)];
+    let mut ks = fixture(&docs);
+    let all = RangeEdge::Unbounded;
+    let both = vec![b"a".to_vec(), b"b".to_vec()];
+    let live = leg(&mut ks, &request(&all, &all)).expect("a page");
+    assert_eq!(pks(&live), both, "before its deadline it serves");
+    let last_ns = Nanos(deadline_ms * 1_000_000 + 999_999);
+    let at = leg_at(&mut ks, &request(&all, &all), ROOM, last_ns).expect("a page");
+    assert_eq!(pks(&at), both, "the deadline's millisecond still serves it");
+    let next_ms = Nanos((deadline_ms + 1) * 1_000_000);
+    let page = leg_at(&mut ks, &request(&all, &all), ROOM, next_ms).expect("a page");
+    assert_eq!(pks(&page), vec![b"b".to_vec()], "the next millisecond it is absent");
+}
+
+/// An expired record a leg meets under its stale entry is listed by the
+/// read and reaped by the store's expiry path once the gate returns, its
+/// entry with it; a live one is kept. Planted (`idx_read_reaps_none`),
+/// nothing is listed, so the record and its entry stay until the wheel.
+#[test]
+fn an_expired_record_a_leg_meets_is_reaped_after_the_read() {
     let deadline = Some(Nanos(T0.0 + 1_000_000_000));
     let docs: [(&[u8], i64, Option<Nanos>); 2] = [(b"a", 1, deadline), (b"b", 2, None)];
     let mut ks = fixture(&docs);
     let all = RangeEdge::Unbounded;
-    let mut later = request(&all, &all);
-    later.now_ms = T0.0 / 1_000_000 + 1_001;
-    let page = leg(&mut ks, &later).expect("a page");
-    assert_eq!(pks(&page), vec![b"b".to_vec()], "the expired record is absent");
-    let live = leg(&mut ks, &request(&all, &all)).expect("a page");
-    assert_eq!(pks(&live), vec![b"a".to_vec(), b"b".to_vec()], "before its deadline it serves");
+    let records = |ks: &Keyspace| ks.db(0).expect("db 0").len();
+    assert_eq!(records(&ks), 2);
+    let later = Nanos(T0.0 + 2_000_000_000);
+    let page = leg_at(&mut ks, &request(&all, &all), ROOM, later).expect("a page");
+    assert_eq!(pks(&page), vec![b"b".to_vec()]);
+    assert_eq!(records(&ks), 1, "the expired record met was reaped");
+    assert_eq!(ks.db(0).expect("db 0").stats().expired_lazy, 1, "by the expiry path");
+    let again = leg_at(&mut ks, &request(&all, &all), ROOM, later).expect("a page");
+    assert_eq!(pks(&again), vec![b"b".to_vec()], "its entry went with it");
+    assert_eq!(records(&ks), 1, "the live record is kept");
 }
 
 /// Inside an alias group resume goes by the full primary key (ADR-0141 D2):
@@ -358,14 +395,14 @@ fn group_key(group: u8, member: u8) -> Vec<u8> {
     out
 }
 
-/// The count leg over `ks` from `resume`, at `bound`, its clock `now_ms`.
-fn count(ks: &mut Keyspace, resume: Option<(&[u8], &[u8])>, bound: u32, now_ms: u64) -> CountLeg {
+/// The count leg over `ks` from `resume`, at `bound`, its read's clock `now`.
+fn count(ks: &mut Keyspace, resume: Option<(&[u8], &[u8])>, bound: u32, now: Nanos) -> CountLeg {
     let all = RangeEdge::Unbounded;
     let bound = core::num::NonZeroU32::new(bound).expect("a leg may examine an entry");
-    let request = CountRequest { lo: &all, hi: &all, residual: None, resume, bound, now_ms };
+    let request = CountRequest { lo: &all, hi: &all, residual: None, resume, bound };
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
-    let read = ks.with_index(NS, BINDING, now_ms, |view| run_count_leg(view, &request, &mut meter));
+    let read = ks.with_index(NS, BINDING, now, |view| run_count_leg(view, &request, &mut meter));
     read.expect("the binding holds").expect("the store and its copy exist").expect("a count")
 }
 
@@ -383,18 +420,18 @@ fn a_count_leg_counts_members_and_resumes_after_its_entry() {
     let docs: [(&[u8], i64, Option<Nanos>); 4] =
         [(&a1, 5, deadline), (&a2, 5, None), (&b1, 6, None), (&b2, 6, None)];
     let mut ks = fixture(&docs);
-    let now_ms = T0.0 / 1_000_000 + 2_000;
-    let whole = count(&mut ks, None, 2_048, now_ms);
+    let later = Nanos(T0.0 + 2_000_000_000);
+    let whole = count(&mut ks, None, 2_048, later);
     assert_eq!((whole.end, whole.matched, whole.examined), (CountLegEnd::Exhausted, 3, 2));
-    let spent = count(&mut ks, None, 2, now_ms);
+    let spent = count(&mut ks, None, 2, later);
     assert_eq!((spent.end, spent.matched, spent.examined), (CountLegEnd::Exhausted, 3, 2));
     assert_eq!(spent.position(), Some((enc(6).as_slice(), b2.as_slice())), "the last member");
-    let first = count(&mut ks, None, 1, now_ms);
+    let first = count(&mut ks, None, 1, later);
     assert_eq!((first.end, first.matched, first.examined), (CountLegEnd::Budget, 1, 1));
     let (key, pk) = first.position().expect("a spent leg names its position");
     assert_eq!((key, pk), (enc(5).as_slice(), a2.as_slice()), "the first entry's last member");
     let (key, pk) = (key.to_vec(), pk.to_vec());
-    let next = count(&mut ks, Some((&key, &pk)), 2_048, now_ms);
+    let next = count(&mut ks, Some((&key, &pk)), 2_048, later);
     assert_eq!((next.end, next.matched, next.examined), (CountLegEnd::Exhausted, 2, 1));
     assert_eq!(first.matched + next.matched, 3, "the pages sum to the whole drain's matched");
 }
@@ -404,7 +441,7 @@ fn a_count_leg_counts_members_and_resumes_after_its_entry() {
 fn an_empty_count_leg_names_no_position() {
     let docs: [(&[u8], i64, Option<Nanos>); 0] = [];
     let mut ks = fixture(&docs);
-    let empty = count(&mut ks, None, 1, T0.0 / 1_000_000);
+    let empty = count(&mut ks, None, 1, T0);
     assert_eq!((empty.end, empty.matched, empty.examined), (CountLegEnd::Exhausted, 0, 0));
     assert_eq!(empty.position(), None);
 }

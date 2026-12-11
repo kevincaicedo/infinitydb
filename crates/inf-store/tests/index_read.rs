@@ -99,7 +99,7 @@ fn entry(ks: &mut Keyspace, v: i64, pk: &[u8]) {
 fn read_all(ks: &mut Keyspace, now_ms: u64) -> Result<Vec<Vec<Vec<u8>>>, IndexReadRefusal> {
     #[allow(clippy::disallowed_methods, reason = "test: one meter a read, as a command's")]
     let mut meter = inf_doc::path::EntryMeter::with_limit(1 << 22);
-    let read = ks.with_index(NS, BINDING, now_ms, |view| {
+    let read = ks.with_index(NS, BINDING, Nanos(now_ms * 1_000_000), |view| {
         let mut out = Vec::new();
         let mut cursor = OrderedCursor::from_start();
         while let Some((key, entry_ref)) = view.tree().cursor_next(&mut cursor) {
@@ -161,7 +161,7 @@ fn an_entry_with_no_member_refuses_and_closes_the_index() {
     assert_eq!(counters.stale_reads, 1);
     assert_eq!(ks.idx_rebuild_request(NS, ID), Some(inf_store::RebuildRequest::Asked));
     let mut ran = false;
-    let again = ks.with_index(NS, BINDING, 0, |_| ran = true);
+    let again = ks.with_index(NS, BINDING, Nanos(0), |_| ran = true);
     assert_eq!(again, Err(IndexReadRefusal::Window(IdxMaintRefusal::RebuildWindowWalking)));
     assert!(!ran, "a closed index is refused before its tree is read");
 }
@@ -172,7 +172,7 @@ fn an_entry_with_no_member_refuses_and_closes_the_index() {
 fn a_copy_that_does_not_serve_is_refused_before_its_tree_is_read() {
     let mut ks = declared(&[]);
     let mut ran = false;
-    let read = ks.with_index(NS, BINDING, 0, |_| ran = true);
+    let read = ks.with_index(NS, BINDING, Nanos(0), |_| ran = true);
     let busy = Err(IndexReadRefusal::Window(IdxMaintRefusal::RebuildWindowWalking));
     assert_eq!(read, busy, "a walking copy refuses");
     assert!(!ran, "the closure never ran");
@@ -182,7 +182,7 @@ fn a_copy_that_does_not_serve_is_refused_before_its_tree_is_read() {
 fn a_stale_binding_is_refused_before_the_cell_is_read() {
     let mut ks = fixture(&[]);
     let stale = IndexBinding { id: ID, generation: GENERATION + 1 };
-    let read = ks.with_index(NS, stale, 0, |_| ());
+    let read = ks.with_index(NS, stale, Nanos(0), |_| ());
     let bound = IndexBindError::StaleGeneration { bound: GENERATION + 1, current: GENERATION };
     assert_eq!(read, Err(IndexReadRefusal::Binding(bound)));
 }
@@ -206,7 +206,7 @@ fn an_alias_walk_past_a_limit_refuses_and_closes_nothing() {
     assert_eq!(ks.idx_counters_total().alias_walk_over, walk_over + 3);
     assert_eq!(counters.stale_reads, 0);
     assert_eq!(ks.idx_rebuild_request(NS, ID), Some(inf_store::RebuildRequest::None));
-    let open = ks.with_index(NS, BINDING, 0, |_| ());
+    let open = ks.with_index(NS, BINDING, Nanos(0), |_| ());
     assert_eq!(open, Ok(Some(())), "the index stays open");
 }
 
@@ -226,7 +226,7 @@ fn a_freeze_that_fails_into_a_frame_cuts_the_frame_back() {
         if armed {
             fault::arm(inf_store::fault::IDX_LEG_FREEZE_FAIL, FaultSpec::Nth(1));
         }
-        let read = ks.with_index(NS, BINDING, 0, |view| {
+        let read = ks.with_index(NS, BINDING, Nanos(0), |view| {
             let key = enc(1);
             let members = match view.resolve(&key, pk_ref(b"a"), &mut meter).expect("fuel") {
                 Resolved::Members(members) => members,

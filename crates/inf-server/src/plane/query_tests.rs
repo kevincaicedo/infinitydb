@@ -402,7 +402,7 @@ fn three_cells() -> Rig {
         ks.idx_set_converged(DOCS, BY_V);
         let binding = IndexBinding { id: BY_V, generation: 1 };
         for (key, v) in &docs {
-            let at = ks.with_index(DOCS, binding, 0, |view| view.entry_ref_of(key));
+            let at = ks.with_index(DOCS, binding, Nanos(0), |view| view.entry_ref_of(key));
             let at = at.expect("serving").expect("the copy exists");
             let mut enc = IndexKeyBuf::new();
             index_key_encode(IndexKeyType::I64, IndexScalar::I64(*v), &mut enc).expect("i64");

@@ -59,9 +59,6 @@ pub struct LegRequest<'r> {
     /// The statement's `LIMIT` left; `None`: no `LIMIT`. A spent `LIMIT`
     /// asks no leg, so it is nonzero by type.
     pub limit_remaining: Option<NonZeroU32>,
-    /// The leg's clock, in ms: a record whose deadline is before it is
-    /// absent (TTL truth beats index staleness).
-    pub now_ms: u64,
 }
 
 /// Where a leg writes its page: each match as the leg consumes it, then
@@ -181,7 +178,7 @@ pub fn run_leg<S: LegSink>(
             let resumed =
                 within.filter(|(entry_ref, at, _)| *entry_ref == peeked.entry_ref() && *at == key);
             let resumed_pk = resumed.map(|(_, _, pk)| pk);
-            match judge(&member, resumed_pk, request.residual, request.now_ms, meter)? {
+            match judge(&member, resumed_pk, request.residual, meter)? {
                 Record::Before => continue,
                 Record::Rejected => leg.pass(key, member.key()),
                 Record::Matched => {
@@ -209,7 +206,6 @@ pub struct CountRequest<'r> {
     pub resume: Option<(&'r [u8], &'r [u8])>,
     /// The entries the leg may examine: what its page has left of the quota.
     pub bound: NonZeroU32,
-    pub now_ms: u64,
 }
 
 /// Why a count leg ended: it has no `LIMIT`, so no `Limit`.
@@ -314,7 +310,7 @@ pub fn run_count_leg(
         let mut verdict = Verdict::Rejected;
         // No exit inside an entry: the member loop runs to the group's end.
         for member in members.iter() {
-            let matched = match judge(&member, None, request.residual, request.now_ms, meter)? {
+            let matched = match judge(&member, None, request.residual, meter)? {
                 // A count leg resumes `After` an entry, so no member is before.
                 Record::Before => continue,
                 Record::Rejected => false,
@@ -336,21 +332,19 @@ pub fn run_count_leg(
     }
 }
 
-/// A record's fate: before the resume position on its own entry, expired,
-/// refused by the residual, or a match.
+/// A record's fate: before the resume position on its own entry, expired
+/// (by the store's one predicate, at the read's clock), refused by the
+/// residual, or a match.
 fn judge(
     member: &IndexMember<'_>,
     resumed_pk: Option<&[u8]>,
     residual: Option<&PredicateVm>,
-    now_ms: u64,
     meter: &mut EntryMeter,
 ) -> Result<Record, LegError> {
     if resumed_pk.is_some_and(|pk| member.key() <= pk) {
         return Ok(Record::Before);
     }
-    // The store's rule: a record is expired once the clock is past its
-    // deadline's millisecond.
-    let expired = member.expire_at_ms().is_some_and(|at| now_ms > at);
+    let expired = member.is_expired();
     // The plant: an expired record is served under its stale entry.
     if expired && !cfg!(inf_canary_leg_serves_expired) {
         return Ok(Record::Rejected);
