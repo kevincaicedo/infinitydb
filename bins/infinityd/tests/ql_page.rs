@@ -694,7 +694,11 @@ fn ql_page_point() {
             let at = format!("cell {cell}, resp3 {resp3}");
             let (key, pair) = (&docs[cell].0, &pairs[cell]);
             let found = c.call(&["INF.QL", &point(key, "")]);
-            assert_eq!(found, page(None, resp3, &[pair.clone()]), "the point's pair, {at}");
+            assert_eq!(
+                found,
+                page(None, resp3, std::slice::from_ref(pair)),
+                "the point's pair, {at}"
+            );
             let rejected = c.call(&["INF.QL", &point(key, " AND price < 0")]);
             assert_eq!(rejected, none, "rejected, {at}");
             let absent = format!("nope:{cell}");
