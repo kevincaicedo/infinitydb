@@ -211,9 +211,10 @@ fn an_alias_walk_past_a_limit_refuses_and_closes_nothing() {
 }
 
 /// A tree-form record whose freeze into a leg's frame fails once its bytes
-/// are written is cut back to the frame's length before the call, and the
-/// store's error answered: the bytes before it stay, none of it does
-/// (fault point `idx_leg_freeze_fail`).
+/// are written is cut back, by the freeze's own error path, to the frame's
+/// length before the call, and the store's error answered: the bytes before
+/// it stay, none of it does (fault point `idx_leg_freeze_fail`). The point
+/// is the leg's alone: armed, a command's freeze of the record passes it.
 #[test]
 fn a_freeze_that_fails_into_a_frame_cuts_the_frame_back() {
     use inf_foundation::fault::{self, FaultSpec};
@@ -245,7 +246,13 @@ fn a_freeze_that_fails_into_a_frame_cuts_the_frame_back() {
     assert_eq!(written, Ok(()));
     assert!(frame.len() > b"earlier".len(), "the freeze wrote the record");
     let (failed, frame) = write(true);
-    assert!(failed.is_err(), "the freeze failed");
+    assert_eq!(failed, Err(inf_store::OpError::TooLarge), "the freeze failed past its bound");
     assert_eq!(frame, b"earlier", "the frame is cut back to its bytes before the call");
+    fault::arm(inf_store::fault::IDX_LEG_FREEZE_FAIL, FaultSpec::Always);
+    let frozen = ks.db_mut(0).json_freeze(b"a", T0);
+    let fired = fault::fired(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+    fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+    assert_eq!(fired, 0, "a command's freeze does not reach the leg's point");
+    assert!(matches!(frozen, Ok(Some(_))), "and freezes the record whole");
     receipt::verified("idx_leg_freeze_fail", "freeze-fail-cuts-frame-back");
 }

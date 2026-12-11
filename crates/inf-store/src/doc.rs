@@ -780,20 +780,23 @@ impl DocStore {
     /// of [`write_frozen`](Self::write_frozen), into a buffer of its own.
     pub(crate) fn frozen_bytes(&self, view: RecordView<'_>) -> Result<Vec<u8>, OpError> {
         let mut out = Vec::new();
-        self.write_frozen(view, &mut out, &mut FreezeScratch::default())?;
+        let scratch = &mut FreezeScratch::default();
+        self.write_frozen(view, &mut out, scratch, inf_doc::limits::DOC_BYTES_MAX)?;
         Ok(out)
     }
 
     /// [`frozen_bytes`](Self::frozen_bytes) appended at the end of `out`,
     /// exactly [`canonical_len`](Self::canonical_len) bytes: a tape copied
-    /// or uninterned, a tree frozen with `scratch`'s frames. The bytes
-    /// before them stay; on an error `out` is cut back to its length before
-    /// the call.
+    /// or uninterned, a tree frozen with `scratch`'s frames under
+    /// `freeze_body_bytes_max` body bytes (`DOC_BYTES_MAX`, but for the
+    /// index leg's fault point). The bytes before them stay; on an error
+    /// `out` is cut back to its length before the call.
     pub(crate) fn write_frozen(
         &self,
         view: RecordView<'_>,
         out: &mut Vec<u8>,
         scratch: &mut FreezeScratch,
+        freeze_body_bytes_max: usize,
     ) -> Result<(), OpError> {
         debug_assert_eq!(view.type_tag(), TypeTag::JsonDoc);
         let value = view.value();
@@ -806,15 +809,9 @@ impl DocStore {
             FORM_TREE => {
                 let (root, mem, _) = decode_tree_handle(value);
                 let doc = ArenaDoc::from_parts(root, mem);
-                let base = out.len();
-                doc.freeze_append(&self.arena, out, scratch).map_err(op_from_doc)?;
-                // A freeze that fails once its bytes are written, past its
-                // body bound: the error path's cut, as `freeze_append`'s own.
-                if inf_foundation::fault::fire(crate::fault::IDX_LEG_FREEZE_FAIL) {
-                    out.truncate(base);
-                    return Err(OpError::TooLarge);
-                }
-                return Ok(());
+                return doc
+                    .freeze_append(&self.arena, out, scratch, freeze_body_bytes_max)
+                    .map_err(op_from_doc);
             }
             form => unreachable!("store-written form byte is 0..=2, got {form}"),
         };

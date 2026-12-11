@@ -50,10 +50,11 @@
 //!   holds, so the write fails with a typed `ReserveIds` (a limit, not memory: no retry passes
 //!   until the index shrinks or is rebuilt), and document, index and accounting are unchanged
 //!   (ADR-0139 A1.4)
-//! - `idx_leg_freeze_fail` — `DocStore::write_frozen` (a tree-form record's stored bytes frozen
-//!   into an index leg's reply frame, after the freeze wrote them) — the freeze fails after part
-//!   of the frame is written: `out` is cut back to its length before the call and the store's
-//!   error returned, so the leg answers the statement's error line with its frame cleared,
+//! - `idx_leg_freeze_fail` — `IndexView::write_stored` (a leg's write of a record's stored bytes
+//!   into its reply frame; no command's read, log record or replay reaches it) — the freeze is
+//!   bounded under every body, so a tree-form record's freeze fails once its header is written:
+//!   the freeze's own error path cuts `out` back to its length before the call and the store's
+//!   error is returned, so the leg answers the statement's error line with its frame cleared,
 //!   nothing of it pasted
 
 pub const IDX_RESERVE_REFUSE: &str = "idx_reserve_refuse";

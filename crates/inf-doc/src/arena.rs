@@ -413,26 +413,25 @@ impl ArenaDoc {
     /// Canonical freeze appended at the end of `out`, the walk's frames
     /// from `scratch`: the bytes before it stay, and the tape is
     /// `out[len_before..]`. An index leg writes a document's stored bytes
-    /// into its reply's frame this way, with no buffer of its own. On an
-    /// error `out` is cut back to its length before the call.
+    /// into its reply's frame this way, with no buffer of its own. The body
+    /// is bounded by `body_bytes_max`, at most `DOC_BYTES_MAX`. On an error
+    /// `out` is cut back to its length before the call.
     ///
     /// # Errors
-    /// The [`DocError`] that stopped the freeze.
+    /// The [`DocError`] that stopped the freeze: `TooLarge` past the bound.
     pub fn freeze_append(
         &self,
         arena: &Arena,
         out: &mut Vec<u8>,
         scratch: &mut FreezeScratch,
+        body_bytes_max: usize,
     ) -> Result<(), DocError> {
         let base = out.len();
         let builder_stack = core::mem::take(&mut scratch.builder_stack);
         let mut walk_stack = core::mem::take(&mut scratch.walk_stack);
         walk_stack.clear();
-        let mut builder = TapeBuilder::appending(
-            core::mem::take(out),
-            builder_stack,
-            crate::limits::DOC_BYTES_MAX,
-        );
+        let mut builder =
+            TapeBuilder::appending(core::mem::take(out), builder_stack, body_bytes_max);
         let result = freeze_walk(arena, self.root, &mut builder, &mut walk_stack);
         let (mut bytes, builder_stack) =
             if result.is_ok() { builder.finish_recycled() } else { builder.into_recycled() };

@@ -226,7 +226,16 @@ impl<'a> IndexView<'a> {
         out: &mut Vec<u8>,
         scratch: &mut inf_doc::FreezeScratch,
     ) -> Result<(), crate::OpError> {
-        self.docs.write_frozen(member.record, out, scratch)
+        // The fault point: the leg's freeze bounded under every body, so a
+        // tree-form record's freeze fails once its header is written, and
+        // the freeze's own error path cuts `out` back. Only a leg's write
+        // reaches it, never a command's read, a log record or replay.
+        let body_bytes_max = if inf_foundation::fault::fire(crate::fault::IDX_LEG_FREEZE_FAIL) {
+            0
+        } else {
+            inf_doc::limits::DOC_BYTES_MAX
+        };
+        self.docs.write_frozen(member.record, out, scratch, body_bytes_max)
     }
 
     /// What the gate applies after the call: the finding, if this read made

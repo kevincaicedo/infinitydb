@@ -65,7 +65,8 @@ proptest! {
         // and the earlier bytes stay.
         let mut frame = b"head".to_vec();
         let mut scratch = FreezeScratch::default();
-        adoc.freeze_append(&arena, &mut frame, &mut scratch).expect("freezes appended");
+        adoc.freeze_append(&arena, &mut frame, &mut scratch, inf_doc::limits::DOC_BYTES_MAX)
+            .expect("freezes appended");
         prop_assert_eq!(&frame[..4], b"head");
         prop_assert_eq!(&frame[4..], &bytes[..]);
         // Zero slack at morph; accounting matches the arena's own books.
