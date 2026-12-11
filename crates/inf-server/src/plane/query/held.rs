@@ -91,9 +91,9 @@ impl HeldReply {
         after: Option<&OrderKey>,
         bound: Bound,
     ) -> Result<(HeldReply, LegPage), Refused> {
-        // A leg's reply travels inline, at most one chunk (ADR-0142 A1.3): a
-        // longer one is no leg's. A fetch on its coordinator's cell
-        // travels no fabric: its bound is one whole stored document.
+        // A leg's reply travels inline, at most one chunk (ADR-0241 D2.4): a
+        // longer one is no leg's. A fetch read whole on its coordinator's
+        // cell travels no fabric: its bound is one whole stored document.
         let bound = bound.bytes();
         if bytes.len() > bound {
             return Err((QlFailure::LegInternal, bytes));

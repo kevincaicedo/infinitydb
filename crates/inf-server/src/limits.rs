@@ -288,7 +288,7 @@ pub(crate) const fn decimal_digits(mut value: u64) -> usize {
 pub const QL_LEG_HEADER_BYTES_MAX: usize =
     1 + 1 + (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 10;
 
-/// Items' bytes one `INF.QL` leg's reply carries (ADR-0142 A1.3): a reply
+/// Items' bytes one `INF.QL` leg's reply carries (ADR-0241 D2.1): a reply
 /// travels inline at most one chunk, so the leg's allowance is that chunk
 /// less its header. Owner: the leg on its cell. Crossing: a match that
 /// does not fit ends the leg `Budget` before it; the leg's first over it is
