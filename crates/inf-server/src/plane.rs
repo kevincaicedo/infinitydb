@@ -858,6 +858,11 @@ const PENDING_REPLIES_MAX: usize = 256;
 /// (the pool only keeps what the workload used; L5 note in the ledger).
 const REPLY_POOL_MAX: usize = 4096;
 const REPLY_POOL_BUF_CAP: usize = 4096;
+// A pooled buffer an `INF.QL` leg's reply is copied into grows to at most
+// one chunk, since std doubles a buffer or takes the length asked and twice
+// the largest kept buffer is within one; the gather's admission checks the
+// capacity it bills all the same.
+const _: () = assert!(2 * REPLY_POOL_BUF_CAP <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX);
 /// Deferred-command pool bounds (`OwnedCmd` flat buffers), mirroring the
 /// reply pool: the queue depth behind an active pump is bounded by
 /// `PENDING_HIGH_WATER` per connection, and buffers recycle at dispatch.

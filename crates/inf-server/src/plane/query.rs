@@ -22,27 +22,21 @@
 //! one chunk each (ADR-0142 A1.3), counted in its cell's gauges (L5).
 
 use core::num::{NonZeroU16, NonZeroU32};
-use core::ops::Range;
 
-use inf_doc::{
-    CanonicalDoc, LentEmit, LentMeasureStep, SerializeOpts, StepBudget, TapeDoc, serialize_into,
-};
-use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
+use inf_doc::{SerializeOpts, serialize_into};
 use inf_fabric::{
-    CountEnd, ItemBody, LegEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek,
-    decode_count_reply, decode_page_reply,
+    CountEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek, decode_count_reply,
 };
 use inf_query::access::{AccessStep, Projection};
 use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
 use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
-use inf_query::merge::{
-    ItemHandle, LegItem, LegPage, Merge, OrderKey, PageClose, PageRoom, Shipped, Step, seek_for,
-};
-use inf_query::page::{PageEnd, Seek};
+use inf_query::merge::{ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, Step, seek_for};
+use inf_query::page::Seek;
 use inf_query::partiql::{CatalogView, QlError, compile};
 use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
 use inf_wire::{Domain, Refusal};
 
+use self::held::HeldReply;
 use self::query_leg::{ERR_LEG_INTERNAL, run_here};
 use super::ns_ddl::{SendRefused, send_query_leg};
 use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
@@ -55,6 +49,9 @@ use crate::limits::{
 // A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
 #[path = "query_leg.rs"]
 pub(super) mod query_leg;
+
+// A leg's reply held as its receiver, admitted where it enters.
+mod held;
 
 const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
@@ -144,12 +141,12 @@ struct Page {
     body: Body,
 }
 
-/// A page's body: the items it emits in T, each an index of the gather's
-/// held items, checked when the merge emitted it; or a count page's sums.
+/// A page's body: the items it emits in T, each a handle of the gather's
+/// held documents, checked when the merge emitted it; or a count page's sums.
 enum Body {
     Rows {
         gather: Gather,
-        emitted: Vec<usize>,
+        emitted: Vec<ItemHandle>,
     },
     /// `count`: the documents matched; `scanned`: the entries examined.
     Count {
@@ -189,8 +186,8 @@ impl Page {
                     frame_len(token, emitted.len()) <= QL_PAGE_FRAME_BYTES_MAX,
                     "a frame"
                 );
-                for &at in emitted {
-                    gather.write_pair(at, w);
+                for &handle in emitted {
+                    gather.write_pair(handle, w);
                 }
             }
             Body::Count { count, scanned } => {
@@ -595,24 +592,14 @@ impl Derive {
     }
 }
 
-/// An inline item where its receiver holds it: its pk's and its stored
-/// document's bytes, and its pair's length as the page writer writes it.
-struct HeldItem {
-    receiver: usize,
-    pk: Range<usize>,
-    stored: Range<usize>,
-    encoded_len: u64,
-}
-
 /// A page's gather: every leg reply it took, held whole as its receiver
-/// until the page is written, and each inline item's place in it. What it
-/// holds is counted in its cell's gauges while it lives (L5).
+/// until the page is written, with each inline document's place in it.
+/// What it holds is counted in its cell's gauges while it lives (L5).
 struct Gather {
     /// The legs' replies, each as it arrived: a peer's reply buffer, or the
-    /// local leg's copied once out of the leg frame.
-    receivers: Vec<Vec<u8>>,
-    /// Every inline item received; an item's handle is its index here.
-    items: Vec<HeldItem>,
+    /// local leg's copied once out of the leg frame. An item's handle names
+    /// its reply here and its place among that reply's documents.
+    receivers: Vec<HeldReply>,
     /// A leg a cell and one a refill round (ADR-0142 A1.3).
     receivers_max: usize,
     /// The receivers' capacity, this statement's share of its cell's gauge.
@@ -620,15 +607,11 @@ struct Gather {
     node: Rc<NodeInfo>,
 }
 
-/// One measure step walks a whole document: a leg's is at most one chunk.
-const MEASURE_WHOLE: StepBudget =
-    StepBudget { bytes_max: NonZeroU32::MAX, nodes_max: NonZeroU32::MAX };
-
 impl Gather {
     fn new(node: Rc<NodeInfo>, cells: NonZeroU16, refill_rounds: u32) -> Gather {
         let receivers_max = usize::from(cells.get()) + refill_rounds as usize;
         let receivers = Vec::with_capacity(receivers_max);
-        Gather { receivers, items: Vec::new(), receivers_max, held_bytes: 0, node }
+        Gather { receivers, receivers_max, held_bytes: 0, node }
     }
 
     /// The first round: a leg at every cell, the peers' sent first and this
@@ -697,7 +680,7 @@ impl Gather {
         proto: Protocol,
         ask: &Ask<'_>,
         merge: &mut Merge,
-    ) -> Result<(PageClose, Vec<usize>), QlFailure> {
+    ) -> Result<(PageClose, Vec<ItemHandle>), QlFailure> {
         let mut emitted = Vec::new();
         loop {
             match merge.step() {
@@ -716,9 +699,12 @@ impl Gather {
 
     /// The item the merge emitted, by the handle its receiver set: a handle
     /// this gather never set is the page's broken invariant.
-    fn held(&self, handle: ItemHandle) -> Result<usize, QlFailure> {
-        let at = usize::try_from(handle.index()).map_err(|_| QlFailure::Stuck)?;
-        if at < self.items.len() { Ok(at) } else { Err(QlFailure::Stuck) }
+    fn held(&self, handle: ItemHandle) -> Result<ItemHandle, QlFailure> {
+        let reply = usize::try_from(handle.reply()).ok().and_then(|at| self.receivers.get(at));
+        match reply {
+            Some(reply) if reply.holds(handle.item()) => Ok(handle),
+            Some(_) | None => Err(QlFailure::Stuck),
+        }
     }
 
     /// One leg alone, a refill: run here or sent and awaited.
@@ -752,7 +738,7 @@ impl Gather {
             Ok(bytes) => {
                 let mut receiver = shared.take_reply_buf();
                 receiver.extend_from_slice(bytes);
-                self.ingest(&derive, cell, receiver)
+                self.ingest(&derive, cell, receiver, &mut |buf| shared.recycle_reply_buf(buf))
             }
             Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
         };
@@ -773,7 +759,8 @@ impl Gather {
                 Err(QlFailure::Leg(LegLine::Peer(reply)))
             }
             OwnedOutcome::Reply(reply) => {
-                self.ingest(&Derive::of(shared), cell, reply.into_bytes())
+                let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+                self.ingest(&Derive::of(shared), cell, reply.into_bytes(), recycle)
             }
             OwnedOutcome::Ok
             | OwnedOutcome::Int(_)
@@ -784,115 +771,58 @@ impl Gather {
         }
     }
 
-    /// A leg's reply where it enters: decoded whole, each position placed in
-    /// T and held to the leg's cell, each inline document checked and
-    /// measured for `B`; then the reply is held whole as its receiver. A
-    /// refused reply leaves no item of it behind.
+    /// A leg's reply where it enters, admitted whole by
+    /// [`HeldReply::admit`] and held as its receiver; a refused reply holds
+    /// nothing, and its buffer goes to `recycle`.
     fn ingest(
         &mut self,
         derive: &Derive,
         cell: CellId,
-        receiver: Vec<u8>,
+        bytes: Vec<u8>,
+        recycle: &mut impl FnMut(Vec<u8>),
     ) -> Result<LegPage, QlFailure> {
-        let items_before = self.items.len();
-        match self.items_of(derive, cell, &receiver) {
-            Ok(page) => {
-                self.hold(receiver);
+        let reply = u32::try_from(self.receivers.len()).map_err(|_| QlFailure::Stuck)?;
+        match HeldReply::admit(bytes, derive, cell, reply) {
+            Ok((held, page)) => {
+                self.hold(held);
                 Ok(page)
             }
-            Err(failure) => {
-                self.items.truncate(items_before);
+            Err((failure, bytes)) => {
+                recycle(bytes);
                 Err(failure)
             }
         }
     }
 
-    /// The page a leg's reply carries, its inline items held by their place
-    /// in `bytes`, the receiver this gather is about to hold.
-    fn items_of(
-        &mut self,
-        derive: &Derive,
-        cell: CellId,
-        bytes: &[u8],
-    ) -> Result<LegPage, QlFailure> {
-        // A leg's reply travels inline, at most one chunk (ADR-0142 A1.3):
-        // a longer one is no leg's, and a receiver's bound holds by this.
-        if bytes.len() > REPLY_CHUNK_BYTES_MAX {
-            return Err(QlFailure::LegInternal);
-        }
-        let reply = decode_page_reply(bytes).map_err(|_| QlFailure::LegInternal)?;
-        let end = match reply.end {
-            LegEnd::Exhausted => PageEnd::Exhausted,
-            LegEnd::Limit => PageEnd::Limit,
-            LegEnd::Budget => PageEnd::Budget,
-            LegEnd::Refused(refusal) => return Err(QlFailure::Refused(refusal)),
-        };
-        let frontier = reply.frontier.map(|at| derive.at(cell, at)).transpose()?;
-        let receiver = self.receivers.len();
-        let mut items = Vec::with_capacity(reply.items.len());
-        for item in &reply.items {
-            let at = derive.at(cell, item.at)?;
-            let shipped = match item.body {
-                ItemBody::Inline(stored) => self.measured(receiver, bytes, item.at.pk, stored)?,
-                ItemBody::Stub { stored_len } => Shipped::Stub { stored_len },
-            };
-            items.push(LegItem { at, shipped });
-        }
-        Ok(LegPage { cell, end, items, frontier })
-    }
-
-    /// An inline item checked and measured where it enters: its pair's
-    /// length is its key's bulk and the bulk `JSON.GET <key>` answers, the
-    /// document's compact text, counted by one walk and written by none.
-    fn measured(
-        &mut self,
-        receiver: usize,
-        bytes: &[u8],
-        pk: &[u8],
-        stored: &[u8],
-    ) -> Result<Shipped, QlFailure> {
-        let text_len = measure(stored)?;
-        let (Some(pk_at), Some(stored_at)) = (span_in(bytes, pk), span_in(bytes, stored)) else {
-            return Err(QlFailure::LegInternal);
-        };
-        let encoded_len = bulk_len(pk.len() as u64) + bulk_len(text_len);
-        let handle =
-            ItemHandle::new(u32::try_from(self.items.len()).map_err(|_| QlFailure::Stuck)?);
-        self.items.push(HeldItem { receiver, pk: pk_at, stored: stored_at, encoded_len });
-        Ok(Shipped::Inline { encoded_len, handle })
-    }
-
     /// Holds a leg's reply as its receiver until the page is written, its
     /// capacity added to the cell's held bytes and, past it, its high-water.
-    fn hold(&mut self, mut receiver: Vec<u8>) {
+    fn hold(&mut self, mut reply: HeldReply) {
         debug_assert!(self.receivers.len() < self.receivers_max, "a leg a cell, one a round");
         // The plant: a receiver keeps twice its reply's capacity, as a
-        // buffer grown by doubling would.
+        // buffer grown by doubling would, past the check `admit` made.
         if cfg!(inf_canary_ql_gather_held_doubled) {
-            receiver.reserve_exact(receiver.capacity());
+            reply.grow_doubled();
         }
-        let capacity = receiver.capacity() as u64;
+        let capacity = reply.capacity();
         self.held_bytes += capacity;
         let node = &self.node;
         node.query_gather_held_bytes.set(node.query_gather_held_bytes.get() + capacity);
         if self.held_bytes > node.query_gather_held_bytes_max.get() {
             node.query_gather_held_bytes_max.set(self.held_bytes);
         }
-        self.receivers.push(receiver);
+        self.receivers.push(reply);
     }
 
     /// One emitted item's pair, written at emission: its key's bulk, then
     /// its document's text serialized from the stored bytes checked where
     /// they entered, the bulk `JSON.GET <key>` answers.
-    fn write_pair(&self, at: usize, w: &mut RespWriter<'_>) {
-        let item = &self.items[at];
-        let bytes = &self.receivers[item.receiver];
+    fn write_pair(&self, handle: ItemHandle, w: &mut RespWriter<'_>) {
+        let pair = self.receivers[handle.reply() as usize].pair(handle.item());
         let begin = w.buffered_bytes();
-        w.bulk(&bytes[item.pk.clone()]);
-        let doc = TapeDoc::from_validated_bytes(&bytes[item.stored.clone()]);
-        w.bulk_patched(|out| serialize_into(&doc, &SerializeOpts::default(), out));
+        w.bulk(pair.pk);
+        w.bulk_patched(|out| serialize_into(&pair.doc, &SerializeOpts::default(), out));
         let written = (w.buffered_bytes() - begin) as u64;
-        debug_assert_eq!(written, item.encoded_len, "`B` charged the pair the page wrote");
+        debug_assert_eq!(written, pair.encoded_len, "`B` charged the pair the page wrote");
     }
 
     /// The page is written: its receivers go back to the reply pool.
@@ -900,9 +830,8 @@ impl Gather {
         mut self,
         shared: &Shared<O, F>,
     ) {
-        self.items.clear();
         for receiver in self.receivers.drain(..) {
-            shared.recycle_reply_buf(receiver);
+            shared.recycle_reply_buf(receiver.into_bytes());
         }
     }
 }
@@ -915,30 +844,6 @@ impl Drop for Gather {
         debug_assert!(held >= self.held_bytes, "the cell's sum holds each statement's");
         node.query_gather_held_bytes.set(held.saturating_sub(self.held_bytes));
     }
-}
-
-/// A document's text length as `JSON.GET` writes it, by one counting walk,
-/// once the bytes are checked as a canonical document: what a peer sends is
-/// checked where it enters.
-fn measure(stored: &[u8]) -> Result<u64, QlFailure> {
-    let doc = CanonicalDoc::validate(stored).map_err(|_| QlFailure::LegInternal)?;
-    let mut walk = LentEmit::new(doc.as_bytes()).map_err(|_| QlFailure::LegInternal)?;
-    // Bounded: each step visits at least one value and the document is
-    // finite, so the walk ends in at most its values ÷ one step's.
-    loop {
-        match walk.step(stored, &SerializeOpts::default(), MEASURE_WHOLE) {
-            LentMeasureStep::Yield(next) => walk = next,
-            LentMeasureStep::Measured(emit) => return Ok(emit.length()),
-            LentMeasureStep::Refused(..) => return Err(QlFailure::LegInternal),
-        }
-    }
-}
-
-/// Where `part`, a slice the decoder borrowed from `whole`, lies in it.
-fn span_in(whole: &[u8], part: &[u8]) -> Option<Range<usize>> {
-    let begin = part.as_ptr().addr().checked_sub(whole.as_ptr().addr())?;
-    let end = begin.checked_add(part.len())?;
-    (end <= whole.len()).then_some(begin..end)
 }
 
 /// A first round's answers in cell order: every leg's page, or the

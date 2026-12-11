@@ -29,22 +29,33 @@ pub struct OrderKey {
     pub pk: Vec<u8>,
 }
 
-/// An inline item's name at its receiver: an index the receiver sets when
-/// the item enters and reads back when [`Step::Emit`] hands it over. The
-/// merge never reads it, so the item it names is the receiver's alone, and
-/// an emitted item and its bytes cannot be paired by any other order.
+/// An inline item's name at its receiver: the reply that holds it and its
+/// place among that reply's inline items, set by the receiver when the item
+/// enters and read back when [`Step::Emit`] hands it over. The merge never
+/// reads it, so the item it names is the receiver's alone, and an emitted
+/// item and its bytes cannot be paired by any other order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ItemHandle(u32);
+pub struct ItemHandle {
+    reply: u32,
+    item: u32,
+}
 
 impl ItemHandle {
     #[must_use]
-    pub fn new(index: u32) -> ItemHandle {
-        ItemHandle(index)
+    pub fn new(reply: u32, item: u32) -> ItemHandle {
+        ItemHandle { reply, item }
     }
 
+    /// The reply that holds the item, in the receiver's order.
     #[must_use]
-    pub fn index(self) -> u32 {
-        self.0
+    pub fn reply(self) -> u32 {
+        self.reply
+    }
+
+    /// The item's place among its reply's inline items.
+    #[must_use]
+    pub fn item(self) -> u32 {
+        self.item
     }
 }
 
@@ -67,13 +78,99 @@ pub struct LegItem {
 }
 
 /// One leg's answer: its items in T, why it ended, and its frontier `F`,
-/// the last entry it consumed (`None` while it consumed nothing).
+/// the last entry it consumed (`None` while it consumed nothing). Built only
+/// by [`LegPage::new`], so every page the merge holds, a first round's or a
+/// refill's, has the shape the bound `S` and the cursor `W` rest on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegPage {
-    pub cell: CellId,
-    pub end: PageEnd,
-    pub items: Vec<LegItem>,
-    pub frontier: Option<OrderKey>,
+    cell: CellId,
+    end: PageEnd,
+    items: Vec<LegItem>,
+    frontier: Option<OrderKey>,
+}
+
+/// A leg's answer no leg writes, refused where it enters the merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegPageRefused {
+    /// An item not strictly after the one before it in T.
+    OutOfOrder,
+    /// An item past the frontier: a leg consumes every item it ships, so
+    /// none lies beyond `F`.
+    PastFrontier,
+    /// A leg ended `Budget` or `Limit` with no frontier: no refill and no
+    /// cursor could name where its range goes on.
+    OpenWithoutFrontier,
+}
+
+impl LegPage {
+    /// The one constructor: `items` strictly ascending in T, none past
+    /// `frontier`, and an open end (`Budget`, `Limit`) naming its frontier.
+    ///
+    /// # Errors
+    /// [`LegPageRefused`]: the page is no leg's; nothing of it is kept.
+    pub fn new(
+        cell: CellId,
+        end: PageEnd,
+        items: Vec<LegItem>,
+        frontier: Option<OrderKey>,
+    ) -> Result<LegPage, LegPageRefused> {
+        if !items.is_sorted_by(|a, b| a.at < b.at) {
+            return Err(LegPageRefused::OutOfOrder);
+        }
+        // Ascending, so the last item is the one that could lie past `F`;
+        // items with no frontier lie past one that does not exist.
+        if let Some(last) = items.last()
+            && frontier.as_ref().is_none_or(|f| last.at > *f)
+        {
+            return Err(LegPageRefused::PastFrontier);
+        }
+        let open = match end {
+            PageEnd::Budget | PageEnd::Limit => true,
+            PageEnd::Exhausted => false,
+        };
+        if open && frontier.is_none() {
+            return Err(LegPageRefused::OpenWithoutFrontier);
+        }
+        Ok(LegPage { cell, end, items, frontier })
+    }
+
+    #[must_use]
+    pub fn cell(&self) -> CellId {
+        self.cell
+    }
+
+    #[must_use]
+    pub fn end(&self) -> PageEnd {
+        self.end
+    }
+
+    #[must_use]
+    pub fn items(&self) -> &[LegItem] {
+        &self.items
+    }
+
+    #[must_use]
+    pub fn frontier(&self) -> Option<&OrderKey> {
+        self.frontier.as_ref()
+    }
+
+    /// `F` of a leg that ended `Budget` or `Limit`, which names one by
+    /// construction; `None` for an `Exhausted` leg, which bounds nothing.
+    fn open_frontier(&self) -> Option<&OrderKey> {
+        match self.end {
+            PageEnd::Budget | PageEnd::Limit => self.frontier.as_ref(),
+            PageEnd::Exhausted => None,
+        }
+    }
+
+    /// The capacity the page's positions keep while the merge holds it: each
+    /// item's and the frontier's key and pk, copied out of the leg's reply.
+    #[must_use]
+    pub fn retained_bytes(&self) -> u64 {
+        let of = |at: &OrderKey| (at.key.capacity() + at.pk.capacity()) as u64;
+        let items: u64 = self.items.iter().map(|item| of(&item.at)).sum();
+        items + self.frontier.as_ref().map_or(0, of)
+    }
 }
 
 /// The page's room (ADR-0142 D1, D7): items, the statement's `LIMIT` left,
@@ -108,9 +205,8 @@ pub enum Step {
     Refill { cell: CellId, from: OrderKey, seek: Seek },
     /// The page is complete.
     Close(PageClose),
-    /// The page's progress invariant broke, nothing consumed: an open bound
-    /// with no frontier (to refill or to resume from), or an item left
-    /// under `S` (a `step` before a
+    /// The page's progress invariant broke, nothing consumed: an item left
+    /// under `S` with nothing consumed to resume from (a `step` before a
     /// fetched stub's answer meets the stub again). The statement's error
     /// (`-ERR internal: query page`), never its end: a page that held a
     /// candidate does not close as `Done`.
@@ -151,7 +247,6 @@ impl Merge {
     /// assembly's (ADR-0142 A1.3).
     #[must_use]
     pub fn new(legs: Vec<LegPage>, room: PageRoom, refill_rounds: u32) -> Merge {
-        debug_assert!(legs.iter().all(|l| l.items.is_sorted_by(|a, b| a.at < b.at)), "legs in T");
         let legs = legs.into_iter().map(|page| Leg { page, next: 0 }).collect();
         Merge {
             legs,
@@ -167,16 +262,12 @@ impl Merge {
 
     /// The safe bound `S`: the least `F` over the legs that ended `Budget`
     /// or `Limit`, and the leg that set it; `None` when every leg is
-    /// `Exhausted` (`S` = +∞). A leg that consumed nothing bounds at -∞.
-    fn safe_bound(&self) -> Option<(Option<&OrderKey>, usize)> {
-        let mut bound: Option<(Option<&OrderKey>, usize)> = None;
+    /// `Exhausted` (`S` = +∞).
+    fn safe_bound(&self) -> Option<(&OrderKey, usize)> {
+        let mut bound: Option<(&OrderKey, usize)> = None;
         for (at, leg) in self.legs.iter().enumerate() {
-            let open = match leg.page.end {
-                PageEnd::Budget | PageEnd::Limit => true,
-                PageEnd::Exhausted => false,
-            };
-            let frontier = leg.page.frontier.as_ref();
-            if open && bound.is_none_or(|(least, _)| frontier < least) {
+            let Some(frontier) = leg.page.open_frontier() else { continue };
+            if bound.is_none_or(|(least, _)| frontier < least) {
                 bound = Some((frontier, at));
             }
         }
@@ -208,11 +299,12 @@ impl Merge {
         // The plant (K3): every buffered item is under `S`, so an item past
         // a leg's frontier is emitted ahead of one that leg has not shipped.
         let past = cfg!(inf_canary_merge_past_safe_bound);
-        let under =
-            |item: &LegItem| past || bound.is_none_or(|(s, _)| s.is_some_and(|s| item.at <= *s));
-        let setter = bound.map(|(_, at)| at);
+        let under = |item: &LegItem| past || bound.is_none_or(|(s, _)| item.at <= *s);
         let head = self.head().filter(|(item, _)| under(item)).map(|(i, at)| (i.shipped, at));
-        let Some((shipped, at)) = head else { return self.past_bound(setter) };
+        let Some((shipped, at)) = head else {
+            let setter = bound.map(|(s, at)| (s.clone(), at));
+            return self.past_bound(setter);
+        };
         if !self.room_left() {
             return self.close();
         }
@@ -237,16 +329,13 @@ impl Merge {
     }
 
     /// No item at or under `S` is left: a refill of the leg that set it,
-    /// from its frontier, if it ended `Budget` and a round is left, else
-    /// the page closes. An open leg with no frontier is no leg the codec
-    /// admits: no refill can name its start, so the page is stuck.
-    fn past_bound(&mut self, setter: Option<usize>) -> Step {
-        let Some(at) = setter else { return self.close() };
-        let leg = &self.legs[at];
-        if leg.page.end == PageEnd::Budget && self.refills_left > 0 && self.room_left() {
-            let Some(from) = leg.page.frontier.clone() else { return Step::Stuck };
+    /// from its frontier `S`, if it ended `Budget` and a round is left, else
+    /// the page closes.
+    fn past_bound(&mut self, setter: Option<(OrderKey, usize)>) -> Step {
+        let Some((from, at)) = setter else { return self.close() };
+        let (end, cell) = (self.legs[at].page.end, self.legs[at].page.cell);
+        if end == PageEnd::Budget && self.refills_left > 0 && self.room_left() {
             self.refills_left -= 1;
-            let cell = leg.page.cell;
             let seek = seek_for(&from, cell);
             return Step::Refill { cell, from, seek };
         }
@@ -266,15 +355,13 @@ impl Merge {
     /// nothing left, or `LIMIT` spent, no cursor.
     fn close(&mut self) -> Step {
         let limit_spent = self.room.limit_remaining.is_some_and(|left| self.emitted >= left.get());
-        let bound = self.safe_bound().map(|(s, _)| s.cloned());
-        let left_under = self.head().is_some_and(|(item, _)| {
-            bound.as_ref().is_none_or(|s| s.as_ref().is_some_and(|s| item.at <= *s))
-        });
-        // Two arms consume nothing and answer the statement's error, never
-        // its end. An open bound with no frontier is no leg the codec admits
-        // (an open leg names its frontier); an item left under `S` is met by
-        // a `step` before a fetched stub's answer, whatever the bound.
-        // The plant: the stuck arms end the statement, as `Done`.
+        let bound = self.safe_bound().map(|(s, _)| s.clone());
+        let left_under =
+            self.head().is_some_and(|(item, _)| bound.as_ref().is_none_or(|s| item.at <= *s));
+        // An item left under `S` with nothing consumed is met by a `step`
+        // before a fetched stub's answer, whatever the bound: it consumes
+        // nothing and answers the statement's error, never its end.
+        // The plant: the stuck arm ends the statement, as `Done`.
         let stuck = if cfg!(inf_canary_merge_stuck_closes_done) {
             Step::Close(PageClose::Done)
         } else {
@@ -283,12 +370,7 @@ impl Merge {
         let close = match (bound, left_under) {
             _ if limit_spent => PageClose::Done,
             (None, false) => PageClose::Done,
-            (Some(s), false) => match (s, self.last_consumed()) {
-                (Some(s), _) => PageClose::Resume(s),
-                // A leg that consumed nothing: resume where the page did.
-                (None, Some(last)) => PageClose::Resume(last),
-                (None, None) => return stuck,
-            },
+            (Some(s), false) => PageClose::Resume(s),
             (_, true) => match self.last_consumed() {
                 Some(last) => PageClose::Resume(last),
                 None => return stuck,
@@ -327,9 +409,9 @@ impl Merge {
         self.alone = true;
     }
 
-    /// A refill's answer for its leg: its items replace the consumed ones.
-    /// The last item consumed, if it was that leg's, moves out of the page
-    /// it replaces.
+    /// A refill's answer for its leg, checked as every page is by
+    /// [`LegPage::new`]: its items replace the consumed ones. The last item
+    /// consumed, if it was that leg's, moves out of the page it replaces.
     pub fn refilled(&mut self, page: LegPage) {
         let Some(at) = self.legs.iter().position(|l| l.page.cell == page.cell) else {
             debug_assert!(false, "a refill answers a leg of the page");
