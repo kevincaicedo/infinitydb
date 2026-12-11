@@ -11,7 +11,7 @@
 # A canary the fleet never plants
 # proves nothing; `bins/inf-sim/tests/lanes.rs` fails when a cfg in the
 # workspace's `check-cfg` list has no row here.
-# Four row kinds:
+# Five row kinds:
 #   `<cfg> <scenario> <expected violation substring> [flags…]` — an
 #     `inf-sim` scenario (a sweep where one seed may not reach the rule).
 #     A row whose flags carry their own `--seed` runs at that seed whatever
@@ -50,6 +50,14 @@
 #     free piece of the model's own assertion: a Loom budget panic, the
 #     model's VACUOUS check or an `expect` also fail the test, and none of
 #     them is the oracle seeing the stale effect;
+#   `<cfg> clippy <package>[/<feature>[,<feature>…]] <path>` — the
+#     package's library under clippy, for an entry of clippy.toml's
+#     `await-holding-invalid-types` that only a planted `await` can show
+#     resolving (ADR-0241 I2): the planted build (`--cfg` in RUSTFLAGS, in
+#     the cfg's directory) must print clippy's `holding a disallowed type
+#     across an await point `<path>``, and the plain build must pass clippy
+#     and print no such line for the path. A misspelt or renamed entry
+#     resolves to nothing, so its planted build names nothing: not caught;
 #   `<cfg> binary <instrument>[/<feature>[,<feature>…]] <token> <flags…>` —
 #     the node built twice and read by an `inf-bench` instrument, for a
 #     plant whose evidence only the running node shows: its resident memory
@@ -91,9 +99,9 @@
 # before its plant is built. A crate-test or loom control runs with
 # `--show-output`, so a passing test's own prints are read too.
 # A row's label, `<cfg> <kind> <subject>`, heads every line about it (one
-# cfg owns many rows): the kind `crate-test`, `loom`, `scenario` or
-# `binary`, the subject the test's name, the scenario and its flags, or the
-# instrument. Every row is read before the first build: a cfg that is not
+# cfg owns many rows): the kind `crate-test`, `clippy`, `loom`, `scenario`
+# or `binary`, the subject the test's name, the clippy entry's path, the
+# scenario and its flags, or the instrument. Every row is read before the first build: a cfg that is not
 # `inf_canary_<name>`, the name of letters, digits and `_` (the cfg names
 # the row's planted directory), a wrong arity for its kind, an empty feature
 # list, a target other than `lib`, `bin` or `test:NAME`, an instrument or token
@@ -2463,6 +2471,16 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # The coordinator's own fetch read whole is written in the step that read it, and its
+  # type, the types that carry it and the read's answer before it is billed are clippy.toml's
+  # `await-holding-invalid-types` entries (ADR-0241 I2). Planted, each is held across an
+  # await: clippy names each entry.
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Body"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Fetched"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Merged"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
@@ -2470,10 +2488,17 @@ ordered_rows=(
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
   "inf_canary_ql_fetch_any_member crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, gone while an alias holds its entry"
+  # A page holds receivers of one chunk at every suspension; a document read whole on its
+  # coordinator's cell is written in that step (ADR-0241 D2.4). Planted, the page yields once
+  # holding the read, and a Pending reads it on the gauge.
+  "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_statement_holds_one_chunk_a_receiver_at_every_suspension B held at a Pending, past 655,360 B"
   # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
   # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, a match: its pair"
+  # A fetched stub's reply takes its leg's receiver, so a page holds D2.3's count (ADR-0241
+  # D2.3). Planted, the fetch takes a new receiver: past the count at one cell and at 32.
+  "inf_canary_ql_fetch_new_receiver crate-test inf-server lib a_fetched_stub_takes_its_legs_receiver past the page's receivers, D2.3's count"
   # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
   # Planted, it answers an absent record, consumed, and the page goes on without it.
   "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"
@@ -2490,8 +2515,10 @@ ordered_rows=(
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
   # A statement holds its legs' replies as receivers of one chunk each, a leg
-  # a cell and one a refill round (ADR-0142 A1.3): planted, each receiver
-  # keeps twice its capacity and the cell's high-water passes that bound.
+  # a cell and one a refill round, and a document read whole on its coordinator's
+  # cell within its own bound (ADR-0241 D2.3, D2.4): planted, each keeps twice its
+  # capacity, past its bound and the cell's high-water past the receivers'.
+  "inf_canary_ql_gather_held_doubled crate-test inf-server lib a_whole_read_in_a_buffer_past_its_bound_is_held_within_it past 16,779,798 B"
   "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
   # A reply a peer leg or a send answered whole moves as itself, its outcome kept
   # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
@@ -2507,6 +2534,9 @@ ordered_rows=(
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
+  # A page holds a leg a cell and min(2, 32 − cells) refill rounds: one count its gather,
+  # merge and test read (ADR-0241 D2.3). Planted, it keeps a receiver for a fetched stub.
+  "inf_canary_ql_rounds_reserve_fetch crate-test inf-server lib a_pages_receivers_are_a_leg_a_cell_and_its_rounds cells 1: D2.3's rounds and receivers"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
@@ -3266,7 +3296,7 @@ binary_flags_ok() {
 }
 
 # kind_deadline_s <kind>: a run's deadline in seconds on a row of that kind, `crate-test`,
-# `loom`, `binary` or a scenario's name, or, for the kind `build`, of each build the lane
+# `clippy`, `loom`, `binary` or a scenario's name, or, for the kind `build`, of each build the lane
 # runs. A deadline is a hang bound: it ends a run that would wait forever and never decides
 # pass or fail, so it sits far above the slowest run a sound build makes. A row kind's is 6
 # times the slowest row of that kind the lane timed on the dev box (24 cores, K = 4: the
@@ -3277,6 +3307,8 @@ binary_flags_ok() {
 # 2.5 or 5 times fewer cores, on slower ones; a hang then costs its shard minutes of the job's
 # 360.
 #   crate-test  96.2 s  inf_canary_recover_sweep_gone_counted's boot-at-size test   600 s
+#   clippy      18.4 s  inf_canary_ql_await_holding_listed's first row, its planted 600 s
+#                       check build cold, its plain one warm (2026-12-11)
 #   loom        58.6 s  inf_canary_post_rings_no_wake's model                      360 s
 #   scenario    88.3 s  inf_canary_foreign_segment's m2-recycle --sweep 64         540 s
 #   binary      91 s    idle-resident's run (its catch line's second figure, 90 or  600 s
@@ -3285,11 +3317,16 @@ binary_flags_ok() {
 #                       the runner many times over, and ends a build that cannot end
 # 2026-11-26: the four row kinds' values are the dev box's; each is to be read again from the
 # first timed nightly's `<label>: elapsed` lines, as 6 times its kind's slowest there.
+# The clippy kind departs from the rule: its two legs are check builds, which the lane builds
+# nothing ahead for, so its first row on the runner may hold two cold builds where the dev box
+# timed one, and 6 times 18.4 s (120 s) would hold a cold build to a run's slack. It keeps
+# the crate-test kind's 600 s until the first timed nightly's clippy rows are read the same way.
 # A row whose runs need more carries its own deadline, `deadline=<N>s` as its last word,
 # with the reason in its comment.
 kind_deadline_s() {
   case "$1" in
     crate-test) echo 600 ;;
+    clippy) echo 600 ;;
     loom) echo 360 ;;
     binary) echo 600 ;;
     build) echo 3600 ;;
@@ -3343,6 +3380,10 @@ row_ok() {
         && [[ "${parts[3]}" =~ ^(lib|bin|test:[A-Za-z0-9_-]+)$ ]]
       ;;
     loom) [ "${#parts[@]}" -eq 5 ] ;;
+    clippy)
+      [ "${#parts[@]}" -eq 4 ] && crate_package_ok "${parts[2]}" \
+        && [[ "${parts[3]}" =~ ^[a-z_][a-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+$ ]]
+      ;;
     binary)
       [ "${#parts[@]}" -ge 5 ] && [[ "${parts[2]}" =~ $binary_instrument ]] \
         && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[2]}" "${parts[@]:4}"
@@ -3357,6 +3398,7 @@ row_ok() {
 row_label() {
   case "$2" in
     crate-test) echo "$1 crate-test $5" ;;
+    clippy) echo "$1 clippy $4" ;;
     loom) echo "$1 loom $4" ;;
     binary) echo "$1 binary $3" ;;
     *) echo "$1 scenario $2${4:+ ${*:4}}" ;;
@@ -3953,6 +3995,51 @@ crate_test() {
   fi
 }
 
+# clippy_row <label> <cfg> <package[/features]> <path>: the package's library
+# under clippy, plain then planted, each leg one run under the row's deadline
+# (clippy builds as it lints: no build alone first, which `--no-run` would
+# be): the plain build passes and names no await held of <path>, the planted
+# one names it (ADR-0241 I2).
+clippy_row() {
+  local label=$1 cfg=$2 spec=$3 path=$4 package=${3%%/*} status printed
+  local witness="holding a disallowed type across an await point \`$path\`"
+  local -a leg features=()
+  if [ "$spec" != "$package" ]; then features=(--features "${spec#*/}"); fi
+  echo "== canary $label: $spec's library under clippy on the plain build must name no $path"
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$control" "$CARGO" clippy -p "$package" \
+    --lib ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT"
+  status=$run_status
+  if [ "$run_late" -eq 1 ]; then
+    hung_red plain "$run_late_s" "$run_late_whose" "$control"
+    return
+  fi
+  if [ "$status" -ne 0 ]; then
+    plain_red "clippy" "$control"
+    return
+  fi
+  if printed=$(control_names "$witness" "$control"); then
+    refuse_printed witness "$witness"
+    return
+  fi
+  controls_green=$((controls_green + 1))
+  if [ "$controls_only" -eq 1 ]; then return; fi
+  echo "== canary $label: $spec's library under clippy on the planted build must name $path"
+  leg=(env "RUSTFLAGS=--cfg $cfg" "$CARGO" clippy -p "$package" --lib
+    ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT/canary-$cfg")
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
+  if [ "$run_late" -eq 1 ]; then
+    hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif grep -Fq -- "$witness" "$log"; then
+    echo "   caught: $(grep -F -m1 -- "$witness" "$log" | cut -c1-160)"
+    caught=$((caught + 1))
+  else
+    echo "   NOT CAUGHT: the planted build names no await held of $path (an entry that"
+    echo "   resolves to nothing, or a plant that holds nothing across its await):"
+    red_excerpt "$log"
+    fail=1
+  fi
+}
+
 # loom_test <label> <cfg> <package> <test name> <witness>: the model under
 # `--cfg loom`, planted and plain, each in its own target dir (RUSTFLAGS
 # differ), each leg under the row's deadline (row_deadline_s).
@@ -4438,7 +4525,8 @@ for row in "${rows[@]}"; do
   fi
   case "$kinds:${parts[1]}" in
     " binary":* | *:binary) kinds=" binary" ;;
-    " alone":*) ;;
+    " alone":* | " clippy":*) ;;
+    *:clippy) kinds=" clippy" ;;
     *:crate-test | *:loom)
       if runs_alone "${parts[@]}"; then
         kinds=" alone"
@@ -4469,7 +4557,7 @@ ahead_build() {
     case "${parts[1]}" in
       crate-test) key="test:${parts[2]}:${parts[3]}" ;;
       loom) key="loom:$package" ;;
-      binary) continue ;;
+      binary | clippy) continue ;;
       *)
         [ "$sim_built" -eq 1 ] || continue
         key=sim
@@ -4609,6 +4697,7 @@ for index in "${!rows[@]}"; do
       case "${cfg_kinds[$cfg_index]}" in
         " binary") alone="a binary row" ;;
         " alone") alone="a test .config/nextest.toml runs alone" ;;
+        " clippy") alone="a clippy row, which builds its own leg" ;;
         *) alone= ;;
       esac
       if [ -n "$alone" ]; then
@@ -4628,7 +4717,7 @@ for index in "${!rows[@]}"; do
   row_deadline_from="the row's"
   if [ -z "$row_deadline_s" ]; then
     case "${parts[1]}" in
-      crate-test | loom | binary) row_deadline_from="the ${parts[1]}" ;;
+      crate-test | clippy | loom | binary) row_deadline_from="the ${parts[1]}" ;;
       *) row_deadline_from="the scenario" ;;
     esac
     row_deadline_s=$(kind_deadline_s "${parts[1]}")
@@ -4640,6 +4729,7 @@ for index in "${!rows[@]}"; do
       crate_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" "${parts[*]:5}"
       ;;
     loom) loom_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" ;;
+    clippy) clippy_row "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" ;;
     binary) binary_row "$label" "${parts[0]}" "${parts[@]:2}" ;;
     *) scenario_row "$label" "${parts[0]}" "${parts[@]:1}" ;;
   esac

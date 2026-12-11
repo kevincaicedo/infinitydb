@@ -256,6 +256,16 @@ await-holding-invalid-types = [
     { path = "inf_foundation::bounded::Admission", reason = "the answer to a map's admit() carries its slot: it is matched in the step that admitted, before any await (ADR-0144 A2)" },
     { path = "inf_foundation::bounded::OccupiedSlot", reason = "a map's present entry is borrowed for one step: a resumed step admits its key again (ADR-0144 A2)" },
     { path = "inf_foundation::bounded::VacantSlot", reason = "a map's reservation is consumed before any await: a resumed step admits again (ADR-0144 A2)" },
+    # ADR-0241 I2: the coordinator's own fetch read whole is no receiver of
+    # its page's gather, which crosses suspensions, but a type of its own,
+    # listed with the types that carry it to the page's write, and with the
+    # read's answer that carries its bytes before they are billed.
+    { path = "inf_server::plane::query::query_leg::HereRead", reason = "a document read on the coordinator's cell is billed in the step that read it (ADR-0241 D2.4, I2)" },
+    { path = "inf_server::plane::query::WholeRead", reason = "a document read whole on the coordinator's cell is written in the step that read it (ADR-0241 D2.4, I2)" },
+    { path = "inf_server::plane::query::Fetched", reason = "a document read whole on the coordinator's cell is written in the step that read it (ADR-0241 D2.4, I2)" },
+    { path = "inf_server::plane::query::Merged", reason = "a document read whole on the coordinator's cell is written in the step that read it (ADR-0241 D2.4, I2)" },
+    { path = "inf_server::plane::query::Body", reason = "a document read whole on the coordinator's cell is written in the step that read it (ADR-0241 D2.4, I2)" },
+    { path = "inf_server::plane::query::Page", reason = "a document read whole on the coordinator's cell is written in the step that read it (ADR-0241 D2.4, I2)" },
 ]
 
 # INFINITY_STYLE "~70 lines per function" (review 2026-08-30 L18 R1; batch
