@@ -99,8 +99,10 @@ const IDX_LEG_VALIDATE_REBUILD: u8 = 6;
 const OP_QUERY_OP: u8 = 11;
 
 const QUERY_LEG_RANGE: u8 = 1;
-/// A count leg (ADR-0024 A2.1): a second leg kind under opcode 11.
+/// A count leg (ADR-0237 D7.1): a second leg kind under opcode 11.
 const QUERY_LEG_COUNT: u8 = 2;
+/// A fetch leg (ADR-0237 D8.1): one directed read of one record.
+const QUERY_LEG_FETCH: u8 = 3;
 
 const RESUME_NONE: u8 = 0;
 const RESUME_AFTER: u8 = 1;
@@ -566,11 +568,15 @@ pub enum QueryLeg<'a> {
         items: NonZeroU32,
         limit: Option<NonZeroU32>,
     },
-    /// A count page's leg (ADR-0024 A2.1): from `resume`, sought strictly
+    /// A count page's leg (ADR-0237 D7.1): from `resume`, sought strictly
     /// after its entry on the leg's own cell, or from the range's lower
     /// edge, examining at most `bound` entries, what the page has left of
     /// its quota. No items and no `LIMIT`: it buffers no match.
     Count { program: &'a [u8], resume: Option<LegPosition<'a>>, bound: NonZeroU32 },
+    /// One record read at its owner (ADR-0237 D8.1): a `$key` point when
+    /// `at` is `None`, a stub's document at `at` otherwise. It seeks
+    /// nothing; whether `program` and `at` pair is the peer's to check.
+    Fetch { program: &'a [u8], at: Option<LegPosition<'a>> },
 }
 
 /// Where a leg starts: a position `(key, pk)`, the whole of one (ADR-0141
@@ -819,6 +825,12 @@ pub enum CodecError {
     /// A count reply that matched more records than its examined entries
     /// denote (`COUNT_ENTRY_MEMBERS_MAX` an entry).
     MatchedOverExamined,
+    /// A fetch's page that ends `Budget` or `Limit`: a fetch reads one
+    /// record, so nothing follows its page.
+    FetchOpenEnd,
+    /// A fetch's page with a second item, or a frontier or an item at
+    /// another position than the record the fetch named.
+    FetchOffRecord,
 }
 
 impl fmt::Display for CodecError {
@@ -864,6 +876,8 @@ impl fmt::Display for CodecError {
             CodecError::MatchedOverExamined => {
                 write!(f, "count leg matched more than its entries denote")
             }
+            CodecError::FetchOpenEnd => write!(f, "fetch leg page has an open end"),
+            CodecError::FetchOffRecord => write!(f, "fetch leg page holds another record"),
         }
     }
 }
@@ -962,6 +976,10 @@ fn query_leg_len(leg: &QueryLeg<'_>) -> usize {
         QueryLeg::Count { program, resume, .. } => {
             let resume = resume.map_or(0, |r| r.encoded_len());
             (1usize + 4).saturating_add(bytes_len(program)).saturating_add(resume)
+        }
+        QueryLeg::Fetch { program, at } => {
+            let at = at.map_or(0, |at| at.encoded_len());
+            1usize.saturating_add(bytes_len(program)).saturating_add(at)
         }
     }
 }
@@ -1133,14 +1151,26 @@ fn encode_query_leg(token: FabricToken, leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
         QueryLeg::Count { program, resume, bound } => {
             out.push(QUERY_LEG_COUNT);
             encode_bytes(program, out);
-            match resume {
-                None => out.push(RESUME_NONE),
-                Some(at) => {
-                    out.push(RESUME_AFTER);
-                    encode_position(at, out);
-                }
-            }
+            encode_optional_position(resume, out);
             out.extend_from_slice(&bound.get().to_le_bytes());
+        }
+        QueryLeg::Fetch { program, at } => {
+            out.push(QUERY_LEG_FETCH);
+            encode_bytes(program, out);
+            encode_optional_position(at, out);
+        }
+    }
+}
+
+/// A count leg's resume or a fetch's record: `RESUME_NONE`, or
+/// `RESUME_AFTER` and the position. One writer for both kinds (ADR-0237
+/// D8.1); on a fetch the tag reads "a position follows" and seeks nothing.
+fn encode_optional_position(position: Option<LegPosition<'_>>, out: &mut Vec<u8>) {
+    match position {
+        None => out.push(RESUME_NONE),
+        Some(at) => {
+            out.push(RESUME_AFTER);
+            encode_position(at, out);
         }
     }
 }
@@ -1754,6 +1784,35 @@ pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
     Ok(page)
 }
 
+/// Decodes a fetch leg's page (ADR-0237 D8.5), read by the record `at` the
+/// fetch named: a stub's `(key, pk)`, or `(b"", key)` for a point. It is
+/// [`decode_page_reply`] and its shape, then a fetch's own: no open end,
+/// since a fetch reads one record, and nothing at another position than
+/// `at`, at most one item. **Total**: any bytes and any `at` answer a page
+/// or a typed error.
+///
+/// # Errors
+/// [`decode_page_reply`]'s, then `FetchOpenEnd`, then `FetchOffRecord`.
+pub fn decode_fetch_reply<'a>(
+    bytes: &'a [u8],
+    at: LegPosition<'_>,
+) -> Result<PageReply<'a>, CodecError> {
+    let page = decode_page_reply(bytes)?;
+    match page.end {
+        LegEnd::Budget | LegEnd::Limit => return Err(CodecError::FetchOpenEnd),
+        LegEnd::Exhausted | LegEnd::Refused(_) => {}
+    }
+    // The plant: a page at another record passes, as one leg's would.
+    let checked = !cfg!(inf_canary_fetch_reply_off_record);
+    let off = |position: &LegPosition<'_>| position.key != at.key || position.pk != at.pk;
+    let frontier_off = page.frontier.as_ref().is_some_and(off);
+    let item_off = page.items.iter().any(|item| off(&item.at));
+    if checked && (page.items.len() > 1 || frontier_off || item_off) {
+        return Err(CodecError::FetchOffRecord);
+    }
+    Ok(page)
+}
+
 /// The shape a leg's page holds (ADR-0141 D4): an open end names its
 /// frontier, items imply one, and a stub is the leg's one item, on which it
 /// ended `Budget`. The decoder refuses another shape; the encoder asserts it.
@@ -2010,16 +2069,26 @@ impl<'a> Reader<'a> {
             }
             QUERY_LEG_COUNT => {
                 let program = self.bytes()?;
-                // A count leg's seek is `After` by its kind: `At` and
-                // `Within` are no count leg's (ADR-0024 A2.1).
-                let resume = match self.u8()? {
-                    RESUME_NONE => None,
-                    RESUME_AFTER => Some(self.position()?),
-                    other => return Err(CodecError::InvalidTag(other)),
-                };
+                let resume = self.optional_position()?;
                 let bound = NonZeroU32::new(self.u32_le()?).ok_or(CodecError::CountBound)?;
                 Ok(QueryLeg::Count { program, resume, bound })
             }
+            QUERY_LEG_FETCH => {
+                let program = self.bytes()?;
+                let at = self.optional_position()?;
+                Ok(QueryLeg::Fetch { program, at })
+            }
+            other => Err(CodecError::InvalidTag(other)),
+        }
+    }
+
+    /// A count leg's resume or a fetch's record (ADR-0237 D7.1, D8.1): a
+    /// count leg seeks `After` by its kind and a fetch seeks nothing, so
+    /// `RESUME_AT` and `RESUME_WITHIN` are neither's.
+    fn optional_position(&mut self) -> Result<Option<LegPosition<'a>>, CodecError> {
+        match self.u8()? {
+            RESUME_NONE => Ok(None),
+            RESUME_AFTER => Ok(Some(self.position()?)),
             other => Err(CodecError::InvalidTag(other)),
         }
     }
@@ -2218,6 +2287,16 @@ mod tests {
             let bound = nz(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
             assert_eq!(decode_count_reply(&bytes[4..], bound), Err(error));
         }
+        // A fetch's seeds: the record read at, two varint-prefixed fields,
+        // then the reply (the fuzz target's fourth arm).
+        let fetch = |bytes: &'static [u8]| {
+            let mut reader = Reader { buf: bytes };
+            let at = reader.position().expect("a seed's record");
+            decode_fetch_reply(reader.buf, at).map(|page| page.items.len())
+        };
+        assert_eq!(fetch(seed!("fetch_reply")), Ok(1), "one inline item at its record");
+        assert_eq!(fetch(seed!("fetch_reply_off_record")), Err(CodecError::FetchOffRecord));
+        assert_eq!(fetch(seed!("fetch_reply_open_end")), Err(CodecError::FetchOpenEnd));
     }
 
     #[test]
@@ -2758,9 +2837,9 @@ mod tests {
         let fixed = HEADER_LEN + 8 + 1 + 2 + 1 + 4 + 4;
         assert_eq!((out[1], out.len()), (OP_QUERY_OP, fixed), "token, tag, program, seek, two u32");
         let mut bad = out.clone();
-        // Tags 1 and 2 are the range and count legs; 3 is no leg's.
-        bad[HEADER_LEN + 8] = 3;
-        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(3)));
+        // Tags 1 to 3 are the range, count and fetch legs; 4 is no leg's.
+        bad[HEADER_LEN + 8] = 4;
+        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(4)));
         let mut bad = out.clone();
         bad[HEADER_LEN + 8 + 1 + 2] = 4;
         assert_eq!(decode(&bad), Err(CodecError::InvalidTag(4)));
@@ -2784,6 +2863,82 @@ mod tests {
 
     fn position<'a>(key: &'a [u8], pk: &'a [u8]) -> LegPosition<'a> {
         LegPosition { key, pk }
+    }
+
+    #[test]
+    fn fetch_legs_round_trip_and_refuse_a_seek_a_batch_and_a_byte_more() {
+        for leg in [
+            QueryLeg::Fetch { program: b"p", at: None },
+            QueryLeg::Fetch { program: b"p", at: Some(position(b"k", b"doc:1")) },
+            QueryLeg::Fetch { program: &[], at: Some(position(b"", b"doc:1")) },
+        ] {
+            round_trip(&Op::QueryOp { token: token(3, 9), leg });
+        }
+        let leg = QueryLeg::Fetch { program: b"p", at: Some(position(b"k", b"d")) };
+        let mut out = Vec::new();
+        encode(&Op::QueryOp { token: token(0, 1), leg }, &mut out);
+        // The token, the tag, the program, `at`'s tag, the key and the pk.
+        let at = HEADER_LEN + 8 + 1 + 2;
+        assert_eq!(out.len(), at + 1 + 2 + 2, "nothing follows the record");
+        assert_eq!((out[HEADER_LEN + 8], out[at]), (QUERY_LEG_FETCH, RESUME_AFTER));
+        // A fetch names one record and seeks nothing.
+        for tag in [RESUME_AT, RESUME_WITHIN, 4] {
+            let mut bad = out.clone();
+            bad[at] = tag;
+            assert_eq!(decode(&bad), Err(CodecError::InvalidTag(tag)));
+        }
+        let mut longer = out.clone();
+        longer.push(0);
+        let len = (longer.len() - HEADER_LEN) as u32;
+        longer[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(decode(&longer), Err(CodecError::TrailingBytes));
+        let mut spliced = vec![CODEC_VERSION, OP_BATCH, 0, 0, 0, 0, 0, 0, 1];
+        spliced.extend_from_slice(&out);
+        let len = (spliced.len() - HEADER_LEN) as u32;
+        spliced[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(decode(&spliced), Err(CodecError::QueryOpInBatch));
+    }
+
+    #[test]
+    fn a_fetch_reply_is_one_record_at_its_position_under_a_closed_end() {
+        let at = position(b"k", b"doc:1");
+        let point = position(b"", b"doc:1");
+        let page = |end, frontier, items| PageReply { end, frontier, items };
+        let inline = |at| PageItem { at, body: ItemBody::Inline(b"{}") };
+        let bytes = |reply: &PageReply<'_>| {
+            let mut out = Vec::new();
+            encode_page_reply(reply, &mut out);
+            out
+        };
+        // Absent; read and rejected; a match; a stub's fetch the gate refused.
+        for (reply, read_at) in [
+            (page(LegEnd::Exhausted, None, vec![]), at),
+            (page(LegEnd::Exhausted, Some(at), vec![]), at),
+            (page(LegEnd::Exhausted, Some(at), vec![inline(at)]), at),
+            (page(LegEnd::Exhausted, Some(point), vec![inline(point)]), point),
+            (page(LegEnd::Refused(LegRefusal::CapacityBusy), None, vec![]), at),
+        ] {
+            assert_eq!(decode_fetch_reply(&bytes(&reply), read_at), Ok(reply));
+        }
+        let other = position(b"k", b"doc:2");
+        let stub = PageItem { at, body: ItemBody::Stub { stored_len: 70_000 } };
+        let refused = [
+            (page(LegEnd::Budget, Some(at), vec![]), CodecError::FetchOpenEnd),
+            (page(LegEnd::Limit, Some(at), vec![inline(at)]), CodecError::FetchOpenEnd),
+            (page(LegEnd::Budget, Some(at), vec![stub]), CodecError::FetchOpenEnd),
+            (page(LegEnd::Exhausted, Some(other), vec![]), CodecError::FetchOffRecord),
+            (page(LegEnd::Exhausted, Some(at), vec![inline(other)]), CodecError::FetchOffRecord),
+            (page(LegEnd::Exhausted, Some(at), vec![inline(at); 2]), CodecError::FetchOffRecord),
+            (page(LegEnd::Exhausted, Some(point), vec![inline(point)]), CodecError::FetchOffRecord),
+        ];
+        for (reply, error) in refused {
+            assert_eq!(decode_fetch_reply(&bytes(&reply), at), Err(error), "{reply:?}");
+        }
+        // The page's own refusals come first: a stub under a closed end.
+        let mut stubbed = bytes(&page(LegEnd::Budget, Some(at), vec![stub]));
+        stubbed[0] = LEG_END_EXHAUSTED;
+        assert_eq!(decode_fetch_reply(&stubbed, at), Err(CodecError::StubNotAlone));
+        assert_eq!(decode_fetch_reply(&[], at), Err(CodecError::Truncated));
     }
 
     #[test]
@@ -3628,5 +3783,12 @@ mod stream_tests {
         };
         assert!(chunk.last());
         assert_eq!(chunk.bytes(), b"$5\r\nhello\r\n");
+        let point = decode(include_bytes!("../fuzz/seeds/fabric_codec/fetch_point"));
+        assert!(matches!(point, Ok(Op::QueryOp { leg: QueryLeg::Fetch { at: None, .. }, .. })));
+        let stub = decode(include_bytes!("../fuzz/seeds/fabric_codec/fetch_stub"));
+        let at = Some(LegPosition { key: b"k", pk: b"doc:1" });
+        assert!(
+            matches!(stub, Ok(Op::QueryOp { leg: QueryLeg::Fetch { at: a, .. }, .. }) if a == at)
+        );
     }
 }

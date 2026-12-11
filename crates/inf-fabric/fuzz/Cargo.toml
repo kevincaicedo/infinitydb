@@ -15,6 +15,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 inf-fabric = { path = ".." }
+inf-foundation = { path = "../../inf-foundation" }
 
 [[bin]]
 name = "fabric_codec"

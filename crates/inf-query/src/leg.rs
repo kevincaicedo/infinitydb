@@ -31,7 +31,7 @@ use core::num::NonZeroU32;
 
 use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, EvalError};
-use inf_store::{IndexMember, IndexView, OpError, Resolved};
+use inf_store::{IndexMember, IndexView, OpError, PointRead, PointView, Resolved};
 
 use crate::access::RangeEdge;
 use crate::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
@@ -150,7 +150,10 @@ impl From<EvalError> for LegError {
 enum Record {
     /// Consumed by an earlier leg (`Within`): not this leg's.
     Before,
-    /// Expired, or refused by the residual: consumed.
+    /// Past its deadline at the read's clock: a range or count leg consumes
+    /// it as rejected, a point reads it absent (ADR-0237 D8.3).
+    Expired,
+    /// Refused by the residual: consumed.
     Rejected,
     Matched,
 }
@@ -197,7 +200,7 @@ pub fn run_leg<S: LegSink>(
             let resumed_pk = resumed.map(|(_, _, pk)| pk);
             match judge(&member, resumed_pk, request.residual, meter)? {
                 Record::Before => continue,
-                Record::Rejected => leg.pass(key, member.key()),
+                Record::Expired | Record::Rejected => leg.pass(key, member.key()),
                 Record::Matched => {
                     if let Some(end) = leg.buffer(view, &member, key)? {
                         return Ok(leg.ended(end));
@@ -319,7 +322,7 @@ pub fn run_count_leg(
             let matched = match judge(&member, None, request.residual, meter)? {
                 // A count leg resumes `After` an entry, so no member is before.
                 Record::Before => continue,
-                Record::Rejected => false,
+                Record::Expired | Record::Rejected => false,
                 Record::Matched => true,
             };
             leg.pass(key, member.key());
@@ -355,12 +358,96 @@ fn judge(
     let expired = member.is_expired();
     // The plant: an expired record is served under its stale entry.
     if expired && !cfg!(inf_canary_leg_serves_expired) {
-        return Ok(Record::Rejected);
+        return Ok(Record::Expired);
     }
     let Some(residual) = residual else { return Ok(Record::Matched) };
     let outcome =
         residual.eval(member.root(), QL_PREDICATE_FUEL, meter).map_err(LegError::Predicate)?;
     Ok(if outcome.verdict { Record::Matched } else { Record::Rejected })
+}
+
+/// A `$key` point's record judged (ADR-0237 D8.3): absent (no record, or
+/// one past its deadline, whatever its type), read and rejected (a live
+/// record the residual refuses, or a live record that is no document), or a
+/// match.
+#[derive(Debug)]
+pub enum PointFate<'p, 'a> {
+    Absent,
+    Rejected,
+    Matched(&'p PointView<'a>),
+}
+
+/// Judges a point's record by the legs' one [`judge`], its deadline before
+/// its type: a record that is no document is absent once expired.
+///
+/// # Errors
+/// The residual's [`LegError::Predicate`].
+pub fn judge_point<'p, 'a>(
+    read: &'p PointRead<'a>,
+    residual: Option<&PredicateVm>,
+    meter: &mut EntryMeter,
+) -> Result<PointFate<'p, 'a>, LegError> {
+    let view = match read {
+        PointRead::Absent | PointRead::NotDocument { expired: true } => {
+            return Ok(PointFate::Absent);
+        }
+        PointRead::NotDocument { expired: false } => return Ok(PointFate::Rejected),
+        PointRead::Document(view) => view,
+    };
+    Ok(match judge(&view.member(), None, residual, meter)? {
+        // `Before` needs a resume, which a point has none of.
+        Record::Before | Record::Expired => PointFate::Absent,
+        Record::Rejected => PointFate::Rejected,
+        Record::Matched => PointFate::Matched(view),
+    })
+}
+
+/// A `$key` point's fetch into `sink` (ADR-0237 D8.4): absent closes with
+/// no position; read and rejected closes at the record, `(b"", key)`; a
+/// match is its one inline item there, within the sink's allowance.
+///
+/// # Errors
+/// [`LegError`]: the residual's, the store's, or `Unfit` for a match past
+/// the sink's allowance.
+pub fn run_point<S: LegSink>(
+    read: &PointRead<'_>,
+    key: &[u8],
+    residual: Option<&PredicateVm>,
+    meter: &mut EntryMeter,
+    mut sink: S,
+) -> Result<S::Closed, LegError> {
+    let at = Some((&b""[..], key));
+    let view = match judge_point(read, residual, meter)? {
+        PointFate::Absent => return Ok(sink.close(PageEnd::Exhausted, None)),
+        PointFate::Rejected => return Ok(sink.close(PageEnd::Exhausted, at)),
+        PointFate::Matched(view) => view,
+    };
+    let stored = usize::try_from(view.stored_len()).unwrap_or(usize::MAX);
+    let write = |frame: &mut Vec<u8>, freeze: &mut FreezeScratch| view.write_stored(frame, freeze);
+    match sink.inline(b"", key, stored, write) {
+        Ok(()) => Ok(sink.close(PageEnd::Exhausted, at)),
+        Err(Unheld::Store(error)) => Err(LegError::Store(error)),
+        Err(Unheld::BodyLength) => Err(LegError::BodyLength),
+        Err(Unheld::Unfit) => Err(LegError::Unfit),
+    }
+}
+
+/// A `$key` point's count (ADR-0237 D8.6): `(matched, examined)`, a live
+/// record examined and a match counted, so `(1, 1)`, `(0, 1)` or, absent or
+/// expired, `(0, 0)`.
+///
+/// # Errors
+/// The residual's [`LegError::Predicate`].
+pub fn count_point(
+    read: &PointRead<'_>,
+    residual: Option<&PredicateVm>,
+    meter: &mut EntryMeter,
+) -> Result<(u32, u32), LegError> {
+    Ok(match judge_point(read, residual, meter)? {
+        PointFate::Absent => (0, 0),
+        PointFate::Rejected => (0, 1),
+        PointFate::Matched(_) => (1, 1),
+    })
 }
 
 /// A leg in flight: its sink, `F` in one buffer a leg, and the matches it

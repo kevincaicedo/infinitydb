@@ -6,10 +6,20 @@
 //! as a query leg's page reply, whose decoder is total in the same way and
 //! whose replies re-encode byte-exact at their measured length; and as a
 //! count leg's reply, its first four bytes the bound it is read under (0
-//! skips the arm), the rest the reply (ADR-0024 A2.7).
+//! skips the arm), the rest the reply (ADR-0237 D7). And as a fetch leg's
+//! reply, its leading two varint-prefixed fields the record it is read at,
+//! the rest the reply (ADR-0237 D8.5): a page at its record or a typed error.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+
+/// A varint-prefixed field and the bytes after it, or `None`.
+fn field(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, prefix) = inf_foundation::varint::decode_u64(data)?;
+    let rest = &data[prefix..];
+    let len = usize::try_from(len).ok().filter(|&len| len <= rest.len())?;
+    Some(rest.split_at(len))
+}
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(op) = inf_fabric::decode(data) {
@@ -31,5 +41,14 @@ fuzz_target!(|data: &[u8]| {
         inf_fabric::encode_count_reply(&reply, &mut reencoded);
         assert_eq!(reencoded.as_slice(), rest, "a count reply re-encodes byte-exact");
         assert_eq!(inf_fabric::count_reply_len(&reply), rest.len(), "its measure is its length");
+    }
+    if let Some((key, rest)) = field(data)
+        && let Some((pk, rest)) = field(rest)
+        && let Ok(page) = inf_fabric::decode_fetch_reply(rest, inf_fabric::LegPosition { key, pk })
+    {
+        assert!(page.items.len() <= 1, "a fetch's page holds one record at most");
+        let mut reencoded = Vec::with_capacity(rest.len());
+        inf_fabric::encode_page_reply(&page, &mut reencoded);
+        assert_eq!(reencoded.as_slice(), rest, "a fetch reply re-encodes byte-exact");
     }
 });

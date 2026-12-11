@@ -593,11 +593,11 @@ fn ql_page_cursor_bound() {
     assert_eq!(rest, count_page(None, false, 1, 1), "the entry after the token ends the drain");
 }
 
-/// The forms this build does not serve answer their line, byte for byte,
-/// before any frame: a `$key` point and a `.SCAN` statement (the stub's
-/// fetch, the table's last row, is `ql_page_stub_not_served`'s, since only a
-/// page that meets the stub first answers it). The same bytes in RESP3, the
-/// arity and syntax lines too;
+/// The form this build does not serve answers its line, byte for byte,
+/// before any frame: a `.SCAN` statement (the stub's fetch, the table's
+/// last row, is `ql_page_stub_not_served`'s, since only a page that meets
+/// the stub first answers it). The same bytes in RESP3, the arity and
+/// syntax lines too;
 /// a RESP2 subscriber's guard line; and the unavailable guard's line in both
 /// protocols, on a memory-only node whose `--conn-default-ns` names no
 /// namespace, until `SELECT` binds the connection and the statement reaches
@@ -606,7 +606,6 @@ fn ql_page_cursor_bound() {
 fn ql_page_not_served_and_guards() {
     let (server, _) = seeded("not-served");
     let mut c = Conn::open(server.port).expect("connect");
-    let point = b"-ERR 'inf.ql' a $key point is not served by this build\r\n".to_vec();
     let scan = b"-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n".to_vec();
     let arity = b"-ERR wrong number of arguments for 'inf.ql' command\r\n".to_vec();
     let syntax = b"-ERR syntax error\r\n".to_vec();
@@ -614,10 +613,6 @@ fn ql_page_not_served_and_guards() {
         if resp3 {
             assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
         }
-        let at = "SELECT * FROM docs WHERE $key = 'doc:1'";
-        assert_eq!(c.call(&["INF.QL", at]), point, "resp3 {resp3}");
-        let counted = "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'";
-        assert_eq!(c.call(&["INF.QL", counted]), point, "resp3 {resp3}");
         assert_eq!(c.call(&["INF.QL", "SELECT * FROM docs.SCAN"]), scan, "resp3 {resp3}");
         assert_eq!(c.call(&["INF.QL"]), arity, "resp3 {resp3}");
         assert_eq!(c.call(&["INF.QL", RANGE, "AAAA", "FOO"]), syntax, "resp3 {resp3}");
@@ -646,6 +641,88 @@ fn ql_page_not_served_and_guards() {
 /// ships alone: the page before it stands, its last pair the document
 /// before the stub and its cursor there, and the page that meets the stub
 /// first answers the stub fetch's not-served line, in both protocols.
+/// The first key `prefix:i` that lands on `cell` of `cells`.
+fn key_on(prefix: &str, cell: usize, cells: usize) -> String {
+    (0..)
+        .map(|i| format!("{prefix}:{i}"))
+        .find(|key| cell_of(key.as_bytes(), cells) == cell)
+        .expect("a key")
+}
+
+/// A `$key` point (ADR-0237 D8): from one connection, a key on each of four
+/// cells answers by its owner, never by the connection's cell. A live
+/// document the residual accepts is its one pair, the bytes `JSON.GET`
+/// answers; rejected, absent, expired, or a value that is not a document is
+/// no pair; the cursor is null. Its `COUNT(*)` is `[1, 1]` for a match,
+/// `[0, 1]` for a live record rejected or not a document, `[0, 0]` absent
+/// or expired. A token sent with a point is the invalid cursor's line; a
+/// document past one leg's bytes answers the not-served line. RESP2 and
+/// RESP3, the same bytes but the null.
+#[test]
+fn ql_page_point() {
+    const POINT_CELLS: usize = 4;
+    let server = start("point", POINT_CELLS);
+    let big = format!("{{\"price\":-1,\"pad\":\"{}\"}}", "x".repeat(70_000));
+    let mut docs = Vec::new();
+    for cell in 0..POINT_CELLS {
+        docs.push((key_on("doc", cell, POINT_CELLS), format!("{{\"price\":{cell}}}")));
+    }
+    let pairs = seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
+    for cell in 0..POINT_CELLS {
+        let (text, expiring) = (key_on("str", cell, POINT_CELLS), key_on("exp", cell, POINT_CELLS));
+        assert_eq!(c.call(&["SET", &text, "hello"]), b"+OK\r\n");
+        assert_eq!(c.call(&["SET", &format!("{expiring}s"), "hello", "PX", "1"]), b"+OK\r\n");
+        let doc = r#"{"price":9}"#;
+        assert_eq!(c.call(&["JSON.SET", &expiring, "$", doc]), b"+OK\r\n");
+        assert_eq!(c.call(&["PEXPIRE", &expiring, "1"]), b":1\r\n");
+        let over = key_on("big", cell, POINT_CELLS);
+        assert_eq!(c.call(&["JSON.SET", &over, "$", &big]), b"+OK\r\n");
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let stub = b"-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n";
+    let point = |key: &str, rest: &str| format!("SELECT * FROM docs WHERE $key = '{key}'{rest}");
+    let count =
+        |key: &str, rest: &str| format!("SELECT COUNT(*) FROM docs WHERE $key = '{key}'{rest}");
+    for resp3 in [false, true] {
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let none = page(None, resp3, &[]);
+        for cell in 0..POINT_CELLS {
+            let at = format!("cell {cell}, resp3 {resp3}");
+            let (key, pair) = (&docs[cell].0, &pairs[cell]);
+            let found = c.call(&["INF.QL", &point(key, "")]);
+            assert_eq!(found, page(None, resp3, &[pair.clone()]), "the point's pair, {at}");
+            let rejected = c.call(&["INF.QL", &point(key, " AND price < 0")]);
+            assert_eq!(rejected, none, "rejected, {at}");
+            let absent = format!("nope:{cell}");
+            assert_eq!(c.call(&["INF.QL", &point(&absent, "")]), none, "absent, {at}");
+            let expiring = key_on("exp", cell, POINT_CELLS);
+            assert_eq!(c.call(&["INF.QL", &point(&expiring, "")]), none, "expired, {at}");
+            let text = key_on("str", cell, POINT_CELLS);
+            assert_eq!(c.call(&["INF.QL", &point(&text, "")]), none, "not a document, {at}");
+            let mut counted = |statement: String| c.call(&["INF.QL", &statement]);
+            let pages = [
+                (counted(count(key, "")), (1, 1), "a match"),
+                (counted(count(key, " AND price < 0")), (0, 1), "rejected"),
+                (counted(count(&text, "")), (0, 1), "not a document"),
+                (counted(count(&absent, "")), (0, 0), "absent"),
+                (counted(count(&expiring, "")), (0, 0), "an expired document"),
+                (counted(count(&format!("{expiring}s"), "")), (0, 0), "an expired string"),
+            ];
+            for (reply, (matched, scanned), what) in pages {
+                assert_eq!(reply, count_page(None, resp3, matched, scanned), "{what}, {at}");
+            }
+            let token = c.call(&["INF.QL", &point(key, ""), "AAAA"]);
+            assert_eq!(token, b"-ERR invalid cursor\r\n", "a token with a point, {at}");
+            let over = key_on("big", cell, POINT_CELLS);
+            assert_eq!(c.call(&["INF.QL", &point(&over, "")]), stub, "past one leg's bytes, {at}");
+        }
+    }
+}
+
 #[test]
 fn ql_page_stub_not_served() {
     let server = start("stub", 1);

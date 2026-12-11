@@ -355,6 +355,12 @@ pub const QL_PAGE_FRAME_BYTES_MAX: usize = 4
 #[cfg(feature = "query")]
 const _: () = assert!(QL_PAGE_FRAME_BYTES_MAX == 1_788, "`*2`, a 1,768-character bulk, `*2000`");
 
+/// The records a `$key` point's count leg examines, its one (ADR-0237
+/// D8.6): the coordinator sends this bound and the peer refuses any other,
+/// a protocol refusal; the count reply's reader holds `examined` to it.
+#[cfg(feature = "query")]
+pub const QL_POINT_COUNT_BOUND: NonZeroU32 = NonZeroU32::MIN;
+
 /// Bytes of a count leg's reply (ADR-0024 A2.2): its end, its position's
 /// tag, the position at its longest, then `matched` and `examined`, each a
 /// `u32`. Owner: the coordinator, which refuses a longer reply as no leg's.

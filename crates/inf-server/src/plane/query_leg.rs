@@ -29,16 +29,18 @@ use inf_fabric::{
 use inf_query::access::{AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
     CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, Unheld,
-    run_count_leg, run_leg,
+    count_point, run_count_leg, run_leg, run_point,
 };
 use inf_query::limits::QL_SCAN_QUOTA;
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
-use inf_store::{IndexBinding, IndexReadRefusal, OpError};
+use inf_store::{IndexBinding, IndexReadRefusal, NsId, OpError, SlotRouter};
 use inf_wire::Refusal;
 
 use super::*;
-use crate::limits::{QL_LEG_BYTES_MAX, QL_LEG_FRAME_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
+use crate::limits::{
+    QL_LEG_BYTES_MAX, QL_LEG_FRAME_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX, QL_POINT_COUNT_BOUND,
+};
 
 /// The plane's one leg frame, reused leg after leg on its cell: the reply's
 /// bytes and the freeze frames a tree-form match borrows. Both are reserved
@@ -176,7 +178,96 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         QueryLeg::Count { program, resume, bound } => {
             count_answer(shared, program, resume, bound, frame)
         }
+        QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame),
     }
+}
+
+/// Whether this cell owns `key`, `cell_of(slot_of(key))`: a point is read
+/// on its key's owner alone (ADR-0237 D8.2).
+fn owns<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: &[u8],
+) -> bool {
+    // The plant: the point is read wherever its leg runs.
+    cfg!(inf_canary_ql_point_runs_here)
+        || shared.router.cell_of(SlotRouter::slot_of(key)) == shared.cell
+}
+
+/// A fetch leg's page (ADR-0237 D8.2, D8.4): a `$key` point's documents on
+/// its key's owner, its record read and judged at the read; `None` for
+/// every other pairing of program and `at`. A stub's fetch is among them:
+/// this build's coordinator sends none (its page answers the stub's
+/// not-served line), so a peer that meets one meets a broken coordinator.
+fn fetch_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    program: &[u8],
+    at: Option<LegPosition<'_>>,
+    frame: &mut LegFrame,
+) -> Option<Answer> {
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    let key = match (&access.step, access.projection, at) {
+        (AccessStep::PkGet { key }, Projection::Documents, None) => key,
+        (AccessStep::PkGet { .. }, Projection::Documents, Some(_))
+        | (AccessStep::PkGet { .. }, Projection::Count, _)
+        | (AccessStep::IndexRange { .. } | AccessStep::Scan, _, _) => return None,
+    };
+    if !owns(shared, key) {
+        return None;
+    }
+    let residual = access.residual.as_ref().map(PredicateVm::new);
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let mut meter = EntryMeter::new();
+    let LegFrame { bytes, freeze } = frame;
+    bytes.clear();
+    let now = shared.now.get();
+    let read = shared.store.borrow_mut().with_point(access.ns, key, now, |point| {
+        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, QL_LEG_BYTES_MAX);
+        let sink = FrameSink { writer, freeze };
+        run_point(&point, key, residual.as_ref(), &mut meter, sink)
+    });
+    Some(match read {
+        Ok(Ok(start)) => Answer::Frame(start),
+        Ok(Err(HeadOverGap)) => {
+            debug_assert!(false, "a fetch's head fits its bound");
+            dropped(bytes, ERR_LEG_INTERNAL)
+        }
+        // A document past one leg's bytes streams (ADR-0237 D8.4), which
+        // this build does not serve: the statement's not-served line.
+        Err(LegError::Unfit) => dropped(bytes, super::NOT_SERVED_STUB),
+        Err(error) => dropped(bytes, error_text(error)),
+    })
+}
+
+/// A `$key` point's count leg (ADR-0237 D8.6): its one record on its key's
+/// owner, no resume, bound `QL_POINT_COUNT_BOUND`; `None` for any other.
+fn point_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    (ns, key, residual): (NsId, &[u8], Option<&inf_query::predicate::PredicateProgram>),
+    resume: Option<LegPosition<'_>>,
+    bound: NonZeroU32,
+    frame: &mut LegFrame,
+) -> Option<Answer> {
+    if resume.is_some() || bound != QL_POINT_COUNT_BOUND || !owns(shared, key) {
+        return None;
+    }
+    let residual = residual.map(PredicateVm::new);
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let mut meter = EntryMeter::new();
+    let now = shared.now.get();
+    let counted = shared
+        .store
+        .borrow_mut()
+        .with_point(ns, key, now, |point| count_point(&point, residual.as_ref(), &mut meter));
+    let bytes = &mut frame.bytes;
+    bytes.clear();
+    let (matched, examined) = match counted {
+        Ok(counts) => counts,
+        Err(error) => return Some(dropped(bytes, error_text(error))),
+    };
+    let position = (examined > 0).then_some(LegPosition { key: b"", pk: key });
+    let reply = CountReply { end: CountEnd::Exhausted, position, matched, examined };
+    encode_count_reply(&reply, bytes);
+    Some(Answer::Frame(0))
 }
 
 /// A range leg's page, or `None` for bytes that are no leg of a documents
@@ -247,6 +338,15 @@ fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return None;
     }
     let access = AccessProgram::from_bytes(program).ok()?.decode();
+    if let AccessStep::PkGet { key } = &access.step {
+        return match access.projection {
+            Projection::Count => {
+                let point = (access.ns, &key[..], access.residual.as_ref());
+                point_count_answer(shared, point, resume, bound, frame)
+            }
+            Projection::Documents => None,
+        };
+    }
     let (binding, lo, hi) = match access.step {
         AccessStep::IndexRange { index, generation, lo, hi, .. } => {
             (IndexBinding { id: index, generation }, lo, hi)

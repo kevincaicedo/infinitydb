@@ -1758,6 +1758,9 @@ ordered_rows=(
   # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
   # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
   "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
+  # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
+  # or item is at another position than the record it named. Planted, such a page passes.
+  "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
   # The first poll runs in its class's spare, in its slot, where every later poll and the drop
   # find it (ADR-0194 D1's note), and a wake it raises is kept. Planted, the cell moves to another
   # slot of its class at the task's next activation, and the future reads a second address.
@@ -2469,6 +2472,9 @@ ordered_rows=(
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_limit assertion"
+  # A `$key` point's leg goes to its key's owner wherever the connection landed (ADR-0237
+  # D8.7). Planted, the point runs on the coordinator, and a key another cell owns reads absent.
+  "inf_canary_ql_point_runs_here crate-test infinityd test:ql_page ql_page_point the point's pair"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"

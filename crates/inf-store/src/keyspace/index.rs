@@ -747,6 +747,38 @@ impl Keyspace {
         self.existing_store_mut(ns)?.into_idx_mut().tree_mut(id).map(|tree| tree.insert(key, at))
     }
 
+    /// A `$key` point's read of the record at `key` in `ns` (ADR-0237 D8.2):
+    /// no index and no gate, so it is never refused; no store of `ns` here
+    /// reads absent. `now` is the read's one clock: the record is expired by
+    /// it, and an expired one is reaped by the store's expiry path after
+    /// `read` returns, so the reader alone judges it.
+    #[cfg(feature = "doc")]
+    pub fn with_point<R>(
+        &mut self,
+        ns: NsId,
+        key: &[u8],
+        now: Nanos,
+        read: impl FnOnce(crate::PointRead<'_>) -> R,
+    ) -> R {
+        let (out, reap) = match self.existing_store(ns) {
+            None => (read(crate::PointRead::Absent), None),
+            Some(store) => {
+                let arena: &inf_alloc::Arena = &store.arena;
+                let index: &crate::index::Index = &store.index;
+                let parts = (arena, index, &store.docs);
+                let (point, reap) =
+                    crate::index_read::point_read(parts, store.cfg.hasher, key, now);
+                (read(point), reap)
+            }
+        };
+        if let Some(addr) = reap
+            && let Some(mut store) = self.existing_store_mut(ns)
+        {
+            store.reap_expired_listed(vec![addr], now);
+        }
+        out
+    }
+
     /// The one gate a read of an index passes (ADR-0215 D5; ADR-0142 D4):
     /// the binding against the catalog, then the index's state on this cell,
     /// before any entry is read. `read` runs on the serving tree; what it

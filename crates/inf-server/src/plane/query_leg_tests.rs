@@ -332,3 +332,92 @@ fn a_gate_refusal_is_the_legs_class_by_its_reply() {
         assert_eq!(super::leg_refusal(refusal), Ok(class), "{refusal:?}");
     }
 }
+
+/// A leg through the fabric arm on cell 1: its staged reply's bytes, or
+/// `None` for a protocol refusal.
+fn answered(rig: &Rig, leg: inf_fabric::QueryLeg<'_>) -> Option<Vec<u8>> {
+    let op = Op::QueryOp { token: FabricToken(1), leg };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let owner = &rig.cells[1].plane.shared;
+    let now = rig.clock.now();
+    super::fabric::handle_fabric_op(
+        owner,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => {
+            Some(scratch.as_bytes()[*start..*end].to_vec())
+        }
+        [(_, _, StagedReply::Refused)] => None,
+        other => panic!("one staged reply, bytes or refused: {}", other.len()),
+    }
+}
+
+/// The first key `prefix<i>` whose owner is `cell` of the rig's two.
+fn key_on(rig: &Rig, prefix: &str, cell: u16) -> Vec<u8> {
+    let router = rig.cells[1].plane.shared.router;
+    let owned = |key: &Vec<u8>| router.cell_of(inf_store::SlotRouter::slot_of(key)) == CellId(cell);
+    (0..).map(|i| format!("{prefix}{i}").into_bytes()).find(owned).expect("a key")
+}
+
+fn point_program(key: &[u8], projection: Projection) -> Vec<u8> {
+    let step = AccessStep::PkGet { key: key.to_vec() };
+    let access = Access { ns: NsId(0), projection, limit: None, step, residual: None };
+    encode(&access).expect("a valid program").as_bytes().to_vec()
+}
+
+/// A `$key` point on its key's owner (ADR-0237 D8.2, D8.6): a fetch is the
+/// record's one inline item at `(b"", key)`, absent no position; its count
+/// `(1, 1)` or `(0, 0)` at bound 1. Every pairing no coordinator sends is
+/// the peer's protocol refusal: a point with a record, a point off its
+/// owner, a fetch of a count program, a stub's fetch (this build sends
+/// none), a point's count with a resume or another bound.
+#[test]
+fn a_peer_point_reads_its_owners_record_and_refuses_what_no_point_sends() {
+    use inf_fabric::{CountEnd, LegPosition, QueryLeg, decode_count_reply, decode_fetch_reply};
+    // No index: a write needs no bracket, and a point reads none.
+    let rig = Rig::new(2);
+    let (mine, theirs, gone) = (key_on(&rig, "k", 1), key_on(&rig, "k", 0), key_on(&rig, "g", 1));
+    {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        let doc = JsonParser::new().parse(br#"{"v":1}"#).expect("json");
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        let now = rig.clock.now();
+        ks.db_mut(0).json_set(&mine, &doc, JsonSetOptions::default(), now).expect("set");
+    }
+    let documents = point_program(&mine, Projection::Documents);
+    let at = LegPosition { key: b"", pk: &mine };
+    let fetch = |program: &[u8], at| answered(&rig, QueryLeg::Fetch { program, at });
+    let bytes = fetch(&documents, None).expect("a fetch's page");
+    let page = decode_fetch_reply(&bytes, at).expect("one record at its position");
+    assert_eq!((page.end, page.frontier, page.items.len()), (LegEnd::Exhausted, Some(at), 1));
+    let absent = fetch(&point_program(&gone, Projection::Documents), None).expect("a page");
+    assert_eq!(absent, b"\x00\x00\x00", "absent: no position, no item");
+    assert_eq!(fetch(&documents, Some(at)), None, "a point with a record");
+    assert_eq!(fetch(&point_program(&theirs, Projection::Documents), None), None, "off its owner");
+    assert_eq!(fetch(&point_program(&mine, Projection::Count), None), None, "a count program");
+    assert_eq!(fetch(&program(Projection::Documents, 1), Some(at)), None, "a stub's fetch");
+    let nz = |n| core::num::NonZeroU32::new(n).expect("nonzero");
+    let count = |key: &[u8], resume, bound| {
+        let program = point_program(key, Projection::Count);
+        answered(&rig, QueryLeg::Count { program: &program, resume, bound: nz(bound) })
+    };
+    let one = count(&mine, None, 1).expect("a count");
+    let one = decode_count_reply(&one, nz(1)).expect("read at bound 1");
+    assert_eq!(
+        (one.end, one.position, one.matched, one.examined),
+        (CountEnd::Exhausted, Some(at), 1, 1)
+    );
+    let none = count(&gone, None, 1).expect("a count");
+    let none = decode_count_reply(&none, nz(1)).expect("read at bound 1");
+    assert_eq!((none.position, none.matched, none.examined), (None, 0, 0), "absent");
+    assert_eq!(count(&mine, None, 2), None, "another bound");
+    assert_eq!(count(&mine, Some(at), 1), None, "a resume");
+    assert_eq!(count(&theirs, None, 1), None, "off its owner");
+}

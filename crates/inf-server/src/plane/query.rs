@@ -26,12 +26,15 @@ use std::borrow::Cow;
 
 use inf_doc::{SerializeOpts, serialize_into};
 use inf_fabric::{
-    CountEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek, decode_count_reply,
+    CountEnd, LegEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek,
+    decode_count_reply, decode_fetch_reply,
 };
 use inf_query::access::{AccessStep, Projection};
 use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
 use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
-use inf_query::merge::{ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, Step, seek_for};
+use inf_query::merge::{
+    ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, Shipped, Step, seek_for,
+};
 use inf_query::page::Seek;
 use inf_query::partiql::{CatalogView, QlError, compile};
 use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
@@ -43,8 +46,8 @@ use super::ns_ddl::{SendRefused, send_query_leg};
 use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
 use super::*;
 use crate::limits::{
-    QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS,
-    QL_REFILL_ROUNDS_MAX, decimal_digits,
+    QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX,
+    QL_POINT_COUNT_BOUND, QL_RECEIVERS, QL_REFILL_ROUNDS_MAX, decimal_digits,
 };
 
 // A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
@@ -58,7 +61,6 @@ const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
 const ERR_STALE: &str = "ERR stale query, re-issue the statement";
 const ERR_PAGE_INTERNAL: &str = "ERR internal: query page";
-const NOT_SERVED_POINT: &str = "ERR 'inf.ql' a $key point is not served by this build";
 const NOT_SERVED_SCAN: &str = "ERR 'inf.ql' a .SCAN statement is not served by this build";
 const NOT_SERVED_STUB: &str =
     "ERR 'inf.ql' a document over one leg's bytes is not served by this build";
@@ -382,10 +384,21 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     let compiled = compile(text, &Catalog(&shared.store.borrow())).map_err(QlFailure::Statement)?;
     let access = &compiled.access;
+    // Each form's leg (ADR-0237 D8.7): a point's arms come before the
+    // cursor's scope, which has none for a point, so its token is refused.
     let count = match (&access.step, access.projection) {
         (AccessStep::IndexRange { .. }, Projection::Documents) => false,
         (AccessStep::IndexRange { .. }, Projection::Count) => true,
-        (AccessStep::PkGet { .. }, _) => return Err(QlFailure::NotServed(NOT_SERVED_POINT)),
+        (AccessStep::PkGet { key }, projection) => {
+            if token.is_some() {
+                return Err(QlFailure::Cursor(CursorRefusal::BadCursor));
+            }
+            let program = compiled.program.as_bytes();
+            return match projection {
+                Projection::Documents => point_page(shared, units, proto, program, key).await,
+                Projection::Count => point_count_page(shared, units, proto, program, key).await,
+            };
+        }
         (AccessStep::Scan, _) => return Err(QlFailure::NotServed(NOT_SERVED_SCAN)),
     };
     let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
@@ -419,6 +432,82 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let (close, emitted) = gather.merge(shared, units, proto, &ask, &mut merge).await?;
     let cursor = PageCursor::of_merge(close, &scope, limit, merge.emitted())?;
     Ok(Page { cursor, body: Body::Rows { gather, emitted } })
+}
+
+/// The cell a `$key` point's leg goes to, its key's owner wherever the
+/// connection landed (ADR-0237 D8.7), so its page does not depend on it.
+fn point_owner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: &[u8],
+) -> CellId {
+    // The plant: the point runs on the coordinator whatever its owner.
+    if cfg!(inf_canary_ql_point_runs_here) {
+        return shared.cell;
+    }
+    shared.router.cell_of(SlotRouter::slot_of(key))
+}
+
+/// A `$key` point's documents page (ADR-0237 D8.4): one `Fetch` to its
+/// key's owner, run here when this cell owns it, its reply read at the
+/// record `(b"", key)`: no pair, or the record's one pair, the cursor null.
+async fn point_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    program: &[u8],
+    key: &[u8],
+) -> Result<Page, QlFailure> {
+    let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
+    let mut gather = Gather::new(Rc::clone(&shared.node), cells, 0);
+    let owner = point_owner(shared, key);
+    let leg = QueryLeg::Fetch { program, at: None };
+    let at = LegPosition { key: b"", pk: key };
+    let page = if owner == shared.cell {
+        gather.fetched_here(shared, leg, at)?
+    } else {
+        let outcome = match send_query_leg(shared, units, owner, leg).await {
+            Ok(waiter) => waiter.await,
+            Err(refused) => return Err(QlFailure::Send(refused.into_reply(shared, proto))),
+        };
+        gather.fetched_from(shared, owner, outcome, at)?
+    };
+    let mut emitted = Vec::with_capacity(page.items().len());
+    for item in page.items() {
+        match item.shipped {
+            Shipped::Inline { handle, .. } => emitted.push(gather.held(handle)?),
+            // `decode_fetch_reply` refuses a stub: a fetch's end is closed.
+            Shipped::Stub { .. } => return Err(QlFailure::LegInternal),
+        }
+    }
+    Ok(Page { cursor: PageCursor::Done, body: Body::Rows { gather, emitted } })
+}
+
+/// A `$key` point's `COUNT(*)` page (ADR-0237 D8.6): one `Count` leg to its
+/// key's owner at bound `QL_POINT_COUNT_BOUND`, its page `[matched,
+/// examined]`, the cursor null. A shape the reader admits at bound 1 that
+/// no point sends is the leg's error: an open end (a point has no next
+/// page), more matched than examined, a position not at its record.
+async fn point_count_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    program: &[u8],
+    key: &[u8],
+) -> Result<Page, QlFailure> {
+    let owner = point_owner(shared, key);
+    let bound = QL_POINT_COUNT_BOUND;
+    let leg = QueryLeg::Count { program, resume: None, bound };
+    let counted = count_leg(shared, units, proto, owner, leg, bound).await?;
+    match counted.end {
+        CountEnd::Exhausted => {}
+        CountEnd::Budget | CountEnd::Refused(_) => return Err(QlFailure::LegInternal),
+    }
+    let off_record = counted.position.as_ref().is_some_and(|at| !at.key.is_empty() || at.pk != key);
+    if counted.matched > counted.examined || off_record {
+        return Err(QlFailure::LegInternal);
+    }
+    let body = Body::Count { count: counted.matched, scanned: counted.examined };
+    Ok(Page { cursor: PageCursor::Done, body })
 }
 
 /// A count page's drain: its sums and where it ends, a leg's position on its
@@ -708,6 +797,77 @@ impl Gather {
                 }
                 Step::Close(close) => return Ok((close, emitted)),
                 Step::Stuck => return Err(QlFailure::Stuck),
+            }
+        }
+    }
+
+    /// A fetch run on this cell (ADR-0237 D8.5): its reply copied once out
+    /// of the frame and read at its record `at` before it is held.
+    fn fetched_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        leg: QueryLeg<'_>,
+        at: LegPosition<'_>,
+    ) -> Result<LegPage, QlFailure> {
+        let derive = Derive::of(shared);
+        let cell = shared.cell;
+        let read = |answer: Result<&[u8], &'static str>| match answer {
+            Ok(bytes) => {
+                let mut receiver = shared.take_reply_buf();
+                receiver.extend_from_slice(bytes);
+                let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+                self.fetch_ingest(&derive, (cell, at), receiver, recycle)
+            }
+            Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
+        };
+        run_here(shared, leg, read).unwrap_or(Err(QlFailure::LegInternal))
+    }
+
+    /// A peer fetch's outcome, read by its type as [`settle`](Self::settle)
+    /// reads a leg's, its bytes read at its record `at`.
+    fn fetched_from<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        cell: CellId,
+        outcome: OwnedOutcome,
+        at: LegPosition<'_>,
+    ) -> Result<LegPage, QlFailure> {
+        match outcome {
+            OwnedOutcome::Reply(reply) if reply.is_error() => {
+                Err(QlFailure::Leg(LegLine::Peer(reply)))
+            }
+            OwnedOutcome::Reply(reply) => {
+                let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+                self.fetch_ingest(&Derive::of(shared), (cell, at), reply.into_bytes(), recycle)
+            }
+            // A stream answers a document past one leg's bytes, which this
+            // build's peer does not open.
+            OwnedOutcome::Ok
+            | OwnedOutcome::Int(_)
+            | OwnedOutcome::Nil
+            | OwnedOutcome::Bool(_)
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => Err(QlFailure::LegInternal),
+        }
+    }
+
+    /// A fetch's reply where it enters: `decode_fetch_reply` at its record
+    /// first, so a page of another record or an open end is no fetch's; a
+    /// point meets no gate, so a refused end is no point's either. Then it
+    /// is held as a leg's reply is.
+    fn fetch_ingest(
+        &mut self,
+        derive: &Derive,
+        (cell, at): (CellId, LegPosition<'_>),
+        bytes: Vec<u8>,
+        recycle: &mut impl FnMut(Vec<u8>),
+    ) -> Result<LegPage, QlFailure> {
+        let read = decode_fetch_reply(&bytes, at).map(|page| page.end);
+        match read {
+            Ok(LegEnd::Exhausted) => self.ingest(derive, (cell, None), bytes, recycle),
+            Ok(LegEnd::Limit | LegEnd::Budget | LegEnd::Refused(_)) | Err(_) => {
+                recycle(bytes);
+                Err(QlFailure::LegInternal)
             }
         }
     }

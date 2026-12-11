@@ -226,20 +226,7 @@ impl<'a> IndexView<'a> {
         out: &mut Vec<u8>,
         scratch: &mut inf_doc::FreezeScratch,
     ) -> Result<(), crate::OpError> {
-        // The fault point: the leg's freeze bounded under every body, so a
-        // tree-form record's freeze fails once its header is written, and
-        // the freeze's own error path cuts `out` back. Only a leg's write
-        // reaches it, never a command's read, a log record or replay; and
-        // only a tree's, the one form whose freeze reads the bound, so a
-        // point that fired failed its write.
-        let tree = DocStore::is_tree_form(member.record);
-        let body_bytes_max =
-            if tree && inf_foundation::fault::fire(crate::fault::IDX_LEG_FREEZE_FAIL) {
-                0
-            } else {
-                inf_doc::limits::DOC_BYTES_MAX
-            };
-        self.docs.write_frozen(member.record, out, scratch, body_bytes_max)
+        write_leg_stored(self.docs, member.record, out, scratch)
     }
 
     /// What the gate applies after the call: the finding, if this read made
@@ -344,6 +331,100 @@ impl<'a> IndexView<'a> {
         }
         Ok(false)
     }
+}
+
+/// A leg's write of a record's stored bytes, an index member's or a
+/// point's: one path, so both meet the same freeze bound and fault point.
+fn write_leg_stored(
+    docs: &DocStore,
+    record: RecordView<'_>,
+    out: &mut Vec<u8>,
+    scratch: &mut inf_doc::FreezeScratch,
+) -> Result<(), crate::OpError> {
+    // The fault point: the leg's freeze bounded under every body, so a
+    // tree-form record's freeze fails once its header is written, and the
+    // freeze's own error path cuts `out` back. Only a leg's write reaches
+    // it, never a command's read, a log record or replay; and only a
+    // tree's, the one form whose freeze reads the bound, so a point that
+    // fired failed its write.
+    let tree = DocStore::is_tree_form(record);
+    let body_bytes_max = if tree && inf_foundation::fault::fire(crate::fault::IDX_LEG_FREEZE_FAIL) {
+        0
+    } else {
+        inf_doc::limits::DOC_BYTES_MAX
+    };
+    docs.write_frozen(record, out, scratch, body_bytes_max)
+}
+
+/// A `$key` point's read of one record (ADR-0237 D8.2): no index, no gate.
+/// The record is judged by its reader, its expiry at the read's clock: an
+/// expired one is reaped only after the read.
+#[derive(Debug)]
+pub enum PointRead<'a> {
+    /// No record holds the key, or no store of the namespace is here.
+    Absent,
+    /// A record that is no document, expired or not at the read's clock.
+    NotDocument { expired: bool },
+    /// A document, handed as the index gate hands a member.
+    Document(PointView<'a>),
+}
+
+/// A point's document: its member and the store its bytes are written from.
+pub struct PointView<'a> {
+    member: IndexMember<'a>,
+    docs: &'a DocStore,
+}
+
+impl core::fmt::Debug for PointView<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PointView").field("member", &self.member).finish_non_exhaustive()
+    }
+}
+
+impl<'a> PointView<'a> {
+    /// The record as a member, for the legs' one `judge`.
+    #[must_use]
+    pub fn member(&self) -> IndexMember<'a> {
+        self.member
+    }
+
+    /// [`IndexView::stored_len`] for the point's record.
+    #[must_use]
+    pub fn stored_len(&self) -> u32 {
+        self.docs.canonical_len(self.member.record)
+    }
+
+    /// [`IndexView::write_stored`] for the point's record.
+    ///
+    /// # Errors
+    /// As [`IndexView::write_stored`]: `out` is cut back on an error.
+    pub fn write_stored(
+        &self,
+        out: &mut Vec<u8>,
+        scratch: &mut inf_doc::FreezeScratch,
+    ) -> Result<(), crate::OpError> {
+        write_leg_stored(self.docs, self.member.record, out, scratch)
+    }
+}
+
+/// The record at `key` in a store's parts at `now`, and its address when it
+/// is expired, for the caller to reap after the read.
+pub(crate) fn point_read<'a>(
+    (arena, index, docs): (&'a Arena, &Index, &'a DocStore),
+    hasher: KeyHasher,
+    key: &[u8],
+    now: Nanos,
+) -> (PointRead<'a>, Option<ArenaAddr>) {
+    let found = index.find(hasher.hash(key), |addr| record_at(arena, addr).key() == key);
+    let Some(addr) = found else { return (PointRead::Absent, None) };
+    let record = record_at(arena, addr);
+    let expired = record.is_expired(now);
+    let reap = expired.then_some(addr);
+    let Some(root) = doc_root_at(arena, docs, addr, record.encoded_len()) else {
+        return (PointRead::NotDocument { expired }, reap);
+    };
+    let member = IndexMember { key: record.key(), root, record, expired };
+    (PointRead::Document(PointView { member, docs }), reap)
 }
 
 fn key_of<'a>(member: &Option<IndexMember<'a>>) -> &'a [u8] {
