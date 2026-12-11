@@ -873,6 +873,12 @@ pub static MATRIX: &[Case] = &[
          (`$-1`, RESP3 `_`). An empty page with a cursor is not the end",
     ),
     skip(
+        &["INF.QL", "SELECT COUNT(*) FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S11): a `SELECT COUNT(*)` page is the cursor, then this \
+         page's count and what it examined (index entries; a point's one record; `.SCAN`'s \
+         records), two integers; a client sums the pages",
+    ),
+    skip(
         &["INF.QL", "SELECT * FROM docs WHERE price >= 0", "AAAA"],
         "InfinityDB extension (M4.5-S11, ADR-0172 D1): a cursor that does not decode or is \
          another statement's is `ERR invalid cursor`, as `SCAN` answers; an index cursor whose \
