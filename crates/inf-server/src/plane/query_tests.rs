@@ -989,11 +989,13 @@ fn an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock() {
 /// read and holds what it read (ADR-0237 D8.3, D8.4), the rows a peer's
 /// fetch answers, on cell 0: a version that matches is its item; rewritten
 /// so the residual refuses it, it is read and rejected, absent to the page;
-/// a stub shrunk under one leg since its leg is its item, written as its
-/// pair, the version read. The plant `inf_canary_ql_fetch_unjudged` skips
-/// the residual: the rewritten version is served. The shrunk row is a base
-/// row: `inf_canary_ql_fetch_inline_dropped` drops a peer's chunk alone,
-/// and this cell holds its read whole either way.
+/// rewritten to a match under another index key, it is absent at its old
+/// entry and its item at its new one; a stub shrunk under one leg since its
+/// leg is its item, written as its pair, the version read. The plant
+/// `inf_canary_ql_fetch_unjudged` skips the residual: the rewritten version
+/// is served. The moved and shrunk rows are base rows: no plant reaches the
+/// entry's lookup, and `inf_canary_ql_fetch_inline_dropped` drops a peer's
+/// chunk alone, this cell holding its read whole either way.
 #[test]
 fn an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it() {
     use inf_fabric::LegPosition;
@@ -1013,6 +1015,13 @@ fn an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it() {
     write_doc(&rig, 0, &pk, r#"{"v":60,"keep":0}"#, None);
     let rejected = answered(&fetch_own(&rig, &mut gather, 0, &judged, at));
     assert_eq!(rejected, Answered::Absent, "own cell, rewritten to fail the residual");
+    write_doc(&rig, 0, &pk, r#"{"v":62,"keep":1}"#, None);
+    let moved = answered(&fetch_own(&rig, &mut gather, 0, &judged, at));
+    assert_eq!(moved, Answered::Absent, "own cell, moved off its entry");
+    let k62 = v_key(62);
+    let at62 = LegPosition { key: &k62, pk: &pk };
+    let entry = answered(&fetch_own(&rig, &mut gather, 0, &judged, at62));
+    assert_eq!(entry, Answered::Item, "own cell, a match at its new entry");
     let (shrunk, k61) = (rig.key_on(0, "shrunk"), v_key(61));
     let pad = "x".repeat(70_000);
     write_doc(&rig, 0, &shrunk, &format!(r#"{{"v":61,"pad":"{pad}"}}"#), None);
