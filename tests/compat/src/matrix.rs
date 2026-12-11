@@ -855,7 +855,14 @@ pub static MATRIX: &[Case] = &[
         "InfinityDB extension (M4.5-S11, ADR-0143 A2): `INF.QL '<statement>' [cursor]` runs \
          one statement of the PartiQL subset (`docs/partiql-subset.md`) and answers one page; a \
          word past the cursor is `ERR syntax error`. No Redis command has it, so no case \
-         byte-compares; infinityd's ql_page test pins every reply below",
+         byte-compares; infinityd's ql_page test pins every reply below but the index \
+         refusals' and `.SCAN`'s, whose own tests pin them",
+    ),
+    skip(
+        &["INF.QL", "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'"],
+        "InfinityDB deviation (M4.5-S11, until 2026-12-31): a `$key` point and a document over \
+         one leg's stored bytes answer `ERR 'inf.ql' … is not served by this build`; a `.SCAN` \
+         statement answers the same until 2027-01-15",
     ),
     skip(
         &["INF.QL", "SELECT * FROM docs WHERE price >= 0"],

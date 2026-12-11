@@ -20,7 +20,7 @@ both, plus a namespace-bound fan-out/tier lane
 (`tests/compat/tests/node_diff.rs`); node-topology deviations are pinned
 byte-exact there, never silently excused.
 
-**Corpus:** 698 compared executions · 88 documented deviations · 0 tolerated failures.
+**Corpus:** 698 compared executions · 89 documented deviations · 0 tolerated failures.
 **Surface:** 93 commands — 41 full · 45 partial · 0 stub · 4 extension · 3 internal.
 
 Status vocabulary: `full` = behavior-contract equivalent (recorded deviations
@@ -290,7 +290,8 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 
 ### `INF.QL`
 
-- InfinityDB extension (M4.5-S11, ADR-0143 A2): `INF.QL '<statement>' [cursor]` runs one statement of the PartiQL subset (`docs/partiql-subset.md`) and answers one page; a word past the cursor is `ERR syntax error`. No Redis command has it, so no case byte-compares; infinityd's ql_page test pins every reply below
+- InfinityDB extension (M4.5-S11, ADR-0143 A2): `INF.QL '<statement>' [cursor]` runs one statement of the PartiQL subset (`docs/partiql-subset.md`) and answers one page; a word past the cursor is `ERR syntax error`. No Redis command has it, so no case byte-compares; infinityd's ql_page test pins every reply below but the index refusals' and `.SCAN`'s, whose own tests pin them
+- InfinityDB deviation (M4.5-S11, until 2026-12-31): a `$key` point and a document over one leg's stored bytes answer `ERR 'inf.ql' … is not served by this build`; a `.SCAN` statement answers the same until 2027-01-15
 - InfinityDB extension (M4.5-S11, ADR-0141 D4): a `SELECT *` page is a two-element array, the same bytes in RESP2 and RESP3 but for the null: the cursor, then each match's key and its `JSON.GET` text, in index order. The cursor, at most 1,768 characters, is sent back unchanged after the statement; on the last page it is null (`$-1`, RESP3 `_`). An empty page with a cursor is not the end
 - InfinityDB extension (M4.5-S11, ADR-0172 D1): a cursor that does not decode or is another statement's is `ERR invalid cursor`, as `SCAN` answers; an index cursor whose index, namespace or cell count moved is `ERR stale query, re-issue the statement`; a `.SCAN` cursor whose run, namespace or table changed is `ERR scan restarted, re-issue the statement`, and a `COUNT(*)` summed before it is void
 - InfinityDB extension (M4.5-S11, ADR-0172 D1): an index that cannot serve answers `TRYAGAIN index capacity in use` or `ERR index limit reached`, a scan pace that is full `TRYAGAIN scan capacity in use`; a refused statement is `ERR` and its `docs/partiql-subset.md` §7 text
