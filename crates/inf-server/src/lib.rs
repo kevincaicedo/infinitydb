@@ -76,6 +76,8 @@ pub use durable::{
 // Durable-config vocabulary re-exported for the assembly tier: bins name
 // `inf-server` only (dep-DAG), and `DurableConfig`'s fields are these
 // types — an assembly cannot fill one without naming them.
+#[cfg(feature = "doc")]
+pub use exec::PathCacheKeyMismatch;
 #[doc(hidden)]
 pub use exec::parse_cursor;
 pub use exec::{

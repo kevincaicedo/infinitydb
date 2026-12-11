@@ -2316,6 +2316,9 @@ ordered_rows=(
   "inf_canary_patch_stop_declines crate-test inf-store test:index_maint_meter a_building_index_stop_in_place_is_noted a patch refused for a never-kept build"
   # ADR-0239 I3: an entry is its text. Planted, the walk matches on the hash alone.
   "inf_canary_path_cache_hash_is_identity crate-test inf-doc lib a_shared_path_hash_is_two_entries answered another program"
+  # ADR-0239 D2.3: a plane refuses a node whose path cache was keyed under another secret.
+  # Planted, the compare is skipped and the mismatched node builds its plane.
+  "inf_canary_path_cache_pair_unchecked crate-test inf-server lib the_path_cache_key_is_the_node_secret_derived built its plane"
   # ADR-0239 D2.1: the path cache hashes under its own key. Planted, it hashes under the fixed
   # secret's derivation, and the chosen paths share one chain.
   "inf_canary_path_cache_public_hash crate-test inf-doc lib chosen_paths_spread_under_a_drawn_secret longest chain"

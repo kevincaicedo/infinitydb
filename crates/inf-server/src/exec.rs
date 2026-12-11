@@ -623,6 +623,26 @@ pub struct NodeState {
     pub(crate) doc_log: RefCell<json::DocLogScratch>,
 }
 
+/// A node whose path cache was keyed under a secret its keyspace does not
+/// hold: the plane is refused before any owner serves (ADR-0239 D2.3). Each
+/// side is named by its key's identity, which names a key without revealing it.
+#[cfg(feature = "doc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathCacheKeyMismatch {
+    /// The identity of the key the node's path cache holds.
+    pub cache: inf_foundation::KeyHashId,
+    /// The identity of the key the keyspace's secret derives for the cache.
+    pub keyspace: inf_foundation::KeyHashId,
+}
+
+#[cfg(feature = "doc")]
+impl core::fmt::Display for PathCacheKeyMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let PathCacheKeyMismatch { cache, keyspace } = self;
+        write!(f, "keyed {cache}, where the keyspace's secret derives {keyspace}")
+    }
+}
+
 /// Cell-owned command state, built only after cache reservation succeeds.
 /// The default-initializable state stays inline; field access through
 /// Deref adds no allocation or shared ownership (ADR-0146 D2).
@@ -769,6 +789,20 @@ impl NodeInfo {
         report.doc_scratch_bytes += self.json_parser.borrow().scratch_bytes() as u64
             + self.json_ingest_buf.borrow().capacity() as u64
             + self.doc_log.borrow().bytes() as u64;
+    }
+
+    /// Whether this node's path cache derived its key from `keyspace`, the
+    /// keyspace's hasher, as the plane's build checks before any owner serves
+    /// (ADR-0239 D2.3): the node and the keyspace are built by two call
+    /// sites, so their agreement is checked where they meet.
+    #[cfg(feature = "doc")]
+    pub(crate) fn check_path_cache_key(
+        &self,
+        keyspace: inf_foundation::KeyHasher,
+    ) -> Result<(), PathCacheKeyMismatch> {
+        let cache = self.path_cache.borrow().key_identity();
+        let keyspace = keyspace.derive(inf_doc::DOC_PATH_CACHE_DOMAIN).identity();
+        if cache == keyspace { Ok(()) } else { Err(PathCacheKeyMismatch { cache, keyspace }) }
     }
 }
 

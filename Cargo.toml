@@ -464,6 +464,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_patch_at_namespace)',
     'cfg(inf_canary_patch_stop_declines)',
     'cfg(inf_canary_path_cache_hash_is_identity)',
+    'cfg(inf_canary_path_cache_pair_unchecked)',
     'cfg(inf_canary_path_cache_public_hash)',
     'cfg(inf_canary_path_check_skipped)',
     'cfg(inf_canary_path_meter_off)',

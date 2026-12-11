@@ -228,6 +228,60 @@ fn a_refused_peer_plane_never_arms_a_listener() {
     }
 }
 
+/// The seed of P1's node secret, in the source so a red replays.
+#[cfg(feature = "doc")]
+const PAIRED_SEED: u64 = 0x5062_0000_0000_00D2;
+
+/// ADR-0239 D2.3: a plane builds only over a node whose path cache derived
+/// its key from the keyspace's secret. Matched, the falsifier's control: a
+/// node of the keyspace's seeded secret builds its plane, and its cache's
+/// key is that secret's derivation under the cache's domain, neither the
+/// secret itself nor the statement cache's derivation. Mismatched: a node of
+/// the fixed test secret beside the same keyspace is refused, typed; its
+/// group fails and no listener arms. Oracle: `KeyHasher::identity`. Red
+/// when the plane skips the compare.
+#[cfg(feature = "doc")]
+#[test]
+fn the_path_cache_key_is_the_node_secret_derived() {
+    use crate::cache_boot::CacheBootStatus;
+    use inf_foundation::KeyHasher;
+    let secret = KeyHasher::from_seed(PAIRED_SEED);
+    let seeded = || KeyspaceSeed::Uncataloged {
+        cfg: StoreConfig { hasher: secret, ..StoreConfig::default() },
+        specs: Vec::new(),
+    };
+    let derived = |hasher: KeyHasher| hasher.derive(inf_doc::DOC_PATH_CACHE_DOMAIN).identity();
+
+    let (node, admission) =
+        NodeInfo::try_new(crate::ConfigStore::default(), secret).expect("fixture cache allocation");
+    let node = Rc::new(node);
+    let matched = peer_plane(Rc::clone(&node), admission, seeded());
+    assert!(matched.is_ok(), "the matched node's plane is refused: {:?}", matched.err());
+    let cache = node.path_cache.borrow().key_identity();
+    assert_eq!(cache, derived(secret), "the cache's key is the secret's derivation");
+    assert_ne!(cache, secret.identity(), "the cache's key is the placing key");
+    let statement = secret.derive(b"infinitydb/ql-statement-cache/v1").identity();
+    assert_ne!(cache, statement, "the cache's key is the statement cache's");
+
+    let (first, second) = permits();
+    let group = first.reader();
+    let (mut reactor, mut plane) = plane(first);
+    let (node, admission) = NodeInfo::try_new(crate::ConfigStore::default(), KeyHasher::default())
+        .expect("fixture cache allocation");
+    let node = node.into_boot_group(second);
+    let refused = peer_plane(node, admission, seeded())
+        .err()
+        .expect("a node keyed under another secret built its plane");
+    let mismatch =
+        crate::PathCacheKeyMismatch { cache: derived(KeyHasher::default()), keyspace: cache };
+    assert_eq!(refused, PlaneBuildError::PathCacheKey(mismatch), "the typed refusal");
+    assert_eq!(group.status(), CacheBootStatus::Failed, "the group must fail");
+    submit_two_iterations(&mut reactor, &mut plane);
+    assert_eq!(reactor.driver().arms, 0, "a refused peer plane must prevent accepts");
+    let error = plane.take_boot_error().expect("the peer's refusal must reach boot");
+    assert!(error.to_string().contains("cache or plane build"), "{error}");
+}
+
 #[cfg(feature = "doc")]
 #[test]
 fn cache_refusal_never_arms_a_peer_listener() {
