@@ -1449,6 +1449,10 @@ impl CellIndexes {
         let bytes = core::mem::take(&mut self.scratch.bytes);
         self.scratch.old.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
         self.scratch.new.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
+        // I16: nothing but this diff changes a tree between its share's admit
+        // and here (ADR-0227 D4's premise), so the share's need still holds.
+        let current = |tree: &IndexTree| tree.share_current();
+        debug_assert!(self.table.trees().all(|(_, t)| current(t)), "a tree moved under its share");
         let limits = EvalLimits { max_matches };
         let end = BracketDiff { indexes: self, bytes: &bytes, ctx, limits }.run();
         match end {

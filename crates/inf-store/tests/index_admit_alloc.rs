@@ -151,3 +151,31 @@ fn an_indexed_write_settles_its_admit_untaxed() {
     assert_eq!(ks.idx_counters_total().admit_calls, admits + 1, "VACUOUS: no admit settled");
     assert_eq!(taxed(&ks) - taxed_before, 0, "the planted admit tax ran in the settle");
 }
+
+/// The skip (ADR-0227 D5, I15): a one-entry write into a tree whose standing
+/// chunk owns its need opens no reservation, so nothing is taken and the
+/// close gives nothing back, and its commit half still calls no allocator.
+/// The first write into the empty trees owns nothing and is held, tier 1:
+/// the witness that the fit test reads what the tree owns. Planted, the skip
+/// is taken without its fit test: the first write's draws find nothing owned.
+#[test]
+fn a_one_entry_write_into_a_standing_chunk_opens_no_share() {
+    let mut ks = fixture();
+    let before = ks.idx_counters_total();
+    let first = after_publication(&mut ks, &[b"doc"], |s| json_set(s, b"doc", &doc(0..1)));
+    assert_eq!(ks.idx_backing().reserve_short, 0, "the first write drew what it did not own");
+    assert_eq!(first, 0, "the first write: the commit-half called the allocator");
+    let held = ks.idx_counters_total();
+    assert_eq!(held.reserve_skipped, before.reserve_skipped, "an empty tree owns nothing");
+    assert!(held.reserve_chunks > before.reserve_chunks, "VACUOUS: the first write took no chunk");
+    let second = after_publication(&mut ks, &[b"doc2"], |s| json_set(s, b"doc2", &doc(1..2)));
+    assert_eq!(second, 0, "the skipped write: the commit-half called the allocator");
+    let skipped = ks.idx_counters_total();
+    assert_eq!(skipped.reserve_skipped, held.reserve_skipped + 2, "both trees skip");
+    assert_eq!(skipped.reserve_chunks, held.reserve_chunks, "the skip takes nothing");
+    assert_eq!(ks.idx_backing().reserve_short, 0, "a skipped draw found nothing owned");
+    for id in [IDX_N, IDX_S] {
+        assert_eq!(entries(&ks, id), 2, "index {} holds both writes", id.0);
+        assert!(!ks.idx_tree(NS, id).expect("attached").holds_reservation(), "a share outlived");
+    }
+}

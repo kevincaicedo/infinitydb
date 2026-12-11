@@ -22,7 +22,7 @@ use crate::index_reconcile::NotedRefs;
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexMemory, IndexTree};
 use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{IDX_RECLAIM_QUEUE_MAX, POOL_SPARE_CHUNKS_KEEP};
-use crate::ordered::{AppendError, Keep, OrderedMapError, PkRef};
+use crate::ordered::{AppendError, Keep, OrderedMapError, PkRef, Taken, TreeStage};
 
 const _: () = assert!(INDEXES_PER_NODE_MAX <= u64::BITS as usize, "a mask bit an attach ordinal");
 
@@ -234,10 +234,18 @@ impl MarkedTree {
         reserved
     }
 
-    /// A held share no insert reaches any more; see [`IndexTree::relax`].
-    pub(crate) fn relax(&mut self) {
-        self.tree.relax();
+    /// The admit's share for one stage; see [`IndexTree::reserve_stage`].
+    pub(crate) fn reserve_stage(&mut self, stage: TreeStage) -> Result<Taken, OrderedMapError> {
+        let taken = self.tree.reserve_stage(stage);
         self.refresh();
+        taken
+    }
+
+    /// A held share no insert reaches any more; see [`IndexTree::relax`].
+    pub(crate) fn relax(&mut self) -> bool {
+        let relaxed = self.tree.relax();
+        self.refresh();
+        relaxed
     }
 
     /// A refused admit's share goes back: the reservation is as it found it.

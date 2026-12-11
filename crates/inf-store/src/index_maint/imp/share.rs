@@ -3,26 +3,40 @@
 //! the bracket's close.
 
 use super::*;
+use crate::ordered::{Taken, TreeStage};
 
 /// One admit's reservation while its trees are taken (ADR-0227 D5, I3):
 /// dropped unkept, every tree it reserved gives back this admit's share,
 /// so a refusal returns what the admit took before its `Err` leaves.
 struct Taking<'a> {
     table: &'a mut AttachTable,
+    /// Trees whose share this admit changed: skipped, held, raised or
+    /// relaxed. An `Owned` share it found and kept is not one of them.
     taken: u64,
     /// Chunks the trees' shares allocated, a refused one's included.
     chunks: u64,
+    /// Trees this admit skipped, a refused one's included.
+    skipped: u64,
 }
 
 impl Taking<'_> {
-    /// `ins` inserts' need on the tree at `ord`. The fault point stands in
-    /// for the allocator's refusal once the tree's share is held, so a
-    /// planted refusal gives back this tree's share too.
+    /// `ins` inserts' share of the tree at `ord`, its tier the tree's choice
+    /// (ADR-0227 D5). The fault point stands in for the allocator's refusal
+    /// once the tree's share is made, so a planted refusal puts this tree's
+    /// share back too.
     fn reserve(&mut self, ord: usize, ins: NonZeroU32) -> Result<(), EvalStop> {
         let tree = self.table.tree_at(ord);
-        let taken = tree.reserve(ins).map_err(reserve_stop)?;
-        self.taken |= 1 << ord;
-        self.chunks += u64::from(taken);
+        match tree.reserve_stage(TreeStage { ins }).map_err(reserve_stop)? {
+            Taken::Skipped => {
+                self.taken |= 1 << ord;
+                self.skipped += 1;
+            }
+            Taken::Kept => {}
+            Taken::Held { chunks } => {
+                self.taken |= 1 << ord;
+                self.chunks += u64::from(chunks);
+            }
+        }
         if fault::fire(crate::fault::IDX_RESERVE_REFUSE) {
             return Err(EvalStop::Capacity);
         }
@@ -41,8 +55,9 @@ impl Taking<'_> {
     /// A held share at `ord` that no insert reaches any more: its need
     /// falls to nothing, and a refusal later in this admit restores it.
     fn relax(&mut self, ord: usize) {
-        self.table.tree_at(ord).relax();
-        self.taken |= 1 << ord;
+        if self.table.tree_at(ord).relax() {
+            self.taken |= 1 << ord;
+        }
     }
 
     /// The admit holds what it took: the mask of the trees it reserved.
@@ -113,7 +128,7 @@ impl CellIndexes {
         let building = self.scratch.apart_ord().filter(|_| site != Site::Replay);
         let keys = self.scratch.write_keys.len();
         let walk = self.table.ordinals(mask);
-        let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
+        let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0, skipped: 0 };
         let (mut refused, mut short) = (None, None);
         for ord in walk {
             let Some(ins) = NonZeroU32::new(ins.at(ord)) else {
@@ -137,6 +152,7 @@ impl CellIndexes {
             break;
         }
         self.store_counters.reserve_chunks += taking.chunks;
+        self.store_counters.reserve_skipped += taking.skipped;
         match refused {
             None => {
                 self.scratch.reserved |= taking.keep();
@@ -178,10 +194,11 @@ impl CellIndexes {
     }
 
     /// The `ins = 0` arm's trees (I6): every held share relaxes, and
-    /// nothing is asked of the allocator.
+    /// nothing is asked of the allocator. An `Owned` share holds nothing to
+    /// relax and stays to the close.
     pub(super) fn relax_trees(&mut self) {
         for ord in self.table.ordinals(self.scratch.reserved) {
-            self.table.tree_at(ord).relax();
+            let _relaxed = self.table.tree_at(ord).relax();
         }
     }
 

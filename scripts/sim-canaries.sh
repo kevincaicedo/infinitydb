@@ -3886,6 +3886,10 @@ ordered_rows=(
   # The one-value read charges what the evaluator charges (ADR-0217 D6). Planted, it spends
   # nothing: the value it answers is the evaluator's, so only what is left of the meter shows it.
   "inf_canary_single_uncharged crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is charged as the evaluator's"
+  # The skip opens no share where tier 1's need fits what the tree owns free (ADR-0227 D5, I15).
+  # Planted, the skip is taken without its fit test: the first write into an empty tree draws
+  # from nothing owned, and the short is counted.
+  "inf_canary_skip_uncovered crate-test inf-store test:index_admit_alloc a_one_entry_write_into_a_standing_chunk_opens_no_share the first write drew what it did not own"
   # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
   # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
   # every slot retired reads it, `Full` where `Exhausted`.
