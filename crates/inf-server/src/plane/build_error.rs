@@ -36,6 +36,9 @@ pub enum PlaneBuildError {
     /// The producer's stream limits were refused (ADR-0229 D9): a node of
     /// more cells than a cell's stream slots.
     ReplyStreams(inf_foundation::bounded::CapError),
+    /// The node's path cache was keyed under another secret (ADR-0239 D2.3).
+    #[cfg(feature = "doc")]
+    PathCacheKey(crate::PathCacheKeyMismatch),
 }
 
 impl core::fmt::Display for PlaneBuildError {
@@ -54,6 +57,8 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::WaitNodes(refused) => write!(f, "the wait nodes: {refused}"),
             PlaneBuildError::Waiters(refused) => write!(f, "{refused}"),
             PlaneBuildError::ReplyStreams(refused) => write!(f, "the reply streams: {refused}"),
+            #[cfg(feature = "doc")]
+            PlaneBuildError::PathCacheKey(refused) => write!(f, "the path cache: {refused}"),
         }
     }
 }

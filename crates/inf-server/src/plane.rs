@@ -1257,6 +1257,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let streams =
             crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
         let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
+        #[cfg(all(feature = "doc", not(inf_canary_path_cache_pair_unchecked)))]
+        node.check_path_cache_key(store.hasher()).map_err(PlaneBuildError::PathCacheKey)?;
         #[cfg(feature = "doc")]
         let producer =
             StreamMark::build(streams.streams_max).map_err(PlaneBuildError::ReplyStreams)?;

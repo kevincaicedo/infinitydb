@@ -3,6 +3,7 @@
 use inf_alloc::CountingAllocator;
 use inf_doc::ProgramCache;
 use inf_doc::limits::{PROGRAM_CACHE_ENTRIES_MAX, ProgramCacheCapacity};
+use inf_foundation::KeyHasher;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
@@ -18,7 +19,7 @@ fn capacity_boundary_refuses_before_any_allocation() {
     for requested in [0, 1024, usize::from(PROGRAM_CACHE_ENTRIES_MAX)] {
         let capacity = ProgramCacheCapacity::try_from(requested).unwrap();
         let before = ALLOC.thread_allocations();
-        let cache = ProgramCache::try_new(capacity).unwrap();
+        let cache = ProgramCache::try_new(capacity, KeyHasher::default()).unwrap();
         let allocations = ALLOC.thread_allocations() - before;
         assert_eq!(allocations, if requested == 0 { 0 } else { 2 });
         assert!(cache.is_empty());
@@ -28,12 +29,12 @@ fn capacity_boundary_refuses_before_any_allocation() {
 #[test]
 fn either_metadata_reservation_can_refuse_without_replacing_the_cache() {
     let capacity = ProgramCacheCapacity::try_from(4).unwrap();
-    let mut current = ProgramCache::try_new(capacity).unwrap();
+    let mut current = ProgramCache::try_new(capacity, KeyHasher::default()).unwrap();
     current.get_or_compile(b"$.kept", 4096).unwrap();
     let before = (current.len(), current.bytes(), current.hits(), current.misses());
     for skip in 0..2 {
         let guard = ALLOC.refuse_after(skip).unwrap();
-        let replacement = ProgramCache::try_new(capacity);
+        let replacement = ProgramCache::try_new(capacity, KeyHasher::default());
         let triggered = guard.was_triggered();
         drop(guard);
         assert!(triggered, "reservation refusal was never reached");
@@ -48,7 +49,9 @@ fn either_metadata_reservation_can_refuse_without_replacing_the_cache() {
 
 #[test]
 fn resident_byte_gauge_matches_independent_allocation_census() {
-    let mut cache = ProgramCache::try_new(ProgramCacheCapacity::try_from(4).unwrap()).unwrap();
+    let mut cache =
+        ProgramCache::try_new(ProgramCacheCapacity::try_from(4).unwrap(), KeyHasher::default())
+            .unwrap();
     for i in 0..32 {
         let text = format!("$.key{i}");
         let reported = cache.bytes();

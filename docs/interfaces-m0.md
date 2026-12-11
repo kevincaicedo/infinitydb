@@ -38,7 +38,7 @@ pub mod rng {
     pub struct SplitMix64;                 // seeded, deterministic
 }
 pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0232)
-pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232)
+pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232); `derive(&self, domain)` — a key for one table (ADR-0238 D5.1)
 pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64;
 pub fn crc16(data: &[u8]) -> u16;                  // XMODEM, Redis Cluster vectors
 pub fn hashtag(key: &[u8]) -> &[u8];               // Redis Cluster {tag} rule
@@ -55,8 +55,8 @@ pub mod tripwire { /* frozen counter names */ }
 > `hash64` is the digest and places nothing. No signature of this block
 > changes; its two comments name ADR-0232.
 
-> **ADR-0239 (2026-12-11), implementation open:** the JSONPath program cache, one a cell, hashes a path's text with SipHash-1-3 under a key derived from the node's secret for that cache alone, so its buckets share no bits with key placement or the statement cache.
-> It refuses a text over the namespace's path limit before it looks it up or hashes it. Not built: until then it hashes with a fixed public function, the one table a client can fill for which the note above does not yet hold.
+> **ADR-0239 (2026-12-11):** the JSONPath program cache, one a cell, hashes a path's text with SipHash-1-3 under a key derived from the node's secret for that cache alone, so its buckets share no bits with key placement or the statement cache.
+> It refuses a text over the namespace's path limit before it looks it up or hashes it.
 
 ## 2. `inf-alloc` (implemented — the code is the spec)
 

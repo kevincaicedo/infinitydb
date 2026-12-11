@@ -50,7 +50,7 @@ use inf_store::{
     WallAnchor,
 };
 
-use crate::harness::{STEP_NS_FLOOR, node_hasher};
+use crate::harness::{STEP_NS_FLOOR, node_hasher, node_info};
 use crate::lift::LiftNs;
 
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
@@ -2353,7 +2353,7 @@ pub(crate) fn boot_meshed(
             driver
         };
         let pool = BufferPool::new(128, 1024);
-        let (node_info, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let (node_info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         node.nodes.push(Rc::clone(&node_info));

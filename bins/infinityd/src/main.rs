@@ -1331,11 +1331,13 @@ type Boot = Option<(
 
 /// Cache refusal crosses the same boot Result before a listener can be created.
 /// The node holds the cell's boot arrival until its plane is built (ADR-0149 D1).
+/// `hasher` is the cell's, the one its keyspace takes (ADR-0239 D2.2).
 fn boot_node_info(
     config: inf_server::ConfigStore,
+    hasher: KeyHasher,
     permit: inf_server::CacheBootPermit,
 ) -> std::io::Result<(Rc<NodeInfo>, inf_server::ClientAdmission)> {
-    let (node, admission) = NodeInfo::try_new(config)
+    let (node, admission) = NodeInfo::try_new(config, hasher)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
     Ok((node.into_boot_group(permit), admission))
 }
@@ -1413,7 +1415,7 @@ fn cell_main(
     }
     let config = inf_server::ConfigStore::with_path_cache_capacity(args.doc_path_cache_capacity)
         .with_boot_capacity(args.boot_capacity);
-    let (node, admission) = or_exit!(cell, boot_node_info(config, cache_permit));
+    let (node, admission) = or_exit!(cell, boot_node_info(config, hasher, cache_permit));
     mark(11); // setup:pool
     let mut pool = BufferPool::new(args.buffers, args.buf_size);
     mark(12); // setup:driver
@@ -2071,7 +2073,7 @@ mod cache_boot_tests {
             let mut group = inf_server::CacheBootGroup::new(core::num::NonZeroU16::MIN);
             let permit = group.next().unwrap();
             let guard = ALLOC.refuse_after(skip).unwrap();
-            let result = boot_node_info(config, permit);
+            let result = boot_node_info(config, KeyHasher::default(), permit);
             let triggered = guard.was_triggered();
             drop(guard);
             assert!(triggered, "cache reservation was not reached");

@@ -623,6 +623,26 @@ pub struct NodeState {
     pub(crate) doc_log: RefCell<json::DocLogScratch>,
 }
 
+/// A node whose path cache was keyed under a secret its keyspace does not
+/// hold: the plane is refused before any owner serves (ADR-0239 D2.3). Each
+/// side is named by its key's identity, which names a key without revealing it.
+#[cfg(feature = "doc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathCacheKeyMismatch {
+    /// The identity of the key the node's path cache holds.
+    pub cache: inf_foundation::KeyHashId,
+    /// The identity of the key the keyspace's secret derives for the cache.
+    pub keyspace: inf_foundation::KeyHashId,
+}
+
+#[cfg(feature = "doc")]
+impl core::fmt::Display for PathCacheKeyMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let PathCacheKeyMismatch { cache, keyspace } = self;
+        write!(f, "keyed {cache}, where the keyspace's secret derives {keyspace}")
+    }
+}
+
 /// Cell-owned command state, built only after cache reservation succeeds.
 /// The default-initializable state stays inline; field access through
 /// Deref adds no allocation or shared ownership (ADR-0146 D2).
@@ -700,12 +720,17 @@ impl NodeInfo {
     /// connections. A refused cache reservation publishes no node or config. The
     /// client registry is minted here with its one admission, returned beside the
     /// node for the plane that accepts this cell's connections; a node built with
-    /// no plane drops it.
+    /// no plane drops it. `hasher` is the node's key hasher, its keyspace's: the
+    /// path cache keys under its own derivation of it (ADR-0239 D2.2).
     pub fn try_new(
         config: ConfigStore,
+        hasher: inf_foundation::KeyHasher,
     ) -> Result<(Self, ClientAdmission), std::collections::TryReserveError> {
         #[cfg(feature = "doc")]
-        let path_cache = inf_doc::ProgramCache::try_new(config.path_cache_capacity())?;
+        let path_cache = inf_doc::ProgramCache::try_new(config.path_cache_capacity(), hasher)?;
+        // A build without documents keeps no table a client fills by path (L11).
+        #[cfg(not(feature = "doc"))]
+        let _ = hasher;
         let (clients, admission) = ClientRegistry::with_admission();
         let node = Self {
             state: NodeState { config: RefCell::new(config), clients, ..NodeState::default() },
@@ -717,8 +742,10 @@ impl NodeInfo {
         Ok((node, admission))
     }
 
+    /// A node under the fixed test secret, beside a keyspace of
+    /// `StoreConfig::default()`'s (ADR-0239 D2.2): fixtures and bare harnesses.
     pub fn try_default() -> Result<(Self, ClientAdmission), std::collections::TryReserveError> {
-        Self::try_new(ConfigStore::default())
+        Self::try_new(ConfigStore::default(), inf_foundation::KeyHasher::default())
     }
 
     /// Installs the boot reader and holds this cell's arrival, which only
@@ -762,6 +789,20 @@ impl NodeInfo {
         report.doc_scratch_bytes += self.json_parser.borrow().scratch_bytes() as u64
             + self.json_ingest_buf.borrow().capacity() as u64
             + self.doc_log.borrow().bytes() as u64;
+    }
+
+    /// Whether this node's path cache derived its key from `keyspace`, the
+    /// keyspace's hasher, as the plane's build checks before any owner serves
+    /// (ADR-0239 D2.3): the node and the keyspace are built by two call
+    /// sites, so their agreement is checked where they meet.
+    #[cfg(feature = "doc")]
+    pub(crate) fn check_path_cache_key(
+        &self,
+        keyspace: inf_foundation::KeyHasher,
+    ) -> Result<(), PathCacheKeyMismatch> {
+        let cache = self.path_cache.borrow().key_identity();
+        let keyspace = keyspace.derive(inf_doc::DOC_PATH_CACHE_DOMAIN).identity();
+        if cache == keyspace { Ok(()) } else { Err(PathCacheKeyMismatch { cache, keyspace }) }
     }
 }
 
@@ -1372,7 +1413,7 @@ fn execute_db(
             }
         }
         CommandId::InfPut => inf_move_put(argv, store, &cx.node, now, &mut w),
-        // ---- M3-S11/S12 · `JSON.*` document family (ADR-0041) ----
+        // ---- `JSON.*` document family (ADR-0239) ----
         CommandId::JsonSet
         | CommandId::JsonGet
         | CommandId::JsonMget

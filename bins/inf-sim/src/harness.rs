@@ -712,6 +712,16 @@ pub(crate) fn node_hasher(seed: u64) -> KeyHasher {
     KeyHasher::from_seed(seed ^ 0x4B45_5948_4153_4845)
 }
 
+/// A cell's node for a scenario, under the scenario's secret: its path
+/// cache keys under the same secret as the cell's keyspace, so the plane's
+/// pair check passes (ADR-0239 D2.2, D2.3). Every plane build calls this.
+pub(crate) fn node_info(
+    seed: u64,
+    config: inf_server::ConfigStore,
+) -> (NodeInfo, inf_server::ClientAdmission) {
+    NodeInfo::try_new(config, node_hasher(seed)).expect("fixture cache allocation")
+}
+
 impl Oracle {
     fn new(keys: usize, namespaces: u16) -> Oracle {
         let cfg = StoreConfig { initial_keys: keys, ..Default::default() };
@@ -1609,7 +1619,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                 .expect("a scenario's boot capacity");
             config = config.with_boot_capacity(capacity);
         }
-        let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+        let (node, admission) = node_info(scenario.seed, config);
         let node = Rc::new(node);
         node.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
         if scenario.timeout_secs != 0 {

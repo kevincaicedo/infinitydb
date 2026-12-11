@@ -29,7 +29,7 @@ use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, NsSpec, SlotRouter, StoreConfig};
 
 use super::owners::OwnersJudge;
-use super::{FROZEN_MESH, REFUSAL_FRAME, STEP_NS_FLOOR, namespace_specs, node_hasher};
+use super::{FROZEN_MESH, REFUSAL_FRAME, STEP_NS_FLOOR, namespace_specs, node_hasher, node_info};
 use crate::census::{CellFacts, CensusVerdict};
 use crate::driver::{Clause, Violations};
 use crate::net::{CellNet, Plant, SimDriver, drain_violations, listener_fd};
@@ -327,7 +327,7 @@ impl Rig {
             let cell = u16::try_from(i).expect("a u16 cell");
             let net = CellNet::new(cell, seed, Plant::None);
             let config = leg_config(maxclients, first_generation);
-            let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+            let (node, admission) = node_info(seed, config);
             let node = Rc::new(node);
             node.rng_state.set(seed ^ (0xCA9A_0000 + i as u64));
             nodes.push(Rc::clone(&node));

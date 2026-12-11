@@ -55,7 +55,8 @@ impl Candidate {
             .expect("the compat boot capacity fits one cell");
         let config = inf_server::ConfigStore::default().with_boot_capacity(capacity);
         let (node, admission) =
-            inf_server::NodeInfo::try_new(config).expect("fixture cache allocation");
+            inf_server::NodeInfo::try_new(config, inf_foundation::KeyHasher::default())
+                .expect("fixture cache allocation");
         let cx = ConnCx {
             node: std::rc::Rc::new(node),
             ..ConnCx::try_default().expect("fixture cache allocation")

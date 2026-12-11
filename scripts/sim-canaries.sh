@@ -2314,6 +2314,14 @@ ordered_rows=(
   # A building index's stop in the in-place lane is noted, never declined (ADR-0223 D15).
   # Planted, it declines to the lowered B, which refuses a patch the holders admit.
   "inf_canary_patch_stop_declines crate-test inf-store test:index_maint_meter a_building_index_stop_in_place_is_noted a patch refused for a never-kept build"
+  # ADR-0239 I3: an entry is its text. Planted, the walk matches on the hash alone.
+  "inf_canary_path_cache_hash_is_identity crate-test inf-doc lib a_shared_path_hash_is_two_entries answered another program"
+  # ADR-0239 D2.3: a plane refuses a node whose path cache was keyed under another secret.
+  # Planted, the compare is skipped and the mismatched node builds its plane.
+  "inf_canary_path_cache_pair_unchecked crate-test inf-server lib the_path_cache_key_is_the_node_secret_derived built its plane"
+  # ADR-0239 D2.1: the path cache hashes under its own key. Planted, it hashes under the fixed
+  # secret's derivation, and the chosen paths share one chain.
+  "inf_canary_path_cache_public_hash crate-test inf-doc lib chosen_paths_spread_under_a_drawn_secret longest chain"
   # The path names the directory a boot has locked, or the boot is refused (ADR-0222 D1).
   # Planted, the first check passes whatever it names.
   "inf_canary_path_check_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_wait_is_refused_and_neither_is_touched nothing of it was read"

@@ -73,9 +73,8 @@ pub use durable::{
     DeviceConfig, DrainHold, DurableConfig, DurableStats, FillConfig, GroupDecision,
     GroupHoldConfig, RecoverConfig,
 };
-// Durable-config vocabulary re-exported for the assembly tier: bins name
-// `inf-server` only (dep-DAG), and `DurableConfig`'s fields are these
-// types — an assembly cannot fill one without naming them.
+#[cfg(feature = "doc")]
+pub use exec::PathCacheKeyMismatch;
 #[doc(hidden)]
 pub use exec::parse_cursor;
 pub use exec::{
@@ -103,6 +102,9 @@ pub use process_info::{ProcessBoard, ProcessSample, ProcessSampler};
 // assembly/simulator tier exactly like `StdSegmentFs` above — bins name
 // `inf-server` only (dep-DAG).
 pub use inf_log::fs::sim::{DeviceFault, SimDisk, SimDiskConfig, StallConfig};
+// Durable-config vocabulary re-exported for the assembly tier: bins name
+// `inf-server` only (dep-DAG), and `DurableConfig`'s fields are these
+// types — an assembly cannot fill one without naming them.
 pub use inf_log::{
     CkptConfig, DEFAULT_FUA_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_LEN, DEFAULT_RECYCLE_SLOTS,
     DEFAULT_SEGMENT_BYTES, FRAME_ALIGN, FramesInFlight, LogGeometry, LogGeometryError,
