@@ -24,10 +24,12 @@ use inf_foundation::CellId;
 use inf_log::fs::sim::SimFile;
 use inf_log::fs::{OpenedDir, SegmentFile, SegmentFs, TierIoMode};
 use inf_runtime::{CellLoop, LoopConfig};
-use inf_server::{FinalClose, NodeInfo, ServerPlane, load_catalog_from};
+use inf_server::{FinalClose, ServerPlane, load_catalog_from};
 use inf_store::{KeyspaceSeed, StoreConfig};
 
-use crate::durable::{SimDriver, SimLoop, durable_config, encode, node_hasher, reply_len};
+use crate::durable::{
+    SimDriver, SimLoop, durable_config, encode, node_hasher, node_info, reply_len,
+};
 use crate::net::{CellNet, listener_fd};
 
 use super::*;
@@ -428,7 +430,7 @@ impl Rig {
         let net = CellNet::new(0, scenario.seed, scenario.plant);
         let driver =
             SimDriver::with_disk_stall(Rc::clone(&net), fs.disk.clone(), Rc::clone(&clock));
-        let (info, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let (info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
         info.rng_state.set(scenario.seed ^ 0xA11D_0000);
         let seed = KeyspaceSeed::Cataloged {
             cfg: StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },

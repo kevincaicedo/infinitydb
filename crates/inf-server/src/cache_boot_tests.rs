@@ -215,7 +215,8 @@ fn a_refused_peer_plane_never_arms_a_listener() {
         let (first, second) = permits();
         let group = first.reader();
         let (mut reactor, mut plane) = plane(first);
-        let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+        let (node, admission) = NodeInfo::try_new(config, inf_foundation::KeyHasher::default())
+            .expect("fixture cache allocation");
         let node = node.into_boot_group(second);
         let refused = peer_plane(node, admission, seed).err().expect("the peer's build refused");
         assert_eq!(refused, expected, "{what}: the planted refusal");
@@ -235,7 +236,8 @@ fn cache_refusal_never_arms_a_peer_listener() {
         let (mut reactor, mut plane) = plane(first);
         let config = crate::ConfigStore::default();
         let guard = ALLOC.refuse_after(skip).unwrap();
-        let result = NodeInfo::try_new(config).map(|(node, _)| node.into_boot_group(second));
+        let result = NodeInfo::try_new(config, inf_foundation::KeyHasher::default())
+            .map(|(node, _)| node.into_boot_group(second));
         let triggered = guard.was_triggered();
         drop(guard);
         assert!(triggered, "cache reservation was not reached");

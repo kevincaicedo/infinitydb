@@ -14,7 +14,7 @@ mod parse;
 mod program;
 
 pub use ast::{Member, PathAst, Segment, SliceSpec};
-pub use cache::{PROGRAM_CACHE_DEFAULT_ENTRIES, ProgramCache};
+pub use cache::{DOC_PATH_CACHE_DOMAIN, PROGRAM_CACHE_DEFAULT_ENTRIES, ProgramCache};
 // The located walk is `apply`'s; its step stream is the determinism oracle's
 // input, so tests and the fuzz crate compare it too (ADR-0217 D5).
 #[cfg(any(test, fuzzing, feature = "test-support"))]

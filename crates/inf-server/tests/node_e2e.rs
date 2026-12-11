@@ -1023,8 +1023,9 @@ impl Node {
                         .expect("a test node's boot capacity");
                     config = config.with_boot_capacity(capacity);
                 }
-                let (node, admission) =
-                    NodeInfo::try_new(config).expect("fixture cache allocation");
+                // The node's secret is its keyspace's (ADR-0239 D2.2).
+                let (node, admission) = NodeInfo::try_new(config, extras.store.hasher)
+                    .expect("fixture cache allocation");
                 let node = Rc::new(node);
                 node.process_board.replace(Some(process_board));
                 node.run_id.set(run_id);

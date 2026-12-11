@@ -322,6 +322,7 @@ impl Rig {
                         .expect("a fixture's boot capacity");
                     NodeInfo::try_new(
                         crate::config::ConfigStore::default().with_boot_capacity(boot),
+                        inf_foundation::KeyHasher::default(),
                     )
                 }
             }

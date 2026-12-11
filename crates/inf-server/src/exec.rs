@@ -700,12 +700,17 @@ impl NodeInfo {
     /// connections. A refused cache reservation publishes no node or config. The
     /// client registry is minted here with its one admission, returned beside the
     /// node for the plane that accepts this cell's connections; a node built with
-    /// no plane drops it.
+    /// no plane drops it. `hasher` is the node's key hasher, its keyspace's: the
+    /// path cache keys under its own derivation of it (ADR-0239 D2.2).
     pub fn try_new(
         config: ConfigStore,
+        hasher: inf_foundation::KeyHasher,
     ) -> Result<(Self, ClientAdmission), std::collections::TryReserveError> {
         #[cfg(feature = "doc")]
-        let path_cache = inf_doc::ProgramCache::try_new(config.path_cache_capacity())?;
+        let path_cache = inf_doc::ProgramCache::try_new(config.path_cache_capacity(), hasher)?;
+        // A build without documents keeps no table a client fills by path (L11).
+        #[cfg(not(feature = "doc"))]
+        let _ = hasher;
         let (clients, admission) = ClientRegistry::with_admission();
         let node = Self {
             state: NodeState { config: RefCell::new(config), clients, ..NodeState::default() },
@@ -717,8 +722,10 @@ impl NodeInfo {
         Ok((node, admission))
     }
 
+    /// A node under the fixed test secret, beside a keyspace of
+    /// `StoreConfig::default()`'s (ADR-0239 D2.2): fixtures and bare harnesses.
     pub fn try_default() -> Result<(Self, ClientAdmission), std::collections::TryReserveError> {
-        Self::try_new(ConfigStore::default())
+        Self::try_new(ConfigStore::default(), inf_foundation::KeyHasher::default())
     }
 
     /// Installs the boot reader and holds this cell's arrival, which only

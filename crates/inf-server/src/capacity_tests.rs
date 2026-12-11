@@ -122,7 +122,8 @@ fn a_node_whose_holders_pass_the_field_builds_no_plane() {
     let cells = inf_foundation::CellCount::new(2).expect("two cells");
     let capacity = crate::config::BootCapacity::new((1 << 20) + 2, cells).expect("C fits");
     let config = crate::config::ConfigStore::default().with_boot_capacity(capacity);
-    let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+    let (node, admission) = NodeInfo::try_new(config, inf_foundation::KeyHasher::default())
+        .expect("fixture cache allocation");
     let fabric = inf_fabric::Mesh::new(2, inf_fabric::MeshConfig::default());
     let fabric = fabric.into_iter().nth(1).expect("cell 1");
     let cfg = inf_store::StoreConfig::default();
