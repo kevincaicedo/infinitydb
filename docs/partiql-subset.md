@@ -111,6 +111,23 @@ hash-distributed — no order exists — so ranges, IN, duplicates, `OR`/
 `NOT` positions, non-string literals, and `.SCAN` combinations are all
 typed rejections (§7). Key literals are 1..=255 bytes of UTF-8.
 
+A point is read on its key's owner, whichever cell the connection
+landed on, and judged there at the read: its page holds at most that
+record, its cursor null, and a cursor sent with a point statement is
+`ERR invalid cursor`.
+
+| The record | `SELECT *` | `SELECT COUNT(*)` |
+|---|---|---|
+| a live document the residual accepts | its `[key, JSON.GET key]` pair | `[1, 1]` |
+| a live document the residual rejects | no pair | `[0, 1]` |
+| a live value that is not a document | no pair: it satisfies no predicate | `[0, 1]` |
+| past its deadline, whatever its type | no pair: expired is absent | `[0, 0]` |
+| no record holds the key | no pair | `[0, 0]` |
+
+A document whose stored bytes pass one leg's allowance answers
+`ERR 'inf.ql' a document over one leg's bytes is not served by this
+build` until that path is built.
+
 ## 5. Key-condition resolution (total, planner-free)
 
 The WHERE clause's **top-level AND conjuncts** are examined. Servable

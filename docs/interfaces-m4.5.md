@@ -21,7 +21,7 @@ Status column tracks arrival.
 | PartiQL subset v1 (grammar + total compiler + statement cache) | `inf-query` | implemented (M4.5-S09, ADR-0080 — `partiql::compile`/`StatementCache`/`CatalogView`; contract: `docs/partiql-subset.md` + the 303-case golden suite) |
 | Predicate VM bytecode v1 | `inf-query` | implemented (M4.5-S07/S08, ADR-0079 — `predicate::PredicateProgram` + `PredicateVm`; two meters: fuel, and the command's `EntryMeter`, which `PredicateVm::eval` borrows from its caller and its path walks and string compares charge; a spent one answers `TooManyEntries` with fuel left, apart from `FuelExhausted`; no suspension point (ADR-0217 D11)) |
 | Resumable JSON serializer (a document's bytes stepped through check → measure → emit, each step under a byte budget and a work budget, into a caller's sink) | `inf-doc` | implemented (M4.5-S45 — `OwnedEmit<Check \| Measure \| Emit>`, `StepBudget { bytes_max, nodes_max }`, `EmitSink`, `EmitStep`, `EmitError`; a step passes its byte budget by at most `limits::EMIT_OVERSHOOT_BYTES_MAX` and its work budget by one value; the measured length is the emitted length; plain documents only, the interned form refused) |
-| `QueryOp`, opcode 11 at codec v0 (ADR-0024 A1) | `inf-fabric` | the codec built: `QueryLeg::Range`, `QuerySeek` `After`/`At`/`Within`, `PageReply` the body of its `Reply`; the count leg `QueryLeg::Count`, answered by `CountReply` (ADR-0024 A2); the peer legs (`inf_query::leg`) and the coordinator built |
+| `QueryOp`, opcode 11 at codec v0 (ADR-0237 D6) | `inf-fabric` | the codec built: `QueryLeg::Range`, `QuerySeek` `After`/`At`/`Within`, `PageReply` the body of its `Reply`; the count leg `QueryLeg::Count`, answered by `CountReply` (ADR-0237 D7); the fetch leg `QueryLeg::Fetch`, a point's or a stub's one record, answered by a `PageReply` or `StreamReady` (ADR-0237 D8); the peer legs (`inf_query::leg`) and the coordinator built |
 | Cursor wire format (ADR-0142 D4, A2): base64 (RFC 4648 §4, `=` padded) of a little-endian frame: magic `0x4351` (`QC`), version 1, variant 1 a merge's `W`, variant 2 a count drain's position and cell, `limit_remaining` 0 for a statement without `LIMIT`, a CRC32C trailer over `[0, len − 4)`; at most 1,324 bytes and 1,768 characters | `inf-query` | built (M4.5-S11-page): `query/cursor.rs`, one encoder and one decoder (the text's length, base64, the decoded length, the trailer, the frame: `BadCursor`; the live cells, namespace, index, generation: `StaleCursor`), fuzzed by `fuzz_query_cursor`; variant 3, a scan's, pending (M4.5-S11-scan) |
 
 ## Registration surface (M4.5-S03; ADR-0216 D10, ADR-0072 D2)
@@ -450,7 +450,7 @@ Status column tracks arrival.
   `Within`. At most `QL_SCAN_QUOTA` entries a leg. A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
-- **A count leg (ADR-0024 A2):** `inf_query::leg::run_count_leg` walks
+- **A count leg (ADR-0237 D7):** `inf_query::leg::run_count_leg` walks
   the same pager, buffers nothing, judges every member of each entry it
   examines and ends only between entries, at most its `bound` entries,
   what its page has left of one `QL_SCAN_QUOTA`. It answers `matched`
