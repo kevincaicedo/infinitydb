@@ -19,6 +19,11 @@ use inf_query::page::PageEnd;
 
 use super::{Derive, QlFailure, bulk_len};
 
+// A pooled buffer a leg's reply is copied into grows to at most one chunk,
+// since std doubles a buffer or takes the length asked and twice the largest
+// kept buffer is within one; `admit` checks the capacity it holds all the same.
+const _: () = assert!(2 * crate::plane::REPLY_POOL_BUF_CAP <= REPLY_CHUNK_BYTES_MAX);
+
 /// A leg's reply as its receiver: the bytes, at most one chunk's capacity,
 /// and each inline document's place in them.
 pub(super) struct HeldReply {
