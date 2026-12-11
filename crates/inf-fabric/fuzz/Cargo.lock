@@ -81,6 +81,7 @@ name = "inf-fabric-fuzz"
 version = "0.0.0"
 dependencies = [
  "inf-fabric",
+ "inf-foundation",
  "libfuzzer-sys",
 ]
 
