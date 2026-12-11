@@ -133,16 +133,15 @@ first fetches it the same way, judged again on its owner: a document
 gone, expired, off its index entry or now rejected by the residual is
 passed, and the page goes on. Such a document whose `JSON.GET key`
 reply passes `doc-max-reply-bytes` answers `ERR reply too large`, as
-`JSON.GET key` does, whichever cell the connection landed on. A
-document within one leg's stored bytes travels inline and meets no
-reply limit on any cell, so a `doc-max-reply-bytes` below its
-`JSON.GET key` reply would serve its pair where `JSON.GET key` answers
-`ERR reply too large`; no setting lowers it from its default, 128 MiB,
-which admits every document's reply. One
+`JSON.GET key` does, whichever cell the connection landed on. One
 another cell owns that its owner cannot open for its reply caps answers
 `-TRYAGAIN reply capacity in use`, as a remote `JSON.GET`; on the
 connection's own cell the document is written whole, as a local
-`JSON.GET` writes it.
+`JSON.GET` writes it. A document within one leg's stored bytes travels
+inline and meets no reply limit on any cell, so a `doc-max-reply-bytes`
+below its `JSON.GET key` reply would serve its pair where
+`JSON.GET key` answers `ERR reply too large`; no setting lowers it from
+its default, 128 MiB, which admits every document's reply.
 
 ## 5. Key-condition resolution (total, planner-free)
 
