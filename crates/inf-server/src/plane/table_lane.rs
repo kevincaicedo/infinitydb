@@ -46,7 +46,9 @@ pub(super) async fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Cl
         Admission::Routed(routed) => {
             note_resolved(shared);
             let checked = match routed.fan() {
-                Fan::Local => {
+                // `ByStatement` runs on the connection's cell until its
+                // statement compiles, so its guards are `Local`'s.
+                Fan::Local | Fan::ByStatement => {
                     let owner = OwnerNs::at(&shared.store.borrow(), conn.ns);
                     ExecGuards::check(routed.resolved(), &owner)
                 }

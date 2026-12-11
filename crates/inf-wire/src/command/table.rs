@@ -179,12 +179,17 @@ pub enum InSubscriberMode {
 }
 
 /// Where a form runs once the origin's guards pass. A placement enters with
-/// the first row that takes it: a program, or the compiled access step,
-/// arrives with its row (ADR-0143 D1, A1.2).
+/// the first row that takes it (ADR-0143 D1, A1.2).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Fan {
     /// On the connection's cell, which owns what the form reads.
     Local,
+    /// The compiled access step decides point or every cell (ADR-0143 D1):
+    /// the table says that it is decided there, so dispatch has no special
+    /// case. No statement is placed before it compiles, so the form runs on
+    /// the connection's cell, its guards checked as `Local`'s, and its
+    /// handler sends its legs.
+    ByStatement,
 }
 
 /// A form `argv[1]` names.
@@ -532,7 +537,7 @@ const INF_QL: CommandRow = CommandRow {
         flags: CmdFlags::NONE,
         unavailable: WhenUnavailable::Refused,
         subscriber: InSubscriberMode::Refused,
-        fan: Fan::Local,
+        fan: Fan::ByStatement,
     }),
 };
 
