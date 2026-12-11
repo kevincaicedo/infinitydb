@@ -656,8 +656,10 @@ fn key_on(prefix: &str, cell: usize, cells: usize) -> String {
 /// no pair; the cursor is null. Its `COUNT(*)` is `[1, 1]` for a match,
 /// `[0, 1]` for a live record rejected or not a document, `[0, 0]` absent
 /// or expired. A token sent with a point is the invalid cursor's line; a
-/// document past one leg's bytes answers the not-served line. RESP2 and
-/// RESP3, the same bytes but the null.
+/// document past one leg's bytes is its pair too, its document streamed
+/// from its owner or written whole on the connection's cell, the bytes
+/// `JSON.GET` answers either way. RESP2 and RESP3, the same bytes but the
+/// null.
 #[test]
 fn ql_page_point() {
     const POINT_CELLS: usize = 4;
@@ -681,7 +683,6 @@ fn ql_page_point() {
         assert_eq!(c.call(&["JSON.SET", &over, "$", &big]), b"+OK\r\n");
     }
     std::thread::sleep(Duration::from_millis(20));
-    let stub = b"-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n";
     let point = |key: &str, rest: &str| format!("SELECT * FROM docs WHERE $key = '{key}'{rest}");
     let count =
         |key: &str, rest: &str| format!("SELECT COUNT(*) FROM docs WHERE $key = '{key}'{rest}");
@@ -722,32 +723,55 @@ fn ql_page_point() {
             let token = c.call(&["INF.QL", &point(key, ""), "AAAA"]);
             assert_eq!(token, b"-ERR invalid cursor\r\n", "a token with a point, {at}");
             let over = key_on("big", cell, POINT_CELLS);
-            assert_eq!(c.call(&["INF.QL", &point(&over, "")]), stub, "past one leg's bytes, {at}");
+            let mut streamed = bulk(over.as_bytes());
+            streamed.extend_from_slice(&c.call(&["JSON.GET", &over]));
+            assert_eq!(
+                c.call(&["INF.QL", &point(&over, "")]),
+                page(None, resp3, &[streamed]),
+                "past one leg's bytes, {at}"
+            );
         }
     }
 }
 
+/// A stub's fetch (ADR-0237 D8.4): at four cells, a document past one
+/// leg's bytes on each cell is the first match of its page, fetched by one
+/// directed leg to its owner, the connection's own cell among them, and
+/// the page is that one pair, `[cursor, [key, document]]`: its document
+/// streamed from a peer or written whole here, the bytes `JSON.GET`
+/// answers either way. The drain holds every match once, in T, the last
+/// page's cursor null. A stream page and a pipelined command after it
+/// answer in order. RESP2 and RESP3, the same bytes but the null.
 #[test]
-fn ql_page_stub_not_served() {
-    let server = start("stub", 1);
-    let big = format!("{{\"price\":2,\"pad\":\"{}\"}}", "x".repeat(70_000));
-    let docs: Vec<(String, String)> = vec![
-        ("doc:0".into(), "{\"price\":0}".into()),
-        ("doc:1".into(), "{\"price\":1}".into()),
-        ("doc:2".into(), big),
-    ];
+fn ql_page_stream() {
+    const STREAM_CELLS: usize = 4;
+    let server = start("stream", STREAM_CELLS);
+    let mut docs = Vec::new();
+    for cell in 0..STREAM_CELLS {
+        let small = key_on(&format!("doc{cell}"), (cell + 1) % STREAM_CELLS, STREAM_CELLS);
+        docs.push((small, format!("{{\"price\":{}}}", 10 * cell)));
+        let pad = "x".repeat(70_000 + cell);
+        let big = format!("{{\"price\":{},\"pad\":\"{pad}\"}}", 10 * cell + 5);
+        docs.push((key_on("big", cell, STREAM_CELLS), big));
+    }
     let pairs = seed(&server, &docs);
-    let stub = b"-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n";
     let mut c = Conn::open(server.port).expect("connect");
     for resp3 in [false, true] {
         if resp3 {
             assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
         }
-        let first = c.call(&["INF.QL", RANGE]);
-        let cursor = cursor_of(&first).expect("the page before the stub ends at a cursor");
-        assert_eq!(first, page(Some(&cursor), resp3, &pairs[..2]), "resp3 {resp3}");
-        let token = String::from_utf8(cursor).expect("a token is text");
-        assert_eq!(c.call(&["INF.QL", RANGE, &token]), stub, "the stub's line, resp3 {resp3}");
+        let sizes = drain(&mut c, RANGE, resp3, &pairs);
+        // Each document past one leg's bytes is a page alone.
+        assert!(sizes.iter().filter(|&&n| n == 1).count() >= STREAM_CELLS, "{sizes:?}");
+        let point = format!("SELECT * FROM docs WHERE $key = '{}'", docs[1].0);
+        c.send(&[b"INF.QL", point.as_bytes()]);
+        c.send(&[b"PING"]);
+        let mut reply = Vec::new();
+        c.read(&mut reply);
+        assert_eq!(reply, page(None, resp3, std::slice::from_ref(&pairs[1])), "resp3 {resp3}");
+        let mut pong = Vec::new();
+        c.read(&mut pong);
+        assert_eq!(pong, b"+PONG\r\n", "the next reply after the page, in order");
     }
 }
 

@@ -21,7 +21,7 @@ use inf_fabric::{
 };
 use inf_foundation::bounded::CapError;
 use inf_foundation::time::Nanos;
-use inf_store::{Lent, LiveBody, OpenAsk, Pulled, StoreMut, StreamKind};
+use inf_store::{Lent, LiveBody, OpenAsk, OpenBody, Pulled, StoreMut, StreamKind};
 
 use super::super::{
     CellId, PlaneFabric, PlaneObserver, RetainedStep, SegmentFs, Shared, StreamEvent,
@@ -305,16 +305,60 @@ impl StreamMark {
         now: Nanos,
     ) -> WholeOpen {
         let Some(open) = store.open_body(key, now) else { return WholeOpen::Inline };
-        let body = open.body();
-        let Some(emit) = measure(store, body, opts) else { return WholeOpen::Inline };
-        let header = BulkHeader::of(emit.length());
-        let frame = header.frame_bytes(emit.length());
+        let Some(emit) = measure(store, open.body(), opts) else { return WholeOpen::Inline };
+        let frame = BulkHeader::of(emit.length()).frame_bytes(emit.length());
         let within = usize::try_from(frame).is_ok_and(|bytes| {
             bytes > REPLY_CHUNK_BYTES_MAX && store.doc_reply_limit().admits(bytes).is_ok()
         });
         if !within {
             return WholeOpen::Inline;
         }
+        match self.open_measured(store, open, emit, opts) {
+            Ok(()) => WholeOpen::Opened,
+            Err(Capped) => WholeOpen::Refused,
+        }
+    }
+
+    /// An `INF.QL` fetch's document as a stream (ADR-0237 D8.4), its record
+    /// judged a match at this read by the caller with no step between: its
+    /// stored form passed one leg's bytes, so it opens whatever its frame's
+    /// length, one chunk or more, serialized as `JSON.GET`'s whole form
+    /// with no option. Past the reply limit it is refused as `JSON.GET`
+    /// refuses it; the caps refuse it as they refuse an open.
+    pub(in crate::plane) fn open_fetched(
+        &self,
+        store: &mut StoreMut<'_>,
+        key: &[u8],
+        now: Nanos,
+    ) -> FetchOpen {
+        let opts = SerializeOpts::default();
+        let Some(open) = store.open_body(key, now) else { return FetchOpen::Gone };
+        let Some(emit) = measure(store, open.body(), &opts) else { return FetchOpen::Gone };
+        let frame = BulkHeader::of(emit.length()).frame_bytes(emit.length());
+        let within =
+            usize::try_from(frame).is_ok_and(|bytes| store.doc_reply_limit().admits(bytes).is_ok());
+        if !within {
+            return FetchOpen::TooLarge;
+        }
+        match self.open_measured(store, open, emit, &opts) {
+            Ok(()) => FetchOpen::Opened,
+            Err(Capped) => FetchOpen::Refused,
+        }
+    }
+
+    /// The open's capture and its slot, in one capacity test (ADR-0229 D9):
+    /// the measured version held by a read hold, its frame's bytes kept for
+    /// the apply's `StreamReady`.
+    fn open_measured(
+        &self,
+        store: &mut StoreMut<'_>,
+        open: OpenBody,
+        emit: LentEmit<Emit>,
+        opts: &SerializeOpts<'_>,
+    ) -> Result<(), Capped> {
+        let body = open.body();
+        let header = BulkHeader::of(emit.length());
+        let frame = header.frame_bytes(emit.length());
         let options = OwnedOptions::of(opts);
         // The plant: the open asks nothing for what its emitter keeps, so a
         // nested document's stream holds frames no account charged.
@@ -345,11 +389,28 @@ impl StreamMark {
         match producer.open(|mut ended| store.open_stream(&ask, &mut ended), source, &mut capped) {
             Ok(generation) => {
                 self.opened.set(Some((generation, frame)));
-                WholeOpen::Opened
+                Ok(())
             }
-            Err(_) => WholeOpen::Refused,
+            Err(_) => Err(Capped),
         }
     }
+}
+
+/// The producer's caps refused an open: no slot, hold or own byte taken.
+struct Capped;
+
+/// [`StreamMark::open_fetched`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::plane) enum FetchOpen {
+    /// The stream is open; the leg's reply is its `StreamReady`.
+    Opened,
+    /// The record its fetch judged is no longer a live document, which no
+    /// step between the judge and the open makes possible.
+    Gone,
+    /// Its frame passes the reply limit: `JSON.GET`'s reply-too-large line.
+    TooLarge,
+    /// The producer's caps refused it: `-TRYAGAIN reply capacity in use`.
+    Refused,
 }
 
 /// The measure pass over the held document, to its end: the open's

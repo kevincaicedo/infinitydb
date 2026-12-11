@@ -295,6 +295,8 @@ pub(super) const PRODUCER_SLOT_BYTES: usize =
 #[path = "stream_producer/source.rs"]
 mod source;
 #[cfg(feature = "doc")]
+pub(in crate::plane) use source::FetchOpen;
+#[cfg(feature = "doc")]
 pub(super) use source::{ProducerOut, route_stream_step};
 #[cfg(feature = "doc")]
 pub(crate) use source::{StreamMark, WholeOpen};

@@ -1,6 +1,7 @@
 //! A leg's reply held whole until its page is written, and the inline
 //! documents in it, each admitted where the reply enters (ADR-0142 A1.3):
-//! the reply at most one chunk long and held at most one chunk's capacity;
+//! the reply at most one chunk long and held at most one chunk's capacity,
+//! or one whole stored document for a fetch run on its coordinator's cell;
 //! every position placed in T and held to its leg's cell; the page strictly
 //! in T, none of it past its frontier; and each inline document checked as a
 //! canonical tape and measured for `B`. The fields are this module's, so a
@@ -18,13 +19,32 @@ use inf_query::merge::{ItemHandle, LegItem, LegPage, OrderKey, Shipped};
 use inf_query::page::PageEnd;
 
 use super::{Derive, QlFailure, bulk_len};
+use crate::limits::{QL_FETCH_HERE_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
 
 // A pooled buffer a leg's reply is copied into grows to at most one chunk,
 // since std doubles a buffer or takes the length asked and twice the largest
 // kept buffer is within one; `admit` checks the capacity it holds all the same.
 const _: () = assert!(2 * crate::plane::REPLY_POOL_BUF_CAP <= REPLY_CHUNK_BYTES_MAX);
 
-/// A leg's reply as its receiver: the bytes, at most one chunk's capacity,
+/// What a receiver may hold (ADR-0142 A1.3; ADR-0237 D8.4).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Bound {
+    /// A leg's reply, from a peer or this cell's leg frame: one chunk.
+    Chunk,
+    /// A fetch run on this cell: its head and one whole stored document.
+    FetchHere,
+}
+
+impl Bound {
+    fn bytes(self) -> usize {
+        match self {
+            Bound::Chunk => REPLY_CHUNK_BYTES_MAX,
+            Bound::FetchHere => QL_LEG_HEADER_BYTES_MAX + QL_FETCH_HERE_BYTES_MAX,
+        }
+    }
+}
+
+/// A leg's reply as its receiver: the bytes, at most its bound's capacity,
 /// and each inline document's place in them.
 pub(super) struct HeldReply {
     bytes: Vec<u8>,
@@ -56,29 +76,32 @@ pub(super) type Refused = (QlFailure, Vec<u8>);
 
 impl HeldReply {
     /// The one constructor: `bytes`, the reply of `cell`'s leg, admitted as
-    /// the gather's `reply`th receiver with its page, or refused whole. A
-    /// refused reply leaves nothing behind: no document, no receiver.
+    /// the gather's `reply`th receiver with its page under `bound`, or
+    /// refused whole. A refused reply leaves nothing behind: no document, no
+    /// receiver.
     pub(super) fn admit(
         mut bytes: Vec<u8>,
         derive: &Derive,
-        cell: CellId,
-        reply: u32,
+        (cell, reply): (CellId, u32),
         after: Option<&OrderKey>,
+        bound: Bound,
     ) -> Result<(HeldReply, LegPage), Refused> {
-        // A leg's reply travels inline, at most one chunk (ADR-0142 A1.3):
-        // a longer one is no leg's.
-        if bytes.len() > REPLY_CHUNK_BYTES_MAX {
+        // A leg's reply travels inline, at most one chunk (ADR-0142 A1.3): a
+        // longer one is no leg's. A fetch on its coordinator's cell
+        // travels no fabric: its bound is one whole stored document.
+        let bound = bound.bytes();
+        if bytes.len() > bound {
             return Err((QlFailure::LegInternal, bytes));
         }
-        // A receiver is billed by capacity, and its bound is one chunk: a
+        // A receiver is billed by capacity, and its bound is the reply's: a
         // buffer grown past it gives back its spare bytes, and one that
         // stays past it is refused, so the bound holds by this check, not
         // by the allocator's growth rule. Shrinking moves the bytes, so it
         // comes before any span is taken.
-        if bytes.capacity() > REPLY_CHUNK_BYTES_MAX {
+        if bytes.capacity() > bound {
             bytes.shrink_to(bytes.len());
         }
-        if bytes.capacity() > REPLY_CHUNK_BYTES_MAX {
+        if bytes.capacity() > bound {
             return Err((QlFailure::LegInternal, bytes));
         }
         let mut docs = Vec::new();
@@ -107,7 +130,7 @@ impl HeldReply {
     }
 
     /// The bytes this reply holds while its statement lives: its buffer's
-    /// capacity, at most one chunk.
+    /// capacity, at most its bound.
     pub(super) fn capacity(&self) -> u64 {
         self.bytes.capacity() as u64
     }

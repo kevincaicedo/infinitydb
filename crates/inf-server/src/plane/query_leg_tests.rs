@@ -376,8 +376,8 @@ fn point_program(key: &[u8], projection: Projection) -> Vec<u8> {
 /// record's one inline item at `(b"", key)`, absent no position; its count
 /// `(1, 1)` or `(0, 0)` at bound 1. Every pairing no coordinator sends is
 /// the peer's protocol refusal: a point with a record, a point off its
-/// owner, a fetch of a count program, a stub's fetch (this build sends
-/// none), a point's count with a resume or another bound.
+/// owner, a fetch of a count program, a point's count with a resume or
+/// another bound.
 #[test]
 fn a_peer_point_reads_its_owners_record_and_refuses_what_no_point_sends() {
     use inf_fabric::{CountEnd, LegPosition, QueryLeg, decode_count_reply, decode_fetch_reply};
@@ -402,7 +402,6 @@ fn a_peer_point_reads_its_owners_record_and_refuses_what_no_point_sends() {
     assert_eq!(fetch(&documents, Some(at)), None, "a point with a record");
     assert_eq!(fetch(&point_program(&theirs, Projection::Documents), None), None, "off its owner");
     assert_eq!(fetch(&point_program(&mine, Projection::Count), None), None, "a count program");
-    assert_eq!(fetch(&program(Projection::Documents, 1), Some(at)), None, "a stub's fetch");
     let nz = |n| core::num::NonZeroU32::new(n).expect("nonzero");
     let count = |key: &[u8], resume, bound| {
         let program = point_program(key, Projection::Count);

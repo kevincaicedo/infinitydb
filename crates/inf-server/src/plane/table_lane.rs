@@ -13,8 +13,9 @@
 use std::rc::Rc;
 
 use inf_log::fs::SegmentFs;
-use inf_wire::{CommandRow, Fan, OpenReply, OwnedReply, Protocol, RespWriter, SubId};
+use inf_wire::{CommandRow, Fan, OpenReply, Protocol, RespWriter, SubId};
 
+use super::dispatch::PendingReply;
 use super::guards::{
     Admission, ConnState, ExecGuards, ExecPass, GuardOutcome, NodeFacts, OwnerNs, admit,
 };
@@ -25,14 +26,19 @@ use super::{ConnKey, GateUnits, PlaneObserver, Shared};
 mod table_lane_tests;
 
 /// One table command of a connection's queue, answered in full: the reply
-/// to stage in its pipeline position, or `None` when the connection is gone.
-pub(super) async fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// slot to stage in its pipeline position, a reply or an `INF.QL` page's
+/// opened stream, or `None` when the connection is gone.
+pub(super) async fn dispatch_table<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     key: ConnKey,
     row: &'static CommandRow,
     argv: &[&[u8]],
-) -> Option<OwnedReply> {
+) -> Option<PendingReply<'u>> {
     let (proto, conn) = shared.with_conn(key, |c| (c.cx.proto, ConnState::of(&c.cx)))?;
     let node = NodeFacts { loading: shared.loading.get() };
     let mut reply = OpenReply::new(shared.take_reply_buf());
@@ -56,7 +62,7 @@ pub(super) async fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Cl
             match checked {
                 GuardOutcome::Run(pass) => {
                     shared.recycle_reply_buf(reply.finish().into_bytes());
-                    return Some(run(shared, units, pass, proto, argv).await);
+                    return Some(run(shared, units, (key, pass), proto, argv).await);
                 }
                 GuardOutcome::Refuse(refusal) => {
                     refusal.write(&mut RespWriter::new(reply.reply(), proto));
@@ -64,7 +70,7 @@ pub(super) async fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Cl
             }
         }
     }
-    Some(reply.finish())
+    Some(PendingReply::Done(reply.finish()))
 }
 
 fn note_resolved<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -77,26 +83,33 @@ fn note_resolved<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// The handlers, one arm a form (ADR-0143 D4, A2.3). A table command's
 /// owners receive it as a typed op and run their own half; a `Local` form
 /// runs on the connection's cell, the origin of an `INF.IDX` program.
-async fn run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    pass: ExecPass,
+    (key, pass): (ConnKey, ExecPass),
     proto: Protocol,
     argv: &[&[u8]],
-) -> OwnedReply {
+) -> PendingReply<'u> {
     let run = &shared.node.table_handlers_run_cell;
     run.set(run.get() + 1);
-    match pass.sub() {
+    let reply = match pass.sub() {
         SubId::IdxCreate => super::idx_ddl::create(shared, units, proto, argv).await,
         SubId::IdxDrop => super::idx_ddl::drop_index(shared, units, proto, argv).await,
         SubId::IdxList => super::idx_ddl::list(shared, units, proto).await,
         SubId::IdxRebuild => super::idx_ddl::rebuild(shared, units, proto, argv).await,
         #[cfg(feature = "query")]
-        SubId::Ql => super::query::ql(shared, units, proto, argv).await,
+        SubId::Ql => match super::query::ql(shared, units, key, proto, argv).await {
+            super::query::QlReply::Whole(reply) => reply,
+            super::query::QlReply::Streamed(opened) => return PendingReply::Opened(opened),
+        },
         // A build without the query surface serves no statement.
         #[cfg(not(feature = "query"))]
-        SubId::Ql => not_served(shared, &pass, proto),
-    }
+        SubId::Ql => {
+            let _ = key;
+            not_served(shared, &pass, proto)
+        }
+    };
+    PendingReply::Done(reply)
 }
 
 #[cfg(not(feature = "query"))]

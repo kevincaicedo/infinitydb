@@ -431,11 +431,16 @@ fn ql_reply_under(rig: &mut Rig, units: u32, statement: &[u8]) -> OwnedReply {
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(units).expect("a task's units");
     let argv: [&[u8]; 2] = [b"INF.QL", statement];
-    let mut answer = pin!(ql(&shared, &units, Protocol::Resp2, &argv));
+    // A rig's statements send no fetch, so no stream entry is taken.
+    let conn = ConnKey { slot: 0, generation: 0 };
+    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, &argv));
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..64 {
         if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
-            return reply;
+            return match reply {
+                QlReply::Whole(reply) => reply,
+                QlReply::Streamed(_) => panic!("a rig's page streams nothing"),
+            };
         }
         rig.rounds(1);
     }
@@ -476,6 +481,8 @@ fn arm(failure: &QlFailure) -> usize {
         QlFailure::Stuck => 10,
         QlFailure::Send(_) => 11,
         QlFailure::NotServed(_) => 12,
+        // It answers its failure's line once its stream is cancelled.
+        QlFailure::Abandoned(_, failure) => arm(failure),
     }
 }
 
@@ -526,10 +533,6 @@ fn every_failure(
         (
             QlFailure::NotServed(NOT_SERVED_SCAN),
             line("-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n"),
-        ),
-        (
-            QlFailure::NotServed(NOT_SERVED_STUB),
-            line("-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n"),
         ),
     ]
 }
@@ -606,4 +609,91 @@ fn a_round_closed_on_one_cell_and_parked_on_another_answers_the_limit() {
     );
     let shown = String::from_utf8_lossy(reply.bytes()).into_owned();
     assert_eq!(reply.bytes(), b"-ERR index limit reached\r\n", "the round's line: {shown}");
+}
+
+/// A stub's fetch at `cell`'s peer arm, sent from cell 0: its staged reply's
+/// bytes, or `None` for the peer's protocol refusal.
+fn stub_fetch(rig: &Rig, cell: u16, program: &[u8], key: &[u8], pk: &[u8]) -> Option<Vec<u8>> {
+    let at = Some(inf_fabric::LegPosition { key, pk });
+    let op = Op::QueryOp { token: FabricToken(1), leg: QueryLeg::Fetch { program, at } };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let peer = &rig.cells[usize::from(cell)].plane.shared;
+    let now = rig.clock.now();
+    crate::plane::fabric::handle_fabric_op(
+        peer,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => {
+            Some(scratch.as_bytes()[*start..*end].to_vec())
+        }
+        [(_, _, StagedReply::Refused)] => None,
+        other => panic!("one staged reply, bytes or refused: {}", other.len()),
+    }
+}
+
+/// A stub's fetch on its pk's owner (ADR-0237 D8.2 to D8.4): the entry
+/// `(k, ref(pk))` and its member `pk` alone, judged at the read. A match is
+/// its one inline item at `(k, pk)`; a version rewritten so the residual
+/// refuses it is read and rejected, its position alone, and the page goes
+/// on; a `k` that names no entry of `pk` is absent; a key outside the range
+/// and a `pk` off the peer are its protocol refusal. The plant
+/// `inf_canary_ql_fetch_unjudged` skips the residual: the rewritten
+/// version is served.
+#[test]
+fn a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read() {
+    use inf_fabric::{LegPosition, decode_fetch_reply};
+    let rig = three_cells();
+    // A write to an indexed store, inside its index bracket.
+    let set = |key: &[u8], text: &str| {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        let doc = tape(text);
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        ks.idx_bracket_enter(DOCS).expect("enter");
+        let bracket = ks.idx_bracket_begin(DOCS, &[key], None).expect("begin");
+        let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+        store.json_set(key, &doc, JsonSetOptions::default(), rig.clock.now()).expect("set");
+        ks.idx_bracket_commit(DOCS, bracket);
+        ks.idx_bracket_exit(DOCS);
+    };
+    let encoded = |v: i64| {
+        let mut buf = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(v), &mut buf).expect("i64");
+        buf.as_bytes().to_vec()
+    };
+    let program = {
+        let ks = rig.cells[1].plane.shared.store.borrow();
+        let statement = b"SELECT * FROM docs WHERE v >= 0 AND keep = 1";
+        compile(statement, &Catalog(&ks)).expect("compiles").program.as_bytes().to_vec()
+    };
+    // Cell 1's first document holds `v` 2; its entry's key is 2's.
+    let pk = rig.keys_on(1, "doc", 2).remove(0);
+    let k = encoded(2);
+    let at = LegPosition { key: &k, pk: &pk };
+    // The index key is unchanged by each rewrite, so its entry stands.
+    set(&pk, r#"{"v":2,"keep":1}"#);
+    let matched = stub_fetch(&rig, 1, &program, &k, &pk).expect("a fetch's page");
+    let page = decode_fetch_reply(&matched, at).expect("its record");
+    assert_eq!((page.end, page.frontier, page.items.len()), (LegEnd::Exhausted, Some(at), 1));
+    set(&pk, r#"{"v":2,"keep":0}"#);
+    let rejected = stub_fetch(&rig, 1, &program, &k, &pk).expect("a fetch's page");
+    let page = decode_fetch_reply(&rejected, at).expect("its record");
+    assert_eq!(
+        (page.end, page.frontier, page.items.len()),
+        (LegEnd::Exhausted, Some(at), 0),
+        "rewritten to fail the residual: read and rejected, no item",
+    );
+    let moved = encoded(3);
+    let absent = stub_fetch(&rig, 1, &program, &moved, &pk).expect("a fetch's page");
+    assert_eq!(absent, b"\x00\x00\x00", "no entry `(k, ref(pk))`: absent");
+    let below = encoded(-1);
+    assert_eq!(stub_fetch(&rig, 1, &program, &below, &pk), None, "a key outside the range");
+    let theirs = rig.keys_on(0, "doc", 1).remove(0);
+    assert_eq!(stub_fetch(&rig, 1, &program, &k, &theirs), None, "a pk off the peer");
 }

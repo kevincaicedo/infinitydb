@@ -26,20 +26,22 @@ use inf_fabric::{
     CountEnd, CountReply, HeadOverGap, InlineRefused, LegEnd, LegPosition, LegRefusal, PageReply,
     PageReplyWriter, QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
 };
-use inf_query::access::{AccessProgram, AccessStep, Projection};
+use inf_query::access::{Access, AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
-    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, Unheld,
-    count_point, run_count_leg, run_leg, run_point,
+    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, StubRequest, Unfit,
+    Unheld, count_point, run_count_leg, run_leg, run_point, run_stub_fetch,
 };
 use inf_query::limits::QL_SCAN_QUOTA;
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
-use inf_store::{IndexBinding, IndexReadRefusal, NsId, OpError, SlotRouter};
-use inf_wire::Refusal;
+use inf_store::{IndexBinding, IndexReadRefusal, Lent, NsId, OpError, SlotRouter};
+use inf_wire::{Domain, Refusal};
 
+use super::stream_producer::FetchOpen;
 use super::*;
 use crate::limits::{
-    QL_LEG_BYTES_MAX, QL_LEG_FRAME_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX, QL_POINT_COUNT_BOUND,
+    QL_FETCH_HERE_BYTES_MAX, QL_LEG_BYTES_MAX, QL_LEG_FRAME_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX,
+    QL_POINT_COUNT_BOUND,
 };
 
 /// The plane's one leg frame, reused leg after leg on its cell: the reply's
@@ -77,6 +79,10 @@ enum Answer {
     Frame(usize),
     /// The statement's typed error, as its reply's line; the frame dropped.
     Error(&'static str),
+    /// A fetch's document past one leg's bytes, opened at this read as a
+    /// read stream: its `StreamReady`, the frame's measured bytes (ADR-0237
+    /// D8.4).
+    Stream(inf_fabric::StreamId, u64),
 }
 
 /// A leg's sink: the codec's step writer over the plane's leg frame, which
@@ -131,7 +137,7 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let Some(answer) = answer(shared, leg, &mut frame) else {
+    let Some(answer) = answer(shared, leg, &mut frame, Some((from, token))) else {
         staged.push((from, token, StagedReply::Refused));
         return;
     };
@@ -142,34 +148,43 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
         Answer::Error(text) => w.error(text),
         // The writer's allowance and gap are one chunk's (`QL_LEG_BYTES_MAX`).
         Answer::Frame(at) => w.encoded(&frame.bytes[at..]),
+        Answer::Stream(stream, length) => {
+            staged.push((from, token, StagedReply::Stream(stream, length)));
+            return;
+        }
     }
     let outcome = reply.outcome();
     staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
 }
 
-/// Runs a leg on this cell for its own coordinator: the answer a peer's
-/// `QueryOp` gets, its reply's bytes read in place from the frame by
-/// `read`, or the statement's error line. The frame is borrowed for the
-/// call alone, so `read` decodes what it keeps before the leg returns.
-/// `None`: a leg the peer refuses as a protocol error.
+/// Runs a range or count leg on this cell for its own coordinator: the
+/// answer a peer's `QueryOp` gets, its reply's bytes read in place from the
+/// frame by `read`, or the statement's error line. The frame is borrowed
+/// for the call alone, so `read` decodes what it keeps before the leg
+/// returns. `None`: a leg the peer refuses as a protocol error, and a
+/// fetch, which its coordinator reads through [`fetch_here`].
 pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
     shared: &Shared<O, F>,
     leg: QueryLeg<'_>,
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
 ) -> Option<T> {
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let answer = answer(shared, leg, &mut frame)?;
-    Some(match answer {
-        Answer::Error(line) => read(Err(line)),
-        Answer::Frame(at) => read(Ok(&frame.bytes[at..])),
-    })
+    let answer = answer(shared, leg, &mut frame, None)?;
+    match answer {
+        Answer::Error(line) => Some(read(Err(line))),
+        Answer::Frame(at) => Some(read(Ok(&frame.bytes[at..]))),
+        // No stream opens without a peer's token: a fetch here is `None`.
+        Answer::Stream(..) => None,
+    }
 }
 
-/// The leg's answer by its kind, or `None` for a protocol refusal.
+/// The leg's answer by its kind, or `None` for a protocol refusal. A fetch
+/// is a peer's alone, `from` its origin and token, whose stream it may open.
 fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     leg: QueryLeg<'_>,
     frame: &mut LegFrame,
+    from: Option<(CellId, FabricToken)>,
 ) -> Option<Answer> {
     match leg {
         QueryLeg::Range { program, resume, items, limit } => {
@@ -178,7 +193,7 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         QueryLeg::Count { program, resume, bound } => {
             count_answer(shared, program, resume, bound, frame)
         }
-        QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame),
+        QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame, from?),
     }
 }
 
@@ -193,49 +208,176 @@ fn owns<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         || shared.router.cell_of(SlotRouter::slot_of(key)) == shared.cell
 }
 
-/// A fetch leg's page (ADR-0237 D8.2, D8.4): a `$key` point's documents on
-/// its key's owner, its record read and judged at the read; `None` for
-/// every other pairing of program and `at`. A stub's fetch is among them:
-/// this build's coordinator sends none (its page answers the stub's
-/// not-served line), so a peer that meets one meets a broken coordinator.
+/// A fetch leg's answer at a peer (ADR-0237 D8.2, D8.4): its record read
+/// and judged at the read into the plane's leg frame; a match past one
+/// leg's bytes opened as a read stream with no step between the judge and
+/// the open, so the version streamed is the version judged. `None` for a
+/// pairing of program and `at` no coordinator sends.
 fn fetch_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
     at: Option<LegPosition<'_>>,
     frame: &mut LegFrame,
+    from: (CellId, FabricToken),
 ) -> Option<Answer> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
-    let key = match (&access.step, access.projection, at) {
-        (AccessStep::PkGet { key }, Projection::Documents, None) => key,
-        (AccessStep::PkGet { .. }, Projection::Documents, Some(_))
-        | (AccessStep::PkGet { .. }, Projection::Count, _)
-        | (AccessStep::IndexRange { .. } | AccessStep::Scan, _, _) => return None,
+    let LegFrame { bytes, freeze } = frame;
+    Some(match fetch_read(shared, &access, at, (bytes, freeze), QL_LEG_BYTES_MAX)? {
+        Fetched::Page(start) => Answer::Frame(start),
+        Fetched::Line(line) => dropped(bytes, line),
+        Fetched::Unfit(record) => {
+            bytes.clear();
+            open_fetched(shared, from, access.ns, &record)
+        }
+    })
+}
+
+/// The coordinator's own fetch (ADR-0237 D8.4): its record read and judged
+/// at the read into a reply buffer of its own under one whole document's
+/// allowance, so a document past one leg's bytes is held and written as a
+/// local `JSON.GET` writes it. `Ok` the page reply's bytes, `Err` the
+/// statement's line; `None` for a pairing no coordinator sends.
+pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    program: &[u8],
+    at: Option<LegPosition<'_>>,
+) -> Option<Result<Vec<u8>, &'static str>> {
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut bytes = shared.take_reply_buf();
+    let read =
+        fetch_read(shared, &access, at, (&mut bytes, &mut frame.freeze), QL_FETCH_HERE_BYTES_MAX);
+    let answer = match read {
+        Some(Fetched::Page(start)) => {
+            // The head is right-aligned in its gap: the reply begins there.
+            bytes.drain(..start);
+            return Some(Ok(bytes));
+        }
+        Some(Fetched::Line(line)) => Some(Err(line)),
+        // No stored document passes the allowance (`QL_FETCH_HERE_BYTES_MAX`).
+        Some(Fetched::Unfit(_)) => Some(Err(ERR_LEG_INTERNAL)),
+        None => None,
     };
-    if !owns(shared, key) {
-        return None;
-    }
+    shared.recycle_reply_buf(bytes);
+    answer
+}
+
+/// A fetch's read: its page reply written into the bytes from the returned
+/// start, the statement's line, or a match past `allowance` with nothing
+/// written, the record's key with it.
+enum Fetched {
+    Page(usize),
+    Line(&'static str),
+    Unfit(Vec<u8>),
+}
+
+/// A fetch's one read and judge (ADR-0237 D8.2, D8.3): a `$key` point on
+/// its key's owner, or a stub's record `at` through the index gate on its
+/// pk's owner, written by the leg writer into `bytes` under `allowance`.
+/// `None` for every other pairing of program and `at`, a key out of the
+/// stub's range among them: a broken coordinator.
+fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    access: &Access,
+    at: Option<LegPosition<'_>>,
+    (bytes, freeze): (&mut Vec<u8>, &mut FreezeScratch),
+    allowance: usize,
+) -> Option<Fetched> {
     let residual = access.residual.as_ref().map(PredicateVm::new);
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
-    let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
-    let read = shared.store.borrow_mut().with_point(access.ns, key, now, |point| {
-        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, QL_LEG_BYTES_MAX);
-        let sink = FrameSink { writer, freeze };
-        run_point(&point, key, residual.as_ref(), &mut meter, sink)
-    });
+    let (record, read) = match (&access.step, access.projection, at) {
+        (AccessStep::PkGet { key }, Projection::Documents, None) => {
+            if !owns(shared, key) {
+                return None;
+            }
+            let read = shared.store.borrow_mut().with_point(access.ns, key, now, |point| {
+                let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
+                run_point(&point, key, residual.as_ref(), &mut meter, FrameSink { writer, freeze })
+            });
+            (&key[..], read)
+        }
+        (
+            AccessStep::IndexRange { index, generation, lo, hi, .. },
+            Projection::Documents,
+            Some(at),
+        ) => {
+            if !owns(shared, at.pk) {
+                return None;
+            }
+            let binding = IndexBinding { id: *index, generation: *generation };
+            let request =
+                StubRequest { lo, hi, residual: residual.as_ref(), key: at.key, pk: at.pk };
+            let read = shared.store.borrow_mut().with_index(access.ns, binding, now, |view| {
+                let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
+                run_stub_fetch(view, &request, &mut meter, FrameSink { writer, freeze })
+            });
+            let read = match read {
+                // No store of the namespace or no copy of the index here:
+                // no entry, so the record is absent.
+                Ok(None) => return Some(Fetched::Page(page_whole(bytes, LegEnd::Exhausted))),
+                Ok(Some(Ok(Some(closed)))) => Ok(closed),
+                Ok(Some(Ok(None))) => return None,
+                Ok(Some(Err(error))) => Err(error),
+                Err(refusal) => {
+                    return Some(match leg_refusal(refusal) {
+                        Ok(refusal) => Fetched::Page(page_whole(bytes, LegEnd::Refused(refusal))),
+                        Err(line) => Fetched::Line(line),
+                    });
+                }
+            };
+            (at.pk, read)
+        }
+        (AccessStep::PkGet { .. }, Projection::Documents, Some(_))
+        | (AccessStep::IndexRange { .. }, Projection::Documents, None)
+        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, Projection::Count, _)
+        | (AccessStep::Scan, _, _) => return None,
+    };
     Some(match read {
-        Ok(Ok(start)) => Answer::Frame(start),
+        Ok(Ok(start)) => Fetched::Page(start),
         Ok(Err(HeadOverGap)) => {
             debug_assert!(false, "a fetch's head fits its bound");
-            dropped(bytes, ERR_LEG_INTERNAL)
+            Fetched::Line(ERR_LEG_INTERNAL)
         }
-        // A document past one leg's bytes streams (ADR-0237 D8.4), which
-        // this build does not serve: the statement's not-served line.
-        Err(LegError::Unfit) => dropped(bytes, super::NOT_SERVED_STUB),
-        Err(error) => dropped(bytes, error_text(error)),
+        Err(LegError::Unfit) => Fetched::Unfit(record.to_vec()),
+        Err(error) => Fetched::Line(error_text(error)),
     })
+}
+
+/// A fetch's match past one leg's bytes opened as a read stream under the
+/// fabric-origin mark of its `QueryOp`'s token (ADR-0237 D8.4; ADR-0229 D4,
+/// D9): a read hold on the version just judged, its frame measured before
+/// its first byte. A producer that cannot open answers its cause's line:
+/// the caps' `-TRYAGAIN`, or `JSON.GET`'s line past the reply limit.
+fn open_fetched<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    (from, token): (CellId, FabricToken),
+    ns: NsId,
+    record: &[u8],
+) -> Answer {
+    let now = shared.now.get();
+    let mark = &shared.producer;
+    let (open, opened) = mark.under_mark(token, Lent::Named(ns), || {
+        let open = match shared.store.borrow_mut().ns_store_mut(ns) {
+            Some(mut store) => mark.open_fetched(&mut store, record, now),
+            None => FetchOpen::Gone,
+        };
+        // The caps' ends and the open's `Begin`, as an apply's open has them.
+        let argv: &[&[u8]] = &[b"INF.QL"];
+        shared.observe_stream(ExecOrigin::Fabric(from), ExecScope::Ns(ns), argv, now);
+        open
+    });
+    match (open, opened) {
+        (FetchOpen::Opened, Some((stream, length))) => Answer::Stream(stream, length),
+        (FetchOpen::Refused, _) => Answer::Error(Refusal::CapacityBusy(Domain::Reply).render()),
+        (FetchOpen::TooLarge, _) => Answer::Error(crate::json::REPLY_TOO_LARGE),
+        (FetchOpen::Gone | FetchOpen::Opened, _) => {
+            debug_assert!(false, "a record judged a match opens with no step between");
+            Answer::Error(ERR_LEG_INTERNAL)
+        }
+    }
 }
 
 /// A `$key` point's count leg (ADR-0237 D8.6): its one record on its key's
@@ -401,9 +543,14 @@ fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// A page with no position as the frame's whole reply: an empty range, or a
 /// refusal. What the leg wrote before is dropped.
 fn whole(bytes: &mut Vec<u8>, end: LegEnd) -> Answer {
+    Answer::Frame(page_whole(bytes, end))
+}
+
+/// [`whole`]'s bytes, from the returned start.
+fn page_whole(bytes: &mut Vec<u8>, end: LegEnd) -> usize {
     bytes.clear();
     encode_page_reply(&PageReply { end, frontier: None, items: Vec::new() }, bytes);
-    Answer::Frame(0)
+    0
 }
 
 /// The statement's error line, the frame dropped whole: a store read or a

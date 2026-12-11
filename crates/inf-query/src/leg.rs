@@ -450,6 +450,72 @@ pub fn count_point(
     })
 }
 
+/// A stub's fetch (ADR-0237 D8.2): the record `pk` of the entry `(key,
+/// ref(pk))` the stub named, in the range its leg read.
+pub struct StubRequest<'r> {
+    pub lo: &'r RangeEdge,
+    pub hi: &'r RangeEdge,
+    pub residual: Option<&'r PredicateVm>,
+    pub key: &'r [u8],
+    pub pk: &'r [u8],
+}
+
+/// A stub's fetch into `sink` (ADR-0237 D8.2 to D8.4): the entry `(key,
+/// ref(pk))` and its member `pk` alone, found by its full key, never by the
+/// group's first member, so an alias that holds `key` is never served for a
+/// `pk` gone from it. No entry, no such member, or an expired one close
+/// with no position; a member the residual refuses closes at `(key, pk)`;
+/// a match is its one inline item there. `Ok(None)`: a key outside the
+/// range or past the index's key gate, which no stub's leg read, the peer's
+/// protocol refusal.
+///
+/// # Errors
+/// [`LegError`]: the residual's or the store's, `Found` for an entry the
+/// gate refuses, `Unfit` for a match past the sink's allowance.
+pub fn run_stub_fetch<S: LegSink>(
+    view: &mut IndexView<'_>,
+    request: &StubRequest<'_>,
+    meter: &mut EntryMeter,
+    mut sink: S,
+) -> Result<Option<S::Closed>, LegError> {
+    let (key, pk) = (request.key, request.pk);
+    let in_range = request.lo.admits_from_below(key) && request.hi.admits_from_above(key);
+    if !crate::access::edge_len_ok(key.len(), view.key_type()) || !in_range {
+        return Ok(None);
+    }
+    let entry_ref = view.entry_ref_of(pk);
+    if !view.tree().contains(key, entry_ref) {
+        return Ok(Some(sink.close(PageEnd::Exhausted, None)));
+    }
+    let members = match view.resolve(key, entry_ref, meter)? {
+        Resolved::Members(members) => members,
+        Resolved::Empty | Resolved::Over(_) => return Err(LegError::Found),
+    };
+    // The full-key compare: a group of one is taken to hold its entry's
+    // key, so its member is served only when it is the stub's own record.
+    let member = members.iter().find(|member| member.key() == pk);
+    let Some(member) = member else { return Ok(Some(sink.close(PageEnd::Exhausted, None))) };
+    let at = Some((key, pk));
+    // The plant: the fetch skips the residual, so a version rewritten to
+    // fail it between the stub's leg and its fetch is served.
+    let residual = if cfg!(inf_canary_ql_fetch_unjudged) { None } else { request.residual };
+    match judge(&member, None, residual, meter)? {
+        // `Before` needs a resume, which a fetch has none of.
+        Record::Before | Record::Expired => return Ok(Some(sink.close(PageEnd::Exhausted, None))),
+        Record::Rejected => return Ok(Some(sink.close(PageEnd::Exhausted, at))),
+        Record::Matched => {}
+    }
+    let stored = usize::try_from(view.stored_len(&member)).unwrap_or(usize::MAX);
+    let write =
+        |frame: &mut Vec<u8>, freeze: &mut FreezeScratch| view.write_stored(&member, frame, freeze);
+    match sink.inline(key, pk, stored, write) {
+        Ok(()) => Ok(Some(sink.close(PageEnd::Exhausted, at))),
+        Err(Unheld::Store(error)) => Err(LegError::Store(error)),
+        Err(Unheld::BodyLength) => Err(LegError::BodyLength),
+        Err(Unheld::Unfit) => Err(LegError::Unfit),
+    }
+}
+
 /// A leg in flight: its sink, `F` in one buffer a leg, and the matches it
 /// handed the sink, whose allowance is the sink's.
 struct Leg<S: LegSink> {

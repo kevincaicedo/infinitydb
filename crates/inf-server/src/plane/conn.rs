@@ -646,16 +646,21 @@ impl Conn {
     }
 
     /// The landed chunk, out of the stream's receiver (ADR-0229 D8): copied
-    /// into `out` where `out` lives, and then a nonterminal chunk's receiver
-    /// waits for those bytes to leave `out`; dropped at a slot that cannot
-    /// send, its receiver free at once. Whether the bytes entered `out`.
-    pub(super) fn copy_chunk(&mut self, last: bool) -> bool {
+    /// into `out` where `out` lives, after `head`, the bytes its reply
+    /// writes before the stream's frame, which enter `out` with the first
+    /// chunk alone; then a nonterminal chunk's receiver waits for those
+    /// bytes to leave `out`; dropped at a slot that cannot send, its
+    /// receiver free at once. Whether the bytes entered `out`.
+    pub(super) fn copy_chunk(&mut self, head: Option<&[u8]>, last: bool) -> bool {
         let Some(link) = self.slot.parts().link() else {
             if !last {
                 self.streams.consume();
             }
             return false;
         };
+        if let Some(head) = head {
+            RespWriter::new(link.out.open(), self.cx.proto).encoded(head);
+        }
         RespWriter::new(link.out.open(), self.cx.proto).encoded(self.streams.receiver());
         if last {
             // The frame is whole: the pushes written meanwhile follow it.

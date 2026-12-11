@@ -400,11 +400,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for StepWa
 pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     to: CellId,
-    conn: ConnKey,
+    (conn, want): (ConnKey, StreamAction),
     stream: StreamId,
     sequence: u64,
 ) {
-    let action = step_action(shared, conn);
+    let action = step_action(shared, conn, want);
     let fresh =
         shared.fabric.borrow_mut().stream_step(StepTurn::Fresh(to), conn, stream, sequence, action);
     if fresh.is_ok() {
@@ -417,20 +417,24 @@ pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone 
             break turn;
         }
     };
-    let action = step_action(shared, conn);
+    let action = step_action(shared, conn, want);
     let granted = shared.fabric.borrow_mut().stream_step(turn, conn, stream, sequence, action);
     debug_assert!(granted.is_ok(), "a grant never refuses");
 }
 
 /// The step a stream's pump stages now: a Next while its connection can
-/// send, else the Cancel its close owes (ADR-0229 D5).
+/// send and the pump wants one, else the Cancel its close or its page owes
+/// (ADR-0229 D5).
 fn step_action<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     conn: ConnKey,
+    want: StreamAction,
 ) -> StreamAction {
-    match shared.with_conn(conn, |conn| conn.link_mut().is_some()) {
-        Some(true) => StreamAction::Next,
-        Some(false) | None => StreamAction::Cancel,
+    match (want, shared.with_conn(conn, |conn| conn.link_mut().is_some())) {
+        (StreamAction::Next, Some(true)) => StreamAction::Next,
+        (StreamAction::Next, Some(false) | None) | (StreamAction::Cancel, _) => {
+            StreamAction::Cancel
+        }
     }
 }
 
@@ -489,9 +493,6 @@ pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clon
         }
         return Settled::Reply(render_outcome(shared, outcome, proto));
     };
-    if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {
-        return Settled::Vacant;
-    }
     // No byte of the frame enters `out` at the open: its bulk header leads
     // the first chunk, so a stream lost before it answers one whole error
     // (ADR-0229 D4). The plant: the header written here, from the frame's
@@ -500,13 +501,86 @@ pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clon
     let _ = shared.with_conn(key, |conn| conn.early_bulk_header_for_plant(length));
     #[cfg(not(inf_canary_reply_early_bulk_header))]
     let _ = length;
-    let end = pull_stream(shared, key, to).await;
+    let opened = FetchStream::new(stream, to, entry).relay(RelayHead::None, proto);
+    relay(shared, key, opened).await
+}
+
+/// A stream an op opened, with the entry it took: the op that holds it
+/// relays it at its connection's head, so its entry returns at the
+/// stream's terminal custody and no opened stream is left unpulled.
+#[derive(Debug)]
+pub(super) struct FetchStream {
+    stream: StreamId,
+    to: CellId,
+    entry: EntryTaken,
+}
+
+impl FetchStream {
+    pub(super) fn new(stream: StreamId, to: CellId, entry: EntryTaken) -> FetchStream {
+        FetchStream { stream, to, entry }
+    }
+
+    /// The stream with what its connection writes around it.
+    pub(super) fn relay(self, head: RelayHead, proto: Protocol) -> Opened {
+        Opened { stream: self, head, proto }
+    }
+}
+
+/// What a relayed stream's connection writes with it (ADR-0237 D8.4).
+#[derive(Debug)]
+pub(super) enum RelayHead {
+    /// The stream is the reply whole: a remote `JSON.GET`'s.
+    None,
+    /// An `INF.QL` page's head, written into `out` with the first chunk,
+    /// so a stream lost before its first byte leaves nothing of the page.
+    Page(OwnedReply),
+    /// A page that broke after its stream opened: the stream is cancelled
+    /// unread, then this line answers.
+    Cancel(OwnedReply),
+}
+
+/// An opened stream on its way to its connection's head.
+#[derive(Debug)]
+pub(super) struct Opened {
+    stream: FetchStream,
+    head: RelayHead,
+    proto: Protocol,
+}
+
+/// Relays an opened stream at its connection's head (ADR-0229 D4, D5,
+/// D8): its chunks pulled one at a time into `out`, the head with the
+/// first, or a Cancel staged for a page that owes one. Its entry returns
+/// at the stream's terminal custody, on every path.
+pub(super) async fn relay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+    opened: Opened,
+) -> Settled {
+    let Opened { stream: FetchStream { stream, to, entry }, head, proto } = opened;
+    let (head, want, line) = match head {
+        RelayHead::None => (None, StreamAction::Next, None),
+        RelayHead::Page(head) => (Some(head), StreamAction::Next, None),
+        RelayHead::Cancel(line) => (None, StreamAction::Cancel, Some(line)),
+    };
+    if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {
+        return Settled::Vacant;
+    }
+    let end = pull_stream(shared, key, (to, want), head).await;
     let Some(sends) = shared.with_conn(key, |conn| {
         conn.streams.give_back(entry);
         conn.link_mut().is_some()
     }) else {
         return Settled::Vacant;
     };
+    if let Some(line) = line {
+        return match end {
+            StreamEnd::Vacant => Settled::Vacant,
+            StreamEnd::Delivered | StreamEnd::Cancelled | StreamEnd::Lost { served: false, .. } => {
+                Settled::Reply(line)
+            }
+            StreamEnd::Lost { served: true, .. } => Settled::Close,
+        };
+    }
     match end {
         StreamEnd::Vacant => Settled::Vacant,
         StreamEnd::Delivered | StreamEnd::Cancelled => Settled::Done,
@@ -533,7 +607,23 @@ fn lost_line(cause: ReleaseCause) -> &'static str {
 async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
-    to: CellId,
+    (to, want): (CellId, StreamAction),
+    mut head: Option<OwnedReply>,
+) -> StreamEnd {
+    let end = pull_steps(shared, key, (to, want), &mut head).await;
+    // A head no chunk carried is never written: nothing of its page left.
+    if let Some(head) = head {
+        shared.recycle_reply_buf(head.into_bytes());
+    }
+    end
+}
+
+/// [`pull_stream`]'s steps; `head` is taken by the first chunk copied.
+async fn pull_steps<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+    (to, want): (CellId, StreamAction),
+    head: &mut Option<OwnedReply>,
 ) -> StreamEnd {
     let mut served = false;
     loop {
@@ -550,13 +640,18 @@ async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             debug_assert!(false, "a stream between its steps is Idle");
             return StreamEnd::Vacant;
         };
-        stage_step(shared, to, key, stream, sequence).await;
+        stage_step(shared, to, (key, want), stream, sequence).await;
         let Some(landed) = landed(shared, key).await else { return StreamEnd::Vacant };
         let cause = match landed {
             Landed::Chunk { last } => {
-                let Some(copied) = shared.with_conn(key, |conn| conn.copy_chunk(last)) else {
-                    return StreamEnd::Vacant;
-                };
+                let lead = head.take();
+                let copied = shared.with_conn(key, |conn| {
+                    conn.copy_chunk(lead.as_ref().map(OwnedReply::bytes), last)
+                });
+                if let Some(lead) = lead {
+                    shared.recycle_reply_buf(lead.into_bytes());
+                }
+                let Some(copied) = copied else { return StreamEnd::Vacant };
                 served |= copied;
                 if last {
                     return StreamEnd::Delivered;
