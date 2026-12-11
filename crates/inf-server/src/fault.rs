@@ -111,6 +111,7 @@
 //! - `ql_stream_abandoned` — `plane::query`'s merge, once a stub's fetch opened its stream: the
 //!   page breaks there, as its progress invariant breaking would, so its stream is cancelled at
 //!   the connection's head before the page's line answers (ADR-0237 D8.4; ADR-0229 D5)
+//!   (crash-matrix row `stream-cancelled-line-alone`)
 //!
 //! The sync-tier seal fsync has its own point (`inf_log::fault::FSYNC_ERR`);
 //! this one exists because the reactor tier defers the seal fsync through

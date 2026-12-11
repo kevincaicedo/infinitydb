@@ -51,6 +51,7 @@ fn a_page_broken_after_its_stream_opened_answers_its_line_and_serves_the_next() 
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
+    receipt::verified("ql_stream_abandoned", "stream-cancelled-line-alone");
 }
 
 /// Writes `request` and reads `count` whole replies.
