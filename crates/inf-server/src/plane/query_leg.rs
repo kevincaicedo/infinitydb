@@ -307,6 +307,9 @@ fn admit_whole<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// What the coordinator's own fetch read (ADR-0241 D2.4): its page reply
 /// within one leg's bytes, held as a receiver of one chunk, or read whole
 /// with the reply limit's receipt, the one way to a bound past one chunk.
+/// Its bytes are on no gauge until the gather bills them, so it is listed in
+/// clippy.toml's `await-holding-invalid-types`: held across an `await`, it
+/// is a lint error (ADR-0241 I2).
 pub(super) enum HereRead {
     OneLeg(Vec<u8>),
     Whole(Vec<u8>, WithinReplyLimit),

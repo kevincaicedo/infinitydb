@@ -2464,13 +2464,15 @@ ordered_rows=(
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
   # The coordinator's own fetch read whole is written in the step that read it, and its
-  # type and the types that carry it are clippy.toml's `await-holding-invalid-types`
-  # entries (ADR-0241 I2). Planted, each is held across an await: clippy names each entry.
+  # type, the types that carry it and the read's answer before it is billed are clippy.toml's
+  # `await-holding-invalid-types` entries (ADR-0241 I2). Planted, each is held across an
+  # await: clippy names each entry.
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Body"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Fetched"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Merged"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
+  "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"

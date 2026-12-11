@@ -515,8 +515,8 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let merged = gather.merge(shared, units, (conn, proto), &ask, &mut merge).await?;
     #[cfg(inf_canary_ql_await_holding_listed)]
     super::pumps::YieldOnce::default().await;
-    let cursor = PageCursor::of_merge(merged.close, &scope, limit, merge.emitted());
-    rows_page(shared, gather, merged.items, cursor)
+    let emitted = merge.emitted();
+    rows_page(shared, gather, merged, |close| PageCursor::of_merge(close, &scope, limit, emitted))
 }
 
 /// A rows page from its merge's close: its emitted items over its gather,
@@ -525,20 +525,20 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 fn rows_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     gather: Gather,
-    items: PageItems,
-    cursor: Result<PageCursor, QlFailure>,
+    merged: Merged,
+    cursor: impl FnOnce(PageClose) -> Result<PageCursor, QlFailure>,
 ) -> Result<Page, Broken> {
-    match items {
-        PageItems::Rows(emitted) => {
-            Ok(Page { cursor: cursor?, body: Body::Rows { gather, emitted } })
+    match merged {
+        Merged::Rows { close, emitted } => {
+            Ok(Page { cursor: cursor(close)?, body: Body::Rows { gather, emitted } })
         }
-        PageItems::Whole(read) => {
+        Merged::Whole { close, read } => {
             gather.recycle(shared);
-            Ok(Page { cursor: cursor?, body: Body::Whole(read) })
+            Ok(Page { cursor: cursor(close)?, body: Body::Whole(read) })
         }
-        PageItems::Streamed(pk, stream) => {
+        Merged::Streamed { close, pk, stream } => {
             gather.recycle(shared);
-            match cursor {
+            match cursor(close) {
                 Ok(cursor) => Ok(Page { cursor, body: Body::Streamed { pk, stream } }),
                 Err(failure) => Err(Broken::Abandoned(stream, failure)),
             }
@@ -649,18 +649,15 @@ async fn point_count_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     Ok(Page { cursor: PageCursor::Done, body })
 }
 
-/// A rows page's merge to its close, and what the page carries.
-struct Merged {
-    close: PageClose,
-    items: PageItems,
-}
-
-/// A rows page's items: those it emits in T, or the one fetched stub the
-/// page is alone, read whole here or streamed from its owner, its pk with it.
-enum PageItems {
-    Rows(Vec<ItemHandle>),
-    Whole(WholeRead),
-    Streamed(Vec<u8>, FetchStream),
+/// A rows page's merge to its close, and what the page carries: the items
+/// it emits in T, or the one fetched stub the page is alone, read whole here
+/// or streamed from its owner, its pk with it. One type, so a read whole
+/// taken out of it is a `WholeRead` local: both are listed in clippy.toml's
+/// `await-holding-invalid-types` (ADR-0241 I2).
+enum Merged {
+    Rows { close: PageClose, emitted: Vec<ItemHandle> },
+    Whole { close: PageClose, read: WholeRead },
+    Streamed { close: PageClose, pk: Vec<u8>, stream: FetchStream },
 }
 
 /// A count page's drain: its sums and where it ends, a leg's position on its
@@ -972,7 +969,7 @@ impl Gather {
                             ))]
                             super::pumps::YieldOnce::default().await;
                             let close = alone(merge).ok_or(QlFailure::Stuck)?;
-                            return Ok(Merged { close, items: PageItems::Whole(read) });
+                            return Ok(Merged::Whole { close, read });
                         }
                         Fetched::Stream(stream) => {
                             // The fault point: the page breaks after its
@@ -980,10 +977,7 @@ impl Gather {
                             let abandoned =
                                 inf_foundation::fault::fire(crate::fault::QL_STREAM_ABANDONED);
                             return match alone(merge).filter(|_| !abandoned) {
-                                Some(close) => {
-                                    let items = PageItems::Streamed(stub.pk, stream);
-                                    Ok(Merged { close, items })
-                                }
+                                Some(close) => Ok(Merged::Streamed { close, pk: stub.pk, stream }),
                                 None => Err(Broken::Abandoned(stream, QlFailure::Stuck)),
                             };
                         }
@@ -994,7 +988,7 @@ impl Gather {
                     let page = self.one_leg(shared, units, proto, (cell, &from), leg).await?;
                     merge.refilled(page);
                 }
-                Step::Close(close) => return Ok(Merged { close, items: PageItems::Rows(emitted) }),
+                Step::Close(close) => return Ok(Merged::Rows { close, emitted }),
                 Step::Stuck => return Err(QlFailure::Stuck.into()),
             }
         }
@@ -1016,15 +1010,21 @@ impl Gather {
         let recycle = &mut |buf| shared.recycle_reply_buf(buf);
         let leg = QueryLeg::Fetch { program, at: at.sent };
         if cell == shared.cell {
-            return match fetch_here(shared, program, at.sent) {
-                Some(Ok(HereRead::OneLeg(bytes))) => {
+            let read = match fetch_here(shared, program, at.sent) {
+                Some(Ok(read)) => read,
+                Some(Err(line)) => return Err(QlFailure::Leg(LegLine::Here(line))),
+                None => return Err(QlFailure::LegInternal),
+            };
+            // The plant: the read yields once before it is held.
+            #[cfg(inf_canary_ql_await_holding_listed)]
+            super::pumps::YieldOnce::default().await;
+            return match read {
+                HereRead::OneLeg(bytes) => {
                     self.fetch_ingest(&derive, (cell, at), (bytes, into), recycle)
                 }
-                Some(Ok(HereRead::Whole(bytes, within))) => {
+                HereRead::Whole(bytes, within) => {
                     self.whole(&derive, (cell, at), (bytes, within), recycle)
                 }
-                Some(Err(line)) => Err(QlFailure::Leg(LegLine::Here(line))),
-                None => Err(QlFailure::LegInternal),
             };
         }
         // Its reply is no fixed shape: the entry is taken before the send
