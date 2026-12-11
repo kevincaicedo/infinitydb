@@ -29,12 +29,31 @@ pub struct OrderKey {
     pub pk: Vec<u8>,
 }
 
+/// An inline item's name at its receiver: an index the receiver sets when
+/// the item enters and reads back when [`Step::Emit`] hands it over. The
+/// merge never reads it, so the item it names is the receiver's alone, and
+/// an emitted item and its bytes cannot be paired by any other order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemHandle(u32);
+
+impl ItemHandle {
+    #[must_use]
+    pub fn new(index: u32) -> ItemHandle {
+        ItemHandle(index)
+    }
+
+    #[must_use]
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// What a leg shipped for one match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shipped {
     /// The item's bytes, inline; `encoded_len` is the coordinator's measure
-    /// of its reply bytes (ADR-0142 D1).
-    Inline { encoded_len: u64 },
+    /// of its reply bytes (ADR-0142 D1), `handle` its receiver's name for it.
+    Inline { encoded_len: u64, handle: ItemHandle },
     /// A match over the leg's allowance, its first: a position and stored
     /// length, fetched by a directed leg when it is first in T (ADR-0141 D4).
     Stub { stored_len: u64 },
@@ -78,19 +97,20 @@ pub enum PageClose {
 /// The coordinator's next step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Send this item; it is consumed.
-    Emit(LegItem),
+    /// Send the item its receiver named so; it is consumed.
+    Emit(ItemHandle),
     /// Fetch the stub at this position, first in T on an empty page; answer
     /// [`Merge::stub_rejected`] or [`Merge::stub_streamed`].
     FetchStub(OrderKey),
-    /// Ask `cell`'s leg again from its frontier `F`, by the seek
-    /// [`seek_for`] sends `F`'s own cell (`Within`); `None` while the leg
-    /// consumed nothing. Answer [`Merge::refilled`].
-    Refill { cell: CellId, from: Option<(OrderKey, Seek)> },
+    /// Ask `cell`'s leg again from its frontier `F`, by `seek`, the one
+    /// [`seek_for`] gives `F`'s own cell (`Within`): this step is where a
+    /// refill's seek is decided. Answer [`Merge::refilled`].
+    Refill { cell: CellId, from: OrderKey, seek: Seek },
     /// The page is complete.
     Close(PageClose),
     /// The page's progress invariant broke, nothing consumed: an open bound
-    /// with no frontier, or an item left under `S` (a `step` before a
+    /// with no frontier (to refill or to resume from), or an item left
+    /// under `S` (a `step` before a
     /// fetched stub's answer meets the stub again). The statement's error
     /// (`-ERR internal: query page`), never its end: a page that held a
     /// candidate does not close as `Done`.
@@ -103,6 +123,14 @@ struct Leg {
     next: usize,
 }
 
+/// The last item consumed, named where it lies: an item of a leg's page
+/// while that page stands, moved out of it when a refill replaces it. `W`
+/// is cloned from it once, at the close.
+enum Last {
+    At { leg: usize, item: usize },
+    Moved(OrderKey),
+}
+
 /// One page's merge.
 pub struct Merge {
     legs: Vec<Leg>,
@@ -111,7 +139,7 @@ pub struct Merge {
     emitted: u32,
     bytes: u64,
     /// The last item consumed: emitted, or a stub rejected at its fetch.
-    last: Option<OrderKey>,
+    last: Option<Last>,
     /// A stub was fetched this page (at most one, ADR-0141 D4).
     stub_fetched: bool,
     /// The page is one stream, or one item alone: nothing follows it.
@@ -182,18 +210,20 @@ impl Merge {
         let past = cfg!(inf_canary_merge_past_safe_bound);
         let under =
             |item: &LegItem| past || bound.is_none_or(|(s, _)| s.is_some_and(|s| item.at <= *s));
-        let head = self.head().filter(|(item, _)| under(item)).map(|(i, at)| (i.clone(), at));
-        let Some((item, at)) = head else { return self.past_bound(bound.map(|(_, at)| at)) };
+        let setter = bound.map(|(_, at)| at);
+        let head = self.head().filter(|(item, _)| under(item)).map(|(i, at)| (i.shipped, at));
+        let Some((shipped, at)) = head else { return self.past_bound(setter) };
         if !self.room_left() {
             return self.close();
         }
-        match item.shipped {
+        match shipped {
             Shipped::Stub { .. } if self.emitted == 0 && !self.stub_fetched => {
                 self.stub_fetched = true;
-                Step::FetchStub(item.at)
+                let leg = &self.legs[at];
+                Step::FetchStub(leg.page.items[leg.next].at.clone())
             }
             Shipped::Stub { .. } => self.close(),
-            Shipped::Inline { encoded_len } => {
+            Shipped::Inline { encoded_len, handle } => {
                 let fits = encoded_len <= self.room.bytes.saturating_sub(self.bytes);
                 if !fits && self.emitted > 0 {
                     return self.close();
@@ -201,32 +231,31 @@ impl Merge {
                 // Over `B` on an empty page: emitted alone (ADR-0142 D1).
                 self.alone = !fits;
                 self.consume(at, encoded_len);
-                Step::Emit(item)
+                Step::Emit(handle)
             }
         }
     }
 
     /// No item at or under `S` is left: a refill of the leg that set it,
-    /// if it ended `Budget` and a round is left, else the page closes.
+    /// from its frontier, if it ended `Budget` and a round is left, else
+    /// the page closes. An open leg with no frontier is no leg the codec
+    /// admits: no refill can name its start, so the page is stuck.
     fn past_bound(&mut self, setter: Option<usize>) -> Step {
         let Some(at) = setter else { return self.close() };
         let leg = &self.legs[at];
         if leg.page.end == PageEnd::Budget && self.refills_left > 0 && self.room_left() {
+            let Some(from) = leg.page.frontier.clone() else { return Step::Stuck };
             self.refills_left -= 1;
             let cell = leg.page.cell;
-            let from = leg.page.frontier.clone().map(|f| {
-                let seek = seek_for(&f, cell);
-                (f, seek)
-            });
-            return Step::Refill { cell, from };
+            let seek = seek_for(&from, cell);
+            return Step::Refill { cell, from, seek };
         }
         self.close()
     }
 
     fn consume(&mut self, at: usize, encoded_len: u64) {
         let leg = &mut self.legs[at];
-        let item = &leg.page.items[leg.next];
-        self.last = Some(item.at.clone());
+        self.last = Some(Last::At { leg: at, item: leg.next });
         leg.next += 1;
         self.emitted += 1;
         self.bytes = self.bytes.saturating_add(encoded_len);
@@ -254,18 +283,26 @@ impl Merge {
         let close = match (bound, left_under) {
             _ if limit_spent => PageClose::Done,
             (None, false) => PageClose::Done,
-            (Some(s), false) => match (s, self.last.clone()) {
+            (Some(s), false) => match (s, self.last_consumed()) {
                 (Some(s), _) => PageClose::Resume(s),
                 // A leg that consumed nothing: resume where the page did.
                 (None, Some(last)) => PageClose::Resume(last),
                 (None, None) => return stuck,
             },
-            (_, true) => match self.last.clone() {
+            (_, true) => match self.last_consumed() {
                 Some(last) => PageClose::Resume(last),
                 None => return stuck,
             },
         };
         Step::Close(close)
+    }
+
+    /// The last item consumed, cloned: `W`'s one copy, made at the close.
+    fn last_consumed(&self) -> Option<OrderKey> {
+        match self.last.as_ref()? {
+            Last::At { leg, item } => Some(self.legs[*leg].page.items[*item].at.clone()),
+            Last::Moved(at) => Some(at.clone()),
+        }
     }
 
     /// The fetched stub was gone, TTL-dead or no longer held its key: it is
@@ -276,7 +313,7 @@ impl Merge {
             return;
         };
         let leg = &mut self.legs[at];
-        self.last = Some(leg.page.items[leg.next].at.clone());
+        self.last = Some(Last::At { leg: at, item: leg.next });
         leg.next += 1;
     }
 
@@ -291,13 +328,21 @@ impl Merge {
     }
 
     /// A refill's answer for its leg: its items replace the consumed ones.
+    /// The last item consumed, if it was that leg's, moves out of the page
+    /// it replaces.
     pub fn refilled(&mut self, page: LegPage) {
-        let Some(leg) = self.legs.iter_mut().find(|l| l.page.cell == page.cell) else {
+        let Some(at) = self.legs.iter().position(|l| l.page.cell == page.cell) else {
             debug_assert!(false, "a refill answers a leg of the page");
             return;
         };
+        let leg = &mut self.legs[at];
         debug_assert!(leg.next == leg.page.items.len(), "a leg refills once consumed");
-        *leg = Leg { page, next: 0 };
+        let mut replaced = core::mem::replace(leg, Leg { page, next: 0 });
+        if let Some(Last::At { leg, item }) = self.last
+            && leg == at
+        {
+            self.last = Some(Last::Moved(replaced.page.items.swap_remove(item).at));
+        }
     }
 
     /// Items emitted on this page.

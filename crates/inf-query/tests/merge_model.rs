@@ -11,7 +11,7 @@
 
 use inf_foundation::CellId;
 use inf_query::merge::{
-    LegItem, LegPage, Merge, OrderKey, PageClose, PageRoom, Shipped, Step, seek_for,
+    ItemHandle, LegItem, LegPage, Merge, OrderKey, PageClose, PageRoom, Shipped, Step, seek_for,
 };
 use inf_query::page::{PageEnd, Seek};
 use inf_store::PkRef;
@@ -66,12 +66,14 @@ fn met(doc: &Doc, (p, seek): (&OrderKey, Seek)) -> bool {
 }
 
 /// One leg on `cell` from `from`, by the seek it is sent, as a scatter leg
-/// runs.
+/// runs. Each inline item's handle is its index in `shipped`, the run's
+/// receiver.
 fn leg(
     world: &World,
     cell: usize,
     from: Option<(&OrderKey, Seek)>,
     limit_left: Option<u32>,
+    shipped: &mut Vec<OrderKey>,
 ) -> LegPage {
     let mut items = Vec::new();
     let mut frontier = None;
@@ -94,12 +96,14 @@ fn leg(
         if !doc.matches {
             continue;
         }
-        let shipped = if doc.large {
+        let body = if doc.large {
             Shipped::Stub { stored_len: doc.encoded_len }
         } else {
-            Shipped::Inline { encoded_len: doc.encoded_len }
+            let handle = ItemHandle::new(u32::try_from(shipped.len()).expect("small"));
+            shipped.push(doc.at.clone());
+            Shipped::Inline { encoded_len: doc.encoded_len, handle }
         };
-        items.push(LegItem { at: doc.at.clone(), shipped });
+        items.push(LegItem { at: doc.at.clone(), shipped: body });
         if doc.large {
             end = PageEnd::Budget;
             break;
@@ -134,13 +138,15 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
             return out;
         }
         let room = PageRoom { limit_remaining: left.map(nonzero), ..world.room };
-        let legs =
-            (0..world.cells.len()).map(|c| leg(world, c, w.as_ref().map(|w| sent(w, c)), left));
-        let mut merge = Merge::new(legs.collect(), room, world.refill_rounds);
+        let mut shipped = Vec::new();
+        let legs: Vec<LegPage> = (0..world.cells.len())
+            .map(|c| leg(world, c, w.as_ref().map(|w| sent(w, c)), left, &mut shipped))
+            .collect();
+        let mut merge = Merge::new(legs, room, world.refill_rounds);
         let before = out.len();
         let close = loop {
             match merge.step() {
-                Step::Emit(item) => out.push(item.at),
+                Step::Emit(handle) => out.push(shipped[handle.index() as usize].clone()),
                 Step::FetchStub(at) if find(world, &at).streams => {
                     tally.stubs += 1;
                     merge.stub_streamed();
@@ -150,11 +156,13 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
                     tally.stubs += 1;
                     merge.stub_rejected();
                 }
-                Step::Refill { cell, from } => {
+                Step::Refill { cell, from, seek } => {
                     tally.refills += 1;
+                    assert_eq!(seek, seek_for(&from, cell), "a refill seeks within F's own cell");
                     let left = left.map(|l| l - merge.emitted());
-                    let from = from.as_ref().map(|(f, seek)| (f, *seek));
-                    merge.refilled(leg(world, usize::from(cell.0), from, left));
+                    let page =
+                        leg(world, usize::from(cell.0), Some((&from, seek)), left, &mut shipped);
+                    merge.refilled(page);
                 }
                 Step::Close(close) => break close,
                 Step::Stuck => panic!("a world's legs never leave the merge stuck"),
@@ -255,28 +263,63 @@ fn an_item_over_b_on_an_empty_page_is_emitted_alone() {
         cell: CellId(0),
         pk: vec![pk],
     };
+    let inline =
+        |encoded_len, index| Shipped::Inline { encoded_len, handle: ItemHandle::new(index) };
     let items = vec![
-        LegItem { at: at(1), shipped: Shipped::Inline { encoded_len: 100 } },
-        LegItem { at: at(2), shipped: Shipped::Inline { encoded_len: 1 } },
+        LegItem { at: at(1), shipped: inline(100, 0) },
+        LegItem { at: at(2), shipped: inline(1, 1) },
     ];
     let legs =
         vec![LegPage { cell: CellId(0), end: PageEnd::Exhausted, items, frontier: Some(at(2)) }];
     let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
     let mut merge = Merge::new(legs, room, 0);
-    assert!(matches!(merge.step(), Step::Emit(LegItem { at: a, .. }) if a == at(1)));
+    assert_eq!(merge.step(), Step::Emit(ItemHandle::new(0)), "the item its receiver named");
     assert_eq!(merge.step(), Step::Close(PageClose::Resume(at(1))), "alone, then W");
 }
 
-/// An open leg that consumed nothing, with no refill left and nothing
-/// emitted: the merge answers its typed `Stuck`, the statement's error,
-/// never `Done`, which would end a range that still holds entries.
+/// An open leg that consumed nothing and nothing emitted: the merge answers
+/// its typed `Stuck`, the statement's error, never `Done`, which would end a
+/// range that still holds entries, nor a refill, which no frontier can start.
 #[test]
 fn an_open_bound_with_nothing_consumed_is_stuck_not_done() {
-    let legs =
-        vec![LegPage { cell: CellId(0), end: PageEnd::Budget, items: vec![], frontier: None }];
+    for rounds in [0, 1] {
+        let legs =
+            vec![LegPage { cell: CellId(0), end: PageEnd::Budget, items: vec![], frontier: None }];
+        let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
+        let mut merge = Merge::new(legs, room, rounds);
+        assert_eq!(merge.step(), Step::Stuck, "{rounds} refill rounds");
+    }
+}
+
+/// `W` is the last item consumed even when a refill replaced the page that
+/// held it: the merge moves it out of the page it drops.
+#[test]
+fn the_last_item_of_a_refilled_leg_is_w_after_the_refill() {
+    let at = |pk: u8| OrderKey {
+        key: vec![1],
+        entry_ref: PkRef::from_key_hash(0),
+        cell: CellId(0),
+        pk: vec![pk],
+    };
+    let one = LegItem {
+        at: at(1),
+        shipped: Shipped::Inline { encoded_len: 1, handle: ItemHandle::new(7) },
+    };
+    let first =
+        LegPage { cell: CellId(0), end: PageEnd::Budget, items: vec![one], frontier: Some(at(1)) };
     let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
-    let mut merge = Merge::new(legs, room, 0);
-    assert_eq!(merge.step(), Step::Stuck);
+    let mut merge = Merge::new(vec![first], room, 1);
+    assert_eq!(merge.step(), Step::Emit(ItemHandle::new(7)));
+    let refill = Step::Refill { cell: CellId(0), from: at(1), seek: Seek::Within };
+    assert_eq!(merge.step(), refill, "the setter's refill, its seek decided by the step");
+    let stub = LegItem { at: at(2), shipped: Shipped::Stub { stored_len: 100 } };
+    merge.refilled(LegPage {
+        cell: CellId(0),
+        end: PageEnd::Budget,
+        items: vec![stub],
+        frontier: Some(at(2)),
+    });
+    assert_eq!(merge.step(), Step::Close(PageClose::Resume(at(1))), "a stub after an item: W");
 }
 
 /// A `step` before a fetched stub's answer meets the stub again with

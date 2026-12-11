@@ -1,10 +1,15 @@
 //! The coordinator's gather where a leg's reply enters, and the one page
 //! writer: a position whose pk lives on another cell, or a document that
-//! is no canonical tape, is the leg's internal error, never a pair; a page
-//! is `*2`, the cursor or the null, and its pairs.
+//! is no canonical tape, is the leg's internal error, never an item; an
+//! item is measured where it enters and serialized at emission; a page is
+//! `*2`, the cursor or the null, and its pairs; a first round's refusals
+//! fold by rank; a `LIMIT` spent is the page's `Stuck`, never no `LIMIT`.
 
 use inf_doc::JsonParser;
 use inf_fabric::{PageItem, PageReply, encode_page_reply};
+use inf_query::cursor::CursorKind;
+use inf_store::{IndexId, IndexKeyType};
+use inf_wire::ReplyOutcome;
 
 use super::*;
 
@@ -13,6 +18,14 @@ fn derive(cells: u16) -> Derive {
         hasher: inf_foundation::KeyHasher::default(),
         router: SlotRouter::new_contiguous(cells),
     }
+}
+
+fn node() -> Rc<NodeInfo> {
+    Rc::new(NodeInfo::try_default().expect("a node's caches").0)
+}
+
+fn gather(node: &Rc<NodeInfo>, cells: u16) -> Gather {
+    Gather::new(Rc::clone(node), NonZeroU16::new(cells).expect("cells"), 2)
 }
 
 /// A primary key `derive` places on `cell`.
@@ -36,20 +49,41 @@ fn tape(json: &str) -> Vec<u8> {
     JsonParser::new().parse(json.as_bytes()).expect("json")
 }
 
+fn render(page: &Page, proto: Protocol) -> Vec<u8> {
+    let mut reply = OpenReply::new(Vec::new());
+    page.write(&mut RespWriter::new(reply.reply(), proto));
+    reply.finish().into_bytes()
+}
+
+/// An item enters measured, its reply held whole, and leaves as its pair
+/// serialized at the page's write: `B` charges the pair the page writes,
+/// and the cell's gauges count the receiver while the statement lives.
 #[test]
-fn a_leg_item_is_rendered_as_its_key_and_json_get_text() {
+fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
     let derive = derive(2);
     let pk = pk_on(&derive, CellId(1));
-    let mut gather = Gather::new(NonZeroU16::new(2).expect("cells"));
+    let node = node();
+    let mut gather = gather(&node, 2);
     let reply = one_item(&pk, &tape(r#"{"a":[1,"x",null]}"#));
-    let page = gather.ingest(&derive, CellId(1), &reply).ok().expect("a leg's page");
+    let capacity = reply.capacity() as u64;
+    let page = gather.ingest(&derive, CellId(1), reply).ok().expect("a leg's page");
     assert_eq!(page.items.len(), 1);
     let mut want = format!("${}\r\n", pk.len()).into_bytes();
     want.extend_from_slice(&pk);
     want.extend_from_slice(b"\r\n$18\r\n{\"a\":[1,\"x\",null]}\r\n");
-    assert_eq!(gather.pairs, want);
     let encoded_len = want.len() as u64;
-    assert_eq!(page.items[0].shipped, Shipped::Inline { encoded_len }, "B charges the pair whole");
+    let handle = ItemHandle::new(0);
+    assert_eq!(page.items[0].shipped, Shipped::Inline { encoded_len, handle }, "B: the pair");
+    assert_eq!(node.query_gather_held_bytes.get(), capacity, "held now, by capacity");
+    assert_eq!(node.query_gather_held_bytes_max.get(), capacity, "the high-water");
+    let at = gather.held(handle).ok().expect("the handle the receiver set");
+    let page = Page { cursor: PageCursor::Done, gather, emitted: vec![at] };
+    let mut whole = b"*2\r\n$-1\r\n*2\r\n".to_vec();
+    whole.extend_from_slice(&want);
+    assert_eq!(render(&page, Protocol::Resp2), whole);
+    drop(page);
+    assert_eq!(node.query_gather_held_bytes.get(), 0, "a statement's bytes leave with it");
+    assert_eq!(node.query_gather_held_bytes_max.get(), capacity, "the high-water stays");
 }
 
 /// The plant `inf_canary_ql_gather_foreign_pk` takes a pk of another cell as
@@ -58,41 +92,142 @@ fn a_leg_item_is_rendered_as_its_key_and_json_get_text() {
 fn a_pk_of_another_cell_is_the_legs_internal_error() {
     let derive = derive(2);
     let foreign = pk_on(&derive, CellId(0));
-    let mut gather = Gather::new(NonZeroU16::new(2).expect("cells"));
+    let node = node();
+    let mut gather = gather(&node, 2);
     let reply = one_item(&foreign, &tape("{}"));
-    let ingested = gather.ingest(&derive, CellId(1), &reply);
+    let ingested = gather.ingest(&derive, CellId(1), reply);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "a foreign pk was taken");
-    assert!(gather.pairs.is_empty(), "nothing of a refused leg is rendered");
+    assert!(gather.items.is_empty(), "nothing of a refused leg is held");
+    assert!(gather.receivers.is_empty(), "a refused reply is no receiver");
+    assert_eq!(node.query_gather_held_bytes.get(), 0);
 }
 
 #[test]
 fn a_document_that_is_no_canonical_tape_is_the_legs_internal_error() {
     let derive = derive(2);
     let pk = pk_on(&derive, CellId(1));
-    let mut gather = Gather::new(NonZeroU16::new(2).expect("cells"));
+    let node = node();
+    let mut gather = gather(&node, 2);
     let reply = one_item(&pk, b"\xff\xff\xff\xff");
-    let ingested = gather.ingest(&derive, CellId(1), &reply);
+    let ingested = gather.ingest(&derive, CellId(1), reply);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)));
-    let truncated = &one_item(&pk, &tape("{}"))[..4];
-    assert!(matches!(gather.ingest(&derive, CellId(1), truncated), Err(QlFailure::LegInternal)));
+    let truncated = one_item(&pk, &tape("{}"))[..4].to_vec();
+    let ingested = gather.ingest(&derive, CellId(1), truncated);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)));
+    let mut long = one_item(&pk, &tape("{}"));
+    long.resize(REPLY_CHUNK_BYTES_MAX + 1, 0);
+    let ingested = gather.ingest(&derive, CellId(1), long);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)), "past one chunk is no leg's reply");
+    assert!(gather.items.is_empty() && gather.receivers.is_empty());
 }
 
 #[test]
 fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
-    let render = |page: &Page, proto: Protocol| {
-        let mut reply = OpenReply::new(Vec::new());
-        page.write(&mut RespWriter::new(reply.reply(), proto));
-        reply.finish().into_bytes()
-    };
-    let pairs = b"$1\r\na\r\n$2\r\n{}\r\n".to_vec();
-    let emitted = core::iter::once(0..pairs.len()).collect();
-    let done = Page { cursor: PageCursor::Done, pairs: pairs.clone(), emitted };
+    let derive = derive(1);
+    let pk = b"a".to_vec();
+    let node = node();
+    let mut done = gather(&node, 1);
+    done.ingest(&derive, CellId(0), one_item(&pk, &tape("{}"))).ok().expect("a leg's page");
+    let done = Page { cursor: PageCursor::Done, gather: done, emitted: vec![0] };
     let body = "*2\r\n$1\r\na\r\n$2\r\n{}\r\n";
     assert_eq!(render(&done, Protocol::Resp2), format!("*2\r\n$-1\r\n{body}").into_bytes());
     assert_eq!(render(&done, Protocol::Resp3), format!("*2\r\n_\r\n{body}").into_bytes());
-    let token = "A".repeat(inf_query::limits::QL_CURSOR_TEXT_MAX);
-    let resume = Page { cursor: PageCursor::Resume(token.clone()), pairs, emitted: Vec::new() };
-    let want = format!("*2\r\n$1768\r\n{token}\r\n*0\r\n");
+    let scope = CursorScope {
+        statement_fp: 1,
+        kind: CursorKind::IndexMerge,
+        key_type: IndexKeyType::Utf8,
+        ns: NsId(7),
+        index: IndexId(3),
+        generation: 5,
+        cells: NonZeroU16::new(1).expect("cells"),
+        limit: None,
+    };
+    let resume = CursorResume { key: b"k", pk: b"a", limit_remaining: None, cell: None };
+    let token = cursor::encode(&scope, &resume).expect("a token");
+    let text = token.as_str().to_owned();
+    let resume = Page { cursor: PageCursor::Resume(token), gather: gather(&node, 1), emitted: vec![] };
+    let want = format!("*2\r\n${}\r\n{text}\r\n*0\r\n", text.len());
     assert_eq!(render(&resume, Protocol::Resp3), want.into_bytes());
-    assert_eq!(frame_len(token.len(), inf_query::limits::QL_PAGE_ITEMS_MAX as usize), 1_788);
+    let longest = inf_query::limits::QL_CURSOR_TEXT_MAX;
+    let pairs_max = inf_query::limits::QL_PAGE_ITEMS_MAX as usize;
+    assert_eq!(frame_len(longest, pairs_max), QL_PAGE_FRAME_BYTES_MAX, "the frame's bound");
+}
+
+/// `LIMIT` left is the statement's less what the page emitted: spent or
+/// passed it is the page's `Stuck`, never a leg sent with no `LIMIT`.
+#[test]
+fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
+    let ask = |limit| Ask { program: b"p", chunk: QL_PAGE_ITEMS, limit: NonZeroU32::new(limit) };
+    let limit_of = |leg: QueryLeg<'_>| match leg {
+        QueryLeg::Range { limit, .. } => limit,
+    };
+    let three = ask(3);
+    assert_eq!(three.leg(None, 2).map(limit_of).ok(), Some(NonZeroU32::new(1)));
+    assert!(matches!(three.leg(None, 3), Err(QlFailure::Stuck)), "spent");
+    assert!(matches!(three.leg(None, 4), Err(QlFailure::Stuck)), "passed");
+    assert!(matches!(three.leg(None, u32::MAX), Err(QlFailure::Stuck)), "underflow");
+    let none = ask(0);
+    assert_eq!(none.leg(None, u32::MAX).map(limit_of).ok(), Some(None), "no LIMIT stays none");
+}
+
+/// One failure of each rank, 0 to 3.
+fn of_rank(rank: u8) -> QlFailure {
+    match rank {
+        0 => QlFailure::Refused(LegRefusal::CapacityBusy),
+        1 => QlFailure::Refused(LegRefusal::LimitReached),
+        2 => QlFailure::Refused(LegRefusal::Unbound),
+        _ => QlFailure::LegInternal,
+    }
+}
+
+fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
+    let page = LegPage { cell: CellId(cell), end: PageEnd::Exhausted, items: vec![], frontier: None };
+    Some(Ok(page))
+}
+
+/// A refused round answers its highest rank, the first in cell order of
+/// it, over every ordered pair of ranks, a page between them (falsifier 4:
+/// a `LimitReached` beside a `CapacityBusy` never answers `TRYAGAIN`). The
+/// plant `inf_canary_ql_round_rank_first` keeps the first failure: red.
+#[test]
+fn a_refused_round_answers_its_highest_rank_first_in_cell_order() {
+    for first in 0..=3u8 {
+        for second in 0..=3u8 {
+            let answers = vec![Some(Err(of_rank(first))), exhausted(1), Some(Err(of_rank(second)))];
+            let kept = fold(answers, &mut |_| {}).expect_err("a refused round");
+            assert_eq!(kept.rank(), first.max(second), "ranks {first}, {second}");
+        }
+    }
+    let tie = vec![Some(Err(QlFailure::LegInternal)), Some(Err(QlFailure::Stuck))];
+    let kept = fold(tie, &mut |_| {}).expect_err("a refused round");
+    assert!(matches!(kept, QlFailure::LegInternal), "the first in cell order of a rank");
+    assert_eq!(fold(vec![exhausted(0), exhausted(1)], &mut |_| {}).map(|l| l.len()).ok(), Some(2));
+}
+
+/// Every failure `fold` does not keep gives its reply buffer back: a peer's
+/// relayed error and a send's refusal alike, displaced or never kept.
+#[test]
+fn a_failure_the_fold_drops_gives_its_buffer_back() {
+    let peer = |line: &[u8]| {
+        let reply = OwnedReply::received(line.to_vec(), ReplyOutcome::Error).expect("bytes");
+        QlFailure::Leg(LegLine::Peer(reply))
+    };
+    let send = |line: &[u8]| {
+        QlFailure::Send(OwnedReply::received(line.to_vec(), ReplyOutcome::Error).expect("bytes"))
+    };
+    let answers = vec![
+        Some(Err(of_rank(0))),
+        Some(Err(peer(b"-ERR one\r\n"))),
+        Some(Err(send(b"-ERR two\r\n"))),
+        Some(Err(peer(b"-ERR three\r\n"))),
+    ];
+    let mut recycled = Vec::new();
+    let kept = fold(answers, &mut |buf| recycled.push(buf)).expect_err("a refused round");
+    assert!(matches!(&kept, QlFailure::Leg(LegLine::Peer(r)) if r.bytes() == b"-ERR one\r\n"));
+    assert_eq!(recycled, vec![b"-ERR two\r\n".to_vec(), b"-ERR three\r\n".to_vec()]);
+    let mut recycled = Vec::new();
+    let answers = vec![Some(Err(send(b"-ERR low\r\n"))), Some(Err(QlFailure::LegInternal))];
+    let kept = fold(answers, &mut |buf| recycled.push(buf)).expect_err("a refused round");
+    assert!(matches!(kept, QlFailure::Send(_)), "the first of rank 3 is kept");
+    assert!(recycled.is_empty(), "a kept failure's buffer is the reply's");
 }

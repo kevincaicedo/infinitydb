@@ -269,7 +269,7 @@ const _: () = assert!(JSON_LEG_FRAME_HEADER_BYTES_MAX == 23, "`$`, 20 digits and
 
 /// Decimal digits of `value`.
 #[cfg(feature = "doc")]
-const fn decimal_digits(mut value: u64) -> usize {
+pub(crate) const fn decimal_digits(mut value: u64) -> usize {
     let mut digits = 1;
     while value >= 10 {
         value /= 10;

@@ -2436,10 +2436,17 @@ ordered_rows=(
   # The coordinator places a leg's position in T by its pk: a pk of another
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
+  # A statement holds its legs' replies as receivers of one chunk each, a leg
+  # a cell and one a refill round (ADR-0142 A1.3): planted, each receiver
+  # keeps twice its capacity and the cell's high-water passes that bound.
+  "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
   # A statement's last page carries the null cursor, never SCAN's "0".
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_limit assertion"
+  # A refused round answers its highest rank, the first in cell order of
+  # it: planted, the first failure is kept whatever its rank.
+  "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue

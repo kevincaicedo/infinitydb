@@ -201,6 +201,25 @@ impl Cause {
     }
 }
 
+/// A token's text as [`encode`] wrote it, the encoder's twin of
+/// [`Cursor`]: `encode` is its only constructor, so a page writes no other
+/// text as its cursor, and its length is at most `QL_CURSOR_TEXT_MAX`
+/// characters by construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 /// A position the format cannot carry: a writer that could emit it would
 /// emit what the reader refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +232,7 @@ pub struct Unencodable;
 /// key or pk of a length the format refuses, a `LIMIT` left of another
 /// statement's shape, a cell for a merge or none for a count, or a cell
 /// past the live count.
-pub fn encode(scope: &CursorScope, resume: &CursorResume<'_>) -> Result<String, Unencodable> {
+pub fn encode(scope: &CursorScope, resume: &CursorResume<'_>) -> Result<Token, Unencodable> {
     if field_cause(scope, resume, scope.cells.get()).is_some() {
         return Err(Unencodable);
     }
@@ -242,7 +261,8 @@ pub fn encode(scope: &CursorScope, resume: &CursorResume<'_>) -> Result<String, 
     debug_assert!(bytes.len() <= QL_CURSOR_BYTES_MAX, "the writer's bound is the reader's");
     let mut text = String::with_capacity(QL_CURSOR_TEXT_MAX);
     base64_encode(&bytes, &mut text);
-    Ok(text)
+    debug_assert!(text.len() <= QL_CURSOR_TEXT_MAX, "a token's text is in the reader's bound");
+    Ok(Token(text))
 }
 
 /// The cursor `text` names under `scope`, checked in the module's order.
@@ -280,7 +300,7 @@ pub fn decode(text: &[u8], scope: &CursorScope) -> Result<Cursor, CursorError> {
 }
 
 /// A frame's fields, read but not yet compared with the live values.
-struct Token<'a> {
+struct FrameFields<'a> {
     cells: u16,
     ns: u32,
     index: u32,
@@ -293,7 +313,7 @@ struct Token<'a> {
 
 /// The frame's checks, each a `BadCursor`: what the token says of itself
 /// and of its statement.
-fn parse_frame<'a>(frame: &'a [u8], scope: &CursorScope) -> Result<Token<'a>, Cause> {
+fn parse_frame<'a>(frame: &'a [u8], scope: &CursorScope) -> Result<FrameFields<'a>, Cause> {
     let mut at = Reader { rest: frame };
     if at.array()? != magic_bytes() {
         return Err(Cause::Magic);
@@ -338,7 +358,7 @@ fn parse_frame<'a>(frame: &'a [u8], scope: &CursorScope) -> Result<Token<'a>, Ca
     if let Some(cause) = field_cause(scope, &resume, cells) {
         return Err(cause);
     }
-    Ok(Token { cells, ns, index, generation, key, pk, limit_remaining, cell })
+    Ok(FrameFields { cells, ns, index, generation, key, pk, limit_remaining, cell })
 }
 
 /// The rules a position's fields obey under its scope, the encoder's and
@@ -369,7 +389,7 @@ fn field_cause(scope: &CursorScope, resume: &CursorResume<'_>, cells: u16) -> Op
 
 /// The live values, each a `StaleCursor`. A token's cell is below its own
 /// count, so once the count is the live one its `CellId` is a live cell.
-fn live_cause(token: &Token<'_>, scope: &CursorScope) -> Option<Cause> {
+fn live_cause(token: &FrameFields<'_>, scope: &CursorScope) -> Option<Cause> {
     if token.cells != scope.cells.get() {
         return Some(Cause::Cells);
     }
@@ -676,7 +696,7 @@ mod tests {
     fn a_known_token_is_its_bytes_and_its_text() {
         let scope = scope(CursorKind::IndexMerge, None);
         let text = encode(&scope, &merge_at(b"b", b"k:")).unwrap();
-        assert_eq!(text, KNOWN_TEXT, "the known token's text");
+        assert_eq!(text.as_str(), KNOWN_TEXT, "the known token's text");
         let mut bytes = Vec::new();
         base64_decode(text.as_bytes(), &mut bytes).unwrap();
         assert_eq!(bytes, KNOWN_BYTES, "the known token's bytes");
@@ -715,13 +735,13 @@ mod tests {
         let pk = vec![b'p'; MAX_KEY_LEN];
         let resume = CursorResume { cell: Some(CellId(7)), ..merge_at(&key, &pk) };
         let text = encode(&scope, &resume).unwrap();
-        assert_eq!(text.len(), QL_CURSOR_TEXT_MAX);
+        assert_eq!(text.as_str().len(), QL_CURSOR_TEXT_MAX);
         let mut bytes = Vec::new();
         base64_decode(text.as_bytes(), &mut bytes).unwrap();
         assert_eq!(bytes.len(), QL_CURSOR_BYTES_MAX);
         assert_eq!(decode(text.as_bytes(), &scope).unwrap().resume(), resume);
 
-        let long = format!("{text}AAAA");
+        let long = format!("{}AAAA", text.as_str());
         assert_eq!(long.len(), QL_CURSOR_TEXT_MAX + 4);
         assert_eq!(cause_of(&long, &scope), (CursorRefusal::BadCursor, Cause::TextTooLong));
         let mut over = String::new();

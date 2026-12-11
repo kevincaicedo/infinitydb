@@ -11,7 +11,9 @@
 //! cursor sent back unchanged drains the range, and each reply is compared
 //! byte for byte with a literal this test builds from its own documents and
 //! from `JSON.GET`'s reply, never from the page writer. The page holds the
-//! server's default 100 items. Every clock here ends a hang and decides
+//! server's default 100 items. A refill's pages run on one cell and on two
+//! with documents of about 1 and 2 KiB, and the coordinator's held bytes are
+//! read from its cell's tripwires. Every clock here ends a hang and decides
 //! nothing (ADR-0200 D7).
 #![cfg(target_os = "linux")]
 
@@ -30,6 +32,11 @@ const CELLS: usize = 2;
 const DOCS: usize = 250;
 const PAGE_ITEMS: usize = 100;
 const RANGE: &str = "SELECT * FROM docs WHERE price >= 0";
+/// A leg reply's inline bound, `REPLY_CHUNK_BYTES_MAX`, the capacity a
+/// statement's receiver is billed at most (ADR-0142 A1.3).
+const CHUNK: u64 = 65_536;
+/// Refill rounds a page runs at most, below 32 cells.
+const REFILL_ROUNDS: u64 = 2;
 
 fn unique() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -48,7 +55,7 @@ impl Drop for Server {
     }
 }
 
-fn start(tag: &str) -> Server {
+fn start(tag: &str, cells: usize) -> Server {
     let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/e2e-ql-page")
         .join(format!("{tag}-{}-{}", std::process::id(), unique()));
@@ -57,7 +64,7 @@ fn start(tag: &str) -> Server {
     let stderr = dir.join("stderr");
     let mut child = NodeBinary::built()
         .command()
-        .args(["--port", "0", "--cells", &CELLS.to_string(), "--data-dir"])
+        .args(["--port", "0", "--cells", &cells.to_string(), "--data-dir"])
         .arg(&dir)
         .args(["--device-probe", "off"])
         .stdout(Stdio::null())
@@ -155,26 +162,39 @@ fn bulk(bytes: &[u8]) -> Vec<u8> {
 /// ready on every cell; each document's pair, `[key, JSON.GET key]`, in
 /// price order, which is T for unique prices.
 fn seeded(tag: &str) -> (Server, Vec<Vec<u8>>) {
-    let server = start(tag);
+    let server = start(tag, CELLS);
+    let docs: Vec<(String, String)> = (0..DOCS)
+        .map(|i| {
+            let doc = format!("{{\"price\":{i},\"name\":\"d{i}\",\"tags\":[1,\"x\",null]}}");
+            (format!("doc:{i}"), doc)
+        })
+        .collect();
+    let pairs = seed(&server, &docs);
+    (server, pairs)
+}
+
+/// `docs` and `by_price` ready on every cell, holding `docs`, `(key,
+/// document)` by ascending unique price; each document's pair, `[key,
+/// JSON.GET key]`, in that order, which is T.
+fn seed(server: &Server, docs: &[(String, String)]) -> Vec<Vec<u8>> {
     let mut c = Conn::open(server.port).expect("connect");
     assert_eq!(c.call(&["INF.NS", "CREATE", "docs"]), b"+OK\r\n");
     assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
-    for i in 0..DOCS {
-        let doc = format!("{{\"price\":{i},\"name\":\"d{i}\",\"tags\":[1,\"x\",null]}}");
-        c.send(&[b"JSON.SET", format!("doc:{i}").as_bytes(), b"$", doc.as_bytes()]);
+    for (key, doc) in docs {
+        c.send(&[b"JSON.SET", key.as_bytes(), b"$", doc.as_bytes()]);
     }
-    for _ in 0..DOCS {
+    for _ in docs {
         let mut reply = Vec::new();
         c.read(&mut reply);
         assert_eq!(reply, b"+OK\r\n");
     }
     let create = ["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"];
     assert_eq!(c.call(&create), b"+OK\r\n");
-    let pairs = (0..DOCS)
-        .map(|i| {
-            let key = format!("doc:{i}");
+    let pairs = docs
+        .iter()
+        .map(|(key, _)| {
             let mut pair = bulk(key.as_bytes());
-            pair.extend_from_slice(&c.call(&["JSON.GET", &key]));
+            pair.extend_from_slice(&c.call(&["JSON.GET", key]));
             pair
         })
         .collect();
@@ -182,11 +202,31 @@ fn seeded(tag: &str) -> (Server, Vec<Vec<u8>>) {
     loop {
         let reply = c.call(&["INF.QL", RANGE]);
         if reply.starts_with(b"*2\r\n") {
-            return (server, pairs);
+            return pairs;
         }
         assert!(Instant::now() < deadline, "the index never served: {reply:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A `# Tripwires` field of the connection's own cell (`tripwire_scope:cell`).
+fn tripwire(c: &mut Conn, name: &str) -> u64 {
+    let info = c.call(&["INFO", "tripwires"]);
+    let text = String::from_utf8_lossy(&info);
+    let value = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| panic!("no {name}: {text}"))
+}
+
+/// The coordinator's held bytes after its statements, read on the cell
+/// they ran on: none held now, and the most one statement held is above 0
+/// (the instrument is live) and at most its receivers, a leg a cell and
+/// one a refill round of one chunk's capacity each (ADR-0142 A1.3).
+fn held_within_receivers(c: &mut Conn, cells: u64) {
+    assert_eq!(tripwire(c, "query_gather_held_bytes"), 0, "a statement's bytes leave with it");
+    let held_max = tripwire(c, "query_gather_held_bytes_max");
+    assert!(held_max > 0, "the statements ran here and held their legs' replies");
+    let bound = (cells + REFILL_ROUNDS) * CHUNK;
+    assert!(held_max <= bound, "one statement held {held_max} B, past its receivers' {bound} B");
 }
 
 /// A page's literal: the frame, the cursor's bulk or the null, the body.
@@ -259,6 +299,73 @@ fn ql_page_rows() {
         assert!(sizes.len() >= DOCS.div_ceil(PAGE_ITEMS), "{sizes:?}");
         let upper = "SELECT * FROM docs WHERE price >= 100 AND price < 150";
         assert_eq!(drain(&mut c, upper, resp3, &pairs[100..150]), vec![50]);
+        if !resp3 {
+            held_within_receivers(&mut c, CELLS as u64);
+        }
+    }
+}
+
+/// Redis Cluster's key slot (CRC16/XMODEM of the key or its hash tag, mod
+/// 16,384), and the cell a node of `cells` contiguous ranges gives it: the
+/// test places its documents by the wire's rule, not the server's code.
+fn cell_of(key: &[u8], cells: usize) -> usize {
+    let tag = key.iter().position(|&b| b == b'{').and_then(|open| {
+        let close = key[open + 1..].iter().position(|&b| b == b'}')?;
+        (close > 0).then(|| &key[open + 1..open + 1 + close])
+    });
+    let mut crc: u16 = 0;
+    for &byte in tag.unwrap_or(key) {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    usize::from(crc % 16_384) * cells / 16_384
+}
+
+/// `n` documents of ascending price, each padded to about `pad` bytes, and
+/// document `i`'s key on cell `i % cells` by its hash tag.
+fn padded(n: usize, pad: usize, cells: usize) -> Vec<(String, String)> {
+    let tags: Vec<String> = (0..cells)
+        .map(|cell| {
+            let tag = (0u32..).map(|t| format!("t{t}"));
+            let mut on = tag.filter(|t| cell_of(t.as_bytes(), cells) == cell);
+            on.next().expect("a tag on every cell")
+        })
+        .collect();
+    let body = "x".repeat(pad);
+    let doc = |i: usize| format!("{{\"price\":{i},\"pad\":\"{body}\"}}");
+    (0..n).map(|i| (format!("{{{}}}:{i}", tags[i % cells]), doc(i))).collect()
+}
+
+/// A page that refills: one cell with documents of about 1 KiB, whose leg
+/// reply (at most 64,241 stored bytes) holds about 61 of them, so a page of
+/// 100 is a leg and one refill; two cells with documents of about 2 KiB on
+/// alternating cells, whose replies hold at most 32, so a first page of
+/// prices 0 to 99, 50 a cell, refilled both legs, a peer's among them.
+/// Each page is its literal; the coordinator held at most its receivers.
+#[test]
+fn ql_page_refill() {
+    assert_eq!(cell_of(b"somekey", 16_384), 11_058, "Redis's documented slot");
+    assert_eq!(cell_of(b"foo{hash_tag}", 16_384), 2_515, "a hash tag's slot");
+    for (cells, pad) in [(1, 1_000), (2, 2_000)] {
+        let server = start(&format!("refill-{cells}"), cells);
+        let mut c = Conn::open(server.port).expect("connect");
+        // The control: a node that ran no statement holds and held nothing.
+        assert_eq!(tripwire(&mut c, "query_gather_held_bytes_max"), 0);
+        let docs = padded(DOCS, pad, cells);
+        assert!(
+            docs.iter()
+                .enumerate()
+                .all(|(i, (key, _))| cell_of(key.as_bytes(), cells) == i % cells)
+        );
+        let pairs = seed(&server, &docs);
+        let sizes = drain(&mut c, RANGE, false, &pairs);
+        assert_eq!(
+            sizes[0], PAGE_ITEMS,
+            "{cells} cells: the first page refilled to 100: {sizes:?}"
+        );
+        held_within_receivers(&mut c, cells as u64);
     }
 }
 
