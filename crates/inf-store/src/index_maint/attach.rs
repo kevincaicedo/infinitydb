@@ -385,7 +385,7 @@ impl AttachTable {
     }
 
     fn serves(&self, ord: usize) -> bool {
-        // The plant (K26): the gate reads no state, so a closed index serves.
+        // The plant: the gate reads no state, so a closed index serves.
         if cfg!(inf_canary_page_closed_serves) {
             return true;
         }

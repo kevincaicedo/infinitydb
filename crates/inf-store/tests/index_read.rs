@@ -134,7 +134,7 @@ fn two_aliases_of_one_value_are_one_entry_resolved_in_key_order() {
     assert_eq!(read_all(&mut ks, 0), Ok(vec![vec![y.to_vec(), x.to_vec()]]));
 }
 
-/// The resolver's identity rule (K6): with two values, each entry is its
+/// The resolver's identity rule: with two values, each entry is its
 /// holder's alone, never the first hash match's.
 #[test]
 fn two_aliases_of_two_values_resolve_each_to_its_own_holder() {
@@ -146,7 +146,7 @@ fn two_aliases_of_two_values_resolve_each_to_its_own_holder() {
     assert_eq!(read, Ok(vec![vec![x.to_vec()], vec![y.to_vec()]]), "each entry its holder's");
 }
 
-/// An entry no record holds (K25): the read refuses with the window's
+/// An entry no record holds: the read refuses with the window's
 /// reply, and the index closes on this cell with its rebuild asked for, so
 /// the next read is refused before any entry is read.
 #[test]
@@ -166,7 +166,7 @@ fn an_entry_with_no_member_refuses_and_closes_the_index() {
     assert!(!ran, "a closed index is refused before its tree is read");
 }
 
-/// The gate reads the cell's state first (K26): a copy still walking is
+/// The gate reads the cell's state first: a copy still walking is
 /// refused before its tree is read.
 #[test]
 fn a_copy_that_does_not_serve_is_refused_before_its_tree_is_read() {
@@ -187,7 +187,7 @@ fn a_stale_binding_is_refused_before_the_cell_is_read() {
     assert_eq!(read, Err(IndexReadRefusal::Binding(bound)));
 }
 
-/// A ninth member (K27): the read refuses `LimitReached`, the index stays
+/// A ninth member: the read refuses `LimitReached`, the index stays
 /// open and nothing rebuilds; each read counts; one log line an interval.
 #[test]
 fn an_alias_walk_past_a_limit_refuses_and_closes_nothing() {

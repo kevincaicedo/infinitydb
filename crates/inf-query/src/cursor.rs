@@ -275,7 +275,9 @@ pub fn decode(text: &[u8], scope: &CursorScope) -> Result<Cursor, CursorError> {
     if text.len() > QL_CURSOR_TEXT_MAX {
         return Err(Cause::TextTooLong.bad());
     }
-    let mut bytes = Vec::with_capacity(QL_CURSOR_BYTES_MAX);
+    // The longest text the length check admits decodes to at most this,
+    // so no admitted text reallocates, a refused one included.
+    let mut bytes = Vec::with_capacity(QL_CURSOR_TEXT_MAX / 4 * 3);
     base64_decode(text, &mut bytes).map_err(|NotBase64| Cause::Base64.bad())?;
     if bytes.len() < FRAME_BYTES_MIN {
         return Err(Cause::BytesTooShort.bad());

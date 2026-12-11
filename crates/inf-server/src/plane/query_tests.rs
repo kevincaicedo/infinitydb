@@ -277,8 +277,8 @@ fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
 }
 
 /// A refused round answers its highest rank, the first in cell order of
-/// it, over every ordered pair of ranks, a page between them (falsifier 4:
-/// a `LimitReached` beside a `CapacityBusy` never answers `TRYAGAIN`). The
+/// it, over every ordered pair of ranks, a page between them (a
+/// `LimitReached` beside a `CapacityBusy` never answers `TRYAGAIN`). The
 /// plant `inf_canary_ql_round_rank_first` keeps the first failure: red.
 #[test]
 fn a_refused_round_answers_its_highest_rank_first_in_cell_order() {

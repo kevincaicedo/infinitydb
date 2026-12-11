@@ -802,7 +802,7 @@ impl Keyspace {
         match finding {
             None => Ok(Some(out)),
             Some(Finding::Stale) => Err(self.idx_read_stale(ns, binding.id)),
-            // The plant (K27): a walk past a limit takes the lost path.
+            // The plant: a walk past a limit takes the lost path.
             Some(Finding::Over(_)) if cfg!(inf_canary_page_alias_over_rebuilds) => {
                 Err(self.idx_read_stale(ns, binding.id))
             }

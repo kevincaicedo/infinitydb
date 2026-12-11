@@ -296,7 +296,7 @@ impl Merge {
     /// The next step of the page.
     pub fn step(&mut self) -> Step {
         let bound = self.safe_bound();
-        // The plant (K3): every buffered item is under `S`, so an item past
+        // The plant: every buffered item is under `S`, so an item past
         // a leg's frontier is emitted ahead of one that leg has not shipped.
         let past = cfg!(inf_canary_merge_past_safe_bound);
         let under = |item: &LegItem| past || bound.is_none_or(|(s, _)| item.at <= *s);

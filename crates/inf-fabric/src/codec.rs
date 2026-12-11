@@ -844,7 +844,7 @@ impl fmt::Display for CodecError {
             CodecError::RefusedLegCarries => write!(f, "refused query leg carries a position"),
             CodecError::OpenLegWithoutFrontier => write!(f, "open query leg has no frontier"),
             CodecError::ItemsWithoutFrontier => write!(f, "query leg items have no frontier"),
-            CodecError::StubNotAlone => write!(f, "query leg stub is not its leg's last item"),
+            CodecError::StubNotAlone => write!(f, "query leg stub is not its page's one item"),
             CodecError::ZeroItems => write!(f, "query leg asks for zero items"),
             CodecError::CountBound => write!(f, "count leg may examine no entry"),
             CodecError::ExaminedOffBound => write!(f, "count leg examined off its bound"),

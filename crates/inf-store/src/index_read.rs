@@ -265,7 +265,7 @@ impl<'a> IndexView<'a> {
         let mut members = Members { members: [None; IDX_ALIAS_GROUP_MAX], count: 0 };
         for addr in view.members() {
             let Some(member) = self.member(addr) else { continue };
-            // The plant (K6): the first hash match is the entry's, whatever
+            // The plant: the first hash match is the entry's, whatever
             // it holds, so an alias is served under another's key.
             if cfg!(inf_canary_page_resolver_first_match) {
                 members.members[0] = Some(member);
@@ -286,7 +286,7 @@ impl<'a> IndexView<'a> {
     }
 
     fn found(&mut self, finding: Finding, resolved: Resolved<'a>) -> Resolved<'a> {
-        // The plant (K25): an entry with no member is stepped over, so the
+        // The plant: an entry with no member is stepped over, so the
         // page is served over a missed removal.
         if finding == Finding::Stale && cfg!(inf_canary_page_stale_stepped_over) {
             return resolved;
