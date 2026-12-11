@@ -38,6 +38,20 @@ pub const IDX_ALIAS_REHASH_MAX: usize = 16;
 /// allocates nothing. Crossing (a 9th view member) ⇒ `AliasWalk::Over`.
 pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 
+/// Expired records one read of an index lists to reap after its call
+/// ([`Keyspace::with_index`](crate::Keyspace::with_index)), an `INF.QL`
+/// leg's scan quota of entries: a leg meets a record whose deadline passed
+/// under its stale entry and passes it as absent; the first this many it
+/// meets are reaped by the store's expiry path once the read returns.
+/// Crossing: the record is not listed, and the expiry wheel reaps it.
+pub const IDX_READ_REAPS_MAX: usize = 2_048;
+
+/// The least time between two log lines for one (index, limit) on a cell
+/// when a read's alias walk passes that limit (ADR-0215 D5): a read inside
+/// the interval writes no line, and its counters still move. Owner: the
+/// index's attach entry's stamp, by the caller's injected clock.
+pub const QL_ALIAS_LOG_INTERVAL_MS: u64 = 60_000;
+
 /// Entries one bracket phase may hold, the holders', the kept and the
 /// building index's summed (ADR-0227 D5, D15). Owner: the bracket's sums.
 /// Crossing: step 4 refuses the write typed, `ERR index limit reached`,

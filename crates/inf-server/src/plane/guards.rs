@@ -117,6 +117,9 @@ impl ExecPass {
         self.resolved.form().sub
     }
 
+    // The not-served answer names its form; a build with the query surface
+    // serves every form of the table.
+    #[cfg(not(feature = "query"))]
     pub(super) fn resolved(&self) -> &Resolved {
         &self.resolved
     }

@@ -420,13 +420,21 @@ pub fn unintern(bytes: &[u8]) -> Vec<u8> {
 
 /// Restore canonical plain form into a caller-recycled buffer.
 pub fn unintern_into(bytes: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    unintern_append(bytes, out);
+}
+
+/// [`unintern_into`] at the end of `out`: the bytes before it stay, and the
+/// plain tape is `out[len_before..]`. An index leg writes a document's
+/// stored bytes into its reply's frame this way.
+pub fn unintern_append(bytes: &[u8], out: &mut Vec<u8>) {
     debug_assert!(TapeDoc::from_bytes(bytes).is_ok(), "unintern takes validated tapes");
     debug_assert!(bytes[3] & FLAG_INTERNED != 0, "unintern takes interned tapes");
     let (dict, body) = split_dict(&bytes[HEADER_LEN..]).expect("validated dict splits");
     let plain_len = uninterned_len(bytes);
-    out.clear();
+    let base = out.len();
     out.reserve(plain_len);
-    out.resize(HEADER_LEN, 0);
+    out.resize(base + HEADER_LEN, 0);
     rewrite_body(body, out, |out, kin| match kin {
         KeyIn::Ref { id } => emit_plain_str(
             out,
@@ -434,13 +442,13 @@ pub fn unintern_into(bytes: &[u8], out: &mut Vec<u8>) {
         ),
         KeyIn::Plain { encoding, .. } => out.extend_from_slice(encoding),
     });
-    let body_len = out.len() - HEADER_LEN;
-    header::patch(out, 0, body_len as u32);
+    let body_len = out.len() - base - HEADER_LEN;
+    header::patch(&mut out[base..], 0, body_len as u32);
     debug_assert!(
-        TapeDoc::from_bytes(out).is_ok_and(|d| d.is_plain()),
+        TapeDoc::from_bytes(&out[base..]).is_ok_and(|d| d.is_plain()),
         "unintern output is a valid plain tape"
     );
-    debug_assert_eq!(out.len(), plain_len);
+    debug_assert_eq!(out.len() - base, plain_len);
 }
 
 #[cfg(test)]

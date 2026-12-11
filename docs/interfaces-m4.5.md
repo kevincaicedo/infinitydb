@@ -21,8 +21,8 @@ Status column tracks arrival.
 | PartiQL subset v1 (grammar + total compiler + statement cache) | `inf-query` | implemented (M4.5-S09, ADR-0080 — `partiql::compile`/`StatementCache`/`CatalogView`; contract: `docs/partiql-subset.md` + the 303-case golden suite) |
 | Predicate VM bytecode v1 | `inf-query` | implemented (M4.5-S07/S08, ADR-0079 — `predicate::PredicateProgram` + `PredicateVm`; two meters: fuel, and the command's `EntryMeter`, which `PredicateVm::eval` borrows from its caller and its path walks and string compares charge; a spent one answers `TooManyEntries` with fuel left, apart from `FuelExhausted`; no suspension point (ADR-0217 D11)) |
 | Resumable JSON serializer (a document's bytes stepped through check → measure → emit, each step under a byte budget and a work budget, into a caller's sink) | `inf-doc` | implemented (M4.5-S45 — `OwnedEmit<Check \| Measure \| Emit>`, `StepBudget { bytes_max, nodes_max }`, `EmitSink`, `EmitStep`, `EmitError`; a step passes its byte budget by at most `limits::EMIT_OVERSHOOT_BYTES_MAX` and its work budget by one value; the measured length is the emitted length; plain documents only, the interned form refused) |
-| `QueryOp` codec (fabric v1.2) | `inf-fabric` | pending (M4.5-S11) |
-| Cursor wire format (opaque, CRC + version + shape + {index id, generation} binding) | `inf-server` | pending (M4.5-S11 — the binding half exists as `validate_binding`, S03) |
+| `QueryOp`, opcode 11 at codec v0 (ADR-0024 A1) | `inf-fabric` | the codec built: `QueryLeg::Range`, `QuerySeek` `After`/`At`/`Within`, `PageReply` the body of its `Reply`; the count leg `QueryLeg::Count`, answered by `CountReply` (ADR-0024 A2); the peer legs (`inf_query::leg`) and the coordinator built |
+| Cursor wire format (ADR-0142 D4, A2): base64 (RFC 4648 §4, `=` padded) of a little-endian frame: magic `0x4351` (`QC`), version 1, variant 1 a merge's `W`, variant 2 a count drain's position and cell, `limit_remaining` 0 for a statement without `LIMIT`, a CRC32C trailer over `[0, len − 4)`; at most 1,324 bytes and 1,768 characters | `inf-query` | built (M4.5-S11-page): `query/cursor.rs`, one encoder and one decoder (the text's length, base64, the decoded length, the trailer, the frame: `BadCursor`; the live cells, namespace, index, generation: `StaleCursor`), fuzzed by `fuzz_query_cursor`; variant 3, a scan's, pending (M4.5-S11-scan) |
 
 ## Registration surface (M4.5-S03; ADR-0216 D10, ADR-0072 D2)
 
@@ -426,13 +426,37 @@ Status column tracks arrival.
   holds the residual's `PredicateVm` pools pre-decoded (the S08 cold
   path lives in the cache, not per execution). Rejections are never
   cached.
-- **Page step (ADR-0080 D4):** `inf_query::page::RangePager` — seek
-  (resume pair or lower edge; `OrderedCursor::resume_after`, new,
-  additive — mid-key exact), upper-edge check, scan-budget bound
-  (entries **scanned**, not matched), statement-`LIMIT` countdown,
-  resume production. S11 drives it per page and owns doc resolution,
-  TTL filtering, wire assembly, and yields; `COUNT(*)` pages return
-  {matched, scanned} — the DynamoDB `Count`/`ScannedCount` register.
+- **Page step (ADR-0141 D3, D4):** `inf_query::page::RangePager` — the
+  resume-key length gate, the seek (`Seek::After`, `Seek::Within` or
+  `Seek::At` a `(key, ref)` pair, clamped to the lower edge;
+  `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
+  the scan quota (entries **examined**, not matched), then `peek` of a
+  candidate. `consume(peeked)` is the only call that moves the frontier
+  `F`, so a match the caller could not take is met again by the next page.
+  The pager ends `ScanEnd::{Exhausted, Budget}`; it knows no `LIMIT`, which
+  the leg holds, so a leg's page ends `PageEnd::{Exhausted, Limit, Budget}`,
+  and only `Budget` has a next page. The next page's seek from `W` = (key, pk) is
+  `merge::seek_for`'s: `After` on a cell under `W`'s, `Within` on `W`'s
+  own (at the entry, its alias group's records up to `W.pk` passed by full
+  primary key), `At` on a cell above.
+- **A leg (ADR-0141 D2 to D4, ADR-0142 A1.3):** `inf_query::leg::run_leg`
+  drives the pager inside `Keyspace::with_index` on its cell: each entry
+  resolved to its records, each record passed when expired or refused by
+  the residual (`QL_PREDICATE_FUEL` an evaluation, the command's entry
+  meter), each match buffered as its canonical stored bytes while the
+  leg's reply holds `QL_LEG_BYTES_MAX`; a first match over it is a stub.
+  The leg counts and reports `F` by record, `(key, pk)`, so a leg that
+  stops inside an alias group leaves the group to the next leg's
+  `Within`. At most `QL_SCAN_QUOTA` entries a leg. A peer answers a
+  `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
+  statement's error line, a refusal the leg's typed end.
+- **A count leg (ADR-0024 A2):** `inf_query::leg::run_count_leg` walks
+  the same pager, buffers nothing, judges every member of each entry it
+  examines and ends only between entries, at most its `bound` entries,
+  what its page has left of one `QL_SCAN_QUOTA`. It answers `matched`
+  (members) and `examined` (entries) and its position, the last member
+  consumed; a next page resumes strictly after that entry. A count page
+  sends its legs one at a time from the cursor's cell and sums them.
 - **Scan consent:** the `FROM ns.SCAN` grammar and
   `AccessStep::Scan` compile here (grammar is one contract); S14 owns
   execution, rate limits, and the storm proof. `SCAN` is a reserved

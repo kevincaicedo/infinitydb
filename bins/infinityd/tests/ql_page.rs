@@ -1,0 +1,707 @@
+#![allow(
+    clippy::disallowed_types,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: harness deadlines and stamps, not cell code"
+)]
+//! `INF.QL` at the binary, two cells (the query half of E4's steel thread):
+//! a client's statement answers `[cursor or null, [key, document, …]]`, the
+//! cursor sent back unchanged drains the range, and each reply is compared
+//! byte for byte with a literal this test builds from its own documents and
+//! from `JSON.GET`'s reply, never from the page writer. The page holds the
+//! server's default 100 items. A refill's pages run on one cell and on two
+//! with documents of about 1 and 2 KiB, and the coordinator's held bytes are
+//! read from its cell's tripwires. Every clock here ends a hang and decides
+//! nothing (ADR-0200 D7).
+#![cfg(target_os = "linux")]
+
+#[path = "support/node.rs"]
+mod node;
+
+use node::{Node, NodeBinary};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+const CELLS: usize = 2;
+const DOCS: usize = 250;
+const PAGE_ITEMS: usize = 100;
+const RANGE: &str = "SELECT * FROM docs WHERE price >= 0";
+/// A leg reply's inline bound, `REPLY_CHUNK_BYTES_MAX`, the capacity a
+/// statement's receiver is billed at most (ADR-0142 A1.3).
+const CHUNK: u64 = 65_536;
+/// Refill rounds a page runs at most, below 32 cells.
+const REFILL_ROUNDS: u64 = 2;
+/// A position's key and pk in these tests: an `f64` index key of 9 bytes
+/// and a primary key of at most 16.
+const POSITION_BYTES_MAX: u64 = 32;
+
+fn unique() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct Server {
+    child: Node,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How a test's node boots: on its own data directory, or memory-only with
+/// `--conn-default-ns` naming a namespace, so a connection starts bound to it.
+enum Boot<'a> {
+    DataDir,
+    DefaultNs(&'a str),
+}
+
+/// A connection's line while its configured default namespace does not exist.
+const UNAVAILABLE: &[u8] =
+    b"-ERR configured default namespace is unavailable; use SELECT or INF.NS USE\r\n";
+
+fn start(tag: &str, cells: usize) -> Server {
+    start_as(tag, cells, Boot::DataDir)
+}
+
+fn start_as(tag: &str, cells: usize, boot: Boot<'_>) -> Server {
+    let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/e2e-ql-page")
+        .join(format!("{tag}-{}-{}", std::process::id(), unique()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("data dir");
+    let stderr = dir.join("stderr");
+    let command = NodeBinary::built().command().args([
+        "--port",
+        "0",
+        "--cells",
+        &cells.to_string(),
+        "--device-probe",
+        "off",
+    ]);
+    let command = match boot {
+        Boot::DataDir => command.arg("--data-dir").arg(&dir),
+        Boot::DefaultNs(name) => command.args(["--conn-default-ns", name]),
+    };
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
+        .spawn()
+        .expect("spawn infinityd");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(&stderr).unwrap_or_default();
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("infinityd exited {status} before serving: {text}");
+        }
+        let port = text
+            .lines()
+            .find_map(|line| line.strip_prefix("infinityd: listening on "))
+            .and_then(|port| port.trim().parse().ok());
+        // Serving: `DBSIZE` answers its integer, or the guard's line on a
+        // connection whose default namespace does not exist.
+        let serving = |mut c: Conn| {
+            let reply = c.call(&["DBSIZE"]);
+            reply.starts_with(b":") || reply == UNAVAILABLE
+        };
+        if let Some(port) = port
+            && Conn::open(port).is_some_and(serving)
+        {
+            return Server { child, port };
+        }
+        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A connection that reads each reply's bytes whole, as they came.
+struct Conn(BufReader<TcpStream>);
+
+impl Conn {
+    fn open(port: u16) -> Option<Conn> {
+        let s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+        Some(Conn(BufReader::new(s)))
+    }
+
+    fn send(&mut self, parts: &[&[u8]]) {
+        let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
+        for p in parts {
+            wire.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+            wire.extend_from_slice(p);
+            wire.extend_from_slice(b"\r\n");
+        }
+        self.0.get_mut().write_all(&wire).expect("write");
+    }
+
+    fn call(&mut self, parts: &[&str]) -> Vec<u8> {
+        let parts: Vec<&[u8]> = parts.iter().map(|p| p.as_bytes()).collect();
+        self.call_bytes(&parts)
+    }
+
+    fn call_bytes(&mut self, parts: &[&[u8]]) -> Vec<u8> {
+        self.send(parts);
+        let mut out = Vec::new();
+        self.read(&mut out);
+        out
+    }
+
+    /// One RESP value's bytes, appended to `out`.
+    fn read(&mut self, out: &mut Vec<u8>) {
+        let mut line = Vec::new();
+        self.0.read_until(b'\n', &mut line).expect("read");
+        out.extend_from_slice(&line);
+        let text = String::from_utf8_lossy(&line[1..line.len() - 2]).into_owned();
+        match line[0] {
+            b'+' | b'-' | b':' | b'_' | b'#' | b',' => {}
+            b'$' => {
+                let len: i64 = text.parse().expect("len");
+                if len >= 0 {
+                    let mut payload = vec![0u8; usize::try_from(len).expect("len") + 2];
+                    self.0.read_exact(&mut payload).expect("bulk");
+                    out.extend_from_slice(&payload);
+                }
+            }
+            b'*' | b'%' => {
+                let n: usize = text.parse().expect("count");
+                let n = if line[0] == b'%' { 2 * n } else { n };
+                for _ in 0..n {
+                    self.read(out);
+                }
+            }
+            other => panic!("unexpected reply tag {other}: {text}"),
+        }
+    }
+}
+
+fn bulk(bytes: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", bytes.len()).into_bytes();
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// A node with `docs`, `DOCS` documents `{"price":i,…}` and `by_price`
+/// ready on every cell; each document's pair, `[key, JSON.GET key]`, in
+/// price order, which is T for unique prices.
+fn seeded(tag: &str) -> (Server, Vec<Vec<u8>>) {
+    let server = start(tag, CELLS);
+    let docs: Vec<(String, String)> = (0..DOCS)
+        .map(|i| {
+            let doc = format!("{{\"price\":{i},\"name\":\"d{i}\",\"tags\":[1,\"x\",null]}}");
+            (format!("doc:{i}"), doc)
+        })
+        .collect();
+    let pairs = seed(&server, &docs);
+    (server, pairs)
+}
+
+/// `docs` and `by_price` ready on every cell, holding `docs`, `(key,
+/// document)` by ascending unique price; each document's pair, `[key,
+/// JSON.GET key]`, in that order, which is T.
+fn seed(server: &Server, docs: &[(String, String)]) -> Vec<Vec<u8>> {
+    let mut c = Conn::open(server.port).expect("connect");
+    assert_eq!(c.call(&["INF.NS", "CREATE", "docs"]), b"+OK\r\n");
+    assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
+    for (key, doc) in docs {
+        c.send(&[b"JSON.SET", key.as_bytes(), b"$", doc.as_bytes()]);
+    }
+    for _ in docs {
+        let mut reply = Vec::new();
+        c.read(&mut reply);
+        assert_eq!(reply, b"+OK\r\n");
+    }
+    let create = ["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"];
+    assert_eq!(c.call(&create), b"+OK\r\n");
+    let pairs = docs
+        .iter()
+        .map(|(key, _)| {
+            let mut pair = bulk(key.as_bytes());
+            pair.extend_from_slice(&c.call(&["JSON.GET", key]));
+            pair
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let reply = c.call(&["INF.QL", RANGE]);
+        if reply.starts_with(b"*2\r\n") {
+            return pairs;
+        }
+        assert!(Instant::now() < deadline, "the index never served: {reply:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A `# Tripwires` field of the connection's own cell (`tripwire_scope:cell`).
+fn tripwire(c: &mut Conn, name: &str) -> u64 {
+    let info = c.call(&["INFO", "tripwires"]);
+    let text = String::from_utf8_lossy(&info);
+    let value = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| panic!("no {name}: {text}"))
+}
+
+/// The coordinator's held bytes after its statements, read on the cell
+/// they ran on: none held now, and the most one statement held is above 0
+/// (the instrument is live) and at most its receivers, a leg a cell and
+/// one a refill round of one chunk's capacity each (ADR-0142 A1.3), and
+/// the merge's copies of the positions it received: each document once and
+/// a frontier a reply, a key and a pk of at most `POSITION_BYTES_MAX`.
+fn held_within_receivers(c: &mut Conn, cells: u64) {
+    assert_eq!(tripwire(c, "query_gather_held_bytes"), 0, "a statement's bytes leave with it");
+    let held_max = tripwire(c, "query_gather_held_bytes_max");
+    assert!(held_max > 0, "the statements ran here and held their legs' replies");
+    let positions = (DOCS as u64 + cells + REFILL_ROUNDS) * POSITION_BYTES_MAX;
+    let bound = (cells + REFILL_ROUNDS) * CHUNK + positions;
+    assert!(held_max <= bound, "one statement held {held_max} B, past its receivers' {bound} B");
+}
+
+/// A page's literal: the frame, the cursor's bulk or the null, the body.
+fn page(cursor: Option<&[u8]>, resp3: bool, pairs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"*2\r\n".to_vec();
+    match cursor {
+        Some(token) => out.extend_from_slice(&bulk(token)),
+        None if resp3 => out.extend_from_slice(b"_\r\n"),
+        None => out.extend_from_slice(b"$-1\r\n"),
+    }
+    out.extend_from_slice(format!("*{}\r\n", 2 * pairs.len()).as_bytes());
+    pairs.iter().for_each(|pair| out.extend_from_slice(pair));
+    out
+}
+
+/// The cursor a page carries, read from its second element.
+fn cursor_of(reply: &[u8]) -> Option<Vec<u8>> {
+    let rest = reply.strip_prefix(b"*2\r\n").expect("a page is a two-element array");
+    let line_end = rest.iter().position(|&b| b == b'\n').expect("a line");
+    let line = &rest[..line_end - 1];
+    if line == b"$-1" || line == b"_" {
+        return None;
+    }
+    let len: usize = std::str::from_utf8(&line[1..]).expect("utf8").parse().expect("len");
+    Some(rest[line_end + 1..line_end + 1 + len].to_vec())
+}
+
+/// Drains `statement`, each page checked whole against its literal: the
+/// pairs it holds are the next of `want`, in T, and the last page's cursor
+/// is null. Answers the pages' sizes.
+fn drain(c: &mut Conn, statement: &str, resp3: bool, want: &[Vec<u8>]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut at = 0;
+    let mut token: Option<Vec<u8>> = None;
+    loop {
+        let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        argv.extend(token.as_deref());
+        let reply = c.call_bytes(&argv);
+        let next = cursor_of(&reply);
+        let n = (0..=PAGE_ITEMS.min(want.len() - at))
+            .find(|&n| reply == page(next.as_deref(), resp3, &want[at..at + n]))
+            .unwrap_or_else(|| {
+                panic!("page at {at} is no literal: {:?}", String::from_utf8_lossy(&reply))
+            });
+        at += n;
+        sizes.push(n);
+        assert!(sizes.len() <= want.len() + 1, "pages at most matches + 1");
+        match next {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(at, want.len(), "the pages concatenated are the documents in T");
+    sizes
+}
+
+/// Every matching document once, in T, over pages of at most 100 with a
+/// cursor each, then the null; in RESP2 and RESP3, the same bytes but for
+/// the null.
+#[test]
+fn ql_page_rows() {
+    let (server, pairs) = seeded("rows");
+    for resp3 in [false, true] {
+        let mut c = Conn::open(server.port).expect("connect");
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let sizes = drain(&mut c, RANGE, resp3, &pairs);
+        assert!(sizes.iter().all(|&n| n <= PAGE_ITEMS), "{sizes:?}");
+        assert!(sizes.len() >= DOCS.div_ceil(PAGE_ITEMS), "{sizes:?}");
+        let upper = "SELECT * FROM docs WHERE price >= 100 AND price < 150";
+        assert_eq!(drain(&mut c, upper, resp3, &pairs[100..150]), vec![50]);
+        if !resp3 {
+            held_within_receivers(&mut c, CELLS as u64);
+        }
+    }
+}
+
+/// Redis Cluster's key slot (CRC16/XMODEM of the key or its hash tag, mod
+/// 16,384), and the cell a node of `cells` contiguous ranges gives it: the
+/// test places its documents by the wire's rule, not the server's code.
+fn cell_of(key: &[u8], cells: usize) -> usize {
+    let tag = key.iter().position(|&b| b == b'{').and_then(|open| {
+        let close = key[open + 1..].iter().position(|&b| b == b'}')?;
+        (close > 0).then(|| &key[open + 1..open + 1 + close])
+    });
+    let mut crc: u16 = 0;
+    for &byte in tag.unwrap_or(key) {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    usize::from(crc % 16_384) * cells / 16_384
+}
+
+/// `n` documents of ascending price, each padded to about `pad` bytes, and
+/// document `i`'s key on cell `i % cells` by its hash tag.
+fn padded(n: usize, pad: usize, cells: usize) -> Vec<(String, String)> {
+    let tags: Vec<String> = (0..cells)
+        .map(|cell| {
+            let tag = (0u32..).map(|t| format!("t{t}"));
+            let mut on = tag.filter(|t| cell_of(t.as_bytes(), cells) == cell);
+            on.next().expect("a tag on every cell")
+        })
+        .collect();
+    let body = "x".repeat(pad);
+    let doc = |i: usize| format!("{{\"price\":{i},\"pad\":\"{body}\"}}");
+    (0..n).map(|i| (format!("{{{}}}:{i}", tags[i % cells]), doc(i))).collect()
+}
+
+/// A page that refills: one cell with documents of about 1 KiB, whose leg
+/// reply (at most 64,241 stored bytes) holds about 61 of them, so a page of
+/// 100 is a leg and one refill; two cells with documents of about 2 KiB on
+/// alternating cells, whose replies hold at most 32, so a first page of
+/// prices 0 to 99, 50 a cell, refilled both legs, a peer's among them.
+/// Each page is its literal; the coordinator held at most its receivers.
+#[test]
+fn ql_page_refill() {
+    assert_eq!(cell_of(b"somekey", 16_384), 11_058, "Redis's documented slot");
+    assert_eq!(cell_of(b"foo{hash_tag}", 16_384), 2_515, "a hash tag's slot");
+    for (cells, pad) in [(1, 1_000), (2, 2_000)] {
+        let server = start(&format!("refill-{cells}"), cells);
+        let mut c = Conn::open(server.port).expect("connect");
+        // The control: a node that ran no statement holds and held nothing.
+        assert_eq!(tripwire(&mut c, "query_gather_held_bytes_max"), 0);
+        let docs = padded(DOCS, pad, cells);
+        assert!(
+            docs.iter()
+                .enumerate()
+                .all(|(i, (key, _))| cell_of(key.as_bytes(), cells) == i % cells)
+        );
+        let pairs = seed(&server, &docs);
+        let sizes = drain(&mut c, RANGE, false, &pairs);
+        assert_eq!(
+            sizes[0], PAGE_ITEMS,
+            "{cells} cells: the first page refilled to 100: {sizes:?}"
+        );
+        held_within_receivers(&mut c, cells as u64);
+    }
+}
+
+/// A range that holds nothing answers one page, its cursor null and no pair.
+#[test]
+fn ql_page_none() {
+    let (server, _) = seeded("none");
+    let mut c = Conn::open(server.port).expect("connect");
+    let none = "SELECT * FROM docs WHERE price > 1000";
+    assert_eq!(c.call(&["INF.QL", none]), b"*2\r\n$-1\r\n*0\r\n");
+    assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+    assert_eq!(c.call(&["INF.QL", none]), b"*2\r\n_\r\n*0\r\n");
+}
+
+/// `LIMIT` is the statement's total: 3 of 250 in one page with a null
+/// cursor; 150 over two pages, the second holding what is left.
+#[test]
+fn ql_page_limit() {
+    let (server, pairs) = seeded("limit");
+    let mut c = Conn::open(server.port).expect("connect");
+    let three = format!("{RANGE} LIMIT 3");
+    assert_eq!(c.call(&["INF.QL", &three]), page(None, false, &pairs[..3]));
+    let sizes = drain(&mut c, &format!("{RANGE} LIMIT 150"), false, &pairs[..150]);
+    assert_eq!(sizes.iter().sum::<usize>(), 150, "{sizes:?}");
+}
+
+/// The error lines a client reaches here, byte for byte, each before
+/// any frame; a cursor of a rebuilt index is stale.
+#[test]
+fn ql_page_errors() {
+    let (server, _) = seeded("errors");
+    let mut c = Conn::open(server.port).expect("connect");
+    let arity = b"-ERR wrong number of arguments for 'inf.ql' command\r\n";
+    assert_eq!(c.call(&["INF.QL"]), arity);
+    assert_eq!(c.call(&["INF.QL", RANGE, "AAAA", "FOO"]), b"-ERR syntax error\r\n");
+    assert_eq!(c.call(&["INF.QL", RANGE, "AAAA"]), b"-ERR invalid cursor\r\n");
+    let long = "x".repeat(8193);
+    assert_eq!(c.call(&["INF.QL", &long]), b"-ERR statement exceeds the size limit\r\n");
+    let unknown = "SELECT * FROM nope WHERE price >= 0";
+    assert_eq!(c.call(&["INF.QL", unknown]), b"-ERR unknown namespace 'nope'\r\n");
+    let first = c.call(&["INF.QL", RANGE]);
+    let token = cursor_of(&first).expect("a first page of 250 carries a cursor");
+    let other = "SELECT * FROM docs WHERE price >= 1";
+    let foreign = c.call_bytes(&[b"INF.QL", other.as_bytes(), &token]);
+    assert_eq!(foreign, b"-ERR invalid cursor\r\n", "another statement's cursor");
+    assert_eq!(c.call(&["INF.IDX", "REBUILD", "by_price", "ON", "docs"]), b"+OK\r\n");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let stale = c.call_bytes(&[b"INF.QL", RANGE.as_bytes(), &token]);
+        if stale == b"-ERR stale query, re-issue the statement\r\n" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never stale: {:?}", String::from_utf8_lossy(&stale));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A connection bound to another namespace answers an unbound one's bytes;
+/// `MULTI` is no command yet, and the statement after it answers at once.
+#[test]
+fn ql_page_connection() {
+    let (server, pairs) = seeded("connection");
+    let statement = format!("{RANGE} LIMIT 3");
+    let mut plain = Conn::open(server.port).expect("connect");
+    let want = plain.call(&["INF.QL", &statement]);
+    assert_eq!(want, page(None, false, &pairs[..3]));
+    let mut bound = Conn::open(server.port).expect("connect");
+    assert_eq!(bound.call(&["INF.NS", "CREATE", "other"]), b"+OK\r\n");
+    assert_eq!(bound.call(&["INF.NS", "USE", "other"]), b"+OK\r\n");
+    assert_eq!(bound.call(&["INF.QL", &statement]), want);
+    assert!(bound.call(&["MULTI"]).starts_with(b"-ERR unknown command"));
+    assert_eq!(bound.call(&["INF.QL", &statement]), want);
+}
+
+/// A count page's literal: the frame, the cursor's bulk or the null, then
+/// `[count, scanned]`.
+fn count_page(cursor: Option<&[u8]>, resp3: bool, count: usize, scanned: usize) -> Vec<u8> {
+    let mut out = b"*2\r\n".to_vec();
+    match (cursor, resp3) {
+        (Some(token), _) => out.extend_from_slice(&bulk(token)),
+        (None, false) => out.extend_from_slice(b"$-1\r\n"),
+        (None, true) => out.extend_from_slice(b"_\r\n"),
+    }
+    out.extend_from_slice(format!("*2\r\n:{count}\r\n:{scanned}\r\n").as_bytes());
+    out
+}
+
+/// Drains a `COUNT(*)` statement, each page against its literal from
+/// `want`, the test's own `(count, scanned)` a page, and each cursor sent
+/// back unchanged; the last page's cursor is null.
+fn drain_count(c: &mut Conn, statement: &str, resp3: bool, want: &[(usize, usize)]) {
+    let mut token: Option<Vec<u8>> = None;
+    for (at, &(count, scanned)) in want.iter().enumerate() {
+        let mut parts: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        if let Some(token) = &token {
+            parts.push(token);
+        }
+        let reply = c.call_bytes(&parts);
+        let next = cursor_of(&reply);
+        let last = at + 1 == want.len();
+        assert_eq!(next.is_none(), last, "page {at}: {:?}", String::from_utf8_lossy(&reply));
+        assert_eq!(reply, count_page(next.as_deref(), resp3, count, scanned), "page {at}");
+        token = next;
+    }
+}
+
+/// `COUNT(*)` drains cell by cell on one `QL_SCAN_QUOTA` (2,048 entries) a
+/// page (ADR-0024 A2): cell 0's 100 prices end inside the first page's
+/// quota, so it goes on to cell 1 on the 1,948 left and ends there with a
+/// cursor on cell 1; the next page resumes after that entry and ends the
+/// drain. `count` is the odd prices the residual keeps, `scanned` every
+/// entry in range, each once. Then a range cell 0 holds nothing of: its leg
+/// costs the page nothing but a leg. The oracle is the test's own list.
+#[test]
+fn ql_page_count() {
+    let cells = 2;
+    let server = start("count", cells);
+    let tags: Vec<String> = (0..cells)
+        .map(|cell| {
+            let mut on = (0u32..).map(|t| format!("t{t}"));
+            on.find(|t| cell_of(t.as_bytes(), cells) == cell).expect("a tag on every cell")
+        })
+        .collect();
+    let (on_zero, total) = (100, 2_200);
+    let docs: Vec<(String, String)> = (0..total)
+        .map(|i| {
+            let tag = &tags[usize::from(i >= on_zero)];
+            (format!("{{{tag}}}:{i}"), format!("{{\"price\":{i},\"odd\":{}}}", i % 2))
+        })
+        .collect();
+    seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let odd = |prices: core::ops::Range<usize>| prices.filter(|i| i % 2 == 1).count();
+    let quota = 2_048;
+    // Page 1: cell 0's 100, then cell 1's first 1,948 by price; page 2 the rest.
+    let first = on_zero + (quota - on_zero);
+    let want = [(odd(0..first), quota), (odd(first..total), total - first)];
+    drain_count(&mut c, "SELECT COUNT(*) FROM docs WHERE price >= 0 AND odd = 1", false, &want);
+    // Cell 0 holds nothing at or over 100: an empty leg, then cell 1's.
+    assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+    let rest = total - on_zero;
+    let want = [(quota, quota), (rest - quota, rest - quota)];
+    drain_count(&mut c, "SELECT COUNT(*) FROM docs WHERE price >= 100", true, &want);
+    let none = "SELECT COUNT(*) FROM docs WHERE price > 100000";
+    assert_eq!(c.call(&["INF.QL", none]), count_page(None, true, 0, 0), "an empty drain");
+}
+
+/// A count page at its longest cursor (ADR-0024 A2.3; ADR-0142 D4): its
+/// position is an index key of 1,024 bytes (`ORDERED_KEY_MAX`: a string of
+/// 1,023 bytes and its terminator) and a pk of 255 (`MAX_KEY_LEN`), the
+/// longest token, 1,324 bytes, so its bulk opens `$1768` and the page is at
+/// most 1,811 B. Every document sits on the last cell, the long entry
+/// 2,048th by name, so one `QL_SCAN_QUOTA` ends the first page there; the
+/// token sent back is read, and the entry after it ends the drain.
+#[test]
+fn ql_page_cursor_bound() {
+    let server = start("cursor-bound", CELLS);
+    let tag = (0u32..)
+        .map(|t| format!("t{t}"))
+        .find(|t| cell_of(t.as_bytes(), CELLS) == CELLS - 1)
+        .expect("a tag on the last cell");
+    let quota = 2_048;
+    let doc = |price: usize, name: &str| format!("{{\"price\":{price},\"name\":\"{name}\"}}");
+    let mut docs: Vec<(String, String)> =
+        (0..quota - 1).map(|i| (format!("{{{tag}}}:{i}"), doc(i, &format!("a{i:04}")))).collect();
+    let stem = format!("{{{tag}}}:");
+    let long_pk = format!("{stem}{}", "k".repeat(255 - stem.len()));
+    assert_eq!(long_pk.len(), 255, "a pk of `MAX_KEY_LEN`");
+    docs.push((long_pk, doc(quota - 1, &format!("b{}", "x".repeat(1_022)))));
+    docs.push((format!("{stem}c"), doc(quota, "c")));
+    seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let create = ["INF.IDX", "CREATE", "by_name", "ON", "docs", "PATH", "$.name", "TYPE", "string"];
+    assert_eq!(c.call(&create), b"+OK\r\n");
+    let statement = "SELECT COUNT(*) FROM docs WHERE name >= 'a'";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let first = loop {
+        let reply = c.call(&["INF.QL", statement]);
+        if reply.starts_with(b"*2\r\n") {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the index never served: {reply:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(first.starts_with(b"*2\r\n$1768\r\n"), "the longest token's bulk");
+    let token = cursor_of(&first).expect("the quota ends the first page at the long entry");
+    assert_eq!(first, count_page(Some(&token), false, quota, quota), "the first page");
+    assert!(first.len() <= 1_811, "a count page of {} B, past its bound", first.len());
+    let rest = c.call_bytes(&[b"INF.QL", statement.as_bytes(), &token]);
+    assert_eq!(rest, count_page(None, false, 1, 1), "the entry after the token ends the drain");
+}
+
+/// The forms this build does not serve answer their line, byte for byte,
+/// before any frame: a `$key` point and a `.SCAN` statement (the stub's
+/// fetch, the table's last row, is `ql_page_stub_not_served`'s, since only a
+/// page that meets the stub first answers it). The same bytes in RESP3, the
+/// arity and syntax lines too;
+/// a RESP2 subscriber's guard line; and the unavailable guard's line in both
+/// protocols, on a memory-only node whose `--conn-default-ns` names no
+/// namespace, until `SELECT` binds the connection and the statement reaches
+/// its own refusal.
+#[test]
+fn ql_page_not_served_and_guards() {
+    let (server, _) = seeded("not-served");
+    let mut c = Conn::open(server.port).expect("connect");
+    let point = b"-ERR 'inf.ql' a $key point is not served by this build\r\n".to_vec();
+    let scan = b"-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n".to_vec();
+    let arity = b"-ERR wrong number of arguments for 'inf.ql' command\r\n".to_vec();
+    let syntax = b"-ERR syntax error\r\n".to_vec();
+    for resp3 in [false, true] {
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let at = "SELECT * FROM docs WHERE $key = 'doc:1'";
+        assert_eq!(c.call(&["INF.QL", at]), point, "resp3 {resp3}");
+        let counted = "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'";
+        assert_eq!(c.call(&["INF.QL", counted]), point, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL", "SELECT * FROM docs.SCAN"]), scan, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL"]), arity, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL", RANGE, "AAAA", "FOO"]), syntax, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL", RANGE, "AAAA"]), b"-ERR invalid cursor\r\n");
+    }
+    let mut sub = Conn::open(server.port).expect("connect");
+    assert!(sub.call(&["SUBSCRIBE", "ch"]).starts_with(b"*3\r\n"));
+    let guard = "-ERR Can't execute 'inf.ql': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / \
+                 QUIT / RESET are allowed in this context\r\n";
+    assert_eq!(sub.call(&["INF.QL", RANGE]), guard.as_bytes(), "the subscriber guard");
+    let closed = start_as("unavailable", CELLS, Boot::DefaultNs("ledger"));
+    let mut c = Conn::open(closed.port).expect("connect");
+    assert_eq!(c.call(&["INF.QL", RANGE]), UNAVAILABLE, "the unavailable guard, RESP2");
+    assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+    assert_eq!(c.call(&["INF.QL", RANGE]), UNAVAILABLE, "the unavailable guard, RESP3");
+    assert_eq!(c.call(&["SELECT", "0"]), b"+OK\r\n");
+    let unknown = b"-ERR unknown namespace 'docs'\r\n";
+    assert_eq!(c.call(&["INF.QL", RANGE]), unknown, "bound, the statement's own refusal");
+}
+
+/// Nothing matches for 10 × `QL_SCAN_QUOTA` entries, then one match: pages
+/// with a cursor and no pair (legs that spent their quota matching nothing),
+/// each its literal and never the end, then the match's page, its cursor
+/// null. Only a null cursor ends a statement.
+/// A document over one leg's bytes (64,241 stored bytes) is a stub its leg
+/// ships alone: the page before it stands, its last pair the document
+/// before the stub and its cursor there, and the page that meets the stub
+/// first answers the stub fetch's not-served line, in both protocols.
+#[test]
+fn ql_page_stub_not_served() {
+    let server = start("stub", 1);
+    let big = format!("{{\"price\":2,\"pad\":\"{}\"}}", "x".repeat(70_000));
+    let docs: Vec<(String, String)> = vec![
+        ("doc:0".into(), "{\"price\":0}".into()),
+        ("doc:1".into(), "{\"price\":1}".into()),
+        ("doc:2".into(), big),
+    ];
+    let pairs = seed(&server, &docs);
+    let stub = b"-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n";
+    let mut c = Conn::open(server.port).expect("connect");
+    for resp3 in [false, true] {
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let first = c.call(&["INF.QL", RANGE]);
+        let cursor = cursor_of(&first).expect("the page before the stub ends at a cursor");
+        assert_eq!(first, page(Some(&cursor), resp3, &pairs[..2]), "resp3 {resp3}");
+        let token = String::from_utf8(cursor).expect("a token is text");
+        assert_eq!(c.call(&["INF.QL", RANGE, &token]), stub, "the stub's line, resp3 {resp3}");
+    }
+}
+
+#[test]
+fn ql_page_empty() {
+    let server = start("empty", CELLS);
+    let misses = 10 * 2_048;
+    let docs: Vec<(String, String)> = (0..=misses)
+        .map(|i| {
+            (format!("doc:{i}"), format!("{{\"price\":{i},\"hit\":{}}}", u8::from(i == misses)))
+        })
+        .collect();
+    let pairs = seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let statement = "SELECT * FROM docs WHERE price >= 0 AND hit = 1";
+    let mut token: Option<Vec<u8>> = None;
+    let mut empty = 0;
+    loop {
+        let mut parts: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        if let Some(token) = &token {
+            parts.push(token);
+        }
+        let reply = c.call_bytes(&parts);
+        let next = cursor_of(&reply);
+        let Some(next) = next else {
+            assert_eq!(reply, page(None, false, &pairs[misses..]), "the match's page ends it");
+            break;
+        };
+        assert_eq!(reply, page(Some(&next), false, &[]), "an empty page carries a cursor");
+        empty += 1;
+        assert!(empty <= misses, "an empty page moves its cursor");
+        token = Some(next);
+    }
+    // A page examines at most a quota a leg and a refill round: (cells + 2)
+    // × 2,048 entries, so 20,480 misses take at least two empty pages.
+    let bound = misses / ((CELLS + REFILL_ROUNDS as usize) * 2_048);
+    assert!(empty >= bound, "the quota bounds a page's work: {empty} empty pages");
+}

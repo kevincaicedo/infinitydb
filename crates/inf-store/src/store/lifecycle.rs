@@ -529,6 +529,30 @@ impl StoreMut<'_> {
         death
     }
 
+    /// Reaps the expired records an index read listed (ADR-0215 D5's read,
+    /// `Keyspace::with_index`), each as a read's lookup reaps one: a record
+    /// listed twice (a member of two entries) or no longer the index's is
+    /// passed over, and one not expired at `now` is kept.
+    #[cfg(feature = "doc")]
+    pub(crate) fn reap_expired_listed(&mut self, mut listed: Vec<ArenaAddr>, now: Nanos) {
+        // Distinct before any is freed: a freed record's bytes are no
+        // record to read a second time.
+        listed.sort_unstable_by_key(|addr| addr.to_raw());
+        listed.dedup();
+        for addr in listed {
+            let view = record_at(&self.store.arena, addr);
+            let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
+            let indexed = self.store.index.find(hash, |at| at == addr).is_some();
+            if !indexed || !view.is_expired(now) {
+                continue;
+            }
+            // A read's reap has no run of deaths, as a lookup's (ADR-0223
+            // D15's third deviation).
+            let _ = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
+            self.note_reap_lazy();
+        }
+    }
+
     /// Removes an eviction victim (counted separately from expirations).
     /// An eviction entry point: never bracket-covered (ADR-0139 D4).
     pub(crate) fn evict_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {

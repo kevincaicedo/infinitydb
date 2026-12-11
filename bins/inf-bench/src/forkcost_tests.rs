@@ -1,5 +1,5 @@
 //! The judgement on hand-made legs: each check decides in its order, each
-//! verdict carries its exit code, the two readings judge apart, the
+//! verdict carries its exit code, the reading judges the candidate, the
 //! placement refuses a node on the generator's CPUs, and the liveness
 //! clause reads a dead lane as `VACUOUS` whatever the reply.
 
@@ -23,10 +23,10 @@ fn leg(at: LegAt, rate: f64) -> Leg {
 
 /// Legs of every row: two replicates, so each arm's four rates in leg
 /// order.
-fn legs(base: [f64; 4], fixture: [f64; 4], plain: [f64; 4]) -> Vec<Leg> {
+fn legs(base: [f64; 4], candidate: [f64; 4]) -> Vec<Leg> {
     let mut legs = Vec::new();
     for row in 0..ROWS.len() {
-        for (arm, rates) in [(Arm::Base, base), (Arm::Fixture, fixture), (Arm::Plain, plain)] {
+        for (arm, rates) in [(Arm::Base, base), (Arm::Candidate, candidate)] {
             for (at, rate) in rates.into_iter().enumerate() {
                 let at = LegAt { index: legs.len(), replicate: at / 2, row, arm };
                 legs.push(leg(at, rate));
@@ -46,10 +46,10 @@ fn verdict(legs: &[Leg]) -> Outcome {
     judge(legs, &summarize(legs))
 }
 
-/// `fork`'s and `shipped`'s regressions, in that order.
-fn regressions(outcome: &Outcome) -> Vec<bool> {
+/// Whether `fork`'s reading regressed.
+fn regressed(outcome: &Outcome) -> bool {
     match outcome {
-        Outcome::Read(readings) => readings.iter().map(|reading| reading.regressed).collect(),
+        Outcome::Read(reading) => reading.regressed,
         other => panic!("no reading: {other:?}"),
     }
 }
@@ -70,9 +70,8 @@ fn each_verdict_has_its_one_exit_code() {
     let codes = [
         (Outcome::Admitted(String::new()), 0),
         (Outcome::Live(String::new()), 0),
-        (Outcome::Read(vec![pass("f"), pass("s")]), 0),
-        (Outcome::Read(vec![pass("f"), reject("s")]), 1),
-        (Outcome::Read(vec![reject("f"), pass("s")]), 1),
+        (Outcome::Read(pass("f")), 0),
+        (Outcome::Read(reject("f")), 1),
         (Outcome::Vacuous(String::new()), 1),
         (Outcome::Void(String::new()), 2),
         (Outcome::NoVerdict(String::new()), 2),
@@ -81,46 +80,41 @@ fn each_verdict_has_its_one_exit_code() {
     for (verdict, code) in codes {
         assert_eq!(verdict.exit_code(), code, "{:?}", verdict.lines());
     }
-    let lines = Outcome::Read(vec![pass("f"), reject("s")]).lines();
-    assert_eq!(lines, ["FORK-COST-PASS: f", "FORK-COST-REJECT: s"]);
+    assert_eq!(Outcome::Read(pass("f")).lines(), ["FORK-COST-PASS: f"]);
+    assert_eq!(Outcome::Read(reject("f")).lines(), ["FORK-COST-REJECT: f"]);
     assert_eq!(Outcome::Live("x".into()).lines(), ["FORK-COST-LIVE: x"]);
     assert_eq!(Outcome::Vacuous("x".into()).lines(), ["FORK-COST-VACUOUS: x"]);
     assert_eq!(Outcome::Void("x".into()).lines(), ["FORK-COST-VOID: x"]);
 }
 
-/// The same binary three times reads within on both lines; a PASS names
-/// the regression it rules out, not a resolution it never measured.
+/// The same binary twice reads within on its one line; a PASS names the
+/// regression it rules out, not a resolution it never measured.
 #[test]
-fn equal_arms_pass_on_both_lines() {
-    let legs = legs(FLAT, FLAT, FLAT);
+fn equal_arms_pass() {
+    let legs = legs(FLAT, FLAT);
     let summaries = summarize(&legs);
     assert_eq!(summaries.len(), ROWS.len());
     for summary in &summaries {
-        for comparison in COMPARISONS {
-            assert_eq!(summary.reading_percent(comparison), 0.0);
-            assert_eq!(summary.threshold_percent(comparison), RESOLUTION_PERCENT);
-        }
+        assert_eq!(summary.reading_percent(), 0.0);
+        assert_eq!(summary.threshold_percent(), RESOLUTION_PERCENT);
     }
     let lines = verdict(&legs).lines();
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(lines[0].starts_with("FORK-COST-PASS: fork (fixture over BASE"), "{lines:?}");
-    assert!(lines[1].starts_with("FORK-COST-PASS: shipped (plain over BASE"), "{lines:?}");
-    for line in &lines {
-        assert!(line.contains("pipelined +0.00 %, no regression beyond 0.50 %"), "{line}");
-    }
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("FORK-COST-PASS: fork (candidate over BASE): "), "{lines:?}");
+    assert!(lines[0].contains("pipelined +0.00 %, no regression beyond 0.50 %"), "{lines:?}");
 }
 
-/// Each reading judges its own candidate: a slower fixture build rejects
-/// `fork` alone, a slower plain build `shipped` alone, and either exits 1.
+/// A slower candidate rejects and exits 1; the same rates on the base, a
+/// faster candidate, do not.
 #[test]
-fn each_reading_judges_its_own_candidate() {
-    let fork = verdict(&legs(FLAT, SLOWER, FLAT));
-    assert_eq!(regressions(&fork), [true, false], "{:?}", fork.lines());
+fn a_slower_candidate_rejects() {
+    let fork = verdict(&legs(FLAT, SLOWER));
+    assert!(regressed(&fork), "{:?}", fork.lines());
     assert!(fork.lines()[0].contains("-1.00 %, a regression beyond 0.50 %"), "{:?}", fork.lines());
     assert_eq!(fork.exit_code(), 1);
-    let shipped = verdict(&legs(FLAT, FLAT, SLOWER));
-    assert_eq!(regressions(&shipped), [false, true], "{:?}", shipped.lines());
-    assert_eq!(shipped.exit_code(), 1);
+    let faster = verdict(&legs(SLOWER, FLAT));
+    assert!(!regressed(&faster), "{:?}", faster.lines());
+    assert_eq!(faster.exit_code(), 0);
 }
 
 /// A 0.4 % regression with quiet arms is under the 0.5 % resolution, so it
@@ -128,8 +122,8 @@ fn each_reading_judges_its_own_candidate() {
 #[test]
 fn a_regression_under_the_resolution_passes() {
     let barely = [996.0, 996.0, 996.0, 996.0];
-    let outcome = verdict(&legs(FLAT, barely, barely));
-    assert_eq!(regressions(&outcome), [false, false], "{:?}", outcome.lines());
+    let outcome = verdict(&legs(FLAT, barely));
+    assert!(!regressed(&outcome), "{:?}", outcome.lines());
 }
 
 /// A regression inside an arm's own spread is no regression: the base's
@@ -138,20 +132,21 @@ fn a_regression_under_the_resolution_passes() {
 #[test]
 fn a_regression_counts_only_beyond_both_spreads() {
     let spread_base = [1000.0, 1015.0, 1000.0, 1000.0];
-    let inside = verdict(&legs(spread_base, SLOWER, FLAT));
-    assert_eq!(regressions(&inside), [false, false], "{:?}", inside.lines());
+    let inside = verdict(&legs(spread_base, SLOWER));
+    assert!(!regressed(&inside), "{:?}", inside.lines());
     let lower = [980.0, 980.0, 980.0, 980.0];
-    let outside = verdict(&legs(spread_base, lower, FLAT));
-    assert_eq!(regressions(&outside), [true, false], "{:?}", outside.lines());
+    let outside = verdict(&legs(spread_base, lower));
+    assert!(regressed(&outside), "{:?}", outside.lines());
 }
 
 /// A faster candidate beyond the threshold passes, disclosed.
 #[test]
 fn a_faster_candidate_passes_as_a_finding() {
-    let faster = verdict(&legs(FLAT, [1020.0, 1020.0, 1020.0, 1020.0], FLAT));
-    assert_eq!(regressions(&faster), [false, false]);
+    let faster = verdict(&legs(FLAT, [1020.0, 1020.0, 1020.0, 1020.0]));
+    assert!(!regressed(&faster));
     assert!(faster.lines()[0].contains("a finding"), "{:?}", faster.lines());
-    assert!(!faster.lines()[1].contains("a finding"), "{:?}", faster.lines());
+    let level = verdict(&legs(FLAT, FLAT));
+    assert!(!level.lines()[0].contains("a finding"), "{:?}", level.lines());
 }
 
 /// An A/A spread over 2 % on any arm voids the run, even where a reading
@@ -159,12 +154,10 @@ fn a_faster_candidate_passes_as_a_finding() {
 #[test]
 fn an_arm_spread_over_the_budget_voids_before_the_reading() {
     let noisy = [1000.0, 1030.0, 1000.0, 1000.0];
-    let void = verdict(&legs(FLAT, noisy, FLAT));
-    assert!(matches!(&void, Outcome::Void(why) if why.contains("fixture arm")), "{void:?}");
-    let void = verdict(&legs(FLAT, FLAT, noisy));
-    assert!(matches!(&void, Outcome::Void(why) if why.contains("plain arm")), "{void:?}");
+    let void = verdict(&legs(FLAT, noisy));
+    assert!(matches!(&void, Outcome::Void(why) if why.contains("candidate arm")), "{void:?}");
     let slow = [900.0, 900.0, 900.0, 900.0];
-    let void = verdict(&legs(noisy, slow, slow));
+    let void = verdict(&legs(noisy, slow));
     assert!(matches!(&void, Outcome::Void(why) if why.contains("BASE arm")), "{void:?}");
 }
 
@@ -172,12 +165,12 @@ fn an_arm_spread_over_the_budget_voids_before_the_reading() {
 /// rate is its own, not the node's.
 #[test]
 fn a_saturated_generator_voids_first() {
-    let mut legs = legs(FLAT, [900.0, 900.0, 900.0, 900.0], FLAT);
+    let mut legs = legs(FLAT, [900.0, 900.0, 900.0, 900.0]);
     legs[3].generator_cores = 4.5;
     let void = verdict(&legs);
     assert!(matches!(&void, Outcome::Void(why) if why.contains("generator")), "{void:?}");
     legs[3].generator_cores = 4.0;
-    assert_eq!(regressions(&verdict(&legs)), [true, false]);
+    assert!(regressed(&verdict(&legs)));
 }
 
 /// A leg whose cells hold other than their shares voids the run before
@@ -185,11 +178,11 @@ fn a_saturated_generator_voids_first() {
 /// decides it. Balanced again, the legs read.
 #[test]
 fn an_uneven_split_voids_before_the_generator() {
-    let mut legs = legs(FLAT, FLAT, FLAT);
+    let mut legs = legs(FLAT, FLAT);
     legs[5].split = Split::new(vec![24, 40]).expect("two cells");
     legs[0].generator_cores = 7.0;
     let void = verdict(&legs);
-    let expected = "leg 5 r0 pipelined fixture: its connections split 24/40 over the cells, \
+    let expected = "leg 5 r0 pipelined candidate: its connections split 24/40 over the cells, \
                     cell 0 holds 24 connections, its share is 32";
     assert!(matches!(&void, Outcome::Void(why) if why.starts_with(expected)), "{void:?}");
     let line = leg_line(&legs[5]);
@@ -201,7 +194,7 @@ fn an_uneven_split_voids_before_the_generator() {
     let void = verdict(&legs);
     assert!(matches!(&void, Outcome::Void(why) if why.contains("generator")), "{void:?}");
     legs[0].generator_cores = 1.0;
-    assert_eq!(regressions(&verdict(&legs)), [false, false]);
+    assert!(!regressed(&verdict(&legs)));
 }
 
 /// Every leg's split is judged, whatever its row, arm or replicate: on a run
@@ -212,7 +205,7 @@ fn an_uneven_split_voids_before_the_generator() {
 #[test]
 fn every_legs_split_is_judged() {
     let run = in_run_order(3, |_| 1000.0);
-    assert_eq!(regressions(&verdict(&run)), [false, false]);
+    assert!(!regressed(&verdict(&run)));
     let names: BTreeSet<String> = run.iter().map(|leg| leg.at.name()).collect();
     assert_eq!(names.len(), run.len(), "{names:?}");
     for planted in 0..run.len() {
@@ -240,7 +233,7 @@ fn every_legs_split_is_judged() {
 /// and short of the pipelined row's 64.
 #[test]
 fn a_short_split_voids() {
-    let mut legs = legs(FLAT, FLAT, FLAT);
+    let mut legs = legs(FLAT, FLAT);
     legs[0].split = Split::new(vec![16, 16]).expect("two cells");
     assert_eq!(legs[0].split.uneven(), None, "even of what the cells hold");
     let void = verdict(&legs);
@@ -269,14 +262,14 @@ fn no_balance_is_the_placements_planted_red() {
         let connections = ROWS[0].connections;
         let placed = crate::load::split::connect_split("127.0.0.1", node, connections, split)
             .expect("the scripted node places");
-        let mut legs = legs(FLAT, FLAT, FLAT);
+        let mut legs = legs(FLAT, FLAT);
         legs[0].split = placed.split;
         verdict(&legs)
     };
     let void = leg_on(observed);
     let expected = "its connections split 48/16 over the cells, cell 0 holds 48 connections";
     assert!(matches!(&void, Outcome::Void(why) if why.contains(expected)), "{void:?}");
-    assert_eq!(regressions(&leg_on(balanced)), [false, false]);
+    assert!(!regressed(&leg_on(balanced)));
     let refused = parse(&flags(&["--liveness-only", "--no-balance"]), &generator, &one_thread);
     assert!(refused.is_err_and(|why| why.contains("--no-balance places load legs")));
 }
@@ -324,20 +317,20 @@ fn each_legs_load_carries_the_runs_placement() {
 /// A leg under the 200-reply count floor cannot resolve 0.5 %.
 #[test]
 fn a_leg_under_the_count_floor_voids() {
-    let mut legs = legs(FLAT, FLAT, FLAT);
+    let mut legs = legs(FLAT, FLAT);
     legs[0].replies = COUNT_FLOOR_REPLIES - 1;
     let void = verdict(&legs);
     assert!(matches!(&void, Outcome::Void(why) if why.contains("count floor")), "{void:?}");
     legs[0].replies = COUNT_FLOOR_REPLIES;
-    assert_eq!(regressions(&verdict(&legs)), [false, false]);
+    assert!(!regressed(&verdict(&legs)));
 }
 
 /// A row with no leg on one arm is no reading, never a pass.
 #[test]
 fn a_row_missing_an_arm_is_no_verdict() {
-    let legs: Vec<Leg> = legs(FLAT, FLAT, FLAT)
+    let legs: Vec<Leg> = legs(FLAT, FLAT)
         .into_iter()
-        .filter(|leg| !(leg.at.row == 1 && leg.at.arm == Arm::Plain))
+        .filter(|leg| !(leg.at.row == 1 && leg.at.arm == Arm::Candidate))
         .collect();
     assert!(matches!(verdict(&legs), Outcome::NoVerdict(_)));
 }
@@ -346,7 +339,7 @@ fn a_row_missing_an_arm_is_no_verdict() {
 /// the range over it.
 #[test]
 fn an_arms_median_and_spread() {
-    let mut legs = legs([1000.0, 1010.0, 990.0, 1004.0], FLAT, FLAT);
+    let mut legs = legs([1000.0, 1010.0, 990.0, 1004.0], FLAT);
     legs.retain(|leg| leg.at.row == 0);
     let base = arm_summary(&legs, 0, Arm::Base).expect("four legs");
     assert_eq!(base.legs, 4);
@@ -397,7 +390,7 @@ fn drifting(replicates: usize) -> Vec<Leg> {
 fn a_linear_drift_falls_on_every_arms_median_at_an_odd_count_alone() {
     for replicates in 1..=6 {
         let summaries = summarize(&drifting(replicates));
-        let medians: Vec<[f64; 3]> =
+        let medians: Vec<[f64; 2]> =
             summaries.iter().map(|summary| summary.arms.each_ref().map(|arm| arm.median)).collect();
         let balanced = medians.iter().all(|row| row.iter().all(|&median| median == row[0]));
         assert_eq!(balanced, replicates % 2 == 1, "{replicates} replicates: {medians:?}");
@@ -411,7 +404,7 @@ fn a_linear_drift_falls_on_every_arms_median_at_an_odd_count_alone() {
 /// The base prints `BASE` on its leg and row lines.
 #[test]
 fn the_base_prints_base() {
-    let legs = legs(FLAT, FLAT, FLAT);
+    let legs = legs(FLAT, FLAT);
     let line = leg_line(&legs[0]);
     assert!(line.starts_with("leg 0 r0 pipelined BASE: "), "{line}");
     let row = summarize(&legs)[0].line();
@@ -419,7 +412,7 @@ fn the_base_prints_base() {
 }
 
 const SUMS_ZERO: CellSums = CellSums { resolved: Some(0), handlers: Some(0) };
-const CONTROL: &[u8] = b"BENCH_FIXTURE";
+const CONTROL: &[u8] = b"INF.QL";
 
 /// The liveness clause reads the counter's rise, never the reply: a dead
 /// lane is `VACUOUS` though the reply names the command, and a build
@@ -428,7 +421,7 @@ const CONTROL: &[u8] = b"BENCH_FIXTURE";
 #[test]
 fn the_liveness_clause_reads_the_counters_rise() {
     let control = vec![CONTROL.to_vec()];
-    let reply = b"-ERR 'bench_fixture' is not served by this build\r\n";
+    let reply = b"-ERR expected SELECT at offset 0\r\n";
     let live = CellSums { resolved: Some(1), handlers: Some(1) };
     let line = liveness(&control, reply, SUMS_ZERO, live).expect("live");
     assert!(line.contains("by 1 over"), "{line}");
@@ -450,10 +443,8 @@ fn a_quoted_reply_is_bounded_and_printable() {
 /// A run's arguments: this test binary stands for every build.
 fn flags(extra: &[&str]) -> Flags {
     let me = std::env::current_exe().expect("the test binary").display().to_string();
-    let mut args: Vec<String> = ["--base", &me, "--candidate", &me, "--plain", &me]
-        .iter()
-        .map(|arg| (*arg).to_string())
-        .collect();
+    let mut args: Vec<String> =
+        ["--base", &me, "--candidate", &me].iter().map(|arg| (*arg).to_string()).collect();
     args.extend(extra.iter().map(|arg| (*arg).to_string()));
     Flags::parse(&args, FLAGS.0, FLAGS.1).expect("known flags")
 }
@@ -533,7 +524,7 @@ fn a_cell_sharing_a_core_with_the_generator_is_refused() {
 
 /// The README's claim command as its reader runs it: the generator's mask
 /// from its one `taskset -c` line that runs `fork-cost`, and its flags
-/// besides the three builds, through the shell's line continuations.
+/// besides the two builds, through the shell's line continuations.
 fn readme_claim() -> (Vec<usize>, Vec<String>) {
     const README: &str = include_str!("../README.md");
     let lines: Vec<&str> = README.lines().collect();
@@ -554,7 +545,7 @@ fn readme_claim() -> (Vec<usize>, Vec<String>) {
     let mut words = words.skip_while(|word| *word != "fork-cost").skip(1);
     let mut claim = Vec::new();
     while let Some(word) = words.next() {
-        if ["--base", "--candidate", "--plain"].contains(&word) {
+        if ["--base", "--candidate"].contains(&word) {
             words.next();
         } else {
             claim.push(word.to_string());
@@ -607,7 +598,8 @@ fn a_build_is_named_by_its_sha256() {
 #[test]
 fn every_verdict_line_under_unsafe_env_is_not_citable() {
     let outcomes = [
-        Outcome::Read(vec![pass("f"), reject("s")]),
+        Outcome::Read(pass("f")),
+        Outcome::Read(reject("f")),
         Outcome::Live("x".into()),
         Outcome::Vacuous("x".into()),
         Outcome::Void("x".into()),

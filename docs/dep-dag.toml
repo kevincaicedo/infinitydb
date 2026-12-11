@@ -37,8 +37,9 @@ inf-doc = ["inf-foundation", "inf-alloc", "inf-simd"]
 # inf-wire/inf-log/inf-server/inf-fabric: the crate sees no RESP, no
 # sockets, no raw record memory, no log files (L11 proof case #1). The
 # S01 B+-tree leaf-search kernels live in inf-simd and reach inf-store
-# through the existing inf-store -> inf-simd edge (no new edge).
-inf-query = ["inf-foundation", "inf-doc", "inf-store"]
+# through the existing inf-store -> inf-simd edge. inf-query -> inf-simd:
+# the cursor token's CRC32C trailer, the engine's one CRC32C (ADR-0142 A2).
+inf-query = ["inf-foundation", "inf-simd", "inf-doc", "inf-store"]
 inf-vector = ["inf-foundation", "inf-simd", "inf-alloc"]
 inf-compute = ["inf-foundation", "inf-store"]
 inf-replica = ["inf-foundation", "inf-log"]
@@ -47,9 +48,9 @@ inf-replica = ["inf-foundation", "inf-log"]
 # serialization into wire buffers (the ADR-0039 D1 split). Feature-gated
 # (`doc`); the arrow points down and inf-doc still never sees RESP,
 # records, sockets, or logs.
-# inf-server -> inf-query: the M4.5-S10/S11 command-surface edge
-# (ADR-0072 D9, reserved below): INF.QL/INF.IDX dispatch behind a `query`
-# feature, the ADR-0041 D3 `doc` precedent. Slim builds compile it out.
+# inf-server -> inf-query: the M4.5-S11 command-surface edge (ADR-0072
+# D9): an INF.QL leg and its coordinator behind a `query` feature, the
+# ADR-0041 D3 `doc` precedent. Slim builds compile it out.
 inf-server = [
     "inf-foundation",
     "inf-alloc",
@@ -126,5 +127,4 @@ inf-foundation = "ADR-0106 D16: M10 embedded API types (M0 stub)"
 inf-server = "ADR-0106 D16: M10 embedded transport (M0 stub)"
 
 [unused.inf-server]
-inf-query = "ADR-0072 D9: M4.5-S10/S11 query command surface"
 inf-stream = "ADR-0106 D16: M7 stream command surface (M0 reservation)"

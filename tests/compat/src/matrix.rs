@@ -849,6 +849,50 @@ pub static MATRIX: &[Case] = &[
          only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on \
          numbered databases are not supported`, a product boundary with no expiry",
     ),
+    // --- INF.QL (M4.5-S11, InfinityDB extension — unknown to the oracle) ---
+    skip(
+        &["INF.QL", "SELECT * FROM docs WHERE $key = 'doc:1'"],
+        "InfinityDB extension (M4.5-S11, ADR-0143 A2): `INF.QL '<statement>' [cursor]` runs \
+         one statement of the PartiQL subset (`docs/partiql-subset.md`) and answers one page; a \
+         word past the cursor is `ERR syntax error`. No Redis command has it, so no case \
+         byte-compares; infinityd's ql_page test pins every reply below but the index \
+         refusals' and `.SCAN`'s, whose own tests pin them",
+    ),
+    skip(
+        &["INF.QL", "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'"],
+        "InfinityDB deviation (M4.5-S11, until 2026-12-31): a `$key` point and a document over \
+         one leg's stored bytes answer `ERR 'inf.ql' … is not served by this build`; a `.SCAN` \
+         statement answers the same until 2027-01-15",
+    ),
+    skip(
+        &["INF.QL", "SELECT * FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S11, ADR-0141 D4): a `SELECT *` page is a two-element \
+         array, the same bytes in RESP2 and RESP3 but for the null: the cursor, then each \
+         match's key and its `JSON.GET` text, in index order. The cursor, at most 1,768 \
+         characters, is sent back unchanged after the statement; on the last page it is null \
+         (`$-1`, RESP3 `_`). An empty page with a cursor is not the end",
+    ),
+    skip(
+        &["INF.QL", "SELECT COUNT(*) FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S11): a `SELECT COUNT(*)` page is the cursor, then this \
+         page's count and what it examined (index entries; a point's one record; `.SCAN`'s \
+         records), two integers; a client sums the pages",
+    ),
+    skip(
+        &["INF.QL", "SELECT * FROM docs WHERE price >= 0", "AAAA"],
+        "InfinityDB extension (M4.5-S11, ADR-0172 D1): a cursor that does not decode or is \
+         another statement's is `ERR invalid cursor`, as `SCAN` answers; an index cursor whose \
+         index, namespace or cell count moved is `ERR stale query, re-issue the statement`; a \
+         `.SCAN` cursor whose run, namespace or table changed is `ERR scan restarted, re-issue \
+         the statement`, and a `COUNT(*)` summed before it is void",
+    ),
+    skip(
+        &["INF.QL", "SELECT * FROM docs ORDER BY price"],
+        "InfinityDB extension (M4.5-S11, ADR-0172 D1): an index that cannot serve answers \
+         `TRYAGAIN index capacity in use` or `ERR index limit reached`, a scan pace that is \
+         full `TRYAGAIN scan capacity in use`; a refused statement is `ERR` and its \
+         `docs/partiql-subset.md` §7 text",
+    ),
     // --- INF.NS tiering keys (M4-S19, ADR-0062 — extension) ---
     skip(
         &["INF.NS", "CREATE", "hot", "MODE", "durable", "MEM-BUDGET", "64mb"],

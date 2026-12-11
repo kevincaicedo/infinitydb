@@ -153,6 +153,17 @@ pub struct NodeState {
     /// scratch and its answers' room, flushed by MAINTAIN.
     pub wire_buffers_bytes: Cell<u64>,
     pub conn_state_bytes: Cell<u64>,
+    /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
+    /// stacks, reserved with the plane and flushed by MAINTAIN.
+    pub query_leg_frame_bytes: Cell<u64>,
+    /// Capacity of the leg replies the cell's `INF.QL` statements hold
+    /// now, each its receiver until its page is written, with the merge's
+    /// copies of each page's positions (keys and pks): added when a reply
+    /// is held, taken back when its statement ends.
+    pub query_gather_held_bytes: Cell<u64>,
+    /// The most one of the cell's `INF.QL` statements has held, by
+    /// capacity: the cell's high-water.
+    pub query_gather_held_bytes_max: Cell<u64>,
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
@@ -664,7 +675,8 @@ pub(crate) fn memory_gauges_of(
     crate::control::MemoryGauges {
         used_bytes: report.attributed_bytes()
             + node.wire_buffers_bytes.get()
-            + node.conn_state_bytes.get(),
+            + node.conn_state_bytes.get()
+            + node.query_leg_frame_bytes.get(),
         pool_used_bytes: ks.pool_used_bytes(),
         docs_live: report.docs_live,
         doc_tape_bytes: report.doc_tape_bytes,

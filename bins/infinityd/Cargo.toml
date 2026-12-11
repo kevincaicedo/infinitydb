@@ -27,9 +27,6 @@ inf-log.workspace = true
 # M4.5-S37 step 1: the blind-overwrite ceiling instrument
 # (`--blind-overwrite-ceiling`); unsound, never a shipping build.
 bench-diagnostics = ["inf-server/bench-diagnostics"]
-# The node `inf-bench fork-cost` measures: the command table holds one inert
-# fixture row its liveness leg sends. Never a shipping build.
-bench-fixture = ["inf-server/bench-fixture"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inf-runtime = { workspace = true, features = ["uring"] }

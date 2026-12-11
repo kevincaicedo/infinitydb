@@ -269,7 +269,7 @@ const _: () = assert!(JSON_LEG_FRAME_HEADER_BYTES_MAX == 23, "`$`, 20 digits and
 
 /// Decimal digits of `value`.
 #[cfg(feature = "doc")]
-const fn decimal_digits(mut value: u64) -> usize {
+pub(crate) const fn decimal_digits(mut value: u64) -> usize {
     let mut digits = 1;
     while value >= 10 {
         value /= 10;
@@ -277,6 +277,130 @@ const fn decimal_digits(mut value: u64) -> usize {
     }
     digits
 }
+
+/// Bytes of an `INF.QL` leg's reply before its items: its end and
+/// frontier tags, the frontier at its longest (an index key of
+/// `ORDERED_KEY_MAX` and a primary key of `MAX_KEY_LEN`, each behind a
+/// two-byte length) and the item count's varint at its widest. Owner: the
+/// leg, which sizes its items' allowance by it. Crossing: none; a term of
+/// [`QL_LEG_BYTES_MAX`].
+#[cfg(feature = "query")]
+pub const QL_LEG_HEADER_BYTES_MAX: usize =
+    1 + 1 + (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 10;
+
+/// Items' bytes one `INF.QL` leg's reply carries (ADR-0142 A1.3): a reply
+/// travels inline at most one chunk, so the leg's allowance is that chunk
+/// less its header. Owner: the leg on its cell. Crossing: a match that
+/// does not fit ends the leg `Budget` before it; the leg's first over it is
+/// a stub, its position and stored length, fetched alone.
+#[cfg(feature = "query")]
+pub const QL_LEG_BYTES_MAX: usize =
+    inf_fabric::limits::REPLY_CHUNK_BYTES_MAX - QL_LEG_HEADER_BYTES_MAX;
+
+#[cfg(feature = "query")]
+const _: () = assert!(QL_LEG_HEADER_BYTES_MAX == 1_295, "the longest frontier, two tags, a count");
+#[cfg(feature = "query")]
+const _: () = assert!(
+    QL_LEG_HEADER_BYTES_MAX <= inf_fabric::limits::PAGE_HEAD_BYTES_MAX,
+    "a leg's head is inside one chunk"
+);
+// Each length of a position is a two-byte varint (under 2^14) in the
+// header's and the stub's terms.
+#[cfg(feature = "query")]
+const _: () =
+    assert!(inf_store::ORDERED_KEY_MAX < 1 << 14, "an ordered key's length is a two-byte varint");
+#[cfg(feature = "query")]
+const _: () = assert!(inf_store::MAX_KEY_LEN < 1 << 14, "a key's length is a two-byte varint");
+
+/// Bytes of the longest stub a leg's reply carries: its position at its
+/// longest, its tag and its 8-byte stored length. A leg's first match over
+/// its allowance is a stub, so the allowance holds it: a leg never meets a
+/// match no reply can carry.
+#[cfg(feature = "query")]
+const QL_LEG_STUB_BYTES_MAX: usize =
+    (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 1 + 8;
+#[cfg(feature = "query")]
+const _: () = assert!(QL_LEG_STUB_BYTES_MAX <= QL_LEG_BYTES_MAX, "a leg's first match fits a stub");
+// The count reply's reader bounds what a leg matched by the records its
+// examined entries denote, an alias group's view each.
+const _: () = assert!(
+    inf_fabric::limits::COUNT_ENTRY_MEMBERS_MAX as usize == inf_store::limits::IDX_ALIAS_GROUP_MAX,
+    "an entry denotes at most an alias group's records"
+);
+
+/// Bytes of a cell's `INF.QL` leg frame: the head's gap, the items under
+/// [`QL_LEG_BYTES_MAX`], and one head written at the tail before it is
+/// copied into the gap, the frame's peak. Owner: the plane, one frame a
+/// cell, reserved at this when the plane is built and reused leg after
+/// leg. Crossing: none; the step writer refuses an item past the
+/// allowance, so no leg grows the frame.
+#[cfg(feature = "query")]
+pub const QL_LEG_FRAME_BYTES_MAX: usize =
+    inf_fabric::limits::REPLY_CHUNK_BYTES_MAX + QL_LEG_HEADER_BYTES_MAX;
+#[cfg(feature = "query")]
+const _: () = assert!(QL_LEG_FRAME_BYTES_MAX == 66_831, "one chunk and one head");
+
+/// Bytes of an `INF.QL` page's frame: `*2`, the cursor's bulk at its
+/// longest (`QL_CURSOR_TEXT_MAX` characters) and the body's array header
+/// for `QL_PAGE_ITEMS_MAX` pairs. Outside `B`, which bounds what items add.
+/// Owner: the page writer. Crossing: none; const-asserted.
+#[cfg(feature = "query")]
+pub const QL_PAGE_FRAME_BYTES_MAX: usize = 4
+    + (1 + decimal_digits(inf_query::limits::QL_CURSOR_TEXT_MAX as u64)
+        + 2
+        + inf_query::limits::QL_CURSOR_TEXT_MAX
+        + 2)
+    + (1 + decimal_digits(2 * inf_query::limits::QL_PAGE_ITEMS_MAX as u64) + 2);
+
+#[cfg(feature = "query")]
+const _: () = assert!(QL_PAGE_FRAME_BYTES_MAX == 1_788, "`*2`, a 1,768-character bulk, `*2000`");
+
+/// Bytes of a count leg's reply (ADR-0024 A2.2): its end, its position's
+/// tag, the position at its longest, then `matched` and `examined`, each a
+/// `u32`. Owner: the coordinator, which refuses a longer reply as no leg's.
+#[cfg(feature = "query")]
+pub const QL_COUNT_LEG_REPLY_BYTES_MAX: usize =
+    1 + 1 + (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 4 + 4;
+#[cfg(feature = "query")]
+const _: () = assert!(QL_COUNT_LEG_REPLY_BYTES_MAX == 1_293, "a position, two tags, two counts");
+
+/// Bytes of an `INF.QL` count page: `*2`, the cursor's bulk at its longest,
+/// then `*2` and two integers of a `u32`'s ten digits. A fixed shape, under
+/// one chunk. Owner: the page writer. Crossing: none; const-asserted.
+#[cfg(feature = "query")]
+pub const QL_COUNT_PAGE_BYTES_MAX: usize = 4
+    + (1 + decimal_digits(inf_query::limits::QL_CURSOR_TEXT_MAX as u64)
+        + 2
+        + inf_query::limits::QL_CURSOR_TEXT_MAX
+        + 2)
+    + 4
+    + 2 * (1 + decimal_digits(u32::MAX as u64) + 2);
+#[cfg(feature = "query")]
+const _: () = assert!(QL_COUNT_PAGE_BYTES_MAX == 1_811, "`*2`, the cursor, `*2`, two `u32`s");
+#[cfg(feature = "query")]
+const _: () = assert!(
+    QL_COUNT_PAGE_BYTES_MAX <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
+    "a count page is under one chunk"
+);
+
+/// Receivers of one chunk a connection's statement may hold (ADR-0142
+/// A1.3): its reply account's capacity term, one receiver a gate unit its
+/// connection task holds (ADR-0229 D8), or one a cell where there are more.
+/// A page's legs and refills each take one. Owner: the page's assembly.
+/// Crossing: with none left for a refill the page ends short, with a cursor.
+#[cfg(feature = "query")]
+pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
+
+// A one-cell page runs every refill round its receivers allow.
+#[cfg(feature = "query")]
+const _: () = assert!(QL_RECEIVERS > QL_REFILL_ROUNDS_MAX, "a cell's leg and every round");
+
+/// Refill rounds a page may run at most (ADR-0142 A1.3,
+/// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` - cells).
+/// Owner: the page's assembly. Crossing: the page ends short, with a
+/// cursor.
+#[cfg(feature = "query")]
+pub const QL_REFILL_ROUNDS_MAX: u32 = 2;
 
 /// The recovery step budget's price (ADR-0174 A1) of one boot file
 /// operation outside replay — in the start step's tier map, an open of an

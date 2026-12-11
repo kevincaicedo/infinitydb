@@ -59,8 +59,7 @@
 #     RUSTFLAGS set (empty on the plain one), so the node is built as it
 #     ships and the plant is its cfg alone. The features after the
 #     instrument's `/` are `infinityd`'s own that the instrument's candidate
-#     needs (`fork-cost/bench-fixture`: the table's fixture row its liveness
-#     leg sends), passed to the planted build alone: the plain node is the
+#     needs, passed to the planted build alone: the plain node is the
 #     base, which the instrument reads without them; `inf-bench` builds once a lane by its own
 #     command into the plain node's directory, first, and each instrument's
 #     `--preflight` runs once a lane before any node builds. The row runs
@@ -70,17 +69,18 @@
 #     control, its same-binary boots within the row's control (the
 #     instrument's exit 1 needs them), so no plain leg runs apart. A
 #     `fork-cost` row's plant is its liveness clause's, read before any
-#     load leg, so its control runs apart and first: the node built with
-#     the row's features and no cfg (once a lane a feature set, into
-#     `canary-plain-<features>`) read by the row's own command must exit 0
-#     with a line beginning `FORK-COST-LIVE:`, else the row is red and its
-#     plant not built; a row whose control is not LIVE catches nothing.
-#     None runs under INF_CANARY_CONTROLS_ONLY: the row is named there and
-#     not run. The flags are a plant's, as its instrument reads one
-#     (binary_flags_ok): an `idle-resident` row without
+#     load leg, so its control runs apart and first: the plain node, whose
+#     shipped table holds the row its liveness leg sends, read as the
+#     candidate by the row's own command, must exit 0 with a line beginning
+#     `FORK-COST-LIVE:`, else the row is red and its plant not built; a row
+#     whose control is not LIVE catches nothing. It names no features: its
+#     control is the plain node, so a feature would make its plant more
+#     than its cfg. None runs under INF_CANARY_CONTROLS_ONLY: the row is
+#     named there and not run. The flags are a plant's, as its instrument
+#     reads one (binary_flags_ok): an `idle-resident` row without
 #     `--plant-bytes-cell`, or with `--budget-bytes-cell`, is a scope
-#     error; a `fork-cost` row without `bench-fixture` among its features,
-#     without `--liveness-only`, or with `--control-command` is one too.
+#     error; a `fork-cost` row with features, without `--liveness-only`,
+#     or with `--control-command` is one too.
 #     Another instrument is a scope error. Exit 0 is NOT CAUGHT; any exit
 #     but 1 with the token, or 2 withheld (below), is red for another
 #     reason.
@@ -1326,11 +1326,11 @@ ordered_rows=(
   # bracket commits untouched (ADR-0139 A1.1). Planted, the guard admits the begin, which wipes the
   # open bracket's scratch.
   "inf_canary_begin_wipes_open crate-test inf-store test:index_prospect a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits answers NoBracket"
-  # The bench build's command table holds one fixture row, which `inf-bench fork-cost`'s
-  # liveness leg sends from the wire (ADR-0143 A1.5). Planted, that table is empty again: no
-  # command reaches the table lane, and the liveness leg reads the candidate VACUOUS; its
-  # control, the same build unplanted, reads LIVE.
-  "inf_canary_bench_fixture_dropped binary fork-cost/bench-fixture FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
+  # The shipped command table holds `INF.QL`, which `inf-bench fork-cost`'s liveness leg sends
+  # from the wire (ADR-0143 A1.5). Planted, the table is built without it: no command reaches
+  # the table lane, and the liveness leg reads the candidate VACUOUS; its control, the plain
+  # node, reads LIVE.
+  "inf_canary_bench_fixture_dropped binary fork-cost FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -1515,6 +1515,12 @@ ordered_rows=(
   # A counted index's entries and key bytes join the half's sums (ADR-0223 D15). Planted, its
   # key bytes are left out, and a key past the key-bytes cap is admitted.
   "inf_canary_count_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_counted_index_sums_its_key_bytes a counted index's key bytes left the sum"
+  # ADR-0024 A2.2: a count leg counts the members it matched, not the entries. Planted, the
+  # leg counts entries with a match: two members of one entry count 1.
+  "inf_canary_count_leg_counts_entries crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Exhausted, 2, 2)"
+  # ADR-0024 A2.7: a count leg ends only between entries, so a resume after its position's
+  # entry passes no member unread. Planted, the bound is checked after each member.
+  "inf_canary_count_leg_stops_in_entry crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Budget, 2, 2)"
   # ADR-0156 D1: a failed create spends no file id. Planted, the id moves
   # before `create_tier`, so the create after a failure names a fresh path.
   "inf_canary_create_id_spent_on_failure m4-ns-lifetimes FAILED-CREATE --lifetimes-leg create-fault"
@@ -1529,10 +1535,18 @@ ordered_rows=(
   # its map filled whole at assembly (ADR-0177 D5). Planted, the build also holds the cell's
   # own id, past the map's cap of `cells - 1`, and the plane's assembly refuses it.
   "inf_canary_credit_waiter_key_extra m0-smoke credit-waiter-keys-full-at-assembly"
+  # The INF.QL cursor's trailer is the engine's CRC32C (ADR-0142 A2.3). Planted, CRC-32 (IEEE):
+  # the known token's text changes.
+  "inf_canary_cursor_crc_ieee crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
   # An index cursor's hint is honoured only by the tree that issued it (ADR-0213 D3). Planted, by
   # any tree at the hint's mutation count.
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
+  # The INF.QL cursor's magic is `QC` little-endian (ADR-0142 A2.2). Planted, big-endian.
+  "inf_canary_cursor_magic_big_endian crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # The INF.QL cursor's text is RFC 4648 section 4 base64 (ADR-0142 A2.3). Planted, the
+  # URL-safe alphabet: the known token's `++//` reads `--__`.
+  "inf_canary_cursor_url_alphabet crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
   # ADR-0216 D6: a REBUILD's apply lowers the veto and leaves the window until
   # the walk it starts ends. Planted, the apply opens the window.
   "inf_canary_ddl_apply_clears_window crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply lowers the veto and leaves the window"
@@ -1872,6 +1886,9 @@ ordered_rows=(
   "inf_canary_idx_hint_patched crate-test inf-server lib cell_0_goes_quiet_after_a_rank_shift cell 0 still sends on a quiet node"
   # A payload whose book names a namespace its section lacks is swapped: no boot decodes it (D11.4).
   "inf_canary_idx_payload_ns_unchecked crate-test inf-server lib a_payload_names_only_namespaces_it_holds writer.ns_live"
+  # An expired record an index read meets is reaped after the read (ADR-0215 D5's gate);
+  # planted, none is listed, so the record stays until the wheel reaches it.
+  "inf_canary_idx_read_reaps_none crate-test inf-query test:leg an_expired_record_a_leg_meets_is_reaped_after_the_read the expired record met was reaped"
   # A readiness delta declares the pair it names, or acts past the generation it names (D20).
   "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
   "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
@@ -1939,6 +1956,15 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A cell's leg frame is reserved at its bound when the plane is built and never grows: its
+  # gauge reads the reserve before any leg and after the widest. Planted, the frame grows lazily.
+  "inf_canary_leg_frame_unreserved crate-test inf-server lib the_leg_frame_retains_its_reserve_leg_after_leg a node that ran no leg"
+  # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
+  # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
+  "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
+  # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
+  # Planted, the expired record is served.
+  "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2010,6 +2036,19 @@ ordered_rows=(
   # asserts that only a lowered removal start stops a holder, and a release build would apply
   # the rewrite, which the test's own assertion refuses.
   "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  # W's own cell resumes within W's entry, passing its alias group's records up to W.pk by full
+  # primary key (ADR-0141 D2, D4). Planted, it seeks after the entry and the group's later
+  # records are lost.
+  "inf_canary_merge_own_cell_after crate-test inf-query test:leg ws_own_cell_resumes_within_its_group_after_its_record later record is read"
+  # The model's legs honour the seek they are sent; planted, the own cell's After loses a group's
+  # later records and the pages are not the naive answer.
+  "inf_canary_merge_own_cell_after crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
+  # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
+  "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
+  # error, never `Done`. Planted, the stuck arms close the page `Done`.
+  "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model a_step_before_the_stubs_answer_is_stuck assertion"
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
@@ -2174,6 +2213,40 @@ ordered_rows=(
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
+  # A read's alias walk past a limit refuses LimitReached and nothing rebuilds (ADR-0215 D5).
+  # Planted, the walk takes the stale entry's lost path, and the read answers the window.
+  "inf_canary_page_alias_over_rebuilds crate-test inf-store test:index_read an_alias_walk_past_a_limit_refuses_and_closes_nothing the first read logs"
+  # The step writer holds a leg's allowance: an item past it is refused before it writes
+  # (ADR-0142 A1.3). Planted, the allowance is not charged and the item is written.
+  "inf_canary_page_allowance_uncharged crate-test inf-fabric lib an_item_past_the_allowance_is_refused_before_it_writes one byte past the allowance"
+  # The step writer measures an inline item's body against its stated length as it is
+  # written, so it emits no reply the reader refuses. Planted, the body is taken at its word.
+  "inf_canary_page_body_unchecked crate-test inf-fabric lib a_body_off_its_stated_length_is_refused_and_cut_back a body of"
+  # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
+  # Planted, the gate reads no state, and a walking copy serves.
+  "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
+  # A leg's reply is written in steps into one frame, its head right-aligned in its gap
+  # (ADR-0024 A1.2). Planted, the head at the gap's start, the spare bytes before the items.
+  "inf_canary_page_head_left_aligned crate-test inf-fabric lib page_replies_round_trip_at_their_measured_length the step writer's reply is the whole form's bytes"
+  # An open leg names its frontier (ADR-0141 D4): the decoder refuses one that does not.
+  # Planted, the shape rule admits it, and the next page has no place to resume.
+  "inf_canary_page_open_without_frontier crate-test inf-fabric lib page_replies_refuse_a_shape_no_leg_sends an open end names its frontier"
+  # ADR-0141 D3 step 4: a leg checks its range's upper edge before its scan quota. Planted, the
+  # quota first: a quota spent at the range's last entry ends the page `Budget`.
+  "inf_canary_page_quota_before_edge crate-test inf-query test:count_paging a_quota_spent_at_the_ranges_last_entry_ends_exhausted the range's end, not the quota's"
+  # An entry of an alias group is its holder's alone: each member's document is evaluated
+  # (ADR-0139 D2 rule 5). Planted, the first hash match is taken, whatever it holds.
+  "inf_canary_page_resolver_first_match crate-test inf-store test:index_read two_aliases_of_two_values_resolve_each_to_its_own_holder each entry its holder's"
+  # A page resumes at a pair or strictly after it (ADR-0141 D4: a cell above the resume
+  # bound's cell seeks at it). Planted, the seek at a pair is the seek after it, and the
+  # pair itself is passed.
+  "inf_canary_page_seek_after_only crate-test inf-query test:count_paging a_seek_at_a_pair_meets_it_and_after_passes_it At at (7, 5)"
+  # A read that meets an entry with no member refuses and closes the index (ADR-0215 D5).
+  # Planted, the empty group is stepped over and the page is served.
+  "inf_canary_page_stale_stepped_over crate-test inf-store test:index_read an_entry_with_no_member_refuses_and_closes_the_index the stale entry refuses the read"
+  # A stub is its page's one item (ADR-0141 D4): the step writer refuses one beside an item.
+  # Planted, the stub follows the item.
+  "inf_canary_page_stub_crowded crate-test inf-fabric lib a_stub_stands_alone_in_its_page a stub after an item"
   # ADR-0229 D7 (K16): a fan leg draws on the general bytes and waits there.
   "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
   # In DST (ADR-0229 F11): two cells publish maximum messages to each other's channels and the
@@ -2371,6 +2444,30 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # A count page's body is `[count, scanned]`. Planted, the two are swapped.
+  "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
+  "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A first round whose send meets `NoUnit` with a leg in flight settles the
+  # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
+  "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
+  # The coordinator places a leg's position in T by its pk: a pk of another
+  # cell is the leg's internal error, never a pair (ADR-0141 D2).
+  "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
+  # A statement holds its legs' replies as receivers of one chunk each, a leg
+  # a cell and one a refill round (ADR-0142 A1.3): planted, each receiver
+  # keeps twice its capacity and the cell's high-water passes that bound.
+  "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
+  # A reply a peer leg or a send answered whole moves as itself, its outcome kept
+  # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error answered as an error"
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
+  # A statement's last page carries the null cursor, never SCAN's "0".
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"
+  "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_limit assertion"
+  # A refused round answers its highest rank, the first in cell order of
+  # it: planted, the first failure is kept whatever its rank.
+  "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
@@ -3097,17 +3194,16 @@ crate_package_ok() {
 # `--budget-bytes-cell`: a plant's bytes separate it from the plain node's
 # same-binary boots, so a caught row has its control green by construction; a
 # budget names no such separation. A `fork-cost` row's plant is a vacuity
-# plant, read by the liveness leg alone: its features carry `bench-fixture`,
-# the row its control's node must hold, its flags `--liveness-only`, and
-# never `--control-command`, which would send a command the fixture's
-# plant does not touch. Another instrument is no binary row's.
+# plant, read by the liveness leg alone: it names no features, as its
+# control is the plain node, its flags `--liveness-only`, and never
+# `--control-command`, which would send a command the plant does not
+# touch. Another instrument is no binary row's.
 binary_flags_ok() {
-  local flag plant=0 features=""
-  case "$1" in */*) features=${1#*/} ;; esac
+  local flag plant=0
   case "${1%%/*}" in
     idle-resident) ;;
     fork-cost)
-      case ",$features," in *,bench-fixture,*) ;; *) return 1 ;; esac
+      case "$1" in */*) return 1 ;; esac
       shift
       for flag in "$@"; do
         case "$flag" in
@@ -4032,10 +4128,6 @@ plain_node=$sim_target/canary-plain/release/infinityd
 # `preflight-<index>.log`.
 preflight_names=()
 preflight_state=()
-# A fork-cost row's control node, built once a lane a feature set: its
-# features, and `ok` or `red` once built.
-control_features=()
-control_state=()
 
 # binary_preflights: before the first row, `inf-bench` built once (when no
 # stub is named) and each binary row's instrument preflighted once, so a
@@ -4090,33 +4182,15 @@ token_line() {
     END { exit !found }'
 }
 
-# binary_control <label> <features> [flags…]: a fork-cost row's control, zero
-# when the node built with the features and no cfg reads LIVE under the row's
-# own command; else the row is red, named, and fail set.
+# binary_control <label> [flags…]: a fork-cost row's control, zero when the
+# plain node, read as the candidate, reads LIVE under the row's own command;
+# else the row is red, named, and fail set.
 binary_control() {
-  local label=$1 features=$2 dir j index=-1 status line
-  shift 2
-  dir=canary-plain-${features//,/-}
-  for j in ${control_features[@]+"${!control_features[@]}"}; do
-    if [ "${control_features[$j]}" = "$features" ]; then index=$j; break; fi
-  done
-  if [ "$index" -lt 0 ]; then
-    index=${#control_features[@]}
-    control_features+=("$features")
-    control_state+=(ok)
-    echo "== binary rows: building infinityd with $features, no cfg, into $TARGET_ROOT/$dir"
-    build_bounded "the control infinityd" env RUSTFLAGS= "$CARGO" build --release -p infinityd \
-      --features "$features" --target-dir "$TARGET_ROOT/$dir" || control_state[index]=red
-  fi
-  if [ "${control_state[$index]}" != ok ]; then
-    echo "== canary $label: the control infinityd build"
-    echo "   red for another reason (the control build failed; its output is above)"
-    fail=1
-    return 1
-  fi
-  echo "== canary $label: its control, the node with $features and no cfg, must read LIVE"
+  local label=$1 status line
+  shift
+  echo "== canary $label: its control, the plain node, must read LIVE"
   run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "$bench" fork-cost \
-    --base "$plain_node" --candidate "$sim_target/$dir/release/infinityd" "$@"
+    --base "$plain_node" --candidate "$plain_node" "$@"
   status=$run_status
   if [ "$run_late" -eq 1 ]; then
     hung_red plain "$run_late_s" "$run_late_whose" "$log"
@@ -4194,7 +4268,7 @@ binary_row() {
     fail=1
     return
   fi
-  if [ "$name" = fork-cost ] && ! binary_control "$label" "${3#*/}" "${flags[@]}"; then
+  if [ "$name" = fork-cost ] && ! binary_control "$label" "${flags[@]}"; then
     return
   fi
   echo "== canary $label: building infinityd with --cfg $cfg into $TARGET_ROOT/canary-$cfg"

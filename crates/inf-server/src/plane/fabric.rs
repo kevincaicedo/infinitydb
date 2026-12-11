@@ -38,7 +38,8 @@ pub(super) fn handle_fabric_op<O: PlaneObserver + 'static, F: SegmentFs + Clone 
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
         | Op::StreamResult { .. }
-        | Op::IdxLeg { .. }) => {
+        | Op::IdxLeg { .. }
+        | Op::QueryOp { .. }) => {
             handle_fabric_leaf(shared, now, from, leaf, scratch, staged, orphans)
         }
     }
@@ -66,7 +67,8 @@ fn drop_nested_batch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             | Op::AdoptConn { .. }
             | Op::StreamStep { .. }
             | Op::StreamResult { .. }
-            | Op::IdxLeg { .. } => dropped += 1,
+            | Op::IdxLeg { .. }
+            | Op::QueryOp { .. } => dropped += 1,
         }
     }
     shared.nested_batch_ops_dropped.set(shared.nested_batch_ops_dropped.get() + dropped);
@@ -236,6 +238,14 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         Op::IdxLeg { token, leg } => {
             super::idx_ddl::handle_leg(shared, from, token, leg, scratch, staged);
         }
+        // A leg of an `INF.QL` page (ADR-0141 D3, D4).
+        #[cfg(feature = "query")]
+        Op::QueryOp { token, leg } => {
+            super::query::query_leg::handle_leg(shared, from, token, leg, scratch, staged);
+        }
+        // A build without the query surface reads no leg.
+        #[cfg(not(feature = "query"))]
+        Op::QueryOp { token, .. } => staged.push((from, token, StagedReply::Refused)),
         Op::AdoptConn { token, fd } => {
             // ADR-0128: a peer's accepted socket becomes this cell's once
             // the drain ends (admission needs the loop context); the ack
@@ -585,7 +595,8 @@ pub(super) fn stage_or_handle<O: PlaneObserver + 'static, F: SegmentFs + Clone +
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
         | Op::StreamResult { .. }
-        | Op::IdxLeg { .. }) => stage_or_handle_leaf(
+        | Op::IdxLeg { .. }
+        | Op::QueryOp { .. }) => stage_or_handle_leaf(
             shared,
             now,
             from,
@@ -645,7 +656,8 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
         | Op::StreamResult { .. }
-        | Op::IdxLeg { .. }) => {
+        | Op::IdxLeg { .. }
+        | Op::QueryOp { .. }) => {
             flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }

@@ -111,6 +111,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "inf-query"
+version = "0.0.0"
+dependencies = [
+ "inf-doc",
+ "inf-foundation",
+ "inf-simd",
+ "inf-store",
+]
+
+[[package]]
 name = "inf-runtime"
 version = "0.0.0"
 dependencies = [
@@ -128,6 +138,7 @@ dependencies = [
  "inf-fabric",
  "inf-foundation",
  "inf-log",
+ "inf-query",
  "inf-runtime",
  "inf-store",
  "inf-wire",

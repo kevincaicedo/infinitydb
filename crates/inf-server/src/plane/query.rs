@@ -1,0 +1,903 @@
+//! `INF.QL` on its coordinator (ADR-0141 D4; ADR-0142 D1, A1.3; ADR-0143
+//! A2): `INF.QL '<statement>' [cursor]` compiled on the connection's cell,
+//! one leg at every cell (this cell's run in place), each leg's reply
+//! decoded and its documents checked and measured where they enter, the
+//! legs merged in the total order T under the safe bound, and one page
+//! written: `[cursor or null, [key, document, …]]`, the same bytes in RESP2
+//! and RESP3 but for the null. A `COUNT(*)` over an index range is a count
+//! page instead: legs one at a time from the cursor's cell on one quota of
+//! entries (ADR-0024 A2), its body `[count, scanned]`.
+//!
+//! The page is decided before its first byte: the merge runs to its close,
+//! refilling the leg that set the bound, and only then is the frame written,
+//! the cursor in it, each emitted document serialized from its stored bytes
+//! there, at emission. A refusal, a leg's error or a broken invariant
+//! answers one line and no page; every line is written by one match
+//! ([`QlFailure::write`]).
+//!
+//! Across a suspension the gather keeps owned state only: the compiled
+//! statement, the legs' replies held as their receivers, the merge and the
+//! legs' waiters; never a store borrow or the leg frame. What a statement
+//! holds is its receivers, at most a leg a cell and one a refill round of
+//! one chunk each (ADR-0142 A1.3), counted in its cell's gauges (L5).
+
+use core::num::{NonZeroU16, NonZeroU32};
+use std::borrow::Cow;
+
+use inf_doc::{SerializeOpts, serialize_into};
+use inf_fabric::{
+    CountEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek, decode_count_reply,
+};
+use inf_query::access::{AccessStep, Projection};
+use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
+use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
+use inf_query::merge::{ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, Step, seek_for};
+use inf_query::page::Seek;
+use inf_query::partiql::{CatalogView, QlError, compile};
+use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
+use inf_wire::{Domain, Refusal};
+
+use self::held::HeldReply;
+use self::query_leg::{ERR_LEG_INTERNAL, run_here};
+use super::ns_ddl::{SendRefused, send_query_leg};
+use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
+use super::*;
+use crate::limits::{
+    QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS,
+    QL_REFILL_ROUNDS_MAX, decimal_digits,
+};
+
+// A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
+#[path = "query_leg.rs"]
+pub(super) mod query_leg;
+
+// A leg's reply held as its receiver, admitted where it enters.
+mod held;
+
+const ERR_SYNTAX: &str = "ERR syntax error";
+const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
+const ERR_STALE: &str = "ERR stale query, re-issue the statement";
+const ERR_PAGE_INTERNAL: &str = "ERR internal: query page";
+const NOT_SERVED_POINT: &str = "ERR 'inf.ql' a $key point is not served by this build";
+const NOT_SERVED_SCAN: &str = "ERR 'inf.ql' a .SCAN statement is not served by this build";
+const NOT_SERVED_STUB: &str =
+    "ERR 'inf.ql' a document over one leg's bytes is not served by this build";
+
+/// `INF.QL`'s handler: the page, or the one line of its failure.
+pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    argv: &[&[u8]],
+) -> OwnedReply {
+    let page = match statement(shared, units, proto, argv).await {
+        Ok(page) => page,
+        Err(failure) => return failure.into_reply(shared, proto),
+    };
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    page.write(&mut RespWriter::new(reply.reply(), proto));
+    page.recycle(shared);
+    reply.finish()
+}
+
+/// Whether a statement's page ends it: the null, or the token the
+/// client sends back unchanged. Each producer maps to it in one match.
+#[derive(Debug, PartialEq, Eq)]
+enum PageCursor {
+    Done,
+    /// The encoded token: `cursor::encode` is its only constructor.
+    Resume(Token),
+}
+
+impl PageCursor {
+    /// The scatter merge's close: `W` becomes the token under `scope`.
+    fn of_merge(
+        close: PageClose,
+        scope: &CursorScope,
+        limit: Option<NonZeroU32>,
+        emitted: u32,
+    ) -> Result<PageCursor, QlFailure> {
+        let w = match close {
+            PageClose::Done => return Ok(PageCursor::Done),
+            PageClose::Resume(w) => w,
+        };
+        let limit_remaining = limit_left(limit, emitted)?;
+        let resume = CursorResume { key: &w.key, pk: &w.pk, limit_remaining, cell: None };
+        cursor::encode(scope, &resume).map(PageCursor::Resume).map_err(|_| QlFailure::Stuck)
+    }
+
+    /// The count drain's end: a leg's position on its own cell, the one
+    /// form a count cursor holds (variant 2), or the last cell's end.
+    fn of_count(
+        end: Option<(CellId, OrderKey)>,
+        scope: &CursorScope,
+    ) -> Result<PageCursor, QlFailure> {
+        let Some((cell, at)) = end else { return Ok(PageCursor::Done) };
+        let resume =
+            CursorResume { key: &at.key, pk: &at.pk, limit_remaining: None, cell: Some(cell) };
+        cursor::encode(scope, &resume).map(PageCursor::Resume).map_err(|_| QlFailure::Stuck)
+    }
+}
+
+/// The statement's `LIMIT` left once `emitted` items are sent; `None`
+/// exactly when it has none. A `LIMIT` spent or passed is no `LIMIT` left:
+/// the merge closes `Done` when it is spent, so meeting one here is the
+/// page's broken invariant, never a statement without a `LIMIT`.
+fn limit_left(limit: Option<NonZeroU32>, emitted: u32) -> Result<Option<NonZeroU32>, QlFailure> {
+    match limit {
+        Some(left) => {
+            let left = left.get().checked_sub(emitted).and_then(NonZeroU32::new);
+            left.map(Some).ok_or(QlFailure::Stuck)
+        }
+        None => Ok(None),
+    }
+}
+
+/// One page: its cursor and its body.
+struct Page {
+    cursor: PageCursor,
+    body: Body,
+}
+
+/// A page's body: the items it emits in T, each a handle of the gather's
+/// held documents, checked when the merge emitted it; or a count page's sums.
+enum Body {
+    Rows {
+        gather: Gather,
+        emitted: Vec<ItemHandle>,
+    },
+    /// `count`: the documents matched; `scanned`: the entries examined.
+    Count {
+        count: u32,
+        scanned: u32,
+    },
+}
+
+impl Page {
+    /// The one page writer: `*2`, the cursor or the null, then the body:
+    /// its pairs in T, each document serialized here from its stored
+    /// bytes, or a count page's two integers. The frame is at most
+    /// `QL_PAGE_FRAME_BYTES_MAX`, a count page at most
+    /// `QL_COUNT_PAGE_BYTES_MAX`.
+    fn write(&self, w: &mut RespWriter<'_>) {
+        let begin = w.buffered_bytes();
+        w.array_header(2);
+        let token = match &self.cursor {
+            // The plant: the last page's cursor written as `SCAN`'s `"0"`.
+            PageCursor::Done if cfg!(inf_canary_ql_page_end_zero) => {
+                w.bulk(b"0");
+                1
+            }
+            PageCursor::Done => {
+                w.null();
+                0
+            }
+            PageCursor::Resume(token) => {
+                w.bulk(token.as_bytes());
+                token.as_bytes().len()
+            }
+        };
+        match &self.body {
+            Body::Rows { gather, emitted } => {
+                w.array_header(2 * emitted.len());
+                debug_assert!(
+                    frame_len(token, emitted.len()) <= QL_PAGE_FRAME_BYTES_MAX,
+                    "a frame"
+                );
+                for &handle in emitted {
+                    gather.write_pair(handle, w);
+                }
+            }
+            Body::Count { count, scanned } => {
+                w.array_header(2);
+                // The plant: the two integers swapped.
+                let (first, second) = if cfg!(inf_canary_ql_count_swapped) {
+                    (scanned, count)
+                } else {
+                    (count, scanned)
+                };
+                w.int(i64::from(*first));
+                w.int(i64::from(*second));
+                let written = w.buffered_bytes() - begin;
+                debug_assert!(written <= QL_COUNT_PAGE_BYTES_MAX, "a count page's fixed shape");
+            }
+        }
+    }
+
+    /// The page is written: a rows page's receivers go back to the pool.
+    fn recycle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        self,
+        shared: &Shared<O, F>,
+    ) {
+        match self.body {
+            Body::Rows { gather, .. } => gather.recycle(shared),
+            Body::Count { .. } => {}
+        }
+    }
+}
+
+/// A page frame's bytes: `*2`, the cursor's bulk, the body's header.
+fn frame_len(token: usize, pairs: usize) -> usize {
+    4 + bulk_len(token as u64) as usize + (1 + decimal_digits(2 * pairs as u64) + 2)
+}
+
+/// A bulk's bytes over a payload of `payload` bytes: `$`, its length's
+/// digits, CRLF, the payload, CRLF.
+fn bulk_len(payload: u64) -> u64 {
+    1 + decimal_digits(payload) as u64 + 2 + payload + 2
+}
+
+/// A leg's error line, as its cell answered it.
+enum LegLine {
+    /// This cell's leg: the line's text.
+    Here(&'static str),
+    /// A peer's leg: its `Error` reply, whole.
+    Peer(OwnedReply),
+}
+
+/// Every way a statement answers no page, each one error line.
+enum QlFailure {
+    /// A word past the cursor.
+    Syntax,
+    /// The statement is refused: size, parse, compile, resolution.
+    Statement(QlError),
+    /// The token is not this statement's, or its binding moved.
+    Cursor(CursorRefusal),
+    /// A leg read nothing: the index cannot serve on its cell.
+    Refused(LegRefusal),
+    /// A leg's statement error, relayed.
+    Leg(LegLine),
+    /// A leg's reply that does not decode, or holds what no leg writes.
+    LegInternal,
+    /// The merge's progress invariant broke.
+    Stuck,
+    /// A send's refusal, answered whole.
+    Send(OwnedReply),
+    /// A statement form this build does not serve yet.
+    NotServed(&'static str),
+}
+
+impl QlFailure {
+    /// The one match that answers a failure: a reply another cell or the
+    /// send answered whole moves as itself, its outcome kept (ADR-0190 D1: a
+    /// whole reply is never pasted); every other failure is one error line,
+    /// written into a fresh reply as its top-level frame.
+    fn into_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        self,
+        shared: &Shared<O, F>,
+        proto: Protocol,
+    ) -> OwnedReply {
+        let text: Cow<'static, str> = match self {
+            QlFailure::Leg(LegLine::Peer(kept)) | QlFailure::Send(kept) => {
+                return kept_whole(shared, proto, kept);
+            }
+            QlFailure::Syntax => ERR_SYNTAX.into(),
+            QlFailure::Statement(error) => format!("ERR {error}").into(),
+            QlFailure::Cursor(CursorRefusal::BadCursor) => ERR_BAD_CURSOR.into(),
+            QlFailure::Cursor(CursorRefusal::StaleCursor) => ERR_STALE.into(),
+            QlFailure::Refused(LegRefusal::Unbound) => ERR_STALE.into(),
+            QlFailure::Refused(LegRefusal::CapacityBusy) => {
+                Refusal::CapacityBusy(Domain::Index).render().into()
+            }
+            QlFailure::Refused(LegRefusal::LimitReached) => {
+                Refusal::LimitReached(Domain::Index).render().into()
+            }
+            QlFailure::Leg(LegLine::Here(line)) => line.into(),
+            QlFailure::LegInternal => ERR_LEG_INTERNAL.into(),
+            QlFailure::Stuck => ERR_PAGE_INTERNAL.into(),
+            QlFailure::NotServed(line) => line.into(),
+        };
+        let mut reply = OpenReply::new(shared.take_reply_buf());
+        RespWriter::new(reply.reply(), proto).error_bytes(text.as_bytes());
+        reply.finish()
+    }
+
+    /// A first round's refusals fold to one reply: a leg's error or
+    /// a broken leg first, then a moved binding, then `LimitReached` when
+    /// any leg was, else `CapacityBusy`.
+    fn rank(&self) -> u8 {
+        match self {
+            QlFailure::Refused(LegRefusal::CapacityBusy) => 0,
+            QlFailure::Refused(LegRefusal::LimitReached) => 1,
+            QlFailure::Refused(LegRefusal::Unbound) => 2,
+            QlFailure::Syntax
+            | QlFailure::Statement(_)
+            | QlFailure::Cursor(_)
+            | QlFailure::Leg(_)
+            | QlFailure::LegInternal
+            | QlFailure::Stuck
+            | QlFailure::Send(_)
+            | QlFailure::NotServed(_) => 3,
+        }
+    }
+
+    /// A failure dropped unwritten: the reply buffer it holds goes back.
+    fn release(self, recycle: &mut impl FnMut(Vec<u8>)) {
+        match self {
+            QlFailure::Leg(LegLine::Peer(reply)) | QlFailure::Send(reply) => {
+                recycle(reply.into_bytes());
+            }
+            QlFailure::Syntax
+            | QlFailure::Statement(_)
+            | QlFailure::Cursor(_)
+            | QlFailure::Refused(_)
+            | QlFailure::Leg(LegLine::Here(_))
+            | QlFailure::LegInternal
+            | QlFailure::Stuck
+            | QlFailure::NotServed(_) => {}
+        }
+    }
+}
+
+/// A reply answered whole, moved as itself. The plant
+/// `inf_canary_ql_kept_reply_pasted` pastes it into a fresh reply instead,
+/// whose outcome stays `Success` whatever the line says.
+fn kept_whole<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    proto: Protocol,
+    kept: OwnedReply,
+) -> OwnedReply {
+    if !cfg!(inf_canary_ql_kept_reply_pasted) {
+        return kept;
+    }
+    let mut pasted = OpenReply::new(shared.take_reply_buf());
+    RespWriter::new(pasted.reply(), proto).encoded(kept.bytes());
+    shared.recycle_reply_buf(kept.into_bytes());
+    pasted.finish()
+}
+
+/// The compiler's catalog over this cell's keyspace: catalog state only
+/// (ADR-0216 D13).
+struct Catalog<'k>(&'k Keyspace);
+
+impl CatalogView for Catalog<'_> {
+    fn resolve_ns(&self, name: &[u8]) -> Option<NsId> {
+        self.0.ns_get(name).map(|spec| spec.id)
+    }
+
+    fn index_by_name(&self, ns: NsId, name: &[u8]) -> Option<&IndexSpec> {
+        self.0.idx_registry().get(ns, name)
+    }
+
+    fn indexes(&self, ns: NsId) -> impl Iterator<Item = &IndexSpec> {
+        self.0.idx_registry().iter().filter(move |spec| spec.ns == ns)
+    }
+
+    fn catalog_epoch(&self) -> u64 {
+        self.0.idx_registry().epoch()
+    }
+}
+
+/// The statement's one page.
+async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    argv: &[&[u8]],
+) -> Result<Page, QlFailure> {
+    let (text, token) = match argv {
+        [_, text] => (*text, None),
+        [_, text, token] => (*text, Some(*token)),
+        _ => return Err(QlFailure::Syntax),
+    };
+    let compiled = compile(text, &Catalog(&shared.store.borrow())).map_err(QlFailure::Statement)?;
+    let access = &compiled.access;
+    let count = match (&access.step, access.projection) {
+        (AccessStep::IndexRange { .. }, Projection::Documents) => false,
+        (AccessStep::IndexRange { .. }, Projection::Count) => true,
+        (AccessStep::PkGet { .. }, _) => return Err(QlFailure::NotServed(NOT_SERVED_POINT)),
+        (AccessStep::Scan, _) => return Err(QlFailure::NotServed(NOT_SERVED_SCAN)),
+    };
+    let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
+    let scope = CursorScope::of_statement(text, access, cells).ok_or(QlFailure::Stuck)?;
+    let resumed = match token {
+        Some(token) => {
+            Some(cursor::decode(token, &scope).map_err(|e| QlFailure::Cursor(e.refusal()))?)
+        }
+        None => None,
+    };
+    if count {
+        let program = compiled.program.as_bytes();
+        let drained = drain(shared, units, proto, program, resumed.as_ref()).await?;
+        let cursor = PageCursor::of_count(drained.end, &scope)?;
+        let body = Body::Count { count: drained.count, scanned: drained.scanned };
+        return Ok(Page { cursor, body });
+    }
+    let limit = resumed.as_ref().map_or(scope.limit, |c| c.resume().limit_remaining);
+    let w = resumed.as_ref().map(|c| c.resume()).map(|r| Derive::of(shared).order_key(r.key, r.pk));
+    let ask = Ask {
+        program: compiled.program.as_bytes(),
+        chunk: NonZeroU32::new((2 * QL_PAGE_ITEMS.get()).div_ceil(u32::from(cells.get())))
+            .ok_or(QlFailure::Stuck)?,
+        limit,
+    };
+    let rounds = QL_REFILL_ROUNDS_MAX.min(QL_RECEIVERS.saturating_sub(u32::from(cells.get())));
+    let mut gather = Gather::new(Rc::clone(&shared.node), cells, rounds);
+    let legs = gather.first_round(shared, units, proto, &ask, w.as_ref()).await?;
+    let room = PageRoom { items: QL_PAGE_ITEMS, limit_remaining: limit, bytes: QL_PAGE_BYTES_MAX };
+    let mut merge = Merge::new(legs, room, rounds);
+    let (close, emitted) = gather.merge(shared, units, proto, &ask, &mut merge).await?;
+    let cursor = PageCursor::of_merge(close, &scope, limit, merge.emitted())?;
+    Ok(Page { cursor, body: Body::Rows { gather, emitted } })
+}
+
+/// A count page's drain: its sums and where it ends, a leg's position on its
+/// own cell, or `None` at the last cell's end.
+struct Drained {
+    count: u32,
+    scanned: u32,
+    end: Option<(CellId, OrderKey)>,
+}
+
+/// A count leg's answer at the coordinator, its position placed on its cell.
+struct Counted {
+    end: CountEnd,
+    position: Option<OrderKey>,
+    matched: u32,
+    examined: u32,
+}
+
+/// A count page (ADR-0024 A2; ADR-0141 D3): legs one at a time from the
+/// cursor's cell, the first resumed `After` its position and the rest from
+/// their range's lower edge, each sent what the page has left of one
+/// `QL_SCAN_QUOTA`. A leg that ends `Budget` ends the page at its position;
+/// one that ends `Exhausted` goes on to the next cell on the quota left, or
+/// ends the page at its position with none left, or the drain at the last
+/// cell. Each leg reads its own cell's state: a refusal refuses the page.
+async fn drain<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    program: &[u8],
+    resumed: Option<&Cursor>,
+) -> Result<Drained, QlFailure> {
+    let (mut cell, mut resume) = match resumed.map(Cursor::resume) {
+        Some(r) => (r.cell.ok_or(QlFailure::Stuck)?, Some((r.key, r.pk))),
+        None => (CellId(0), None),
+    };
+    let mut left = QL_SCAN_QUOTA.get();
+    let (mut count, mut scanned) = (0u32, 0u32);
+    // Bounded: each pass moves to a later cell or returns, so at most cells.
+    loop {
+        let bound = NonZeroU32::new(left).ok_or(QlFailure::Stuck)?;
+        let resume_at = resume.take().map(|(key, pk)| LegPosition { key, pk });
+        let leg = QueryLeg::Count { program, resume: resume_at, bound };
+        let counted = count_leg(shared, units, proto, cell, leg, bound).await?;
+        count = count.checked_add(counted.matched).ok_or(QlFailure::LegInternal)?;
+        scanned = scanned.checked_add(counted.examined).ok_or(QlFailure::LegInternal)?;
+        // The reader held `examined` to the bound sent.
+        left = left.checked_sub(counted.examined).ok_or(QlFailure::LegInternal)?;
+        let last = cell.0.checked_add(1) == Some(shared.cells);
+        let at_end = match (counted.end, left, last) {
+            (CountEnd::Refused(refusal), _, _) => return Err(QlFailure::Refused(refusal)),
+            (CountEnd::Budget, _, _) | (CountEnd::Exhausted, 0, false) => {
+                // A leg that examined an entry names its position.
+                let at = counted.position.ok_or(QlFailure::LegInternal)?;
+                Some((cell, at))
+            }
+            (CountEnd::Exhausted, _, true) => None,
+            (CountEnd::Exhausted, _, false) => {
+                cell = CellId(cell.0 + 1);
+                continue;
+            }
+        };
+        return Ok(Drained { count, scanned, end: at_end });
+    }
+}
+
+/// One count leg on `cell`, run here or sent and awaited, its reply read
+/// under the bound it was sent (ADR-0024 A2.2).
+async fn count_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    cell: CellId,
+    leg: QueryLeg<'_>,
+    bound: NonZeroU32,
+) -> Result<Counted, QlFailure> {
+    let derive = Derive::of(shared);
+    if cell == shared.cell {
+        let read = |answer: Result<&[u8], &'static str>| match answer {
+            Ok(bytes) => counted(&derive, cell, bytes, bound),
+            Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
+        };
+        return run_here(shared, leg, read).unwrap_or(Err(QlFailure::LegInternal));
+    }
+    let outcome = match send_query_leg(shared, units, cell, leg).await {
+        Ok(waiter) => waiter.await,
+        Err(refused) => return Err(QlFailure::Send(refused.into_reply(shared, proto))),
+    };
+    match outcome {
+        OwnedOutcome::Reply(reply) if reply.is_error() => Err(QlFailure::Leg(LegLine::Peer(reply))),
+        OwnedOutcome::Reply(reply) => {
+            let bytes = reply.into_bytes();
+            let read = counted(&derive, cell, &bytes, bound);
+            shared.recycle_reply_buf(bytes);
+            read
+        }
+        OwnedOutcome::Ok
+        | OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)
+        | OwnedOutcome::Stream { .. } => Err(QlFailure::LegInternal),
+    }
+}
+
+/// A count leg's reply where it enters: at most its longest, decoded under
+/// its bound, its position placed in T and held to the leg's cell.
+fn counted(
+    derive: &Derive,
+    cell: CellId,
+    bytes: &[u8],
+    bound: NonZeroU32,
+) -> Result<Counted, QlFailure> {
+    if bytes.len() > QL_COUNT_LEG_REPLY_BYTES_MAX {
+        return Err(QlFailure::LegInternal);
+    }
+    let reply = decode_count_reply(bytes, bound).map_err(|_| QlFailure::LegInternal)?;
+    let position = reply.position.map(|at| derive.at(cell, at)).transpose()?;
+    Ok(Counted { end: reply.end, position, matched: reply.matched, examined: reply.examined })
+}
+
+/// What every leg of a page is asked: the program, its chunk of items and
+/// the statement's `LIMIT` left.
+struct Ask<'p> {
+    program: &'p [u8],
+    chunk: NonZeroU32,
+    limit: Option<NonZeroU32>,
+}
+
+impl Ask<'_> {
+    /// The leg from `from`'s position by its seek, or from the range's
+    /// start, its `LIMIT` the statement's left after `emitted` items
+    /// (ADR-0141 D4): a `LIMIT` spent or passed is the page's `Stuck`.
+    fn leg<'a>(
+        &'a self,
+        from: Option<(&'a OrderKey, Seek)>,
+        emitted: u32,
+    ) -> Result<QueryLeg<'a>, QlFailure> {
+        let resume =
+            from.map(|(at, seek)| QueryResume { seek: seek_of(seek), key: &at.key, pk: &at.pk });
+        let limit = limit_left(self.limit, emitted)?;
+        Ok(QueryLeg::Range { program: self.program, resume, items: self.chunk, limit })
+    }
+}
+
+fn seek_of(seek: Seek) -> QuerySeek {
+    match seek {
+        Seek::After => QuerySeek::After,
+        Seek::Within => QuerySeek::Within,
+        Seek::At => QuerySeek::At,
+    }
+}
+
+/// A position's place in T: its entry's ref and its cell are functions of
+/// the primary key, re-derived here (ADR-0141 D2).
+struct Derive {
+    hasher: inf_foundation::KeyHasher,
+    router: SlotRouter,
+}
+
+impl Derive {
+    fn of<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        shared: &Shared<O, F>,
+    ) -> Derive {
+        Derive { hasher: shared.hasher, router: shared.router }
+    }
+
+    fn order_key(&self, key: &[u8], pk: &[u8]) -> OrderKey {
+        OrderKey {
+            key: key.to_vec(),
+            entry_ref: PkRef::from_key_hash(self.hasher.hash(pk)),
+            cell: self.router.cell_of(SlotRouter::slot_of(pk)),
+            pk: pk.to_vec(),
+        }
+    }
+
+    /// A leg's position, refused when its pk's cell is not the leg's: a
+    /// leg reads its own cell's tree alone.
+    fn at(&self, cell: CellId, at: LegPosition<'_>) -> Result<OrderKey, QlFailure> {
+        let key = self.order_key(at.key, at.pk);
+        // The plant: a pk of another cell is taken as the leg's.
+        if key.cell != cell && !cfg!(inf_canary_ql_gather_foreign_pk) {
+            return Err(QlFailure::LegInternal);
+        }
+        Ok(key)
+    }
+}
+
+/// A page's gather: every leg reply it took, held whole as its receiver
+/// until the page is written, with each inline document's place in it.
+/// What it holds is counted in its cell's gauges while it lives (L5).
+struct Gather {
+    /// The legs' replies, each as it arrived: a peer's reply buffer, or the
+    /// local leg's copied once out of the leg frame. An item's handle names
+    /// its reply here and its place among that reply's documents.
+    receivers: Vec<HeldReply>,
+    /// A leg a cell and one a refill round (ADR-0142 A1.3).
+    receivers_max: usize,
+    /// The receivers' capacity, this statement's share of its cell's gauge.
+    held_bytes: u64,
+    node: Rc<NodeInfo>,
+}
+
+impl Gather {
+    fn new(node: Rc<NodeInfo>, cells: NonZeroU16, refill_rounds: u32) -> Gather {
+        let receivers_max = usize::from(cells.get()) + refill_rounds as usize;
+        let receivers = Vec::with_capacity(receivers_max);
+        Gather { receivers, receivers_max, held_bytes: 0, node }
+    }
+
+    /// The first round: a leg at every cell, the peers' sent first and this
+    /// cell's run while they travel; every leg is settled before the round
+    /// answers, and a refused round folds to one reply. A send with
+    /// every unit out settles the oldest leg in flight and sends again.
+    async fn first_round<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Rc<Shared<O, F>>,
+        units: &GateUnits,
+        proto: Protocol,
+        ask: &Ask<'_>,
+        w: Option<&OrderKey>,
+    ) -> Result<Vec<LegPage>, QlFailure> {
+        let mut answers: Vec<Option<Result<LegPage, QlFailure>>> =
+            (0..shared.cells).map(|_| None).collect();
+        let from = |cell: CellId| w.map(|w| (w, seek_for(w, cell)));
+        let mut pending = Vec::new();
+        for cell in (0..shared.cells).map(CellId).filter(|&cell| cell != shared.cell) {
+            let leg = match ask.leg(from(cell), 0) {
+                Ok(leg) => leg,
+                Err(failure) => {
+                    answers[usize::from(cell.0)] = Some(Err(failure));
+                    continue;
+                }
+            };
+            loop {
+                match send_query_leg(shared, units, cell, leg).await {
+                    Ok(waiter) => pending.push((cell, waiter)),
+                    Err(SendRefused::NoUnit) if !pending.is_empty() => {
+                        // Canary: the arm answers the refusal arm's line.
+                        if cfg!(inf_canary_ql_first_round_no_unit_refuses) {
+                            let line = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
+                            answers[usize::from(cell.0)] = Some(Err(QlFailure::Send(line)));
+                            break;
+                        }
+                        let (at, waiter) = pending.remove(0);
+                        let settled = self.settle(shared, at, waiter.await);
+                        answers[usize::from(at.0)] = Some(settled);
+                        continue;
+                    }
+                    Err(refused) => {
+                        let reply = refused.into_reply(shared, proto);
+                        answers[usize::from(cell.0)] = Some(Err(QlFailure::Send(reply)));
+                    }
+                }
+                break;
+            }
+        }
+        let here =
+            ask.leg(from(shared.cell), 0).and_then(|leg| self.here(shared, shared.cell, leg));
+        answers[usize::from(shared.cell.0)] = Some(here);
+        for (at, waiter) in pending {
+            let settled = self.settle(shared, at, waiter.await);
+            answers[usize::from(at.0)] = Some(settled);
+        }
+        fold(answers, &mut |buf| shared.recycle_reply_buf(buf))
+    }
+
+    /// The merge's steps to its close: each emitted item's place, a refill
+    /// sent to its leg by the step's own seek and answered before the next.
+    async fn merge<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Rc<Shared<O, F>>,
+        units: &GateUnits,
+        proto: Protocol,
+        ask: &Ask<'_>,
+        merge: &mut Merge,
+    ) -> Result<(PageClose, Vec<ItemHandle>), QlFailure> {
+        let mut emitted = Vec::new();
+        loop {
+            match merge.step() {
+                Step::Emit(handle) => emitted.push(self.held(handle)?),
+                Step::FetchStub(_) => return Err(QlFailure::NotServed(NOT_SERVED_STUB)),
+                Step::Refill { cell, from, seek } => {
+                    let leg = ask.leg(Some((&from, seek)), merge.emitted())?;
+                    let page = self.one_leg(shared, units, proto, cell, leg).await?;
+                    merge.refilled(page);
+                }
+                Step::Close(close) => return Ok((close, emitted)),
+                Step::Stuck => return Err(QlFailure::Stuck),
+            }
+        }
+    }
+
+    /// The item the merge emitted, by the handle its receiver set: a handle
+    /// this gather never set is the page's broken invariant.
+    fn held(&self, handle: ItemHandle) -> Result<ItemHandle, QlFailure> {
+        let reply = usize::try_from(handle.reply()).ok().and_then(|at| self.receivers.get(at));
+        match reply {
+            Some(reply) if reply.holds(handle.item()) => Ok(handle),
+            Some(_) | None => Err(QlFailure::Stuck),
+        }
+    }
+
+    /// One leg alone, a refill: run here or sent and awaited.
+    async fn one_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Rc<Shared<O, F>>,
+        units: &GateUnits,
+        proto: Protocol,
+        cell: CellId,
+        leg: QueryLeg<'_>,
+    ) -> Result<LegPage, QlFailure> {
+        if cell == shared.cell {
+            return self.here(shared, cell, leg);
+        }
+        match send_query_leg(shared, units, cell, leg).await {
+            Ok(waiter) => self.settle(shared, cell, waiter.await),
+            Err(refused) => Err(QlFailure::Send(refused.into_reply(shared, proto))),
+        }
+    }
+
+    /// This cell's leg, run in place: its reply is copied once out of the
+    /// frame, which the next leg reuses, and held as its receiver.
+    fn here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        cell: CellId,
+        leg: QueryLeg<'_>,
+    ) -> Result<LegPage, QlFailure> {
+        let derive = Derive::of(shared);
+        let read = |answer: Result<&[u8], &'static str>| match answer {
+            Ok(bytes) => {
+                let mut receiver = shared.take_reply_buf();
+                receiver.extend_from_slice(bytes);
+                self.ingest(&derive, cell, receiver, &mut |buf| shared.recycle_reply_buf(buf))
+            }
+            Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
+        };
+        run_here(shared, leg, read).unwrap_or(Err(QlFailure::LegInternal))
+    }
+
+    /// A peer leg's outcome, read by its type (ADR-0190 D3): `Success`
+    /// bytes are its page, held as their receiver; `Error` its statement's
+    /// line; any other outcome is no leg reply.
+    fn settle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        cell: CellId,
+        outcome: OwnedOutcome,
+    ) -> Result<LegPage, QlFailure> {
+        match outcome {
+            OwnedOutcome::Reply(reply) if reply.is_error() => {
+                Err(QlFailure::Leg(LegLine::Peer(reply)))
+            }
+            OwnedOutcome::Reply(reply) => {
+                let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+                self.ingest(&Derive::of(shared), cell, reply.into_bytes(), recycle)
+            }
+            OwnedOutcome::Ok
+            | OwnedOutcome::Int(_)
+            | OwnedOutcome::Nil
+            | OwnedOutcome::Bool(_)
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => Err(QlFailure::LegInternal),
+        }
+    }
+
+    /// A leg's reply where it enters, admitted whole by
+    /// [`HeldReply::admit`] and held as its receiver; a refused reply holds
+    /// nothing, and its buffer goes to `recycle`.
+    fn ingest(
+        &mut self,
+        derive: &Derive,
+        cell: CellId,
+        bytes: Vec<u8>,
+        recycle: &mut impl FnMut(Vec<u8>),
+    ) -> Result<LegPage, QlFailure> {
+        let reply = u32::try_from(self.receivers.len()).map_err(|_| QlFailure::Stuck)?;
+        match HeldReply::admit(bytes, derive, cell, reply) {
+            Ok((held, page)) => {
+                self.hold(held, page.retained_bytes());
+                Ok(page)
+            }
+            Err((failure, bytes)) => {
+                recycle(bytes);
+                Err(failure)
+            }
+        }
+    }
+
+    /// Holds a leg's reply as its receiver until the page is written, its
+    /// capacity and `positions`, the bytes the merge keeps of its page's
+    /// positions (each at most the bytes it was copied from), added to the
+    /// cell's held bytes and, past them, its high-water. A refill's replaced
+    /// page is freed before its statement ends, so the sum is the most the
+    /// statement holds.
+    fn hold(&mut self, mut reply: HeldReply, positions: u64) {
+        debug_assert!(self.receivers.len() < self.receivers_max, "a leg a cell, one a round");
+        // The plant: a receiver keeps twice its reply's capacity, as a
+        // buffer grown by doubling would, past the check `admit` made.
+        if cfg!(inf_canary_ql_gather_held_doubled) {
+            reply.grow_doubled();
+        }
+        let capacity = reply.capacity() + positions;
+        self.held_bytes += capacity;
+        let node = &self.node;
+        node.query_gather_held_bytes.set(node.query_gather_held_bytes.get() + capacity);
+        if self.held_bytes > node.query_gather_held_bytes_max.get() {
+            node.query_gather_held_bytes_max.set(self.held_bytes);
+        }
+        self.receivers.push(reply);
+    }
+
+    /// One emitted item's pair, written at emission: its key's bulk, then
+    /// its document's text serialized from the stored bytes checked where
+    /// they entered, the bulk `JSON.GET <key>` answers.
+    fn write_pair(&self, handle: ItemHandle, w: &mut RespWriter<'_>) {
+        let pair = self.receivers[handle.reply() as usize].pair(handle.item());
+        let begin = w.buffered_bytes();
+        w.bulk(pair.pk);
+        w.bulk_patched(|out| serialize_into(&pair.doc, &SerializeOpts::default(), out));
+        let written = (w.buffered_bytes() - begin) as u64;
+        debug_assert_eq!(written, pair.encoded_len, "`B` charged the pair the page wrote");
+    }
+
+    /// The page is written: its receivers go back to the reply pool.
+    fn recycle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        mut self,
+        shared: &Shared<O, F>,
+    ) {
+        for receiver in self.receivers.drain(..) {
+            shared.recycle_reply_buf(receiver.into_bytes());
+        }
+    }
+}
+
+impl Drop for Gather {
+    /// The statement ends: what it held leaves its cell's gauge.
+    fn drop(&mut self) {
+        let node = &self.node;
+        let held = node.query_gather_held_bytes.get();
+        debug_assert!(held >= self.held_bytes, "the cell's sum holds each statement's");
+        node.query_gather_held_bytes.set(held.saturating_sub(self.held_bytes));
+    }
+}
+
+/// A first round's answers in cell order: every leg's page, or the
+/// round's one failure by [`QlFailure::rank`], the first in cell order of
+/// the highest rank. Each failure not kept gives its reply buffer back.
+fn fold(
+    answers: Vec<Option<Result<LegPage, QlFailure>>>,
+    recycle: &mut impl FnMut(Vec<u8>),
+) -> Result<Vec<LegPage>, QlFailure> {
+    let mut legs = Vec::with_capacity(answers.len());
+    let mut failure: Option<QlFailure> = None;
+    for answer in answers {
+        match answer.ok_or(QlFailure::Stuck).and_then(|answer| answer) {
+            Ok(page) => legs.push(page),
+            Err(found) => {
+                // The plant: the first failure in cell order is kept,
+                // whatever its rank.
+                let outranks = if cfg!(inf_canary_ql_round_rank_first) {
+                    failure.is_none()
+                } else {
+                    failure.as_ref().is_none_or(|kept| found.rank() > kept.rank())
+                };
+                let displaced = if outranks { failure.replace(found) } else { Some(found) };
+                if let Some(displaced) = displaced {
+                    displaced.release(recycle);
+                }
+            }
+        }
+    }
+    match failure {
+        Some(failure) => Err(failure),
+        None => Ok(legs),
+    }
+}
+
+#[cfg(test)]
+#[path = "query_tests.rs"]
+mod query_tests;

@@ -30,6 +30,9 @@ pub(crate) struct BFrame {
 #[derive(Debug)]
 pub struct TapeBuilder {
     out: Vec<u8>,
+    /// Where the tape's header starts in `out`: 0, or the caller's bytes
+    /// before it when the tape is appended to a frame.
+    base: usize,
     stack: Vec<BFrame>,
     root_done: bool,
     /// Body byte cap. Enforced incrementally *before* copying payloads —
@@ -56,7 +59,7 @@ impl TapeBuilder {
         let max_body = max_body.min(DOC_BYTES_MAX);
         let mut out = Vec::with_capacity(64);
         out.resize(header::HEADER_LEN, 0);
-        TapeBuilder { out, stack: Vec::new(), root_done: false, max_body }
+        TapeBuilder { out, base: 0, stack: Vec::new(), root_done: false, max_body }
     }
 
     /// Rehydrate a builder from caller-owned buffers. Arena checkpoint
@@ -71,7 +74,28 @@ impl TapeBuilder {
         out.clear();
         out.resize(header::HEADER_LEN, 0);
         stack.clear();
-        TapeBuilder { out, stack, root_done: false, max_body }
+        TapeBuilder { out, base: 0, stack, root_done: false, max_body }
+    }
+
+    /// A builder whose tape follows the bytes `out` already holds: its
+    /// header and body are appended, the caller's bytes untouched, and the
+    /// finished tape is `out[base..]`. An inline leg reply's body is frozen
+    /// this way, once, into its frame.
+    pub(crate) fn appending(
+        mut out: Vec<u8>,
+        mut stack: Vec<BFrame>,
+        max_body: usize,
+    ) -> TapeBuilder {
+        let max_body = max_body.min(DOC_BYTES_MAX);
+        let base = out.len();
+        out.resize(base + header::HEADER_LEN, 0);
+        stack.clear();
+        TapeBuilder { out, base, stack, root_done: false, max_body }
+    }
+
+    /// Body bytes written so far, past the header.
+    fn body_len(&self) -> usize {
+        self.out.len() - self.base - header::HEADER_LEN
     }
 
     /// Claim a value slot: object parity bookkeeping + single-root rule.
@@ -93,7 +117,7 @@ impl TapeBuilder {
     /// Reject before copy: `extra` more body bytes must fit the cap.
     #[inline]
     fn ensure_fits(&self, extra: usize) -> Result<(), DocError> {
-        let body = self.out.len() - header::HEADER_LEN;
+        let body = self.body_len();
         if body + extra > self.max_body {
             return Err(DocError::TooLarge { bytes: body + extra });
         }
@@ -204,8 +228,8 @@ impl TapeBuilder {
     pub fn finish(mut self) -> Result<Vec<u8>, DocError> {
         assert!(self.stack.is_empty(), "builder misuse: finish() with open containers");
         assert!(self.root_done, "builder misuse: finish() without a root value");
-        let body_len = (self.out.len() - header::HEADER_LEN) as u32;
-        header::patch(&mut self.out, 0, body_len);
+        let body_len = self.body_len() as u32;
+        header::patch(&mut self.out[self.base..], 0, body_len);
         Ok(self.out)
     }
 
@@ -213,8 +237,8 @@ impl TapeBuilder {
     pub(crate) fn finish_recycled(mut self) -> (Vec<u8>, Vec<BFrame>) {
         assert!(self.stack.is_empty(), "builder misuse: finish() with open containers");
         assert!(self.root_done, "builder misuse: finish() without a root value");
-        let body_len = (self.out.len() - header::HEADER_LEN) as u32;
-        header::patch(&mut self.out, 0, body_len);
+        let body_len = self.body_len() as u32;
+        header::patch(&mut self.out[self.base..], 0, body_len);
         (self.out, self.stack)
     }
 
@@ -229,7 +253,7 @@ impl TapeBuilder {
     pub fn finish_fragment(mut self) -> Result<Vec<u8>, DocError> {
         assert!(self.stack.is_empty(), "builder misuse: finish_fragment() with open containers");
         assert!(self.root_done, "builder misuse: finish_fragment() without a root value");
-        self.out.drain(..header::HEADER_LEN);
+        self.out.drain(self.base..self.base + header::HEADER_LEN);
         Ok(self.out)
     }
 }

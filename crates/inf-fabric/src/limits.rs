@@ -40,6 +40,18 @@ pub const DEFAULT_RING_CAPACITY: usize = 1024;
 /// reply streams in chunks; no reply is refused for its size here.
 pub const REPLY_CHUNK_BYTES_MAX: usize = 65_536;
 
+/// Records one index entry denotes at most, an alias group's view (the
+/// store's `IDX_ALIAS_GROUP_MAX`, const-asserted equal where both are
+/// seen): a count leg's reply matching more than this many a examined
+/// entry is refused by its reader, since no leg counts them.
+pub const COUNT_ENTRY_MEMBERS_MAX: u32 = 8;
+
+/// Bytes of a query leg's page head the step writer's gap may hold: a head
+/// is inside its reply, and a reply travels inline at most one chunk. Owner:
+/// the page writer, whose `begin` asserts its gap under it, so the gap's end
+/// cannot saturate. Crossing: none; a caller's head bound is under it.
+pub const PAGE_HEAD_BYTES_MAX: usize = REPLY_CHUNK_BYTES_MAX;
+
 /// Bytes a `StreamResult` frame's payload adds before its chunk's bytes
 /// (ADR-0212 D3, D4): the progress token (8), the stream (16), the sequence
 /// (8), the result (1), `last` (1) and the length (4). Owner: the codec,

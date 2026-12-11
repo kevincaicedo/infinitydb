@@ -15,7 +15,7 @@ use proptest::prelude::*;
 
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::model::{self, Value};
-use inf_doc::{ArenaDoc, TapeDoc};
+use inf_doc::{ArenaDoc, FreezeScratch, TapeDoc};
 
 /// Generated documents: bounded depth/width, all scalar kinds, unicode +
 /// NUL-bearing strings, f64 filtered finite (NaN/Inf unrepresentable —
@@ -61,6 +61,14 @@ proptest! {
         // durable bytes exactly (D8 — the M4 demotion contract).
         let frozen = adoc.freeze(&arena).expect("freezes");
         prop_assert_eq!(&frozen[..], &bytes[..]);
+        // Frozen behind a frame's earlier bytes, the same tape follows them
+        // and the earlier bytes stay.
+        let mut frame = b"head".to_vec();
+        let mut scratch = FreezeScratch::default();
+        adoc.freeze_append(&arena, &mut frame, &mut scratch, inf_doc::limits::DOC_BYTES_MAX)
+            .expect("freezes appended");
+        prop_assert_eq!(&frame[..4], b"head");
+        prop_assert_eq!(&frame[4..], &bytes[..]);
         // Zero slack at morph; accounting matches the arena's own books.
         let report = adoc.report();
         prop_assert_eq!(report.slack_bytes, 0);

@@ -1,0 +1,611 @@
+//! The coordinator's gather where a leg's reply enters, and the one page
+//! writer: a position whose pk lives on another cell, or a document that
+//! is no canonical tape, is the leg's internal error, never an item; an
+//! item is measured where it enters and serialized at emission; a page is
+//! `*2`, the cursor or the null, and its pairs; a first round's refusals
+//! fold by rank, and one by a task of one gate unit settles its oldest leg
+//! and sends again; a `LIMIT` spent is the page's `Stuck`, never no `LIMIT`.
+
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use inf_doc::{CanonicalDoc, JsonParser};
+use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
+use inf_fabric::{ItemBody, LegEnd, PageItem, PageReply, encode_page_reply};
+use inf_foundation::time::Clock;
+use inf_query::cursor::CursorKind;
+use inf_query::merge::Shipped;
+use inf_query::page::PageEnd;
+use inf_query::partiql::compile;
+use inf_store::{
+    IndexBinding, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexState, JsonSetOptions,
+    NsMode, NsSpec, index_key_encode,
+};
+use inf_wire::ReplyOutcome;
+
+use super::*;
+use crate::plane::wire_rig::Rig;
+
+fn derive(cells: u16) -> Derive {
+    Derive {
+        hasher: inf_foundation::KeyHasher::default(),
+        router: SlotRouter::new_contiguous(cells),
+    }
+}
+
+fn node() -> Rc<NodeInfo> {
+    Rc::new(NodeInfo::try_default().expect("a node's caches").0)
+}
+
+fn gather(node: &Rc<NodeInfo>, cells: u16) -> Gather {
+    Gather::new(Rc::clone(node), NonZeroU16::new(cells).expect("cells"), 2)
+}
+
+/// A primary key `derive` places on `cell`.
+fn pk_on(derive: &Derive, cell: CellId) -> Vec<u8> {
+    (0u32..)
+        .map(|i| format!("doc:{i}").into_bytes())
+        .find(|pk| derive.router.cell_of(SlotRouter::slot_of(pk)) == cell)
+        .expect("a key on every cell")
+}
+
+/// A leg's reply holding one inline item at `pk`, its frontier there.
+fn one_item(pk: &[u8], stored: &[u8]) -> Vec<u8> {
+    items_at(&[(b"k", pk, stored)])
+}
+
+/// A leg's reply holding an inline item at each `(key, pk, stored)`, in the
+/// order given, its frontier at the last.
+fn items_at(items: &[(&[u8], &[u8], &[u8])]) -> Vec<u8> {
+    let at = |i: usize| LegPosition { key: items[i].0, pk: items[i].1 };
+    let frontier = items.len().checked_sub(1).map(at);
+    let items =
+        (0..items.len()).map(|i| PageItem { at: at(i), body: ItemBody::Inline(items[i].2) });
+    let items = items.collect();
+    let mut out = Vec::new();
+    encode_page_reply(&PageReply { end: LegEnd::Budget, frontier, items }, &mut out);
+    out
+}
+
+/// A refused reply's buffer is dropped: these tests hold no pool.
+fn drop_buf(_: Vec<u8>) {}
+
+fn tape(json: &str) -> Vec<u8> {
+    JsonParser::new().parse(json.as_bytes()).expect("json")
+}
+
+fn render(page: &Page, proto: Protocol) -> Vec<u8> {
+    let mut reply = OpenReply::new(Vec::new());
+    page.write(&mut RespWriter::new(reply.reply(), proto));
+    reply.finish().into_bytes()
+}
+
+/// An item enters measured, its reply held whole, and leaves as its pair
+/// serialized at the page's write: `B` charges the pair the page writes,
+/// and the cell's gauges count the receiver while the statement lives.
+#[test]
+fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
+    let derive = derive(2);
+    let pk = pk_on(&derive, CellId(1));
+    let node = node();
+    let mut gather = gather(&node, 2);
+    let reply = one_item(&pk, &tape(r#"{"a":[1,"x",null]}"#));
+    let capacity = reply.capacity() as u64;
+    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    assert_eq!(page.items().len(), 1);
+    // The item's and the frontier's key and pk, which the merge keeps.
+    let positions = 2 * (1 + pk.len() as u64);
+    assert_eq!(page.retained_bytes(), positions);
+    let capacity = capacity + positions;
+    let mut want = format!("${}\r\n", pk.len()).into_bytes();
+    want.extend_from_slice(&pk);
+    want.extend_from_slice(b"\r\n$18\r\n{\"a\":[1,\"x\",null]}\r\n");
+    let encoded_len = want.len() as u64;
+    let handle = ItemHandle::new(0, 0);
+    assert_eq!(page.items()[0].shipped, Shipped::Inline { encoded_len, handle }, "B: the pair");
+    assert_eq!(node.query_gather_held_bytes.get(), capacity, "held now, by capacity");
+    assert_eq!(node.query_gather_held_bytes_max.get(), capacity, "the high-water");
+    let at = gather.held(handle).ok().expect("the handle the receiver set");
+    let page = Page { cursor: PageCursor::Done, body: Body::Rows { gather, emitted: vec![at] } };
+    let mut whole = b"*2\r\n$-1\r\n*2\r\n".to_vec();
+    whole.extend_from_slice(&want);
+    assert_eq!(render(&page, Protocol::Resp2), whole);
+    drop(page);
+    assert_eq!(node.query_gather_held_bytes.get(), 0, "a statement's bytes leave with it");
+    assert_eq!(node.query_gather_held_bytes_max.get(), capacity, "the high-water stays");
+}
+
+/// The plant `inf_canary_ql_gather_foreign_pk` takes a pk of another cell as
+/// the leg's: this goes red.
+#[test]
+fn a_pk_of_another_cell_is_the_legs_internal_error() {
+    let derive = derive(2);
+    let foreign = pk_on(&derive, CellId(0));
+    let node = node();
+    let mut gather = gather(&node, 2);
+    let reply = one_item(&foreign, &tape("{}"));
+    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)), "a foreign pk was taken");
+    assert!(gather.receivers.is_empty(), "a refused reply is no receiver, so no item");
+    assert_eq!(node.query_gather_held_bytes.get(), 0);
+}
+
+#[test]
+fn a_document_that_is_no_canonical_tape_is_the_legs_internal_error() {
+    let derive = derive(2);
+    let pk = pk_on(&derive, CellId(1));
+    let node = node();
+    let mut gather = gather(&node, 2);
+    let reply = one_item(&pk, b"\xff\xff\xff\xff");
+    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)));
+    let truncated = one_item(&pk, &tape("{}"))[..4].to_vec();
+    let ingested = gather.ingest(&derive, CellId(1), truncated, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)));
+    let mut long = one_item(&pk, &tape("{}"));
+    long.resize(REPLY_CHUNK_BYTES_MAX + 1, 0);
+    let ingested = gather.ingest(&derive, CellId(1), long, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)), "past one chunk is no leg's reply");
+    assert!(gather.receivers.is_empty());
+}
+
+/// A reply whose second inline document is no canonical tape is refused
+/// whole: the first, admitted a moment before, is held nowhere, no receiver
+/// stands and the cell's gauge has not moved, so no emitted handle can name
+/// a document of a reply the gather refused.
+#[test]
+fn a_reply_refused_after_an_admitted_item_holds_nothing_of_it() {
+    let derive = derive(2);
+    let on_one = |pk: &Vec<u8>| derive.router.cell_of(SlotRouter::slot_of(pk)) == CellId(1);
+    let mut pks = (0u32..).map(|i| format!("doc:{i}").into_bytes()).filter(on_one);
+    let (first, second) = (pks.next().expect("a key"), pks.next().expect("a second key"));
+    let node = node();
+    let mut gather = gather(&node, 2);
+    let good = tape("{}");
+    let reply = items_at(&[(b"a", &first, &good), (b"b", &second, b"\xff\xff")]);
+    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)), "the second item is no tape");
+    assert!(gather.receivers.is_empty(), "no receiver, so no item of it");
+    assert_eq!(node.query_gather_held_bytes.get(), 0, "the gauge is unchanged");
+    assert!(matches!(gather.held(ItemHandle::new(0, 0)), Err(QlFailure::Stuck)), "no handle");
+}
+
+/// A leg's page out of T, or with an item past its frontier, is no leg's:
+/// the gather refuses it where it enters, as it refuses a reply that does
+/// not decode, and holds nothing of it.
+#[test]
+fn a_reply_out_of_t_is_the_legs_internal_error() {
+    let derive = derive(1);
+    let node = node();
+    let mut gather = gather(&node, 1);
+    let doc = tape("{}");
+    let reversed = items_at(&[(b"b", b"x", &doc), (b"a", b"y", &doc)]);
+    let ingested = gather.ingest(&derive, CellId(0), reversed, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)), "items out of T");
+    let at = |key, pk| LegPosition { key, pk };
+    let items = vec![PageItem { at: at(b"b", b"x"), body: ItemBody::Inline(&doc) }];
+    let past = PageReply { end: LegEnd::Budget, frontier: Some(at(b"a", b"x")), items };
+    let mut bytes = Vec::new();
+    encode_page_reply(&past, &mut bytes);
+    let ingested = gather.ingest(&derive, CellId(0), bytes, &mut drop_buf);
+    assert!(matches!(ingested, Err(QlFailure::LegInternal)), "an item past its frontier");
+    assert!(gather.receivers.is_empty());
+    assert_eq!(node.query_gather_held_bytes.get(), 0);
+}
+
+/// A receiver is billed by capacity and held within one chunk: a valid
+/// reply in a buffer of two chunks' capacity gives its spare bytes back
+/// where it enters, and the cell's gauge reads the capacity held.
+#[test]
+fn a_reply_in_a_buffer_past_one_chunk_is_held_within_one() {
+    let derive = derive(2);
+    let pk = pk_on(&derive, CellId(1));
+    let node = node();
+    let mut gather = gather(&node, 2);
+    let mut reply = Vec::with_capacity(2 * REPLY_CHUNK_BYTES_MAX);
+    reply.extend_from_slice(&one_item(&pk, &tape("{}")));
+    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    let held = gather.receivers[0].capacity();
+    assert!(held <= REPLY_CHUNK_BYTES_MAX as u64, "held at {held} B, past one chunk");
+    let gauge = held + page.retained_bytes();
+    assert_eq!(node.query_gather_held_bytes.get(), gauge, "the capacity held and the positions");
+}
+
+#[test]
+fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
+    let derive = derive(1);
+    let pk = b"a".to_vec();
+    let node = node();
+    let mut done = gather(&node, 1);
+    let reply = one_item(&pk, &tape("{}"));
+    done.ingest(&derive, CellId(0), reply, &mut drop_buf).ok().expect("a leg's page");
+    let emitted = vec![ItemHandle::new(0, 0)];
+    let done = Page { cursor: PageCursor::Done, body: Body::Rows { gather: done, emitted } };
+    let body = "*2\r\n$1\r\na\r\n$2\r\n{}\r\n";
+    assert_eq!(render(&done, Protocol::Resp2), format!("*2\r\n$-1\r\n{body}").into_bytes());
+    assert_eq!(render(&done, Protocol::Resp3), format!("*2\r\n_\r\n{body}").into_bytes());
+    let scope = CursorScope {
+        statement_fp: 1,
+        kind: CursorKind::IndexMerge,
+        key_type: IndexKeyType::Utf8,
+        ns: NsId(7),
+        index: IndexId(3),
+        generation: 5,
+        cells: NonZeroU16::new(1).expect("cells"),
+        limit: None,
+    };
+    let resume = CursorResume { key: b"k", pk: b"a", limit_remaining: None, cell: None };
+    let token = cursor::encode(&scope, &resume).expect("a token");
+    let text = token.as_str().to_owned();
+    let resume = Page {
+        cursor: PageCursor::Resume(token),
+        body: Body::Rows { gather: gather(&node, 1), emitted: vec![] },
+    };
+    let want = format!("*2\r\n${}\r\n{text}\r\n*0\r\n", text.len());
+    assert_eq!(render(&resume, Protocol::Resp3), want.into_bytes());
+    let longest = inf_query::limits::QL_CURSOR_TEXT_MAX;
+    let pairs_max = inf_query::limits::QL_PAGE_ITEMS_MAX as usize;
+    assert_eq!(frame_len(longest, pairs_max), QL_PAGE_FRAME_BYTES_MAX, "the frame's bound");
+}
+
+/// `LIMIT` left is the statement's less what the page emitted: spent or
+/// passed it is the page's `Stuck`, never a leg sent with no `LIMIT`.
+#[test]
+fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
+    let ask = |limit| Ask { program: b"p", chunk: QL_PAGE_ITEMS, limit: NonZeroU32::new(limit) };
+    let limit_of = |leg: QueryLeg<'_>| match leg {
+        QueryLeg::Range { limit, .. } => limit,
+        QueryLeg::Count { .. } => panic!("a page's leg is a range leg"),
+    };
+    let three = ask(3);
+    assert_eq!(three.leg(None, 2).map(limit_of).ok(), Some(NonZeroU32::new(1)));
+    assert!(matches!(three.leg(None, 3), Err(QlFailure::Stuck)), "spent");
+    assert!(matches!(three.leg(None, 4), Err(QlFailure::Stuck)), "passed");
+    assert!(matches!(three.leg(None, u32::MAX), Err(QlFailure::Stuck)), "underflow");
+    let none = ask(0);
+    assert_eq!(none.leg(None, u32::MAX).map(limit_of).ok(), Some(None), "no LIMIT stays none");
+}
+
+/// One failure of each rank, 0 to 3.
+fn of_rank(rank: u8) -> QlFailure {
+    match rank {
+        0 => QlFailure::Refused(LegRefusal::CapacityBusy),
+        1 => QlFailure::Refused(LegRefusal::LimitReached),
+        2 => QlFailure::Refused(LegRefusal::Unbound),
+        _ => QlFailure::LegInternal,
+    }
+}
+
+fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
+    let page = LegPage::new(CellId(cell), PageEnd::Exhausted, vec![], None).expect("a leg");
+    Some(Ok(page))
+}
+
+/// A refused round answers its highest rank, the first in cell order of
+/// it, over every ordered pair of ranks, a page between them (a
+/// `LimitReached` beside a `CapacityBusy` never answers `TRYAGAIN`). The
+/// plant `inf_canary_ql_round_rank_first` keeps the first failure: red.
+#[test]
+fn a_refused_round_answers_its_highest_rank_first_in_cell_order() {
+    for first in 0..=3u8 {
+        for second in 0..=3u8 {
+            let answers = vec![Some(Err(of_rank(first))), exhausted(1), Some(Err(of_rank(second)))];
+            let kept = fold(answers, &mut |_| {}).expect_err("a refused round");
+            assert_eq!(kept.rank(), first.max(second), "ranks {first}, {second}");
+        }
+    }
+    let tie = vec![Some(Err(QlFailure::LegInternal)), Some(Err(QlFailure::Stuck))];
+    let kept = fold(tie, &mut |_| {}).expect_err("a refused round");
+    assert!(matches!(kept, QlFailure::LegInternal), "the first in cell order of a rank");
+    assert_eq!(fold(vec![exhausted(0), exhausted(1)], &mut |_| {}).map(|l| l.len()).ok(), Some(2));
+}
+
+/// Every failure `fold` does not keep gives its reply buffer back: a peer's
+/// relayed error and a send's refusal alike, displaced or never kept.
+#[test]
+fn a_failure_the_fold_drops_gives_its_buffer_back() {
+    let peer = |line: &[u8]| {
+        let reply = OwnedReply::received(line.to_vec(), ReplyOutcome::Error).expect("bytes");
+        QlFailure::Leg(LegLine::Peer(reply))
+    };
+    let send = |line: &[u8]| {
+        QlFailure::Send(OwnedReply::received(line.to_vec(), ReplyOutcome::Error).expect("bytes"))
+    };
+    let answers = vec![
+        Some(Err(of_rank(0))),
+        Some(Err(peer(b"-ERR one\r\n"))),
+        Some(Err(send(b"-ERR two\r\n"))),
+        Some(Err(peer(b"-ERR three\r\n"))),
+    ];
+    let mut recycled = Vec::new();
+    let kept = fold(answers, &mut |buf| recycled.push(buf)).expect_err("a refused round");
+    assert!(matches!(&kept, QlFailure::Leg(LegLine::Peer(r)) if r.bytes() == b"-ERR one\r\n"));
+    assert_eq!(recycled, vec![b"-ERR two\r\n".to_vec(), b"-ERR three\r\n".to_vec()]);
+    let mut recycled = Vec::new();
+    let answers = vec![Some(Err(send(b"-ERR low\r\n"))), Some(Err(QlFailure::LegInternal))];
+    let kept = fold(answers, &mut |buf| recycled.push(buf)).expect_err("a refused round");
+    assert!(matches!(kept, QlFailure::Send(_)), "the first of rank 3 is kept");
+    assert!(recycled.is_empty(), "a kept failure's buffer is the reply's");
+}
+
+/// A count page is the cursor or the null, then `[count, scanned]`, the same
+/// bytes in both protocols but for the null. The plant
+/// `inf_canary_ql_count_swapped` writes `scanned` first: this goes red.
+#[test]
+fn a_count_page_is_the_cursor_then_its_count_then_what_it_scanned() {
+    let done = Page { cursor: PageCursor::Done, body: Body::Count { count: 3, scanned: 2 } };
+    assert_eq!(render(&done, Protocol::Resp2), b"*2\r\n$-1\r\n*2\r\n:3\r\n:2\r\n".to_vec());
+    assert_eq!(render(&done, Protocol::Resp3), b"*2\r\n_\r\n*2\r\n:3\r\n:2\r\n".to_vec());
+    let longest =
+        Page { cursor: PageCursor::Done, body: Body::Count { count: u32::MAX, scanned: u32::MAX } };
+    // The null's 5 bytes give way to the longest cursor's bulk, 1,777 B.
+    let null_page = render(&longest, Protocol::Resp2).len();
+    assert_eq!(null_page - 5 + 1_777, QL_COUNT_PAGE_BYTES_MAX, "the fixed shape's bound");
+}
+
+/// A count page at its longest: a position of an `ORDERED_KEY_MAX` key and a
+/// `MAX_KEY_LEN` pk on its cell is a token of `QL_CURSOR_TEXT_MAX`
+/// characters, and the page `QL_COUNT_PAGE_BYTES_MAX` bytes.
+#[test]
+fn a_count_page_at_its_longest_cursor_is_its_bound() {
+    let scope = CursorScope {
+        statement_fp: 1,
+        kind: CursorKind::IndexCount,
+        key_type: IndexKeyType::Utf8,
+        ns: NsId(7),
+        index: IndexId(3),
+        generation: 5,
+        cells: NonZeroU16::new(2).expect("cells"),
+        limit: None,
+    };
+    let (key, pk) = (vec![b'k'; inf_store::ORDERED_KEY_MAX], vec![b'p'; inf_store::MAX_KEY_LEN]);
+    let at = OrderKey { key, entry_ref: inf_store::PkRef::from_key_hash(1), cell: CellId(1), pk };
+    let cursor = PageCursor::of_count(Some((CellId(1), at)), &scope).ok().expect("a token");
+    let PageCursor::Resume(token) = &cursor else { panic!("a count page with a cursor") };
+    assert_eq!(token.as_bytes().len(), inf_query::limits::QL_CURSOR_TEXT_MAX, "`$1768`");
+    let page = Page { cursor, body: Body::Count { count: u32::MAX, scanned: u32::MAX } };
+    assert_eq!(render(&page, Protocol::Resp2).len(), QL_COUNT_PAGE_BYTES_MAX);
+}
+
+const DOCS: NsId = NsId(21);
+const BY_V: IndexId = IndexId(1);
+
+/// A three-cell rig whose `docs` namespace holds `{"v":v}` under two keys a
+/// cell, and a `$.v` index `Ready` and converged over them on every cell.
+fn three_cells() -> Rig {
+    let spec = NsSpec {
+        id: DOCS,
+        name: b"docs".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+    };
+    let rig = Rig::with_namespaces(3, &[spec]);
+    let now = rig.clock.now();
+    let path = inf_doc::path::compile(b"$.v").expect("path").as_bytes().to_vec();
+    for cell in 0..3u16 {
+        let docs: Vec<(Vec<u8>, i64)> = rig
+            .keys_on(cell, "doc", 2)
+            .into_iter()
+            .zip(0..)
+            .map(|(k, i)| (k, 2 * i64::from(cell) + i))
+            .collect();
+        let mut ks = rig.cells[usize::from(cell)].plane.shared.store.borrow_mut();
+        for (key, v) in &docs {
+            let doc = tape(&format!(r#"{{"v":{v}}}"#));
+            let doc = CanonicalDoc::validate(&doc).expect("canonical");
+            let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+            store.json_set(key, &doc, JsonSetOptions::default(), now).expect("set");
+        }
+        let (name, program) = (b"by-v".to_vec(), path.clone());
+        let (key_type, state) = (IndexKeyType::I64, IndexState::Declared);
+        let spec = IndexSpec { id: BY_V, generation: 1, ns: DOCS, name, program, key_type, state };
+        ks.idx_create(spec).expect("declare");
+        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
+        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Ready).expect("edge");
+        ks.idx_set_converged(DOCS, BY_V);
+        let binding = IndexBinding { id: BY_V, generation: 1 };
+        for (key, v) in &docs {
+            let at = ks.with_index(DOCS, binding, Nanos(0), |view| view.entry_ref_of(key));
+            let at = at.expect("serving").expect("the copy exists");
+            let mut enc = IndexKeyBuf::new();
+            index_key_encode(IndexKeyType::I64, IndexScalar::I64(*v), &mut enc).expect("i64");
+            ks.idx_tree_insert(DOCS, BY_V, enc.as_bytes(), at).expect("attached").expect("put");
+        }
+    }
+    rig
+}
+
+/// `INF.QL statement` on cell 0 by a task of `units` gate units, every
+/// cell run a round between polls until it answers.
+fn ql_under(rig: &mut Rig, units: u32, statement: &[u8]) -> Vec<u8> {
+    ql_reply_under(rig, units, statement).into_bytes()
+}
+
+/// [`ql_under`]'s whole reply, its outcome with it.
+fn ql_reply_under(rig: &mut Rig, units: u32, statement: &[u8]) -> OwnedReply {
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = shared.gate.borrow().units(units).expect("a task's units");
+    let argv: [&[u8]; 2] = [b"INF.QL", statement];
+    let mut answer = pin!(ql(&shared, &units, Protocol::Resp2, &argv));
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..64 {
+        if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
+            return reply;
+        }
+        rig.rounds(1);
+    }
+    panic!("the statement never answered");
+}
+
+/// A first round at three cells by a task of one gate unit (ADR-0177 D4):
+/// the second peer's send meets `NoUnit` with the first leg in flight,
+/// settles that leg and sends again, so the page is the one a task of 32
+/// units answers, its control. The plant
+/// `inf_canary_ql_first_round_no_unit_refuses` answers the send's line.
+#[test]
+fn a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again() {
+    let mut rig = three_cells();
+    let statement = b"SELECT * FROM docs WHERE v >= 0";
+    let wide = ql_under(&mut rig, crate::limits::GATE_UNITS_PER_CONN_TASK, statement);
+    let shown = String::from_utf8_lossy(&wide).into_owned();
+    assert!(wide.starts_with(b"*2\r\n$-1\r\n*12\r\n"), "six pairs and the null: {shown}");
+    let narrow = ql_under(&mut rig, 1, statement);
+    assert_eq!(narrow, wide, "the page under one unit is the page under 32");
+}
+
+/// Each failure's arm, so the rows below are held to cover every one: a
+/// new variant does not compile here until it has an arm, and `ARMS` and
+/// a row follow it.
+fn arm(failure: &QlFailure) -> usize {
+    match failure {
+        QlFailure::Syntax => 0,
+        QlFailure::Statement(_) => 1,
+        QlFailure::Cursor(CursorRefusal::BadCursor) => 2,
+        QlFailure::Cursor(CursorRefusal::StaleCursor) => 3,
+        QlFailure::Refused(LegRefusal::Unbound) => 4,
+        QlFailure::Refused(LegRefusal::CapacityBusy) => 5,
+        QlFailure::Refused(LegRefusal::LimitReached) => 6,
+        QlFailure::Leg(LegLine::Here(_)) => 7,
+        QlFailure::Leg(LegLine::Peer(_)) => 8,
+        QlFailure::LegInternal => 9,
+        QlFailure::Stuck => 10,
+        QlFailure::Send(_) => 11,
+        QlFailure::NotServed(_) => 12,
+    }
+}
+
+const ARMS: usize = 13;
+
+/// A reply a peer or a send answered whole: an error line, outcome `Error`.
+fn kept(line: &[u8]) -> OwnedReply {
+    OwnedReply::received(line.to_vec(), ReplyOutcome::Error).expect("bytes")
+}
+
+/// Every failure and the bytes it answers, one row an arm or more.
+fn every_failure(
+    shared: &Shared<impl PlaneObserver, impl SegmentFs + Clone>,
+) -> Vec<(QlFailure, Vec<u8>)> {
+    let Err(error) = compile(b"SELECT", &Catalog(&shared.store.borrow())) else {
+        panic!("a statement the compiler refuses");
+    };
+    let statement = format!("-ERR {error}\r\n").into_bytes();
+    let line = |text: &str| text.as_bytes().to_vec();
+    vec![
+        (QlFailure::Syntax, line("-ERR syntax error\r\n")),
+        (QlFailure::Statement(error), statement),
+        (QlFailure::Cursor(CursorRefusal::BadCursor), line("-ERR invalid cursor\r\n")),
+        (
+            QlFailure::Cursor(CursorRefusal::StaleCursor),
+            line("-ERR stale query, re-issue the statement\r\n"),
+        ),
+        (
+            QlFailure::Refused(LegRefusal::Unbound),
+            line("-ERR stale query, re-issue the statement\r\n"),
+        ),
+        (QlFailure::Refused(LegRefusal::CapacityBusy), line("-TRYAGAIN index capacity in use\r\n")),
+        (QlFailure::Refused(LegRefusal::LimitReached), line("-ERR index limit reached\r\n")),
+        (
+            QlFailure::Leg(LegLine::Here("ERR predicate fuel exhausted")),
+            line("-ERR predicate fuel exhausted\r\n"),
+        ),
+        (
+            QlFailure::Leg(LegLine::Peer(kept(b"-ERR predicate fuel exhausted\r\n"))),
+            line("-ERR predicate fuel exhausted\r\n"),
+        ),
+        (QlFailure::LegInternal, line("-ERR internal: query leg\r\n")),
+        (QlFailure::Stuck, line("-ERR internal: query page\r\n")),
+        (
+            QlFailure::Send(kept(b"-ERR cross-cell execution failed\r\n")),
+            line("-ERR cross-cell execution failed\r\n"),
+        ),
+        (
+            QlFailure::NotServed(NOT_SERVED_POINT),
+            line("-ERR 'inf.ql' a $key point is not served by this build\r\n"),
+        ),
+        (
+            QlFailure::NotServed(NOT_SERVED_SCAN),
+            line("-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n"),
+        ),
+        (
+            QlFailure::NotServed(NOT_SERVED_STUB),
+            line("-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n"),
+        ),
+    ]
+}
+
+/// Every failure answers its line byte for byte, in RESP2 and RESP3, as
+/// its reply's top-level frame, so its outcome is `Error`; a reply a peer
+/// or a send answered whole moves as itself, outcome and all, never pasted
+/// into a reply whose outcome reads `Success`. The plant
+/// `inf_canary_ql_kept_reply_pasted` pastes it: its outcome reads `Success`.
+#[test]
+fn every_failure_answers_its_line_with_outcome_error() {
+    let rig = Rig::with_namespaces(1, &[]);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let mut arms = [false; ARMS];
+        for (failure, want) in every_failure(&shared) {
+            let at = arm(&failure);
+            arms[at] = true;
+            let reply = failure.into_reply(&shared, proto);
+            let shown = String::from_utf8_lossy(reply.bytes()).into_owned();
+            assert_eq!(reply.bytes(), want, "arm {at}, {proto:?}: {shown}");
+            assert_eq!(
+                reply.outcome(),
+                ReplyOutcome::Error,
+                "arm {at}, {proto:?}: answered as an error: {shown}"
+            );
+        }
+        assert!(arms.iter().all(|&hit| hit), "a row for every arm: {arms:?}");
+    }
+}
+
+/// A peer leg's error reply, as the fabric hands it over (outcome `Error`),
+/// is settled as the leg's line and answered as itself: the same bytes and
+/// outcome `Error` as it reaches the pump, never a `Success` that a nesting
+/// `EXEC`, a script or the error accounting would take for a page. The
+/// plant `inf_canary_ql_kept_reply_pasted` pastes it: `Success`.
+#[test]
+fn a_peer_legs_error_reaches_the_pump_as_an_error() {
+    let rig = Rig::with_namespaces(2, &[]);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let mut gather = gather(&node(), 2);
+    let line = b"-ERR predicate fuel exhausted\r\n";
+    let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)));
+    let Err(failure) = settled else { panic!("a peer's error is the leg's line") };
+    assert!(matches!(failure, QlFailure::Leg(LegLine::Peer(_))));
+    let reply = failure.into_reply(&shared, Protocol::Resp3);
+    assert_eq!(reply.bytes(), line);
+    assert_eq!(reply.outcome(), ReplyOutcome::Error, "the relayed line is an error");
+    assert!(gather.receivers.is_empty(), "an error is no receiver");
+}
+
+/// A round with the index closed on one cell (a stale entry its read meets,
+/// `CapacityBusy`) and parked on another (`LimitReached`) answers the
+/// higher rank's line: a `LimitReached` beside a `CapacityBusy` never
+/// answers `TRYAGAIN`, since no retry passes a parked index.
+#[test]
+fn a_round_closed_on_one_cell_and_parked_on_another_answers_the_limit() {
+    let mut rig = three_cells();
+    {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        let gone = PkRef::from_key_hash(inf_foundation::KeyHasher::default().hash(b"doc:gone"));
+        let mut enc = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(3), &mut enc).expect("i64");
+        ks.idx_tree_insert(DOCS, BY_V, enc.as_bytes(), gone).expect("attached").expect("put");
+    }
+    {
+        let mut ks = rig.cells[2].plane.shared.store.borrow_mut();
+        assert!(ks.idx_park_by_mark((DOCS, BY_V, 1), CellId(0)), "cell 2's copy parks");
+    }
+    let reply = ql_reply_under(
+        &mut rig,
+        crate::limits::GATE_UNITS_PER_CONN_TASK,
+        b"SELECT * FROM docs WHERE v >= 0",
+    );
+    let shown = String::from_utf8_lossy(reply.bytes()).into_owned();
+    assert_eq!(reply.bytes(), b"-ERR index limit reached\r\n", "the round's line: {shown}");
+}

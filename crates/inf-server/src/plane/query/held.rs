@@ -1,0 +1,198 @@
+//! A leg's reply held whole until its page is written, and the inline
+//! documents in it, each admitted where the reply enters (ADR-0142 A1.3):
+//! the reply at most one chunk long and held at most one chunk's capacity;
+//! every position placed in T and held to its leg's cell; the page strictly
+//! in T, none of it past its frontier; and each inline document checked as a
+//! canonical tape and measured for `B`. The fields are this module's, so a
+//! stored document is read back as a tape only through [`HeldReply::pair`],
+//! from bytes [`HeldReply::admit`] checked.
+
+use core::num::NonZeroU32;
+use core::ops::Range;
+
+use inf_doc::{CanonicalDoc, LentEmit, LentMeasureStep, SerializeOpts, StepBudget, TapeDoc};
+use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
+use inf_fabric::{ItemBody, LegEnd, decode_page_reply};
+use inf_foundation::CellId;
+use inf_query::merge::{ItemHandle, LegItem, LegPage, Shipped};
+use inf_query::page::PageEnd;
+
+use super::{Derive, QlFailure, bulk_len};
+
+// A pooled buffer a leg's reply is copied into grows to at most one chunk,
+// since std doubles a buffer or takes the length asked and twice the largest
+// kept buffer is within one; `admit` checks the capacity it holds all the same.
+const _: () = assert!(2 * crate::plane::REPLY_POOL_BUF_CAP <= REPLY_CHUNK_BYTES_MAX);
+
+/// A leg's reply as its receiver: the bytes, at most one chunk's capacity,
+/// and each inline document's place in them.
+pub(super) struct HeldReply {
+    bytes: Vec<u8>,
+    docs: Vec<HeldDoc>,
+}
+
+/// An inline document where its reply holds it: its pk's and its stored
+/// bytes' spans, and its pair's length as the page writer writes it.
+struct HeldDoc {
+    pk: Range<usize>,
+    stored: Range<usize>,
+    encoded_len: u64,
+}
+
+/// One emitted item as the page writer reads it.
+pub(super) struct Pair<'h> {
+    pub(super) pk: &'h [u8],
+    pub(super) doc: TapeDoc<'h>,
+    /// The pair's bytes `B` was charged.
+    pub(super) encoded_len: u64,
+}
+
+/// One measure step walks a whole document: a leg's is at most one chunk.
+const MEASURE_WHOLE: StepBudget =
+    StepBudget { bytes_max: NonZeroU32::MAX, nodes_max: NonZeroU32::MAX };
+
+/// A refused reply: why, and its buffer for the caller to give back.
+pub(super) type Refused = (QlFailure, Vec<u8>);
+
+impl HeldReply {
+    /// The one constructor: `bytes`, the reply of `cell`'s leg, admitted as
+    /// the gather's `reply`th receiver with its page, or refused whole. A
+    /// refused reply leaves nothing behind: no document, no receiver.
+    pub(super) fn admit(
+        mut bytes: Vec<u8>,
+        derive: &Derive,
+        cell: CellId,
+        reply: u32,
+    ) -> Result<(HeldReply, LegPage), Refused> {
+        // A leg's reply travels inline, at most one chunk (ADR-0142 A1.3):
+        // a longer one is no leg's.
+        if bytes.len() > REPLY_CHUNK_BYTES_MAX {
+            return Err((QlFailure::LegInternal, bytes));
+        }
+        // A receiver is billed by capacity, and its bound is one chunk: a
+        // buffer grown past it gives back its spare bytes, and one that
+        // stays past it is refused, so the bound holds by this check, not
+        // by the allocator's growth rule. Shrinking moves the bytes, so it
+        // comes before any span is taken.
+        if bytes.capacity() > REPLY_CHUNK_BYTES_MAX {
+            bytes.shrink_to(bytes.len());
+        }
+        if bytes.capacity() > REPLY_CHUNK_BYTES_MAX {
+            return Err((QlFailure::LegInternal, bytes));
+        }
+        let mut docs = Vec::new();
+        match page_of(&bytes, derive, cell, reply, &mut docs) {
+            Ok(page) => Ok((HeldReply { bytes, docs }, page)),
+            Err(failure) => Err((failure, bytes)),
+        }
+    }
+
+    /// Whether `item` names one of this reply's inline documents.
+    pub(super) fn holds(&self, item: u32) -> bool {
+        usize::try_from(item).is_ok_and(|at| at < self.docs.len())
+    }
+
+    /// The `item`th inline document's pk and tape, read from the bytes
+    /// [`admit`](Self::admit) checked: the query path's one
+    /// `TapeDoc::from_validated_bytes`. `item` is one [`holds`](Self::holds)
+    /// admitted.
+    pub(super) fn pair(&self, item: u32) -> Pair<'_> {
+        let held = &self.docs[item as usize];
+        Pair {
+            pk: &self.bytes[held.pk.clone()],
+            doc: TapeDoc::from_validated_bytes(&self.bytes[held.stored.clone()]),
+            encoded_len: held.encoded_len,
+        }
+    }
+
+    /// The bytes this reply holds while its statement lives: its buffer's
+    /// capacity, at most one chunk.
+    pub(super) fn capacity(&self) -> u64 {
+        self.bytes.capacity() as u64
+    }
+
+    /// The plant `inf_canary_ql_gather_held_doubled`'s growth: the buffer
+    /// keeps twice its capacity, as one grown by doubling would.
+    pub(super) fn grow_doubled(&mut self) {
+        self.bytes.reserve_exact(self.bytes.capacity());
+    }
+
+    /// The reply's buffer, for its pool once its page is written.
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// The page a leg's reply carries, each position placed in T and held to
+/// the leg's cell, each inline document checked, measured and recorded in
+/// `docs`, and the page's shape checked by its one constructor.
+fn page_of(
+    bytes: &[u8],
+    derive: &Derive,
+    cell: CellId,
+    reply: u32,
+    docs: &mut Vec<HeldDoc>,
+) -> Result<LegPage, QlFailure> {
+    let decoded = decode_page_reply(bytes).map_err(|_| QlFailure::LegInternal)?;
+    let end = match decoded.end {
+        LegEnd::Exhausted => PageEnd::Exhausted,
+        LegEnd::Limit => PageEnd::Limit,
+        LegEnd::Budget => PageEnd::Budget,
+        LegEnd::Refused(refusal) => return Err(QlFailure::Refused(refusal)),
+    };
+    let frontier = decoded.frontier.map(|at| derive.at(cell, at)).transpose()?;
+    let mut items = Vec::with_capacity(decoded.items.len());
+    for item in &decoded.items {
+        let at = derive.at(cell, item.at)?;
+        let shipped = match item.body {
+            ItemBody::Inline(stored) => {
+                let doc = HeldDoc::measured(bytes, item.at.pk, stored)?;
+                let encoded_len = doc.encoded_len;
+                let index = u32::try_from(docs.len()).map_err(|_| QlFailure::Stuck)?;
+                docs.push(doc);
+                Shipped::Inline { encoded_len, handle: ItemHandle::new(reply, index) }
+            }
+            ItemBody::Stub { stored_len } => Shipped::Stub { stored_len },
+        };
+        items.push(LegItem { at, shipped });
+    }
+    LegPage::new(cell, end, items, frontier).map_err(|_| QlFailure::LegInternal)
+}
+
+impl HeldDoc {
+    /// An inline document checked and measured where it enters: its pair's
+    /// length is its key's bulk and the bulk `JSON.GET <key>` answers, the
+    /// document's compact text, counted by one walk and written by none.
+    fn measured(bytes: &[u8], pk: &[u8], stored: &[u8]) -> Result<HeldDoc, QlFailure> {
+        let text_len = measure(stored)?;
+        let (Some(pk_at), Some(stored_at)) = (span_in(bytes, pk), span_in(bytes, stored)) else {
+            return Err(QlFailure::LegInternal);
+        };
+        let encoded_len = bulk_len(pk.len() as u64) + bulk_len(text_len);
+        Ok(HeldDoc { pk: pk_at, stored: stored_at, encoded_len })
+    }
+}
+
+/// A document's text length as `JSON.GET` writes it, by one counting walk,
+/// once the bytes are checked as a canonical document: what a peer sends is
+/// checked where it enters.
+fn measure(stored: &[u8]) -> Result<u64, QlFailure> {
+    let doc = CanonicalDoc::validate(stored).map_err(|_| QlFailure::LegInternal)?;
+    let mut walk = LentEmit::new(doc.as_bytes()).map_err(|_| QlFailure::LegInternal)?;
+    // Bounded: each step visits at least one value and the document is
+    // finite, so the walk ends in at most its values ÷ one step's.
+    loop {
+        match walk.step(stored, &SerializeOpts::default(), MEASURE_WHOLE) {
+            LentMeasureStep::Yield(next) => walk = next,
+            LentMeasureStep::Measured(emit) => return Ok(emit.length()),
+            LentMeasureStep::Refused(..) => return Err(QlFailure::LegInternal),
+        }
+    }
+}
+
+/// Where `part`, a slice the decoder borrowed from `whole`, lies in it.
+fn span_in(whole: &[u8], part: &[u8]) -> Option<Range<usize>> {
+    let begin = part.as_ptr().addr().checked_sub(whole.as_ptr().addr())?;
+    let end = begin.checked_add(part.len())?;
+    (end <= whole.len()).then_some(begin..end)
+}

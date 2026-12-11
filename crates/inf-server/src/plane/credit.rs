@@ -562,7 +562,8 @@ impl PlaneFabric {
                 | Op::Batch { .. }
                 | Op::AdoptConn { .. }
                 | Op::StreamStep { .. }
-                | Op::IdxLeg { .. } => {}
+                | Op::IdxLeg { .. }
+                | Op::QueryOp { .. } => {}
             }
             f(from, op, routed);
         })
@@ -631,6 +632,12 @@ impl<'a> PointOp<'a> {
         PointOp::new(Op::IdxLeg { token, leg })
     }
 
+    /// A leg of an `INF.QL` page (ADR-0141 D3, D4).
+    #[cfg(feature = "query")]
+    pub(super) fn query_leg(token: FabricToken, leg: inf_fabric::QueryLeg<'a>) -> PointOp<'a> {
+        PointOp::new(Op::QueryOp { token, leg })
+    }
+
     /// The op under `token`, the key of this attempt's holder: a send that
     /// parked for a credit stamps its next key on the op it built once, so
     /// its arguments are never built or copied again. The token is fixed
@@ -640,7 +647,8 @@ impl<'a> PointOp<'a> {
             Op::Apply { token: at, .. }
             | Op::ApplyNs { token: at, .. }
             | Op::AdoptConn { token: at, .. }
-            | Op::IdxLeg { token: at, .. } => *at = token,
+            | Op::IdxLeg { token: at, .. }
+            | Op::QueryOp { token: at, .. } => *at = token,
             Op::Read { .. }
             | Op::Write { .. }
             | Op::Batch { .. }
@@ -843,7 +851,8 @@ fn op_token(op: &Op<'_>) -> FabricToken {
         Op::Apply { token, .. }
         | Op::ApplyNs { token, .. }
         | Op::AdoptConn { token, .. }
-        | Op::IdxLeg { token, .. } => *token,
+        | Op::IdxLeg { token, .. }
+        | Op::QueryOp { token, .. } => *token,
         Op::Read { token, .. } | Op::Write { token, .. } | Op::Reply { token, .. } => *token,
         Op::Batch { .. } | Op::StreamStep { .. } | Op::StreamResult { .. } => {
             debug_assert!(false, "a staged data op is never a batch or a progress op");

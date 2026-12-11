@@ -109,6 +109,14 @@ pub struct IdxCounters {
     pub cover_overwrite: u64,
     /// Enumerations that crossed a walk budget (`AliasWalk::Over`).
     pub alias_walk_over: u64,
+    /// Reads that met an entry whose alias group holds no record of its
+    /// key, closing the index on this cell (`idx_stale_read`, ADR-0215 D5).
+    pub stale_reads: u64,
+    /// Reads whose alias walk passed each limit: groups, re-hashes and
+    /// members (`alias_over_reads`, ADR-0215 D5). The index stays open.
+    pub alias_over_reads_groups: u64,
+    pub alias_over_reads_rehashes: u64,
+    pub alias_over_reads_members: u64,
     /// The longest probe chain an enumeration loaded, in control groups
     /// (a maximum, not a sum).
     pub alias_walk_groups_max: u64,
@@ -198,6 +206,10 @@ impl IdxCounters {
         self.cover_alias += other.cover_alias;
         self.cover_overwrite += other.cover_overwrite;
         self.alias_walk_over += other.alias_walk_over;
+        self.stale_reads += other.stale_reads;
+        self.alias_over_reads_groups += other.alias_over_reads_groups;
+        self.alias_over_reads_rehashes += other.alias_over_reads_rehashes;
+        self.alias_over_reads_members += other.alias_over_reads_members;
         self.alias_walk_groups_max = self.alias_walk_groups_max.max(other.alias_walk_groups_max);
         self.gate_forget += other.gate_forget;
         self.prune_void += other.prune_void;
@@ -255,11 +267,13 @@ mod attach;
 #[cfg(feature = "doc")]
 pub use attach::{AttachState, ParkedBy, Requeue, StopCause, WalkToken};
 #[cfg(feature = "doc")]
-pub(crate) use attach::{StoreTurn, WalkBegin, WalkEnd};
+pub(crate) use attach::{ServingIndex, StoreTurn, WalkBegin, WalkEnd};
 #[cfg(feature = "doc")]
 mod meter;
 #[cfg(feature = "doc")]
 pub use meter::MaintLimits;
+#[cfg(feature = "doc")]
+pub(crate) use meter::match_key;
 #[cfg(feature = "doc")]
 mod prune;
 #[cfg(feature = "doc")]

@@ -162,7 +162,23 @@ pub struct FreezeScratch {
     walk_stack: Vec<FreezeFrame>,
 }
 
+/// Frames each freeze stack holds when reserved: a stored document is at
+/// most `DEPTH_MAX` deep, and the builder refuses one level past it.
+const FREEZE_STACK_FRAMES: usize = crate::limits::DEPTH_MAX + 1;
+
 impl FreezeScratch {
+    /// A scratch whose walk and builder stacks are reserved at
+    /// `DEPTH_MAX` + 1 frames each, so freezing a stored document never
+    /// grows them: for an owner that reserves its memory once, up front.
+    #[must_use]
+    pub fn with_stacks_reserved() -> FreezeScratch {
+        FreezeScratch {
+            out: Vec::new(),
+            builder_stack: Vec::with_capacity(FREEZE_STACK_FRAMES),
+            walk_stack: Vec::with_capacity(FREEZE_STACK_FRAMES),
+        }
+    }
+
     /// Retained heap bytes owned by this reusable checkpoint/freeze scratch.
     /// The buffers are per store and therefore part of the document memory
     /// domain even while they are empty (L5).
@@ -392,6 +408,40 @@ impl ArenaDoc {
         scratch.walk_stack = walk_stack;
         result?;
         Ok(&scratch.out)
+    }
+
+    /// Canonical freeze appended at the end of `out`, the walk's frames
+    /// from `scratch`: the bytes before it stay, and the tape is
+    /// `out[len_before..]`. An index leg writes a document's stored bytes
+    /// into its reply's frame this way, with no buffer of its own. The body
+    /// is bounded by `body_bytes_max`, at most `DOC_BYTES_MAX`. On an error
+    /// `out` is cut back to its length before the call.
+    ///
+    /// # Errors
+    /// The [`DocError`] that stopped the freeze: `TooLarge` past the bound.
+    pub fn freeze_append(
+        &self,
+        arena: &Arena,
+        out: &mut Vec<u8>,
+        scratch: &mut FreezeScratch,
+        body_bytes_max: usize,
+    ) -> Result<(), DocError> {
+        let base = out.len();
+        let builder_stack = core::mem::take(&mut scratch.builder_stack);
+        let mut walk_stack = core::mem::take(&mut scratch.walk_stack);
+        walk_stack.clear();
+        let mut builder =
+            TapeBuilder::appending(core::mem::take(out), builder_stack, body_bytes_max);
+        let result = freeze_walk(arena, self.root, &mut builder, &mut walk_stack);
+        let (mut bytes, builder_stack) =
+            if result.is_ok() { builder.finish_recycled() } else { builder.into_recycled() };
+        if result.is_err() {
+            bytes.truncate(base);
+        }
+        *out = bytes;
+        scratch.builder_stack = builder_stack;
+        scratch.walk_stack = walk_stack;
+        result
     }
 
     /// Release the whole tree. Consumes the document; accounting must

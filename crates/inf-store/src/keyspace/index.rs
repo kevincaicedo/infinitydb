@@ -747,9 +747,113 @@ impl Keyspace {
         self.existing_store_mut(ns)?.into_idx_mut().tree_mut(id).map(|tree| tree.insert(key, at))
     }
 
-    /// This cell's tree for `(ns, id)` (tests, S05's walk, S11's range
-    /// reads) — `None` until the store materializes or when undeclared.
+    /// The one gate a read of an index passes (ADR-0215 D5; ADR-0142 D4):
+    /// the binding against the catalog, then the index's state on this cell,
+    /// before any entry is read. `read` runs on the serving tree; what it
+    /// finds is applied here after it returns, whatever it answered: an
+    /// entry with no member takes the lost path for this index on this cell
+    /// (closed, its rebuild asked for) and refuses by the window's state; an
+    /// alias walk past a limit counts, may log, and refuses with nothing
+    /// closed. An expired record the read met is reaped by the store's
+    /// expiry path, whatever the closure answered. `Ok(None)`: this cell
+    /// holds no store of `ns` or no copy of the index, so no entry: the
+    /// leg's range is empty here. `now` is the caller's injected clock, the
+    /// read's one: a member is expired by it, and the log line's interval
+    /// is measured on it.
+    ///
+    /// # Errors
+    /// [`IndexReadRefusal`], each a refusal of the statement.
+    #[cfg(feature = "doc")]
+    pub fn with_index<R>(
+        &mut self,
+        ns: NsId,
+        binding: crate::IndexBinding,
+        now: Nanos,
+        read: impl FnOnce(&mut crate::IndexView<'_>) -> R,
+    ) -> Result<Option<R>, crate::IndexReadRefusal> {
+        use crate::IndexReadRefusal as Refused;
+        use crate::index_read::Finding;
+        self.indexes
+            .validate_binding(ns, binding.id, binding.generation)
+            .map_err(Refused::Binding)?;
+        let (out, (finding, reaps)) = {
+            let Some(store) = self.existing_store(ns) else { return Ok(None) };
+            let parts = match store.idx.read_gate(binding.id) {
+                None => return Ok(None),
+                Some(Err(refusal)) => return Err(Refused::Window(refusal)),
+                Some(Ok(parts)) => parts,
+            };
+            let mut view = crate::IndexView::new(
+                (parts.tree, parts.key_type, parts.program),
+                &store.arena,
+                &store.index,
+                &store.docs,
+                (store.cfg.hasher, store.cfg.doc_max_path_matches),
+                now,
+            );
+            let out = read(&mut view);
+            (out, view.into_found())
+        };
+        if !reaps.is_empty()
+            && let Some(mut store) = self.existing_store_mut(ns)
+        {
+            store.reap_expired_listed(reaps, now);
+        }
+        match finding {
+            None => Ok(Some(out)),
+            Some(Finding::Stale) => Err(self.idx_read_stale(ns, binding.id)),
+            // The plant: a walk past a limit takes the lost path.
+            Some(Finding::Over(_)) if cfg!(inf_canary_page_alias_over_rebuilds) => {
+                Err(self.idx_read_stale(ns, binding.id))
+            }
+            Some(Finding::Over(limit)) => {
+                let log = self.existing_store_mut(ns).is_some_and(|mut store| {
+                    store.idx_mut().read_found_over(binding.id, limit, now.0 / 1_000_000)
+                });
+                Err(Refused::AliasOver { limit, log })
+            }
+        }
+    }
+
+    /// A read's stale entry (ADR-0215 D5): ADR-0139 A1.1's lost path for
+    /// `id` on this cell, its request settled by the replica as a lost
+    /// bracket's is at the guard's exit, and the window's reply after it.
+    #[cfg(feature = "doc")]
+    fn idx_read_stale(&mut self, ns: NsId, id: IndexId) -> crate::IndexReadRefusal {
+        let walking = crate::IdxMaintRefusal::RebuildWindowWalking;
+        let Keyspace { stores, holds, indexes, .. } = self;
+        let Some(mut store) = stores.lend(holds, super::lent_of(ns)) else {
+            debug_assert!(false, "a read's store is materialized");
+            return crate::IndexReadRefusal::Window(walking);
+        };
+        store.idx_mut().read_found_stale(id);
+        store.idx_mut().settle_rebuild_requests(|id| indexes.replica(id));
+        let refusal = store.idx_mut().read_refusal(id);
+        debug_assert!(refusal.is_some(), "a stale read closes its index");
+        crate::IndexReadRefusal::Window(refusal.unwrap_or(walking))
+    }
+
+    /// This cell's tree for `(ns, id)` in any state, for tests, benches and
+    /// the simulator; a read serves through [`with_index`](Self::with_index)
+    /// alone, which checks the binding and the cell's state first (ADR-0215
+    /// D5). `None` until the store materializes or when undeclared.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn idx_tree(&self, ns: NsId, id: IndexId) -> Option<&crate::index_registry::IndexTree> {
+        self.tree_of(ns, id)
+    }
+
+    /// The memory of `(ns, id)`'s tree here, in any state (`LIST`'s cells).
+    pub fn idx_tree_memory(&self, ns: NsId, id: IndexId) -> Option<crate::OrderedMapMemory> {
+        self.tree_of(ns, id).map(crate::index_registry::IndexTree::memory)
+    }
+
+    /// `(ns, id)`'s tree for what reads it whatever its state: the
+    /// sidecar's cut and its count, never a statement.
+    pub(crate) fn tree_of(
+        &self,
+        ns: NsId,
+        id: IndexId,
+    ) -> Option<&crate::index_registry::IndexTree> {
         #[cfg(feature = "doc")]
         {
             self.existing_store(ns).and_then(|s| s.idx.tree(id))
@@ -761,9 +865,10 @@ impl Keyspace {
         }
     }
 
-    /// The cell-local serving veto (ADR-0072 D7.2): `Some(true)` means
-    /// queries must refuse with the rebuild-path error (S11 consults it
-    /// beside the registry's binding gate).
+    /// The cell-local serving veto (ADR-0072 D7.2), for tests and the
+    /// simulator: `Some(true)` while parked or vetoed. A read is gated by
+    /// [`with_index`](Self::with_index), which reads the state itself.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn idx_degraded(&self, ns: NsId, id: IndexId) -> Option<bool> {
         // The plant: the gate does not read the veto, so a parked or vetoed
         // tree is served.
@@ -871,7 +976,7 @@ impl Keyspace {
         max_entries: u32,
         mut emit: impl FnMut(&[u8], u64),
     ) -> u32 {
-        let Some(tree) = self.idx_tree(ns, id) else { return 0 };
+        let Some(tree) = self.tree_of(ns, id) else { return 0 };
         let mut emitted = 0u32;
         while emitted < max_entries {
             let Some((key, entry_ref)) = tree.cursor_next(cursor) else { break };

@@ -2129,11 +2129,12 @@ impl CellLend<'_> {
     }
 
     /// A flush: the store's retained entries unlinked and uncharged, then
-    /// its arenas replaced whole under a new instance (ADR-0229 D9).
+    /// its arenas replaced whole under a new instance (ADR-0229 D9); the
+    /// document lineage survives it (ADR-0043 D6).
     pub(crate) fn reset_store(&mut self, store: &mut CellStore) {
         self.unlink_store(store);
         store.arena = HeldArena::new(store.cfg.arena, ArenaKind::Record);
-        store.docs = new_docs(&store.cfg);
+        reset_docs(&mut store.docs, &store.cfg);
     }
 
     /// A namespace drop or the boot re-seed: the store's retained entries
@@ -2185,6 +2186,15 @@ fn new_docs(cfg: &StoreConfig) -> DocStore {
 fn new_docs(cfg: &StoreConfig) -> DocStore {
     DocStore::new(cfg)
 }
+
+#[cfg(feature = "doc")]
+fn reset_docs(docs: &mut DocStore, cfg: &StoreConfig) {
+    docs.reset(HeldArena::new(cfg.doc_arena, ArenaKind::Doc));
+}
+
+/// A fieldless document store has nothing a flush replaces.
+#[cfg(not(feature = "doc"))]
+fn reset_docs(_docs: &mut DocStore, _cfg: &StoreConfig) {}
 
 /// The retained free of a body where it lies.
 fn free_body(records: &mut HeldArena, docs: &mut DocStore, body: Body) {

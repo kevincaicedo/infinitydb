@@ -11,8 +11,9 @@
 //! (`partiql::StatementCache`) and the index-range page step (`page`)
 //! S11's execution futures drive.
 //!
-//! Allowed edges: `inf-foundation`, `inf-doc`, `inf-store` — never RESP,
-//! sockets, raw record memory, or log files (L11).
+//! Allowed edges: `inf-foundation`, `inf-simd` (the cursor's CRC32C),
+//! `inf-doc`, `inf-store` — never RESP, sockets, raw record memory, or log
+//! files (L11).
 #![forbid(unsafe_code)]
 // ADR-0144 D1: a production `match` names every variant of its enum.
 #![cfg_attr(
@@ -21,7 +22,10 @@
 )]
 
 pub mod access;
+pub mod cursor;
+pub mod leg;
 pub mod limits;
+pub mod merge;
 pub mod page;
 pub mod partiql;
 pub mod predicate;

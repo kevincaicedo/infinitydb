@@ -757,6 +757,13 @@ pub enum Op<'a> {
     /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
     /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
+    /// ADR-0141 D3, D4 (opcode 11): an INF.QL page's leg, never in a Batch,
+    /// no flags; answered by Reply whose Bytes are a PageReply, or for a
+    /// count leg a CountReply (ADR-0024 A2), read by the leg sent.
+    QueryOp { token: FabricToken, leg: QueryLeg<'a> },
+    // QueryLeg: Range { program, resume, items, limit }   // tag 1
+    //           Count { program, resume: Option<LegPosition>, bound: NonZeroU32 } // tag 2,
+    //           its resume sought After its entry; a bound of 0 is a decode error
 }
 pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
     ValidateCreate { id: u32, generation: u64, ns: u32, key_type: u8,
@@ -766,6 +773,25 @@ pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
     ValidateDrop { id: u32, generation: u64 },                      // 5
     ValidateRebuild { id: u32, old: u64, new: u64 },                // 6
 }
+// A query leg's answer: why it ended (Exhausted | Limit | Budget |
+// Refused(Unbound | CapacityBusy | LimitReached)), its frontier (key, pk) and its
+// items (key, pk, stored bytes or a stub's stored length); a refused leg carries
+// no position. decode_page_reply is total. PageReplyWriter is its one writer, in
+// steps: a gap for the head, each item as the leg consumes it (its stored bytes
+// appended by their owner into the frame), then the head right-aligned in the gap;
+// encode_page_reply is its whole-reply form.
+pub struct PageReply<'a> { pub end: LegEnd, pub frontier: Option<LegPosition<'a>>,
+                           pub items: Vec<PageItem<'a>> }
+pub struct PageReplyWriter<'b> { /* begin(out, head_bytes_max), inline_item, stub_item,
+                                    finish(end, frontier) -> Result<start, HeadOverGap> */ }
+// A count leg's answer: its end (Exhausted | Budget | Refused(..), no Limit; end bytes
+// 8 to 12, so either body read by the other's reader is InvalidTag), the last record
+// it consumed, then matched and examined, each a u32. encode_count_reply is its one
+// writer, decode_count_reply(bytes, bound) its one reader: a refused leg carries
+// nothing, examined is at most the bound and all of it at Budget, and a leg that
+// matched or examined names its position.
+pub struct CountReply<'a> { pub end: CountEnd, pub position: Option<LegPosition<'a>>,
+                            pub matched: u32, pub examined: u32 }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
                        Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
     // ErrorReply: tag 7; ErrCode::EmptyReply: 5; StreamReady: tag 6

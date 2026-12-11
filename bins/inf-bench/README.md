@@ -29,7 +29,7 @@ inf-bench zipfian [flags]
 inf-bench mixed-audit [flags]          # mixed-node coexistence audit
 inf-bench ycsb [flags]                 # YCSB rows, split latency reporting
 inf-bench idle-resident [flags]        # idle resident memory, one build against another
-inf-bench fork-cost [flags]            # the table fork's cost to registry hits, three builds
+inf-bench fork-cost [flags]            # the table fork's cost to registry hits, two builds
 ```
 
 ### `ycsb`
@@ -222,24 +222,18 @@ so off Linux it withholds.
 What the command table's fork costs a command the registry holds: the
 throughput of the M0 `GET`/`SET` point rows (`pipelined`, 64 connections at
 depth 16 for 10 s; `unpipelined`, 512 at depth 1 for 5 s; the mix, keys and
-values `gate-run m0`'s) over three builds of `infinityd`, interleaved in one
-session: the base (`--base`, printed `BASE`), the candidate built with
-`bench-fixture` (`--candidate`) and the same candidate tree built as it ships
-(`--plain`). Every leg boots a fresh node, fills the 10⁶ keys before its
-warm-up (untimed, so a `GET` hits whatever the arm's speed) and ends it, so
-one node runs at a time. Each replicate runs every row in six legs, the
-three arms in an order the replicate rotates and then mirrored (`BASE fixture
-plain plain fixture BASE`, then `fixture plain BASE BASE plain fixture`, …),
-so a linear drift falls on every arm's median alike at an odd count of
-replicates; an even `--replicates` moves the medians apart and is refused
-(`NO VERDICT:`).
-
-The shipped build folds the empty table: with no row to find, the release
-build reduces the table lookup on the miss arm to a constant miss, and the
-plain candidate pays nothing for the fork. So two verdict lines read two
-shapes: `fork`, the fixture candidate over the base (the record's row), reads
-the shape a non-empty table will have; `shipped`, the plain candidate over
-the base, reads the node as it ships. Either `REJECT` is a finding.
+values `gate-run m0`'s) over two builds of `infinityd`, interleaved in one
+session, each built as it ships: the base (`--base`, printed `BASE`) and the
+candidate (`--candidate`), whose command table holds rows (`INF.QL`), so its
+lookup on the miss arm is a real one. Every leg boots a fresh node, fills the
+10⁶ keys before its warm-up (untimed, so a `GET` hits whatever the arm's
+speed) and ends it, so one node runs at a time. Each replicate runs every row
+in four legs, the two arms in an order the replicate rotates and then
+mirrored (`BASE candidate candidate BASE`, then `candidate BASE BASE
+candidate`, …), so a linear drift falls on both arms' medians alike at an odd
+count of replicates; an even `--replicates` moves the medians apart and is
+refused (`NO VERDICT:`). One verdict line, `fork`, reads the candidate over
+the base; its `REJECT` is a finding.
 
 A verdict needs `--pin-start`, and no cell CPU (`pin-start + i ×
 pin-stride`, stride 2 by default) may fall inside the generator's affinity
@@ -267,9 +261,9 @@ VOID: cell 0 holds 24 connections, its share is 32`). `inf-bench load
 --cells N` balances the same way, `--no-balance` with it observes, and
 either prints the `split =` line.
 
-Before any load leg a control leg boots the fixture candidate, sends one
-table command (`--control-command`, by default `BENCH_FIXTURE`, the row the
-`bench-fixture` build's table holds and no shipped build does) and reads
+Before any load leg a control leg boots the candidate, sends one
+table command (`--control-command`, by default `INF.QL x`, a statement the
+compiler refuses, so it changes nothing) and reads
 every cell's `table_commands_resolved_cell`; unless the sum rose, the run is
 `VACUOUS` and no load leg runs, else the liveness line reads `LIVE`. Then, in
 order: every leg without an error reply; every leg's split on its shares; the
@@ -282,23 +276,23 @@ two compared arms' spreads: a `PASS` reads "no regression beyond" it, and a
 regression counts only beyond it.
 
 It prints the session (each build's path and sha256, the placement, the
-shapes), the liveness line, one line a leg, one line a row and two verdict
-lines, `fork`'s and `shipped`'s, each `FORK-COST-PASS:` or
-`FORK-COST-REJECT:`: exit 1 when either rejects, else 0. Otherwise one line:
+shapes), the liveness line, one line a leg, one line a row and one verdict
+line, `FORK-COST-PASS:` or `FORK-COST-REJECT:`: exit 1 when it rejects,
+else 0. Otherwise one line:
 `FORK-COST-VACUOUS:` and exit 1, or exit 2 with `FORK-COST-VOID:`,
 `NO VERDICT:` or `WITHHELD:` (off Linux, where the generator's CPU and mask
 cannot be read). Under `--unsafe-env` every verdict line says "not citable".
 `--liveness-only --candidate PATH` runs the control leg alone and ends
 `FORK-COST-LIVE:` (exit 0) or `FORK-COST-VACUOUS:`; the planted-bug canaries
-run it on the candidate with its fixture dropped, which must read `VACUOUS`,
-and on the same build unplanted, which must read `LIVE`. The unit tests:
+run it on a candidate whose table is built without `INF.QL`, which must read
+`VACUOUS`, and on the plain node, which must read `LIVE`. The unit tests:
 `cargo test -p inf-bench forkcost`.
 
 The claim run, the rule that a registry hit pays at most one branch for the
 table: the base `44903b28` and the candidate `003f2ba9` with the fixture row
-`824b6745` cherry-picked, the candidate built plain and with `bench-fixture`. Both candidate builds write one path, so each
-build is copied out after it; the cherry-pick's SHA is not stable, so the
-ticket records its tree hash.
+`824b6745` cherry-picked, built with that tree's `bench-fixture` feature,
+under which its table holds the fixture row. The cherry-pick's SHA is not
+stable, so the ticket records its tree hash.
 
 ```bash
 FC=$HOME/fork-cost; mkdir -p "$FC"      # from the instrument's checkout
@@ -310,13 +304,11 @@ git worktree add --detach "$FC/base-tree" 44903b28
 git worktree add --detach "$FC/candidate-tree" 003f2ba9
 git -C "$FC/candidate-tree" cherry-pick 824b6745
 git -C "$FC/candidate-tree" rev-parse 'HEAD^{tree}'     # the candidate's tree hash
-(cd "$FC/candidate-tree" && cargo build --release -p infinityd --target-dir "$FC/target-cand") \
-  && cp "$FC/target-cand/release/infinityd" "$FC/plain"
 (cd "$FC/candidate-tree" && cargo build --release -p infinityd --features bench-fixture \
-  --target-dir "$FC/target-cand") && cp "$FC/target-cand/release/infinityd" "$FC/fixture"
+  --target-dir "$FC/target-cand") && cp "$FC/target-cand/release/infinityd" "$FC/candidate"
 "$FC/inf-bench" env-check && "$FC/inf-bench" fork-cost --preflight
 taskset -c 0-3,8-23 "$FC/inf-bench" fork-cost --base "$FC/base" \
-  --candidate "$FC/fixture" --plain "$FC/plain" --cells 2 --pin-start 4
+  --candidate "$FC/candidate" --cells 2 --pin-start 4
 ```
 
 The cells run on CPUs 4 and 6 (distinct P-cores on the dev box, their

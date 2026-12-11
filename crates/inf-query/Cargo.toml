@@ -8,11 +8,14 @@ publish.workspace = true
 
 [dependencies]
 inf-foundation = { workspace = true }
+# The cursor token's CRC32C trailer: the engine's one CRC32C (ADR-0142 A2).
+inf-simd = { workspace = true }
 inf-doc = { workspace = true }
 # The ADR-0074 truth-table import (compare_i64_f64 — the two-importer
 # rule); default-features = false at the workspace level keeps the doc
-# engine edge scoped by the consumer (ADR-0041 D3).
-inf-store = { workspace = true }
+# engine edge scoped by the consumer (ADR-0041 D3). A leg reads documents
+# through the store's index gate, which the doc engine carries.
+inf-store = { workspace = true, features = ["doc"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
@@ -24,7 +27,8 @@ criterion = { workspace = true }
 inf-alloc = { workspace = true, features = ["test-counting-allocator"] }
 # Bare-tree constructors for the paging suite (`IndexTree::for_tests`,
 # `AliasView::unaliased_for_tests`) — a dev edge only.
-inf-store = { workspace = true, features = ["test-support"] }
+# Aliases by construction for the leg suite (`collision-oracle`).
+inf-store = { workspace = true, features = ["test-support", "collision-oracle"] }
 
 [[bench]]
 name = "predicate_eval"
