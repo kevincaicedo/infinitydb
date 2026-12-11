@@ -408,8 +408,8 @@ impl DocStore {
         }
     }
 
-    /// A document store over `arena`, which only a store's construction or
-    /// a flush's reset builds (ADR-0224 D2).
+    /// A document store over `arena`, which only a store's construction
+    /// builds (ADR-0224 D2); a flush takes [`reset`](Self::reset).
     pub(crate) fn new(arena: HeldArena) -> DocStore {
         DocStore {
             arena,
@@ -418,6 +418,20 @@ impl DocStore {
             freeze: FreezeScratch::default(),
             next_lineage: DocLineage::FIRST.get(),
         }
+    }
+
+    /// A flush's reset over a fresh `arena`: the lineage is monotonic per
+    /// store across a flush (ADR-0043 D6), so a document recreated after
+    /// `FLUSH*` never takes an identity the flushed store issued. The
+    /// literal names every field, so each new one is kept or restarted here.
+    pub(crate) fn reset(&mut self, arena: HeldArena) {
+        *self = DocStore {
+            arena,
+            domain: DocDomain::default(),
+            scratch: Vec::new(),
+            freeze: FreezeScratch::default(),
+            next_lineage: self.next_lineage,
+        };
     }
 
     #[inline]
