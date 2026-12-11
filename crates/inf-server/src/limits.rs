@@ -299,10 +299,10 @@ pub const QL_LEG_BYTES_MAX: usize =
 
 /// Items' bytes a fetch run on its coordinator's own cell carries (ADR-0237
 /// D8.4): one whole stored document, which travels no fabric, so a document
-/// past one leg's bytes is held as its receiver and written as a local
-/// `JSON.GET` writes it. Owner: the coordinator's fetch. Crossing: none; no
-/// stored document passes it (a document's bytes are at most
-/// `DOC_BYTES_MAX`, its record's width).
+/// past one leg's bytes that the reply limit admits is held as its
+/// receiver and written as a local `JSON.GET` writes it. Owner: the
+/// coordinator's fetch. Crossing: none; no stored document passes it (a
+/// document's bytes are at most `DOC_BYTES_MAX`, its record's width).
 #[cfg(feature = "query")]
 pub const QL_FETCH_HERE_BYTES_MAX: usize = inf_doc::limits::DOC_BYTES_MAX;
 

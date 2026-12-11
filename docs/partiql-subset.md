@@ -131,11 +131,13 @@ on that version, so its page is that one pair, its document's bytes
 those `JSON.GET key` answers. A range page that meets such a document
 first fetches it the same way, judged again on its owner: a document
 gone, expired, off its index entry or now rejected by the residual is
-passed, and the page goes on. One another cell owns that its owner
-cannot open for its reply caps answers `-TRYAGAIN reply capacity in
-use`, and one past `doc-max-reply-bytes` there answers `ERR reply too
-large`, as a remote `JSON.GET`; on the connection's own cell the
-document is written whole, as a local `JSON.GET` writes it.
+passed, and the page goes on. Such a document whose `JSON.GET key`
+reply passes `doc-max-reply-bytes` answers `ERR reply too large`, as
+`JSON.GET key` does, whichever cell the connection landed on. One
+another cell owns that its owner cannot open for its reply caps answers
+`-TRYAGAIN reply capacity in use`, as a remote `JSON.GET`; on the
+connection's own cell the document is written whole, as a local
+`JSON.GET` writes it.
 
 ## 5. Key-condition resolution (total, planner-free)
 

@@ -322,25 +322,20 @@ impl StreamMark {
     /// An `INF.QL` fetch's document as a stream (ADR-0237 D8.4), its record
     /// judged a match at this read by the caller with no step between: its
     /// stored form passed one leg's bytes, so it opens whatever its frame's
-    /// length, one chunk or more, serialized as `JSON.GET`'s whole form
-    /// with no option. Past the reply limit it is refused as `JSON.GET`
-    /// refuses it; the caps refuse it as they refuse an open.
+    /// length, one chunk or more, once [`measure_fetched`] admits it; the
+    /// caps refuse it as they refuse an open.
     pub(in crate::plane) fn open_fetched(
         &self,
         store: &mut StoreMut<'_>,
         key: &[u8],
         now: Nanos,
     ) -> FetchOpen {
-        let opts = SerializeOpts::default();
-        let Some(open) = store.open_body(key, now) else { return FetchOpen::Gone };
-        let Some(emit) = measure(store, open.body(), &opts) else { return FetchOpen::Gone };
-        let frame = BulkHeader::of(emit.length()).frame_bytes(emit.length());
-        let within =
-            usize::try_from(frame).is_ok_and(|bytes| store.doc_reply_limit().admits(bytes).is_ok());
-        if !within {
-            return FetchOpen::TooLarge;
-        }
-        match self.open_measured(store, open, emit, &opts) {
+        let FetchMeasured { open, emit } = match measure_fetched(store, key, now) {
+            Ok(measured) => measured,
+            Err(Unmeasured::Gone) => return FetchOpen::Gone,
+            Err(Unmeasured::TooLarge) => return FetchOpen::TooLarge,
+        };
+        match self.open_measured(store, open, emit, &SerializeOpts::default()) {
             Ok(()) => FetchOpen::Opened,
             Err(Capped) => FetchOpen::Refused,
         }
@@ -398,6 +393,60 @@ impl StreamMark {
 
 /// The producer's caps refused an open: no slot, hold or own byte taken.
 struct Capped;
+
+/// A fetched document's version and its whole form's emitter, measured
+/// within its store's reply limit: [`measure_fetched`] is its one
+/// constructor.
+pub(in crate::plane) struct FetchMeasured {
+    open: OpenBody,
+    emit: LentEmit<Emit>,
+}
+
+impl FetchMeasured {
+    /// The receipt that the reply limit admitted the document, for a fetch
+    /// that writes it whole on its coordinator's own cell; the version and
+    /// the emitter are not kept, since no stream reads them.
+    pub(in crate::plane) fn admitted(self) -> WithinReplyLimit {
+        WithinReplyLimit(())
+    }
+}
+
+/// A fetched document's whole form is within its store's reply limit: the
+/// one way to an allowance past one leg's bytes (ADR-0237 D8.4), built
+/// only by [`FetchMeasured::admitted`].
+#[derive(Debug)]
+pub(in crate::plane) struct WithinReplyLimit(());
+
+/// [`measure_fetched`]'s refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::plane) enum Unmeasured {
+    /// The key holds no live document: no step between its judge and its
+    /// measure makes this possible.
+    Gone,
+    /// Its frame passes the reply limit: `JSON.GET`'s reply-too-large line.
+    TooLarge,
+}
+
+/// An `INF.QL` fetch's document past one leg's bytes against its store's
+/// reply limit (ADR-0237 D8.4; ADR-0173 D1): measured as `JSON.GET`'s whole
+/// form with no option, its frame admitted by `doc-max-reply-bytes` as
+/// `JSON.GET`'s is, or `TooLarge`. The fetch's one reader of the limit, on
+/// the record's owner whichever cell asked: a peer's stream opens from what
+/// it admits, and the coordinator's own fetch writes the document whole
+/// only with its receipt, so a document answers one line on every cell.
+pub(in crate::plane) fn measure_fetched(
+    store: &mut StoreMut<'_>,
+    key: &[u8],
+    now: Nanos,
+) -> Result<FetchMeasured, Unmeasured> {
+    let opts = SerializeOpts::default();
+    let open = store.open_body(key, now).ok_or(Unmeasured::Gone)?;
+    let emit = measure(store, open.body(), &opts).ok_or(Unmeasured::Gone)?;
+    let frame = BulkHeader::of(emit.length()).frame_bytes(emit.length());
+    let within =
+        usize::try_from(frame).is_ok_and(|bytes| store.doc_reply_limit().admits(bytes).is_ok());
+    if within { Ok(FetchMeasured { open, emit }) } else { Err(Unmeasured::TooLarge) }
+}
 
 /// [`StreamMark::open_fetched`]'s answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

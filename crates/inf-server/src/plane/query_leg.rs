@@ -37,7 +37,7 @@ use inf_query::predicate::PredicateVm;
 use inf_store::{IndexBinding, IndexReadRefusal, Lent, NsId, OpError, SlotRouter};
 use inf_wire::{Domain, Refusal};
 
-use super::stream_producer::FetchOpen;
+use super::stream_producer::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
 use super::*;
 use crate::limits::{
     QL_FETCH_HERE_BYTES_MAX, QL_LEG_BYTES_MAX, QL_LEG_FRAME_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX,
@@ -222,7 +222,7 @@ fn fetch_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<Answer> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
     let LegFrame { bytes, freeze } = frame;
-    Some(match fetch_read(shared, &access, at, (bytes, freeze), QL_LEG_BYTES_MAX)? {
+    Some(match fetch_read(shared, &access, at, (bytes, freeze), Allowance::OneLeg)? {
         Fetched::Page(start) => Answer::Frame(start),
         Fetched::Line(line) => dropped(bytes, line),
         Fetched::Unfit(record) => {
@@ -233,10 +233,13 @@ fn fetch_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// The coordinator's own fetch (ADR-0237 D8.4): its record read and judged
-/// at the read into a reply buffer of its own under one whole document's
-/// allowance, so a document past one leg's bytes is held and written as a
-/// local `JSON.GET` writes it. `Ok` the page reply's bytes, `Err` the
-/// statement's line; `None` for a pairing no coordinator sends.
+/// at the read into a reply buffer of its own under one leg's bytes, as a
+/// peer's is. A match past them meets the reply limit as a peer's stream
+/// does, at [`measure_fetched`], and within it is read again under one
+/// whole document's allowance, with no step between, so it is held and
+/// written as a local `JSON.GET` writes it: a document past the limit
+/// answers `JSON.GET`'s line on every cell. `Ok` the page reply's bytes,
+/// `Err` the statement's line; `None` for a pairing no coordinator sends.
 pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
@@ -245,8 +248,17 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let access = AccessProgram::from_bytes(program).ok()?.decode();
     let mut frame = shared.query_leg_frame.borrow_mut();
     let mut bytes = shared.take_reply_buf();
-    let read =
-        fetch_read(shared, &access, at, (&mut bytes, &mut frame.freeze), QL_FETCH_HERE_BYTES_MAX);
+    let freeze = &mut frame.freeze;
+    let mut read = fetch_read(shared, &access, at, (&mut bytes, &mut *freeze), Allowance::OneLeg);
+    if let Some(Fetched::Unfit(record)) = &read {
+        read = match admit_whole(shared, access.ns, record) {
+            Ok(within) => {
+                let whole = Allowance::Whole(within);
+                fetch_read(shared, &access, at, (&mut bytes, freeze), whole)
+            }
+            Err(line) => Some(Fetched::Line(line)),
+        };
+    }
     let answer = match read {
         Some(Fetched::Page(start)) => {
             // The head is right-aligned in its gap: the reply begins there.
@@ -254,7 +266,8 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             return Some(Ok(bytes));
         }
         Some(Fetched::Line(line)) => Some(Err(line)),
-        // No stored document passes the allowance (`QL_FETCH_HERE_BYTES_MAX`).
+        // No stored document passes the whole allowance
+        // (`QL_FETCH_HERE_BYTES_MAX`).
         Some(Fetched::Unfit(_)) => Some(Err(ERR_LEG_INTERNAL)),
         None => None,
     };
@@ -262,8 +275,51 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     answer
 }
 
+/// A match past one leg's bytes on the coordinator's own cell against the
+/// reply limit, at the one test a peer's open meets: the receipt for its
+/// whole read, or the line it answers.
+fn admit_whole<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    ns: NsId,
+    record: &[u8],
+) -> Result<WithinReplyLimit, &'static str> {
+    let now = shared.now.get();
+    let measured = match shared.store.borrow_mut().ns_store_mut(ns) {
+        Some(mut store) => measure_fetched(&mut store, record, now),
+        None => Err(Unmeasured::Gone),
+    };
+    match measured {
+        Ok(measured) => Ok(measured.admitted()),
+        Err(Unmeasured::TooLarge) => Err(crate::json::REPLY_TOO_LARGE),
+        Err(Unmeasured::Gone) => {
+            debug_assert!(false, "a record judged a match is measured with no step between");
+            Err(ERR_LEG_INTERNAL)
+        }
+    }
+}
+
+/// A fetch's allowance on its one item's stored bytes (ADR-0237 D8.4).
+enum Allowance {
+    /// One leg's bytes, `QL_LEG_BYTES_MAX`, on every cell: a match past it
+    /// is [`Fetched::Unfit`], which meets the reply limit before it travels.
+    OneLeg,
+    /// One whole stored document, `QL_FETCH_HERE_BYTES_MAX`: the
+    /// coordinator's own fetch of a match the reply limit admitted, whose
+    /// receipt is the one way here.
+    Whole(WithinReplyLimit),
+}
+
+impl Allowance {
+    fn bytes(&self) -> usize {
+        match self {
+            Allowance::OneLeg => QL_LEG_BYTES_MAX,
+            Allowance::Whole(_) => QL_FETCH_HERE_BYTES_MAX,
+        }
+    }
+}
+
 /// A fetch's read: its page reply written into the bytes from the returned
-/// start, the statement's line, or a match past `allowance` with nothing
+/// start, the statement's line, or a match past its allowance with nothing
 /// written, the record's key with it.
 enum Fetched {
     Page(usize),
@@ -281,8 +337,9 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     access: &Access,
     at: Option<LegPosition<'_>>,
     (bytes, freeze): (&mut Vec<u8>, &mut FreezeScratch),
-    allowance: usize,
+    allowance: Allowance,
 ) -> Option<Fetched> {
+    let allowance = allowance.bytes();
     let residual = access.residual.as_ref().map(PredicateVm::new);
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
