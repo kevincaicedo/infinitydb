@@ -35,8 +35,6 @@ const RANGE: &str = "SELECT * FROM docs WHERE price >= 0";
 /// A leg reply's inline bound, `REPLY_CHUNK_BYTES_MAX`, the capacity a
 /// statement's receiver is billed at most (ADR-0241 D2.4).
 const CHUNK: u64 = 65_536;
-/// Refill rounds a page runs at most, below 30 cells (ADR-0241 D2.3).
-const REFILL_ROUNDS: u64 = 2;
 /// A position's key and pk in these tests: an `f64` index key of 9 bytes
 /// and a primary key of at most 16.
 const POSITION_BYTES_MAX: u64 = 32;
@@ -803,8 +801,11 @@ fn ql_page_empty() {
         assert!(empty <= misses, "an empty page moves its cursor");
         token = Some(next);
     }
-    // A page examines at most a quota a leg and a refill round: (cells + 2)
-    // × 2,048 entries, so 20,480 misses take at least two empty pages.
-    let bound = misses / ((CELLS + REFILL_ROUNDS as usize) * 2_048);
+    // A page examines at most a quota a leg and a refill round: (cells +
+    // rounds) × 2,048 entries, its rounds the page's one count (ADR-0241
+    // D2.3), so 20,480 misses on 2 cells take at least two empty pages.
+    let cells = u16::try_from(CELLS).expect("a node's cells");
+    let rounds = inf_server::limits::ql_page_receivers(cells).rounds() as usize;
+    let bound = misses / ((CELLS + rounds) * 2_048);
     assert!(empty >= bound, "the quota bounds a page's work: {empty} empty pages");
 }
