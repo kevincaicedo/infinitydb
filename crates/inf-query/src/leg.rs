@@ -71,18 +71,21 @@ pub trait LegSink {
     /// What the sink answers once its page is closed.
     type Closed;
 
-    /// Opens a match at `(key, pk)` whose stored bytes are `stored_len`
-    /// long. The leg appends exactly those bytes to the frame returned,
-    /// through the store's writer and the freeze frames beside it.
+    /// A match at `(key, pk)` whose stored bytes are `stored_len` long,
+    /// written by `write`, the store's writer, into the sink's frame with
+    /// the freeze frames beside it. The sink measures what `write` wrote
+    /// against `stored_len`.
     ///
     /// # Errors
-    /// [`Unfit`]: the match is past the allowance; nothing was written.
+    /// [`Unheld`]: past the allowance (nothing written), or the store's
+    /// write failed or wrote another length (the match cut back).
     fn inline(
         &mut self,
         key: &[u8],
         pk: &[u8],
         stored_len: usize,
-    ) -> Result<(&mut Vec<u8>, &mut FreezeScratch), Unfit>;
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), OpError>,
+    ) -> Result<(), Unheld>;
 
     /// A stub at `(key, pk)`: a first match over the leg's allowance, its
     /// stored length alone.
@@ -102,6 +105,18 @@ pub trait LegSink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unfit;
 
+/// Why the sink holds no part of an inline match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unheld {
+    /// Refused before a byte of it was written: [`Unfit`]'s case.
+    Unfit,
+    /// The store could not write its bytes.
+    Store(OpError),
+    /// The store wrote other than the length it measured, so no page can
+    /// state its body.
+    BodyLength,
+}
+
 /// Why a leg answered no page. Each is the statement's typed error; `Found`
 /// is the gate's, which answers the refusal for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +135,9 @@ pub enum LegError {
     /// under the longest stub. No page can carry it, so the leg answers no
     /// page rather than one that holds nothing it consumed.
     Unfit,
+    /// A match whose stored bytes the store wrote at another length than it
+    /// measured: no page can state its body. The caller drops the frame.
+    BodyLength,
 }
 
 impl From<EvalError> for LegError {
@@ -408,13 +426,17 @@ impl<S: LegSink> Leg<S> {
         let stored_len = view.stored_len(member);
         // A length past `usize` is past every allowance: the sink refuses it.
         let stored = usize::try_from(stored_len).unwrap_or(usize::MAX);
-        if let Ok((frame, freeze)) = self.sink.inline(key, member.key(), stored) {
-            let before = frame.len();
-            view.write_stored(member, frame, freeze).map_err(LegError::Store)?;
-            let written = frame.len().checked_sub(before);
-            debug_assert_eq!(written, Some(stored), "the stored length is the bytes'");
-            self.handed(key, member.key());
-            return Ok(None);
+        let write = |frame: &mut Vec<u8>, freeze: &mut FreezeScratch| {
+            view.write_stored(member, frame, freeze)
+        };
+        match self.sink.inline(key, member.key(), stored, write) {
+            Ok(()) => {
+                self.handed(key, member.key());
+                return Ok(None);
+            }
+            Err(Unheld::Store(error)) => return Err(LegError::Store(error)),
+            Err(Unheld::BodyLength) => return Err(LegError::BodyLength),
+            Err(Unheld::Unfit) => {}
         }
         if self.held > 0 {
             // The plant: `F` passes the match that did not fit, so the

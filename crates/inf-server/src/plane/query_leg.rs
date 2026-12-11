@@ -23,18 +23,18 @@ use core::num::NonZeroU32;
 use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
-    CountEnd, CountReply, HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply, PageReplyWriter,
-    QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
+    CountEnd, CountReply, HeadOverGap, InlineRefused, LegEnd, LegPosition, LegRefusal, PageReply,
+    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
 };
 use inf_query::access::{AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
-    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, run_count_leg,
-    run_leg,
+    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, Unheld,
+    run_count_leg, run_leg,
 };
 use inf_query::limits::QL_SCAN_QUOTA;
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
-use inf_store::{IndexBinding, IndexReadRefusal};
+use inf_store::{IndexBinding, IndexReadRefusal, OpError};
 use inf_wire::Refusal;
 
 use super::*;
@@ -93,9 +93,16 @@ impl LegSink for FrameSink<'_> {
         key: &[u8],
         pk: &[u8],
         stored_len: usize,
-    ) -> Result<(&mut Vec<u8>, &mut FreezeScratch), Unfit> {
-        let frame = self.writer.inline_item(LegPosition { key, pk }, stored_len);
-        Ok((frame.map_err(|_| Unfit)?, &mut *self.freeze))
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), OpError>,
+    ) -> Result<(), Unheld> {
+        let freeze = &mut *self.freeze;
+        let at = LegPosition { key, pk };
+        let body = |frame: &mut Vec<u8>| write(frame, freeze);
+        self.writer.inline_item(at, stored_len, body).map_err(|refused| match refused {
+            InlineRefused::Item(_) => Unheld::Unfit,
+            InlineRefused::Write(error) => Unheld::Store(error),
+            InlineRefused::BodyLength => Unheld::BodyLength,
+        })
     }
 
     fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) -> Result<(), Unfit> {
@@ -352,6 +359,9 @@ fn error_text(error: LegError) -> &'static str {
         // The longest stub fits the allowance (`QL_LEG_BYTES_MAX`'s const
         // assertion), so no leg here reaches it.
         LegError::Unfit => ERR_LEG_INTERNAL,
+        // The store wrote a match at another length than it measured: the
+        // writer cut it back, and the frame is dropped before this line.
+        LegError::BodyLength => ERR_LEG_INTERNAL,
     }
 }
 

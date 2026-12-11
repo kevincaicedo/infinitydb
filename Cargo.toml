@@ -436,6 +436,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_owner_wait_unbounded)',
     'cfg(inf_canary_page_alias_over_rebuilds)',
     'cfg(inf_canary_page_allowance_uncharged)',
+    'cfg(inf_canary_page_body_unchecked)',
     'cfg(inf_canary_page_closed_serves)',
     'cfg(inf_canary_page_head_left_aligned)',
     'cfg(inf_canary_page_open_without_frontier)',

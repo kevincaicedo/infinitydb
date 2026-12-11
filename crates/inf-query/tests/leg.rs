@@ -18,7 +18,7 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_query::access::RangeEdge;
 use inf_query::leg::{
-    CountLeg, CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit,
+    CountLeg, CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, Unheld,
     run_count_leg, run_leg,
 };
 use inf_query::merge::{OrderKey, seek_for};
@@ -125,30 +125,23 @@ struct LegPage {
 }
 
 /// The test's sink: one frame the store writes every inline match into, as
-/// the server's does; each match's bytes are read back from the frame at
-/// the next call. It holds the allowance as the server's step writer does,
-/// charging `item_bytes` before an item opens and refusing a stub beside
-/// an item. `closed` is set by `close`, which takes the sink.
+/// the server's does, each match's bytes read back as written. It holds the
+/// allowance as the server's step writer does, charging `item_bytes` before
+/// an item is written and refusing a stub beside an item, and measures each
+/// body against its stated length; `skewed` states one byte more, as a
+/// store whose measure and writer disagree. `closed` is set by `close`,
+/// which takes the sink.
 #[derive(Default)]
 struct Collect {
     frame: Vec<u8>,
     freeze: FreezeScratch,
     room: usize,
-    open: Option<(Vec<u8>, Vec<u8>, usize)>,
+    skewed: bool,
     items: Vec<LegItem>,
     closed: Option<(PageEnd, Frontier)>,
 }
 
 type Frontier = Option<(Vec<u8>, Vec<u8>)>;
-
-impl Collect {
-    fn settle(&mut self) {
-        if let Some((key, pk, at)) = self.open.take() {
-            let body = LegBody::Inline(self.frame[at..].to_vec());
-            self.items.push(LegItem { key, pk, body });
-        }
-    }
-}
 
 impl Collect {
     fn with_room(room: usize) -> Collect {
@@ -172,16 +165,24 @@ impl LegSink for Collect {
         key: &[u8],
         pk: &[u8],
         stored_len: usize,
-    ) -> Result<(&mut Vec<u8>, &mut FreezeScratch), Unfit> {
-        self.settle();
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), inf_store::OpError>,
+    ) -> Result<(), Unheld> {
         let stubbed = self.items.iter().any(|item| matches!(item.body, LegBody::Stub { .. }));
-        self.charge(item_bytes(key.len(), pk.len(), Some(stored_len)), stubbed)?;
-        self.open = Some((key.to_vec(), pk.to_vec(), self.frame.len()));
-        Ok((&mut self.frame, &mut self.freeze))
+        let cost = item_bytes(key.len(), pk.len(), Some(stored_len));
+        self.charge(cost, stubbed).map_err(|Unfit| Unheld::Unfit)?;
+        let at = self.frame.len();
+        write(&mut self.frame, &mut self.freeze).map_err(Unheld::Store)?;
+        let stated = stored_len + usize::from(self.skewed);
+        if self.frame.len() - at != stated {
+            self.frame.truncate(at);
+            return Err(Unheld::BodyLength);
+        }
+        let body = LegBody::Inline(self.frame[at..].to_vec());
+        self.items.push(LegItem { key: key.to_vec(), pk: pk.to_vec(), body });
+        Ok(())
     }
 
     fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) -> Result<(), Unfit> {
-        self.settle();
         self.charge(item_bytes(key.len(), pk.len(), None), !self.items.is_empty())?;
         let body = LegBody::Stub { stored_len };
         self.items.push(LegItem { key: key.to_vec(), pk: pk.to_vec(), body });
@@ -189,7 +190,6 @@ impl LegSink for Collect {
     }
 
     fn close(mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) -> Collect {
-        self.settle();
         self.closed = Some((end, frontier.map(|(k, p)| (k.to_vec(), p.to_vec()))));
         self
     }
@@ -260,6 +260,23 @@ fn a_leg_writes_its_matches_once_into_one_frame() {
     let sink = read.expect("serves").expect("exists").expect("a page");
     let expected: Vec<u8> = [stored(1), stored(2), stored(3)].concat();
     assert_eq!(sink.frame, expected, "each match written once, in T, into the one frame");
+}
+
+/// A match the store writes at another length than it measured is no
+/// page's: the sink cuts it back and the leg answers `BodyLength`, the
+/// statement's error, never a page whose item states a body it lacks.
+#[test]
+fn a_match_written_off_its_measured_length_is_the_legs_error() {
+    let docs: [(&[u8], i64, Option<Nanos>); 2] = [(b"a", 1, None), (b"b", 2, None)];
+    let mut ks = fixture(&docs);
+    let all = RangeEdge::Unbounded;
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    let request = request(&all, &all);
+    let skewed = Collect { skewed: true, ..Collect::with_room(ROOM) };
+    let read = ks.with_index(NS, BINDING, T0, |view| run_leg(view, &request, &mut meter, skewed));
+    let answer = read.expect("serves").expect("exists").map(|sink| sink.items.len());
+    assert_eq!(answer, Err(LegError::BodyLength), "the leg's error, no page");
 }
 
 #[test]

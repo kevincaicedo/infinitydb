@@ -1156,12 +1156,15 @@ pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
     let mut writer = PageReplyWriter::begin(out, head, usize::MAX);
     for item in &page.items {
         let written = match item.body {
-            ItemBody::Inline(bytes) => {
-                writer.inline_item(item.at, bytes.len()).map(|out| out.extend_from_slice(bytes))
-            }
-            ItemBody::Stub { stored_len } => writer.stub_item(item.at, stored_len),
+            ItemBody::Inline(bytes) => writer
+                .inline_item(item.at, bytes.len(), |out| {
+                    out.extend_from_slice(bytes);
+                    Ok::<(), core::convert::Infallible>(())
+                })
+                .is_ok(),
+            ItemBody::Stub { stored_len } => writer.stub_item(item.at, stored_len).is_ok(),
         };
-        debug_assert_eq!(written, Ok(()), "a page of its shape is written whole");
+        debug_assert!(written, "a page of its shape is written whole");
     }
     let start = writer.finish(page.end, page.frontier);
     debug_assert_eq!(start, Ok(base), "an exact gap holds the head where the reply starts");
@@ -1178,6 +1181,9 @@ pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
 /// included, is charged its encoded bytes before a byte of it is written,
 /// and one past the allowance is refused, typed. So a reply whose caller
 /// sized the gap and the allowance to one chunk cannot be written past it.
+/// An inline item's body is written by its owner inside the writer's call
+/// and measured there against the length its prefix states, so no reply
+/// states a body other than the one it carries.
 pub struct PageReplyWriter<'b> {
     out: &'b mut Vec<u8>,
     /// The gap's first byte in `out`, and the first byte past it.
@@ -1187,8 +1193,6 @@ pub struct PageReplyWriter<'b> {
     room: usize,
     items: usize,
     stub: bool,
-    /// The open inline item's body: its first byte and stated length.
-    body: Option<(usize, usize)>,
 }
 
 /// The head did not fit the gap [`PageReplyWriter::begin`] left: the
@@ -1204,6 +1208,20 @@ pub enum ItemRefused {
     /// A stub beside another item: a stub is its page's one item (ADR-0141
     /// D4), the leg's first match over its allowance.
     NotAlone,
+}
+
+/// An inline item the step writer holds no part of: the frame is cut back
+/// to its first byte and its charge returned, so the frame holds the items
+/// before it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum InlineRefused<E> {
+    /// Refused before a byte of it was written.
+    Item(ItemRefused),
+    /// Its owner's write failed.
+    Write(E),
+    /// Its owner wrote other than the length its prefix states: the reply
+    /// would state a body it does not carry.
+    BodyLength,
 }
 
 impl<'b> PageReplyWriter<'b> {
@@ -1222,29 +1240,49 @@ impl<'b> PageReplyWriter<'b> {
         let gap_end = base.saturating_add(head_bytes_max);
         out.resize(gap_end, 0);
         let room = items_bytes_max;
-        PageReplyWriter { out, base, gap_end, room, items: 0, stub: false, body: None }
+        PageReplyWriter { out, base, gap_end, room, items: 0, stub: false }
     }
 
-    /// Opens an inline item at `at` whose stored bytes are `stored_len`
-    /// long: its position, tag and length are written, and the caller
-    /// appends exactly those bytes to the frame returned.
+    /// An inline item at `at` whose stored bytes are `stored_len` long: its
+    /// position, tag and length are written, then `body` appends the stored
+    /// bytes to the frame and is measured against `stored_len`, one
+    /// subtraction an item, in every build.
     ///
     /// # Errors
-    /// [`ItemRefused`]: the item is past the allowance, or follows a stub;
-    /// nothing of it is written.
-    pub fn inline_item(
+    /// [`InlineRefused`]: the item is past the allowance or follows a stub
+    /// (nothing of it written), or `body` failed or wrote another length
+    /// (the item cut back). An owner that cuts the frame below the item's
+    /// first byte spoils the items before it, and the frame is no reply.
+    pub fn inline_item<E>(
         &mut self,
         at: LegPosition<'_>,
         stored_len: usize,
-    ) -> Result<&mut Vec<u8>, ItemRefused> {
-        self.close_body();
-        self.charge(page_item_len(at.key.len(), at.pk.len(), Some(stored_len)), self.stub)?;
+        body: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), InlineRefused<E>> {
+        let room = self.room;
+        self.charge(page_item_len(at.key.len(), at.pk.len(), Some(stored_len)), self.stub)
+            .map_err(InlineRefused::Item)?;
+        let item_start = self.out.len();
         encode_position(at, self.out);
         self.out.push(ITEM_INLINE);
         varint::encode_u64(stored_len as u64, self.out);
-        self.body = Some((self.out.len(), stored_len));
-        self.count();
-        Ok(self.out)
+        let body_start = self.out.len();
+        let refused = match body(self.out) {
+            Err(error) => InlineRefused::Write(error),
+            Ok(()) => {
+                let written = self.out.len().checked_sub(body_start);
+                // The plant: the body is taken at its word, so the reply
+                // states a length its body does not carry.
+                if written == Some(stored_len) || cfg!(inf_canary_page_body_unchecked) {
+                    self.count();
+                    return Ok(());
+                }
+                InlineRefused::BodyLength
+            }
+        };
+        self.out.truncate(item_start);
+        self.room = room;
+        Err(refused)
     }
 
     /// A stub at `at`: its position and stored length alone.
@@ -1253,7 +1291,6 @@ impl<'b> PageReplyWriter<'b> {
     /// [`ItemRefused`]: the page holds an item, or the stub is past the
     /// allowance; nothing of it is written.
     pub fn stub_item(&mut self, at: LegPosition<'_>, stored_len: u64) -> Result<(), ItemRefused> {
-        self.close_body();
         self.charge(page_item_len(at.key.len(), at.pk.len(), None), self.items > 0)?;
         encode_position(at, self.out);
         self.out.push(ITEM_STUB);
@@ -1284,11 +1321,10 @@ impl<'b> PageReplyWriter<'b> {
     /// # Errors
     /// [`HeadOverGap`] when the head is longer than the gap.
     pub fn finish(
-        mut self,
+        self,
         end: LegEnd,
         frontier: Option<LegPosition<'_>>,
     ) -> Result<usize, HeadOverGap> {
-        self.close_body();
         debug_assert_eq!(
             head_shape(end, frontier.is_some(), self.items, usize::from(self.stub)),
             Ok(()),
@@ -1316,15 +1352,6 @@ impl<'b> PageReplyWriter<'b> {
         self.out.copy_within(tail.., start);
         self.out.truncate(tail);
         Ok(start)
-    }
-
-    /// The open inline item's body is whole: its owner wrote exactly the
-    /// length its prefix states.
-    fn close_body(&mut self) {
-        if let Some((start, len)) = self.body.take() {
-            let written = self.out.len().checked_sub(start);
-            debug_assert_eq!(written, Some(len), "an item's body is its stated length");
-        }
     }
 
     /// One more item.
@@ -2175,6 +2202,10 @@ mod tests {
             (seed!("page_reply_refused_carries"), CodecError::RefusedLegCarries),
             (seed!("page_reply_open_no_frontier"), CodecError::OpenLegWithoutFrontier),
             (seed!("page_reply_items_no_frontier"), CodecError::ItemsWithoutFrontier),
+            // A body stated a byte longer, then shorter, than the reply holds:
+            // what a writer that took its owner's word would emit.
+            (seed!("page_reply_body_over"), CodecError::Truncated),
+            (seed!("page_reply_body_under"), CodecError::TrailingBytes),
         ];
         for (bytes, error) in pages {
             assert_eq!(decode_page_reply(bytes), Err(error));
@@ -2931,8 +2962,7 @@ mod tests {
         for item in &page.items {
             match item.body {
                 ItemBody::Inline(bytes) => {
-                    let out = writer.inline_item(item.at, bytes.len()).expect("inside its items");
-                    out.extend_from_slice(bytes);
+                    writer.inline_item(item.at, bytes.len(), put(bytes)).expect("inside its items");
                 }
                 ItemBody::Stub { stored_len } => {
                     writer.stub_item(item.at, stored_len).expect("a stub alone");
@@ -2944,6 +2974,45 @@ mod tests {
         frame[start..].to_vec()
     }
 
+    /// An inline item's owner that appends `bytes`.
+    fn put(bytes: &[u8]) -> impl FnOnce(&mut Vec<u8>) -> Result<(), core::convert::Infallible> {
+        move |out| {
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    /// An inline item's body is measured against its stated length in every
+    /// build: one a byte short or long is refused typed and cut back, the
+    /// items before it kept, and the reply written after it is the one the
+    /// reader takes. A failed owner's item is cut back alike. Planted
+    /// (`page_body_unchecked`), the body is taken at its word and the reply
+    /// states a length the reader refuses.
+    #[test]
+    fn a_body_off_its_stated_length_is_refused_and_cut_back() {
+        let at = LegPosition { key: b"key", pk: b"doc:1" };
+        let one = page_item_len(at.key.len(), at.pk.len(), Some(2));
+        for body in [&b"\x01"[..], &b"\x01\x02\x03"[..]] {
+            let mut frame = Vec::new();
+            let mut writer = PageReplyWriter::begin(&mut frame, PAGE_HEAD_BYTES_MAX, 2 * one);
+            writer.inline_item(at, 2, put(b"\x01\x02")).expect("an item of its length");
+            let refused = writer.inline_item(at, 2, put(body));
+            assert_eq!(refused, Err(InlineRefused::BodyLength), "a body of {} bytes", body.len());
+            let failed = writer.inline_item(at, 2, |out| {
+                out.push(9);
+                Err("the owner's error")
+            });
+            assert_eq!(failed, Err(InlineRefused::Write("the owner's error")));
+            // Both charges returned: the allowance still holds the second item.
+            writer.inline_item(at, 2, put(b"\x03\x04")).expect("the allowance returned");
+            let start = writer.finish(LegEnd::Budget, Some(at)).expect("the gap holds the head");
+            let page = decode_page_reply(&frame[start..]).expect("a reply the reader takes");
+            let bodies: Vec<_> = page.items.iter().map(|item| item.body).collect();
+            let kept = [ItemBody::Inline(b"\x01\x02"), ItemBody::Inline(b"\x03\x04")];
+            assert_eq!(bodies, kept, "the refused items are cut back, the others kept");
+        }
+    }
+
     /// A head longer than the gap the writer left is refused typed, never
     /// written over the items.
     #[test]
@@ -2951,7 +3020,7 @@ mod tests {
         let at = LegPosition { key: b"key", pk: b"doc:1" };
         let mut frame = Vec::new();
         let mut writer = PageReplyWriter::begin(&mut frame, 4, usize::MAX);
-        writer.inline_item(at, 2).expect("no allowance").extend_from_slice(b"\x01\x02");
+        writer.inline_item(at, 2, put(b"\x01\x02")).expect("no allowance");
         assert_eq!(writer.finish(LegEnd::Budget, Some(at)), Err(HeadOverGap));
     }
 
@@ -2966,11 +3035,18 @@ mod tests {
         let one = page_item_len(at.key.len(), at.pk.len(), Some(2));
         let mut frame = Vec::new();
         let mut writer = PageReplyWriter::begin(&mut frame, 0, one + one - 1);
-        writer.inline_item(at, 2).expect("inside the allowance").extend_from_slice(b"\x01\x02");
-        let refused = writer.inline_item(at, 2).map(|out| out.len());
-        assert_eq!(refused, Err(ItemRefused::OverAllowance), "one byte past the allowance");
-        // The last byte's item is opened: all of it but the body its caller writes.
-        assert_eq!(writer.inline_item(at, 1).map(|out| out.len()), Ok(one + one - 2));
+        writer.inline_item(at, 2, put(b"\x01\x02")).expect("inside the allowance");
+        let refused = writer.inline_item(at, 2, put(b"\x01\x02"));
+        let over = Err(InlineRefused::Item(ItemRefused::OverAllowance));
+        assert_eq!(refused, over, "one byte past the allowance");
+        // The last byte's item is opened: all of it but the body its owner writes.
+        let mut opened = 0;
+        let last = writer.inline_item(at, 1, |out| {
+            opened = out.len();
+            out.push(7);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        assert_eq!((last, opened), (Ok(()), one + one - 2));
         let mut frame = Vec::new();
         let stub = page_item_len(at.key.len(), at.pk.len(), None);
         let mut writer = PageReplyWriter::begin(&mut frame, 0, stub - 1);
@@ -2986,14 +3062,15 @@ mod tests {
         let at = LegPosition { key: b"key", pk: b"doc:1" };
         let mut frame = Vec::new();
         let mut writer = PageReplyWriter::begin(&mut frame, 0, usize::MAX);
-        writer.inline_item(at, 1).expect("an item").push(7);
+        writer.inline_item(at, 1, put(&[7])).expect("an item");
         assert_eq!(writer.stub_item(at, 9), Err(ItemRefused::NotAlone), "a stub after an item");
         let written = frame.len();
         let mut frame = Vec::new();
         let mut writer = PageReplyWriter::begin(&mut frame, 0, usize::MAX);
         writer.stub_item(at, 9).expect("a stub alone");
-        let behind = writer.inline_item(at, 1).map(|out| out.len());
-        assert_eq!(behind, Err(ItemRefused::NotAlone), "an item behind a stub");
+        let behind = writer.inline_item(at, 1, put(&[7]));
+        let alone = Err(InlineRefused::Item(ItemRefused::NotAlone));
+        assert_eq!(behind, alone, "an item behind a stub");
         assert_eq!(written, page_item_len(at.key.len(), at.pk.len(), Some(1)));
     }
 

@@ -2219,6 +2219,9 @@ ordered_rows=(
   # The step writer holds a leg's allowance: an item past it is refused before it writes
   # (ADR-0142 A1.3). Planted, the allowance is not charged and the item is written.
   "inf_canary_page_allowance_uncharged crate-test inf-fabric lib an_item_past_the_allowance_is_refused_before_it_writes one byte past the allowance"
+  # The step writer measures an inline item's body against its stated length as it is
+  # written, so it emits no reply the reader refuses. Planted, the body is taken at its word.
+  "inf_canary_page_body_unchecked crate-test inf-fabric lib a_body_off_its_stated_length_is_refused_and_cut_back a body of"
   # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
   # Planted, the gate reads no state, and a walking copy serves.
   "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
