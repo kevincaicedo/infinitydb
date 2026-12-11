@@ -589,8 +589,9 @@ fn ql_page_cursor_bound() {
 
 /// The forms this build does not serve answer their line, byte for byte,
 /// before any frame: a `$key` point and a `.SCAN` statement (the stub's
-/// fetch is the last row of the not-served table: a document over one leg's
-/// stored bytes). The same bytes in RESP3, the arity and syntax lines too;
+/// fetch, the table's last row, is `ql_page_stub_not_served`'s, since only a
+/// page that meets the stub first answers it). The same bytes in RESP3, the
+/// arity and syntax lines too;
 /// a RESP2 subscriber's guard line; and the unavailable guard's line in both
 /// protocols, on a memory-only node whose `--conn-default-ns` names no
 /// namespace, until `SELECT` binds the connection and the statement reaches
@@ -635,6 +636,34 @@ fn ql_page_not_served_and_guards() {
 /// with a cursor and no pair (legs that spent their quota matching nothing),
 /// each its literal and never the end, then the match's page, its cursor
 /// null. Only a null cursor ends a statement.
+/// A document over one leg's bytes (64,241 stored bytes) is a stub its leg
+/// ships alone: the page before it stands, its last pair the document
+/// before the stub and its cursor there, and the page that meets the stub
+/// first answers the stub fetch's not-served line, in both protocols.
+#[test]
+fn ql_page_stub_not_served() {
+    let server = start("stub", 1);
+    let big = format!("{{\"price\":2,\"pad\":\"{}\"}}", "x".repeat(70_000));
+    let docs: Vec<(String, String)> = vec![
+        ("doc:0".into(), "{\"price\":0}".into()),
+        ("doc:1".into(), "{\"price\":1}".into()),
+        ("doc:2".into(), big),
+    ];
+    let pairs = seed(&server, &docs);
+    let stub = b"-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n";
+    let mut c = Conn::open(server.port).expect("connect");
+    for resp3 in [false, true] {
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let first = c.call(&["INF.QL", RANGE]);
+        let cursor = cursor_of(&first).expect("the page before the stub ends at a cursor");
+        assert_eq!(first, page(Some(&cursor), resp3, &pairs[..2]), "resp3 {resp3}");
+        let token = String::from_utf8(cursor).expect("a token is text");
+        assert_eq!(c.call(&["INF.QL", RANGE, &token]), stub, "the stub's line, resp3 {resp3}");
+    }
+}
+
 #[test]
 fn ql_page_empty() {
     let server = start("empty", CELLS);
