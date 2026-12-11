@@ -555,7 +555,9 @@ fn ql_page_empty() {
     let server = start("empty", CELLS);
     let misses = 10 * 2_048;
     let docs: Vec<(String, String)> = (0..=misses)
-        .map(|i| (format!("doc:{i}"), format!("{{\"price\":{i},\"hit\":{}}}", u8::from(i == misses))))
+        .map(|i| {
+            (format!("doc:{i}"), format!("{{\"price\":{i},\"hit\":{}}}", u8::from(i == misses)))
+        })
         .collect();
     let pairs = seed(&server, &docs);
     let mut c = Conn::open(server.port).expect("connect");
