@@ -145,7 +145,8 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let resume = CursorResume { key: b"k", pk: b"a", limit_remaining: None, cell: None };
     let token = cursor::encode(&scope, &resume).expect("a token");
     let text = token.as_str().to_owned();
-    let resume = Page { cursor: PageCursor::Resume(token), gather: gather(&node, 1), emitted: vec![] };
+    let resume =
+        Page { cursor: PageCursor::Resume(token), gather: gather(&node, 1), emitted: vec![] };
     let want = format!("*2\r\n${}\r\n{text}\r\n*0\r\n", text.len());
     assert_eq!(render(&resume, Protocol::Resp3), want.into_bytes());
     let longest = inf_query::limits::QL_CURSOR_TEXT_MAX;
@@ -181,7 +182,8 @@ fn of_rank(rank: u8) -> QlFailure {
 }
 
 fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
-    let page = LegPage { cell: CellId(cell), end: PageEnd::Exhausted, items: vec![], frontier: None };
+    let page =
+        LegPage { cell: CellId(cell), end: PageEnd::Exhausted, items: vec![], frontier: None };
     Some(Ok(page))
 }
 
