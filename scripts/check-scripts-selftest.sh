@@ -3889,6 +3889,8 @@ case "$1:$planted:${RUSTFLAGS:-}" in
     build:yes:*) printf '#!/usr/bin/env bash\necho "inf-sim: ORACLE VIOLATION: TOKEN VIOLATION seed 0x1 cell 0: the rule broke"\nexit 1\n' >"$dir/release/inf-sim" ;;
     test:no:* | test:yes:*inf_canary_toothless*) echo "test the_row ... ok"; exit 0 ;;
     test:yes:*) echo "panicked: WITNESS: a stale effect"; echo "test the_row ... FAILED"; exit 101 ;;
+    clippy:no:* | clippy:yes:*inf_canary_toothless*) echo "    Checking fake"; exit 0 ;;
+    clippy:yes:*) echo 'warning: holding a disallowed type across an await point `fake::Held`'; exit 0 ;;
 esac
 chmod +x "$dir/release/inf-sim"
 EOF
@@ -3931,6 +3933,22 @@ expect_output "canaries: a lane copy with a Loom row catches it" "sim-canaries: 
 expect green "canaries: the Loom plant built in its cfg's directory" grep -qx "cold canary-inf_canary_m" "$dir/planted-dirs"
 expect green "canaries: no planted directory is left after the Loom row" test -z "$(ls -d "$dir"/target/canary-* 2>/dev/null)"
 expect green "canaries: the plain Loom tree stays" test -d "$dir/target/loom"
+# A clippy row's plant builds in its cfg's directory and must name its entry
+# (ADR-0241 I2); a planted build that names nothing, as an entry that resolves
+# to nothing would, is not caught.
+dir="$work/canary-disk-clippy"
+mkdir -p "$dir"
+lane_cargo "$dir/cargo"
+canary_lane "$dir" "inf_canary_m clippy fake fake::Held"
+expect_output "canaries: a lane copy with a clippy row catches it" "sim-canaries: 1 canaries caught" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+expect green "canaries: the clippy plant built in its cfg's directory" grep -qx "cold canary-inf_canary_m" "$dir/planted-dirs"
+dir="$work/canary-clippy-silent"
+mkdir -p "$dir"
+lane_cargo "$dir/cargo"
+canary_lane "$dir" "inf_canary_toothless clippy fake fake::Held"
+expect_red_because "canaries: a clippy row whose plant names nothing is not caught" "NOT CAUGHT: the planted build names no await held of fake::Held" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+canary_lane "$dir" "inf_canary_m clippy fake not-a-path"
+expect_red_because "canaries: a clippy row's entry is a path" "malformed row: inf_canary_m clippy fake not-a-path" env -u CARGO_TARGET_DIR -u INF_CANARY_HOST INF_CANARY_TABLE_ONLY=1 INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 # The process-group premise: the lane's own table is read with its tree, and a
 # Rust file under crates/, bins/ or tests/ that spells a way out of a process
 # group is a scope error naming its line, each spelling, before any build.

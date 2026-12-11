@@ -11,7 +11,7 @@
 # A canary the fleet never plants
 # proves nothing; `bins/inf-sim/tests/lanes.rs` fails when a cfg in the
 # workspace's `check-cfg` list has no row here.
-# Four row kinds:
+# Five row kinds:
 #   `<cfg> <scenario> <expected violation substring> [flags…]` — an
 #     `inf-sim` scenario (a sweep where one seed may not reach the rule).
 #     A row whose flags carry their own `--seed` runs at that seed whatever
@@ -50,6 +50,14 @@
 #     free piece of the model's own assertion: a Loom budget panic, the
 #     model's VACUOUS check or an `expect` also fail the test, and none of
 #     them is the oracle seeing the stale effect;
+#   `<cfg> clippy <package>[/<feature>[,<feature>…]] <path>` — the
+#     package's library under clippy, for an entry of clippy.toml's
+#     `await-holding-invalid-types` that only a planted `await` can show
+#     resolving (ADR-0241 I2): the planted build (`--cfg` in RUSTFLAGS, in
+#     the cfg's directory) must print clippy's `holding a disallowed type
+#     across an await point `<path>``, and the plain build must pass clippy
+#     and print no such line for the path. A misspelt or renamed entry
+#     resolves to nothing, so its planted build names nothing: not caught;
 #   `<cfg> binary <instrument>[/<feature>[,<feature>…]] <token> <flags…>` —
 #     the node built twice and read by an `inf-bench` instrument, for a
 #     plant whose evidence only the running node shows: its resident memory
@@ -91,9 +99,9 @@
 # before its plant is built. A crate-test or loom control runs with
 # `--show-output`, so a passing test's own prints are read too.
 # A row's label, `<cfg> <kind> <subject>`, heads every line about it (one
-# cfg owns many rows): the kind `crate-test`, `loom`, `scenario` or
-# `binary`, the subject the test's name, the scenario and its flags, or the
-# instrument. Every row is read before the first build: a cfg that is not
+# cfg owns many rows): the kind `crate-test`, `clippy`, `loom`, `scenario`
+# or `binary`, the subject the test's name, the clippy entry's path, the
+# scenario and its flags, or the instrument. Every row is read before the first build: a cfg that is not
 # `inf_canary_<name>`, the name of letters, digits and `_` (the cfg names
 # the row's planted directory), a wrong arity for its kind, an empty feature
 # list, a target other than `lib`, `bin` or `test:NAME`, an instrument or token
@@ -3282,6 +3290,7 @@ binary_flags_ok() {
 kind_deadline_s() {
   case "$1" in
     crate-test) echo 600 ;;
+    clippy) echo 600 ;;
     loom) echo 360 ;;
     binary) echo 600 ;;
     build) echo 3600 ;;
@@ -3335,6 +3344,10 @@ row_ok() {
         && [[ "${parts[3]}" =~ ^(lib|bin|test:[A-Za-z0-9_-]+)$ ]]
       ;;
     loom) [ "${#parts[@]}" -eq 5 ] ;;
+    clippy)
+      [ "${#parts[@]}" -eq 4 ] && crate_package_ok "${parts[2]}" \
+        && [[ "${parts[3]}" =~ ^[a-z_][a-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+$ ]]
+      ;;
     binary)
       [ "${#parts[@]}" -ge 5 ] && [[ "${parts[2]}" =~ $binary_instrument ]] \
         && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[2]}" "${parts[@]:4}"
@@ -3349,6 +3362,7 @@ row_ok() {
 row_label() {
   case "$2" in
     crate-test) echo "$1 crate-test $5" ;;
+    clippy) echo "$1 clippy $4" ;;
     loom) echo "$1 loom $4" ;;
     binary) echo "$1 binary $3" ;;
     *) echo "$1 scenario $2${4:+ ${*:4}}" ;;
@@ -3945,6 +3959,50 @@ crate_test() {
   fi
 }
 
+# clippy_row <label> <cfg> <package[/features]> <path>: the package's library
+# under clippy, plain then planted, each leg under the row's deadline: the
+# plain build passes and names no await held of <path>, the planted one
+# names it (ADR-0241 I2).
+clippy_row() {
+  local label=$1 cfg=$2 spec=$3 path=$4 package=${3%%/*} status printed
+  local witness="holding a disallowed type across an await point \`$path\`"
+  local -a leg features=()
+  if [ "$spec" != "$package" ]; then features=(--features "${spec#*/}"); fi
+  echo "== canary $label: $spec's library under clippy on the plain build must name no $path"
+  leg_run "$row_deadline_s" "$row_deadline_from" "$control" "$CARGO" clippy -p "$package" --lib \
+    ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT"
+  status=$run_status
+  if [ "$run_late" -eq 1 ]; then
+    hung_red plain "$run_late_s" "$run_late_whose" "$control"
+    return
+  fi
+  if [ "$status" -ne 0 ]; then
+    plain_red "clippy" "$control"
+    return
+  fi
+  if printed=$(control_names "$witness" "$control"); then
+    refuse_printed witness "$witness"
+    return
+  fi
+  controls_green=$((controls_green + 1))
+  if [ "$controls_only" -eq 1 ]; then return; fi
+  echo "== canary $label: $spec's library under clippy on the planted build must name $path"
+  leg=(env "RUSTFLAGS=--cfg $cfg" "$CARGO" clippy -p "$package" --lib
+    ${features[@]+"${features[@]}"} --target-dir "$TARGET_ROOT/canary-$cfg")
+  leg_run "$row_deadline_s" "$row_deadline_from" "$log" "${leg[@]}"
+  if [ "$run_late" -eq 1 ]; then
+    hung_red planted "$run_late_s" "$run_late_whose" "$log"
+  elif grep -Fq -- "$witness" "$log"; then
+    echo "   caught: $(grep -F -m1 -- "$witness" "$log" | cut -c1-160)"
+    caught=$((caught + 1))
+  else
+    echo "   NOT CAUGHT: the planted build names no await held of $path (an entry that"
+    echo "   resolves to nothing, or a plant that holds nothing across its await):"
+    red_excerpt "$log"
+    fail=1
+  fi
+}
+
 # loom_test <label> <cfg> <package> <test name> <witness>: the model under
 # `--cfg loom`, planted and plain, each in its own target dir (RUSTFLAGS
 # differ), each leg under the row's deadline (row_deadline_s).
@@ -4430,7 +4488,8 @@ for row in "${rows[@]}"; do
   fi
   case "$kinds:${parts[1]}" in
     " binary":* | *:binary) kinds=" binary" ;;
-    " alone":*) ;;
+    " alone":* | " clippy":*) ;;
+    *:clippy) kinds=" clippy" ;;
     *:crate-test | *:loom)
       if runs_alone "${parts[@]}"; then
         kinds=" alone"
@@ -4461,7 +4520,7 @@ ahead_build() {
     case "${parts[1]}" in
       crate-test) key="test:${parts[2]}:${parts[3]}" ;;
       loom) key="loom:$package" ;;
-      binary) continue ;;
+      binary | clippy) continue ;;
       *)
         [ "$sim_built" -eq 1 ] || continue
         key=sim
@@ -4601,6 +4660,7 @@ for index in "${!rows[@]}"; do
       case "${cfg_kinds[$cfg_index]}" in
         " binary") alone="a binary row" ;;
         " alone") alone="a test .config/nextest.toml runs alone" ;;
+        " clippy") alone="a clippy row, which builds its own leg" ;;
         *) alone= ;;
       esac
       if [ -n "$alone" ]; then
@@ -4620,7 +4680,7 @@ for index in "${!rows[@]}"; do
   row_deadline_from="the row's"
   if [ -z "$row_deadline_s" ]; then
     case "${parts[1]}" in
-      crate-test | loom | binary) row_deadline_from="the ${parts[1]}" ;;
+      crate-test | clippy | loom | binary) row_deadline_from="the ${parts[1]}" ;;
       *) row_deadline_from="the scenario" ;;
     esac
     row_deadline_s=$(kind_deadline_s "${parts[1]}")
@@ -4632,6 +4692,7 @@ for index in "${!rows[@]}"; do
       crate_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" "${parts[*]:5}"
       ;;
     loom) loom_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" ;;
+    clippy) clippy_row "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" ;;
     binary) binary_row "$label" "${parts[0]}" "${parts[@]:2}" ;;
     *) scenario_row "$label" "${parts[0]}" "${parts[@]:1}" ;;
   esac
