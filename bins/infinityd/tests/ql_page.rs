@@ -55,18 +55,41 @@ impl Drop for Server {
     }
 }
 
+/// How a test's node boots: on its own data directory, or memory-only with
+/// `--conn-default-ns` naming a namespace, so a connection starts bound to it.
+enum Boot<'a> {
+    DataDir,
+    DefaultNs(&'a str),
+}
+
+/// A connection's line while its configured default namespace does not exist.
+const UNAVAILABLE: &[u8] =
+    b"-ERR configured default namespace is unavailable; use SELECT or INF.NS USE\r\n";
+
 fn start(tag: &str, cells: usize) -> Server {
+    start_as(tag, cells, Boot::DataDir)
+}
+
+fn start_as(tag: &str, cells: usize, boot: Boot<'_>) -> Server {
     let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/e2e-ql-page")
         .join(format!("{tag}-{}-{}", std::process::id(), unique()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("data dir");
     let stderr = dir.join("stderr");
-    let mut child = NodeBinary::built()
-        .command()
-        .args(["--port", "0", "--cells", &cells.to_string(), "--data-dir"])
-        .arg(&dir)
-        .args(["--device-probe", "off"])
+    let command = NodeBinary::built().command().args([
+        "--port",
+        "0",
+        "--cells",
+        &cells.to_string(),
+        "--device-probe",
+        "off",
+    ]);
+    let command = match boot {
+        Boot::DataDir => command.arg("--data-dir").arg(&dir),
+        Boot::DefaultNs(name) => command.args(["--conn-default-ns", name]),
+    };
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
@@ -81,8 +104,14 @@ fn start(tag: &str, cells: usize) -> Server {
             .lines()
             .find_map(|line| line.strip_prefix("infinityd: listening on "))
             .and_then(|port| port.trim().parse().ok());
+        // Serving: `DBSIZE` answers its integer, or the guard's line on a
+        // connection whose default namespace does not exist.
+        let serving = |mut c: Conn| {
+            let reply = c.call(&["DBSIZE"]);
+            reply.starts_with(b":") || reply == UNAVAILABLE
+        };
         if let Some(port) = port
-            && Conn::open(port).is_some_and(|mut c| c.call(&["DBSIZE"]).starts_with(b":"))
+            && Conn::open(port).is_some_and(serving)
         {
             return Server { child, port };
         }
@@ -562,7 +591,10 @@ fn ql_page_cursor_bound() {
 /// before any frame: a `$key` point and a `.SCAN` statement (the stub's
 /// fetch is the last row of the not-served table: a document over one leg's
 /// stored bytes). The same bytes in RESP3, the arity and syntax lines too;
-/// and a RESP2 subscriber's guard line.
+/// a RESP2 subscriber's guard line; and the unavailable guard's line in both
+/// protocols, on a memory-only node whose `--conn-default-ns` names no
+/// namespace, until `SELECT` binds the connection and the statement reaches
+/// its own refusal.
 #[test]
 fn ql_page_not_served_and_guards() {
     let (server, _) = seeded("not-served");
@@ -589,6 +621,14 @@ fn ql_page_not_served_and_guards() {
     let guard = "-ERR Can't execute 'inf.ql': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / \
                  QUIT / RESET are allowed in this context\r\n";
     assert_eq!(sub.call(&["INF.QL", RANGE]), guard.as_bytes(), "the subscriber guard");
+    let closed = start_as("unavailable", CELLS, Boot::DefaultNs("ledger"));
+    let mut c = Conn::open(closed.port).expect("connect");
+    assert_eq!(c.call(&["INF.QL", RANGE]), UNAVAILABLE, "the unavailable guard, RESP2");
+    assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+    assert_eq!(c.call(&["INF.QL", RANGE]), UNAVAILABLE, "the unavailable guard, RESP3");
+    assert_eq!(c.call(&["SELECT", "0"]), b"+OK\r\n");
+    let unknown = b"-ERR unknown namespace 'docs'\r\n";
+    assert_eq!(c.call(&["INF.QL", RANGE]), unknown, "bound, the statement's own refusal");
 }
 
 /// Nothing matches for 10 × `QL_SCAN_QUOTA` entries, then one match: pages
