@@ -32,6 +32,15 @@ pub const DOC_SCRATCH_BYTES: &str = "doc_scratch_bytes";
 pub const DOC_PATH_CACHE_BYTES: &str = "doc_path_cache_bytes";
 pub const WIRE_BUFFERS_BYTES: &str = "wire_buffers_bytes";
 pub const CONN_STATE_BYTES: &str = "conn_state_bytes";
+/// A cell's `INF.QL` leg frame, reserved with its plane: the frame's
+/// capacity and its freeze stacks.
+pub const QUERY_LEG_FRAME_BYTES: &str = "query_leg_frame_bytes";
+/// The leg replies a cell's `INF.QL` statements hold now, by capacity, each
+/// held as its receiver until its page is written.
+pub const QUERY_GATHER_HELD_BYTES: &str = "query_gather_held_bytes";
+/// The most one `INF.QL` statement has held on its cell, by capacity: a
+/// high-water, never resident bytes, so no attribution domain.
+pub const QUERY_GATHER_HELD_BYTES_MAX: &str = "query_gather_held_bytes_max";
 pub const PROCESS_RSS: &str = "process_rss";
 
 /// Whose bytes an attribution domain's INFO field counts, so a fold over
@@ -61,6 +70,8 @@ pub const ATTRIBUTION_DOMAINS: &[(&str, Population)] = &[
     (DOC_PATH_CACHE_BYTES, Population::CellSum),
     (WIRE_BUFFERS_BYTES, Population::CellSum),
     (CONN_STATE_BYTES, Population::CellSum),
+    (QUERY_LEG_FRAME_BYTES, Population::CellSum),
+    (QUERY_GATHER_HELD_BYTES, Population::CellSum),
     ("pubsub_state_bytes", Population::CellSum),
     ("log_staging_bytes", Population::CellSum),
     ("ckpt_buffer_bytes", Population::CellSum),
@@ -91,5 +102,8 @@ pub const ALL: &[&str] = &[
     DOC_PATH_CACHE_BYTES,
     WIRE_BUFFERS_BYTES,
     CONN_STATE_BYTES,
+    QUERY_LEG_FRAME_BYTES,
+    QUERY_GATHER_HELD_BYTES,
+    QUERY_GATHER_HELD_BYTES_MAX,
     PROCESS_RSS,
 ];

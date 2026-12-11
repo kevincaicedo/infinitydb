@@ -582,7 +582,12 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
     push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
     // The cell's `INF.QL` leg frame, reserved with the plane; in `used_memory`.
-    push(text, &format!("query_leg_frame_bytes:{}", node.query_leg_frame_bytes.get()));
+    push(text, &format!("{}:{}", tw::QUERY_LEG_FRAME_BYTES, node.query_leg_frame_bytes.get()));
+    // The leg replies the cell's statements hold now, and the most one held.
+    let held = node.query_gather_held_bytes.get();
+    push(text, &format!("{}:{held}", tw::QUERY_GATHER_HELD_BYTES));
+    let held_max = node.query_gather_held_bytes_max.get();
+    push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
     // The producer's streams in use (ADR-0229 D3).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
