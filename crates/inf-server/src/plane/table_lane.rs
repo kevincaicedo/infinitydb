@@ -117,7 +117,7 @@ fn not_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     pass: &ExecPass,
     proto: Protocol,
-) -> OwnedReply {
+) -> inf_wire::OwnedReply {
     let text = format!("ERR '{}' is not served by this build", pass.resolved().name());
     let mut reply = OpenReply::new(shared.take_reply_buf());
     RespWriter::new(reply.reply(), proto).error(&text);
