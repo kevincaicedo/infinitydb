@@ -100,11 +100,17 @@ pub enum LegPageRefused {
     /// A leg ended `Budget` or `Limit` with no frontier: no refill and no
     /// cursor could name where its range goes on.
     OpenWithoutFrontier,
+    /// An item or the frontier at or before the position the leg was sought
+    /// from: every seek (`After`, `Within`, `At`) reads strictly after it in
+    /// T, so such an item would be emitted a second time.
+    BeforeSeek,
 }
 
 impl LegPage {
     /// The one constructor: `items` strictly ascending in T, none past
-    /// `frontier`, and an open end (`Budget`, `Limit`) naming its frontier.
+    /// `frontier`, an open end (`Budget`, `Limit`) naming its frontier, and
+    /// nothing at or before `after`, the position the leg was sought from
+    /// (`None` for a leg from its range's lower edge).
     ///
     /// # Errors
     /// [`LegPageRefused`]: the page is no leg's; nothing of it is kept.
@@ -113,7 +119,12 @@ impl LegPage {
         end: PageEnd,
         items: Vec<LegItem>,
         frontier: Option<OrderKey>,
+        after: Option<&OrderKey>,
     ) -> Result<LegPage, LegPageRefused> {
+        // The plant: every page is admitted, whatever its shape.
+        if cfg!(inf_canary_leg_page_unchecked) {
+            return Ok(LegPage { cell, end, items, frontier });
+        }
         if !items.is_sorted_by(|a, b| a.at < b.at) {
             return Err(LegPageRefused::OutOfOrder);
         }
@@ -130,6 +141,14 @@ impl LegPage {
         };
         if open && frontier.is_none() {
             return Err(LegPageRefused::OpenWithoutFrontier);
+        }
+        // Ascending and none past `F`, so the first item and `F` are the
+        // positions that could lie at or before the seek's.
+        if let Some(after) = after {
+            let first = items.first().map(|item| &item.at);
+            if first.into_iter().chain(frontier.as_ref()).any(|at| at <= after) {
+                return Err(LegPageRefused::BeforeSeek);
+            }
         }
         Ok(LegPage { cell, end, items, frontier })
     }

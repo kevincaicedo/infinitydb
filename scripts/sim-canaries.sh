@@ -1959,6 +1959,10 @@ ordered_rows=(
   # A cell's leg frame is reserved at its bound when the plane is built and never grows: its
   # gauge reads the reserve before any leg and after the widest. Planted, the frame grows lazily.
   "inf_canary_leg_frame_unreserved crate-test inf-server lib the_leg_frame_retains_its_reserve_leg_after_leg a node that ran no leg"
+  # A leg's page enters the merge only by its one constructor, which refuses a page out of T,
+  # an item past its frontier, an open end with no frontier, and anything at or before the
+  # position its leg was sought from (ADR-0141 D4). Planted, every page is admitted.
+  "inf_canary_leg_page_unchecked crate-test inf-query test:merge_model a_leg_page_out_of_t_or_past_its_frontier_is_refused right: Err(OutOfOrder)"
   # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
   # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
   "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"

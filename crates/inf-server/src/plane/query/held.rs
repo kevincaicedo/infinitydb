@@ -14,7 +14,7 @@ use inf_doc::{CanonicalDoc, LentEmit, LentMeasureStep, SerializeOpts, StepBudget
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{ItemBody, LegEnd, decode_page_reply};
 use inf_foundation::CellId;
-use inf_query::merge::{ItemHandle, LegItem, LegPage, Shipped};
+use inf_query::merge::{ItemHandle, LegItem, LegPage, OrderKey, Shipped};
 use inf_query::page::PageEnd;
 
 use super::{Derive, QlFailure, bulk_len};
@@ -63,6 +63,7 @@ impl HeldReply {
         derive: &Derive,
         cell: CellId,
         reply: u32,
+        after: Option<&OrderKey>,
     ) -> Result<(HeldReply, LegPage), Refused> {
         // A leg's reply travels inline, at most one chunk (ADR-0142 A1.3):
         // a longer one is no leg's.
@@ -81,7 +82,7 @@ impl HeldReply {
             return Err((QlFailure::LegInternal, bytes));
         }
         let mut docs = Vec::new();
-        match page_of(&bytes, derive, cell, reply, &mut docs) {
+        match page_of(&bytes, derive, (cell, after), reply, &mut docs) {
             Ok(page) => Ok((HeldReply { bytes, docs }, page)),
             Err(failure) => Err((failure, bytes)),
         }
@@ -125,11 +126,12 @@ impl HeldReply {
 
 /// The page a leg's reply carries, each position placed in T and held to
 /// the leg's cell, each inline document checked, measured and recorded in
-/// `docs`, and the page's shape checked by its one constructor.
+/// `docs`, and the page's shape checked by its one constructor against the
+/// position `after` the leg was sought from.
 fn page_of(
     bytes: &[u8],
     derive: &Derive,
-    cell: CellId,
+    (cell, after): (CellId, Option<&OrderKey>),
     reply: u32,
     docs: &mut Vec<HeldDoc>,
 ) -> Result<LegPage, QlFailure> {
@@ -156,7 +158,7 @@ fn page_of(
         };
         items.push(LegItem { at, shipped });
     }
-    LegPage::new(cell, end, items, frontier).map_err(|_| QlFailure::LegInternal)
+    LegPage::new(cell, end, items, frontier, after).map_err(|_| QlFailure::LegInternal)
 }
 
 impl HeldDoc {

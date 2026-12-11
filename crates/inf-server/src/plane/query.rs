@@ -664,7 +664,7 @@ impl Gather {
                             break;
                         }
                         let (at, waiter) = pending.remove(0);
-                        let settled = self.settle(shared, at, waiter.await);
+                        let settled = self.settle(shared, at, waiter.await, w);
                         answers[usize::from(at.0)] = Some(settled);
                         continue;
                     }
@@ -677,10 +677,10 @@ impl Gather {
             }
         }
         let here =
-            ask.leg(from(shared.cell), 0).and_then(|leg| self.here(shared, shared.cell, leg));
+            ask.leg(from(shared.cell), 0).and_then(|leg| self.here(shared, shared.cell, leg, w));
         answers[usize::from(shared.cell.0)] = Some(here);
         for (at, waiter) in pending {
-            let settled = self.settle(shared, at, waiter.await);
+            let settled = self.settle(shared, at, waiter.await, w);
             answers[usize::from(at.0)] = Some(settled);
         }
         fold(answers, &mut |buf| shared.recycle_reply_buf(buf))
@@ -703,7 +703,7 @@ impl Gather {
                 Step::FetchStub(_) => return Err(QlFailure::NotServed(NOT_SERVED_STUB)),
                 Step::Refill { cell, from, seek } => {
                     let leg = ask.leg(Some((&from, seek)), merge.emitted())?;
-                    let page = self.one_leg(shared, units, proto, cell, leg).await?;
+                    let page = self.one_leg(shared, units, proto, (cell, &from), leg).await?;
                     merge.refilled(page);
                 }
                 Step::Close(close) => return Ok((close, emitted)),
@@ -722,38 +722,42 @@ impl Gather {
         }
     }
 
-    /// One leg alone, a refill: run here or sent and awaited.
+    /// One leg alone, a refill sought from `from` on `cell`: run here or
+    /// sent and awaited.
     async fn one_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Rc<Shared<O, F>>,
         units: &GateUnits,
         proto: Protocol,
-        cell: CellId,
+        (cell, from): (CellId, &OrderKey),
         leg: QueryLeg<'_>,
     ) -> Result<LegPage, QlFailure> {
         if cell == shared.cell {
-            return self.here(shared, cell, leg);
+            return self.here(shared, cell, leg, Some(from));
         }
         match send_query_leg(shared, units, cell, leg).await {
-            Ok(waiter) => self.settle(shared, cell, waiter.await),
+            Ok(waiter) => self.settle(shared, cell, waiter.await, Some(from)),
             Err(refused) => Err(QlFailure::Send(refused.into_reply(shared, proto))),
         }
     }
 
     /// This cell's leg, run in place: its reply is copied once out of the
-    /// frame, which the next leg reuses, and held as its receiver.
+    /// frame, which the next leg reuses, and held as its receiver. `after`
+    /// is the position the leg was sought from, if any.
     fn here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
         cell: CellId,
         leg: QueryLeg<'_>,
+        after: Option<&OrderKey>,
     ) -> Result<LegPage, QlFailure> {
         let derive = Derive::of(shared);
         let read = |answer: Result<&[u8], &'static str>| match answer {
             Ok(bytes) => {
                 let mut receiver = shared.take_reply_buf();
                 receiver.extend_from_slice(bytes);
-                self.ingest(&derive, cell, receiver, &mut |buf| shared.recycle_reply_buf(buf))
+                let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+                self.ingest(&derive, (cell, after), receiver, recycle)
             }
             Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
         };
@@ -768,6 +772,7 @@ impl Gather {
         shared: &Shared<O, F>,
         cell: CellId,
         outcome: OwnedOutcome,
+        after: Option<&OrderKey>,
     ) -> Result<LegPage, QlFailure> {
         match outcome {
             OwnedOutcome::Reply(reply) if reply.is_error() => {
@@ -775,7 +780,7 @@ impl Gather {
             }
             OwnedOutcome::Reply(reply) => {
                 let recycle = &mut |buf| shared.recycle_reply_buf(buf);
-                self.ingest(&Derive::of(shared), cell, reply.into_bytes(), recycle)
+                self.ingest(&Derive::of(shared), (cell, after), reply.into_bytes(), recycle)
             }
             OwnedOutcome::Ok
             | OwnedOutcome::Int(_)
@@ -792,12 +797,12 @@ impl Gather {
     fn ingest(
         &mut self,
         derive: &Derive,
-        cell: CellId,
+        (cell, after): (CellId, Option<&OrderKey>),
         bytes: Vec<u8>,
         recycle: &mut impl FnMut(Vec<u8>),
     ) -> Result<LegPage, QlFailure> {
         let reply = u32::try_from(self.receivers.len()).map_err(|_| QlFailure::Stuck)?;
-        match HeldReply::admit(bytes, derive, cell, reply) {
+        match HeldReply::admit(bytes, derive, cell, reply, after) {
             Ok((held, page)) => {
                 self.hold(held, page.retained_bytes());
                 Ok(page)

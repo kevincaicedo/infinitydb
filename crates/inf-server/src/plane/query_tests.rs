@@ -91,7 +91,8 @@ fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
     let mut gather = gather(&node, 2);
     let reply = one_item(&pk, &tape(r#"{"a":[1,"x",null]}"#));
     let capacity = reply.capacity() as u64;
-    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    let page =
+        gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf).ok().expect("a leg's page");
     assert_eq!(page.items().len(), 1);
     // The item's and the frontier's key and pk, which the merge keeps.
     let positions = 2 * (1 + pk.len() as u64);
@@ -124,7 +125,7 @@ fn a_pk_of_another_cell_is_the_legs_internal_error() {
     let node = node();
     let mut gather = gather(&node, 2);
     let reply = one_item(&foreign, &tape("{}"));
-    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "a foreign pk was taken");
     assert!(gather.receivers.is_empty(), "a refused reply is no receiver, so no item");
     assert_eq!(node.query_gather_held_bytes.get(), 0);
@@ -137,14 +138,14 @@ fn a_document_that_is_no_canonical_tape_is_the_legs_internal_error() {
     let node = node();
     let mut gather = gather(&node, 2);
     let reply = one_item(&pk, b"\xff\xff\xff\xff");
-    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)));
     let truncated = one_item(&pk, &tape("{}"))[..4].to_vec();
-    let ingested = gather.ingest(&derive, CellId(1), truncated, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), truncated, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)));
     let mut long = one_item(&pk, &tape("{}"));
     long.resize(REPLY_CHUNK_BYTES_MAX + 1, 0);
-    let ingested = gather.ingest(&derive, CellId(1), long, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), long, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "past one chunk is no leg's reply");
     assert!(gather.receivers.is_empty());
 }
@@ -163,7 +164,7 @@ fn a_reply_refused_after_an_admitted_item_holds_nothing_of_it() {
     let mut gather = gather(&node, 2);
     let good = tape("{}");
     let reply = items_at(&[(b"a", &first, &good), (b"b", &second, b"\xff\xff")]);
-    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "the second item is no tape");
     assert!(gather.receivers.is_empty(), "no receiver, so no item of it");
     assert_eq!(node.query_gather_held_bytes.get(), 0, "the gauge is unchanged");
@@ -180,14 +181,14 @@ fn a_reply_out_of_t_is_the_legs_internal_error() {
     let mut gather = gather(&node, 1);
     let doc = tape("{}");
     let reversed = items_at(&[(b"b", b"x", &doc), (b"a", b"y", &doc)]);
-    let ingested = gather.ingest(&derive, CellId(0), reversed, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(0), None), reversed, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "items out of T");
     let at = |key, pk| LegPosition { key, pk };
     let items = vec![PageItem { at: at(b"b", b"x"), body: ItemBody::Inline(&doc) }];
     let past = PageReply { end: LegEnd::Budget, frontier: Some(at(b"a", b"x")), items };
     let mut bytes = Vec::new();
     encode_page_reply(&past, &mut bytes);
-    let ingested = gather.ingest(&derive, CellId(0), bytes, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(0), None), bytes, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "an item past its frontier");
     assert!(gather.receivers.is_empty());
     assert_eq!(node.query_gather_held_bytes.get(), 0);
@@ -204,7 +205,8 @@ fn a_reply_in_a_buffer_past_one_chunk_is_held_within_one() {
     let mut gather = gather(&node, 2);
     let mut reply = Vec::with_capacity(2 * REPLY_CHUNK_BYTES_MAX);
     reply.extend_from_slice(&one_item(&pk, &tape("{}")));
-    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    let page =
+        gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf).ok().expect("a leg's page");
     let held = gather.receivers[0].capacity();
     assert!(held <= REPLY_CHUNK_BYTES_MAX as u64, "held at {held} B, past one chunk");
     let gauge = held + page.retained_bytes();
@@ -218,7 +220,7 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let node = node();
     let mut done = gather(&node, 1);
     let reply = one_item(&pk, &tape("{}"));
-    done.ingest(&derive, CellId(0), reply, &mut drop_buf).ok().expect("a leg's page");
+    done.ingest(&derive, (CellId(0), None), reply, &mut drop_buf).ok().expect("a leg's page");
     let emitted = vec![ItemHandle::new(0, 0)];
     let done = Page { cursor: PageCursor::Done, body: Body::Rows { gather: done, emitted } };
     let body = "*2\r\n$1\r\na\r\n$2\r\n{}\r\n";
@@ -277,7 +279,7 @@ fn of_rank(rank: u8) -> QlFailure {
 }
 
 fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
-    let page = LegPage::new(CellId(cell), PageEnd::Exhausted, vec![], None).expect("a leg");
+    let page = LegPage::new(CellId(cell), PageEnd::Exhausted, vec![], None, None).expect("a leg");
     Some(Ok(page))
 }
 
@@ -574,7 +576,7 @@ fn a_peer_legs_error_reaches_the_pump_as_an_error() {
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let mut gather = gather(&node(), 2);
     let line = b"-ERR predicate fuel exhausted\r\n";
-    let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)));
+    let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)), None);
     let Err(failure) = settled else { panic!("a peer's error is the leg's line") };
     assert!(matches!(failure, QlFailure::Leg(LegLine::Peer(_))));
     let reply = failure.into_reply(&shared, Protocol::Resp3);
