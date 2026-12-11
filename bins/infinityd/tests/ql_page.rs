@@ -512,3 +512,74 @@ fn ql_page_count() {
     let none = "SELECT COUNT(*) FROM docs WHERE price > 100000";
     assert_eq!(c.call(&["INF.QL", none]), count_page(None, true, 0, 0), "an empty drain");
 }
+
+/// The forms this build does not serve answer their line, byte for byte,
+/// before any frame: a `$key` point and a `.SCAN` statement (the stub's
+/// fetch is the last row of the not-served table: a document over one leg's
+/// stored bytes). The same bytes in RESP3, the arity and syntax lines too;
+/// and a RESP2 subscriber's guard line.
+#[test]
+fn ql_page_not_served_and_guards() {
+    let (server, _) = seeded("not-served");
+    let mut c = Conn::open(server.port).expect("connect");
+    let point = b"-ERR 'inf.ql' a $key point is not served by this build\r\n".to_vec();
+    let scan = b"-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n".to_vec();
+    let arity = b"-ERR wrong number of arguments for 'inf.ql' command\r\n".to_vec();
+    let syntax = b"-ERR syntax error\r\n".to_vec();
+    for resp3 in [false, true] {
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let at = "SELECT * FROM docs WHERE $key = 'doc:1'";
+        assert_eq!(c.call(&["INF.QL", at]), point, "resp3 {resp3}");
+        let counted = "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'";
+        assert_eq!(c.call(&["INF.QL", counted]), point, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL", "SELECT * FROM docs.SCAN"]), scan, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL"]), arity, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL", RANGE, "AAAA", "FOO"]), syntax, "resp3 {resp3}");
+        assert_eq!(c.call(&["INF.QL", RANGE, "AAAA"]), b"-ERR invalid cursor\r\n");
+    }
+    let mut sub = Conn::open(server.port).expect("connect");
+    assert!(sub.call(&["SUBSCRIBE", "ch"]).starts_with(b"*3\r\n"));
+    let guard = "-ERR Can't execute 'inf.ql': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / \
+                 QUIT / RESET are allowed in this context\r\n";
+    assert_eq!(sub.call(&["INF.QL", RANGE]), guard.as_bytes(), "the subscriber guard");
+}
+
+/// Nothing matches for 10 × `QL_SCAN_QUOTA` entries, then one match: pages
+/// with a cursor and no pair (legs that spent their quota matching nothing),
+/// each its literal and never the end, then the match's page, its cursor
+/// null. Only a null cursor ends a statement.
+#[test]
+fn ql_page_empty() {
+    let server = start("empty", CELLS);
+    let misses = 10 * 2_048;
+    let docs: Vec<(String, String)> = (0..=misses)
+        .map(|i| (format!("doc:{i}"), format!("{{\"price\":{i},\"hit\":{}}}", u8::from(i == misses))))
+        .collect();
+    let pairs = seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    let statement = "SELECT * FROM docs WHERE price >= 0 AND hit = 1";
+    let mut token: Option<Vec<u8>> = None;
+    let mut empty = 0;
+    loop {
+        let mut parts: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        if let Some(token) = &token {
+            parts.push(token);
+        }
+        let reply = c.call_bytes(&parts);
+        let next = cursor_of(&reply);
+        let Some(next) = next else {
+            assert_eq!(reply, page(None, false, &pairs[misses..]), "the match's page ends it");
+            break;
+        };
+        assert_eq!(reply, page(Some(&next), false, &[]), "an empty page carries a cursor");
+        empty += 1;
+        assert!(empty <= misses, "an empty page moves its cursor");
+        token = Some(next);
+    }
+    // A page examines at most a quota a leg and a refill round: (cells + 2)
+    // × 2,048 entries, so 20,480 misses take at least two empty pages.
+    let bound = misses / ((CELLS + REFILL_ROUNDS as usize) * 2_048);
+    assert!(empty >= bound, "the quota bounds a page's work: {empty} empty pages");
+}
