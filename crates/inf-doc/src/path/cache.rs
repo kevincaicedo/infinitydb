@@ -13,7 +13,8 @@
 //! alone would leave the pool ~128 MiB adversarial). Eviction is LRU;
 //! an entry larger than the whole budget is served compiled-but-uncached.
 //! `bytes()` is exact (keys + programs + slab + buckets) and surfaces as
-//! `doc_path_cache_bytes` (S19 wires the domain rollup).
+//! `doc_path_cache_bytes`, a cell-sum domain of `used_memory` (ADR-0239
+//! D2.5).
 //!
 //! Keyed, so no path set a client chooses lengthens a chain (ADR-0239
 //! D2.1): a path's bucket is SipHash-1-3 of its text under a key the cache
