@@ -1951,7 +1951,16 @@ count the arrivals that found it full.
   `tier_unlink_fail`, **non-fatal** — reclaim defers and the ADR-0057
   D6-1 boot GC redrives it: any cold file the resolved manifest does
   not name is deleted at recovery). Read pins (`ColdReads::inflight_on`)
-  additionally defer the physical unlink. ADR-0057's tiling language is
+  additionally defer the physical unlink.
+  **Accepted 2026-12-11, implementation open (ADR-0242 D5):** the unlink is
+  deferred by one test, `retirable`: no read waits on the cell's handle
+  table for the file, `inflight_on(file) == 0`, and the file's handle is
+  absent or open in a slot of the window; a file whose open or close is
+  in flight, or whose descriptor is still at its writer's place, is
+  passed. In a dropped section whose round is finished, a writer's
+  descriptor is its retirement's one final handle. `ColdReads` gains one
+  reader beside `inflight_on`, `take_unpinned() -> bool` (interfaces-m0).
+  `enqueue` is unchanged. ADR-0057's tiling language is
   amended by ADR-0059 D5: retired interior files leave **legal gaps**
   in the manifest unit (ranges stay non-overlapping and ascending — no
   format change; epoch stays 2). The reclaim coordinate is the **cold

@@ -394,6 +394,11 @@ impl Arena {
 > counter. `ColdRefused` is exhaustive. `with_config` panics on a pool
 > buffer above `DRIVER_OP_BYTES_MAX` (`u32::MAX`). A merged read's span
 > end is `bytes_after(len)`, and a union stays within `buf_size`.
+>
+> **Accepted 2026-12-11, implementation open — ADR-0242:** `ColdReads` gains
+> `take_unpinned() -> bool`, true once after a file's pin count reached zero;
+> the plane reads it once a turn in MAINTAIN and in `before_park`. `enqueue`,
+> `drain`, `record_completion`, `deliver_ready` and `inflight_on` are unchanged.
 
 > **Accepted 2026-09-22, implementation open — ADR-0152:** bounded
 > cold-read result delivery replaces the implemented full `on_completion
