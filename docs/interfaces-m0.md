@@ -728,6 +728,18 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > bytes `StreamReady`, a read hold on that version. A leg the sketch
 > below does not name is not built.
 
+> **Accepted 2026-12-11, implementation open — ADR-0237 A2:** opcode 11
+> gains tag 4, `Scan { program, at, work, items }`: one walk of a cell's
+> record table for a `.SCAN` statement, from `at` (none: the table's
+> start; or a boundary or in-group position, the cursor's scan fields),
+> under `work` (groups loaded and occupied slots examined, 17 to 2,048, the
+> peer's; 0 a decode error) and
+> `items` (0: a `COUNT(*)` leg). It is answered by one `Reply` whose bytes
+> are a `ScanReply`: an end (`Exhausted`, `Budget`, `Restart`, `Busy`),
+> where the walk stopped on `Budget`, then the items or the two counts.
+> A scan page's stub is a `Fetch` at `("", pk)` on its pk's cell. Codec
+> version 0 does not move.
+
 ```rust
 pub struct FabricToken(pub u64);           // {origin_cell:16, seq:48}; reply-routing key
 
