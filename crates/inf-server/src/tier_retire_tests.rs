@@ -500,8 +500,16 @@ fn sentinel_leg() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The threaded leg's hang bound on each of its waits. A bound on wall
+/// time ends a hang; it decides no verdict (ADR-0200 D7). The leg's own
+/// thread creates and syncs files between rounds, and another process's
+/// writeback can hold a directory sync for seconds, so an idle worker's
+/// wait legitimately spans that stall: the bound is far above it.
+#[cfg(target_os = "linux")]
+const THREADED_HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The control thread's receive side in the threaded leg: a real channel
-/// and the one-slot wake, each wait bounded by a failure deadline.
+/// and the one-slot wake, each wait under the hang bound.
 #[cfg(target_os = "linux")]
 struct DeadlineInbox {
     rx: mpsc::Receiver<ControlMsg>,
@@ -518,10 +526,11 @@ impl WorkerInbox for DeadlineInbox {
     }
 
     fn wait(&mut self) {
-        let woke = self.wake.recv_timeout(std::time::Duration::from_secs(5));
+        let woke = self.wake.recv_timeout(THREADED_HANG_BOUND);
         assert!(
             woke.is_ok() || self.stop.load(Ordering::Acquire),
-            "WORKER_WAKE_MISSING: the worker waited 5 s with nothing to wake it"
+            "WORKER_WAKE_MISSING: the worker waited {THREADED_HANG_BOUND:?} with nothing to \
+             wake it"
         );
     }
 
@@ -533,7 +542,7 @@ impl WorkerInbox for DeadlineInbox {
 /// The threaded leg (Linux): the worker on a thread of its own, the cell's
 /// thread parked on its loop waker with no timer until its results arrive:
 /// it announces its park, fences, checks its result ring, and only then
-/// waits on its eventfd, each wait under a 5 s failure deadline. Two rounds
+/// waits on its eventfd, each wait under the hang bound. Two rounds
 /// of eight jobs, every result consumed, then the stop retires the part.
 #[test]
 #[cfg(target_os = "linux")]
@@ -581,12 +590,13 @@ fn a_parked_cell_is_woken_by_its_results() {
             if !part.results_ready() {
                 // Parked: only the waker's write ends it (the eventfd is
                 // non-blocking, so the park reads it under its deadline).
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + THREADED_HANG_BOUND;
                 let mut count = [0u8; 8];
                 while watch.read(&mut count).is_err() {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "RESULT_WAKE_MISSING: the parked cell slept 5 s past its results"
+                        "RESULT_WAKE_MISSING: the parked cell slept {THREADED_HANG_BOUND:?} \
+                         past its results"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -600,10 +610,8 @@ fn a_parked_cell_is_woken_by_its_results() {
         }
     }
     let mut phase = part.stop_step(&shared.board, &wake);
-    for _ in 0..5_000 {
-        if phase == TransportPhase::Retired {
-            break;
-        }
+    let deadline = std::time::Instant::now() + THREADED_HANG_BOUND;
+    while phase != TransportPhase::Retired && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(1));
         phase = part.stop_step(&shared.board, &wake);
     }
