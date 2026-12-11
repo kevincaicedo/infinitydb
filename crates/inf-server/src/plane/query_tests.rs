@@ -747,8 +747,8 @@ fn every_v(generation: u64) -> Vec<u8> {
 /// - a member gone while an alias of its ref holds `k` (a forced ref
 ///   collision, the entry standing for the alias) is absent: the member
 ///   is found by its full key, never as its group's first;
-/// - a member deleted, its entry with it, is absent (the control: no
-///   entry, so no plant serves it);
+/// - a member deleted, its entry with it, is absent (a base row: with no
+///   entry no plant serves it);
 /// - a member past its deadline is absent, where before it it is its item;
 /// - a binding gone answers its gate's refusal, `Refused` by its class.
 ///
