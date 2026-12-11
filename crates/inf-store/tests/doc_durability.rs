@@ -158,6 +158,35 @@ fn delete_recreate_allocates_a_fresh_monotonic_lineage() {
     assert!(second > first, "a key incarnation never reuses delta identity");
 }
 
+/// A flush replaces the store's arenas, not its lineage (ADR-0043 D6): a
+/// document recreated after `FLUSH*` at the same key and size must not
+/// reproduce the flushed incarnation's `(lineage, version)`. Red when the
+/// flush rebuilds the document store from its constructor, whose lineage
+/// restarts at the first.
+#[test]
+fn a_flush_never_reissues_a_lineage() {
+    let idoc = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
+    let mut keyspace = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace.db_mut(0);
+    set_doc(&mut store, b"doc", &idoc);
+    let Some(JsonLogDecision::Full { lineage: first, .. }) = store.json_log_full(b"doc", NOW)
+    else {
+        panic!("document full")
+    };
+    keyspace.flush_all(NOW);
+    let mut store = keyspace.db_mut(0);
+    assert!(store.json_log_full(b"doc", NOW).is_none(), "the flush emptied the store");
+    set_doc(&mut store, b"doc", &idoc);
+    let Some(JsonLogDecision::Full { lineage: second, .. }) = store.json_log_full(b"doc", NOW)
+    else {
+        panic!("document full")
+    };
+    assert!(second > first, "a flushed store never reissues a document lineage");
+}
+
 #[test]
 fn replay_rule_handles_wrap_stale_missing_and_gap() {
     let initial = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
