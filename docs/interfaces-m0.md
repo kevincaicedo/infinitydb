@@ -707,6 +707,19 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > Tag 6 is `StreamReady` (ADR-0150, above). The sketch below is the
 > shape (ADR-0190 D3).
 
+> **Accepted 2026-12-11, implementation open — ADR-0237:** ADR-0237
+> restates ADR-0024 whole in its place. `QueryOp` is opcode 11 at codec
+> v0: a data op of one credit, never in a `Batch`, no flags. Its payload
+> is the token, then a leg: a tag byte and its fields. Tag 1, `Range
+> { program, resume, items, limit }`, pages an index range; tag 2, `Count
+> { program, resume, bound }`, counts a range or a point; tag 3, `Fetch
+> { program, at }`, reads one record at its owner, a `$key` point or a
+> stub's document. An unknown tag is a decode error. A leg is answered by
+> one `Reply`, read by the leg sent: a `PageReply` for `Range` and
+> `Fetch`, a `CountReply` for `Count`, and for a `Fetch` past one leg's
+> bytes `StreamReady`, a read hold on that version. A leg the sketch
+> below does not name is not built.
+
 ```rust
 pub struct FabricToken(pub u64);           // {origin_cell:16, seq:48}; reply-routing key
 

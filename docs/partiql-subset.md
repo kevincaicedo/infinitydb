@@ -12,7 +12,7 @@ compat matrix.
 
 Authority: ADR-0080 (compilation + access-program form), ADR-0079
 (predicate semantics), ADR-0074 (typed keys + the numeric truth table),
-ADR-0024 Decision 2 (the planner fence).
+ADR-0237 D2 (the planner fence, ADR-0024's Decision 2 restated).
 
 ## 1. Shape
 
