@@ -305,7 +305,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// of `on_execute`, since its reply leaves a chunk a step. False when
     /// the execution opened none.
     #[cfg(feature = "doc")]
-    fn observe_stream(
+    pub(super) fn observe_stream(
         &self,
         origin: ExecOrigin,
         scope: ExecScope,

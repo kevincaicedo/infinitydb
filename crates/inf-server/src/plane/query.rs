@@ -6,7 +6,7 @@
 //! written: `[cursor or null, [key, document, …]]`, the same bytes in RESP2
 //! and RESP3 but for the null. A `COUNT(*)` over an index range is a count
 //! page instead: legs one at a time from the cursor's cell on one quota of
-//! entries (ADR-0024 A2), its body `[count, scanned]`.
+//! entries (ADR-0237 D7), its body `[count, scanned]`.
 //!
 //! The page is decided before its first byte: the merge runs to its close,
 //! refilling the leg that set the bound, and only then is the frame written,
@@ -26,25 +26,29 @@ use std::borrow::Cow;
 
 use inf_doc::{SerializeOpts, serialize_into};
 use inf_fabric::{
-    CountEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek, decode_count_reply,
+    CountEnd, LegEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek,
+    decode_count_reply, decode_fetch_reply,
 };
 use inf_query::access::{AccessStep, Projection};
 use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
 use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
-use inf_query::merge::{ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, Step, seek_for};
+use inf_query::merge::{
+    ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, Shipped, Step, seek_for,
+};
 use inf_query::page::Seek;
 use inf_query::partiql::{CatalogView, QlError, compile};
 use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
 use inf_wire::{Domain, Refusal};
 
-use self::held::HeldReply;
-use self::query_leg::{ERR_LEG_INTERNAL, run_here};
+use self::held::{Bound, HeldReply};
+use self::query_leg::{ERR_LEG_INTERNAL, fetch_here, run_here};
 use super::ns_ddl::{SendRefused, send_query_leg};
 use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
+use super::stream_consumer::{FetchStream, Opened, RelayHead, give_back_entry, take_entry};
 use super::*;
 use crate::limits::{
-    QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX, QL_RECEIVERS,
-    QL_REFILL_ROUNDS_MAX, decimal_digits,
+    QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX,
+    QL_POINT_COUNT_BOUND, QL_RECEIVERS, QL_REFILL_ROUNDS_MAX, decimal_digits,
 };
 
 // A leg on its own cell: a peer's `QueryOp`, or this coordinator's own leg.
@@ -58,26 +62,43 @@ const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
 const ERR_STALE: &str = "ERR stale query, re-issue the statement";
 const ERR_PAGE_INTERNAL: &str = "ERR internal: query page";
-const NOT_SERVED_POINT: &str = "ERR 'inf.ql' a $key point is not served by this build";
 const NOT_SERVED_SCAN: &str = "ERR 'inf.ql' a .SCAN statement is not served by this build";
-const NOT_SERVED_STUB: &str =
-    "ERR 'inf.ql' a document over one leg's bytes is not served by this build";
 
-/// `INF.QL`'s handler: the page, or the one line of its failure.
+/// What `INF.QL` answers its table lane (ADR-0237 D8.4): a reply whole, or
+/// a page whose one document streams from its owner after the page's head,
+/// relayed at the connection's head with the stream entry it holds.
+pub(super) enum QlReply {
+    Whole(OwnedReply),
+    Streamed(Box<Opened>),
+}
+
+/// `INF.QL`'s handler: the page, or the one line of its failure. `conn` is
+/// the connection whose stream entry a remote fetch takes.
 pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
+    conn: ConnKey,
     proto: Protocol,
     argv: &[&[u8]],
-) -> OwnedReply {
-    let page = match statement(shared, units, proto, argv).await {
+) -> QlReply {
+    let page = match statement(shared, units, conn, proto, argv).await {
         Ok(page) => page,
-        Err(failure) => return failure.into_reply(shared, proto),
+        // A stream opened for a page that then broke is cancelled at the
+        // connection's head, and the page's line answers after it.
+        Err(Broken::Abandoned(stream, failure)) => {
+            let line = failure.into_reply(shared, proto);
+            return QlReply::Streamed(Box::new(stream.relay(RelayHead::Cancel(line), proto)));
+        }
+        Err(Broken::Failed(failure)) => return QlReply::Whole(failure.into_reply(shared, proto)),
     };
     let mut reply = OpenReply::new(shared.take_reply_buf());
     page.write(&mut RespWriter::new(reply.reply(), proto));
-    page.recycle(shared);
-    reply.finish()
+    match page.recycle(shared) {
+        None => QlReply::Whole(reply.finish()),
+        Some(stream) => {
+            QlReply::Streamed(Box::new(stream.relay(RelayHead::Page(reply.finish()), proto)))
+        }
+    }
 }
 
 /// Whether a statement's page ends it: the null, or the token the
@@ -151,6 +172,13 @@ enum Body {
         count: u32,
         scanned: u32,
     },
+    /// One pair whose document streams from its owner (ADR-0237 D8.4): the
+    /// page writes its key, and the stream's frame, the document's bulk as
+    /// a remote `JSON.GET`'s whole form, follows the head.
+    Streamed {
+        pk: Vec<u8>,
+        stream: FetchStream,
+    },
 }
 
 impl Page {
@@ -201,17 +229,27 @@ impl Page {
                 let written = w.buffered_bytes() - begin;
                 debug_assert!(written <= QL_COUNT_PAGE_BYTES_MAX, "a count page's fixed shape");
             }
+            Body::Streamed { pk, .. } => {
+                w.array_header(2);
+                debug_assert!(frame_len(token, 1) <= QL_PAGE_FRAME_BYTES_MAX, "a frame");
+                w.bulk(pk);
+            }
         }
     }
 
-    /// The page is written: a rows page's receivers go back to the pool.
+    /// The page is written: a rows page's receivers go back to the pool,
+    /// and a streamed page hands back its stream for the connection's head.
     fn recycle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         self,
         shared: &Shared<O, F>,
-    ) {
+    ) -> Option<FetchStream> {
         match self.body {
-            Body::Rows { gather, .. } => gather.recycle(shared),
-            Body::Count { .. } => {}
+            Body::Rows { gather, .. } => {
+                gather.recycle(shared);
+                None
+            }
+            Body::Count { .. } => None,
+            Body::Streamed { stream, .. } => Some(stream),
         }
     }
 }
@@ -255,6 +293,22 @@ enum QlFailure {
     Send(OwnedReply),
     /// A statement form this build does not serve yet.
     NotServed(&'static str),
+}
+
+/// A statement that answers no page: its failure, or its failure after its
+/// fetch's stream opened, which `ql` cancels at the connection's head
+/// before the line answers. A [`QlFailure`] holds no stream, so a failure
+/// dropped, folded or answered whole never drops one: the stream's entry
+/// and its producer's slot are returned by its cancel alone.
+enum Broken {
+    Failed(QlFailure),
+    Abandoned(FetchStream, QlFailure),
+}
+
+impl From<QlFailure> for Broken {
+    fn from(failure: QlFailure) -> Broken {
+        Broken::Failed(failure)
+    }
 }
 
 impl QlFailure {
@@ -372,21 +426,37 @@ impl CatalogView for Catalog<'_> {
 async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
+    conn: ConnKey,
     proto: Protocol,
     argv: &[&[u8]],
-) -> Result<Page, QlFailure> {
+) -> Result<Page, Broken> {
     let (text, token) = match argv {
         [_, text] => (*text, None),
         [_, text, token] => (*text, Some(*token)),
-        _ => return Err(QlFailure::Syntax),
+        _ => return Err(QlFailure::Syntax.into()),
     };
     let compiled = compile(text, &Catalog(&shared.store.borrow())).map_err(QlFailure::Statement)?;
     let access = &compiled.access;
+    // Each form's leg (ADR-0237 D8.7): a point's arms come before the
+    // cursor's scope, which has none for a point, so its token is refused.
     let count = match (&access.step, access.projection) {
         (AccessStep::IndexRange { .. }, Projection::Documents) => false,
         (AccessStep::IndexRange { .. }, Projection::Count) => true,
-        (AccessStep::PkGet { .. }, _) => return Err(QlFailure::NotServed(NOT_SERVED_POINT)),
-        (AccessStep::Scan, _) => return Err(QlFailure::NotServed(NOT_SERVED_SCAN)),
+        (AccessStep::PkGet { key }, projection) => {
+            if token.is_some() {
+                return Err(QlFailure::Cursor(CursorRefusal::BadCursor).into());
+            }
+            let program = compiled.program.as_bytes();
+            return match projection {
+                Projection::Documents => {
+                    point_page(shared, units, (conn, proto), program, key).await
+                }
+                Projection::Count => {
+                    Ok(point_count_page(shared, units, proto, program, key).await?)
+                }
+            };
+        }
+        (AccessStep::Scan, _) => return Err(QlFailure::NotServed(NOT_SERVED_SCAN).into()),
     };
     let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
     let scope = CursorScope::of_statement(text, access, cells).ok_or(QlFailure::Stuck)?;
@@ -411,14 +481,116 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             .ok_or(QlFailure::Stuck)?,
         limit,
     };
-    let rounds = QL_REFILL_ROUNDS_MAX.min(QL_RECEIVERS.saturating_sub(u32::from(cells.get())));
+    // Of `QL_RECEIVERS`: a leg a cell, one a fetched stub, the rest refill
+    // rounds, none below zero, so a page of 31 cells or more holds cells + 1.
+    let rounds = QL_REFILL_ROUNDS_MAX.min(QL_RECEIVERS.saturating_sub(u32::from(cells.get()) + 1));
     let mut gather = Gather::new(Rc::clone(&shared.node), cells, rounds);
     let legs = gather.first_round(shared, units, proto, &ask, w.as_ref()).await?;
     let room = PageRoom { items: QL_PAGE_ITEMS, limit_remaining: limit, bytes: QL_PAGE_BYTES_MAX };
     let mut merge = Merge::new(legs, room, rounds);
-    let (close, emitted) = gather.merge(shared, units, proto, &ask, &mut merge).await?;
-    let cursor = PageCursor::of_merge(close, &scope, limit, merge.emitted())?;
-    Ok(Page { cursor, body: Body::Rows { gather, emitted } })
+    let merged = gather.merge(shared, units, (conn, proto), &ask, &mut merge).await?;
+    let cursor = PageCursor::of_merge(merged.close, &scope, limit, merge.emitted());
+    let Some((pk, stream)) = merged.streamed else {
+        return Ok(Page { cursor: cursor?, body: Body::Rows { gather, emitted: merged.emitted } });
+    };
+    gather.recycle(shared);
+    match cursor {
+        Ok(cursor) => Ok(Page { cursor, body: Body::Streamed { pk, stream } }),
+        Err(failure) => Err(Broken::Abandoned(stream, failure)),
+    }
+}
+
+/// The cell a `$key` point's leg goes to, its key's owner wherever the
+/// connection landed (ADR-0237 D8.7), so its page does not depend on it.
+fn point_owner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: &[u8],
+) -> CellId {
+    // The plant: the point runs on the coordinator whatever its owner.
+    if cfg!(inf_canary_ql_point_runs_here) {
+        return shared.cell;
+    }
+    shared.router.cell_of(SlotRouter::slot_of(key))
+}
+
+/// A `$key` point's documents page (ADR-0237 D8.4): one `Fetch` to its
+/// key's owner, run here when this cell owns it, its reply read at the
+/// record `(b"", key)`: no pair, the record's one pair, or its document's
+/// stream past one leg's bytes; the cursor null.
+async fn point_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    (conn, proto): (ConnKey, Protocol),
+    program: &[u8],
+    key: &[u8],
+) -> Result<Page, Broken> {
+    let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
+    let mut gather = Gather::new(Rc::clone(&shared.node), cells, 0);
+    let owner = point_owner(shared, key);
+    let at = FetchAt { sent: None, record: LegPosition { key: b"", pk: key } };
+    let emitted = match gather.fetch(shared, units, (conn, proto), owner, program, at).await? {
+        Fetched::Nothing => Vec::new(),
+        Fetched::Inline(handle) => vec![gather.held(handle)?],
+        Fetched::Stream(stream) => {
+            gather.recycle(shared);
+            let body = Body::Streamed { pk: key.to_vec(), stream };
+            return Ok(Page { cursor: PageCursor::Done, body });
+        }
+    };
+    Ok(Page { cursor: PageCursor::Done, body: Body::Rows { gather, emitted } })
+}
+
+/// A fetch's record: the `at` its leg is sent, none for a point, and the
+/// position its reply is read at, `(b"", key)` for a point (ADR-0237 D8.5).
+#[derive(Clone, Copy)]
+struct FetchAt<'a> {
+    sent: Option<LegPosition<'a>>,
+    record: LegPosition<'a>,
+}
+
+/// A fetch's answer at its coordinator (ADR-0237 D8.4): the record absent
+/// or rejected, its one inline item held, or its document's stream with
+/// the connection's stream entry.
+enum Fetched {
+    Nothing,
+    Inline(ItemHandle),
+    Stream(FetchStream),
+}
+
+/// A `$key` point's `COUNT(*)` page (ADR-0237 D8.6): one `Count` leg to its
+/// key's owner at bound `QL_POINT_COUNT_BOUND`, its page `[matched,
+/// examined]`, the cursor null. A shape the reader admits at bound 1 that
+/// no point sends is the leg's error: an open end (a point has no next
+/// page), more matched than examined, a position not at its record.
+async fn point_count_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    program: &[u8],
+    key: &[u8],
+) -> Result<Page, QlFailure> {
+    let owner = point_owner(shared, key);
+    let bound = QL_POINT_COUNT_BOUND;
+    let leg = QueryLeg::Count { program, resume: None, bound };
+    let counted = count_leg(shared, units, proto, owner, leg, bound).await?;
+    match counted.end {
+        CountEnd::Exhausted => {}
+        CountEnd::Budget | CountEnd::Refused(_) => return Err(QlFailure::LegInternal),
+    }
+    let off_record = counted.position.as_ref().is_some_and(|at| !at.key.is_empty() || at.pk != key);
+    if counted.matched > counted.examined || off_record {
+        return Err(QlFailure::LegInternal);
+    }
+    let body = Body::Count { count: counted.matched, scanned: counted.examined };
+    Ok(Page { cursor: PageCursor::Done, body })
+}
+
+/// A rows page's merge to its close: its items, and a fetched stub's
+/// stream, its pk with it, when the page is that one streamed document.
+struct Merged {
+    close: PageClose,
+    emitted: Vec<ItemHandle>,
+    streamed: Option<(Vec<u8>, FetchStream)>,
 }
 
 /// A count page's drain: its sums and where it ends, a leg's position on its
@@ -437,7 +609,7 @@ struct Counted {
     examined: u32,
 }
 
-/// A count page (ADR-0024 A2; ADR-0141 D3): legs one at a time from the
+/// A count page (ADR-0237 D7; ADR-0141 D3): legs one at a time from the
 /// cursor's cell, the first resumed `After` its position and the rest from
 /// their range's lower edge, each sent what the page has left of one
 /// `QL_SCAN_QUOTA`. A leg that ends `Budget` ends the page at its position;
@@ -486,7 +658,7 @@ async fn drain<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// One count leg on `cell`, run here or sent and awaited, its reply read
-/// under the bound it was sent (ADR-0024 A2.2).
+/// under the bound it was sent (ADR-0237 D7.2).
 async fn count_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -615,7 +787,7 @@ struct Gather {
     /// local leg's copied once out of the leg frame. An item's handle names
     /// its reply here and its place among that reply's documents.
     receivers: Vec<HeldReply>,
-    /// A leg a cell and one a refill round (ADR-0142 A1.3).
+    /// A leg a cell, one a refill round (ADR-0142 A1.3) and one a fetch.
     receivers_max: usize,
     /// The receivers' capacity, this statement's share of its cell's gauge.
     held_bytes: u64,
@@ -624,7 +796,7 @@ struct Gather {
 
 impl Gather {
     fn new(node: Rc<NodeInfo>, cells: NonZeroU16, refill_rounds: u32) -> Gather {
-        let receivers_max = usize::from(cells.get()) + refill_rounds as usize;
+        let receivers_max = usize::from(cells.get()) + refill_rounds as usize + 1;
         let receivers = Vec::with_capacity(receivers_max);
         Gather { receivers, receivers_max, held_bytes: 0, node }
     }
@@ -664,7 +836,7 @@ impl Gather {
                             break;
                         }
                         let (at, waiter) = pending.remove(0);
-                        let settled = self.settle(shared, at, waiter.await);
+                        let settled = self.settle(shared, at, waiter.await, w);
                         answers[usize::from(at.0)] = Some(settled);
                         continue;
                     }
@@ -677,38 +849,169 @@ impl Gather {
             }
         }
         let here =
-            ask.leg(from(shared.cell), 0).and_then(|leg| self.here(shared, shared.cell, leg));
+            ask.leg(from(shared.cell), 0).and_then(|leg| self.here(shared, shared.cell, leg, w));
         answers[usize::from(shared.cell.0)] = Some(here);
         for (at, waiter) in pending {
-            let settled = self.settle(shared, at, waiter.await);
+            let settled = self.settle(shared, at, waiter.await, w);
             answers[usize::from(at.0)] = Some(settled);
         }
         fold(answers, &mut |buf| shared.recycle_reply_buf(buf))
     }
 
     /// The merge's steps to its close: each emitted item's place, a refill
-    /// sent to its leg by the step's own seek and answered before the next.
+    /// sent to its leg by the step's own seek and answered before the next,
+    /// a stub fetched from its pk's cell (ADR-0141 D4; ADR-0237 D8.7).
     async fn merge<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Rc<Shared<O, F>>,
         units: &GateUnits,
-        proto: Protocol,
+        (conn, proto): (ConnKey, Protocol),
         ask: &Ask<'_>,
         merge: &mut Merge,
-    ) -> Result<(PageClose, Vec<ItemHandle>), QlFailure> {
+    ) -> Result<Merged, Broken> {
         let mut emitted = Vec::new();
         loop {
             match merge.step() {
                 Step::Emit(handle) => emitted.push(self.held(handle)?),
-                Step::FetchStub(_) => return Err(QlFailure::NotServed(NOT_SERVED_STUB)),
+                Step::FetchStub(stub) => {
+                    let record = LegPosition { key: &stub.key, pk: &stub.pk };
+                    let at = FetchAt { sent: Some(record), record };
+                    let to = (conn, proto);
+                    match self.fetch(shared, units, to, stub.cell, ask.program, at).await? {
+                        // Gone, expired, off its entry or rejected now: the
+                        // stub is consumed as rejected and the page goes on.
+                        Fetched::Nothing => merge.stub_rejected(),
+                        // It fits one leg's bytes now: the page is its pair.
+                        Fetched::Inline(handle) => {
+                            merge.stub_streamed();
+                            emitted.push(self.held(handle)?);
+                        }
+                        Fetched::Stream(stream) => {
+                            merge.stub_streamed();
+                            // The fault point: the page breaks after its
+                            // stream opened, the way to its cancel.
+                            let abandoned =
+                                inf_foundation::fault::fire(crate::fault::QL_STREAM_ABANDONED);
+                            let step = if abandoned { Step::Stuck } else { merge.step() };
+                            return match step {
+                                Step::Close(close) => {
+                                    let streamed = Some((stub.pk, stream));
+                                    Ok(Merged { close, emitted, streamed })
+                                }
+                                Step::Emit(_)
+                                | Step::FetchStub(_)
+                                | Step::Refill { .. }
+                                | Step::Stuck => Err(Broken::Abandoned(stream, QlFailure::Stuck)),
+                            };
+                        }
+                    }
+                }
                 Step::Refill { cell, from, seek } => {
                     let leg = ask.leg(Some((&from, seek)), merge.emitted())?;
-                    let page = self.one_leg(shared, units, proto, cell, leg).await?;
+                    let page = self.one_leg(shared, units, proto, (cell, &from), leg).await?;
                     merge.refilled(page);
                 }
-                Step::Close(close) => return Ok((close, emitted)),
-                Step::Stuck => return Err(QlFailure::Stuck),
+                Step::Close(close) => return Ok(Merged { close, emitted, streamed: None }),
+                Step::Stuck => return Err(QlFailure::Stuck.into()),
             }
+        }
+    }
+
+    /// One fetch on `cell` (ADR-0237 D8.4, D8.5): run here into a receiver
+    /// of its own, or sent with the connection's stream entry; its reply
+    /// read at its record and held, or its document's stream.
+    async fn fetch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Rc<Shared<O, F>>,
+        units: &GateUnits,
+        (conn, proto): (ConnKey, Protocol),
+        cell: CellId,
+        program: &[u8],
+        at: FetchAt<'_>,
+    ) -> Result<Fetched, QlFailure> {
+        let derive = Derive::of(shared);
+        let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+        let leg = QueryLeg::Fetch { program, at: at.sent };
+        if cell == shared.cell {
+            return match fetch_here(shared, program, at.sent) {
+                Some(Ok(bytes)) => {
+                    self.fetch_ingest(&derive, (cell, at), (bytes, Bound::FetchHere), recycle)
+                }
+                Some(Err(line)) => Err(QlFailure::Leg(LegLine::Here(line))),
+                None => Err(QlFailure::LegInternal),
+            };
+        }
+        // Its reply is no fixed shape: the entry is taken before the send
+        // and given back at its first outcome that is no stream (ADR-0229
+        // D5). The dispatch window sends nothing while it is out, so a
+        // statement finds it free.
+        let entry = take_entry(shared, conn);
+        let outcome = match send_query_leg(shared, units, cell, leg).await {
+            Ok(waiter) => waiter.await,
+            Err(refused) => {
+                give_back_entry(shared, conn, entry);
+                return Err(QlFailure::Send(refused.into_reply(shared, proto)));
+            }
+        };
+        let (outcome, entry) = match (outcome, entry) {
+            (OwnedOutcome::Stream { stream, .. }, Some(entry)) => {
+                return Ok(Fetched::Stream(FetchStream::new(stream, cell, entry)));
+            }
+            (outcome, entry) => (outcome, entry),
+        };
+        give_back_entry(shared, conn, entry);
+        match outcome {
+            OwnedOutcome::Reply(reply) if reply.is_error() => {
+                Err(QlFailure::Leg(LegLine::Peer(reply)))
+            }
+            OwnedOutcome::Reply(reply) => {
+                let bytes = (reply.into_bytes(), Bound::Chunk);
+                self.fetch_ingest(&derive, (cell, at), bytes, recycle)
+            }
+            // A stream with no entry meets only a vacant slot.
+            OwnedOutcome::Ok
+            | OwnedOutcome::Int(_)
+            | OwnedOutcome::Nil
+            | OwnedOutcome::Bool(_)
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => Err(QlFailure::LegInternal),
+        }
+    }
+
+    /// A fetch's reply where it enters: `decode_fetch_reply` at its record
+    /// first, so a page of another record or an open end is no fetch's. A
+    /// stub's fetch meets the index gate, so its refused end answers that
+    /// refusal's line; a point meets none, so a refused end is no point's.
+    /// Then it is held as a leg's reply is, under its bound: one chunk from
+    /// a peer, one whole document read here.
+    fn fetch_ingest(
+        &mut self,
+        derive: &Derive,
+        (cell, at): (CellId, FetchAt<'_>),
+        (bytes, bound): (Vec<u8>, Bound),
+        recycle: &mut impl FnMut(Vec<u8>),
+    ) -> Result<Fetched, QlFailure> {
+        let refused = match decode_fetch_reply(&bytes, at.record).map(|page| page.end) {
+            Ok(LegEnd::Exhausted) => None,
+            Ok(LegEnd::Refused(refusal)) if at.sent.is_some() => Some(QlFailure::Refused(refusal)),
+            Ok(LegEnd::Limit | LegEnd::Budget | LegEnd::Refused(_)) | Err(_) => {
+                Some(QlFailure::LegInternal)
+            }
+        };
+        if let Some(failure) = refused {
+            recycle(bytes);
+            return Err(failure);
+        }
+        let page = self.ingest_under(derive, (cell, None), bytes, bound, recycle)?;
+        let item = page.items().first().map(|item| item.shipped);
+        // The plant: a peer's inline item is read as no record.
+        let dropped = cfg!(inf_canary_ql_fetch_inline_dropped) && matches!(bound, Bound::Chunk);
+        match item {
+            None => Ok(Fetched::Nothing),
+            Some(Shipped::Inline { .. }) if dropped => Ok(Fetched::Nothing),
+            Some(Shipped::Inline { handle, .. }) => Ok(Fetched::Inline(handle)),
+            // `decode_fetch_reply` refuses a stub: a fetch's end is closed.
+            Some(Shipped::Stub { .. }) => Err(QlFailure::LegInternal),
         }
     }
 
@@ -722,38 +1025,42 @@ impl Gather {
         }
     }
 
-    /// One leg alone, a refill: run here or sent and awaited.
+    /// One leg alone, a refill sought from `from` on `cell`: run here or
+    /// sent and awaited.
     async fn one_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Rc<Shared<O, F>>,
         units: &GateUnits,
         proto: Protocol,
-        cell: CellId,
+        (cell, from): (CellId, &OrderKey),
         leg: QueryLeg<'_>,
     ) -> Result<LegPage, QlFailure> {
         if cell == shared.cell {
-            return self.here(shared, cell, leg);
+            return self.here(shared, cell, leg, Some(from));
         }
         match send_query_leg(shared, units, cell, leg).await {
-            Ok(waiter) => self.settle(shared, cell, waiter.await),
+            Ok(waiter) => self.settle(shared, cell, waiter.await, Some(from)),
             Err(refused) => Err(QlFailure::Send(refused.into_reply(shared, proto))),
         }
     }
 
     /// This cell's leg, run in place: its reply is copied once out of the
-    /// frame, which the next leg reuses, and held as its receiver.
+    /// frame, which the next leg reuses, and held as its receiver. `after`
+    /// is the position the leg was sought from, if any.
     fn here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
         cell: CellId,
         leg: QueryLeg<'_>,
+        after: Option<&OrderKey>,
     ) -> Result<LegPage, QlFailure> {
         let derive = Derive::of(shared);
         let read = |answer: Result<&[u8], &'static str>| match answer {
             Ok(bytes) => {
                 let mut receiver = shared.take_reply_buf();
                 receiver.extend_from_slice(bytes);
-                self.ingest(&derive, cell, receiver, &mut |buf| shared.recycle_reply_buf(buf))
+                let recycle = &mut |buf| shared.recycle_reply_buf(buf);
+                self.ingest(&derive, (cell, after), receiver, recycle)
             }
             Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
         };
@@ -768,6 +1075,7 @@ impl Gather {
         shared: &Shared<O, F>,
         cell: CellId,
         outcome: OwnedOutcome,
+        after: Option<&OrderKey>,
     ) -> Result<LegPage, QlFailure> {
         match outcome {
             OwnedOutcome::Reply(reply) if reply.is_error() => {
@@ -775,7 +1083,7 @@ impl Gather {
             }
             OwnedOutcome::Reply(reply) => {
                 let recycle = &mut |buf| shared.recycle_reply_buf(buf);
-                self.ingest(&Derive::of(shared), cell, reply.into_bytes(), recycle)
+                self.ingest(&Derive::of(shared), (cell, after), reply.into_bytes(), recycle)
             }
             OwnedOutcome::Ok
             | OwnedOutcome::Int(_)
@@ -792,12 +1100,24 @@ impl Gather {
     fn ingest(
         &mut self,
         derive: &Derive,
-        cell: CellId,
+        (cell, after): (CellId, Option<&OrderKey>),
         bytes: Vec<u8>,
         recycle: &mut impl FnMut(Vec<u8>),
     ) -> Result<LegPage, QlFailure> {
+        self.ingest_under(derive, (cell, after), bytes, Bound::Chunk, recycle)
+    }
+
+    /// [`ingest`](Self::ingest) under `bound`.
+    fn ingest_under(
+        &mut self,
+        derive: &Derive,
+        (cell, after): (CellId, Option<&OrderKey>),
+        bytes: Vec<u8>,
+        bound: Bound,
+        recycle: &mut impl FnMut(Vec<u8>),
+    ) -> Result<LegPage, QlFailure> {
         let reply = u32::try_from(self.receivers.len()).map_err(|_| QlFailure::Stuck)?;
-        match HeldReply::admit(bytes, derive, cell, reply) {
+        match HeldReply::admit(bytes, derive, (cell, reply), after, bound) {
             Ok((held, page)) => {
                 self.hold(held, page.retained_bytes());
                 Ok(page)

@@ -95,7 +95,9 @@ pub use index_maint::{
 #[cfg(feature = "doc")]
 pub use index_maint::{MaintLimits, PathMutation, WriteClass};
 #[cfg(feature = "doc")]
-pub use index_read::{IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, Resolved};
+pub use index_read::{
+    IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, PointRead, PointView, Resolved,
+};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{

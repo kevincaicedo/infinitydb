@@ -91,7 +91,8 @@ fn a_leg_item_is_measured_where_it_enters_and_written_at_emission() {
     let mut gather = gather(&node, 2);
     let reply = one_item(&pk, &tape(r#"{"a":[1,"x",null]}"#));
     let capacity = reply.capacity() as u64;
-    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    let page =
+        gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf).ok().expect("a leg's page");
     assert_eq!(page.items().len(), 1);
     // The item's and the frontier's key and pk, which the merge keeps.
     let positions = 2 * (1 + pk.len() as u64);
@@ -124,7 +125,7 @@ fn a_pk_of_another_cell_is_the_legs_internal_error() {
     let node = node();
     let mut gather = gather(&node, 2);
     let reply = one_item(&foreign, &tape("{}"));
-    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "a foreign pk was taken");
     assert!(gather.receivers.is_empty(), "a refused reply is no receiver, so no item");
     assert_eq!(node.query_gather_held_bytes.get(), 0);
@@ -137,14 +138,14 @@ fn a_document_that_is_no_canonical_tape_is_the_legs_internal_error() {
     let node = node();
     let mut gather = gather(&node, 2);
     let reply = one_item(&pk, b"\xff\xff\xff\xff");
-    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)));
     let truncated = one_item(&pk, &tape("{}"))[..4].to_vec();
-    let ingested = gather.ingest(&derive, CellId(1), truncated, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), truncated, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)));
     let mut long = one_item(&pk, &tape("{}"));
     long.resize(REPLY_CHUNK_BYTES_MAX + 1, 0);
-    let ingested = gather.ingest(&derive, CellId(1), long, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), long, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "past one chunk is no leg's reply");
     assert!(gather.receivers.is_empty());
 }
@@ -163,7 +164,7 @@ fn a_reply_refused_after_an_admitted_item_holds_nothing_of_it() {
     let mut gather = gather(&node, 2);
     let good = tape("{}");
     let reply = items_at(&[(b"a", &first, &good), (b"b", &second, b"\xff\xff")]);
-    let ingested = gather.ingest(&derive, CellId(1), reply, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "the second item is no tape");
     assert!(gather.receivers.is_empty(), "no receiver, so no item of it");
     assert_eq!(node.query_gather_held_bytes.get(), 0, "the gauge is unchanged");
@@ -180,14 +181,14 @@ fn a_reply_out_of_t_is_the_legs_internal_error() {
     let mut gather = gather(&node, 1);
     let doc = tape("{}");
     let reversed = items_at(&[(b"b", b"x", &doc), (b"a", b"y", &doc)]);
-    let ingested = gather.ingest(&derive, CellId(0), reversed, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(0), None), reversed, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "items out of T");
     let at = |key, pk| LegPosition { key, pk };
     let items = vec![PageItem { at: at(b"b", b"x"), body: ItemBody::Inline(&doc) }];
     let past = PageReply { end: LegEnd::Budget, frontier: Some(at(b"a", b"x")), items };
     let mut bytes = Vec::new();
     encode_page_reply(&past, &mut bytes);
-    let ingested = gather.ingest(&derive, CellId(0), bytes, &mut drop_buf);
+    let ingested = gather.ingest(&derive, (CellId(0), None), bytes, &mut drop_buf);
     assert!(matches!(ingested, Err(QlFailure::LegInternal)), "an item past its frontier");
     assert!(gather.receivers.is_empty());
     assert_eq!(node.query_gather_held_bytes.get(), 0);
@@ -204,7 +205,8 @@ fn a_reply_in_a_buffer_past_one_chunk_is_held_within_one() {
     let mut gather = gather(&node, 2);
     let mut reply = Vec::with_capacity(2 * REPLY_CHUNK_BYTES_MAX);
     reply.extend_from_slice(&one_item(&pk, &tape("{}")));
-    let page = gather.ingest(&derive, CellId(1), reply, &mut drop_buf).ok().expect("a leg's page");
+    let page =
+        gather.ingest(&derive, (CellId(1), None), reply, &mut drop_buf).ok().expect("a leg's page");
     let held = gather.receivers[0].capacity();
     assert!(held <= REPLY_CHUNK_BYTES_MAX as u64, "held at {held} B, past one chunk");
     let gauge = held + page.retained_bytes();
@@ -218,7 +220,7 @@ fn a_page_is_the_cursor_or_the_null_then_its_pairs() {
     let node = node();
     let mut done = gather(&node, 1);
     let reply = one_item(&pk, &tape("{}"));
-    done.ingest(&derive, CellId(0), reply, &mut drop_buf).ok().expect("a leg's page");
+    done.ingest(&derive, (CellId(0), None), reply, &mut drop_buf).ok().expect("a leg's page");
     let emitted = vec![ItemHandle::new(0, 0)];
     let done = Page { cursor: PageCursor::Done, body: Body::Rows { gather: done, emitted } };
     let body = "*2\r\n$1\r\na\r\n$2\r\n{}\r\n";
@@ -255,7 +257,7 @@ fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
     let ask = |limit| Ask { program: b"p", chunk: QL_PAGE_ITEMS, limit: NonZeroU32::new(limit) };
     let limit_of = |leg: QueryLeg<'_>| match leg {
         QueryLeg::Range { limit, .. } => limit,
-        QueryLeg::Count { .. } => panic!("a page's leg is a range leg"),
+        QueryLeg::Count { .. } | QueryLeg::Fetch { .. } => panic!("a page's leg is a range leg"),
     };
     let three = ask(3);
     assert_eq!(three.leg(None, 2).map(limit_of).ok(), Some(NonZeroU32::new(1)));
@@ -277,7 +279,7 @@ fn of_rank(rank: u8) -> QlFailure {
 }
 
 fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
-    let page = LegPage::new(CellId(cell), PageEnd::Exhausted, vec![], None).expect("a leg");
+    let page = LegPage::new(CellId(cell), PageEnd::Exhausted, vec![], None, None).expect("a leg");
     Some(Ok(page))
 }
 
@@ -429,11 +431,16 @@ fn ql_reply_under(rig: &mut Rig, units: u32, statement: &[u8]) -> OwnedReply {
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(units).expect("a task's units");
     let argv: [&[u8]; 2] = [b"INF.QL", statement];
-    let mut answer = pin!(ql(&shared, &units, Protocol::Resp2, &argv));
+    // A rig's statements send no fetch, so no stream entry is taken.
+    let conn = ConnKey { slot: 0, generation: 0 };
+    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, &argv));
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..64 {
         if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
-            return reply;
+            return match reply {
+                QlReply::Whole(reply) => reply,
+                QlReply::Streamed(_) => panic!("a rig's page streams nothing"),
+            };
         }
         rig.rounds(1);
     }
@@ -522,16 +529,8 @@ fn every_failure(
             line("-ERR cross-cell execution failed\r\n"),
         ),
         (
-            QlFailure::NotServed(NOT_SERVED_POINT),
-            line("-ERR 'inf.ql' a $key point is not served by this build\r\n"),
-        ),
-        (
             QlFailure::NotServed(NOT_SERVED_SCAN),
             line("-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n"),
-        ),
-        (
-            QlFailure::NotServed(NOT_SERVED_STUB),
-            line("-ERR 'inf.ql' a document over one leg's bytes is not served by this build\r\n"),
         ),
     ]
 }
@@ -574,7 +573,7 @@ fn a_peer_legs_error_reaches_the_pump_as_an_error() {
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let mut gather = gather(&node(), 2);
     let line = b"-ERR predicate fuel exhausted\r\n";
-    let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)));
+    let settled = gather.settle(&shared, CellId(1), OwnedOutcome::Reply(kept(line)), None);
     let Err(failure) = settled else { panic!("a peer's error is the leg's line") };
     assert!(matches!(failure, QlFailure::Leg(LegLine::Peer(_))));
     let reply = failure.into_reply(&shared, Protocol::Resp3);
@@ -608,4 +607,321 @@ fn a_round_closed_on_one_cell_and_parked_on_another_answers_the_limit() {
     );
     let shown = String::from_utf8_lossy(reply.bytes()).into_owned();
     assert_eq!(reply.bytes(), b"-ERR index limit reached\r\n", "the round's line: {shown}");
+}
+
+/// A stub's fetch at `cell`'s peer arm, sent from cell 0: its staged reply's
+/// bytes, or `None` for the peer's protocol refusal.
+fn stub_fetch(rig: &Rig, cell: u16, program: &[u8], key: &[u8], pk: &[u8]) -> Option<Vec<u8>> {
+    let at = Some(inf_fabric::LegPosition { key, pk });
+    let op = Op::QueryOp { token: FabricToken(1), leg: QueryLeg::Fetch { program, at } };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let peer = &rig.cells[usize::from(cell)].plane.shared;
+    let now = rig.clock.now();
+    crate::plane::fabric::handle_fabric_op(
+        peer,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => {
+            Some(scratch.as_bytes()[*start..*end].to_vec())
+        }
+        [(_, _, StagedReply::Refused)] => None,
+        other => panic!("one staged reply, bytes or refused: {}", other.len()),
+    }
+}
+
+/// A stub's fetch on its pk's owner (ADR-0237 D8.2 to D8.4): the entry
+/// `(k, ref(pk))` and its member `pk` alone, judged at the read. A match is
+/// its one inline item at `(k, pk)`; a version rewritten so the residual
+/// refuses it is read and rejected, its position alone, and the page goes
+/// on; a `k` that names no entry of `pk` is absent; a key outside the range
+/// and a `pk` off the peer are its protocol refusal. The plant
+/// `inf_canary_ql_fetch_unjudged` skips the residual: the rewritten
+/// version is served.
+#[test]
+fn a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read() {
+    use inf_fabric::{LegPosition, decode_fetch_reply};
+    let rig = three_cells();
+    // A write to an indexed store, inside its index bracket.
+    let set = |key: &[u8], text: &str| {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        let doc = tape(text);
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        ks.idx_bracket_enter(DOCS).expect("enter");
+        let bracket = ks.idx_bracket_begin(DOCS, &[key], None).expect("begin");
+        let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+        store.json_set(key, &doc, JsonSetOptions::default(), rig.clock.now()).expect("set");
+        ks.idx_bracket_commit(DOCS, bracket);
+        ks.idx_bracket_exit(DOCS);
+    };
+    let encoded = |v: i64| {
+        let mut buf = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(v), &mut buf).expect("i64");
+        buf.as_bytes().to_vec()
+    };
+    let program = {
+        let ks = rig.cells[1].plane.shared.store.borrow();
+        let statement = b"SELECT * FROM docs WHERE v >= 0 AND keep = 1";
+        compile(statement, &Catalog(&ks)).expect("compiles").program.as_bytes().to_vec()
+    };
+    // Cell 1's first document holds `v` 2; its entry's key is 2's.
+    let pk = rig.keys_on(1, "doc", 2).remove(0);
+    let k = encoded(2);
+    let at = LegPosition { key: &k, pk: &pk };
+    // The index key is unchanged by each rewrite, so its entry stands.
+    set(&pk, r#"{"v":2,"keep":1}"#);
+    let matched = stub_fetch(&rig, 1, &program, &k, &pk).expect("a fetch's page");
+    let page = decode_fetch_reply(&matched, at).expect("its record");
+    assert_eq!((page.end, page.frontier, page.items.len()), (LegEnd::Exhausted, Some(at), 1));
+    set(&pk, r#"{"v":2,"keep":0}"#);
+    let rejected = stub_fetch(&rig, 1, &program, &k, &pk).expect("a fetch's page");
+    let page = decode_fetch_reply(&rejected, at).expect("its record");
+    assert_eq!(
+        (page.end, page.frontier, page.items.len()),
+        (LegEnd::Exhausted, Some(at), 0),
+        "rewritten to fail the residual: read and rejected, no item",
+    );
+    let moved = encoded(3);
+    let absent = stub_fetch(&rig, 1, &program, &moved, &pk).expect("a fetch's page");
+    assert_eq!(absent, b"\x00\x00\x00", "no entry `(k, ref(pk))`: absent");
+    let below = encoded(-1);
+    assert_eq!(stub_fetch(&rig, 1, &program, &below, &pk), None, "a key outside the range");
+    let theirs = rig.keys_on(0, "doc", 1).remove(0);
+    assert_eq!(stub_fetch(&rig, 1, &program, &k, &theirs), None, "a pk off the peer");
+}
+
+/// `json` written at `key` on `cell` inside its index bracket, live until
+/// `deadline` if one is named.
+fn write_doc(rig: &Rig, cell: u16, key: &[u8], json: &str, deadline: Option<Nanos>) {
+    let mut ks = rig.cells[usize::from(cell)].plane.shared.store.borrow_mut();
+    let doc = tape(json);
+    let doc = CanonicalDoc::validate(&doc).expect("canonical");
+    let expire = deadline.map_or(inf_store::SetExpire::Clear, inf_store::SetExpire::At);
+    let opts = JsonSetOptions { expire, ..JsonSetOptions::default() };
+    ks.idx_bracket_enter(DOCS).expect("enter");
+    let bracket = ks.idx_bracket_begin(DOCS, &[key], None).expect("begin");
+    let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+    store.json_set(key, &doc, opts, rig.clock.now()).expect("set");
+    ks.idx_bracket_commit(DOCS, bracket);
+    ks.idx_bracket_exit(DOCS);
+}
+
+/// `key` deleted on `cell` inside its index bracket.
+fn delete_doc(rig: &Rig, cell: u16, key: &[u8]) {
+    let mut ks = rig.cells[usize::from(cell)].plane.shared.store.borrow_mut();
+    ks.idx_bracket_enter(DOCS).expect("enter");
+    let bracket = ks.idx_bracket_begin(DOCS, &[key], None).expect("begin");
+    let mut store = ks.ns_store_mut(DOCS).expect("the namespace's store");
+    assert!(store.del(key, rig.clock.now()), "deleted");
+    ks.idx_bracket_commit(DOCS, bracket);
+    ks.idx_bracket_exit(DOCS);
+}
+
+/// `v`'s index key.
+fn v_key(v: i64) -> Vec<u8> {
+    let mut buf = IndexKeyBuf::new();
+    index_key_encode(IndexKeyType::I64, IndexScalar::I64(v), &mut buf).expect("i64");
+    buf.as_bytes().to_vec()
+}
+
+/// A documents program over every `v` at `generation`, no residual.
+fn every_v(generation: u64) -> Vec<u8> {
+    use inf_query::access::{Access, RangeEdge, encode};
+    let (lo, hi) = (RangeEdge::Unbounded, RangeEdge::Unbounded);
+    let step =
+        AccessStep::IndexRange { index: BY_V, generation, key_type: IndexKeyType::I64, lo, hi };
+    let access =
+        Access { ns: DOCS, projection: Projection::Documents, limit: None, step, residual: None };
+    encode(&access).expect("a valid program").as_bytes().to_vec()
+}
+
+/// A stub's fetch reads its own member at the read's clock (ADR-0237 D8.2
+/// to D8.4), each row on the peer's own clock with no round run, so no
+/// expiry pass reaps a record before its read:
+/// - a member gone while an alias of its ref holds `k` (a forced ref
+///   collision, the entry standing for the alias) is absent: the member
+///   is found by its full key, never as its group's first;
+/// - a member deleted, its entry with it, is absent (the control: no
+///   entry, so no plant serves it);
+/// - a member past its deadline is absent, where before it it is its item;
+/// - a binding gone answers its gate's refusal, `Refused` by its class.
+///
+/// Planted, each row is red alone: `inf_canary_ql_fetch_any_member` serves
+/// the alias, `inf_canary_leg_serves_expired` the expired member, and
+/// `inf_canary_ql_fetch_refused_absent` answers the refusal as absent.
+#[test]
+fn a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock() {
+    use inf_fabric::{LegPosition, LegRefusal, decode_fetch_reply};
+    let rig = three_cells();
+    let program = every_v(1);
+    let fetch = |cell: u16, k: &[u8], pk: &[u8]| {
+        stub_fetch(&rig, cell, &program, k, pk).expect("a fetch's page")
+    };
+    let alias = |member: u8| {
+        let mut key = [0u8; 48];
+        key[..16].copy_from_slice(inf_store::COLLISION_KEY_PREFIX);
+        key[16..32].copy_from_slice(&[7; 16]);
+        key[32..].copy_from_slice(&[member; 16]);
+        key.to_vec()
+    };
+    let (gone, holder) = (alias(b'a'), alias(b'b'));
+    let router = rig.cells[0].plane.shared.router;
+    let peer = router.cell_of(inf_store::SlotRouter::slot_of(&gone)).0;
+    let hash = |key: &[u8]| inf_foundation::KeyHasher::default().hash(key);
+    assert_eq!(hash(&gone), hash(&holder), "the oracle collides the pair");
+    let k = v_key(50);
+    write_doc(&rig, peer, &gone, r#"{"v":50}"#, None);
+    write_doc(&rig, peer, &holder, r#"{"v":50}"#, None);
+    let at = LegPosition { key: &k, pk: &gone };
+    let both = fetch(peer, &k, &gone);
+    let both = decode_fetch_reply(&both, at).expect("its record");
+    assert_eq!(both.items.len(), 1, "a member of a group of two is its item");
+    delete_doc(&rig, peer, &gone);
+    let aliased = fetch(peer, &k, &gone);
+    assert_eq!(aliased, b"\x00\x00\x00", "gone while an alias holds its entry: absent");
+    // Deleted with its entry: no entry `(k, ref(pk))`, absent.
+    let deleted = rig.keys_on(1, "doc", 2).remove(1);
+    let k3 = v_key(3);
+    delete_doc(&rig, 1, &deleted);
+    assert_eq!(fetch(1, &k3, &deleted), b"\x00\x00\x00", "deleted: absent");
+    // A member past its deadline, read on the peer's clock before any reap.
+    let expiring = rig.keys_on(1, "exp", 1).remove(0);
+    let now = rig.clock.now();
+    let deadline = Nanos(now.0 + 10_000_000);
+    write_doc(&rig, 1, &expiring, r#"{"v":40}"#, Some(deadline));
+    let k40 = v_key(40);
+    let peer_now = &rig.cells[1].plane.shared.now;
+    peer_now.set(Nanos(deadline.0 - 1_000_000));
+    let at = LegPosition { key: &k40, pk: &expiring };
+    let live = fetch(1, &k40, &expiring);
+    let live = decode_fetch_reply(&live, at).expect("its record");
+    assert_eq!(live.items.len(), 1, "before its deadline: its item");
+    peer_now.set(Nanos(deadline.0 + 1_000_000));
+    let expired = fetch(1, &k40, &expiring);
+    peer_now.set(now);
+    assert_eq!(expired, b"\x00\x00\x00", "past its deadline at the read: absent");
+    // The binding gone: a program of the index's next generation.
+    let pk = rig.keys_on(1, "doc", 2).remove(0);
+    let k2 = v_key(2);
+    let unbound = stub_fetch(&rig, 1, &every_v(2), &k2, &pk).expect("a fetch's page");
+    let at = LegPosition { key: &k2, pk: &pk };
+    let page = decode_fetch_reply(&unbound, at).expect("a refused end");
+    let shape = (page.end, page.frontier, page.items.len());
+    assert_eq!(shape, (LegEnd::Refused(LegRefusal::Unbound), None, 0), "the gate's refusal");
+}
+
+/// Polls `future` with every cell run a round between polls until it is
+/// ready.
+fn polled<T>(rig: &mut Rig, future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..64 {
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        rig.rounds(1);
+    }
+    panic!("the future never answered");
+}
+
+/// A stub's fetch from the coordinator to a peer (ADR-0237 D8.4, D8.5): a
+/// document that now fits one leg's bytes (a stub shrunk under one leg
+/// since its leg) is the peer's inline item, held from its reply under one
+/// chunk and written as its pair, the document's own text; a binding gone
+/// at the peer is the gate's refusal, answered as the statement's line,
+/// never an absent record. The plants: `inf_canary_ql_fetch_inline_dropped`
+/// reads a peer's inline item as nothing, `inf_canary_ql_fetch_refused_absent`
+/// answers the refusal as absent.
+#[test]
+fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
+    use inf_fabric::LegPosition;
+    let mut rig = three_cells();
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = shared.gate.borrow().units(32).expect("a task's units");
+    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let pk = rig.keys_on(1, "doc", 2).remove(0);
+    let k = v_key(2);
+    write_doc(&rig, 1, &pk, &format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(70_000)), None);
+    write_doc(&rig, 1, &pk, r#"{"v":2,"small":true}"#, None);
+    let record = LegPosition { key: &k, pk: &pk };
+    let at = FetchAt { sent: Some(record), record };
+    let (program, stale) = (every_v(1), every_v(2));
+    let mut gather = gather(&node(), 3);
+    let fetched = polled(&mut rig, gather.fetch(&shared, &units, conn, CellId(1), &program, at));
+    let handle = match fetched {
+        Ok(Fetched::Inline(handle)) => handle,
+        Ok(Fetched::Nothing) => panic!("a peer's inline item read as nothing"),
+        Ok(Fetched::Stream(_)) => panic!("an item within one leg streamed"),
+        Err(_) => panic!("a peer's inline item refused"),
+    };
+    let pair = gather.receivers[handle.reply() as usize].pair(handle.item());
+    let mut text = Vec::new();
+    serialize_into(&pair.doc, &SerializeOpts::default(), &mut text);
+    assert_eq!((pair.pk, &text[..]), (&pk[..], &br#"{"v":2,"small":true}"#[..]), "its pair");
+    let refused = polled(&mut rig, gather.fetch(&shared, &units, conn, CellId(1), &stale, at));
+    let Err(failure) = refused else { panic!("a refused fetch answered a record") };
+    assert_eq!(arm(&failure), 4, "the gate's refusal, its class `Unbound`");
+    gather.recycle(&shared);
+}
+
+/// `argv` sent on `fd` of cell 0 in receive-buffer pieces, the node run
+/// until what it wrote after them ends with `tail`; those bytes.
+fn wire_call(rig: &mut Rig, fd: RawFd, argv: &[&[u8]], tail: &[u8]) -> Vec<u8> {
+    let before = rig.written(0, fd).len();
+    for piece in crate::plane::wire_rig::frame(argv).chunks(4_096) {
+        rig.send(0, fd, piece);
+        rig.rounds(1);
+    }
+    for _ in 0..4_096 {
+        if rig.written(0, fd)[before..].ends_with(tail) {
+            rig.rounds(4);
+            return rig.written(0, fd)[before..].to_vec();
+        }
+        rig.rounds(1);
+    }
+    let written = rig.written(0, fd);
+    panic!("no reply ending {tail:?}: {:?}", String::from_utf8_lossy(&written[before..]));
+}
+
+/// A page that breaks after its stub's stream opened (ADR-0237 D8.4;
+/// ADR-0229 D5): the stream is cancelled at the connection's head and the
+/// page's line answers, no byte of the document before it; the cancel's
+/// terminal result returns the connection's stream entry and the
+/// producer's slot. The fault point `ql_stream_abandoned` breaks the page
+/// there; its control, the same page unarmed, is the document's pair.
+#[test]
+fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
+    use inf_foundation::fault::{self, FaultSpec};
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "big");
+    let doc = format!(r#"{{"v":100,"pad":"{}"}}"#, "x".repeat(70_000));
+    write_doc(&rig, 1, &key, &doc, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let statement: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"];
+    let mut pair = format!("${}\r\n", doc.len()).into_bytes();
+    pair.extend_from_slice(doc.as_bytes());
+    pair.extend_from_slice(b"\r\n");
+    let served = wire_call(&mut rig, CONN, &statement, &pair);
+    assert!(served.starts_with(b"*2\r\n"), "the control: the page, its pair streamed");
+    assert_eq!(rig.cells[1].plane.reply_streams_for_sim(), (0, 1, 0), "one stream, ended");
+    fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
+    let line = b"-ERR internal: query page\r\n";
+    let broken = wire_call(&mut rig, CONN, &statement, line);
+    let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
+    fault::disarm_all();
+    assert_eq!(fired, 1, "the page broke after its stream opened");
+    assert_eq!(broken, line, "the page's line alone, after its stream's cancel");
+    let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the cancelled stream's slot is free");
+    let mut out = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    assert!(!out, "the connection's stream entry is free");
 }

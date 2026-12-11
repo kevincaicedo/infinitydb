@@ -111,7 +111,7 @@ fn leg(
         }
     }
     let cell = CellId(u16::try_from(cell).expect("cells"));
-    LegPage::new(cell, end, items, frontier).expect("a model leg has a leg's shape")
+    LegPage::new(cell, end, items, frontier, None).expect("a model leg has a leg's shape")
 }
 
 /// The seek the next page sends `cell` from `W`.
@@ -272,7 +272,7 @@ fn an_item_over_b_on_an_empty_page_is_emitted_alone() {
         LegItem { at: at(2), shipped: inline(1, 1) },
     ];
     let legs =
-        vec![LegPage::new(CellId(0), PageEnd::Exhausted, items, Some(at(2))).expect("a leg")];
+        vec![LegPage::new(CellId(0), PageEnd::Exhausted, items, Some(at(2)), None).expect("a leg")];
     let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
     let mut merge = Merge::new(legs, room, 0);
     assert_eq!(merge.step(), Step::Emit(ItemHandle::new(0, 0)), "the item its receiver named");
@@ -293,7 +293,7 @@ fn a_leg_page_out_of_t_or_past_its_frontier_is_refused() {
         pk: vec![pk],
     };
     let item = |pk: u8| LegItem { at: at(pk), shipped: Shipped::Stub { stored_len: 1 } };
-    let page = |end, items, frontier| LegPage::new(CellId(0), end, items, frontier);
+    let page = |end, items, frontier| LegPage::new(CellId(0), end, items, frontier, None);
     let budget = PageEnd::Budget;
     assert_eq!(page(budget, vec![item(2), item(1)], Some(at(2))), Err(LegPageRefused::OutOfOrder));
     assert_eq!(page(budget, vec![item(1), item(1)], Some(at(1))), Err(LegPageRefused::OutOfOrder));
@@ -306,6 +306,13 @@ fn a_leg_page_out_of_t_or_past_its_frontier_is_refused() {
     assert!(page(budget, vec![item(1), item(2)], Some(at(3))).is_ok(), "items under F");
     assert!(page(budget, vec![item(1), item(2)], Some(at(2))).is_ok(), "the last item is F");
     assert!(page(exhausted, vec![], None).is_ok(), "an empty range consumed nothing");
+    // A leg sought from `at(2)` reads strictly after it in T, whatever its
+    // seek: an item or `F` at or before it is no answer to that seek.
+    let sought = |items, frontier| LegPage::new(CellId(0), budget, items, frontier, Some(&at(2)));
+    assert_eq!(sought(vec![item(2), item(3)], Some(at(3))), Err(LegPageRefused::BeforeSeek));
+    assert_eq!(sought(vec![], Some(at(1))), Err(LegPageRefused::BeforeSeek), "F before it");
+    assert_eq!(sought(vec![], Some(at(2))), Err(LegPageRefused::BeforeSeek), "F at it");
+    assert!(sought(vec![item(3)], Some(at(3))).is_ok(), "strictly after the seek");
 }
 
 /// `W` is the last item consumed even when a refill replaced the page that
@@ -322,7 +329,8 @@ fn the_last_item_of_a_refilled_leg_is_w_after_the_refill() {
         at: at(1),
         shipped: Shipped::Inline { encoded_len: 1, handle: ItemHandle::new(0, 7) },
     };
-    let first = LegPage::new(CellId(0), PageEnd::Budget, vec![one], Some(at(1))).expect("a leg");
+    let first =
+        LegPage::new(CellId(0), PageEnd::Budget, vec![one], Some(at(1)), None).expect("a leg");
     let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
     let mut merge = Merge::new(vec![first], room, 1);
     assert_eq!(merge.step(), Step::Emit(ItemHandle::new(0, 7)));
@@ -330,7 +338,7 @@ fn the_last_item_of_a_refilled_leg_is_w_after_the_refill() {
     assert_eq!(merge.step(), refill, "the setter's refill, its seek decided by the step");
     let stub = LegItem { at: at(2), shipped: Shipped::Stub { stored_len: 100 } };
     merge.refilled(
-        LegPage::new(CellId(0), PageEnd::Budget, vec![stub], Some(at(2))).expect("a leg"),
+        LegPage::new(CellId(0), PageEnd::Budget, vec![stub], Some(at(2)), None).expect("a leg"),
     );
     assert_eq!(merge.step(), Step::Close(PageClose::Resume(at(1))), "a stub after an item: W");
 }
@@ -348,7 +356,7 @@ fn a_step_before_the_stubs_answer_is_stuck() {
     };
     for end in [PageEnd::Budget, PageEnd::Exhausted] {
         let stub = LegItem { at: at(1), shipped: Shipped::Stub { stored_len: 100 } };
-        let leg = LegPage::new(CellId(0), end, vec![stub], Some(at(1))).expect("a leg");
+        let leg = LegPage::new(CellId(0), end, vec![stub], Some(at(1)), None).expect("a leg");
         let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
         let mut merge = Merge::new(vec![leg], room, 0);
         assert_eq!(merge.step(), Step::FetchStub(at(1)), "the stub, first in T");

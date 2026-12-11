@@ -785,6 +785,14 @@ impl DocStore {
         Ok(out)
     }
 
+    /// Whether `view`'s document is held in the tree form, the one form
+    /// [`write_frozen`](Self::write_frozen) freezes under its body bound;
+    /// the inline and tape forms are copied or uninterned whole.
+    pub(crate) fn is_tree_form(view: RecordView<'_>) -> bool {
+        debug_assert_eq!(view.type_tag(), TypeTag::JsonDoc);
+        view.value()[0] == FORM_TREE
+    }
+
     /// [`frozen_bytes`](Self::frozen_bytes) appended at the end of `out`,
     /// exactly [`canonical_len`](Self::canonical_len) bytes: a tape copied
     /// or uninterned, a tree frozen with `scratch`'s frames under

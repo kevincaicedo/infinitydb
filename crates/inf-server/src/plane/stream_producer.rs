@@ -294,6 +294,8 @@ pub(super) const PRODUCER_SLOT_BYTES: usize =
 #[cfg(feature = "doc")]
 #[path = "stream_producer/source.rs"]
 mod source;
+#[cfg(feature = "query")]
+pub(in crate::plane) use source::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
 #[cfg(feature = "doc")]
 pub(super) use source::{ProducerOut, route_stream_step};
 #[cfg(feature = "doc")]

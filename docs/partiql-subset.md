@@ -111,6 +111,39 @@ hash-distributed — no order exists — so ranges, IN, duplicates, `OR`/
 `NOT` positions, non-string literals, and `.SCAN` combinations are all
 typed rejections (§7). Key literals are 1..=255 bytes of UTF-8.
 
+A point is read on its key's owner, whichever cell the connection
+landed on, and judged there at the read: its page holds at most that
+record, its cursor null, and a cursor sent with a point statement is
+`ERR invalid cursor`.
+
+| The record | `SELECT *` | `SELECT COUNT(*)` |
+|---|---|---|
+| a live document the residual accepts | its `[key, JSON.GET key]` pair | `[1, 1]` |
+| such a document past one leg's stored bytes | its pair, the document streamed from its owner as `JSON.GET key`'s reply streams | `[1, 1]` |
+| a live document the residual rejects | no pair | `[0, 1]` |
+| a live value that is not a document | no pair: it satisfies no predicate | `[0, 1]` |
+| past its deadline, whatever its type | no pair: expired is absent | `[0, 0]` |
+| no record holds the key | no pair | `[0, 0]` |
+
+A document whose stored bytes pass one leg's allowance travels alone:
+on its owner it is judged at the read, then streamed under a read hold
+on that version, so its page is that one pair, its document's bytes
+those `JSON.GET key` answers. A range page that meets such a document
+first fetches it the same way, judged again on its owner: a document
+gone, expired, off its index entry or now rejected by the residual is
+passed, and the page goes on. Such a document whose `JSON.GET key`
+reply passes `doc-max-reply-bytes` answers `ERR reply too large`, as
+`JSON.GET key` does, whichever cell the connection landed on. A
+document within one leg's stored bytes travels inline and meets no
+reply limit on any cell, so a `doc-max-reply-bytes` below its
+`JSON.GET key` reply would serve its pair where `JSON.GET key` answers
+`ERR reply too large`; no setting lowers it from its default, 128 MiB,
+which admits every document's reply. One
+another cell owns that its owner cannot open for its reply caps answers
+`-TRYAGAIN reply capacity in use`, as a remote `JSON.GET`; on the
+connection's own cell the document is written whole, as a local
+`JSON.GET` writes it.
+
 ## 5. Key-condition resolution (total, planner-free)
 
 The WHERE clause's **top-level AND conjuncts** are examined. Servable

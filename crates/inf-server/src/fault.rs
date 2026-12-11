@@ -108,6 +108,10 @@
 //! - `catalog_cut_after_answer` — the same function, after the slot and the word, before the hint
 //!   — the verdict stands over a durable payload; the boot derives the hint from it
 //!   (crash-matrix row `meta-new-answered`)
+//! - `ql_stream_abandoned` — `plane::query`'s merge, once a stub's fetch opened its stream: the
+//!   page breaks there, as its progress invariant breaking would, so its stream is cancelled at
+//!   the connection's head before the page's line answers (ADR-0237 D8.4; ADR-0229 D5)
+//!   (crash-matrix row `stream-cancelled-line-alone`)
 //!
 //! The sync-tier seal fsync has its own point (`inf_log::fault::FSYNC_ERR`);
 //! this one exists because the reactor tier defers the seal fsync through
@@ -134,6 +138,7 @@ pub const NS_CREATE_LEG_HELD: &str = "ns_create_leg_held";
 pub const CATALOG_CUT_BEFORE_SWAP: &str = "catalog_cut_before_swap";
 pub const CATALOG_CUT_AFTER_SWAP: &str = "catalog_cut_after_swap";
 pub const CATALOG_CUT_AFTER_ANSWER: &str = "catalog_cut_after_answer";
+pub const QL_STREAM_ABANDONED: &str = "ql_stream_abandoned";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -157,4 +162,5 @@ pub const ALL: &[&str] = &[
     CATALOG_CUT_BEFORE_SWAP,
     CATALOG_CUT_AFTER_SWAP,
     CATALOG_CUT_AFTER_ANSWER,
+    QL_STREAM_ABANDONED,
 ];

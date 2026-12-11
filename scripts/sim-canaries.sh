@@ -1515,10 +1515,10 @@ ordered_rows=(
   # A counted index's entries and key bytes join the half's sums (ADR-0223 D15). Planted, its
   # key bytes are left out, and a key past the key-bytes cap is admitted.
   "inf_canary_count_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_counted_index_sums_its_key_bytes a counted index's key bytes left the sum"
-  # ADR-0024 A2.2: a count leg counts the members it matched, not the entries. Planted, the
+  # ADR-0237 D7.2: a count leg counts the members it matched, not the entries. Planted, the
   # leg counts entries with a match: two members of one entry count 1.
   "inf_canary_count_leg_counts_entries crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Exhausted, 2, 2)"
-  # ADR-0024 A2.7: a count leg ends only between entries, so a resume after its position's
+  # ADR-0237 D7.2: a count leg ends only between entries, so a resume after its position's
   # entry passes no member unread. Planted, the bound is checked after each member.
   "inf_canary_count_leg_stops_in_entry crate-test inf-query test:leg a_count_leg_counts_members_and_resumes_after_its_entry left: (Budget, 2, 2)"
   # ADR-0156 D1: a failed create spends no file id. Planted, the id moves
@@ -1758,6 +1758,9 @@ ordered_rows=(
   # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
   # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
   "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
+  # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
+  # or item is at another position than the record it named. Planted, such a page passes.
+  "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
   # The first poll runs in its class's spare, in its slot, where every later poll and the drop
   # find it (ADR-0194 D1's note), and a wake it raises is kept. Planted, the cell moves to another
   # slot of its class at the task's next activation, and the future reads a second address.
@@ -1959,12 +1962,19 @@ ordered_rows=(
   # A cell's leg frame is reserved at its bound when the plane is built and never grows: its
   # gauge reads the reserve before any leg and after the widest. Planted, the frame grows lazily.
   "inf_canary_leg_frame_unreserved crate-test inf-server lib the_leg_frame_retains_its_reserve_leg_after_leg a node that ran no leg"
+  # A leg's page enters the merge only by its one constructor, which refuses a page out of T,
+  # an item past its frontier, an open end with no frontier, and anything at or before the
+  # position its leg was sought from (ADR-0141 D4). Planted, every page is admitted.
+  "inf_canary_leg_page_unchecked crate-test inf-query test:merge_model a_leg_page_out_of_t_or_past_its_frontier_is_refused right: Err(OutOfOrder)"
   # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
   # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
   "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
   # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
   # Planted, the expired record is served.
   "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_past_its_deadline_is_absent_at_the_read a document past its deadline: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_judges_a_strings_deadline_before_its_type a string past its deadline: absent"
+  "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock past its deadline at the read: absent"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2226,7 +2236,7 @@ ordered_rows=(
   # Planted, the gate reads no state, and a walking copy serves.
   "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
   # A leg's reply is written in steps into one frame, its head right-aligned in its gap
-  # (ADR-0024 A1.2). Planted, the head at the gap's start, the spare bytes before the items.
+  # (ADR-0237 D6.2). Planted, the head at the gap's start, the spare bytes before the items.
   "inf_canary_page_head_left_aligned crate-test inf-fabric lib page_replies_round_trip_at_their_measured_length the step writer's reply is the whole form's bytes"
   # An open leg names its frontier (ADR-0141 D4): the decoder refuses one that does not.
   # Planted, the shape rule admits it, and the next page has no place to resume.
@@ -2447,6 +2457,19 @@ ordered_rows=(
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
+  # entry's first member is served, so an alias holding the entry stands for a gone pk.
+  "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
+  # A peer's inline answer to a stub's fetch is the page's pair (ADR-0237 D8.4). Planted, it
+  # is read as no record, so a stub shrunk under one leg since its leg is dropped.
+  "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
+  # A stub's fetch the index gate refuses answers the refusal's class (ADR-0237 D8.4).
+  # Planted, it answers an absent record, consumed, and the page goes on without it.
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock the gate's refusal"
+  "inf_canary_ql_fetch_refused_absent crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal a refused fetch answered a record"
+  # A fetch judges its record by the legs' one residual at the read on its owner (ADR-0237
+  # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
+  "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"
   # A first round whose send meets `NoUnit` with a leg in flight settles the
   # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
   "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
@@ -2465,6 +2488,9 @@ ordered_rows=(
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_limit assertion"
+  # A `$key` point's leg goes to its key's owner wherever the connection landed (ADR-0237
+  # D8.7). Planted, the point runs on the coordinator, and a key another cell owns reads absent.
+  "inf_canary_ql_point_runs_here crate-test infinityd test:ql_page ql_page_point the point's pair"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"

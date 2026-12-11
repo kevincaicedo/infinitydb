@@ -56,6 +56,12 @@
 #                              written: the store's error answered, the
 #                              frame cut back to its bytes before the
 #                              call, nothing of the record kept
+#   stream-cancelled-line-alone — an `INF.QL` page breaks after its stub's
+#                              fetch opened a stream: the stream cancelled
+#                              at the connection's head, the page's line
+#                              answered alone, a pipelined command next,
+#                              and the next stream page served (the entry
+#                              and the producer's slot returned)
 
 # No memfs-tier rows here, so the runner executes none; the key is
 # required by the schema.
@@ -170,3 +176,12 @@ point = "idx_leg_freeze_fail"
 tier = "node"
 test = "inf-store::index_read::a_freeze_that_fails_into_a_frame_cuts_the_frame_back"
 expect = "freeze-fail-cuts-frame-back"
+
+# An `INF.QL` page broken after its stub's stream opened (ADR-0237 D8.4;
+# ADR-0229 D5): the stream is cancelled before the page's line.
+[[row]]
+point = "ql_stream_abandoned"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::ql_stream_cancel::a_page_broken_after_its_stream_opened_answers_its_line_and_serves_the_next"
+expect = "stream-cancelled-line-alone"

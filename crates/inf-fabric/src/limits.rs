@@ -42,7 +42,7 @@ pub const REPLY_CHUNK_BYTES_MAX: usize = 65_536;
 
 /// Records one index entry denotes at most, an alias group's view (the
 /// store's `IDX_ALIAS_GROUP_MAX`, const-asserted equal where both are
-/// seen): a count leg's reply matching more than this many a examined
+/// seen): a count leg's reply matching more than this many an examined
 /// entry is refused by its reader, since no leg counts them.
 pub const COUNT_ENTRY_MEMBERS_MAX: u32 = 8;
 

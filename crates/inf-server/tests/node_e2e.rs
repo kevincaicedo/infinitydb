@@ -11829,6 +11829,16 @@ mod ns_fail_stop;
 #[path = "node_e2e/dir_marks.rs"]
 mod dir_marks;
 
+/// An `INF.QL` fetch against the reply limit on every cell, in a file of
+/// its own.
+#[cfg(feature = "query")]
+#[path = "node_e2e/ql_reply_limit.rs"]
+mod ql_reply_limit;
+
+#[cfg(feature = "query")]
+#[path = "node_e2e/ql_stream_cancel.rs"]
+mod ql_stream_cancel;
+
 // ---------------------------------------------------------------------
 // ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
 // ---------------------------------------------------------------------

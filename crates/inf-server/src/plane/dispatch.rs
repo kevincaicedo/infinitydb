@@ -24,6 +24,11 @@ pub(super) enum PendingReply<'u> {
     /// entry before its send (ADR-0229 D5): its first outcome may be a
     /// stream its owner `to` holds, pulled at the connection's head.
     Streamed { waiter: GateWait<'u, OwnedOutcome>, proto: Protocol, to: CellId, entry: EntryTaken },
+    /// A stream an op already opened, holding the connection's stream
+    /// entry: an `INF.QL` page whose document streams after its head, or a
+    /// stream its page owes a Cancel (ADR-0237 D8.4).
+    #[cfg(feature = "query")]
+    Opened(Box<super::stream_consumer::Opened>),
     /// A tagged remote `PUBLISH` (ADR-0101 D4): the count reply, then the
     /// publisher's own frames stashed under `seq` by the tagged fan leg
     /// — Redis's reply-then-push order across a remote owner.
@@ -659,6 +664,27 @@ fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
     }
 }
 
+impl PendingReply<'_> {
+    /// Whether the slot holds its connection's stream entry, from its send
+    /// to its stream's end (ADR-0229 D5): the pump's one reading of it.
+    fn holds_entry(&self) -> bool {
+        match self {
+            PendingReply::Streamed { .. } => true,
+            #[cfg(feature = "query")]
+            PendingReply::Opened(_) => true,
+            PendingReply::Done(_)
+            | PendingReply::Remote { .. }
+            | PendingReply::Publish { .. }
+            | PendingReply::Counted(_)
+            | PendingReply::Gather(_)
+            | PendingReply::AllOk(_)
+            | PendingReply::Durable { .. } => false,
+            #[cfg(feature = "doc")]
+            PendingReply::JsonGather(_) => false,
+        }
+    }
+}
+
 /// A remote op's reply slot: a `STREAMED` op with its entry, any other
 /// awaiting its owner's reply.
 fn remote_reply<'u>(
@@ -976,7 +1002,7 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         };
         // A streamed op's front returns its entry; a closing or draining
         // slot drops the reply and the pump goes on; only a vacant slot ends it.
-        entry_out &= !matches!(front, PendingReply::Streamed { .. });
+        entry_out &= !front.holds_entry();
         if !emit_front(&shared, key, front).await {
             return None;
         }
@@ -990,7 +1016,7 @@ fn entry_taken<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     key: ConnKey,
     newest: Option<&PendingReply<'_>>,
 ) -> bool {
-    let taken = matches!(newest, Some(PendingReply::Streamed { .. }));
+    let taken = newest.is_some_and(PendingReply::holds_entry);
     debug_assert_eq!(
         Some(taken),
         shared.with_conn(key, |conn| conn.streams.out()),
@@ -1054,6 +1080,10 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
         PendingReply::Remote { waiter, proto } => render_outcome(shared, waiter.await, proto),
         PendingReply::Streamed { waiter, proto, to, entry } => {
             return stream_front(shared, key, waiter, proto, to, entry).await;
+        }
+        #[cfg(feature = "query")]
+        PendingReply::Opened(opened) => {
+            return super::stream_consumer::relay(shared, key, *opened).await;
         }
         PendingReply::Publish { waiter, proto, seq } => {
             let reply = render_outcome(shared, waiter.await, proto);
@@ -1444,7 +1474,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             else {
                 return false;
             };
-            pending.push_back(PendingReply::Done(reply));
+            pending.push_back(reply);
         }
         Some(_) => {
             return dispatch_mirror(

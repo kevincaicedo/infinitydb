@@ -297,6 +297,33 @@ pub const QL_LEG_HEADER_BYTES_MAX: usize =
 pub const QL_LEG_BYTES_MAX: usize =
     inf_fabric::limits::REPLY_CHUNK_BYTES_MAX - QL_LEG_HEADER_BYTES_MAX;
 
+/// Items' bytes a fetch run on its coordinator's own cell carries (ADR-0237
+/// D8.4): its one item at its widest, as the leg writer charges it
+/// (`page_item_len`): a position of `ORDERED_KEY_MAX` and `MAX_KEY_LEN`,
+/// its tag, and a stored document of `DOC_BYTES_MAX` behind its length's
+/// varint. The fetch travels no fabric, so a document past one leg's bytes
+/// that the reply limit admits is held as its receiver and written as a
+/// local `JSON.GET` writes it. Owner: the coordinator's fetch. Crossing:
+/// none; no item of a stored document passes it (a stored document's
+/// canonical bytes are at most `DOC_IDOC_BYTES_MAX`, const-asserted under
+/// `DOC_BYTES_MAX`).
+#[cfg(feature = "query")]
+pub const QL_FETCH_HERE_BYTES_MAX: usize = inf_fabric::page_item_len(
+    inf_store::ORDERED_KEY_MAX,
+    inf_store::MAX_KEY_LEN,
+    Some(inf_doc::limits::DOC_BYTES_MAX),
+);
+#[cfg(feature = "query")]
+const _: () = assert!(
+    inf_store::limits::DOC_IDOC_BYTES_MAX <= inf_doc::limits::DOC_BYTES_MAX,
+    "a stored document is within a fetched item's document term"
+);
+#[cfg(feature = "query")]
+const _: () = assert!(
+    QL_FETCH_HERE_BYTES_MAX == 16_778_503,
+    "a position at its longest, a tag, a whole document behind its length"
+);
+
 #[cfg(feature = "query")]
 const _: () = assert!(QL_LEG_HEADER_BYTES_MAX == 1_295, "the longest frontier, two tags, a count");
 #[cfg(feature = "query")]
@@ -355,7 +382,13 @@ pub const QL_PAGE_FRAME_BYTES_MAX: usize = 4
 #[cfg(feature = "query")]
 const _: () = assert!(QL_PAGE_FRAME_BYTES_MAX == 1_788, "`*2`, a 1,768-character bulk, `*2000`");
 
-/// Bytes of a count leg's reply (ADR-0024 A2.2): its end, its position's
+/// The records a `$key` point's count leg examines, its one (ADR-0237
+/// D8.6): the coordinator sends this bound and the peer refuses any other,
+/// a protocol refusal; the count reply's reader holds `examined` to it.
+#[cfg(feature = "query")]
+pub const QL_POINT_COUNT_BOUND: NonZeroU32 = NonZeroU32::MIN;
+
+/// Bytes of a count leg's reply (ADR-0237 D7.2): its end, its position's
 /// tag, the position at its longest, then `matched` and `examined`, each a
 /// `u32`. Owner: the coordinator, which refuses a longer reply as no leg's.
 #[cfg(feature = "query")]
@@ -383,11 +416,18 @@ const _: () = assert!(
     "a count page is under one chunk"
 );
 
-/// Receivers of one chunk a connection's statement may hold (ADR-0142
-/// A1.3): its reply account's capacity term, one receiver a gate unit its
-/// connection task holds (ADR-0229 D8), or one a cell where there are more.
-/// A page's legs and refills each take one. Owner: the page's assembly.
-/// Crossing: with none left for a refill the page ends short, with a cursor.
+/// Receivers a connection's statement may hold (ADR-0142 A1.3): its reply
+/// account's capacity term, one receiver a gate unit its connection task
+/// holds (ADR-0229 D8). A page holds one a cell for its legs, one a refill
+/// round and one for a fetched stub: cells + rounds + 1, rounds =
+/// min(`QL_REFILL_ROUNDS_MAX`, this − cells − 1) and none below zero, so
+/// cells + 1 at 31 cells or more, past this at 32 or more: a leg a cell is
+/// the page's floor. Each holds one leg's reply, at most one chunk, but the
+/// fetch run on the coordinator's own cell holds its head and one item of
+/// `QL_FETCH_HERE_BYTES_MAX`, for the one synchronous step from its read
+/// to the page's write; each is on `query_gather_held_bytes`. Owner: the
+/// page's assembly. Crossing: with none left for a refill the page ends
+/// short, with a cursor.
 #[cfg(feature = "query")]
 pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 
@@ -396,7 +436,8 @@ pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 const _: () = assert!(QL_RECEIVERS > QL_REFILL_ROUNDS_MAX, "a cell's leg and every round");
 
 /// Refill rounds a page may run at most (ADR-0142 A1.3,
-/// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` - cells).
+/// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` − cells − 1),
+/// one receiver kept for a fetched stub.
 /// Owner: the page's assembly. Crossing: the page ends short, with a
 /// cursor.
 #[cfg(feature = "query")]
