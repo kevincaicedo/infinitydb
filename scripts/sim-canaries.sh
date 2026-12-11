@@ -1964,7 +1964,7 @@ ordered_rows=(
   "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
   # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
   # Planted, the expired record is served.
-  "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the expired record is absent"
+  "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2459,7 +2459,7 @@ ordered_rows=(
   "inf_canary_ql_gather_held_doubled crate-test infinityd test:ql_page ql_page_refill past its receivers"
   # A reply a peer leg or a send answered whole moves as itself, its outcome kept
   # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
-  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error outcome"
+  "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error answered as an error"
   "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
   # A statement's last page carries the null cursor, never SCAN's "0".
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"

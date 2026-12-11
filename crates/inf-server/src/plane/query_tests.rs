@@ -556,7 +556,7 @@ fn every_failure_answers_its_line_with_outcome_error() {
             assert_eq!(
                 reply.outcome(),
                 ReplyOutcome::Error,
-                "arm {at}, {proto:?}: outcome {shown}"
+                "arm {at}, {proto:?}: answered as an error: {shown}"
             );
         }
         assert!(arms.iter().all(|&hit| hit), "a row for every arm: {arms:?}");
