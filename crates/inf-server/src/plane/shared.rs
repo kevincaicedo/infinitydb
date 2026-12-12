@@ -1447,10 +1447,16 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// runs one binary, so no leg of another arity meets a peer.
 pub(super) const CREATE_LEG_ARGS: usize = 10;
 
-/// A `CREATE` leg's `pem`: `-` for none, else the namespace's path entry
-/// limit in decimal, read through the one range check (ADR-0244 D3).
+/// A `CREATE` leg's `pem` where the namespace sets no path entry limit
+/// (ADR-0244 D3): the one spelling its writer and its reader share.
+const NO_PATH_LIMIT: &str = "-";
+
+/// A `CREATE` leg's `pem`: [`NO_PATH_LIMIT`] for none, else the namespace's
+/// path entry limit in decimal, read through the one range check (ADR-0244
+/// D3).
 pub(super) fn path_limit_to_fan(limit: Option<inf_store::PathEntriesMax>) -> Vec<u8> {
-    limit.map_or_else(|| b"-".to_vec(), |limit| limit.get().to_string().into_bytes())
+    let word = limit.map_or_else(|| NO_PATH_LIMIT.to_string(), |limit| limit.get().to_string());
+    word.into_bytes()
 }
 
 /// Decodes [`path_limit_to_fan`]'s word; a value outside the range is a
@@ -1458,15 +1464,13 @@ pub(super) fn path_limit_to_fan(limit: Option<inf_store::PathEntriesMax>) -> Vec
 fn path_limit_from_fan(
     word: &[u8],
 ) -> Result<Option<inf_store::PathEntriesMax>, inf_store::NsError> {
-    if word == b"-" {
+    let malformed = inf_store::NsError::InvalidName; // internal vocabulary, as above
+    let text = core::str::from_utf8(word).map_err(|_| malformed.clone())?;
+    if text == NO_PATH_LIMIT {
         return Ok(None);
     }
-    core::str::from_utf8(word)
-        .ok()
-        .and_then(|text| text.parse::<u64>().ok())
-        .and_then(inf_store::PathEntriesMax::new)
-        .map(Some)
-        .ok_or(inf_store::NsError::InvalidName) // internal vocabulary, as above
+    let value = text.parse::<u64>().map_err(|_| malformed.clone())?;
+    inf_store::PathEntriesMax::new(value).map(Some).ok_or(malformed)
 }
 
 /// A peer's `INF.NSFAN DROP name epoch id mode` leg (ADR-0189 D4, D5):

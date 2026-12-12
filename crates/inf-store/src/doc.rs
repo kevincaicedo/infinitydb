@@ -82,6 +82,21 @@ fn cadence_of(value: &[u8]) -> DocCadence {
     }
 }
 
+/// Replay's one meter: it never refuses a logged write and reads no limit
+/// (ADR-0217 D7). The planted canary starts it at the store's path entry
+/// limit instead, so a delta whose walk passed a lower one is refused at
+/// boot.
+fn replay_meter(store: &CellStore) -> inf_doc::path::EntryMeter {
+    if cfg!(inf_canary_replay_reads_limit) {
+        #[allow(clippy::disallowed_methods, reason = "meter: the planted canary's replay start")]
+        let planted = inf_doc::path::EntryMeter::with_limit(store.doc_max_path_entries());
+        return planted;
+    }
+    #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
+    let meter = inf_doc::path::EntryMeter::replay();
+    meter
+}
+
 #[cfg(feature = "doc")]
 fn lineage_of(value: &[u8]) -> DocLineage {
     debug_assert!(value.len() >= VALUE_PREFIX_LEN);
@@ -1281,14 +1296,7 @@ impl StoreMut<'_> {
         let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
         let doc = TapeDoc::from_validated_bytes(&frozen);
         let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
-        // The planted canary starts replay at the store's path entry limit,
-        // so a delta whose walk passed a lower one is refused at boot.
-        #[cfg(inf_canary_replay_reads_limit)]
-        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
-        let mut meter = inf_doc::path::EntryMeter::with_limit(self.store.doc_max_path_entries());
-        #[cfg(not(inf_canary_replay_reads_limit))]
-        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
-        let mut meter = inf_doc::path::EntryMeter::replay();
+        let mut meter = replay_meter(self.store);
         let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)
             .map_err(ReplayError::InvalidMutation)?;
         let Some(document) = outcome.document else {
