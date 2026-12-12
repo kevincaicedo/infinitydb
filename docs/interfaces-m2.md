@@ -2360,6 +2360,10 @@ count the arrivals that found it full.
 > answers `-TRYAGAIN catalog pacing checkpoint held`, and its checkpoint
 > request stands. Not built.
 
+> **ADR-0244 (2026-12-12):** a namespace's path entry limit, once accepted. `INF.NS CREATE … PATH-ENTRIES-MAX v` (1 to 4194304) sets the entries one `JSON.*` command or INF.QL leg may pass on a cell, for the namespace's life; `INF.NS SET` refuses the key.
+> The namespace catalog is v5 where an entry sets it: the entry gains `path_limit: u8` after its tier block, and `path_entries_max: u32` after that byte where it is 1. Every other catalog is written as v4, v3 or v2, as before.
+> The `INF.NSFAN CREATE` leg carries v after `tier`, `-` where it is unset. Not built.
+
 - **M4-S19 amendment (ADR-0062) — namespace catalog v2 + the `INF.NS`
   tiering surface.**
   1. **Catalog v2** (`inf-store::catalog`): `CATALOG_VERSION = 2` — the
