@@ -469,12 +469,15 @@ fn main() {
         std::process::exit(exit.code());
     }
     // `INF.QL` under writes, index DDL and expiry: a shadow of each cell's applied writes.
-    let cells =
-        overrides.iter().find(|(flag, _)| flag == "--cells").map(|(_, v)| checked_cells(*v));
-    if let Some(exit) =
-        inf_sim::ql_dst::run_cli(&scenario_name, seed, determinism, sweep.as_ref(), cells)
-    {
-        std::process::exit(exit.code());
+    if scenario_name == "m45-ql-storm" {
+        let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
+        let cells = cells.map(|(_, value)| checked_cells(*value));
+        let sweep = sweep.as_ref();
+        if let Some(exit) =
+            inf_sim::ql_dst::run_cli(&scenario_name, seed, determinism, sweep, cells)
+        {
+            std::process::exit(exit.code());
+        }
     }
     // ADR-0241 D6, I7: parked `.SCAN` legs walk at their tokens while every unit of their
     // cell's tasks is held and the fabric to their origins is stalled; the drain's contents.
