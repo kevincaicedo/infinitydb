@@ -548,13 +548,8 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let now = shared.now.get();
     let (record, read) = match (&access.step, access.projection, at) {
         (AccessStep::PkGet { key }, Projection::Documents, None) => {
-            if !owns(shared, key) {
-                return None;
-            }
-            let read = shared.store.borrow_mut().with_point(access.ns, key, now, |point| {
-                let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
-                run_point(&point, key, residual.as_ref(), &mut meter, FrameSink { writer, freeze })
-            });
+            let into = (&mut *bytes, &mut *freeze, allowance);
+            let read = point_read(shared, (access.ns, key), residual.as_ref(), &mut meter, into)?;
             (&key[..], read)
         }
         (
@@ -599,19 +594,8 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         (AccessStep::Scan, Projection::Documents, Some(at))
             if at.key.is_empty() && !cfg!(inf_canary_ql_scan_fetch_refused) =>
         {
-            if !owns(shared, at.pk) {
-                return None;
-            }
-            let read = shared.store.borrow_mut().with_point(access.ns, at.pk, now, |point| {
-                let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
-                run_point(
-                    &point,
-                    at.pk,
-                    residual.as_ref(),
-                    &mut meter,
-                    FrameSink { writer, freeze },
-                )
-            });
+            let into = (&mut *bytes, &mut *freeze, allowance);
+            let read = point_read(shared, (access.ns, at.pk), residual.as_ref(), &mut meter, into)?;
             (at.pk, read)
         }
         (AccessStep::PkGet { .. }, Projection::Documents, Some(_))
@@ -629,6 +613,26 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Err(LegError::Unfit) => Fetched::Unfit(record.to_vec()),
         Err(error) => Fetched::Line(error_text(error)),
     })
+}
+
+/// A record read and judged as a point on its key's owner, a `$key`
+/// point's or a scan page's stub's (D8.2's `PkGet` and `Scan` rows),
+/// written by the leg writer under `allowance`; `None` off its owner.
+fn point_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    (ns, key): (NsId, &[u8]),
+    residual: Option<&PredicateVm>,
+    meter: &mut EntryMeter,
+    (bytes, freeze, allowance): (&mut Vec<u8>, &mut FreezeScratch, usize),
+) -> Option<Result<Result<usize, HeadOverGap>, LegError>> {
+    if !owns(shared, key) {
+        return None;
+    }
+    let now = shared.now.get();
+    Some(shared.store.borrow_mut().with_point(ns, key, now, |point| {
+        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
+        run_point(&point, key, residual, meter, FrameSink { writer, freeze })
+    }))
 }
 
 /// A fetch's match past one leg's bytes opened as a read stream under the
