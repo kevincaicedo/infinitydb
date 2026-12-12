@@ -987,8 +987,9 @@ fn mixed(vm: &inf_query::predicate::PredicateVm) -> (Vec<Doc>, Vec<Vec<u8>>) {
 /// ADR-0245 Falsifier 2, its drain rows: `.SCAN` documents, `.SCAN` `COUNT(*)` and an
 /// index rows drain each read every record once, the documents and counts
 /// the naive model's, and the summed `ScannedCount` the records; with no
-/// residual, every document. Engagement: a drain charged more units than its
-/// records cost, the unpaid records' hand-offs.
+/// residual, every document. Engagement, on each of the three drains: it
+/// charged more units than its records cost, the unpaid records' hand-offs
+/// (`paid_once`).
 fn every_record_once(ks: &mut Keyspace, vm: Option<&inf_query::predicate::PredicateVm>) {
     let (docs, strings) = mixed(&residual(FILTER));
     let model = |json: &str| vm.is_none() || json.contains("1001");
@@ -1010,26 +1011,27 @@ fn every_record_once(ks: &mut Keyspace, vm: Option<&inf_query::predicate::Predic
     seen.sort();
     assert_eq!(seen.len(), want.len(), "a match lost, or emitted twice");
     assert_eq!(seen, want, "the documents are the naive model's, each once");
-    if vm.is_some() {
-        assert!(charged >= cost, "every record paid once: {charged} of {cost}");
-        assert!(charged > cost, "VACUOUS: no leg stopped before a record it could not pay");
-    }
-    let (mut at, mut counted, mut scanned) = (None, 0u64, 0u64);
+    paid_once(vm, (charged, cost), "the documents drain");
+    let (mut at, mut counted, mut scanned, mut charged) = (None, 0u64, 0u64, 0u64);
     loop {
         let leg = scan_count(ks, at, vm, QUOTA);
         assert!(at.is_none() || leg.next != at, "a leg answers its own position");
         counted += u64::from(leg.matched);
         scanned += u64::from(leg.examined);
+        charged += leg.work.debited();
         let Some(next) = leg.next else { break };
         at = Some(next);
     }
     assert_eq!(counted, want.len() as u64, "the summed COUNT(*) is the naive model's");
     let records = (docs.len() + strings.len()) as u64;
     assert_eq!(scanned, records, "the summed ScannedCount over the records read");
-    let (mut resume, mut served): (Frontier, Vec<Vec<u8>>) = (None, Vec::new());
+    paid_once(vm, (charged, cost), "the COUNT(*) drain");
+    let (mut resume, mut served, mut charged): (Frontier, Vec<Vec<u8>>, u64) =
+        (None, Vec::new(), 0);
     loop {
-        let (page, _) = rows(ks, &resume, vm);
+        let (page, work) = rows(ks, &resume, vm);
         served.extend(pks(&page));
+        charged += work.debited();
         if page.end != PageEnd::Budget {
             break;
         }
@@ -1038,6 +1040,25 @@ fn every_record_once(ks: &mut Keyspace, vm: Option<&inf_query::predicate::Predic
     }
     served.sort();
     assert_eq!(served, want, "the index drain's documents are the naive model's, each once");
+    paid_once(vm, (charged, cost), "the index rows drain");
+}
+
+/// A drain's charge under a residual: each record paid once, so at least
+/// the records' cost, and more by the hand-offs of the records a leg stopped
+/// before, unpaid, which the next leg paid whole. Equal is `VACUOUS`: no leg
+/// of the drain reached the unpaid stop (ADR-0245 D7.3's second row), and
+/// the drain's exactness proved nothing about it.
+fn paid_once(
+    vm: Option<&inf_query::predicate::PredicateVm>,
+    (charged, cost): (u64, u64),
+    arm: &str,
+) {
+    if vm.is_none() {
+        assert_eq!(charged, 0, "{arm}: no residual, no charge");
+        return;
+    }
+    assert!(charged >= cost, "{arm}: every record paid once: {charged} of {cost}");
+    assert!(charged > cost, "VACUOUS: {arm}: no leg stopped before a record it could not pay");
 }
 
 /// The live table's stamp, which a boundary position carries.
