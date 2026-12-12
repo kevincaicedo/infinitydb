@@ -418,7 +418,7 @@ Status column tracks arrival.
   `partiql_bounds` oracle: encoded-key membership ≡ the production VM
   verdict for every admitted value (boundary corpus + property lane).
 - **Accepted 2026-12-11, built but for its boot key — ADR-0238:** ADR-0238 states this section in ADR-0080's place, under the same decision numbers. The statement cache refuses a statement over the size limit before it looks it up, and hashes the text with SipHash-1-3 under a key derived from the node's secret for this cache alone, so its buckets share no bits with key placement.
-  An entry serves only while the catalog epoch it compiled under stands, and the epoch moves at every index create, drop, catalog-state change and rebuild and at every namespace create and drop. The cache's bytes are the cell's `query_statement_cache_bytes`, a memory attribution domain and a term of `used_memory`; `ql-statement-cache-size` sets its entries at boot.
+  An entry serves only while the catalog epoch it compiled under stands, and the epoch moves at every index create, drop, catalog-state change and rebuild and at every namespace create and drop. The cache's bytes are the cell's `query_statement_cache_bytes`, a memory attribution domain and a term of `used_memory`; `ql-statement-cache-size` will set its entries at boot.
   Each cell holds one cache beside its leg frame, and `INF.QL` compiles through it. Not built: `ql-statement-cache-size`; every cell's cache holds the default 1,024 entries until it lands.
 - **Statement cache:** `partiql::StatementCache` — the M3-S10
   `ProgramCache` shape keyed by raw statement text, epoch-guarded
