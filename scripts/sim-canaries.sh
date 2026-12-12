@@ -1901,8 +1901,9 @@ ordered_rows=(
   # planted, none is listed, so the record stays until the wheel reaches it.
   "inf_canary_idx_read_reaps_none crate-test inf-query test:leg an_expired_record_a_leg_meets_is_reaped_after_the_read the expired record met was reaped"
   # The same plant across four cells: a crossing leg that meets its cell's expired block reaps
-  # none of it, so no cell's expire-on-read count moves in the crossing's step.
-  "inf_canary_idx_read_reaps_none m45-ql-ttl ql-expired"
+  # none of it, so no cell's expire-on-read count moves in the crossing's step. The row names
+  # that count, so the clause's other counts cannot catch it.
+  "inf_canary_idx_read_reaps_none m45-ql-ttl crossings_reaped"
   # A readiness delta declares the pair it names, or acts past the generation it names (D20).
   "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
   "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
@@ -2503,13 +2504,16 @@ ordered_rows=(
   # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
   # count, since a green life prints the clause's name in the scenario's.
   "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"
-  # The storm with every statement abandoned after its first page: its engagement.
-  "inf_canary_ql_dst_vacuous m45-ql-storm ql-pages"
+  # The storm with every statement abandoned after its first page: no storm statement drains
+  # across pages. The row names that count, not the clause, which the same plant's
+  # `merges_late` line prints too.
+  "inf_canary_ql_dst_vacuous m45-ql-storm multi_page_drained"
   # The same plant leaves the fetch race chunked, so a merge spans reaps and applies a
   # step after the one it was sent before: the race's one open link, read per life.
   "inf_canary_ql_dst_vacuous m45-ql-storm merges_late"
-  # The TTL life with no deadline set: no crossing leg meets an expired record.
-  "inf_canary_ql_dst_vacuous m45-ql-ttl ql-expired"
+  # The TTL life with no deadline set: no crossing leg meets an expired record, so no wave's
+  # crossing reaps.
+  "inf_canary_ql_dst_vacuous m45-ql-ttl crossings_reaped"
   # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
