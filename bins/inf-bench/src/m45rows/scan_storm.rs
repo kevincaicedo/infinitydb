@@ -837,13 +837,21 @@ fn vacuous(leg: Leg, read: &LegRead) -> Vec<String> {
     if leg.statement().is_some() {
         need(zero.waits > 0, format!("scan_paced_waits {} on cell 0", zero.waits));
     }
-    let per_page = read.scanned.checked_div(read.pages).unwrap_or(0);
     match leg {
         Leg::Live | Leg::Fuel | Leg::Price => {
             let legs = read.legs_total();
             need(legs >= 5_000, format!("scan_legs {legs} over the cells, under 5000"));
-            let ok = if leg == Leg::Live { per_page >= 1_000 } else { (1..=2).contains(&per_page) };
-            need(ok, format!("{per_page} records scanned a page"));
+            // The pages' mean as a ratio, never a floor: a residual leg that
+            // stops before a record it cannot pay answers a page of none, so
+            // a correct drain's mean may sit just under one.
+            let (pages, scanned) = (read.pages, read.scanned);
+            let ok = pages > 0
+                && if leg == Leg::Live {
+                    scanned >= 1_000 * pages
+                } else {
+                    scanned > 0 && scanned <= 2 * pages
+                };
+            need(ok, format!("{scanned} records scanned over {pages} pages"));
         }
         Leg::Meter => {
             need(zero.legs > 0, "scan_legs 0 on cell 0".into());
@@ -1333,12 +1341,20 @@ mod tests {
     }
 
     /// Liveness: a live leg's pages scan a leg's records, a residual leg's
-    /// one or two; `expired`'s legs are read on cell 0; a cell no drain
-    /// reached over the bar is the instrument's.
+    /// at most two on average, a mean just under one live (a page that stops
+    /// before a record scans none); `expired`'s legs are read on cell 0; a
+    /// cell no drain reached over the bar is the instrument's.
     #[test]
     fn liveness_and_the_unreached_cell() {
         assert!(vacuous(Leg::Live, &live(0)).is_empty());
         assert!(!vacuous(Leg::Fuel, &live(0)).is_empty(), "2,000 records a page");
+        let mut one = live(0);
+        (one.pages, one.scanned) = (15_944, 15_936);
+        assert!(vacuous(Leg::Price, &one).is_empty(), "8 pages of none: a mean under one");
+        (one.pages, one.scanned) = (15_944, 0);
+        assert!(!vacuous(Leg::Price, &one).is_empty(), "no record scanned");
+        (one.pages, one.scanned) = (0, 0);
+        assert!(!vacuous(Leg::Live, &one).is_empty(), "no page");
         let mut expired = live(0);
         (expired.cells[0].legs, expired.cells[1].legs) = (0, 9);
         expired.cells[0].expired_lazy = 1 << 20;
