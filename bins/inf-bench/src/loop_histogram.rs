@@ -131,23 +131,84 @@ impl Snapshot {
     }
 }
 
-/// One cell's iterations a bucket over a window: `after` less `before`,
-/// both of one cell and one incarnation (ADR-0136 D1, D6).
-pub fn window_counts(before: &Snapshot, after: &Snapshot) -> Result<Vec<u64>, String> {
+/// The loop tripwire: a cell's loaded-window p99.9 is strictly under it
+/// (ADR-0136 D5).
+pub const TRIPWIRE_US: u64 = 500;
+
+/// One cell's reading over a loaded window, by ADR-0136 D5's one estimator:
+/// p99.9 is the upper bound of the bucket holding the rank ⌈0.999 n⌉ of the
+/// window's n iterations; `over` counts the iterations in buckets whose
+/// upper bound is at or over the caller's bar, so a reading is at most one
+/// bucket early and never late.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowReading {
+    pub samples: u64,
+    pub p999_us: u64,
+    /// The bucket p99.9 reads, for distances in buckets.
+    pub p999_bucket: usize,
+    pub over: u64,
+    /// The highest occupied bucket's upper bound.
+    pub top_us: u64,
+}
+
+impl WindowReading {
+    /// The bar's iterations reach the rank: p99.9 reads at or over the bar.
+    /// The least such count is ⌊n ÷ 1,000⌋ + 1.
+    pub fn engaged(&self) -> bool {
+        self.over > self.samples / 1_000
+    }
+
+    /// The count of iterations at or over the bar that p99.9 ranks.
+    pub fn rank_count(&self) -> u64 {
+        self.samples / 1_000 + 1
+    }
+}
+
+/// `after` less `before`, both of one cell and one incarnation (ADR-0136
+/// D1, D6), read once: a missing, empty, non-monotone or inconsistent
+/// window is an error, never a reading.
+pub fn window_reading(
+    before: &Snapshot,
+    after: &Snapshot,
+    bar_us: u64,
+) -> Result<WindowReading, String> {
     if before.cell != after.cell || before.cells != after.cells || before.run_id != after.run_id {
         return Err("loop histogram identity changed across window".into());
     }
-    let counts: Vec<u64> = before
-        .counts
-        .iter()
-        .zip(after.counts.iter())
-        .map(|(&begin, &end)| delta(begin, end, "loop histogram bucket"))
-        .collect::<Result<_, _>>()?;
     let samples = delta(before.samples, after.samples, "loop histogram samples")?;
-    if counts.iter().sum::<u64>() != samples {
+    if samples == 0 {
+        return Err("empty loop histogram window".into());
+    }
+    let rank = (u128::from(samples) * 999).div_ceil(1000);
+    let (mut seen, mut over) = (0u128, 0u128);
+    let (mut p999, mut top_us) = (None, None);
+    for (index, (&begin, &end)) in before.counts.iter().zip(after.counts.iter()).enumerate() {
+        let count = delta(begin, end, "loop histogram bucket")?;
+        if count == 0 {
+            continue;
+        }
+        let upper = LogHistogram::bucket_upper_bound(index).ok_or("a bucket past the schema")?;
+        seen += u128::from(count);
+        if seen >= rank && p999.is_none() {
+            p999 = Some((index, upper));
+        }
+        if upper >= bar_us {
+            over += u128::from(count);
+        }
+        top_us = Some(upper);
+    }
+    if seen != u128::from(samples) {
         return Err("inconsistent loop histogram delta".into());
     }
-    Ok(counts)
+    let (p999_bucket, p999_us) = p999.ok_or("missing loop histogram percentile")?;
+    Ok(WindowReading {
+        samples,
+        p999_us,
+        p999_bucket,
+        // At most `seen`, which equals the u64 `samples`.
+        over: u64::try_from(over).map_err(|_| "loop histogram over-bar count")?,
+        top_us: top_us.ok_or("missing loop histogram top")?,
+    })
 }
 
 #[derive(Debug)]
@@ -165,30 +226,11 @@ fn delta(before: u64, after: u64, field: &str) -> Result<u64, String> {
 
 impl CellWindow {
     fn between(before: &Snapshot, after: &Snapshot) -> Result<Self, String> {
-        if before.cell != after.cell || before.cells != after.cells || before.run_id != after.run_id
-        {
-            return Err("loop histogram identity changed across window".into());
-        }
-        let samples = delta(before.samples, after.samples, "loop histogram samples")?;
-        if samples == 0 {
-            return Err("empty loop histogram window".into());
-        }
-        let rank = (u128::from(samples) * 999).div_ceil(1000);
-        let mut seen = 0u128;
-        let mut p999_us = None;
-        for (index, (&begin, &end)) in before.counts.iter().zip(after.counts.iter()).enumerate() {
-            seen += u128::from(delta(begin, end, "loop histogram bucket")?);
-            if seen >= rank && p999_us.is_none() {
-                p999_us = LogHistogram::bucket_upper_bound(index);
-            }
-        }
-        if seen != u128::from(samples) {
-            return Err("inconsistent loop histogram delta".into());
-        }
+        let reading = window_reading(before, after, TRIPWIRE_US)?;
         Ok(Self {
             cell: before.cell,
-            samples,
-            p999_us: p999_us.ok_or("missing loop histogram percentile")?,
+            samples: reading.samples,
+            p999_us: reading.p999_us,
             submits: delta(before.submits, after.submits, "raw_submits")?,
             sqes: delta(before.sqes, after.sqes, "raw_sqes")?,
         })
@@ -231,10 +273,10 @@ impl LoadWindow {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn snapshot(cell: u16, cells: u16, values: &[(u64, u64)]) -> Snapshot {
+impl Snapshot {
+    /// A snapshot holding `count` iterations of each `value`, in the buckets
+    /// the cell's own histogram files them under.
+    pub(crate) fn of_values(cell: u16, cells: u16, values: &[(u64, u64)]) -> Snapshot {
         let mut counts = Box::new([0u64; LogHistogram::BUCKET_COUNT]);
         for &(value, count) in values {
             let mut histogram = LogHistogram::new();
@@ -251,6 +293,15 @@ mod tests {
             sqes: 0,
             counts,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(cell: u16, cells: u16, values: &[(u64, u64)]) -> Snapshot {
+        Snapshot::of_values(cell, cells, values)
     }
 
     fn wire(snapshot: &Snapshot) -> Vec<u8> {
@@ -302,6 +353,42 @@ mod tests {
             assert_eq!(CellWindow::between(&before, &after).unwrap().p999_us, expected);
         }
         assert!(CellWindow::between(&before, &before).unwrap_err().contains("empty"));
+    }
+
+    /// ADR-0136 D5's rank at n = 1,000 and 1,001, and a rank landing in
+    /// bucket 0 reads that bucket's bound, 0, not the next bucket's.
+    #[test]
+    fn the_rank_reads_its_own_bucket_at_n_1000_and_1001() {
+        let before = snapshot(0, 1, &[]);
+        let read = |values: &[(u64, u64)]| {
+            window_reading(&before, &snapshot(0, 1, values), 2_000).unwrap()
+        };
+        let at_zero = read(&[(0, 999), (3, 1)]);
+        assert_eq!((at_zero.samples, at_zero.p999_us, at_zero.p999_bucket), (1_000, 0, 0));
+        assert_eq!(at_zero.top_us, 3);
+        assert_eq!(read(&[(0, 998), (3, 2)]).p999_us, 3, "rank 999 of 1,000 past 998");
+        assert_eq!(read(&[(0, 999), (3, 2)]).p999_us, 3, "rank 1,000 of 1,001 past 999");
+        assert_eq!(read(&[(0, 1_000), (3, 1)]).p999_us, 0, "rank 1,000 of 1,001 at 1,000");
+    }
+
+    /// The bar's bucket, [1,984, 2,016), is counted over a 2 ms bar and the
+    /// bucket below it is not; p99.9 reads over exactly when the count over
+    /// reaches ⌊n ÷ 1,000⌋ + 1.
+    #[test]
+    fn the_bars_bucket_is_counted_over_and_engages_at_the_rank() {
+        let before = snapshot(0, 1, &[]);
+        let read = |values: &[(u64, u64)]| {
+            window_reading(&before, &snapshot(0, 1, values), 2_000).unwrap()
+        };
+        let bar = read(&[(300, 999), (1_984, 1)]);
+        assert_eq!((bar.over, bar.top_us), (1, 2_015));
+        assert_eq!(read(&[(300, 999), (1_983, 1)]).over, 0, "[1,952, 1,984) is under");
+        for (n, over, engaged) in [(1_000, 1, false), (1_000, 2, true), (1_001, 2, true)] {
+            let reading = read(&[(300, n - over), (1_999, over)]);
+            assert_eq!(reading.engaged(), engaged, "n {n} over {over}");
+            assert_eq!(reading.p999_us >= 2_000, engaged, "n {n} over {over}");
+            assert_eq!(reading.rank_count(), 2);
+        }
     }
 
     #[test]
