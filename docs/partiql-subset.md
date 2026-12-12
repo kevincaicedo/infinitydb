@@ -323,14 +323,17 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   re-issued from its start; a `COUNT(*)` summed under it is discarded.
   An index cursor whose index, namespace or cell count moved answers
   `ERR stale query, re-issue the statement` instead.
-- A cell starts its `.SCAN` legs at a pace, at most 500 a second, a
-  leg's budget each. A leg can spend past its budget, by the entry-meter
+- A cell starts its `.SCAN` legs at a pace of three values, fixed in
+  this release and not configurable: at most 500 legs a second, a burst
+  of 1, and at most 64 legs waiting a cell. A leg past the pace waits for
+  its start, never refused; a page past 64 waiting is refused (below).
+  Each leg has a budget. A leg can spend past its budget, by the entry-meter
   charges of the last document it judged, counted after that document's
   filter ran, on its page and on its error alike; the cell's next `.SCAN`
   leg then starts one 2 ms interval later for each budget past the first
   (ADR-0241 A2.1). A costly filter slows its cell's scans: paced, never
   refused for it.
-- A `.SCAN` page whose owning cell already holds its most waiting scan
+- A `.SCAN` page whose owning cell already holds its 64 waiting scan
   legs answers `-TRYAGAIN scan capacity in use`: nothing was read, the
   cursor is unchanged, and the same page may be retried with it.
 
