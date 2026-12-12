@@ -659,10 +659,11 @@ fn saturated(report: &LoadReport) -> bool {
     report.skipped_pipeline_full > 0 || report.sent * 20 < report.offered * 19
 }
 
-/// The invalid conditions of a window, one home for the sweep and every leg
-/// (master plan §19): the foreground offered nothing or saturated, and, in
-/// a window without a scan, a cell at or over the tripwire R is set under.
-/// Invalid is never green: the run is repeated.
+/// The invalid conditions of a window, one home for the sweep and every leg:
+/// the foreground offered nothing or saturated, so the reading is the
+/// generator's and not the server's, and, in a window without a scan, a
+/// cell at or over the tripwire R is set under. Invalid is never green: the
+/// run is repeated.
 fn invalid<'w>(
     scan: bool,
     report: &LoadReport,
