@@ -267,8 +267,9 @@ fn an_own_leg_with_every_wait_route_held_answers_busy() {
     drop(waits);
 }
 
-/// A token of another run is void (ADR-0141 D6): its page answers the stale
-/// line and the coordinator counts a restart of its cursor.
+/// A token of another run is void (ADR-0141 D6): its page answers the
+/// restart's line, not a stale index cursor's, and the coordinator counts a
+/// restart of its cursor.
 #[test]
 fn a_token_of_another_run_restarts_its_statement() {
     let (mut rig, _) = rig_of(2, 2);
@@ -277,8 +278,8 @@ fn a_token_of_another_run_restarts_its_statement() {
     let node = &rig.cells[0].plane.shared.node;
     let [a, b, c] = node.run_id.get();
     node.run_id.set([a.wrapping_add(1), b, c]);
-    let stale = page(&mut rig, b"SELECT * FROM docs.SCAN", Some(&token));
-    assert_eq!(stale, b"-ERR stale query, re-issue the statement\r\n");
+    let restarted = page(&mut rig, b"SELECT * FROM docs.SCAN", Some(&token));
+    assert_eq!(restarted, b"-ERR scan restarted, re-issue the statement\r\n");
     assert_eq!(rig.cells[0].plane.shared.scan.gauges().restarts_cursor, 1);
 }
 

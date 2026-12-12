@@ -75,6 +75,7 @@ mod scan;
 const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
 const ERR_STALE: &str = "ERR stale query, re-issue the statement";
+const ERR_SCAN_RESTART: &str = "ERR scan restarted, re-issue the statement";
 const ERR_PAGE_INTERNAL: &str = "ERR internal: query page";
 
 /// What `INF.QL` answers its table lane (ADR-0237 D8.4): a reply whole, or
@@ -343,6 +344,19 @@ impl From<QlFailure> for Broken {
     }
 }
 
+/// Each cursor refusal's one line (ADR-0172 D1): a match with no wildcard,
+/// so a refusal added names its line, and the lines are distinct (a test
+/// reads every pair), so a stale index cursor and a restarted scan never
+/// answer alike. A scan's restart voids its cursor and any `COUNT(*)`
+/// summed under it, and the statement is re-issued (ADR-0141 D6).
+fn cursor_line(refusal: CursorRefusal) -> &'static str {
+    match refusal {
+        CursorRefusal::BadCursor => ERR_BAD_CURSOR,
+        CursorRefusal::StaleCursor => ERR_STALE,
+        CursorRefusal::ScanRestart => ERR_SCAN_RESTART,
+    }
+}
+
 impl QlFailure {
     /// The one match that answers a failure: a reply another cell or the
     /// send answered whole moves as itself, its outcome kept (ADR-0190 D1: a
@@ -359,13 +373,11 @@ impl QlFailure {
             }
             QlFailure::Syntax => ERR_SYNTAX.into(),
             QlFailure::Statement(error) => format!("ERR {error}").into(),
-            QlFailure::Cursor(CursorRefusal::BadCursor) => ERR_BAD_CURSOR.into(),
-            // A scan token of another run or namespace id is void: the
-            // statement is re-issued from its start (ADR-0141 D6).
-            QlFailure::Cursor(CursorRefusal::StaleCursor | CursorRefusal::ScanRestart) => {
-                ERR_STALE.into()
+            QlFailure::Cursor(refusal) => cursor_line(refusal).into(),
+            // The binding moved between compile and leg: a stale index cursor.
+            QlFailure::Refused(LegRefusal::Unbound) => {
+                cursor_line(CursorRefusal::StaleCursor).into()
             }
-            QlFailure::Refused(LegRefusal::Unbound) => ERR_STALE.into(),
             QlFailure::Refused(LegRefusal::CapacityBusy) => {
                 Refusal::CapacityBusy(Domain::Index).render().into()
             }

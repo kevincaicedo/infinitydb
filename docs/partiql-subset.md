@@ -304,9 +304,11 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   in range once. `LIMIT` with `COUNT(*)` is rejected (§7 `paging`).
 - A `.SCAN` cursor names a place in one cell's record table. If that
   table was replaced since the cursor's page, or rebuilt while the page
-  ended inside a home group, the statement answers `ERR stale query,
+  ended inside a home group, the statement answers `ERR scan restarted,
   re-issue the statement`: the cursor is void and the statement is
   re-issued from its start; a `COUNT(*)` summed under it is discarded.
+  An index cursor whose index, namespace or cell count moved answers
+  `ERR stale query, re-issue the statement` instead.
 - A `.SCAN` page whose owning cell already holds its most waiting scan
   legs answers `-TRYAGAIN scan capacity in use`: nothing was read, the
   cursor is unchanged, and the same page may be retried with it.
