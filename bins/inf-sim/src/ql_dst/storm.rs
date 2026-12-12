@@ -170,21 +170,19 @@ pub fn run(scenario: &StormScenario) -> QlReport {
     drain(&mut life, ns, &mut readers, quiet);
     life.tally.phase_steps[4] = life.steps - at;
     let t = life.tally;
+    // Statements of two pages or more drained, in the storm phase alone.
+    let multi_page_drained = storm_tally.multi_page_drained;
+    let cursor_writes = t.cursor_deletes + t.cursor_moves;
     let engagement = [
-        (
-            "ql-pages",
-            "storm statements of 2 pages or more drained",
-            storm_tally.multi_page_drained,
-            Bound::Least(40),
-        ),
-        ("ql-pages", "items", t.items, Bound::Least(5_000)),
-        ("ql-pages", "fetched stubs", t.fetched_stubs, Bound::Least(8)),
-        ("ql-pages", "straddles", t.straddles, Bound::Least(8)),
-        ("ql-pages", "merges_late", t.merges_late, Bound::Ceiling(0)),
-        ("ql-pages", "cursor deletes", t.cursor_deletes, Bound::Least(4)),
-        ("ql-pages", "cursor moves", t.cursor_moves, Bound::Least(4)),
-        ("ql-pages", "cursor writes", t.cursor_deletes + t.cursor_moves, Bound::Least(16)),
-        ("ql-pages", ".SCAN statements drained", t.scans_drained, Bound::Least(4)),
+        ("ql-pages", count!(multi_page_drained), Bound::Least(40)),
+        ("ql-pages", count!(t.items), Bound::Least(5_000)),
+        ("ql-pages", count!(t.fetched_stubs), Bound::Least(8)),
+        ("ql-pages", count!(t.straddles), Bound::Least(8)),
+        ("ql-pages", count!(t.merges_late), Bound::Ceiling(0)),
+        ("ql-pages", count!(t.cursor_deletes), Bound::Least(4)),
+        ("ql-pages", count!(t.cursor_moves), Bound::Least(4)),
+        ("ql-pages", count!(cursor_writes), Bound::Least(16)),
+        ("ql-pages", count!(t.scans_drained), Bound::Least(4)),
     ];
     life.finish(&engagement)
 }

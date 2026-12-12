@@ -156,9 +156,9 @@ pub fn run(scenario: &QlDdlScenario) -> QlReport {
     let t = life.tally;
     let rounds = order.len() as u64;
     let engagement = [
-        ("ql-ddl", "rounds_moved", t.rounds_moved, Bound::Least(rounds)),
-        ("ql-ddl", "mid_overlapped", t.mid_overlapped, Bound::Least(1)),
-        ("ql-ddl", "reissued_drained", t.reissued_drained, Bound::Least(rounds)),
+        ("ql-ddl", count!(t.rounds_moved), Bound::Least(rounds)),
+        ("ql-ddl", count!(t.mid_overlapped), Bound::Least(1)),
+        ("ql-ddl", count!(t.reissued_drained), Bound::Least(rounds)),
     ];
     life.finish(&engagement)
 }

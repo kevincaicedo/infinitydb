@@ -22,6 +22,19 @@
 //! `ql-stall`, a broken setup `ql-premise`, and an engagement under its least
 //! count `VACUOUS <clause>:`.
 
+/// An engagement count and its token, the count's own identifier:
+/// `count!(t.items)` is `("items", t.items)`, `count!(local)` is
+/// `("local", local)`. A shortfall's line names the token before a colon, so
+/// a canary row reads one count's line, never a clause any count can print.
+macro_rules! count {
+    ($owner:ident . $field:ident) => {
+        (stringify!($field), $owner.$field)
+    };
+    ($local:ident) => {
+        (stringify!($local), $local)
+    };
+}
+
 mod ddl;
 mod judge;
 mod lines;
@@ -119,9 +132,10 @@ pub struct QlReport {
     pub seed: u64,
     pub cells: u16,
     pub violations: Violations,
-    /// Engagement clauses under their least count: a single life's
-    /// violations, a sweep's printed shortfalls.
-    pub shortfalls: Vec<String>,
+    /// Engagement counts past their bounds, by clause: a single life's
+    /// violations, a sweep's printed shortfalls. A clause is one key however
+    /// many of its counts fell short, so a sweep counts the seed once.
+    pub shortfalls: BTreeMap<&'static str, Vec<Shortfall>>,
     pub tally: Tally,
     pub scheduler_steps: u64,
     pub trace_hash: u64,
@@ -133,6 +147,35 @@ impl QlReport {
     pub fn ok(&self) -> bool {
         self.violations.is_empty()
     }
+}
+
+/// One engagement count past its bound: the count's token and the line that
+/// names it, `VACUOUS <clause>: <token>: <reached>, under|over <bound>`.
+#[derive(Debug)]
+pub struct Shortfall {
+    pub count: &'static str,
+    pub line: String,
+}
+
+/// A life's engagement row: its clause, its count's token and value, and the
+/// count's bound.
+pub(crate) type Engagement = (&'static str, (&'static str, u64), Bound);
+
+/// The rows of `engagement` whose count is past its bound, by clause.
+fn shortfalls(engagement: &[Engagement]) -> BTreeMap<&'static str, Vec<Shortfall>> {
+    let mut shortfalls: BTreeMap<&'static str, Vec<Shortfall>> = BTreeMap::new();
+    for &(clause, (count, reached), bound) in engagement {
+        let line = match bound {
+            Bound::Least(least) => (reached < least)
+                .then(|| format!("VACUOUS {clause}: {count}: {reached}, under {least}")),
+            Bound::Ceiling(ceiling) => (reached > ceiling)
+                .then(|| format!("VACUOUS {clause}: {count}: {reached}, over {ceiling}")),
+        };
+        if let Some(line) = line {
+            shortfalls.entry(clause).or_default().push(Shortfall { count, line });
+        }
+    }
+    shortfalls
 }
 
 /// A page as the wire carries it: its cursor, then its rows' pairs or its
@@ -829,31 +872,18 @@ impl Life {
         false
     }
 
-    /// The report: the engagement shortfalls named by `engagement`, each
-    /// `(clause, what, reached, bound)`, a single life's violations. Either
-    /// bound's line names its count's own token before a colon, so the canary
-    /// lane can require that line where the clause's name is printed by a
-    /// green life too (`ql-ddl` in `m45-ql-ddl`).
-    pub(crate) fn finish(
-        mut self,
-        engagement: &[(&'static str, &'static str, u64, Bound)],
-    ) -> QlReport {
+    /// The report: the engagement shortfalls of `engagement`'s rows (each
+    /// `(clause, count!(…), bound)`), read only from a life with no
+    /// violation. A shortfall's line names its count's own token before a
+    /// colon, so a canary row requires that one count's line, even where a
+    /// green life prints the clause's name (`ql-ddl` in `m45-ql-ddl`).
+    pub(crate) fn finish(mut self, engagement: &[Engagement]) -> QlReport {
         self.tally.writes_refused += self.shadow.refused;
         for anomaly in std::mem::take(&mut self.shadow.anomalies) {
             self.violations.push_named("ql-premise", anomaly);
         }
-        let mut shortfalls = Vec::new();
-        if self.violations.is_empty() {
-            for &(clause, what, reached, bound) in engagement {
-                let shortfall = match bound {
-                    Bound::Least(least) => (reached < least)
-                        .then(|| format!("VACUOUS {clause}: {what}: {reached}, under {least}")),
-                    Bound::Ceiling(ceiling) => (reached > ceiling)
-                        .then(|| format!("VACUOUS {clause}: {what}: {reached}, over {ceiling}")),
-                };
-                shortfalls.extend(shortfall);
-            }
-        }
+        let shortfalls =
+            if self.violations.is_empty() { shortfalls(engagement) } else { BTreeMap::new() };
         let trace_hash = self.observer.fold_trace(self.trace_hash);
         let (observer, steps) = (self.observer.clone(), self.steps);
         let Life { seed, cells, violations, tally, node, .. } = self;
@@ -901,13 +931,12 @@ fn ready_to_create(state: KeyState, now_ms: u64) -> bool {
     }
 }
 
-/// A single life's report: its shortfalls are its violations.
+/// A single life's report: its shortfalls are its violations, each keyed by
+/// its count's token, so every count's line is printed.
 #[must_use]
 pub fn single(mut report: QlReport) -> QlReport {
-    for shortfall in std::mem::take(&mut report.shortfalls) {
-        let clause = shortfall.split(':').next().unwrap_or("VACUOUS").to_owned();
-        report.violations.push(Clause::here(), shortfall);
-        let _ = clause;
+    for shortfall in std::mem::take(&mut report.shortfalls).into_values().flatten() {
+        report.violations.push(Clause::named(shortfall.count), shortfall.line);
     }
     report
 }
@@ -1006,8 +1035,9 @@ pub fn run_cli(
 #[derive(Default)]
 pub struct QlFold {
     seeds: u64,
-    /// Per clause, the seeds that fell short of it.
-    short: std::collections::BTreeMap<String, u64>,
+    /// Per clause, the seeds that fell short of it: a seed once a clause,
+    /// however many of the clause's counts it missed.
+    short: BTreeMap<&'static str, u64>,
     steps_max: [u64; 3],
     items: u64,
 }
@@ -1018,9 +1048,10 @@ impl crate::driver::Fold for QlFold {
     fn absorb(&mut self, report: &QlReport) {
         self.seeds += 1;
         self.items += report.tally.items;
-        for shortfall in &report.shortfalls {
-            eprintln!("inf-sim: seed {:#x} short: {shortfall}", report.seed);
-            let clause = shortfall.split(':').next().unwrap_or(shortfall).to_owned();
+        for (&clause, shortfalls) in &report.shortfalls {
+            for shortfall in shortfalls {
+                eprintln!("inf-sim: seed {:#x} short: {}", report.seed, shortfall.line);
+            }
             *self.short.entry(clause).or_default() += 1;
         }
         if let Some(slot) = SWEEP_CELLS.iter().position(|&c| c == report.cells) {
@@ -1049,14 +1080,53 @@ impl crate::driver::Fold for QlFold {
 
     fn shard_end_clauses(&self) -> Vec<String> {
         let over = self.short.iter().filter(|(_, seeds)| **seeds > 1);
-        over.map(|(clause, seeds)| format!("{clause}: {seeds} seeds of {} short", self.seeds))
-            .collect()
+        over.map(|(clause, seeds)| {
+            format!("VACUOUS {clause}: {seeds} seeds of {} short", self.seeds)
+        })
+        .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::unreserved;
+    use super::{Bound, QlFold, QlReport, shortfalls, unreserved};
+    use crate::driver::Fold;
+
+    /// A seed short of two counts of one clause (`ql-pages`: cursor moves and
+    /// cursor writes, a correlated pair) is one seed short of the clause: one
+    /// such seed leaves the shard green, a second makes it red. A count's line
+    /// names its token before the colon.
+    #[test]
+    fn a_seed_short_of_two_counts_of_one_clause_counts_once() {
+        let engagement = [
+            ("ql-pages", ("cursor_moves", 3), Bound::Least(4)),
+            ("ql-pages", ("cursor_writes", 15), Bound::Least(16)),
+            ("ql-pages", ("merges_late", 0), Bound::Ceiling(0)),
+        ];
+        let short = shortfalls(&engagement);
+        assert_eq!(short.len(), 1);
+        let lines: Vec<&str> = short["ql-pages"].iter().map(|s| s.line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "VACUOUS ql-pages: cursor_moves: 3, under 4",
+                "VACUOUS ql-pages: cursor_writes: 15, under 16"
+            ]
+        );
+        let mut fold = QlFold::default();
+        fold.absorb(&QlReport {
+            seed: 1,
+            shortfalls: shortfalls(&engagement),
+            ..QlReport::default()
+        });
+        assert!(fold.shard_end_clauses().is_empty(), "one seed short is not the shard's red");
+        fold.absorb(&QlReport {
+            seed: 2,
+            shortfalls: shortfalls(&engagement),
+            ..QlReport::default()
+        });
+        assert_eq!(fold.shard_end_clauses(), ["VACUOUS ql-pages: 2 seeds of 2 short"]);
+    }
 
     /// Every draw maps to one value of `[0, 1000)` that is not reserved, and
     /// every such value is some draw's: the ends and each reserved value's

@@ -186,20 +186,12 @@ pub fn run(scenario: &QlTtlScenario) -> QlReport {
     life.writers.clear();
     life.tally.phase_steps[2] = life.steps - life.tally.phase_steps[..2].iter().sum::<u64>();
     let t = life.tally;
+    // Waves whose crossing reaped, probes read inside the deadline's
+    // millisecond, pages across it.
     let least = [
-        (
-            "ql-expired",
-            "waves whose crossing reaped",
-            t.crossings_reaped,
-            Bound::Least(u64::from(scenario.waves)),
-        ),
-        (
-            "ql-expired",
-            "probes inside the deadline's millisecond",
-            t.probes_inside,
-            Bound::Least(1),
-        ),
-        ("ql-expired", "pages across the deadline", t.pages_across, Bound::Least(4)),
+        ("ql-expired", count!(t.crossings_reaped), Bound::Least(u64::from(scenario.waves))),
+        ("ql-expired", count!(t.probes_inside), Bound::Least(1)),
+        ("ql-expired", count!(t.pages_across), Bound::Least(4)),
     ];
     life.finish(&least)
 }
