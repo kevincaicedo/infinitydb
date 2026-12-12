@@ -2344,3 +2344,46 @@ mod write_class_tests;
 #[cfg(all(test, feature = "doc"))]
 #[path = "zero_index_tests.rs"]
 mod zero_index_tests;
+
+#[cfg(test)]
+mod path_limit_tests {
+    use inf_store::{NS_PATH_ENTRIES_MAX, NsError, PathEntriesMax};
+
+    use super::{path_limit_from_fan, path_limit_to_fan};
+
+    /// A `CREATE` leg's `pem` carries every limit a namespace can hold, its
+    /// ends included, and the unset limit as its one spelling.
+    #[test]
+    fn a_create_legs_path_limit_round_trips() {
+        let ceiling = u64::from(NS_PATH_ENTRIES_MAX);
+        for value in [1, 2, ceiling - 1, ceiling] {
+            let limit = PathEntriesMax::new(value).expect("in range");
+            let word = path_limit_to_fan(Some(limit));
+            assert_eq!(word, value.to_string().into_bytes(), "decimal");
+            assert_eq!(path_limit_from_fan(&word), Ok(Some(limit)), "{value}");
+        }
+        assert_eq!(path_limit_to_fan(None), b"-", "the unset spelling");
+        assert_eq!(path_limit_from_fan(b"-"), Ok(None), "the unset spelling");
+    }
+
+    /// A `pem` outside 1 to the ceiling, or no decimal, is a malformed leg,
+    /// which the origin rolls back: never a limit, never the unset one.
+    #[test]
+    fn a_create_legs_path_limit_out_of_range_or_malformed_is_refused() {
+        let above = (u64::from(NS_PATH_ENTRIES_MAX) + 1).to_string();
+        let words: [&[u8]; 9] = [
+            b"0",
+            above.as_bytes(),
+            b"18446744073709551616",
+            b"-1",
+            b"x",
+            b"",
+            b"--",
+            b"1.5",
+            &[0xff, 0xfe],
+        ];
+        for word in words {
+            assert_eq!(path_limit_from_fan(word), Err(NsError::InvalidName), "{word:?}");
+        }
+    }
+}
