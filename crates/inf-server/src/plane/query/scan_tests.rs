@@ -361,6 +361,12 @@ fn stub_page(cell: u16, (change, big): (Change, &str), label: &str) -> (Vec<u8>,
         walked
     });
     assert!(!readings.is_empty(), "{label}: no Pending read");
+    if cell == 1 {
+        // The stub's pk, a position copy, is billed across its peer fetch.
+        let pk_len = pk.len() as u64;
+        let billed = readings.iter().any(|&held| held >= pk_len);
+        assert!(billed, "{label}: the stub's pk unbilled across its fetch: {readings:?}");
+    }
     for held in readings {
         assert!(held <= 131_072, "{label}: {held} B held at a Pending, past 131,072 B");
     }

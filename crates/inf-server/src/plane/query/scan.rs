@@ -330,7 +330,11 @@ impl Gather {
         match HeldReply::admit_scan(bytes, derive, cell, (QL_SCAN_QUOTA, items)) {
             Ok((reply, held)) => {
                 let handles = reply.handles(0).collect();
-                self.hold(reply, 0, AdmitAt::New);
+                // A stub's pk is the page's position copy, at most the bytes
+                // it was copied from, held across its fetch: billed with the
+                // receiver, and on the gather until it goes (ADR-0241 D2.5).
+                let positions = held.stub.as_ref().map_or(0, |pk| pk.capacity() as u64);
+                self.hold(reply, positions, AdmitAt::New);
                 Ok((held, handles))
             }
             Err((failure, bytes)) => {
