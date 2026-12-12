@@ -22,6 +22,7 @@
 //! `ql-stall`, a broken setup `ql-premise`, and an engagement under its least
 //! count `VACUOUS <clause>:`.
 
+mod ddl;
 mod judge;
 mod lines;
 mod shadow;
@@ -29,6 +30,7 @@ mod statement;
 mod storm;
 mod ttl;
 
+pub use ddl::QlDdlScenario;
 pub use storm::StormScenario;
 pub use ttl::QlTtlScenario;
 
@@ -819,9 +821,10 @@ impl Life {
     }
 
     /// The report: the engagement shortfalls named by `engagement`, each
-    /// `(clause, what, reached, bound)`, a single life's violations. A
-    /// ceiling's line names its count's own token before a colon, so the
-    /// canary lane can require that line.
+    /// `(clause, what, reached, bound)`, a single life's violations. Either
+    /// bound's line names its count's own token before a colon, so the canary
+    /// lane can require that line where the clause's name is printed by a
+    /// green life too (`ql-ddl` in `m45-ql-ddl`).
     pub(crate) fn finish(
         mut self,
         engagement: &[(&'static str, &'static str, u64, Bound)],
@@ -835,7 +838,7 @@ impl Life {
             for &(clause, what, reached, bound) in engagement {
                 let shortfall = match bound {
                     Bound::Least(least) => (reached < least)
-                        .then(|| format!("VACUOUS {clause}: {what} {reached}, under {least}")),
+                        .then(|| format!("VACUOUS {clause}: {what}: {reached}, under {least}")),
                     Bound::Ceiling(ceiling) => (reached > ceiling)
                         .then(|| format!("VACUOUS {clause}: {what}: {reached}, over {ceiling}")),
                 };
@@ -901,7 +904,7 @@ pub fn single(mut report: QlReport) -> QlReport {
 }
 
 /// The scenarios' names, as the registry and the CLI name them.
-pub const SCENARIO_NAMES: [&str; 2] = ["m45-ql-storm", "m45-ql-ttl"];
+pub const SCENARIO_NAMES: [&str; 3] = ["m45-ql-storm", "m45-ql-ddl", "m45-ql-ttl"];
 
 /// The sweep's cell counts, drawn by seed: 2, 4 or 8.
 const SWEEP_CELLS: [u16; 3] = [2, 4, 8];
@@ -914,6 +917,10 @@ pub fn run_named(name: &str, seed: u64, cells: Option<u16>) -> Option<QlReport> 
         "m45-ql-storm" => {
             let shape = StormScenario::m45_ql_storm(seed);
             storm::run(&StormScenario { cells: cells.unwrap_or(shape.cells), ..shape })
+        }
+        "m45-ql-ddl" => {
+            let shape = QlDdlScenario::m45_ql_ddl(seed);
+            ddl::run(&QlDdlScenario { cells: cells.unwrap_or(shape.cells), ..shape })
         }
         "m45-ql-ttl" => {
             let shape = QlTtlScenario::m45_ql_ttl(seed);

@@ -177,6 +177,9 @@ rows=(
   # INF.QL paged across four cells under writes: each item judged at a gap of
   # its page's bracket on its owner, a quiesced control before and after.
   "m45-ql-storm --verify-determinism"
+  # The statement's index rebuilt and dropped, and its namespace dropped, between
+  # its pages and inside one: the old cursor answers a line, then stale alone.
+  "m45-ql-ddl --verify-determinism"
   # A block of documents expiring at one millisecond, paged across it: a
   # crossing leg reads its cell's block expired and unreaped, serves none of it
   # and reaps it.
