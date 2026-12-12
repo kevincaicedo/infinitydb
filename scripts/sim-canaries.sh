@@ -2497,6 +2497,9 @@ ordered_rows=(
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
+  # neither, so the old cursor of a rebuilt or re-created index pages once the index serves again.
+  "inf_canary_ql_cursor_binding_ignored m45-ql-ddl ql-cursor-moved:"
   # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
   # count, since a green life prints the clause's name in the scenario's.
   "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"

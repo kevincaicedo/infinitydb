@@ -502,6 +502,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_push_unsub_drops_cell)',
     'cfg(inf_canary_ql_await_holding_listed)',
     'cfg(inf_canary_ql_count_swapped)',
+    'cfg(inf_canary_ql_cursor_binding_ignored)',
     'cfg(inf_canary_ql_dst_vacuous)',
     'cfg(inf_canary_ql_fetch_any_member)',
     'cfg(inf_canary_ql_fetch_here_across_yield)',
