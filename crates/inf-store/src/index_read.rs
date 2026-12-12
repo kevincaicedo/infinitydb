@@ -309,7 +309,7 @@ impl<'a> IndexView<'a> {
     fn member(&mut self, addr: ArenaAddr) -> Option<IndexMember<'a>> {
         let record = record_at(self.arena, addr);
         let root = doc_root_at(self.arena, self.docs, addr, record.encoded_len())?;
-        let expired = record.is_expired(self.now);
+        let expired = record.is_expired(deadline_clock(self.now));
         // The plant: no expired record is listed, so none is reaped.
         // The plant: the cap is read as no cap at the listing site.
         let cap =
@@ -430,13 +430,27 @@ pub(crate) fn point_read<'a>(
     let found = index.find(hasher.hash(key), |addr| record_at(arena, addr).key() == key);
     let Some(addr) = found else { return (PointRead::Absent, None) };
     let record = record_at(arena, addr);
-    let expired = record.is_expired(now);
+    let expired = record.is_expired(deadline_clock(now));
     let reap = expired.then_some(addr);
     let Some(root) = doc_root_at(arena, docs, addr, record.encoded_len()) else {
         return (PointRead::NotDocument { expired }, reap);
     };
     let member = IndexMember { key: record.key(), root, record, expired };
     (PointRead::Document(PointView { member, docs }), reap)
+}
+
+/// The clock a read judges a member's deadline by: the read's own, so the
+/// deadline's millisecond still serves the record (the store's one
+/// predicate, `RecordView::is_expired`).
+fn deadline_clock(now: Nanos) -> Nanos {
+    // The plant: the read's clock one millisecond ahead, so a record is
+    // expired at its deadline's own millisecond, at a range, count, fetch
+    // and point read alike.
+    if cfg!(inf_canary_leg_expires_at_deadline) {
+        Nanos(now.0.saturating_add(1_000_000))
+    } else {
+        now
+    }
 }
 
 fn key_of<'a>(member: &Option<IndexMember<'a>>) -> &'a [u8] {

@@ -312,8 +312,63 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
 - A `.SCAN` page whose owning cell already holds its most waiting scan
   legs answers `-TRYAGAIN scan capacity in use`: nothing was read, the
   cursor is unchanged, and the same page may be retried with it.
-- Pages observe per-cell read-committed state; cross-page snapshot
-  semantics are documented with the execution surface (S11).
+
+### What a paging client can assume
+
+Each page reads each cell when its part of the page runs there. There is
+no snapshot across cells or across pages: a view consistent across cells
+is not offered by this release.
+
+A paging client can assume:
+
+- Every document a page returns was current on the cell that owns it
+  when that cell read it, had not expired then, and satisfied the
+  statement's condition there. A document past its deadline is never
+  returned, even while its index entry remains; the deadline's own
+  millisecond still returns it.
+- A matching document that nothing touches while the statement runs is
+  returned exactly once, when the statement runs to its last page (a
+  null cursor) and its `LIMIT` is not reached. A write, a delete, an
+  expiry or an eviction of the document while the statement runs
+  touches it.
+- Documents come in index order: the indexed value never decreases from
+  one returned document to the next, within a page or across pages.
+- A cursor never returns a page from an index that changed under it.
+  After `INF.IDX DROP` or `INF.IDX REBUILD` of the statement's index, or
+  `INF.NS DROP` of its namespace, the next page answers an error:
+  `ERR stale query, re-issue the statement`, or, while the index does
+  not serve, the statement's own rejection (`index '<name>' is
+  backfilling; only ready indexes serve queries`, `unknown index
+  '<name>'`, `unknown namespace '<ns>'`, or the `no key condition`
+  text). Once the index serves again, under a new generation or as a
+  new index or namespace of the same name, it answers the stale error
+  alone. Pages already returned stand.
+- `TRYAGAIN index capacity in use` and `ERR index limit reached` return
+  no page; pages already returned stand, and the statement may be
+  issued again.
+- A `.SCAN` statement's pages follow the same rule per cell; its
+  cursor answers `ERR scan restarted, re-issue the statement` when its
+  run, namespace or table changed, and a `COUNT(*)` summed before that
+  answer is void.
+
+A paging client cannot assume:
+
+- A snapshot across cells. One page reads different cells at different
+  moments: it may show a write on one cell and miss an earlier write,
+  even an acknowledged one, on another. Two pages of one statement read
+  at two moments.
+- Anything about a document written while the statement runs. It may be
+  returned once, more than once (a write moved its indexed value past
+  the cursor), or not at all (moved behind the cursor, deleted, or
+  expired). A document inserted ahead of the cursor's position is
+  returned; one inserted behind it is not.
+- A count at an instant. The pages of a `COUNT(*)` statement count each
+  matching document no write touches exactly once, and one written
+  during the drain zero, one or more times.
+- That a returned write is durable. Pages read what each cell has
+  applied, as `GET` does: under `FSYNC always` a write is applied before
+  its sync and its writer is answered after it, so a page can return a
+  write whose writer has not been answered yet.
 
 ## 9. EXPLAIN
 

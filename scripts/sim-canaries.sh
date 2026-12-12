@@ -1900,6 +1900,10 @@ ordered_rows=(
   # An expired record an index read meets is reaped after the read (ADR-0215 D5's gate);
   # planted, none is listed, so the record stays until the wheel reaches it.
   "inf_canary_idx_read_reaps_none crate-test inf-query test:leg an_expired_record_a_leg_meets_is_reaped_after_the_read the expired record met was reaped"
+  # The same plant across four cells: a crossing leg that meets its cell's expired block reaps
+  # none of it, so no cell's expire-on-read count moves in the crossing's step. The row names
+  # that count, so the clause's other counts cannot catch it.
+  "inf_canary_idx_read_reaps_none m45-ql-ttl crossings_reaped"
   # A readiness delta declares the pair it names, or acts past the generation it names (D20).
   "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
   "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
@@ -1967,6 +1971,10 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A deadline's own millisecond still serves its record, at an index read and a point read
+  # alike. Planted, the read's clock runs a millisecond ahead: a probe inside the deadline's
+  # millisecond answers empty.
+  "inf_canary_leg_expires_at_deadline m45-ql-ttl ql-point:"
   # A cell's leg frame is reserved at its bound when the plane is built and never grows: its
   # gauge reads the reserve before any leg and after the widest. Planted, the frame grows lazily.
   "inf_canary_leg_frame_unreserved crate-test inf-server lib the_leg_frame_retains_its_reserve_leg_after_leg a node that ran no leg"
@@ -1977,6 +1985,8 @@ ordered_rows=(
   # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
   # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
   "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
+  # INF.QL paged under writes: an item whose version fails the residual is red at P1.
+  "inf_canary_leg_residual_unjudged m45-ql-storm ql-serve:"
   # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
   # Planted, the expired record is served.
   "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
@@ -1984,6 +1994,8 @@ ordered_rows=(
   "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_point_judges_a_strings_deadline_before_its_type a string past its deadline: absent"
   "inf_canary_leg_serves_expired crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock past its deadline at the read: absent"
   "inf_canary_leg_serves_expired crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, past its deadline at the read"
+  # The same plant across four cells: a crossing leg serves its cell's expired block at P1.
+  "inf_canary_leg_serves_expired m45-ql-ttl ql-serve:"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2065,6 +2077,8 @@ ordered_rows=(
   # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
   # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
   "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # The same plant across four cells under writes: an untouched document emitted twice.
+  "inf_canary_merge_past_safe_bound m45-ql-storm ql-untouched:"
   # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
   # error, never `Done`. Planted, the stuck arms close the page `Done`.
   "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model a_step_before_the_stubs_answer_is_stuck assertion"
@@ -2484,6 +2498,22 @@ ordered_rows=(
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
+  # neither, so the old cursor of a rebuilt or re-created index pages once the index serves again.
+  "inf_canary_ql_cursor_binding_ignored m45-ql-ddl ql-cursor-moved:"
+  # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
+  # count, since a green life prints the clause's name in the scenario's.
+  "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"
+  # The storm with every statement abandoned after its first page: no storm statement drains
+  # across pages. The row names that count, not the clause, which the same plant's
+  # `merges_late` line prints too.
+  "inf_canary_ql_dst_vacuous m45-ql-storm multi_page_drained"
+  # The same plant leaves the fetch race chunked, so a merge spans reaps and applies a
+  # step after the one it was sent before: the race's one open link, read per life.
+  "inf_canary_ql_dst_vacuous m45-ql-storm merges_late"
+  # The TTL life with no deadline set: no crossing leg meets an expired record, so no wave's
+  # crossing reaps.
+  "inf_canary_ql_dst_vacuous m45-ql-ttl crossings_reaped"
   # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
@@ -2509,6 +2539,9 @@ ordered_rows=(
   # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, rewritten to fail the residual"
+  # On the wire: a fair coin a step merges a turned `t` into a stub's document between its
+  # leg and its fetch, so one fetch in two reads a version the statement rejects.
+  "inf_canary_ql_fetch_unjudged m45-ql-storm ql-serve:"
   # A first round whose send meets `NoUnit` with a leg in flight settles the
   # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
   "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
@@ -2525,6 +2558,8 @@ ordered_rows=(
   # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
   "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error answered as an error"
   "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
+  # A resumed leg refused stale under a live binding: a line where none is allowed.
+  "inf_canary_ql_live_binding_refused m45-ql-storm ql-line:"
   # A statement's last page carries the null cursor, never SCAN's "0".
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"

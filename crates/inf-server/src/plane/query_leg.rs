@@ -872,6 +872,13 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
+    // The plant: a resumed leg reads under its binding's next generation, so
+    // the binding check refuses a live binding stale.
+    let binding = if cfg!(inf_canary_ql_live_binding_refused) && request.resume.is_some() {
+        IndexBinding { generation: binding.generation + 1, ..binding }
+    } else {
+        binding
+    };
     let read = shared.store.borrow_mut().with_index(access.ns, binding, now, |view| {
         let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, QL_LEG_BYTES_MAX);
         run_leg(view, &request, &mut meter, FrameSink { writer, freeze })

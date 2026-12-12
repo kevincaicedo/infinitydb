@@ -441,6 +441,11 @@ fn live_cause(token: &FrameFields<'_>, scope: &CursorScope) -> Option<Cause> {
     if token.ns != scope.ns.0 {
         return Some(Cause::Namespace);
     }
+    // The plant: the binding is not compared, so a cursor of a rebuilt or
+    // re-created index pages under the live one.
+    if cfg!(inf_canary_ql_cursor_binding_ignored) {
+        return None;
+    }
     if token.index != scope.index.0 {
         return Some(Cause::Index);
     }
