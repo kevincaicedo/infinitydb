@@ -971,7 +971,8 @@ fn served_or_refused(
 }
 
 /// The residual's cap as built (ADR-0245 D7.4): (`QL_SCAN_QUOTA` − 2) ×
-/// the scale, the test's own reading of its inputs. An `IN` of four members
+/// `QL_RESIDUAL_STEPS_PER_WORK`, the test's own reading of its inputs, not
+/// of `QL_PREDICATE_FUEL`, the const it guards. An `IN` of four members
 /// over `a[*]` costs about five fuel a number it passes, so a document
 /// whose array holds ⌊cap ÷ 6⌋ numbers before its match is served on a
 /// `.SCAN` drain, an index drain and its `$key` point, and one of ⌈cap ÷
@@ -982,8 +983,9 @@ fn served_or_refused(
 /// array is served.
 #[test]
 fn ql_page_fuel() {
-    let quota = u64::from(inf_server::QL_SCAN_QUOTA.get());
-    let cap = (quota - 2) * inf_server::QL_RESIDUAL_STEPS_PER_WORK.get();
+    use inf_query::limits::{QL_RESIDUAL_STEPS_PER_WORK, QL_SCAN_QUOTA};
+    let quota = u64::from(QL_SCAN_QUOTA.get());
+    let cap = (quota - 2) * QL_RESIDUAL_STEPS_PER_WORK.get();
     let doc = |price: u32, numbers: u64| {
         let mut members: Vec<String> = (0..numbers).map(|n| n.to_string()).collect();
         members.push("1001".to_string());

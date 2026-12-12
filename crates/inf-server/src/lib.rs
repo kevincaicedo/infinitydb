@@ -86,12 +86,8 @@ pub use glob::glob_match;
 pub use inf_doc::limits::{
     PROGRAM_CACHE_ENTRIES_MAX, ProgramCacheCapacity, ProgramCacheCapacityError,
 };
-// The residual's cap is read off these (ADR-0245 D7.4), by the wire's
-// tests too, which do not name the engine.
 pub use inf_log::ckpt::{DEFAULT_CKPT_INTERVAL_BYTES, DEFAULT_REPLAY_BYTES_PER_S};
 pub use inf_log::fs::{StdSegmentFile, StdSegmentFs};
-#[cfg(feature = "query")]
-pub use inf_query::limits::{QL_RESIDUAL_STEPS_PER_WORK, QL_SCAN_QUOTA};
 #[cfg(feature = "doc")]
 pub use json::{JSON_REPLY_SHAPES, ReplyShape};
 #[doc(hidden)]
