@@ -248,7 +248,7 @@ fn churn_between(
     }
 }
 
-/// The appendix's claim, M4.5-S46's test: a boundary position is exact
+/// ADR-0141's appendix, its claim tested: a boundary position is exact
 /// across any doubling and same-size rebuild of its instance, an in-group
 /// one exact at its epoch, and anything else a restart, never a key twice
 /// or an untouched key lost. Planted, each red on its own property:
