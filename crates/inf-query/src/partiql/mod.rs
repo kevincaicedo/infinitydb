@@ -194,6 +194,86 @@ pub enum QlErrorKind {
     ProgramTooLong,
 }
 
+/// What a rejection is about, the class `INF.QL`'s refusals are counted by:
+/// the statement's own text, a missing access path, or the catalog it
+/// resolves against. The kind decides it, never the line's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QlErrorClass {
+    /// Size, encoding, lexis, syntax, paths, functions, productions, the
+    /// primary key's forms, paging and the program's bounds.
+    Text,
+    /// No key condition an index or the primary key serves: the index a
+    /// client has not declared.
+    NoAccessPath,
+    /// The namespace or index the statement names, and how it binds.
+    Resolution,
+}
+
+impl QlErrorKind {
+    /// The kind's class: a `match` naming every kind, so a new kind does not
+    /// build until it has one.
+    pub fn class(&self) -> QlErrorClass {
+        use QlErrorKind as K;
+        match self {
+            // The plant: the missing index counted as a resolution.
+            K::NoAccessPath | K::UnconstrainedIndex(_)
+                if cfg!(inf_canary_ql_no_access_path_as_resolution) =>
+            {
+                QlErrorClass::Resolution
+            }
+            K::NoAccessPath | K::UnconstrainedIndex(_) => QlErrorClass::NoAccessPath,
+            K::UnknownNamespace(_)
+            | K::UnknownIndex(_)
+            | K::IndexNotReady { .. }
+            | K::AmbiguousKeyCondition { .. }
+            | K::MultiValueRange(_)
+            | K::KeyTypeMismatch { .. } => QlErrorClass::Resolution,
+            K::StatementTooLong
+            | K::InvalidUtf8
+            | K::UnexpectedChar
+            | K::UnterminatedString
+            | K::BadNumber
+            | K::IntegerOutOfRange
+            | K::NonFiniteNumber
+            | K::Expected(_)
+            | K::TrailingInput
+            | K::TooDeep
+            | K::DescendUnsupported
+            | K::SliceUnionUnsupported
+            | K::BadPath
+            | K::InCount
+            | K::LimitRange
+            | K::UnknownFunction
+            | K::BeginsWithArgs
+            | K::ExistsArgs
+            | K::UnknownPseudoPath
+            | K::ColumnProjection
+            | K::OrderByUnsupported
+            | K::GroupByUnsupported
+            | K::HavingUnsupported
+            | K::JoinUnsupported
+            | K::OffsetUnsupported
+            | K::DmlUnsupported
+            | K::IsNullUnsupported
+            | K::LikeUnsupported
+            | K::NullComparison
+            | K::MixedInFamilies
+            | K::MixedBetweenFamilies
+            | K::PkOp
+            | K::PkPosition
+            | K::PkType
+            | K::PkDuplicate
+            | K::PkWithScan
+            | K::PkKeyLength
+            | K::CountWithLimit
+            | K::TooManyOps
+            | K::TooManyPaths
+            | K::TooManyConstants
+            | K::ProgramTooLong => QlErrorClass::Text,
+        }
+    }
+}
+
 impl core::fmt::Display for QlError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         use QlErrorKind as K;
