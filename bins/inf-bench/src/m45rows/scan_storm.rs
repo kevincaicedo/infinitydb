@@ -80,8 +80,9 @@ const METER_B: u64 = 1 << 22;
 const METER_KEYS: u64 = 1 << 16;
 /// `price`'s record: the step-price probe's worst shape, `a[*].b` over
 /// objects, of the most objects whose record charges at most `QUOTA` − 2
-/// units at `SCALE` (the probe's `storm size walk-hop` line).
-const PRICE_OBJECTS: u64 = 2_040;
+/// units at `SCALE` (the step-price probe's `storm size walk-hop` line at
+/// scale 4: 8,071 steps of a record's 8,184).
+const PRICE_OBJECTS: u64 = 2_017;
 /// A scan leg's reap cap (`IDX_READ_REAPS_MAX`).
 const REAP_CAP: u64 = 256;
 const SECTIONS: [&[u8]; 2] = [b"stats", b"tripwires"];
