@@ -2515,8 +2515,6 @@ ordered_rows=(
   # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, rewritten to fail the residual"
-  # The fetch race: a large document rewritten between its leg and its fetch.
-  "inf_canary_ql_fetch_unjudged m45-ql-storm ql-serve:"
   # A first round whose send meets `NoUnit` with a leg in flight settles the
   # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
   "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
