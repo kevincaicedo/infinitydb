@@ -442,12 +442,15 @@ Status column tracks arrival.
 - **A leg (ADR-0141 D2 to D4, ADR-0142 A1.3):** `inf_query::leg::run_leg`
   drives the pager inside `Keyspace::with_index` on its cell: each entry
   resolved to its records, each record passed when expired or refused by
-  the residual (`QL_PREDICATE_FUEL` an evaluation, the command's entry
-  meter), each match buffered as its canonical stored bytes while the
-  leg's reply holds `QL_LEG_BYTES_MAX`; a first match over it is a stub.
-  The leg counts and reports `F` by record, `(key, pk)`, so a leg that
-  stops inside an alias group leaves the group to the next leg's
-  `Within`. At most `QL_SCAN_QUOTA` entries a leg. A peer answers a
+  the residual (handed `QL_PREDICATE_FUEL`, or what the leg's work has
+  left when that is less, its steps charged to the leg's work by `judge`;
+  the command's entry meter: ADR-0245 D7), each match buffered as its
+  canonical stored bytes while the leg's reply holds `QL_LEG_BYTES_MAX`; a
+  first match over it is a stub. The leg counts and reports `F` by
+  record, `(key, pk)`, so a leg that stops inside an alias group leaves
+  the group to the next leg's `Within`. At most `QL_SCAN_QUOTA` work units
+  a leg, an entry one and a record's residual its steps at the scale, but
+  for its last record's meter part (ADR-0245 D7.6). A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
 - **A count leg (ADR-0237 D7):** `inf_query::leg::run_count_leg` walks

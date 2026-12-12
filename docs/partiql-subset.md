@@ -215,7 +215,14 @@ these declared semantics.
   compares charge beside fuel: an entry passed, a 64-byte block compared
   (ADR-0217 D11). The predicates of one command share one meter. Either one
   spent is a **typed error** of its own — never a truncated or
-  silently-false result.
+  silently-false result. One document's fuel is capped at
+  `QL_PREDICATE_FUEL`, (`QL_SCAN_QUOTA` − 2) × the scale, 2,046 as built
+  (ADR-0245 D7.4); past it the statement answers `-ERR predicate fuel
+  exhausted`. A leg whose own work ends before a document it cannot pay
+  is no error: its page ends there and the next page's leg judges that
+  document whole, so a `.SCAN` drain may answer a page with no item and
+  a cursor before that error (L8: no Redis command has this reply, so no
+  compat row).
 
 ## 7. Rejected productions — the exact strings
 
@@ -283,8 +290,10 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
 ## 8. Paging, `LIMIT`, and `COUNT(*)`
 
 - Results page through opaque cursors (wire format: S11). Pages are
-  bounded by the server's page budget in **entries scanned**, not
-  entries matched — a selective filter cannot make one page unbounded.
+  bounded by the server's page budget in **work units**, not entries
+  matched: an entry or record examined, a group loaded, and a filter's
+  steps at the scale among them (ADR-0245 D7.1), so neither a selective
+  filter nor a costly one can make one page unbounded.
 - `LIMIT n` caps the **total** matched documents across pages (SQL
   semantics). The page budget is a server bound; `LIMIT` is a statement
   bound.
@@ -294,7 +303,8 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   `Count`/`ScannedCount` analogy: `Count` = documents matching the
   statement in this page, `ScannedCount` = what its access step
   examined for it: index entries for a range, the one record for a
-  `$key` point (0 or 1), the records its walk read for `.SCAN`. A
+  `$key` point (0 or 1), the records its legs consumed for `.SCAN` (a
+  record a leg stops before, unpaid, counts on the page that judges it). A
   record already expired when it is read counts in neither a point's
   nor a `.SCAN`'s `ScannedCount`, so no expiry pass moves either.
   A count page is
