@@ -3515,8 +3515,8 @@ fn tiered_blob_get_spanning_multiple_cold_windows() {
 /// catalog persist-then-ack) and materializes per-cell tables under the
 /// D4 admission bound; `INFO tiering` reports them; `SET` hot-reloads a
 /// Hot key; the catalog **v2** tier block survives restart; `USE`
-/// routes to the tiered arm (M4-S26); `DROP` tears down to the §3.3 zero
-/// contract.
+/// routes to the tiered arm; `DROP` tears down
+/// to the §3.3 zero contract.
 #[test]
 fn tiered_namespace_lifecycle_survives_restart() {
     let dir = temp_data_dir("tiered-lifecycle");
