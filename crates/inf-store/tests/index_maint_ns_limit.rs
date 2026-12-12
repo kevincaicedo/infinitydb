@@ -135,8 +135,11 @@ fn a_rewrite_past_the_namespace_limit_is_refused_and_its_del_admitted() {
     assert_eq!(deleted, Ok(true), "a removal is never refused");
 }
 
-/// The in-place lane is measured at the ceiling (ADR-0227 D15's lanes): a
-/// patch of a document the index holds is admitted under v.
+/// A patch of a document the index holds is admitted under v. The row shows
+/// admission alone: a document the index admitted under v measures at most
+/// v on the in-place lane too, so no namespace's v tells that lane's ceiling
+/// (ADR-0227 D15) from v; `index_maint_meter`'s row that lowers B after
+/// admission holds the ceiling.
 #[test]
 fn an_in_place_patch_under_the_namespace_limit_is_admitted() {
     let mut ks = indexed("$.v[*]");

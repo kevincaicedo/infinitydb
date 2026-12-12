@@ -650,7 +650,7 @@ fn the_keyed_path_cache_answers_as_before() {
 // ---- a namespace's path entry limit (ADR-0244) -------------------------------
 
 /// Each `JSON.*` command's own charge over one document and path, pinned
-/// where the store tier reads it from the command's meter.
+/// once in a table the store tier and this node judge at V and at V − 1.
 #[path = "../../../crates/inf-server/tests/support/path_limit_charges.rs"]
 mod path_limit_charges;
 
