@@ -4,7 +4,8 @@
 //!
 //! The apply feed reports, at each cell's apply, the scenario namespace's
 //! writes: a whole-document `JSON.SET` whose document names a life-wide
-//! version stamp, a `DEL`, a `PEXPIRE` or a `PEXPIREAT`. A page's bracket on a
+//! version stamp, a `JSON.MERGE` of `t` and the next stamp, a `DEL`, a
+//! `PEXPIRE` or a `PEXPIREAT`. A page's bracket on a
 //! cell is the gaps from its request's send to its reply's read, and an item
 //! passes P1 when its text is the version its stamp names, some segment of
 //! that version overlaps the bracket on the key's cell and is live at the
@@ -31,6 +32,7 @@ mod ttl;
 pub use storm::StormScenario;
 pub use ttl::QlTtlScenario;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -42,7 +44,7 @@ use inf_store::NsId;
 use crate::backfill::{BackfillScenario, base};
 use crate::driver::{Clause, Violations};
 use crate::durable::{MiniClient, Node, TraceObserver, boot, build_disk};
-use shadow::{Mark, Shadow};
+use shadow::{Mark, Shadow, Write};
 use statement::Fields;
 
 /// Pages one statement may take before the run calls it a stall.
@@ -72,6 +74,10 @@ pub struct Tally {
     pub contested: u64,
     pub fetched_stubs: u64,
     pub straddles: u64,
+    /// The flip writers' merges answered `+OK`, and those whose event was
+    /// not among their owner's events of the step they were sent before.
+    pub merges: u64,
+    pub merges_late: u64,
     /// Statements of two pages or more ended by a null cursor.
     pub multi_page_drained: u64,
     pub scans_drained: u64,
@@ -214,6 +220,31 @@ pub(crate) struct Key {
     pub(crate) fields: Fields,
 }
 
+/// A life's engagement count's bound: a least count it must reach, or a
+/// ceiling it must not pass. Either crossed reads `VACUOUS <clause>:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    Least(u64),
+    Ceiling(u64),
+}
+
+/// A merge a flip writer sent: its stamp, the step it was sent before, and
+/// the step whose feed held its event.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Flip {
+    stamp: u64,
+    sent_step: u64,
+    applied_step: Option<u64>,
+}
+
+/// A flip writer: one connection to a cell, whose large documents it merges
+/// pipelined, awaiting no reply; its merges unanswered, in order.
+#[derive(Debug)]
+pub(crate) struct FlipWriter {
+    pub(crate) conn: usize,
+    pub(crate) owed: Vec<Flip>,
+}
+
 /// A background writer: its connection, its kind and the command in flight.
 #[derive(Debug)]
 pub(crate) struct Writer {
@@ -229,8 +260,6 @@ pub(crate) struct Writer {
 pub(crate) enum WriterKind {
     /// Overwrite 55 %, create 15 %, `DEL` 15 %, `PEXPIRE` 15 % of TTL keys.
     Storm,
-    /// One large document a command, its `t` alternating `a` and `z`.
-    Flip,
     /// Overwrite 60 %, create 20 %, `DEL` 20 % of regular keys: no deadline.
     Churn,
 }
@@ -255,9 +284,14 @@ pub(crate) struct Life {
     pub(crate) tally: Tally,
     /// Set once the life's hang bound is crossed: every wait ends.
     pub(crate) stalled: bool,
-    /// The large documents each open fetch statement ranges over: the flip
-    /// writers'.
-    pub(crate) flip_targets: Vec<Vec<usize>>,
+    /// The fetch race's flip writers, one a cell, sending each step.
+    pub(crate) flips: Vec<FlipWriter>,
+    /// The large document each open fetch-race statement ranges over, by its
+    /// reader's connection: the flip writers' targets.
+    pub(crate) flip_targets: BTreeMap<usize, usize>,
+    /// Values of `p` no small document takes: the large documents' and a
+    /// spare, so a fetch-race range holds its large document first.
+    pub(crate) reserved_p: Vec<i64>,
     /// The scenario namespace's live incarnation, whose shadow a write's
     /// reply reads.
     pub(crate) shadow_ns: Option<NsId>,
@@ -298,7 +332,9 @@ impl Life {
             tally: Tally::default(),
             stalled: false,
             shadow_ns: None,
-            flip_targets: Vec::new(),
+            flips: Vec::new(),
+            flip_targets: BTreeMap::new(),
+            reserved_p: Vec::new(),
             trace_hash: seed,
         };
         life.wait("boot", WAIT_STEPS_MAX, |life| life.node.ready());
@@ -308,6 +344,9 @@ impl Life {
     /// One scheduler step: the writers send, the node steps, the feed reaches
     /// the shadow, the writers read their replies. False once the life's hang
     /// bound is crossed.
+    ///
+    /// A flip writer's merge is sent before the step and timed by the feed:
+    /// its event lands in the step it was sent before, or it is late.
     pub(crate) fn step(&mut self) -> bool {
         if self.stalled {
             return false;
@@ -319,6 +358,7 @@ impl Life {
             return false;
         }
         self.writers_send();
+        self.flips_send();
         self.steps += 1;
         let (rng, clock, disk) = (&mut self.rng, &self.clock, &self.disk);
         if let Err(err) = self.node.step(rng, clock, disk, self.step_ns_max) {
@@ -327,10 +367,13 @@ impl Life {
             return false;
         }
         for applied in self.observer.take_applied() {
-            self.shadow.apply(&applied);
+            if let Some(Write::Version(stamp)) = self.shadow.apply(&applied) {
+                self.flip_applied(stamp);
+            }
         }
         self.trace_hash = self.observer.fold_trace(self.trace_hash);
         self.writers_read();
+        self.flips_read();
         true
     }
 
@@ -406,21 +449,37 @@ impl Life {
     }
 
     /// A version of `pk` with `fields`: the command that writes it whole, its
-    /// stamp registered.
-    pub(crate) fn version(&mut self, pk: &[u8], fields: Fields) -> Vec<Vec<u8>> {
+    /// stamp registered. The whole write seeds the pad: `fields.seed` becomes
+    /// its stamp.
+    pub(crate) fn version(&mut self, pk: &[u8], fields: &mut Fields) -> Vec<Vec<u8>> {
+        let stamp = self.next_stamp;
+        self.next_stamp += 1;
+        fields.seed = stamp;
+        self.shadow.register(stamp, pk, *fields);
+        let document = statement::document(stamp, fields);
+        let argv = vec![b"JSON.SET".to_vec(), pk.to_vec(), b"$".to_vec(), document];
+        self.shadow.expect(&argv, Write::Version(stamp));
+        argv
+    }
+
+    /// A version of `pk` written by a `JSON.MERGE` of `fields`' `t` and the
+    /// next stamp at `$`: its stamp and the command. `fields` are the base's,
+    /// `t` as the merge writes it; the rest, the pad's seed among them, are
+    /// kept, so the shadow generates the merged text from them (P1.1).
+    pub(crate) fn merge(&mut self, pk: &[u8], fields: Fields) -> (u64, Vec<Vec<u8>>) {
         let stamp = self.next_stamp;
         self.next_stamp += 1;
         self.shadow.register(stamp, pk, fields);
-        let document = statement::document(stamp, &fields);
-        let argv = vec![b"JSON.SET".to_vec(), pk.to_vec(), b"$".to_vec(), document];
-        self.shadow.expect(&argv, shadow::Write::Version(stamp));
-        argv
+        let patch = statement::merge_patch(stamp, &fields);
+        let argv = vec![b"JSON.MERGE".to_vec(), pk.to_vec(), b"$".to_vec(), patch];
+        self.shadow.expect(&argv, Write::Version(stamp));
+        (stamp, argv)
     }
 
     /// A `DEL` of `pk`, its write expected.
     pub(crate) fn delete(&mut self, pk: &[u8]) -> Vec<Vec<u8>> {
         let argv = vec![b"DEL".to_vec(), pk.to_vec()];
-        self.shadow.expect(&argv, shadow::Write::Delete);
+        self.shadow.expect(&argv, Write::Delete);
         argv
     }
 
@@ -428,9 +487,9 @@ impl Life {
     /// write expected.
     pub(crate) fn expire(&mut self, pk: &[u8], ms: u64, at: bool) -> Vec<Vec<u8>> {
         let (verb, write) = if at {
-            (b"PEXPIREAT".to_vec(), shadow::Write::ExpireAt(ms))
+            (b"PEXPIREAT".to_vec(), Write::ExpireAt(ms))
         } else {
-            (b"PEXPIRE".to_vec(), shadow::Write::ExpireIn(ms))
+            (b"PEXPIRE".to_vec(), Write::ExpireIn(ms))
         };
         let argv = vec![verb, pk.to_vec(), ms.to_string().into_bytes()];
         self.shadow.expect(&argv, write);
@@ -441,12 +500,14 @@ impl Life {
         self.rng.next_u64() % below.max(1)
     }
 
-    /// Fields drawn for a small document: `p` in `[0, 1000)`, `t` one of
-    /// four, a pad of 16 to 200 bytes.
+    /// Fields drawn for a small document: `p` in `[0, 1000)` outside the
+    /// reserved values, `t` one of four, a pad of 16 to 200 bytes. The seed is
+    /// its whole write's.
     pub(crate) fn small_fields(&mut self) -> Fields {
-        let p = self.draw(1_000) as i64;
+        let n = self.draw(1_000 - self.reserved_p.len() as u64) as i64;
+        let p = unreserved(&self.reserved_p, n);
         let t = b"abcd"[self.draw(4) as usize];
-        Fields { p, t, pad: 16 + self.draw(185) as u32 }
+        Fields { p, t, pad: 16 + self.draw(185) as u32, seed: 0 }
     }
 
     /// Writes every key of the life whole, through one connection a cell,
@@ -463,8 +524,9 @@ impl Life {
             let mut owed = Vec::new();
             for (n, &index) in chunk.iter().enumerate() {
                 let conn = conns[n % conns.len()];
-                let (pk, fields) = (self.keys[index].pk.clone(), self.keys[index].fields);
-                let argv = self.version(&pk, fields);
+                let (pk, mut fields) = (self.keys[index].pk.clone(), self.keys[index].fields);
+                let argv = self.version(&pk, &mut fields);
+                self.keys[index].fields = fields;
                 self.send(conn, &argv);
                 owed.push((conn, index));
             }
@@ -509,14 +571,9 @@ impl Life {
                 continue;
             }
             let (kind, conn) = (writer.kind, writer.conn);
-            let cell = self.conns[conn].cell();
-            let Some((index, argv)) = self.writer_command(kind, cell) else { continue };
+            let Some((index, argv)) = self.writer_command(kind) else { continue };
             let before = self.keys[index].state;
-            // A large document is the flip writers' alone, two a cell, each
-            // rewriting it whole: none waits on another's reply.
-            if kind != WriterKind::Flip {
-                self.keys[index].state = KeyState::Busy;
-            }
+            self.keys[index].state = KeyState::Busy;
             let writer = &mut self.writers[w];
             writer.remaining -= 1;
             writer.inflight = Some((index, before));
@@ -525,13 +582,11 @@ impl Life {
         }
     }
 
-    /// A writer of `kind`'s next command and the key it writes; a flip
-    /// writer on `cell` rewrites a target its events name on that cell.
-    fn writer_command(&mut self, kind: WriterKind, cell: usize) -> Option<(usize, Vec<Vec<u8>>)> {
+    /// A writer of `kind`'s next command and the key it writes.
+    fn writer_command(&mut self, kind: WriterKind) -> Option<(usize, Vec<Vec<u8>>)> {
         let now_ms = self.now_ms();
         let draw = self.draw(100);
         let (class, want, verb): Choice = match (kind, draw) {
-            (WriterKind::Flip, _) => (KeyClass::Large, |s, _| s == KeyState::Live, Verb::Flip),
             (WriterKind::Storm, 85..) => (KeyClass::Ttl, |s, _| s == KeyState::Live, Verb::Expire),
             (WriterKind::Storm, 70..) => {
                 (KeyClass::Regular, |s, _| s == KeyState::Live, Verb::Delete)
@@ -551,19 +606,7 @@ impl Life {
         // A create also re-creates a TTL key whose deadline has passed.
         let classes: &[KeyClass] =
             if verb == Verb::Create { &[class, KeyClass::Ttl] } else { &[class] };
-        let index = if kind == WriterKind::Flip {
-            let ns = self.shadow_ns?;
-            let owned = |index: &&usize| {
-                let history = self.shadow.history(ns, &self.keys[**index].pk);
-                history.is_some_and(|h| h.cell == cell)
-                    && self.keys[**index].state == KeyState::Live
-            };
-            let targets: Vec<usize> =
-                self.flip_targets.iter().flatten().filter(owned).copied().collect();
-            *targets.get(self.draw(targets.len() as u64) as usize)?
-        } else {
-            self.pick(classes, |state| want(state, now_ms))?
-        };
+        let index = self.pick(classes, |state| want(state, now_ms))?;
         let pk = self.keys[index].pk.clone();
         let argv = match verb {
             Verb::Delete => self.delete(&pk),
@@ -571,16 +614,11 @@ impl Life {
                 let ms = 10 + self.draw(391);
                 self.expire(&pk, ms, false)
             }
-            Verb::Flip => {
-                let mut fields = self.keys[index].fields;
-                fields.t = if fields.t == b'a' { b'z' } else { b'a' };
-                self.keys[index].fields = fields;
-                self.version(&pk, fields)
-            }
             Verb::Create | Verb::Overwrite => {
-                let fields = self.small_fields();
+                let mut fields = self.small_fields();
+                let argv = self.version(&pk, &mut fields);
                 self.keys[index].fields = fields;
-                self.version(&pk, fields)
+                argv
             }
         };
         Some((index, argv))
@@ -613,6 +651,64 @@ impl Life {
                 self.rng.next_u64() as u32 % (writer.think_max + 1)
             };
             self.keys[index].state = self.state_after(index, before, &reply);
+        }
+    }
+
+    /// Each flip writer's coins, before a step: a fair coin for each large
+    /// document of its cell that an open fetch-race statement ranges over;
+    /// on heads one merge, its `t` turned (`a` and `z`) under the next stamp,
+    /// pipelined. A key's cell is the one its events name.
+    fn flips_send(&mut self) {
+        let Some(ns) = self.shadow_ns else { return };
+        if self.flips.is_empty() {
+            return;
+        }
+        let targets: BTreeSet<usize> = self.flip_targets.values().copied().collect();
+        let sent_step = self.steps + 1;
+        for f in 0..self.flips.len() {
+            let conn = self.flips[f].conn;
+            let cell = self.conns[conn].cell();
+            for &index in &targets {
+                let owner = self.shadow.history(ns, &self.keys[index].pk).map(|h| h.cell);
+                if owner != Some(cell) || self.draw(2) == 0 {
+                    continue;
+                }
+                let mut fields = self.keys[index].fields;
+                fields.t = if fields.t == b'a' { b'z' } else { b'a' };
+                self.keys[index].fields = fields;
+                let pk = self.keys[index].pk.clone();
+                let (stamp, argv) = self.merge(&pk, fields);
+                let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+                self.conns[conn].send(&mut self.node, &argv);
+                self.flips[f].owed.push(Flip { stamp, sent_step, applied_step: None });
+            }
+        }
+    }
+
+    /// The step whose feed held a flip's event, if `stamp` is a flip's.
+    fn flip_applied(&mut self, stamp: u64) {
+        let steps = self.steps;
+        let mut owed = self.flips.iter_mut().flat_map(|f| f.owed.iter_mut());
+        if let Some(flip) = owed.find(|flip| flip.stamp == stamp) {
+            flip.applied_step = Some(steps);
+        }
+    }
+
+    /// Each flip writer's replies, in order: a merge answered `+OK` whose
+    /// event was not in the feed of the step it was sent before is late.
+    fn flips_read(&mut self) {
+        for f in 0..self.flips.len() {
+            while let Some(reply) = self.recv(self.flips[f].conn) {
+                assert!(!self.flips[f].owed.is_empty(), "harness: a flip reply with none owed");
+                let flip = self.flips[f].owed.remove(0);
+                if reply != b"+OK\r\n" {
+                    continue;
+                }
+                self.tally.merges += 1;
+                if flip.applied_step != Some(flip.sent_step) {
+                    self.tally.merges_late += 1;
+                }
+            }
         }
     }
 
@@ -722,19 +818,28 @@ impl Life {
         false
     }
 
-    /// The report: the engagement shortfalls named by `least`, each `(clause,
-    /// what, reached, least)`, a single life's violations.
-    pub(crate) fn finish(mut self, least: &[(&'static str, &'static str, u64, u64)]) -> QlReport {
+    /// The report: the engagement shortfalls named by `engagement`, each
+    /// `(clause, what, reached, bound)`, a single life's violations. A
+    /// ceiling's line names its count's own token before a colon, so the
+    /// canary lane can require that line.
+    pub(crate) fn finish(
+        mut self,
+        engagement: &[(&'static str, &'static str, u64, Bound)],
+    ) -> QlReport {
         self.tally.writes_refused += self.shadow.refused;
         for anomaly in std::mem::take(&mut self.shadow.anomalies) {
             self.violations.push_named("ql-premise", anomaly);
         }
         let mut shortfalls = Vec::new();
         if self.violations.is_empty() {
-            for &(clause, what, reached, least) in least {
-                if reached < least {
-                    shortfalls.push(format!("VACUOUS {clause}: {what} {reached}, under {least}"));
-                }
+            for &(clause, what, reached, bound) in engagement {
+                let shortfall = match bound {
+                    Bound::Least(least) => (reached < least)
+                        .then(|| format!("VACUOUS {clause}: {what} {reached}, under {least}")),
+                    Bound::Ceiling(ceiling) => (reached > ceiling)
+                        .then(|| format!("VACUOUS {clause}: {what}: {reached}, over {ceiling}")),
+                };
+                shortfalls.extend(shortfall);
             }
         }
         let trace_hash = self.observer.fold_trace(self.trace_hash);
@@ -766,7 +871,14 @@ enum Verb {
     Create,
     Delete,
     Expire,
-    Flip,
+}
+
+/// The `n`-th value (from 0) that `reserved`, sorted, does not hold: a draw
+/// over the first `1000 - reserved.len()` values maps onto `[0, 1000)` less
+/// the reserved, each as likely.
+fn unreserved(reserved: &[i64], n: i64) -> i64 {
+    debug_assert!(reserved.is_sorted());
+    reserved.iter().fold(n, |p, &value| if p >= value { p + 1 } else { p })
 }
 
 fn ready_to_create(state: KeyState, now_ms: u64) -> bool {
@@ -837,9 +949,9 @@ pub fn run_cli(
         println!(
             "inf-sim: scenario {name} seed {seed:#x}: {} cells, {} pages, {} items (resolution \
              {} exact, {} two, {} more; {} contested), {} lines, {} fetched stubs, {} straddles, \
-             {} drained across pages, {} .SCAN drained, cursor writes {} DEL {} moved, rounds \
-             {} moved {} mid {} re-issued, crossings {} reaped, {} probes inside, {} pages \
-             across, {} writes refused, {} steps (phases {:?}), hash {:#018x}",
+             {} merges ({} late), {} drained across pages, {} .SCAN drained, cursor writes {} \
+             DEL {} moved, rounds {} moved {} mid {} re-issued, crossings {} reaped, {} probes \
+             inside, {} pages across, {} writes refused, {} steps (phases {:?}), hash {:#018x}",
             report.cells,
             t.pages,
             t.items,
@@ -850,6 +962,8 @@ pub fn run_cli(
             t.lines,
             t.fetched_stubs,
             t.straddles,
+            t.merges,
+            t.merges_late,
             t.multi_page_drained,
             t.scans_drained,
             t.cursor_deletes,
@@ -921,5 +1035,24 @@ impl crate::driver::Fold for QlFold {
         let over = self.short.iter().filter(|(_, seeds)| **seeds > 1);
         over.map(|(clause, seeds)| format!("{clause}: {seeds} seeds of {} short", self.seeds))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unreserved;
+
+    /// Every draw maps to one value of `[0, 1000)` that is not reserved, and
+    /// every such value is some draw's: the ends and each reserved value's
+    /// neighbours included.
+    #[test]
+    fn a_draw_over_the_unreserved_values_takes_each_once() {
+        let reserved: Vec<i64> = (1..=9).map(|i| i * 100).collect();
+        let taken: Vec<i64> = (0..1_000 - 9).map(|n| unreserved(&reserved, n)).collect();
+        let free: Vec<i64> = (0..1_000).filter(|p| !reserved.contains(p)).collect();
+        assert_eq!(taken, free);
+        assert_eq!((taken[99], taken[100]), (99, 101));
+        assert_eq!(taken.last(), Some(&999));
+        assert_eq!(unreserved(&[], 500), 500);
     }
 }

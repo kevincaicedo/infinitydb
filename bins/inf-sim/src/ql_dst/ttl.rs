@@ -18,7 +18,9 @@ use super::judge::{self, Open};
 use super::lines::Class;
 use super::shadow::Mark;
 use super::statement::{Access, Fields, Projection, Residual, Statement};
-use super::{Key, KeyClass, KeyState, Life, Page, QlReport, WAIT_STEPS_MAX, Writer, WriterKind};
+use super::{
+    Bound, Key, KeyClass, KeyState, Life, Page, QlReport, WAIT_STEPS_MAX, Writer, WriterKind,
+};
 use crate::net::Delivery;
 
 const NS: &str = "qt";
@@ -189,10 +191,15 @@ pub fn run(scenario: &QlTtlScenario) -> QlReport {
             "ql-expired",
             "waves whose crossing reaped",
             t.crossings_reaped,
-            u64::from(scenario.waves),
+            Bound::Least(u64::from(scenario.waves)),
         ),
-        ("ql-expired", "probes inside the deadline's millisecond", t.probes_inside, 1),
-        ("ql-expired", "pages across the deadline", t.pages_across, 4),
+        (
+            "ql-expired",
+            "probes inside the deadline's millisecond",
+            t.probes_inside,
+            Bound::Least(1),
+        ),
+        ("ql-expired", "pages across the deadline", t.pages_across, Bound::Least(4)),
     ];
     life.finish(&least)
 }
@@ -431,8 +438,10 @@ fn after(
     }
     let half = &wave.block[..wave.block.len() / 2];
     to_owners(life, rig, half, |life, pk, index| {
-        let fields = life.keys[index].fields;
-        life.version(pk, fields)
+        let mut fields = life.keys[index].fields;
+        let argv = life.version(pk, &mut fields);
+        life.keys[index].fields = fields;
+        argv
     });
     let mut again = vec![1; rig.readers.len()];
     run_until(life, rig, (wave, Stage::Again), (&mut again, others), ended)

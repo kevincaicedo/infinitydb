@@ -4,13 +4,15 @@
 //! rendered from this value, and the evaluator reads the same value.
 
 /// A document's fields, as the harness generated them: `{"p":<p>,"t":"<t>",
-/// "v":<stamp>,"x":"<pad>"}`. The pad's length alone is kept; its bytes are a
-/// function of the stamp.
+/// "v":<stamp>,"x":"<pad>"}`. The pad's length and seed are kept; its bytes
+/// are a function of the seed, the stamp of the whole write that set it, so a
+/// merge of `t` and `v`, which replaces those two members in place, keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fields {
     pub(crate) p: i64,
     pub(crate) t: u8,
     pub(crate) pad: u32,
+    pub(crate) seed: u64,
 }
 
 /// What a statement's access step reads.
@@ -131,13 +133,20 @@ impl Statement {
 /// The text of the document `stamp` names: generated again from its fields to
 /// compare with the bytes a page served.
 pub(crate) fn document(stamp: u64, fields: &Fields) -> Vec<u8> {
-    let pad_byte = b'a' + (stamp % 26) as u8;
+    let pad_byte = b'a' + (fields.seed % 26) as u8;
     let mut text =
         format!(r#"{{"p":{},"t":"{}","v":{stamp},"x":""#, fields.p, char::from(fields.t))
             .into_bytes();
     text.resize(text.len() + fields.pad as usize, pad_byte);
     text.extend_from_slice(br#""}"#);
     text
+}
+
+/// The patch of a merge that writes `fields`' `t` and the version `stamp`:
+/// both members present, neither null nor an array, so each is replaced in
+/// place and the document keeps its other members in their order.
+pub(crate) fn merge_patch(stamp: u64, fields: &Fields) -> Vec<u8> {
+    format!(r#"{{"t":"{}","v":{stamp}}}"#, char::from(fields.t)).into_bytes()
 }
 
 /// The stamp a document's text names: the digits after its `"v":`, read from
@@ -150,7 +159,7 @@ pub(crate) fn stamp_of(text: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Access, Fields, Projection, Residual, Statement, document, stamp_of};
+    use super::{Access, Fields, Projection, Residual, Statement, document, merge_patch, stamp_of};
 
     fn range(projection: Projection, residual: Residual, limit: Option<u32>) -> Statement {
         let access = Access::Named { lo: 10, hi: 20 };
@@ -181,7 +190,7 @@ mod tests {
 
     #[test]
     fn the_evaluator_holds_each_bound_as_its_form_states_it() {
-        let fields = |p, t| Fields { p, t, pad: 0 };
+        let fields = |p, t| Fields { p, t, pad: 0, seed: 0 };
         let named = range(Projection::Rows, Residual::Equals(b'a'), None);
         assert!(named.satisfies(b"k", &fields(10, b'a')));
         assert!(!named.satisfies(b"k", &fields(20, b'a')));
@@ -195,9 +204,22 @@ mod tests {
 
     #[test]
     fn a_document_names_its_stamp_in_its_first_bytes() {
-        let text = document(4_321, &Fields { p: -3, t: b'z', pad: 300 });
+        let text = document(4_321, &Fields { p: -3, t: b'z', pad: 300, seed: 4_321 });
         assert!(text.starts_with(br#"{"p":-3,"t":"z","v":4321,"x":""#));
         assert_eq!(stamp_of(&text[..64]), Some(4_321));
         assert_eq!(text.len(), 30 + 300 + 2);
+    }
+
+    /// A merge's version keeps the pad its seed drew: only `t` and `v` move,
+    /// in place, so the text differs from the base's in those bytes alone.
+    #[test]
+    fn a_merged_version_keeps_its_pad_by_its_seed() {
+        let base = Fields { p: 7, t: b'a', pad: 40, seed: 11 };
+        let merged = Fields { t: b'z', ..base };
+        let (before, after) = (document(11, &base), document(12, &merged));
+        assert!(after.starts_with(br#"{"p":7,"t":"z","v":12,"x":"lll"#));
+        assert_eq!(before[before.len() - 42..], after[after.len() - 42..]);
+        assert_eq!(merge_patch(12, &merged), br#"{"t":"z","v":12}"#);
+        assert_ne!(document(12, &Fields { seed: 12, ..merged }), after);
     }
 }

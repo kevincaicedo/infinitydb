@@ -2,13 +2,14 @@
 //! and P1, an item judged at some gap of its bracket.
 //!
 //! A cell's order is the scenario namespace's writes it applied, in the
-//! observer's order: a whole-document `JSON.SET` (its version stamp), a `DEL`
-//! (absent), a `PEXPIRE` or `PEXPIREAT` (a deadline). A gap `g` lies after the
-//! cell's `g`-th event and before the next; a read on a cell runs inside one
-//! gap. A key's segments are the gaps between two of its consecutive events,
-//! one state each. A page's bracket on a cell is the gaps from the request's
-//! send to its reply's read. The shadow keeps each version's stamp and
-//! fields, never its text: a text is generated again from its stamp.
+//! observer's order: a whole-document `JSON.SET` or a `JSON.MERGE` of `t` and
+//! `v` (a version stamp), a `DEL` (absent), a `PEXPIRE` or `PEXPIREAT` (a
+//! deadline). A gap `g` lies after the cell's `g`-th event and before the
+//! next; a read on a cell runs inside one gap. A key's segments are the gaps
+//! between two of its consecutive events, one state each. A page's bracket on
+//! a cell is the gaps from the request's send to its reply's read. The shadow
+//! keeps each version's stamp and fields, never its text: a text is generated
+//! again from its stamp and fields, the pad's seed among them.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +23,8 @@ use crate::durable::Applied;
 /// A write the harness sends, as the shadow takes it once applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Write {
-    /// A whole document, its version stamp.
+    /// A new version under its stamp: a whole document, or a merge of `t` and
+    /// `v` in the one patch form, its other fields kept.
     Version(u64),
     Delete,
     /// A deadline this many milliseconds past the apply's millisecond.
@@ -123,18 +125,17 @@ impl Shadow {
     }
 
     /// One applied command: an event when it is a pending write to a named
-    /// namespace and answered its success reply.
-    pub(crate) fn apply(&mut self, applied: &Applied) {
-        let Some(at) = self.pending.iter().position(|(argv, _)| *argv == applied.argv) else {
-            return;
-        };
+    /// namespace and answered its success reply. Returns the write it took
+    /// as an event.
+    pub(crate) fn apply(&mut self, applied: &Applied) -> Option<Write> {
+        let at = self.pending.iter().position(|(argv, _)| *argv == applied.argv)?;
         let (_, write) = self.pending.remove(at);
-        let ExecScope::Ns(ns) = applied.scope else { return };
+        let ExecScope::Ns(ns) = applied.scope else { return None };
         if applied.reply != write.success() {
             self.refused += 1;
-            return;
+            return None;
         }
-        let Some(pk) = applied.argv.get(1) else { return };
+        let pk = applied.argv.get(1)?;
         let now_ms = applied.now.0 / 1_000_000;
         let cell = usize::from(applied.cell.0);
         let last = self.current(ns, pk);
@@ -154,6 +155,7 @@ impl Shadow {
             self.anomalies.push(format!("{pk:?} applied on cell {cell}, before on {first}"));
         }
         history.segments.push(Segment { gap, ..segment });
+        Some(write)
     }
 
     /// The key's state now: absent before any event.
