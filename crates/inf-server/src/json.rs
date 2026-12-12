@@ -2411,7 +2411,8 @@ mod tests {
             let refused = cx.node.json_path_walks_refused_cell.get();
             answers.push(run(&argv, &mut store, &cx, now));
             let counted = cx.node.json_path_walks_refused_cell.get() - refused;
-            assert_eq!(counted, u64::from(id == 18), "{}: refusals at ns {id}", row.command);
+            let what = format!("{}: a refusal iff at V - 1, ns {id}", row.command);
+            assert_eq!(counted, u64::from(id == 18), "{what}");
             let after = store.json_freeze(b"d", now).unwrap().expect("the chain");
             assert!(after == before, "{}: the document changed at ns {id}", row.command);
             let intent = &cx.node.doc_log.borrow().intent;

@@ -784,9 +784,13 @@ fn limited_ns(rig: &Rig, id: u32, limit: u64, key: &[u8]) {
     ks.ns_create(spec, &census).expect("a namespace");
     let doc = JsonParser::new().parse(charges::ql_document(1).as_bytes()).expect("json");
     let doc = CanonicalDoc::validate(&doc).expect("canonical");
-    let mut store = ks.ns_store_mut(NsId(id)).expect("the store");
-    store.json_set(key, &doc, JsonSetOptions::default(), now).expect("set");
-    drop(store);
+    let set = ks.ns_store_mut(NsId(id)).expect("the store").json_set(
+        key,
+        &doc,
+        JsonSetOptions::default(),
+        now,
+    );
+    set.expect("set");
     let index = IndexId(id);
     let program = compile(charges::QL_INDEX_PATH.as_bytes()).expect("path").as_bytes().to_vec();
     let (name, key_type, state) = (b"by-price".to_vec(), IndexKeyType::F64, IndexState::Declared);
