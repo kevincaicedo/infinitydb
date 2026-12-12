@@ -650,6 +650,53 @@ fn ql_page_scan() {
     assert!(tripwire(&mut c, "scan_consent_uses") > 0, "this cell's pages are counted");
 }
 
+/// A `.SCAN` page's stub (ADR-0237 A2.3, D8.2's `Scan` row): on a node of
+/// two cells, a document past one leg's bytes on each cell is its leg's one
+/// item, fetched at `(b"", pk)` from its owner, so one of the two is a
+/// peer's, streamed, and the other the connection's own cell's, written
+/// whole, whichever cell the connection is on. Each is a page alone, that
+/// one pair, the bytes `JSON.GET` answers, and its cursor goes on: the drain
+/// reaches the null with every document once. RESP2 and RESP3.
+#[test]
+fn ql_page_scan_stub() {
+    const STUB_CELLS: usize = 2;
+    let server = start("scan-stub", STUB_CELLS);
+    let mut docs = Vec::new();
+    for cell in 0..STUB_CELLS {
+        let small = key_on(&format!("small{cell}"), cell, STUB_CELLS);
+        docs.push((small, format!("{{\"price\":{cell}}}")));
+        let pad = "x".repeat(100_000 + cell);
+        let big = format!("{{\"price\":{},\"pad\":\"{pad}\"}}", 10 + cell);
+        docs.push((key_on(&format!("big{cell}"), cell, STUB_CELLS), big));
+    }
+    let mut want = seed(&server, &docs);
+    want.sort();
+    let mut c = Conn::open(server.port).expect("connect");
+    for resp3 in [false, true] {
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let (mut seen, mut token, mut alone, mut pages) = (Vec::new(), None::<Vec<u8>>, 0, 0);
+        loop {
+            pages += 1;
+            let mut argv: Vec<&[u8]> = vec![b"INF.QL", b"SELECT * FROM docs.SCAN"];
+            argv.extend(token.as_deref());
+            let reply = c.call_bytes(&argv);
+            let next = cursor_of(&reply);
+            let body = page_pairs(&reply, &want);
+            assert_eq!(reply, page(next.as_deref(), resp3, &body), "resp3 {resp3}: its literal");
+            alone += usize::from(matches!(body.as_slice(), [pair] if pair.len() > 100_000));
+            seen.extend(body);
+            let Some(next) = next else { break };
+            token = Some(next);
+            assert!(pages <= want.len() + STUB_CELLS, "every page moves");
+        }
+        seen.sort();
+        assert_eq!(seen, want, "resp3 {resp3}: each document once");
+        assert_eq!(alone, STUB_CELLS, "resp3 {resp3}: each stub's document a page alone");
+    }
+}
+
 /// The pairs of `want` a page's body holds, in its order; red on any other.
 fn page_pairs(reply: &[u8], want: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let shown = String::from_utf8_lossy(reply).into_owned();
