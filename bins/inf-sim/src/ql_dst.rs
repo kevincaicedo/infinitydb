@@ -405,7 +405,29 @@ impl Life {
         self.next_stamp += 1;
         self.shadow.register(stamp, pk, fields);
         let document = statement::document(stamp, &fields);
-        vec![b"JSON.SET".to_vec(), pk.to_vec(), b"$".to_vec(), document]
+        let argv = vec![b"JSON.SET".to_vec(), pk.to_vec(), b"$".to_vec(), document];
+        self.shadow.expect(&argv, shadow::Write::Version(stamp));
+        argv
+    }
+
+    /// A `DEL` of `pk`, its write expected.
+    pub(crate) fn delete(&mut self, pk: &[u8]) -> Vec<Vec<u8>> {
+        let argv = vec![b"DEL".to_vec(), pk.to_vec()];
+        self.shadow.expect(&argv, shadow::Write::Delete);
+        argv
+    }
+
+    /// A `PEXPIRE` of `pk` by `ms`, or a `PEXPIREAT` at `ms` when `at`, its
+    /// write expected.
+    pub(crate) fn expire(&mut self, pk: &[u8], ms: u64, at: bool) -> Vec<Vec<u8>> {
+        let (verb, write) = if at {
+            (b"PEXPIREAT".to_vec(), shadow::Write::ExpireAt(ms))
+        } else {
+            (b"PEXPIRE".to_vec(), shadow::Write::ExpireIn(ms))
+        };
+        let argv = vec![verb, pk.to_vec(), ms.to_string().into_bytes()];
+        self.shadow.expect(&argv, write);
+        argv
     }
 
     pub(crate) fn draw(&mut self, below: u64) -> u64 {
@@ -501,18 +523,19 @@ impl Life {
         let now_ms = self.now_ms();
         let draw = self.draw(100);
         let (class, want, verb): Choice = match (kind, draw) {
-            (WriterKind::Flip, _) => (KeyClass::Large, |s, _| s == KeyState::Live, b"FLIP"),
-            (WriterKind::Storm, 85..) => (KeyClass::Ttl, |s, _| s == KeyState::Live, b"PEXPIRE"),
-            (WriterKind::Storm, 70..) => (KeyClass::Regular, |s, _| s == KeyState::Live, b"DEL"),
-            (WriterKind::Storm, 55..) => (KeyClass::Regular, ready_to_create, b"NEW"),
-            (WriterKind::Storm, _) => (KeyClass::Regular, |s, _| s == KeyState::Live, b"SET"),
+            (WriterKind::Flip, _) => (KeyClass::Large, |s, _| s == KeyState::Live, Verb::Flip),
+            (WriterKind::Storm, 85..) => (KeyClass::Ttl, |s, _| s == KeyState::Live, Verb::Expire),
+            (WriterKind::Storm, 70..) => {
+                (KeyClass::Regular, |s, _| s == KeyState::Live, Verb::Delete)
+            }
+            (WriterKind::Storm, 55..) => (KeyClass::Regular, ready_to_create, Verb::Create),
+            (WriterKind::Storm, _) => {
+                (KeyClass::Regular, |s, _| s == KeyState::Live, Verb::Overwrite)
+            }
         };
         // A create also re-creates a TTL key whose deadline has passed.
-        let classes: &[KeyClass] = if verb == b"NEW" && kind == WriterKind::Storm {
-            &[class, KeyClass::Ttl]
-        } else {
-            &[class]
-        };
+        let classes: &[KeyClass] =
+            if verb == Verb::Create { &[class, KeyClass::Ttl] } else { &[class] };
         let index = if kind == WriterKind::Flip {
             let ns = self.shadow_ns?;
             let owned = |index: &&usize| {
@@ -528,18 +551,18 @@ impl Life {
         };
         let pk = self.keys[index].pk.clone();
         let argv = match verb {
-            b"DEL" => vec![b"DEL".to_vec(), pk],
-            b"PEXPIRE" => {
+            Verb::Delete => self.delete(&pk),
+            Verb::Expire => {
                 let ms = 10 + self.draw(391);
-                vec![b"PEXPIRE".to_vec(), pk, ms.to_string().into_bytes()]
+                self.expire(&pk, ms, false)
             }
-            b"FLIP" => {
+            Verb::Flip => {
                 let mut fields = self.keys[index].fields;
                 fields.t = if fields.t == b'a' { b'z' } else { b'a' };
                 self.keys[index].fields = fields;
                 self.version(&pk, fields)
             }
-            _ => {
+            Verb::Create | Verb::Overwrite => {
                 let fields = self.small_fields();
                 self.keys[index].fields = fields;
                 self.version(&pk, fields)
@@ -719,7 +742,17 @@ impl Life {
 
 /// A writer's draw: the class of key it writes, which of their states it
 /// may write, and its verb.
-type Choice = (KeyClass, fn(KeyState, u64) -> bool, &'static [u8]);
+type Choice = (KeyClass, fn(KeyState, u64) -> bool, Verb);
+
+/// What a writer does to the key it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verb {
+    Overwrite,
+    Create,
+    Delete,
+    Expire,
+    Flip,
+}
 
 fn ready_to_create(state: KeyState, now_ms: u64) -> bool {
     match state {

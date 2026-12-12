@@ -19,6 +19,34 @@ use inf_store::NsId;
 use super::statement::{Fields, Statement, document, stamp_of};
 use crate::durable::Applied;
 
+/// A write the harness sends, as the shadow takes it once applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Write {
+    /// A whole document, its version stamp.
+    Version(u64),
+    Delete,
+    /// A deadline this many milliseconds past the apply's millisecond.
+    ExpireIn(u64),
+    /// A deadline at this millisecond.
+    ExpireAt(u64),
+}
+
+impl Write {
+    /// The reply that applied it: any other is no event.
+    fn success(self) -> &'static [u8] {
+        match self {
+            Write::Version(_) => b"+OK\r\n",
+            Write::Delete | Write::ExpireIn(_) | Write::ExpireAt(_) => b":1\r\n",
+        }
+    }
+}
+
+/// An argv as the feed holds it: each argument cut as [`Applied`]'s are.
+fn cut(argv: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let max = crate::durable::APPLIED_ARG_BYTES_MAX;
+    argv.iter().map(|arg| arg[..arg.len().min(max)].to_vec()).collect()
+}
+
 /// The gaps each cell has reached and the clock, read between scheduler
 /// steps: a bracket's one end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +91,8 @@ pub(crate) struct Shadow {
     keys: BTreeMap<NsId, BTreeMap<Vec<u8>, History>>,
     /// Every version the harness wrote, by its life-wide stamp.
     versions: BTreeMap<u64, (Vec<u8>, Fields)>,
+    /// Writes sent and not yet applied, each by its argv as the feed cuts it.
+    pending: Vec<(Vec<Vec<u8>>, Write)>,
     /// Writes whose reply was not their success reply: no event.
     pub(crate) refused: u64,
     /// Events whose key's earlier events named another cell, or whose stamp
@@ -85,37 +115,34 @@ impl Shadow {
         Mark { gaps: self.events.iter().map(|e| e.len() as u64).collect(), at }
     }
 
-    /// One applied command: an event when it is one of the scenario's writes
-    /// to a named namespace and answered its success reply.
+    /// A write the harness is about to send: an applied command whose argv,
+    /// as the feed cuts it, is a pending write's is that write. The harness
+    /// knows what it sent, so the oracle never reads a command's name.
+    pub(crate) fn expect(&mut self, argv: &[Vec<u8>], write: Write) {
+        self.pending.push((cut(argv), write));
+    }
+
+    /// One applied command: an event when it is a pending write to a named
+    /// namespace and answered its success reply.
     pub(crate) fn apply(&mut self, applied: &Applied) {
-        let ExecScope::Ns(ns) = applied.scope else { return };
-        let Some(verb) = applied.argv.first() else { return };
-        let verb = verb.to_ascii_uppercase();
-        let ok = match verb.as_slice() {
-            b"JSON.SET" => applied.reply == b"+OK\r\n",
-            b"DEL" | b"PEXPIRE" | b"PEXPIREAT" => applied.reply == b":1\r\n",
-            _ => return,
+        let Some(at) = self.pending.iter().position(|(argv, _)| *argv == applied.argv) else {
+            return;
         };
-        if !ok {
+        let (_, write) = self.pending.remove(at);
+        let ExecScope::Ns(ns) = applied.scope else { return };
+        if applied.reply != write.success() {
             self.refused += 1;
             return;
         }
         let Some(pk) = applied.argv.get(1) else { return };
-        let arg = applied.argv.get(if verb == b"JSON.SET" { 3 } else { 2 });
-        let number = || arg.and_then(|a| std::str::from_utf8(a).ok()?.parse::<u64>().ok());
         let now_ms = applied.now.0 / 1_000_000;
         let cell = usize::from(applied.cell.0);
         let last = self.current(ns, pk);
-        let segment = match verb.as_slice() {
-            b"JSON.SET" => {
-                let Some(stamp) = arg.and_then(|a| stamp_of(a)) else {
-                    return self.anomalies.push(format!("a JSON.SET of {pk:?} names no stamp"));
-                };
-                Segment { gap: 0, version: Some(stamp), deadline_ms: None }
-            }
-            b"DEL" => Segment { gap: 0, version: None, deadline_ms: None },
-            b"PEXPIRE" => Segment { deadline_ms: number().map(|d| now_ms + d), ..last },
-            _ => Segment { deadline_ms: number(), ..last },
+        let segment = match write {
+            Write::Version(stamp) => Segment { gap: 0, version: Some(stamp), deadline_ms: None },
+            Write::Delete => Segment { gap: 0, version: None, deadline_ms: None },
+            Write::ExpireIn(ms) => Segment { deadline_ms: Some(now_ms + ms), ..last },
+            Write::ExpireAt(ms) => Segment { deadline_ms: Some(ms), ..last },
         };
         self.events[cell].push(applied.now);
         let gap = self.events[cell].len() as u64;

@@ -472,7 +472,7 @@ fn cursor_write(life: &mut Life, cursor: &mut CursorWriter, reader: &mut Reader)
     reader.think = 1 + life.draw(3) as u32;
     let argv = if life.draw(2) == 0 {
         life.tally.cursor_deletes += 1;
-        vec![b"DEL".to_vec(), pk.clone()]
+        life.delete(&pk)
     } else {
         life.tally.cursor_moves += 1;
         let old = life.keys[index].fields;
