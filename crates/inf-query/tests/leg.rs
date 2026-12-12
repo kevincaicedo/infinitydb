@@ -710,7 +710,9 @@ fn shaped(v: i64, hit: bool, (numbers, texts, pads): (usize, usize, usize)) -> S
 
 /// A shape of `want` by `measure`, the array's members tried from the
 /// fewest: the VM's schedule decides each member's price, so the test finds
-/// a shape rather than assuming one.
+/// a shape rather than assuming one. Up to 4 texts, so a want at any scale
+/// is reached: a number's fuel is 5 under `FILTER` and a text's 2, and 4
+/// texts reach every remainder of 5.
 fn shape_of(
     vm: &inf_query::predicate::PredicateVm,
     hit: bool,
@@ -718,7 +720,7 @@ fn shape_of(
     measure: impl Fn(&inf_query::predicate::PredicateVm, &str) -> u64,
 ) -> (usize, usize, usize) {
     for numbers in 0..=usize::try_from(want).expect("a shape's size") {
-        for texts in 0..4 {
+        for texts in 0..5 {
             for pads in 0..4 {
                 let shape = (numbers, texts, pads);
                 if measure(vm, &shaped(0, hit, shape)) == want {

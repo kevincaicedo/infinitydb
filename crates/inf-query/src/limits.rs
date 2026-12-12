@@ -32,11 +32,11 @@ pub const QL_SCAN_QUOTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(2_048 - 1);
 /// 4 by the probe's rule: the greatest scale whose unit, at the worst
 /// probed record, costs at most a unit's 167 ns allowance under the loop's
 /// share (ADR-0241 D6). Each shape is read at a record of many steps and at
-/// its least record, whose fixed cost a whole unit carries once the scale
-/// rounds its few steps up (a `[*]` walk with a hop, about 24 ns a step,
-/// reads 4). Owner: an `INF.QL` leg.
+/// its least record, whose fixed cost its fewest units carry once the scale
+/// rounds its few steps up (an empty array under an `IN`, three steps, is
+/// past the allowance as one unit at 4 and reads 2). Owner: an `INF.QL` leg.
 /// Crossing: none; a term.
-pub const QL_RESIDUAL_STEPS_PER_WORK: NonZeroU64 = NonZeroU64::MIN.saturating_add(3);
+pub const QL_RESIDUAL_STEPS_PER_WORK: NonZeroU64 = NonZeroU64::MIN.saturating_add(1);
 const _: () = assert!(QL_RESIDUAL_STEPS_PER_WORK.get() <= 4, "the scale's band is 1 to 4");
 
 /// Fuel one residual evaluation may spend, any `judge`'s (ADR-0079 D6;

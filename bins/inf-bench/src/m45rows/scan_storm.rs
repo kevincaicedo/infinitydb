@@ -73,7 +73,7 @@ const CANARY_RATE: u64 = SWEEP_FROM;
 /// setup by its row of `MIRRORS`; these two are read through `CAP` and the
 /// meter's hop count, ⌊(2²² − their product) ÷ 2¹⁶⌋, both set by it.
 const QUOTA: u64 = 2_048;
-const SCALE: u64 = 4;
+const SCALE: u64 = 2;
 const CAP: u64 = (QUOTA - 2) * SCALE;
 /// The command meter's charges (ADR-0217 D6).
 const METER_B: u64 = 1 << 22;
@@ -85,7 +85,7 @@ const METER_KEYS: u64 = 1 << 16;
 /// `MIRRORS` holds a band, a record past half a leg's quota and within the
 /// cap at a leg's start, not that edge: a leg's units before its record also
 /// count the groups it loads.
-const PRICE_OBJECTS: u64 = 2_045;
+const PRICE_OBJECTS: u64 = 1_022;
 /// `fuel`'s `IN` members. Its records' numbers start past the greatest, so
 /// no record is a member and every one walks its whole array, comparing each
 /// number with every member.
