@@ -308,10 +308,43 @@ fi
 host=${INF_CANARY_HOST:-$(uname -s)}
 
 rows=(
+  # A catalog that sets no path entry limit is written as before the limit (ADR-0244 D5).
+  # Planted, the writer pivots every catalog to v5 and the pinned v2 to v4 bytes move.
+  "inf_canary_catalog_v5_always crate-test inf-store lib catalogs_without_a_path_limit_keep_their_pinned_bytes the writer's bytes for"
   # ADR-0090 D5: the segment-blind scanner takes a foreign segment's
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).
   "inf_canary_foreign_segment m2-recycle RESIDUE --sweep 64 --out target/canary-out"
+  # A namespace's path entry limit is 1 to 2²² wherever it is set (ADR-0244 D1). Planted, the
+  # one range check passes any non-zero u32, at the parse and at the catalog's decode.
+  "inf_canary_ns_limit_above_b crate-test inf-store lib a_v5_limit_out_of_range_is_refused_typed is refused at decode"
+  "inf_canary_ns_limit_above_b crate-test inf-server lib inf_ns_create_holds_a_path_entry_limit_in_range is refused at the parse"
+  # The catalog's decode builds a v5 limit through the one range check (ADR-0244 D5). Planted,
+  # it reads the field and keeps none, and the restarted node serves the namespace at 2²².
+  "inf_canary_ns_limit_decode_drops crate-test inf-server test:node_e2e a_limit_cut_after_its_swap_is_served_on_every_cell_after_restart the restarted node serves the limit it decoded"
+  "inf_canary_ns_limit_decode_drops crate-test infinityd test:json_path_budget a_namespace_limit_and_a_write_at_it_survive_a_restart the restarted node serves the limit it decoded"
+  # Every JSON.* command meters at its namespace's path entry limit (ADR-0244 D1). Planted,
+  # execute_json starts at the ceiling, and a command at V - 1 answers.
+  "inf_canary_ns_limit_ignored crate-test inf-server lib a_namespace_limit_bounds_every_json_command_at_its_own_charge a refusal iff at V - 1"
+  "inf_canary_ns_limit_ignored crate-test infinityd test:json_path_budget a_namespace_limit_bounds_each_json_command_at_its_charge_first_rows refused iff at V - 1"
+  # The CREATE leg carries the namespace's limit to every peer (ADR-0244 D3). Planted, it
+  # sends none, and the peers build the namespace at 2²².
+  "inf_canary_ns_limit_leg_dropped crate-test inf-server test:node_e2e the_create_leg_carries_the_limit_to_every_cell the leg carried the limit to the peers"
+  "inf_canary_ns_limit_leg_dropped crate-test infinityd test:json_path_budget the_create_leg_carries_the_limit_to_every_cell the leg carried the limit to the peers"
+  # Every INF.QL leg over a namespace meters at its path entry limit (ADR-0244 D1, OD-3).
+  # Planted, the five leg starts keep the ceiling, and each leg at V - 1 answers.
+  "inf_canary_ns_limit_ql_ignored crate-test inf-server lib every_ql_leg_meters_at_its_namespaces_limit no limit binds the leg"
+  "inf_canary_ns_limit_ql_ignored crate-test infinityd test:ql_page ql_page_namespace_limit at V - 1 answers the leg's spent line"
+  # INF.NS SET refuses the path entry limit in one scan before its arms (ADR-0244 D4).
+  # Planted, the scan is skipped and each arm answers its own line.
+  "inf_canary_ns_limit_settable crate-test inf-server lib inf_ns_set_refuses_the_path_entry_limit_on_every_mode the create-only line"
+  # Maintenance measures an insert half at the namespace's limit (ADR-0244 D1, ADR-0227
+  # D15). Planted, MaintLimits::of keeps the ceiling, and a rewrite past v is admitted.
+  "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_rewrite_past_the_namespace_limit_is_refused_and_its_del_admitted a rewrite past v is refused"
+  "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_build_over_a_document_past_the_namespace_limit_parks the build converged over a document past v"
+  # Replay reads no path entry limit (ADR-0217 D7, ADR-0244 D1). Planted, replay starts at
+  # the store's limit, and a delta whose walk passed it is refused at boot.
+  "inf_canary_replay_reads_limit crate-test inf-store test:doc_durability a_delta_replays_into_a_store_below_its_walk the delta replays into a store at v = 1"
   # F-L19-04: GET answers the stored value with one byte appended. The
   # shared-store replay cannot see it (both sides run the same code); the
   # shadow model (bins/inf-sim/src/harness/shadow.rs) must.
