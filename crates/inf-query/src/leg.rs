@@ -770,7 +770,7 @@ pub fn run_scan_leg<'a, S: ScanSink>(
     })
 }
 
-/// Whether a walk moved its leg's position (I4): with a [`ScanWork`] a leg
+/// Whether a walk moved its leg's position (ADR-0237 A2.2): with a [`ScanWork`] a leg
 /// loads its group and examines a record before it can stop, so it never
 /// stops where it started.
 fn stop_moved(from: Option<ScanPos<'_>>, stop: ScanStop<'_>) -> bool {
