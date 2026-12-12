@@ -734,8 +734,9 @@ fn ql_page_scan_consent() {
                 "resp3 {resp3}: `{refused}` is refused without consent: {:?}",
                 String::from_utf8_lossy(&reply)
             );
-            for consent in ["SCAN", "scan"] {
-                let statement = format!("SELECT * FROM docs.{consent} WHERE {filter}");
+            // The consent is the statement's target, not a command's name.
+            for consent in ["docs.SCAN", "docs.scan"] {
+                let statement = format!("SELECT * FROM {consent} WHERE {filter}");
                 let seen = scan_drain(&mut c, &statement, resp3, want);
                 assert_eq!(&seen, want, "resp3 {resp3}: `{statement}` admits its documents once");
             }
