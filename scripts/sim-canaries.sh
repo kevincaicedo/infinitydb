@@ -2992,8 +2992,9 @@ ordered_rows=(
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
   # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home
-  # slots alone, and a chain of other homes' slots is walked unbudgeted.
+  # slots alone, and a chain of other homes' slots, or of tombstones, is walked unbudgeted.
   "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
+  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_of_tombstones_stops_where_its_work_is_spent a chain of 410 tombstone groups walked within its work"
   "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"

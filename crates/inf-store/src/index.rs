@@ -797,7 +797,9 @@ impl<M: SlotMode> Index<M> {
         if stride > mask || slot >= GROUP as u64 {
             return None;
         }
-        // stride ≤ mask < 2^58, so stride × (stride + 1) fits a u128 exactly.
+        // stride ≤ mask < 2^58, so stride × (stride + 1) fits a u128 exactly;
+        // `as u64` keeps it mod 2^64, which keeps it mod mask + 1, a power of
+        // two no larger: the group the probe's wrapping step reaches.
         let step = (u128::from(stride) * (u128::from(stride) + 1) / 2) as u64;
         let group = (home & mask).wrapping_add(step) & mask;
         Some(ChainPos {
@@ -1321,22 +1323,33 @@ mod tests {
     /// `same_fragment` every entry passes `target`'s 22-bit filter; with
     /// it off none does, so only the traversal can bound the walk.
     fn chained_table(target: u64, full: usize, same_fragment: bool) -> Index {
+        chained_entries(target, full, same_fragment).0
+    }
+
+    /// [`chained_table`] and each `(hash, addr)` it inserted, in order.
+    fn chained_entries(
+        target: u64,
+        full: usize,
+        same_fragment: bool,
+    ) -> (Index, Vec<(u64, ArenaAddr)>) {
         let mut index: Index = Index::with_capacity(6_900, stamp());
         assert_eq!(index.group_count(), 512);
         let mask = index.group_mask();
         let fragment = if same_fragment { target } else { !target } & !(mask as u64);
         let mut group = (target as usize) & mask;
         let mut next_addr = 0u64;
+        let mut entries = Vec::new();
         for stride in 1..=full {
             for _ in 0..GROUP {
                 assert!(!index.needs_grow(), "the state is admitted by the load rule");
                 let addr = ArenaAddr::from_raw(next_addr).expect("small");
                 index.insert(fragment | group as u64, addr);
+                entries.push((fragment | group as u64, addr));
                 next_addr += 1;
             }
             group = (group + stride) & mask;
         }
-        index
+        (index, entries)
     }
 
     const CHAIN_TARGET: u64 = 0xA5A5_5A5A_DEAD_0000;
@@ -1441,6 +1454,53 @@ mod tests {
             let slot = (budget % per_group).saturating_sub(1);
             assert_eq!(stopped.slot() as u64, slot, "budget {budget}: its slot");
         }
+    }
+
+    /// The same chain as tombstones: 410 full groups emptied, each group
+    /// then holding tombstones and no `EMPTY`, so the chain still runs
+    /// through them. No slot is occupied, so no visitor can charge the walk
+    /// at all: each group's load is charged by the walk, and the walk stops
+    /// before the group its budget cannot load, at that group's first slot.
+    /// Planted (`scan_work_in_visitor`), nothing is charged and the whole
+    /// chain is walked.
+    #[test]
+    fn a_scan_chain_of_tombstones_stops_where_its_work_is_spent() {
+        let (mut index, entries) = chained_entries(CHAIN_TARGET, 410, false);
+        for (hash, addr) in entries {
+            index.remove(hash, addr);
+        }
+        assert_eq!(index.len(), 0, "every entry removed");
+        let hash_of = |_: ArenaAddr| -> u64 { panic!("a tombstone hands no address") };
+        for budget in [1u64, 2, 17, 100, 410] {
+            let mut work = budget;
+            let mut visits = 0u32;
+            let stopped = index.scan_home_group_charged(
+                CHAIN_TARGET as usize,
+                None,
+                &mut work,
+                hash_of,
+                |_, _| {
+                    visits += 1;
+                    true
+                },
+            );
+            assert_eq!(visits, 0, "no slot is occupied");
+            let stopped = stopped.expect("a chain of 410 tombstone groups walked within its work");
+            assert_eq!(work, 0, "budget {budget}: spent whole before it stopped");
+            assert_eq!(stopped.stride() as u64, budget, "budget {budget}: a group a unit");
+            assert_eq!(stopped.slot(), 0, "budget {budget}: before the group it cannot load");
+        }
+        // The group past the 410 holds an `EMPTY`: a budget that loads it
+        // reaches the chain's end.
+        let mut work = 411;
+        let end = index.scan_home_group_charged(
+            CHAIN_TARGET as usize,
+            None,
+            &mut work,
+            hash_of,
+            |_, _| true,
+        );
+        assert_eq!((end, work), (None, 0), "the chain ends at its first group with an EMPTY");
     }
 
     /// The home group of every entry of [`one_chain`].
