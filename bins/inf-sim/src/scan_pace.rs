@@ -5,7 +5,8 @@
 //! `docs` namespace's documents and [`PER_CELL`] connections, every slot of its `conn` class, so
 //! every unit its tasks are issued is held: the `conn` class's 32 a slot and the `ns-apply`
 //! pump's. The `idx-rebuild` class's one unit is free, as no rebuild runs. The origins, cells 0
-//! and 2, each run the seed's count of `.SCAN` statements; each statement's first page is cell
+//! and 2, each run the seed's count of `.SCAN` statements, 4 to 7, so a slot of each stays free
+//! and its units with it; each statement's first page is cell
 //! 0's empty table, its cursor cell 1's start. Every statement then sends its second page at
 //! once, within the seed's jitter, inside one token: one leg walks, the rest park.
 //!
@@ -454,7 +455,10 @@ impl Run {
 pub fn run_scan_pace_scenario(seed: u64) -> ScanPaceReport {
     let mut run = boot(seed);
     let docs = 8 + (run.rng.next_u64() % 57) as usize;
-    let statements = [4 + (run.rng.next_u64() % 5) as usize, 4 + (run.rng.next_u64() % 5) as usize];
+    // Under every slot of an origin: its own legs' cell keeps a free unit, so only the owner's
+    // window meets every unit held.
+    let mut draw = || 4 + (run.rng.next_u64() % (PER_CELL as u64 - 4)) as usize;
+    let statements = [draw(), draw()];
     run.reached.docs = docs;
     run.reached.statements = statements.iter().sum();
     let keys = owned_keys(docs);
