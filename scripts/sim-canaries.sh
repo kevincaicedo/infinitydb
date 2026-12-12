@@ -3000,7 +3000,7 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
-  # A walk's units past its quota push the next token (ADR-0241 D6, its A2.1), and a fire
+  # A walk's units past its quota push the next token (ADR-0241 A2.1), and a fire
   # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
   "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
   "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token a leg past its quota pushes the next token"

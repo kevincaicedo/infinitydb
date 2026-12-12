@@ -13,7 +13,7 @@
 //! through [`ScanPace::run`], with the [`PaceToken`] only the pace
 //! constructs: the walk takes a [`Paced`] that `run` alone builds, and
 //! `run` debits the units the walk returns, on its answer and on its error,
-//! in the one call (ADR-0241 D6 as its A2 states it): no walk runs past the
+//! in the one call (ADR-0241 A2.1): no walk runs past the
 //! pace, and none goes undebited. A leg past `QL_SCAN_QUOTA` moves the
 //! bucket's next token one interval later for each quota past the first,
 //! a part counting as one; under it, no refund. A leg is built for its park
@@ -23,7 +23,8 @@
 //! The tokens sit on the timer set's grid (ADR-0154): the next is one
 //! interval past the clock read rounded down to the set's resolution, so a
 //! parked leg's fire lands at the loop's first read at or after its token,
-//! never a resolution late, and parked legs start one interval apart.
+//! never a resolution late, and parked legs start at least one interval
+//! apart: a push moves the next token whole intervals.
 //!
 //! | Tokens | Parked | Event | Next |
 //! |---|---|---|---|
@@ -188,7 +189,7 @@ impl<L> ScanPace<L> {
     }
 
     /// Runs the walk `token` started and debits the units it returns, on its
-    /// answer and on its error alike (ADR-0241 D6, its A2.1): one call, so no
+    /// answer and on its error alike (ADR-0241 A2.1): one call, so no
     /// caller settles and none can skip it. The pace is borrowed for the
     /// debit alone, after the walk.
     pub(in crate::plane) fn run<R>(
@@ -460,14 +461,14 @@ mod tests {
         started
     }
 
-    /// Three legs arrive at once (ADR-0241 D6, its A2.1): the first walks
-    /// `QL_SCAN_QUOTA` units, no push; the second, started at its token,
-    /// walks 2 × quota + 1, so the next token moves two intervals later; the
-    /// fire at the old token finds none and re-arms for the next, and the
-    /// third starts at it, at 8 ms, not 4. An error debits as an answer
-    /// does. Control: the second walks the quota and the third starts at
-    /// 4 ms. Planted: `scan_pace_overrun_undebited`, the third starts at
-    /// 4 ms; `scan_pace_no_token_fire_no_rearm`, it never starts.
+    /// ADR-0241 Falsifier 8, the debit (A2.1): three legs arrive at once;
+    /// the first walks `QL_SCAN_QUOTA` units, no push; the second, started
+    /// at its token, walks 2 × quota + 1, so the next token moves two
+    /// intervals later; the fire at the old token finds none and re-arms for
+    /// the next, and the third starts at it, at 8 ms, not 4. An error debits
+    /// as an answer does. Control: the second walks the quota and the third
+    /// starts at 4 ms. Planted: `scan_pace_overrun_undebited`, the third
+    /// starts at 4 ms; `scan_pace_no_token_fire_no_rearm`, it never starts.
     #[test]
     fn a_leg_past_its_quota_pushes_the_next_token() {
         let quota = u64::from(QL_SCAN_QUOTA.get());

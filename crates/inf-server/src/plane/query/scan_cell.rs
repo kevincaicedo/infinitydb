@@ -225,9 +225,9 @@ impl ScanCell {
     }
 
     /// Runs a walk under the pace's `token` and debits the units it returns,
-    /// on its answer and its error alike, in one call (ADR-0241 D6, its
-    /// A2.1): each of the cell's three walk starts, a peer's at its arrival,
-    /// a fire's and this cell's own, goes through it.
+    /// on its answer and its error alike, in one call (ADR-0241 A2.1): each
+    /// of the cell's three walk starts, a peer's at its arrival, a fire's
+    /// and this cell's own, goes through it.
     pub(in crate::plane) fn walk<R>(
         &self,
         token: PaceToken,

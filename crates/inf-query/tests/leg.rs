@@ -665,8 +665,8 @@ impl inf_query::partiql::CatalogView for Docs {
     }
 }
 
-/// The residual of falsifier 5: an `IN` over every member of `a`, no match
-/// among the test's numbers but 1001.
+/// The residual of ADR-0245 Falsifier 1: an `IN` over every member of `a`,
+/// no match among the test's numbers but 1001.
 const FILTER: &str = "a[*] IN (1001, 1002, 1003, 1004)";
 
 fn residual(filter: &str) -> inf_query::predicate::PredicateVm {
@@ -855,7 +855,7 @@ fn records_bound(u: u64) -> u64 {
 
 const QUOTA: u32 = inf_query::limits::QL_SCAN_QUOTA.get();
 
-/// Falsifier 5's table: 4,096 documents `{"v":i,"a":[0..100]}`, no match.
+/// ADR-0245 Falsifier 1's table: 4,096 documents `{"v":i,"a":[0..100]}`, no match.
 fn wide_arrays() -> Vec<Doc> {
     (0..4_096i64)
         .map(|i| {
@@ -869,7 +869,7 @@ fn wide_arrays() -> Vec<Doc> {
         .collect()
 }
 
-/// Falsifier 5 on a `.SCAN` `COUNT(*)` leg (ADR-0245 D7.1, D7.6): over 4,096
+/// ADR-0245 Falsifier 1 on a `.SCAN` `COUNT(*)` leg (D7.1, D7.6): over 4,096
 /// arrays of 100 numbers under an `IN` of four members, no match, a leg
 /// consumes at most what its quota pays at `u` units a record, and spends at
 /// most its quota but for its last record's meter part; each record is read
@@ -912,8 +912,8 @@ fn a_leg_charges_its_residual_on_a_scan_leg() {
     assert!(u64::from(most) > 1_000, "the control: a leg with no residual reads {most} records");
 }
 
-/// Falsifier 5 on an index rows leg (`SELECT *`, the rows leg's charge,
-/// ADR-0245 D3): the same table and bound, each leg's consumed records read
+/// ADR-0245 Falsifier 1 on an index rows leg (`SELECT *`, the rows leg's
+/// charge, D3): the same table and bound, each leg's consumed records read
 /// off its frontier `F`, each record once. Control: no residual, a leg ends
 /// at its items. Planted (`ql_residual_uncharged`), a leg consumes its 2,048
 /// entries.
@@ -955,7 +955,7 @@ fn fuel_of(vm: &inf_query::predicate::PredicateVm, json: &str) -> u64 {
     steps(vm, json).0
 }
 
-/// Falsifier 6's mixed table: strings, which cost a leg their slot alone;
+/// ADR-0245 Falsifier 2's mixed table: strings, which cost a leg their slot alone;
 /// documents with no `a`, the least a residual costs; a cheap match; and
 /// documents of 300 and `QL_SCAN_QUOTA` − 2 units, matching or not:
 /// `(docs, strings)`.
@@ -984,7 +984,7 @@ fn mixed(vm: &inf_query::predicate::PredicateVm) -> (Vec<Doc>, Vec<Vec<u8>>) {
     (docs, strings)
 }
 
-/// Falsifier 6, its drain rows: `.SCAN` documents, `.SCAN` `COUNT(*)` and an
+/// ADR-0245 Falsifier 2, its drain rows: `.SCAN` documents, `.SCAN` `COUNT(*)` and an
 /// index rows drain each read every record once, the documents and counts
 /// the naive model's, and the summed `ScannedCount` the records; with no
 /// residual, every document. Engagement: a drain charged more units than its
@@ -1045,7 +1045,7 @@ fn live_instance(ks: &mut Keyspace) -> u64 {
     ks.with_scan(NS, T0, |view| view.live_instance().get()).expect("the store exists")
 }
 
-/// Falsifier 6, a leg at its start (ADR-0245 D7.3, D7.4): over documents of
+/// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4): over documents of
 /// `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent `work` 17 at a
 /// record's slot pays the record whole, so it moves and spends at most the
 /// quota. Planted (`ql_unpaid_at_start`), it is handed what its work has
@@ -1103,7 +1103,7 @@ fn cap_fuel_docs(vm: &inf_query::predicate::PredicateVm) -> Vec<Doc> {
     (0..6i64).map(|i| (format!("c:{i}").into_bytes(), i, shaped(i, true, shape))).collect()
 }
 
-/// Falsifier 6's boundary row (ADR-0245 D7.3): a leg sent a boundary is
+/// ADR-0245 D7.3's start flag at a boundary: a leg sent a boundary is
 /// never at its start, so with another home's slot before a record whose
 /// fuel is the cap, its hand-off is under the cap and it stops before the
 /// record; a boundary leg that consumes its first record walked no slot
@@ -1124,7 +1124,7 @@ fn a_boundary_leg_is_never_at_its_start(vm: &inf_query::predicate::PredicateVm) 
     assert!(stopped > 0, "VACUOUS: no boundary leg stopped before a record it could not pay");
 }
 
-/// Falsifier 6 (ADR-0245 D7.3, D7.4): a record a leg cannot pay is judged
+/// ADR-0245 Falsifier 2 (D7.3, D7.4): a record a leg cannot pay is judged
 /// whole by the next; every record is read once, on `.SCAN` and index legs;
 /// a leg at its start pays its record; a boundary leg is never at its
 /// start. Control: the same drains with no residual. Planted:
@@ -1143,7 +1143,7 @@ fn a_record_a_leg_cannot_pay_is_judged_by_the_next() {
     a_boundary_leg_is_never_at_its_start(&vm);
 }
 
-/// The `Err` row (ADR-0245 D7.1): an error carries no fuel used, so an unpaid
+/// ADR-0245 D7.1's error charge: an error carries no fuel used, so an unpaid
 /// record is charged the fuel it was handed and the meter's difference; a
 /// boundary leg sent the quota that stops before a record whose fuel is the
 /// cap, its `[*]` walk charging the meter, returns the quota and that

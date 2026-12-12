@@ -194,7 +194,7 @@ enum LegCharge<'w> {
 
 /// A judge that charges no counter, by its caller: a `$key` point and a
 /// stub's fetch judge one record; an index count leg is not charged, its
-/// bound entries alone (ADR-0245 D3's red row).
+/// bound entries alone (ADR-0245 D3).
 #[derive(Clone, Copy)]
 enum Uncharged {
     Point,
