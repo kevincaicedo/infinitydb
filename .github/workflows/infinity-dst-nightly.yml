@@ -125,11 +125,47 @@ jobs:
         env:
           INF_SWEEP_SHARDS: "4"
         run: |
+          # Every scenario runs whatever another's verdict: `if !` keeps a red
+          # storm sweep from skipping the DDL and TTL verdicts under `-e`, and
+          # the step's exit is the verdict of all three (pipefail reads the
+          # sweep's status through tee).
           base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
-          echo "ql sweep seed base: $base (run id ${{ github.run_id }})"
-          ./scripts/run-sweep.sh m45-ql-storm 200 "$base"
-          ./scripts/run-sweep.sh m45-ql-ddl 200 "$base"
-          ./scripts/run-sweep.sh m45-ql-ttl 200 "$base"
+          echo "ql sweep seed base: $base (run id ${{ github.run_id }})" | tee -a /tmp/ql-sweep.log
+          fail=0
+          for scenario in m45-ql-storm m45-ql-ddl m45-ql-ttl; do
+            if ! ./scripts/run-sweep.sh "$scenario" 200 "$base" 2>&1 | tee -a /tmp/ql-sweep.log; then
+              echo "$scenario sweep of 200 seeds from $base" >> /tmp/ql-failures.txt
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: upload the ql sweep log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ql-sweep-log
+          path: /tmp/ql-sweep.log
+          if-no-files-found: ignore
+
+      - name: file the failure issue (seed = complete repro)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          body="Nightly INF.QL sweep failed on commit ${{ github.sha }} (run ${{ github.run_id }}).
+
+          Failing sweeps:
+          \`\`\`
+          $(cat /tmp/ql-failures.txt 2>/dev/null || echo 'see job log — failure outside the sweeps')
+          \`\`\`
+
+          Each failing seed's VIOLATION line is in the job log and this run's \`ql-sweep-log\` artifact.
+          Repro: \`cargo run --release -p inf-sim --features dst --bin inf-sim -- --scenario <scenario> --seed <seed> --verify-determinism\`
+          Contract: the fix lands WITH the seed appended to \`bins/inf-sim/seeds/corpus.txt\`."
+          gh issue create \
+            --title "DST nightly ql sweep failure ($(date -u +%F), run ${{ github.run_id }})" \
+            --body "$body"
 
   fleet:
     runs-on: ubuntu-24.04
