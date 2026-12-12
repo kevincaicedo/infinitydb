@@ -218,8 +218,8 @@ these declared semantics.
   silently-false result. One document's fuel is capped at
   `QL_PREDICATE_FUEL`: (`QL_SCAN_QUOTA`, 2,048, − 2) ×
   `QL_RESIDUAL_STEPS_PER_WORK`, the filter's steps a page-budget work
-  unit (§8; 1 as built, a step a unit of fuel or a meter charge), so
-  2,046 as built (ADR-0245 D7.4); past it the statement answers `-ERR
+  unit (§8; 4 as built, a step a unit of fuel or a meter charge), so
+  8,184 as built (ADR-0245 D7.4); past it the statement answers `-ERR
   predicate fuel exhausted`. A leg whose own work ends before a document
   it cannot pay is no error: its page ends there and the next page's leg
   judges that document whole, so a `.SCAN` drain may answer a page with
@@ -295,8 +295,8 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   bounded by the server's page budget in **work units**, `QL_SCAN_QUOTA`
   (2,048) a leg, not entries matched: an entry or record examined, a
   group loaded, and a filter's steps among them, a unit for every
-  `QL_RESIDUAL_STEPS_PER_WORK` steps, one a step as built (ADR-0245
-  D7.1), so neither a selective filter nor a costly one can make one page
+  `QL_RESIDUAL_STEPS_PER_WORK` steps, 4 as built (ADR-0245 D7.1), so
+  neither a selective filter nor a costly one can make one page
   unbounded.
 - `LIMIT n` caps the **total** matched documents across pages (SQL
   semantics). The page budget is a server bound; `LIMIT` is a statement
