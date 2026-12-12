@@ -184,7 +184,7 @@ fn a_scan_drain_ends_when_its_limit_is_spent() {
 
 /// A leg of the coordinator's own cell that finds no token parks behind the
 /// cell's legs, and its fire walks it into a receiver of its statement,
-/// which reads it as a peer's reply (DRR M4.5-S11-scan §1.4): with the
+/// which reads it as a peer's reply (ADR-0241 D6): with the
 /// cell's token taken by a peer's leg at the statement's clock reading, the
 /// page is the control's, a page of the same statement with the token free,
 /// and the cell counts one paced wait.
@@ -206,7 +206,7 @@ fn an_own_leg_that_parks_is_its_fires_receiver() {
 }
 
 /// The coordinator's own leg that finds its cell's parked set full answers
-/// `TRYAGAIN scan capacity in use`, nothing walked (ADR-0241 D6; OD-S1).
+/// `TRYAGAIN scan capacity in use`, nothing walked (ADR-0241 D6).
 #[test]
 fn an_own_leg_at_a_full_parked_set_answers_tryagain() {
     let (rig, _) = rig_of(1, 2);

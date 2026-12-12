@@ -107,7 +107,7 @@ pub enum ColdGauge {
 /// The number of [`ColdGauge`] slots.
 pub const COLD_GAUGES: usize = ColdGauge::GateFull as usize + 1;
 
-/// A cell's `.SCAN` counters (DRR M4.5-S11-scan §4), cell scope: as a
+/// A cell's `.SCAN` counters (ADR-0241 D6), cell scope: as a
 /// coordinator, its pages and the cursors its decoder voided; as an owner,
 /// the legs it walked, their restarts by cause and its pace. MAINTAIN
 /// flushes them from the plane.

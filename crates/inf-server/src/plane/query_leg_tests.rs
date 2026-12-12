@@ -558,7 +558,7 @@ fn scan_staged(rig: &Rig, program: &[u8], token: u64) -> (usize, Option<Vec<u8>>
     (staged.len(), bytes)
 }
 
-/// A peer's scan legs meet its pace (ADR-0241 D6; DRR M4.5-S11-scan §1.4):
+/// A peer's scan legs meet its pace (ADR-0241 D6):
 /// at one clock reading the first walks, the next `QL_SCAN_PARKED_MAX` park
 /// with nothing staged, and the one past them answers `Busy` at once,
 /// nothing walked and nothing carried; the cell's gauges read the parked

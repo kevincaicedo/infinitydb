@@ -459,7 +459,7 @@ pub(in crate::plane) enum Walked {
     Refused,
 }
 
-/// A parked scan leg's walk at its pace's fire (DRR M4.5-S11-scan §1.4),
+/// A parked scan leg's walk at its pace's fire (ADR-0241 D6),
 /// written into a reply buffer of its own, one chunk at most: the frame's
 /// bytes, or the statement's error line with its outcome `Error`.
 pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(

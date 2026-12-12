@@ -1,5 +1,5 @@
-//! A cell's `.SCAN` legs under its pace (ADR-0241 D6; DRR M4.5-S11-scan
-//! §1.4): a peer's leg and this cell's own, each walked at once with a
+//! A cell's `.SCAN` legs under its pace (ADR-0241 D6): a peer's leg and
+//! this cell's own, each walked at once with a
 //! token, parked behind the legs already parked, or refused `Busy` at a
 //! full parked set. The pace decides; this module owes the cell's
 //! `scan-pace` timer the deadline the pace answers, which MAINTAIN arms,

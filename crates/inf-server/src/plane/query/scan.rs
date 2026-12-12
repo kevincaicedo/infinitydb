@@ -1,5 +1,5 @@
 //! A `.SCAN` statement's page on its coordinator (ADR-0237 A2, D8.7;
-//! ADR-0241 D4.1, A1; DRR M4.5-S11-scan §1.1): one leg a page, on the
+//! ADR-0241 D4.1, A1): one leg a page, on the
 //! cursor's cell or the first, cells in order, no merge. The leg ends at a
 //! position, and the page's cursor names it on its cell; at its table's
 //! end, and the cursor names the next cell's start, or the statement ends
@@ -16,7 +16,7 @@
 //!
 //! This cell's own leg meets its pace as a peer's does: with a token it is
 //! read in place, and parked it is its fire's receiver, read as a peer's
-//! reply (DRR M4.5-S11-scan §1.4).
+//! reply (ADR-0241 D6).
 
 use core::num::{NonZeroU16, NonZeroU32};
 
@@ -184,7 +184,7 @@ fn ungated(failure: QlFailure) -> QlFailure {
 }
 
 /// One scan leg on `cell`, its reply's bytes at the coordinator: a peer's,
-/// sent and awaited, or this cell's at its pace (DRR M4.5-S11-scan §1.4),
+/// sent and awaited, or this cell's at its pace (ADR-0241 D6),
 /// read in place when it walks at once, else its fire's receiver, read as
 /// a peer's reply. A full parked set here is the statement's `Busy`.
 async fn scan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(

@@ -458,11 +458,12 @@ pub const QL_SCAN_BURST: NonZeroU32 = NonZeroU32::MIN;
 #[cfg(feature = "query")]
 pub const QL_SCAN_PARKED_MAX: usize = 64;
 
-/// The waits of this cell's own parked `.SCAN` legs (DRR M4.5-S11-scan
-/// §1.4): a coordinator's leg that parks on its own cell waits on a keyed
-/// route its pace's fire completes with the leg's reply, at most one a
-/// parked leg. Owner: the cell's scan pace. Crossing: none; a leg parked
-/// takes one, so the parked set's cap is the gate's (`Full` derived never).
+/// The waits of this cell's own parked `.SCAN` legs (ADR-0241 D6): a
+/// coordinator's leg that parks on its own cell waits on a keyed route its
+/// pace's fire completes with the leg's reply, held until its task reads
+/// it. Owner: the cell's scan pace. Crossing: refuse; with every route
+/// held, by parked legs and walked ones not yet read, an own leg answers
+/// `Busy`, counted with the parked set's refusals.
 #[cfg(feature = "query")]
 pub const QL_SCAN_HERE_WAITS: Cap =
     Cap::entries::<{ QL_SCAN_PARKED_MAX as u32 }>("scan-here-waits", CapFill::Serving);

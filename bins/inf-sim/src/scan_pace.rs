@@ -1,5 +1,5 @@
-//! `m45-scan-pace`: a parked `.SCAN` leg waits on its cell's clock alone (ADR-0241 D6; DRR
-//! M4.5-S11-scan I7, §6's DST row).
+//! `m45-scan-pace`: a parked `.SCAN` leg waits on its cell's clock alone (ADR-0241 D6), holding
+//! no gate unit while it waits.
 //!
 //! One node of [`CELLS`] cells, `maxclients` [`PER_CELL`] a cell. The owner, cell 1, holds the
 //! `docs` namespace's documents and [`PER_CELL`] connections, every slot of its `conn` class, so
