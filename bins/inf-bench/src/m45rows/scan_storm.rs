@@ -1072,6 +1072,8 @@ pub(super) fn scan_storm_row(
     m: &mut crate::gaterun::Measurements,
 ) -> Result<(), String> {
     m.row_open("scan-storm");
+    // Without one the report is refused before it is written, its reds too.
+    m.row_write_amp("n/a (no log: every namespace in memory)");
     let mut worst_us = 0u64;
     for session in 0..SESSIONS {
         let (guard, mut scraper) = node_up(infinityd, data_root, &format!("s{session}"))?;
