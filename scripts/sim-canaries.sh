@@ -3004,6 +3004,9 @@ ordered_rows=(
   # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
   "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
   "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token a leg past its quota pushes the next token"
+  # The same debit reached from a real walk's units, on one cell: planted, a leg that erred
+  # past its quota pushes nothing.
+  "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_scan_legs_units_past_its_quota_push_its_cells_token a leg that erred past its quota pushes the next token"
   # A parked leg waits on its cell's clock alone (ADR-0241 D6). Planted, a leg takes a
   # gate unit as it arrives: with every unit of the cell held, the first finds none and never
   # starts.
