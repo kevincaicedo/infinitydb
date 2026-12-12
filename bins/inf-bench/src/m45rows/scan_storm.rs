@@ -518,8 +518,8 @@ fn fill_table(port: u16, leg: Leg, sizes: Sizes) -> Result<(), String> {
 }
 
 /// A value this generator mirrors from the engine, and the wire check that
-/// holds it on the node at setup. `node_up` runs every row, so a mirror
-/// without its check is a missing row.
+/// holds it on the node at setup. `hold_mirrors` runs every row, so a
+/// mirror without its check is a missing row.
 type Mirror = (&'static str, fn(u16) -> Result<(), String>);
 
 const MIRRORS: [Mirror; 2] = [("CAP", cap_matches), ("PRICE_OBJECTS", price_matches)];
@@ -612,16 +612,24 @@ fn price_matches(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// A fresh node of `CELLS` cells under `root`, every mirror held, its
-/// foreground namespace filled, with its cells' scrape connections.
+/// Every mirror held on a plain node: each session's, and a canary row's
+/// base. A candidate is the base's tree with one plant, which may move what
+/// a check observes (a residual uncharged pays many records a leg), so its
+/// mirrors are the base's.
+fn hold_mirrors(port: u16) -> Result<(), String> {
+    for (name, holds) in MIRRORS {
+        holds(port).map_err(|why| format!("the mirror {name} does not hold: {why}"))?;
+    }
+    Ok(())
+}
+
+/// A fresh node of `CELLS` cells under `root`, its foreground namespace
+/// filled, with its cells' scrape connections.
 fn node_up(bin: &str, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper), String> {
     let dir = format!("{root}/scan-storm-{}-{tag}", std::process::id());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
     let guard = spawn_infinityd(bin, CELLS, &["--data-dir", &dir])?;
     let port = guard.port;
-    for (name, holds) in MIRRORS {
-        holds(port).map_err(|why| format!("the mirror {name} does not hold: {why}"))?;
-    }
     create_ns(port, "fg")?;
     let fill =
         LoadSpec { fill: Some(FOREGROUND_KEYS), conns: 8, ..foreground_spec(port, 0, WINDOW) };
@@ -928,14 +936,29 @@ fn canary(args: &[String]) -> Result<(Vec<String>, u8), String> {
         return Err(format!("--drains is 1 to {DRAINS_MAX}"));
     }
     let root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let base = arm(flags.require("base")?, &root, "base", leg, drains)?;
-    let candidate = arm(flags.require("candidate")?, &root, "candidate", leg, drains)?;
+    let base = arm(flags.require("base")?, &root, Side::Base, leg, drains)?;
+    let candidate = arm(flags.require("candidate")?, &root, Side::Candidate, leg, drains)?;
     Ok(canary_verdict(leg, &base, &candidate))
 }
 
-/// One node, one leg at its canary size, at the canary rate.
-fn arm(bin: &str, root: &str, tag: &str, leg: Leg, drains: usize) -> Result<LegRead, String> {
+/// A canary row's node: the plain build or the planted one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Base,
+    Candidate,
+}
+
+/// One node, one leg at its canary size, at the canary rate; the base's
+/// mirrors held.
+fn arm(bin: &str, root: &str, side: Side, leg: Leg, drains: usize) -> Result<LegRead, String> {
+    let tag = match side {
+        Side::Base => "base",
+        Side::Candidate => "candidate",
+    };
     let (guard, mut scraper) = node_up(bin, root, tag)?;
+    if side == Side::Base {
+        hold_mirrors(guard.port)?;
+    }
     fill_table(guard.port, leg, CANARY)?;
     run_leg(guard.port, &mut scraper, leg, (CANARY_RATE, drains, CANARY))
 }
@@ -1032,6 +1055,7 @@ pub(super) fn scan_storm_row(
     for session in 0..SESSIONS {
         let (guard, mut scraper) = node_up(infinityd, data_root, &format!("s{session}"))?;
         let port = guard.port;
+        hold_mirrors(port)?;
         for leg in SESSION_LEGS {
             fill_table(port, leg, FULL)?;
         }
