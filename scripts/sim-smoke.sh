@@ -174,6 +174,9 @@ rows=(
   # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
   "m45-reply-retained --verify-determinism"
   "m45-scan-pace --verify-determinism"
+  # INF.QL paged across four cells under writes: each item judged at a gap of
+  # its page's bracket on its owner, a quiesced control before and after.
+  "m45-ql-storm --verify-determinism"
   "m45-sidecar"
   # The pressure storm on a ring past the seal marks' reach at one page: their
   # stride is two pages, so a seal step may overrun its slice by one stride.

@@ -107,6 +107,28 @@ jobs:
           INF_CANARY_BUILDS: "1"
         run: ./scripts/sim-canaries.sh
 
+  ql-sweep:
+    runs-on: ubuntu-24.04
+    # INF.QL's DST, 200 seeds of each scenario, every seed twice (a sweep runs
+    # its determinism twin) on four shards at once: about 1 s a life on one
+    # core of the dev box, so minutes on the runner. Four shards fit the
+    # 2-vCPU runner's 7 GB; eight would not be needed.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: build (release)
+        run: cargo build --release -p inf-sim --features dst --bin inf-sim
+      - name: ql sweep (200 seeds a scenario, as `just ql-sweep` runs them)
+        env:
+          INF_SWEEP_SHARDS: "4"
+        run: |
+          base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
+          echo "ql sweep seed base: $base (run id ${{ github.run_id }})"
+          ./scripts/run-sweep.sh m45-ql-storm 200 "$base"
+
   fleet:
     runs-on: ubuntu-24.04
     # The five sweeps run every seed twice (a sweep always runs its

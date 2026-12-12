@@ -82,6 +82,7 @@ pub mod nsdrop;
 pub mod nslifetimes;
 pub mod pressure;
 pub mod push_order;
+pub mod ql_dst;
 pub mod recovery;
 pub mod reply_retained;
 pub mod request_bytes;
@@ -115,6 +116,7 @@ pub use nsdrop::{DropCut, NsDropWindowReport, run_ns_drop_window_scenario};
 pub use nslifetimes::{LifetimesLeg, NsLifetimesReport, run_ns_lifetimes_scenario};
 pub use pressure::{PressureLeg, PressureReport, PressureScenario, run_pressure_scenario};
 pub use push_order::{PushOrderReport, run_push_order_scenario};
+pub use ql_dst::{QlReport, StormScenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
@@ -180,6 +182,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m45-request-bytes"),
     ScenarioRow::single("m45-reply-retained"),
     ScenarioRow::single("m45-scan-pace"),
+    ScenarioRow::sweeps("m45-ql-storm"),
     ScenarioRow::single("m1-pub-cross").with_default_leg(LegValue::PubTarget(PubTarget::Next)),
 ];
 

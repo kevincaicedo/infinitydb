@@ -1977,6 +1977,8 @@ ordered_rows=(
   # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
   # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
   "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
+  # INF.QL paged under writes: an item whose version fails the residual is red at P1.
+  "inf_canary_leg_residual_unjudged m45-ql-storm ql-serve:"
   # A leg passes an expired record under its entry as absent: TTL truth beats index staleness.
   # Planted, the expired record is served.
   "inf_canary_leg_serves_expired crate-test inf-query test:leg an_expired_record_is_passed_not_served the next millisecond it is absent"
@@ -2065,6 +2067,8 @@ ordered_rows=(
   # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
   # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
   "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
+  # The same plant across four cells under writes: an untouched document emitted twice.
+  "inf_canary_merge_past_safe_bound m45-ql-storm ql-untouched:"
   # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
   # error, never `Done`. Planted, the stuck arms close the page `Done`.
   "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model a_step_before_the_stubs_answer_is_stuck assertion"
@@ -2484,6 +2488,8 @@ ordered_rows=(
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
+  # The storm with every statement abandoned after its first page: its engagement.
+  "inf_canary_ql_dst_vacuous m45-ql-storm ql-pages"
   # A stub's fetch serves its own member, found by its full key (ADR-0237 D8.2). Planted, the
   # entry's first member is served, so an alias holding the entry stands for a gone pk.
   "inf_canary_ql_fetch_any_member crate-test inf-server lib a_peer_stub_fetch_reads_its_own_member_at_the_reads_clock gone while an alias holds its entry"
@@ -2509,6 +2515,8 @@ ordered_rows=(
   # D8.3). Planted, the stub's fetch skips it, and a version rewritten to fail it is served.
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib a_peer_stub_fetch_reads_its_member_and_judges_it_at_the_read rewritten to fail"
   "inf_canary_ql_fetch_unjudged crate-test inf-server lib an_own_cell_stub_fetch_judges_its_member_at_the_read_and_holds_it own cell, rewritten to fail the residual"
+  # The fetch race: a large document rewritten between its leg and its fetch.
+  "inf_canary_ql_fetch_unjudged m45-ql-storm ql-serve:"
   # A first round whose send meets `NoUnit` with a leg in flight settles the
   # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
   "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
@@ -2525,6 +2533,8 @@ ordered_rows=(
   # (ADR-0190 D1): planted, it is pasted into a fresh reply whose outcome reads Success.
   "inf_canary_ql_kept_reply_pasted crate-test inf-server lib every_failure_answers_its_line_with_outcome_error answered as an error"
   "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
+  # A resumed leg refused stale under a live binding: a line where none is allowed.
+  "inf_canary_ql_live_binding_refused m45-ql-storm ql-line:"
   # A statement's last page carries the null cursor, never SCAN's "0".
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"

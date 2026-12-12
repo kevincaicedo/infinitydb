@@ -201,6 +201,12 @@ durable-sweep seeds="10000" base="0xD5EE0000":
     ./scripts/run-sweep.sh m2-durable {{seeds}} {{base}}
     ./scripts/run-sweep.sh m45-ddl-cut {{seeds}} {{base}}
 
+# INF.QL's DST swept: each seed's life draws 2, 4 or 8 cells, and a shard is
+# red when more than one of its seeds falls short of one engagement clause.
+# Usage: just ql-sweep [seeds] [base]
+ql-sweep seeds="1000" base="0x51150000":
+    ./scripts/run-sweep.sh m45-ql-storm {{seeds}} {{base}}
+
 # M4.5-S36 device-budget sweep (ADR-0088 D8): the m2 durable shape under
 # a tight budget model over a bandwidth-modeled disk — the accounting
 # identity, the rate bound, engagement, progress, the foreground bound,
