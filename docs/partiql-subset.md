@@ -307,6 +307,9 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   ended inside a home group, the statement answers `ERR stale query,
   re-issue the statement`: the cursor is void and the statement is
   re-issued from its start; a `COUNT(*)` summed under it is discarded.
+- A `.SCAN` page whose owning cell already holds its most waiting scan
+  legs answers `-TRYAGAIN scan capacity in use`: nothing was read, the
+  cursor is unchanged, and the same page may be retried with it.
 - Pages observe per-cell read-committed state; cross-page snapshot
   semantics are documented with the execution surface (S11).
 

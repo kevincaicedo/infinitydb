@@ -788,7 +788,7 @@ pub enum Op<'a> {
     //           Scan { program, at: Option<ScanPosition>, work: NonZeroU32,
     //           items: Option<NonZeroU32> }  // tag 4: a cell's record table walked
     //           from at; read by decode_scan_reply(bytes, work, items), or for a
-    //           count leg decode_scan_count_reply(bytes, work) (A2.3's two doors)
+    //           count leg decode_scan_count_reply(bytes, work) (ADR-0237 A2.3's two doors)
 }
 pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
     ValidateCreate { id: u32, generation: u64, ns: u32, key_type: u8,
