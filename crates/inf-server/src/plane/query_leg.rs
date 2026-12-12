@@ -48,6 +48,7 @@ use inf_store::{
 };
 
 use super::scan_cell::{PeerArrival, Restarted};
+use super::scan_pace::PaceToken;
 use inf_wire::{Domain, Refusal};
 
 use super::stream_producer::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
@@ -160,7 +161,9 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
                 Some(leg) => {
                     let now = shared.now.get();
                     match shared.scan.arrive_peer(shared, (from, token), (program, ask), now) {
-                        PeerArrival::Walk => Some(scan_answer(shared, leg, &mut frame)),
+                        PeerArrival::Walk(paced) => {
+                            Some(scan_answer(shared, leg, paced, &mut frame))
+                        }
                         PeerArrival::Parked => return,
                         PeerArrival::Busy => Some(scan_busy(&mut frame.bytes, ask.items)),
                     }
@@ -195,8 +198,9 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
 /// answer a peer's `QueryOp` gets, its reply's bytes read in place from the
 /// frame by `read`, or the statement's error line. The frame is borrowed
 /// for the call alone, so `read` decodes what it keeps before the leg
-/// returns. `None`: a leg the peer refuses as a protocol error, and a
-/// fetch, which its coordinator reads through [`fetch_here`].
+/// returns. `None`: a leg the peer refuses as a protocol error, a fetch,
+/// which its coordinator reads through [`fetch_here`], and a scan leg,
+/// which walks behind its pace's token through [`run_scan_here`].
 pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
     shared: &Shared<O, F>,
     leg: QueryLeg<'_>,
@@ -228,10 +232,28 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             count_answer(shared, program, resume, bound, frame)
         }
         QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame, from?),
-        QueryLeg::Scan { program, at, work, items } => {
-            let leg = scan_checked(program, &ScanAsk { at, work, items })?;
-            Some(scan_answer(shared, leg, frame))
-        }
+        // A scan leg walks only behind its cell's pace (ADR-0241 D6): its
+        // walk takes the pace's token, which no arm here holds.
+        QueryLeg::Scan { .. } => None,
+    }
+}
+
+/// Runs this cell's own scan leg in place behind its pace's token
+/// (ADR-0241 D6), its reply's bytes read from the frame by `read`, as
+/// [`run_here`] reads a range leg's. `None`: a leg off its rows.
+pub(super) fn run_scan_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
+    shared: &Shared<O, F>,
+    (program, ask): (&[u8], ScanAsk),
+    paced: PaceToken,
+    read: impl FnOnce(Result<&[u8], &'static str>) -> T,
+) -> Option<T> {
+    let leg = scan_checked(program, &ask)?;
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    match scan_answer(shared, leg, paced, &mut frame) {
+        Answer::Error(line) => Some(read(Err(line))),
+        Answer::Frame(at) => Some(read(Ok(&frame.bytes[at..]))),
+        // A scan leg opens no stream (ADR-0237 A2.3).
+        Answer::Stream(..) => None,
     }
 }
 
@@ -366,10 +388,11 @@ fn scan_checked(program: &[u8], ask: &ScanAsk) -> Option<ScanLeg> {
 }
 
 /// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
-/// cell's table of the program's namespace.
+/// cell's table of the program's namespace, behind its pace's token.
 fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     leg: ScanLeg,
+    _paced: PaceToken,
     frame: &mut LegFrame,
 ) -> Answer {
     let ScanLeg { access, at, work, items } = leg;
@@ -462,8 +485,8 @@ pub(in crate::plane) enum Walked {
     Refused,
 }
 
-/// A parked scan leg's walk at its pace's fire (ADR-0241 D6),
-/// written into a reply buffer of its own, one chunk at most:
+/// A parked scan leg's walk at its pace's fire (ADR-0241 D6), behind the
+/// fire's token, written into a reply buffer of its own, one chunk at most:
 /// the frame's bytes, or the statement's error line with its outcome
 /// `Error`. A parked leg holds its program's bytes alone, so it is decoded
 /// again here.
@@ -471,12 +494,13 @@ pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + C
     shared: &Shared<O, F>,
     program: &[u8],
     ask: ScanAsk,
+    paced: PaceToken,
 ) -> Walked {
     let Some(leg) = scan_checked(program, &ask) else {
         return Walked::Refused;
     };
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let answer = scan_answer(shared, leg, &mut frame);
+    let answer = scan_answer(shared, leg, paced, &mut frame);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
     match answer {

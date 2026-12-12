@@ -28,8 +28,9 @@ use inf_query::merge::{ItemHandle, ReplyHandle};
 use inf_store::limits::INDEX_GROUP_SLOTS;
 
 use super::held::{HeldReply, ScanHeld};
-use super::query_leg::{ScanAsk, run_here};
+use super::query_leg::{ScanAsk, run_scan_here};
 use super::scan_cell::{HereArrival, Restarted};
+use super::scan_pace::PaceToken;
 use super::*;
 
 /// The statement's text, its compiled access and its program's bytes.
@@ -195,15 +196,15 @@ async fn scan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     program: &[u8],
     ask: ScanAsk,
 ) -> Result<Vec<u8>, QlFailure> {
-    let leg = QueryLeg::Scan { program, at: ask.at, work: ask.work, items: ask.items };
     let outcome = if cell == shared.cell {
         let now = shared.now.get();
         match shared.scan.arrive_here(shared, (program, ask), now) {
-            HereArrival::Walk => return here_walk(shared, leg),
+            HereArrival::Walk(paced) => return here_walk(shared, (program, ask), paced),
             HereArrival::Parked(wait) => wait.await,
             HereArrival::Busy => return Err(QlFailure::ScanBusy),
         }
     } else {
+        let leg = QueryLeg::Scan { program, at: ask.at, work: ask.work, items: ask.items };
         match send_query_leg(shared, units, cell, leg).await {
             Ok(waiter) => waiter.await,
             Err(refused) => return Err(QlFailure::Send(refused.into_reply(shared, proto))),
@@ -221,11 +222,13 @@ async fn scan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// This cell's leg walked at once, read in place: its reply copied once
-/// out of the leg frame, which the next leg reuses, as its receiver.
+/// This cell's leg walked at once under its pace's token, read in place:
+/// its reply copied once out of the leg frame, which the next leg reuses,
+/// as its receiver.
 fn here_walk<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    leg: QueryLeg<'_>,
+    leg: (&[u8], ScanAsk),
+    paced: PaceToken,
 ) -> Result<Vec<u8>, QlFailure> {
     let read = |answer: Result<&[u8], &'static str>| match answer {
         Ok(bytes) => {
@@ -235,7 +238,7 @@ fn here_walk<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
     };
-    run_here(shared, leg, read).unwrap_or(Err(QlFailure::LegInternal))
+    run_scan_here(shared, leg, paced, read).unwrap_or(Err(QlFailure::LegInternal))
 }
 
 /// A token's place as the wire sends it: a cell's start is no position.

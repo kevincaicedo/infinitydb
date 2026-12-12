@@ -9,9 +9,16 @@
 //! A parked leg waits on the injected clock alone: it is parked before it
 //! takes any borrow, lease or gate unit, and holds only its own bytes, on
 //! the cell's `scan_parked_bytes`. The pace decides; its caller arms the
-//! timer for the deadline the pace answers and walks the leg it hands out.
-//! A leg is built for its park alone: one that walks at once, or is refused,
-//! is read where it arrived and copies nothing.
+//! timer for the deadline the pace answers and walks the leg it hands out,
+//! with the [`PaceToken`] only the pace constructs, which a scan leg's walk
+//! takes: no walk runs past the pace. A leg is built for its park alone:
+//! one that walks at once, or is refused, is read where it arrived and
+//! copies nothing.
+//!
+//! The tokens sit on the timer set's grid (ADR-0154): the next is one
+//! interval past the clock read rounded down to the set's resolution, so a
+//! parked leg's fire lands at the loop's first read at or after its token,
+//! never a resolution late, and parked legs start one interval apart.
 //!
 //! | Tokens | Parked | Event | Next |
 //! |---|---|---|---|
@@ -24,8 +31,16 @@
 //! | any | none | the timer fires | nothing; the timer stays disarmed |
 
 use inf_foundation::time::Nanos;
+use inf_runtime::TIMER_RESOLUTION;
 
 use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
+
+// A token interval is whole ticks of the timer set, so a token on its grid
+// is a deadline the set keeps exactly.
+const _: () = assert!(
+    QL_SCAN_TOKEN_INTERVAL.0.is_multiple_of(TIMER_RESOLUTION.0),
+    "the token interval is whole timer ticks"
+);
 
 /// A cell's scan pace over parked legs of type `L`.
 pub(in crate::plane) struct ScanPace<L> {
@@ -47,22 +62,30 @@ pub(in crate::plane) struct PaceCounters {
     pub(in crate::plane) parked_refusals: u64,
 }
 
+/// The pace's receipt for one scan leg's walk (ADR-0241 D6): constructed
+/// here alone, by an arrival that took a token or a fire that started the
+/// oldest parked leg, and taken by the walk, so a walk without one does not
+/// compile. Neither `Clone` nor `Copy`: one walk a token.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::plane) struct PaceToken(());
+
 /// What an arrival meets.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::plane) enum Arrived {
     /// It walks now, a token taken.
-    Walk,
+    Walk(PaceToken),
     /// Parked; `arm` is the timer's deadline when this park armed it.
     Parked { arm: Option<Nanos> },
     /// The parked set is full: refused, nothing walked.
     Busy,
 }
 
-/// What a fire does: the oldest parked leg it starts, if a token exists,
-/// and the deadline the timer is re-armed for while a leg is parked.
+/// What a fire does: the oldest parked leg it starts, with its token, if a
+/// token exists, and the deadline the timer is re-armed for while a leg is
+/// parked.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::plane) struct Fired<L> {
-    pub(in crate::plane) walk: Option<L>,
+    pub(in crate::plane) walk: Option<(L, PaceToken)>,
     pub(in crate::plane) rearm: Option<Nanos>,
 }
 
@@ -87,12 +110,12 @@ impl<L> ScanPace<L> {
         // The plant: an arrival that finds a token walks past the parked.
         let behind = !self.parked.is_empty() && !cfg!(inf_canary_scan_pace_arrival_jumps);
         if !behind && self.take_token(now) {
-            return Arrived::Walk;
+            return Arrived::Walk(PaceToken(()));
         }
         if self.parked.is_full() {
             // The plant: a full set walks its arrival, unpaced.
             if cfg!(inf_canary_scan_pace_no_cap) {
-                return Arrived::Walk;
+                return Arrived::Walk(PaceToken(()));
             }
             self.counters.parked_refusals += 1;
             return Arrived::Busy;
@@ -116,7 +139,11 @@ impl<L> ScanPace<L> {
         if self.parked.is_empty() {
             return Fired { walk: None, rearm: None };
         }
-        let walk = if self.take_token(now) { self.parked.pop() } else { None };
+        let walk = if self.take_token(now) {
+            self.parked.pop().map(|leg| (leg, PaceToken(())))
+        } else {
+            None
+        };
         // The plant: a fire that started a leg arms nothing, so the rest
         // wait for an arrival's arm that never comes.
         let skip = walk.is_some() && cfg!(inf_canary_scan_pace_fire_no_rearm);
@@ -124,13 +151,17 @@ impl<L> ScanPace<L> {
         Fired { walk, rearm }
     }
 
-    /// Takes the token if one exists at `now`; the next is one interval on.
+    /// Takes the token if one exists at `now`; the next is one interval past
+    /// `now` rounded down to the timer set's resolution, on the set's grid,
+    /// so the fire armed for it lands at the first read at or after it.
     fn take_token(&mut self, now: Nanos) -> bool {
         // The plant: the bucket always holds a token.
         if now < self.token_at && !cfg!(inf_canary_scan_pace_no_token) {
             return false;
         }
-        self.token_at = now.saturating_add(QL_SCAN_TOKEN_INTERVAL);
+        let tick = Nanos(now.0 - now.0 % TIMER_RESOLUTION.0);
+        self.token_at = tick.saturating_add(QL_SCAN_TOKEN_INTERVAL);
+        debug_assert!(self.token_at > now, "the next token is past the read that took one");
         true
     }
 
@@ -213,6 +244,8 @@ impl<L> Parked<L> {
 
 #[cfg(test)]
 mod tests {
+    use inf_runtime::TIMER_RESOLUTION;
+
     use super::*;
 
     const TOKEN: Nanos = QL_SCAN_TOKEN_INTERVAL;
@@ -221,20 +254,22 @@ mod tests {
         Nanos(n * 1_000_000)
     }
 
-    /// Drives `pace` as a cell's loop does: each armed deadline fires at the
-    /// first clock read at or after it, `reads` the instants the loop reads
-    /// the clock; every leg that walks is logged with its start.
+    /// Drives `pace` as a cell's loop does: each armed deadline is rounded
+    /// up to the timer set's resolution, as the set rounds it, and fires at
+    /// the first clock read at or after that, `reads` the instants the loop
+    /// reads the clock; every leg that walks is logged with its start.
     fn drive(
         pace: &mut ScanPace<u32>,
         mut armed: Option<Nanos>,
         reads: &[Nanos],
     ) -> Vec<(u32, Nanos)> {
+        let due = |at: Nanos| Nanos(at.0.div_ceil(TIMER_RESOLUTION.0) * TIMER_RESOLUTION.0);
         let mut started = Vec::new();
         for &now in reads {
-            let Some(deadline) = armed.filter(|&at| at <= now) else { continue };
+            let Some(deadline) = armed.filter(|&at| due(at) <= now) else { continue };
             assert!(deadline <= now);
             let fired = pace.fire(now);
-            if let Some(leg) = fired.walk {
+            if let Some((leg, _token)) = fired.walk {
                 started.push((leg, now));
             }
             armed = fired.rearm;
@@ -245,8 +280,9 @@ mod tests {
 
     /// Five legs arrive at once: the first walks; the rest park in order,
     /// the head at its token, each fire starting the oldest one token after
-    /// the last, re-armed while a leg is parked (the record's `pace.rate`,
-    /// `pace.order`, `pace.wait` and `pace.head`).
+    /// the last, and the timer re-armed while a leg is parked: one leg a
+    /// token, oldest first, each parked leg started within its depth of
+    /// tokens.
     #[test]
     fn a_cell_starts_one_scan_leg_a_token_oldest_first() {
         let mut pace = ScanPace::new();
@@ -254,7 +290,7 @@ mod tests {
         let mut walked_at_once = Vec::new();
         for leg in 0..5u32 {
             match pace.arrive(ms(0), || (leg, 100)) {
-                Arrived::Walk => walked_at_once.push(leg),
+                Arrived::Walk(_) => walked_at_once.push(leg),
                 Arrived::Parked { arm } => arms.extend(arm),
                 Arrived::Busy => panic!("five legs are under the cap"),
             }
@@ -272,13 +308,40 @@ mod tests {
         assert_eq!(pace.counters().paced_waits, 4);
     }
 
-    /// A leg that arrives at a token while legs are parked parks behind them
-    /// (`pace.order`): the clock jumps past the head's token, the arrival
+    /// Five legs arrive off the timer set's grid, at 0.317 ms, and the loop
+    /// reads the clock every 0.1 ms, off the grid too, as a busy cell does:
+    /// the tokens sit on the grid, 2 ms apart, so each parked leg starts at
+    /// the loop's first read at or after its token. A token an interval
+    /// past the clock read would fall due at the set's next whole
+    /// millisecond, and each start an interval past that late fire: legs
+    /// 3 ms apart, at 3, 6, 9 and 12 ms.
+    #[test]
+    fn parked_legs_start_one_interval_apart_off_the_timers_grid() {
+        let mut pace = ScanPace::new();
+        let arrived = Nanos(300_017);
+        let mut arm = None;
+        for leg in 0..5u32 {
+            match pace.arrive(arrived, || (leg, 1)) {
+                Arrived::Walk(_) => assert_eq!(leg, 0, "one leg a token"),
+                Arrived::Parked { arm: first } => arm = arm.or(first),
+                Arrived::Busy => panic!("five legs are under the cap"),
+            }
+        }
+        let reads: Vec<Nanos> = (0..200).map(|tick| Nanos(arrived.0 + tick * 100_000)).collect();
+        let started = drive(&mut pace, arm, &reads);
+        let times: Vec<Nanos> = started.iter().map(|(_, at)| *at).collect();
+        let first_read_at = |token: u64| Nanos(ms(token).0 + 17);
+        let want: Vec<Nanos> = [2, 4, 6, 8].into_iter().map(first_read_at).collect();
+        assert_eq!(times, want, "each parked leg starts at the first read at or after its token");
+    }
+
+    /// A leg that arrives at a token while legs are parked parks behind them,
+    /// oldest first: the clock jumps past the head's token, the arrival
     /// comes before the fire, and the head still starts first.
     #[test]
     fn an_arrival_at_a_token_parks_behind_the_parked() {
         let mut pace = ScanPace::new();
-        assert_eq!(pace.arrive(ms(0), || (0, 1)), Arrived::Walk);
+        assert_eq!(pace.arrive(ms(0), || (0, 1)), Arrived::Walk(PaceToken(())));
         let arm = match pace.arrive(ms(1), || (1, 1)) {
             Arrived::Parked { arm } => arm,
             other => panic!("parked: {other:?}"),
@@ -290,12 +353,12 @@ mod tests {
     }
 
     /// The parked set holds `QL_SCAN_PARKED_MAX` legs: past it an arrival is
-    /// refused `Busy` and counted (`pace.cap`); a clock that steps by 10 s
+    /// refused `Busy` and counted; a clock that steps by 10 s
     /// still starts one leg a fire, the bucket holding one token.
     #[test]
     fn the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one() {
         let mut pace = ScanPace::new();
-        assert_eq!(pace.arrive(ms(0), || (0, 7)), Arrived::Walk);
+        assert_eq!(pace.arrive(ms(0), || (0, 7)), Arrived::Walk(PaceToken(())));
         let mut arm = None;
         for leg in 1..=QL_SCAN_PARKED_MAX as u32 {
             match pace.arrive(ms(0), || (leg, 7)) {
@@ -309,7 +372,7 @@ mod tests {
         assert_eq!(pace.counters().parked_refusals, 1);
         assert_eq!(pace.parked_bytes(), 7 * QL_SCAN_PARKED_MAX);
         let fired = pace.fire(ms(10_000));
-        assert_eq!(fired.walk, Some(1), "one leg a fire, however long the step");
+        assert_eq!(fired.walk, Some((1, PaceToken(()))), "one leg a fire, however long the step");
         assert_eq!(fired.rearm, Some(ms(10_000).saturating_add(TOKEN)));
         assert_eq!(pace.fire(ms(10_001)), Fired { walk: None, rearm: Some(ms(10_002)) });
     }

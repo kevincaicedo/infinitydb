@@ -199,7 +199,7 @@ fn an_own_leg_that_parks_is_its_fires_receiver() {
     let now = shared.now.get();
     let ask = query_leg::ScanAsk { at: None, work: inf_query::limits::QL_SCAN_QUOTA, items: None };
     let taken = shared.scan.arrive_peer(&shared, (CellId(0), FabricToken(7)), (b"", ask), now);
-    assert!(matches!(taken, scan_cell::PeerArrival::Walk), "the token is taken");
+    assert!(matches!(taken, scan_cell::PeerArrival::Walk(_)), "the token is taken");
     let parked = page(&mut rig, statement, None);
     assert_eq!(parked, control, "the parked leg's page is the control's");
     assert_eq!(shared.scan.gauges().paced_waits, 1, "one paced wait");
@@ -250,12 +250,12 @@ fn an_own_leg_with_every_wait_route_held_answers_busy() {
     let work = inf_query::limits::QL_SCAN_QUOTA;
     let ask = query_leg::ScanAsk { at: None, work, items: None };
     let taken = shared.scan.arrive_peer(&shared, (CellId(0), FabricToken(1)), (b"", ask), now);
-    assert!(matches!(taken, scan_cell::PeerArrival::Walk), "the token is taken");
+    assert!(matches!(taken, scan_cell::PeerArrival::Walk(_)), "the token is taken");
     let mut waits = Vec::new();
     for _ in 0..QL_SCAN_PARKED_MAX {
         match shared.scan.arrive_here(&shared, (b"", ask), now) {
             scan_cell::HereArrival::Parked(wait) => waits.push(wait),
-            scan_cell::HereArrival::Walk | scan_cell::HereArrival::Busy => panic!("parked"),
+            scan_cell::HereArrival::Walk(_) | scan_cell::HereArrival::Busy => panic!("parked"),
         }
     }
     let at = now.saturating_add(QL_SCAN_TOKEN_INTERVAL);
@@ -350,7 +350,7 @@ fn stub_page(cell: u16, (change, big): (Change, &str), label: &str) -> (Vec<u8>,
         let work = inf_query::limits::QL_SCAN_QUOTA;
         let ask = query_leg::ScanAsk { at: None, work, items: None };
         let taken = shared.scan.arrive_peer(&shared, (CellId(1), FabricToken(9)), (b"", ask), now);
-        assert!(matches!(taken, scan_cell::PeerArrival::Walk), "the token is taken");
+        assert!(matches!(taken, scan_cell::PeerArrival::Walk(_)), "the token is taken");
     }
     let owner = usize::from(cell);
     let legs = rig.cells[owner].plane.shared.scan.gauges().legs;

@@ -562,14 +562,19 @@ fn scan_staged(rig: &Rig, program: &[u8], token: u64) -> (usize, Option<Vec<u8>>
 /// at one clock reading the first walks, the next `QL_SCAN_PARKED_MAX` park
 /// with nothing staged, and the one past them answers `Busy` at once,
 /// nothing walked and nothing carried; the cell's gauges read the parked
-/// legs' bytes and the refusal. Stepping the clock past the tokens, the
-/// cell's timer walks the parked legs, one a token, and the gauges read
-/// them gone. The plant `inf_canary_scan_pace_no_cap` walks the 65th.
+/// legs' bytes and the refusal. Stepping the clock one token interval a
+/// round past the tokens, the cell's timer walks the parked legs, one a
+/// token, and the gauges read them gone. The legs arrive half a
+/// millisecond off the timer set's grid, where a token an interval past the
+/// read would fall due a millisecond late and walk one leg every other
+/// round. The plant `inf_canary_scan_pace_no_cap` walks the 65th.
 #[test]
 fn a_peer_scan_leg_past_the_parked_cap_answers_busy() {
     use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
     use inf_fabric::{ScanEnd, decode_scan_reply};
     let (mut rig, _) = scan_rig(3);
+    rig.clock.advance(Nanos(500_000));
+    rig.rounds(1);
     let documents = scan_program(Projection::Documents);
     let (staged, walked) = scan_staged(&rig, &documents, 1);
     assert_eq!((staged, walked.is_some()), (1, true), "the first leg walks at once");

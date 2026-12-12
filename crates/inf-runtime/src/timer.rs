@@ -17,8 +17,13 @@ use inf_foundation::time::Nanos;
 
 use crate::heap::{ArrayBuilt, FixedArray, FixedArrayBuilder, HeapEntry, IndexedHeap};
 
+/// The set's resolution: a deadline is rounded up to a whole multiple of it,
+/// and an arm falls due at the loop's first clock read at or past that
+/// multiple. A caller that paces work on the set puts its deadlines on this
+/// grid, so a fire lands at its deadline, not up to one resolution late.
+pub const TIMER_RESOLUTION: Nanos = Nanos(1_000_000);
 /// Nanoseconds in a millisecond, the set's resolution.
-const NANOS_PER_MS: u64 = 1_000_000;
+const NANOS_PER_MS: u64 = TIMER_RESOLUTION.0;
 
 /// One reserved owner position of a [`TimerSet`]: the slab's handle, its
 /// position, generation and the set's identity (ADR-0194 D1, D5), so

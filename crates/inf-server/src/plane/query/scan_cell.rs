@@ -22,7 +22,7 @@ use inf_foundation::time::Nanos;
 use inf_runtime::{KeyedAdmission, KeyedGate, KeyedWait, TimerOwner, Timers};
 
 use super::query_leg::{ScanAsk, Walked, walk_parked};
-use super::scan_pace::{Arrived, ScanPace};
+use super::scan_pace::{Arrived, PaceToken, ScanPace};
 use super::*;
 use crate::exec::ScanGauges;
 use crate::limits::QL_SCAN_HERE_WAITS;
@@ -67,8 +67,8 @@ enum Origin {
 
 /// A peer's leg at its arrival.
 pub(in crate::plane) enum PeerArrival {
-    /// A token taken: it walks now, read where it arrived.
-    Walk,
+    /// A token taken: it walks now, read where it arrived, under the token.
+    Walk(PaceToken),
     /// Parked; its reply leaves at its fire.
     Parked,
     /// The parked set is full: answered `Busy` now, nothing walked.
@@ -77,8 +77,8 @@ pub(in crate::plane) enum PeerArrival {
 
 /// This cell's own leg at its arrival.
 pub(in crate::plane) enum HereArrival {
-    /// A token taken: it walks now, read in place.
-    Walk,
+    /// A token taken: it walks now, read in place, under the token.
+    Walk(PaceToken),
     /// Parked: the wait its fire completes with the leg's reply.
     Parked(KeyedWait<u64, OwnedOutcome>),
     /// The parked set is full: nothing walked.
@@ -138,7 +138,7 @@ impl ScanCell {
         };
         let origin = Origin::Peer(from, token);
         let arrived = match self.arrive(shared, (origin, program, ask), now) {
-            Arrived::Walk => PeerArrival::Walk,
+            Arrived::Walk(paced) => PeerArrival::Walk(paced),
             Arrived::Parked { .. } => PeerArrival::Parked,
             Arrived::Busy => PeerArrival::Busy,
         };
@@ -178,7 +178,7 @@ impl ScanCell {
             }
         };
         match self.arrive(shared, (Origin::Here(key), program, ask), now) {
-            Arrived::Walk => HereArrival::Walk,
+            Arrived::Walk(paced) => HereArrival::Walk(paced),
             Arrived::Parked { .. } => HereArrival::Parked(permit.register()),
             Arrived::Busy => HereArrival::Busy,
         }
@@ -233,13 +233,13 @@ impl ScanCell {
         now: Nanos,
     ) -> Option<Nanos> {
         let fired = self.pace.borrow_mut().fire(now);
-        if let Some(leg) = fired.walk {
+        if let Some((leg, paced)) = fired.walk {
             // The plant: a peer leg's unit goes back as it walks.
             #[cfg(inf_canary_scan_pace_unit_before_park)]
             if matches!(leg.origin, Origin::Peer(..)) {
                 let _unit = self.planted.borrow_mut().0.pop();
             }
-            let walked = walk_parked(shared, &leg.program, leg.ask);
+            let walked = walk_parked(shared, &leg.program, leg.ask, paced);
             self.answer(shared, leg.origin, walked);
             shared.recycle_cmd_buf(leg.program);
         }
