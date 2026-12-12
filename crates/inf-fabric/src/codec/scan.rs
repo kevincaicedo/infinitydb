@@ -45,7 +45,10 @@ const SCAN_END_BUSY: u8 = 19;
 /// A place in one cell's record table (ADR-0141 A1.1; ADR-0241 D4.1): before
 /// a home group, nothing of it walked, or inside a home's chain before one
 /// slot, cut under an epoch. `instance` is the issuing table's stamp, never
-/// 0 (ADR-0213 D1), so a cell's start is no position: it is `None`.
+/// 0 (ADR-0213 D1), so a cell's start is no position: it is `None`. Width:
+/// `stride` is a `u32` where a table's is a `usize`; no table within the
+/// envelope has 2^32 groups, so none issues a stride past it, and a leg
+/// sent a stride past the live mask answers `Restart`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ScanPosition {
     Boundary { instance: NonZeroU64, home: u64 },
@@ -102,6 +105,9 @@ pub trait ScanBody: sealed::Sealed {
     fn write_body(&self, out: &mut Vec<u8>);
     /// Whether the body holds anything a refused leg may not carry.
     fn carries(&self) -> bool;
+    /// Whether the body is one a leg writes, as its reader admits it
+    /// (ADR-0237 A2.4): a stub alone, a match one of what was examined.
+    fn well_formed(&self) -> bool;
 }
 
 mod sealed {
@@ -139,6 +145,11 @@ impl ScanBody for ScanItems<'_> {
     fn carries(&self) -> bool {
         !self.is_empty()
     }
+
+    fn well_formed(&self) -> bool {
+        let stub = self.iter().any(|item| matches!(item.body, ItemBody::Stub { .. }));
+        !stub || self.len() == 1
+    }
 }
 
 impl ScanBody for ScanCounts {
@@ -153,6 +164,10 @@ impl ScanBody for ScanCounts {
 
     fn carries(&self) -> bool {
         self.matched > 0 || self.examined > 0
+    }
+
+    fn well_formed(&self) -> bool {
+        self.matched <= self.examined
     }
 }
 
@@ -262,6 +277,8 @@ fn head_len(next: Option<ScanPosition>) -> usize {
 /// of [`ScanReplyWriter`] for a body in hand, and a count leg's one writer.
 pub fn encode_scan_reply<B: ScanBody>(reply: &ScanReply<B>, out: &mut Vec<u8>) {
     debug_assert_eq!(head_shape(reply.end, reply.next, reply.body.carries()), Ok(()), "its shape");
+    // The writer asserts what the reader refuses (ADR-0237 A2.4).
+    debug_assert!(reply.body.well_formed(), "a scan reply's body no leg writes");
     out.push(end_tag(reply.end));
     encode_scan_at(reply.next, out);
     reply.body.write_body(out);
