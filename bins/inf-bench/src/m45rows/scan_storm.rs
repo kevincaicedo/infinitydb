@@ -85,7 +85,7 @@ const METER_KEYS: u64 = 1 << 16;
 /// `MIRRORS` holds a band, a record past half a leg's quota and within the
 /// cap at a leg's start, not that edge: a leg's units before its record also
 /// count the groups it loads.
-const PRICE_OBJECTS: u64 = 2_017;
+const PRICE_OBJECTS: u64 = 2_045;
 /// A scan leg's reap cap (`IDX_READ_REAPS_MAX`).
 const REAP_CAP: u64 = 256;
 const SECTIONS: [&[u8]; 2] = [b"stats", b"tripwires"];
