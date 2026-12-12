@@ -2537,6 +2537,9 @@ ordered_rows=(
   # A page holds a leg a cell and min(2, 32 − cells) refill rounds: one count its gather,
   # merge and test read (ADR-0241 D2.3). Planted, it keeps a receiver for a fetched stub.
   "inf_canary_ql_rounds_reserve_fetch crate-test inf-server lib a_pages_receivers_are_a_leg_a_cell_and_its_rounds cells 1: D2.3's rounds and receivers"
+  # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
+  # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
+  "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue

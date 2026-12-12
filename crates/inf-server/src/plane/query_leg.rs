@@ -16,7 +16,9 @@
 //! never a page. A count leg's reply is its `CountReply`, written whole.
 //! A leg that reads nothing answers its refusal's class, typed, for the
 //! coordinator to compose the round's reply; a leg that errs answers the
-//! statement's error line, its outcome `Error`.
+//! statement's error line, its outcome `Error`. A scan leg walks its cell's
+//! record table from its position under the work and items it was sent,
+//! each refused off its row (ADR-0237 A2.2), and answers one `ScanReply`.
 
 use core::num::NonZeroU32;
 
@@ -24,17 +26,24 @@ use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
     CountEnd, CountReply, HeadOverGap, InlineRefused, LegEnd, LegPosition, LegRefusal, PageReply,
-    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
+    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, ScanCounts, ScanEnd, ScanItems,
+    ScanPosition, ScanReply, ScanReplyWriter, encode_count_reply, encode_page_reply,
+    encode_scan_reply,
 };
 use inf_query::access::{Access, AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
-    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, StubRequest, Unfit,
-    Unheld, count_point, run_count_leg, run_leg, run_point, run_stub_fetch,
+    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, ScanLegEnd, ScanRequest,
+    ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg, run_point,
+    run_scan_count_leg, run_scan_leg, run_stub_fetch,
 };
-use inf_query::limits::QL_SCAN_QUOTA;
+use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA, QL_SCAN_WORK_MIN};
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
-use inf_store::{IndexBinding, IndexReadRefusal, Lent, NsId, OpError, SlotRouter};
+use inf_store::limits::INDEX_GROUP_SLOTS;
+use inf_store::{
+    IndexBinding, IndexReadRefusal, Lent, NsId, OpError, ScanPos, ScanRestart, ScanView,
+    ScanWithin, SlotRouter,
+};
 use inf_wire::{Domain, Refusal};
 
 use super::stream_producer::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
@@ -51,7 +60,7 @@ use crate::limits::{
 /// refuses an item past the allowance; the stacks at a stored document's
 /// depth.
 pub(in crate::plane) struct LegFrame {
-    bytes: Vec<u8>,
+    pub(in crate::plane) bytes: Vec<u8>,
     freeze: FreezeScratch,
 }
 
@@ -74,7 +83,7 @@ impl LegFrame {
 }
 
 /// What a leg answers its coordinator.
-enum Answer {
+pub(in crate::plane) enum Answer {
     /// The leg's page reply, `bytes[start..]` of the frame.
     Frame(usize),
     /// The statement's typed error, as its reply's line; the frame dropped.
@@ -194,9 +203,182 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             count_answer(shared, program, resume, bound, frame)
         }
         QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame, from?),
-        // No peer walks a scan leg yet: a protocol refusal.
-        QueryLeg::Scan { .. } => None,
+        QueryLeg::Scan { program, at, work, items } => {
+            scan_answer(shared, program, ScanAsk { at, work, items }, frame)
+        }
     }
+}
+
+/// A scan leg's question, as the wire carries it (ADR-0237 A2.1).
+#[derive(Clone, Copy)]
+pub(in crate::plane) struct ScanAsk {
+    pub(in crate::plane) at: Option<ScanPosition>,
+    pub(in crate::plane) work: NonZeroU32,
+    pub(in crate::plane) items: Option<NonZeroU32>,
+}
+
+/// A documents scan leg's sink: the codec's scan writer over the plane's leg
+/// frame, which holds the reply's allowance.
+struct ScanFrameSink<'f> {
+    writer: ScanReplyWriter<'f>,
+    freeze: &'f mut FreezeScratch,
+}
+
+impl ScanSink for ScanFrameSink<'_> {
+    /// The reply's first byte in the frame.
+    type Closed = Result<usize, HeadOverGap>;
+
+    fn inline(
+        &mut self,
+        pk: &[u8],
+        stored_len: usize,
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), OpError>,
+    ) -> Result<(), Unheld> {
+        let freeze = &mut *self.freeze;
+        let body = |frame: &mut Vec<u8>| write(frame, freeze);
+        self.writer.inline_item(pk, stored_len, body).map_err(|refused| match refused {
+            InlineRefused::Item(_) => Unheld::Unfit,
+            InlineRefused::Write(error) => Unheld::Store(error),
+            InlineRefused::BodyLength => Unheld::BodyLength,
+        })
+    }
+
+    fn stub(&mut self, pk: &[u8], stored_len: u64) -> Result<(), Unfit> {
+        self.writer.stub_item(pk, stored_len).map_err(|_| Unfit)
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        let allowance = QL_LEG_BYTES_MAX as u64;
+        (allowance.saturating_sub(self.writer.room() as u64), allowance)
+    }
+
+    fn close(self, end: ScanLegEnd, next: Option<ScanPos<'_>>) -> Self::Closed {
+        let end = match end {
+            ScanLegEnd::Exhausted => ScanEnd::Exhausted,
+            ScanLegEnd::Budget => ScanEnd::Budget,
+        };
+        self.writer.finish(end, next.map(wire_position))
+    }
+}
+
+/// A walk's position as the wire carries it.
+fn wire_position(pos: ScanPos<'_>) -> ScanPosition {
+    let (instance, home) = (pos.instance(), pos.home());
+    match pos.within() {
+        None => ScanPosition::Boundary { instance, home },
+        Some(ScanWithin { epoch, stride, slot }) => {
+            ScanPosition::InGroup { instance, home, epoch, stride, slot }
+        }
+    }
+}
+
+/// A wire position judged against the live table (ADR-0141 A1.2): another
+/// instance, an in-group position at another epoch, or a stride past the
+/// live mask is `ScanRestart`.
+fn live_position<'v>(
+    view: &ScanView<'v>,
+    at: Option<ScanPosition>,
+) -> Result<Option<ScanPos<'v>>, ScanRestart> {
+    match at {
+        None => Ok(None),
+        Some(ScanPosition::Boundary { instance, home }) => {
+            ScanPos::boundary(view, instance.get(), home).map(Some)
+        }
+        Some(ScanPosition::InGroup { instance, home, epoch, stride, slot }) => {
+            let within = ScanWithin { epoch, stride, slot };
+            ScanPos::in_group(view, instance.get(), home, within).map(Some)
+        }
+    }
+}
+
+/// Whether a scan leg's bounds are on A2.2's rows: `work` from
+/// `QL_SCAN_WORK_MIN` to `QL_SCAN_QUOTA`, a documents leg's `items` at most
+/// `QL_PAGE_ITEMS_MAX`, and a position's `slot` inside a group.
+fn scan_ask_on_row(ask: &ScanAsk) -> bool {
+    let slot = match ask.at {
+        Some(ScanPosition::InGroup { slot, .. }) => usize::from(slot),
+        Some(ScanPosition::Boundary { .. }) | None => 0,
+    };
+    ask.work >= QL_SCAN_WORK_MIN
+        && ask.work <= QL_SCAN_QUOTA
+        && ask.items.is_none_or(|items| items.get() <= QL_PAGE_ITEMS_MAX)
+        && slot < INDEX_GROUP_SLOTS
+}
+
+/// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
+/// cell's table of the program's namespace, or `None` for a leg off its row
+/// or a program that is not a `.SCAN` of its projection.
+pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    program: &[u8],
+    ask: ScanAsk,
+    frame: &mut LegFrame,
+) -> Option<Answer> {
+    // `work` is read before the program, as a count leg's bound is.
+    if !scan_ask_on_row(&ask) {
+        return None;
+    }
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    match (&access.step, access.projection, ask.items) {
+        (AccessStep::Scan, Projection::Documents, Some(_))
+        | (AccessStep::Scan, Projection::Count, None) => {}
+        (AccessStep::Scan, Projection::Documents, None)
+        | (AccessStep::Scan, Projection::Count, Some(_))
+        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, _, _) => return None,
+    }
+    let residual = access.residual.as_ref().map(PredicateVm::new);
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let mut meter = EntryMeter::new();
+    let LegFrame { bytes, freeze } = frame;
+    bytes.clear();
+    let now = shared.now.get();
+    let Some(items) = ask.items else {
+        let counted = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
+            let from = live_position(view, ask.at)?;
+            let counted = run_scan_count_leg(view, from, residual.as_ref(), ask.work, &mut meter);
+            Ok(counted.map(|leg| (leg.matched, leg.examined, leg.next.map(wire_position))))
+        });
+        let reply = match counted {
+            None => scan_whole(ScanEnd::Exhausted, ScanCounts::default()),
+            Some(Err(ScanRestart)) => scan_whole(ScanEnd::Restart, ScanCounts::default()),
+            Some(Ok(Err(error))) => return Some(dropped(bytes, error_text(error))),
+            Some(Ok(Ok((matched, examined, next)))) => {
+                let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
+                ScanReply { end, next, body: ScanCounts { matched, examined } }
+            }
+        };
+        encode_scan_reply(&reply, bytes);
+        return Some(Answer::Frame(0));
+    };
+    let request = ScanRequest { residual: residual.as_ref(), items, work: ask.work };
+    let read = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
+        let from = live_position(view, ask.at)?;
+        let writer = ScanReplyWriter::begin(bytes, QL_LEG_BYTES_MAX);
+        Ok(run_scan_leg(view, from, &request, &mut meter, ScanFrameSink { writer, freeze }))
+    });
+    Some(match read {
+        None => scan_frame(bytes, scan_whole(ScanEnd::Exhausted, ScanItems::new())),
+        Some(Err(ScanRestart)) => scan_frame(bytes, scan_whole(ScanEnd::Restart, ScanItems::new())),
+        Some(Ok(Ok(Ok(start)))) => Answer::Frame(start),
+        Some(Ok(Ok(Err(HeadOverGap)))) => {
+            debug_assert!(false, "a scan leg's head fits its gap");
+            dropped(bytes, ERR_LEG_INTERNAL)
+        }
+        Some(Ok(Err(error))) => dropped(bytes, error_text(error)),
+    })
+}
+
+/// A scan reply that carries no position: an empty table, a restart, or a
+/// full parked set.
+pub(in crate::plane) fn scan_whole<B>(end: ScanEnd, body: B) -> ScanReply<B> {
+    ScanReply { end, next: None, body }
+}
+
+/// `reply` as the frame's whole reply; what the leg wrote before is dropped.
+fn scan_frame(bytes: &mut Vec<u8>, reply: ScanReply<ScanItems<'_>>) -> Answer {
+    bytes.clear();
+    encode_scan_reply(&reply, bytes);
+    Answer::Frame(0)
 }
 
 /// Whether this cell owns `key`, `cell_of(slot_of(key))`: a point is read
@@ -411,10 +593,32 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             };
             (at.pk, read)
         }
+        // A scan page's stub, read as a point at `(b"", pk)` on its owner
+        // (ADR-0237 A2, D8.2's `Scan` row). The plant refuses the row, as
+        // every `Scan` fetch was refused before it.
+        (AccessStep::Scan, Projection::Documents, Some(at))
+            if at.key.is_empty() && !cfg!(inf_canary_ql_scan_fetch_refused) =>
+        {
+            if !owns(shared, at.pk) {
+                return None;
+            }
+            let read = shared.store.borrow_mut().with_point(access.ns, at.pk, now, |point| {
+                let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
+                run_point(
+                    &point,
+                    at.pk,
+                    residual.as_ref(),
+                    &mut meter,
+                    FrameSink { writer, freeze },
+                )
+            });
+            (at.pk, read)
+        }
         (AccessStep::PkGet { .. }, Projection::Documents, Some(_))
         | (AccessStep::IndexRange { .. }, Projection::Documents, None)
         | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, Projection::Count, _)
-        | (AccessStep::Scan, _, _) => return None,
+        | (AccessStep::Scan, Projection::Documents, _)
+        | (AccessStep::Scan, Projection::Count, _) => return None,
     };
     Some(match read {
         Ok(Ok(start)) => Fetched::Page(start),

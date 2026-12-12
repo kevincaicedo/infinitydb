@@ -514,6 +514,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_point_runs_here)',
     'cfg(inf_canary_ql_round_rank_first)',
     'cfg(inf_canary_ql_rounds_reserve_fetch)',
+    'cfg(inf_canary_ql_scan_fetch_refused)',
     'cfg(inf_canary_queue_bytes_unmarked)',
     'cfg(inf_canary_queue_held_uncharged)',
     'cfg(inf_canary_queue_rearm_due_over_mark)',
