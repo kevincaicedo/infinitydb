@@ -452,8 +452,8 @@ Status column tracks arrival.
   record, `(key, pk)`, so a leg that stops inside an alias group leaves
   the group to the next leg's `Within`. At most `QL_SCAN_QUOTA` work units
   a leg, an entry one and a record's residual one for every
-  `QL_RESIDUAL_STEPS_PER_WORK` steps (`inf_query::limits`; its value is
-  stated once, in `partiql-subset.md` §8), rounded up, but for its last
+  `QL_RESIDUAL_STEPS_PER_WORK` steps (`inf_query::limits`, its one home;
+  no document restates its value), rounded up, but for its last
   record's meter part (ADR-0245 D7.1, D7.6). A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
