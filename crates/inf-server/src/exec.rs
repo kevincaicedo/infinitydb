@@ -21,6 +21,7 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use inf_foundation::time::Nanos;
+use inf_foundation::tripwire as tw;
 use inf_store::{
     CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN, OpError, SetCond,
     SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
@@ -707,6 +708,21 @@ impl core::ops::DerefMut for NodeInfo {
     }
 }
 
+/// A `NodeState` cell domain: its INFO field name and its reader.
+pub(crate) type NodeMemoryDomain = (&'static str, fn(&NodeState) -> u64);
+
+/// The cell domains `NodeState` holds that are terms of `used_memory`, each
+/// by its INFO field name and its reader: the one list `memory_gauges_of`
+/// sums. Each is a `CellSum` row of `tripwire::ATTRIBUTION_DOMAINS` (L5), so
+/// a domain billed here is one the node-wide fold compares with RSS; a test
+/// iterates this table against that one.
+pub(crate) const NODE_MEMORY_DOMAINS: &[NodeMemoryDomain] = &[
+    (tw::WIRE_BUFFERS_BYTES, |node| node.wire_buffers_bytes.get()),
+    (tw::CONN_STATE_BYTES, |node| node.conn_state_bytes.get()),
+    (tw::QUERY_LEG_FRAME_BYTES, |node| node.query_leg_frame_bytes.get()),
+    (tw::QUERY_STATEMENT_CACHE_BYTES, |node| node.query_statement_cache_bytes.get()),
+];
+
 /// Fold a keyspace report plus this cell's node-side bytes into the
 /// memory gauges `INFO` renders and the board publishes — one
 /// definition shared by the plane's MAINTAIN publisher and the INFO
@@ -726,12 +742,9 @@ pub(crate) fn memory_gauges_of(
             *e = store.stats().ttl_live;
         }
     }
+    let node_bytes: u64 = NODE_MEMORY_DOMAINS.iter().map(|(_, bytes)| bytes(node)).sum();
     crate::control::MemoryGauges {
-        used_bytes: report.attributed_bytes()
-            + node.wire_buffers_bytes.get()
-            + node.conn_state_bytes.get()
-            + node.query_leg_frame_bytes.get()
-            + node.query_statement_cache_bytes.get(),
+        used_bytes: report.attributed_bytes() + node_bytes,
         pool_used_bytes: ks.pool_used_bytes(),
         docs_live: report.docs_live,
         doc_tape_bytes: report.doc_tape_bytes,
@@ -2471,6 +2484,22 @@ mod tests {
     use super::*;
     use inf_store::StoreConfig;
     use inf_wire::{ConnParser, Parsed, ParserLimits, ReplyStream};
+
+    /// L5: every cell domain `used_memory` sums from `NodeState` is a
+    /// `CellSum` row of the attribution domains the node-wide fold compares
+    /// with RSS, the statement cache's included (ADR-0238 D5.5). Oracle: the
+    /// attribution list, read by name. Red when a row is dropped from it.
+    #[test]
+    fn every_node_memory_domain_is_a_cell_sum_attribution_domain() {
+        use inf_foundation::tripwire::{ATTRIBUTION_DOMAINS, Population};
+        let names: Vec<&str> = NODE_MEMORY_DOMAINS.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&tw::QUERY_STATEMENT_CACHE_BYTES), "VACUOUS: {names:?}");
+        for name in names {
+            let row = ATTRIBUTION_DOMAINS.iter().find(|(domain, _)| *domain == name);
+            let population = row.map(|(_, population)| *population);
+            assert_eq!(population, Some(Population::CellSum), "{name}: no cell-sum domain row");
+        }
+    }
 
     /// M4-S21 (ADR-0063 D1): the `DISKFULL` extension error's wire
     /// shapes, byte-pinned — the compat register's shape source until

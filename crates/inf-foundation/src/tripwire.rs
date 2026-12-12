@@ -77,6 +77,8 @@ pub const ATTRIBUTION_DOMAINS: &[(&str, Population)] = &[
     (WIRE_BUFFERS_BYTES, Population::CellSum),
     (CONN_STATE_BYTES, Population::CellSum),
     (QUERY_LEG_FRAME_BYTES, Population::CellSum),
+    // Canary: the statement cache's row dropped from the fold.
+    #[cfg(not(inf_canary_ql_cache_domain_unlisted))]
     (QUERY_STATEMENT_CACHE_BYTES, Population::CellSum),
     (QUERY_GATHER_HELD_BYTES, Population::CellSum),
     (SCAN_PARKED_BYTES, Population::CellSum),

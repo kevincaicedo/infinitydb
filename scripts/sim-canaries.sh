@@ -2525,6 +2525,9 @@ ordered_rows=(
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # L5: every cell domain `used_memory` sums from the node's state is a cell-sum row of the
+  # attribution domains. Planted, the statement cache's row is dropped from that list.
+  "inf_canary_ql_cache_domain_unlisted crate-test inf-server lib every_node_memory_domain_is_a_cell_sum_attribution_domain query_statement_cache_bytes: no cell-sum domain row"
   # ADR-0238 D5.3: a compile's validity reads the keyspace's catalog epoch, namespace DDL
   # folded in. Planted, the view's epoch is the index registry's alone, and a statement over a
   # namespace with no index, dropped and created again, is served its stale compile.
