@@ -29,7 +29,7 @@
 use std::collections::TryReserveError;
 use std::rc::Rc;
 
-use inf_foundation::{KeyHashId, KeyHasher};
+use inf_foundation::KeyHasher;
 
 pub use crate::limits::STATEMENT_CACHE_DEFAULT_ENTRIES;
 use crate::limits::{STATEMENT_CACHE_ENTRIES_MAX, StatementCacheCapacity};
@@ -206,8 +206,10 @@ impl StatementCache {
 
     /// The identity of the cache's own key (ADR-0232 D6's PRF of it), so a
     /// test can check that the cache derived it from its keyspace's secret
-    /// without the key leaving the cache.
-    pub fn key_identity(&self) -> KeyHashId {
+    /// without the key leaving the cache. Tests alone: no shipping path
+    /// reads it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key_identity(&self) -> inf_foundation::KeyHashId {
         self.hasher.identity()
     }
 
