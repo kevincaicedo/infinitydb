@@ -11811,6 +11811,16 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
 #[path = "node_e2e/ns_ids.rs"]
 mod ns_ids;
 
+/// Each `JSON.*` command's own charge over one document and path.
+#[cfg(feature = "doc")]
+#[path = "support/path_limit_charges.rs"]
+mod path_limit_charges;
+
+/// A namespace's path entry limit at the node, in a file of its own.
+#[cfg(feature = "doc")]
+#[path = "node_e2e/ns_path_limit.rs"]
+mod ns_path_limit;
+
 /// A `CREATE` its origin refuses after the catalog swap, in a file of its own.
 #[path = "node_e2e/ns_create_refused.rs"]
 mod ns_create_refused;

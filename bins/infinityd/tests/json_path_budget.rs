@@ -646,3 +646,229 @@ fn the_keyed_path_cache_answers_as_before() {
     let after = server.cells_summed(PATH_CACHE_HITS).expect("INFO counts the path cache's hits");
     assert_eq!(after - before, 1, "the four reads' hashed hits");
 }
+
+// ---- a namespace's path entry limit (ADR-0244) -------------------------------
+
+/// Each `JSON.*` command's own charge over one document and path, pinned
+/// where the store tier reads it from the command's meter.
+#[path = "../../../crates/inf-server/tests/support/path_limit_charges.rs"]
+mod path_limit_charges;
+
+use path_limit_charges as charges;
+
+/// Redis Cluster's key slot (CRC16/XMODEM of the key, mod 16,384), and the
+/// cell a node of `CELLS` contiguous ranges gives it: the test places its
+/// keys by the wire's rule, not the server's code.
+fn cell_of(key: &[u8]) -> usize {
+    let mut crc: u16 = 0;
+    for &byte in key {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    usize::from(crc % 16_384) * CELLS / 16_384
+}
+
+/// The first key `prefix<i>` that cell `cell` owns.
+fn key_on(prefix: &str, cell: usize) -> String {
+    (0..)
+        .map(|i| format!("{prefix}{i}"))
+        .find(|key| cell_of(key.as_bytes()) == cell)
+        .expect("a key")
+}
+
+impl Server {
+    /// A connection the accept hand-off gave cell `cell`; 64 tries a cell.
+    fn connect_on(&self, cell: usize) -> Client {
+        for _ in 0..64 * CELLS {
+            let mut client = self.connect();
+            let stats = client.text(&[b"INFO"]);
+            let on = stats.lines().find_map(|line| line.strip_prefix("cell:")?.trim().parse().ok());
+            if on == Some(cell) {
+                return client;
+            }
+        }
+        panic!("256 connections never reached cell {cell}");
+    }
+}
+
+/// `INF.NS CREATE ns MODE durable FSYNC always`, with `PATH-ENTRIES-MAX
+/// limit` where it is set.
+fn create_limited(client: &mut Client, ns: &str, limit: Option<u64>) {
+    let limit = limit.map(|v| v.to_string());
+    let mut argv: Vec<&[u8]> = vec![b"INF.NS", b"CREATE", ns.as_bytes()];
+    argv.extend([b"MODE".as_slice(), b"durable", b"FSYNC", b"always"]);
+    if let Some(v) = &limit {
+        argv.extend([b"PATH-ENTRIES-MAX".as_slice(), v.as_bytes()]);
+    }
+    client.ok(&argv);
+}
+
+/// A row's words over `key`: its command, the key, the table's path, its
+/// tail.
+fn row_argv<'a>(row: &'a charges::Charge, key: &'a str) -> Vec<&'a [u8]> {
+    let mut argv: Vec<&[u8]> = vec![row.command.as_bytes(), key.as_bytes()];
+    argv.push(charges::PATH.as_bytes());
+    argv.extend(row.tail.iter().map(|word| word.as_bytes()));
+    argv
+}
+
+/// One command's reply on `client`, and the refusals it moved on the node.
+fn counted(server: &Server, client: &mut Client, argv: &[&[u8]]) -> (Vec<u8>, u64) {
+    let before = server.walks_refused().expect("INFO counts the walks a spent meter refused");
+    let reply = client.call(argv, SETUP_BOUND, "a row's command");
+    let after = server.walks_refused().expect("INFO counts them still");
+    (reply, after - before)
+}
+
+/// The rows of one test: on a node of four cells, each row's command over
+/// the chain in three namespaces, one with no key, one at the row's own
+/// charge V and one at V − 1, row `i`'s key on cell `i % 4`. At V it
+/// answers what the namespace with no key answers, at V − 1 the meter's
+/// error with one refusal counted; the document is unchanged at each.
+fn rows_answer_at_their_charges(name: &str, chunk: usize) {
+    let rows = charges::S48_CHARGES.chunks(ROWS_A_TEST).nth(chunk).expect("the chunk's rows");
+    let dir = dir(name);
+    let server = Server::start(&dir);
+    let chain = charges::chain(charges::CHAIN_DEPTH);
+    for (at, row) in rows.iter().enumerate() {
+        let key = key_on("d", at % CELLS);
+        let argv = row_argv(row, &key);
+        let v = row.entries;
+        let mut answers = Vec::new();
+        for (ns, limit) in [("open", None), ("at", Some(v)), ("below", Some(v - 1))] {
+            let ns = format!("{ns}{chunk}x{at}");
+            let mut client = server.connect();
+            create_limited(&mut client, &ns, limit);
+            client.ok(&[b"INF.NS", b"USE", ns.as_bytes()]);
+            client.ok(&[b"JSON.SET", key.as_bytes(), b"$", chain.as_bytes()]);
+            let document = client.setup(&[b"JSON.GET", key.as_bytes(), b"$"]);
+            let (reply, refused) = counted(&server, &mut client, &argv);
+            let what = format!("{} in {ns}", row.command);
+            let spent = limit == Some(v - 1);
+            assert_eq!(reply == REFUSED, spent, "{what}: refused iff at V - 1, {}", shown(&reply));
+            assert_eq!(refused, u64::from(spent), "{what}: refusals counted");
+            let left = client.setup(&[b"JSON.GET", key.as_bytes(), b"$"]);
+            assert!(left == document, "{what}: the document changed");
+            answers.push(reply);
+        }
+        let command = row.command;
+        assert_eq!(answers[1], answers[0], "{command} at V: {}", shown(&answers[1]));
+    }
+}
+
+/// The table's rows a test of [`rows_answer_at_their_charges`] runs: three
+/// tests, so each node walks a third of them.
+const ROWS_A_TEST: usize = 7;
+
+/// ADR-0244 D1 at the binary (the first third of the table's rows).
+#[test]
+fn a_namespace_limit_bounds_each_json_command_at_its_charge_first_rows() {
+    rows_answer_at_their_charges("limit-rows-0", 0);
+}
+
+/// ADR-0244 D1 at the binary (the second third of the table's rows).
+#[test]
+fn a_namespace_limit_bounds_each_json_command_at_its_charge_middle_rows() {
+    rows_answer_at_their_charges("limit-rows-1", 1);
+}
+
+/// ADR-0244 D1 at the binary (the last third of the table's rows); the
+/// three tests hold every row.
+#[test]
+fn a_namespace_limit_bounds_each_json_command_at_its_charge_last_rows() {
+    assert_eq!(charges::S48_CHARGES.chunks(ROWS_A_TEST).count(), 3, "three tests, every row");
+    rows_answer_at_their_charges("limit-rows-2", 2);
+}
+
+/// `JSON.GET`'s own charge over the chain, the table's row.
+fn get_charge() -> u64 {
+    let row = charges::S48_CHARGES.iter().find(|row| row.command == "JSON.GET");
+    row.expect("a JSON.GET row").entries
+}
+
+/// In `ns`, the chain under a key of each cell, read with the table's path
+/// by `JSON.GET`: each answers `want`, and a refusal counts one on the node.
+fn assert_cells(server: &Server, ns: &str, want: &[u8], what: &str) {
+    let chain = charges::chain(charges::CHAIN_DEPTH);
+    let mut client = server.connect();
+    client.ok(&[b"INF.NS", b"USE", ns.as_bytes()]);
+    for cell in 0..CELLS {
+        let key = key_on("k", cell);
+        client.ok(&[b"JSON.SET", key.as_bytes(), b"$", chain.as_bytes()]);
+        let argv: [&[u8]; 3] = [b"JSON.GET", key.as_bytes(), charges::PATH.as_bytes()];
+        let (reply, refused) = counted(server, &mut client, &argv);
+        assert_eq!(reply, want, "{what}: {ns} on cell {cell} answered {}", shown(&reply));
+        assert_eq!(refused, u64::from(want == REFUSED), "{what}: {ns} on cell {cell}'s refusals");
+    }
+}
+
+/// ADR-0244 F3's wire leg, and its decode at the binary: a node writes at
+/// a namespace's limit V (and refuses the same write at V − 1), is killed
+/// behind it, and the restart replays the write to the same document,
+/// replay reading no limit; a namespace created at `JSON.GET`'s V − 1
+/// refuses it on every cell after the restart, decoded from the catalog,
+/// while one with no key answers on every cell.
+#[test]
+fn a_namespace_limit_and_a_write_at_it_survive_a_restart() {
+    let dir = dir("limit-restart");
+    let write = &charges::REPLAYED_WRITE;
+    let v = get_charge();
+    let server = Server::start(&dir);
+    let mut client = server.connect();
+    let under = write.entries - 1;
+    let namespaces =
+        [("open", None), ("lim", Some(v - 1)), ("at", Some(write.entries)), ("under", Some(under))];
+    for (ns, limit) in namespaces {
+        create_limited(&mut client, ns, limit);
+    }
+    let document = charges::chain_with_zz(charges::CHAIN_DEPTH);
+    let argv = row_argv(write, "w");
+    let mut written = Vec::new();
+    for (ns, admitted) in [("under", false), ("at", true)] {
+        client.ok(&[b"INF.NS", b"USE", ns.as_bytes()]);
+        client.ok(&[b"JSON.SET", b"w", b"$", document.as_bytes()]);
+        let before = client.setup(&[b"JSON.GET", b"w", b"$"]);
+        let (reply, refused) = counted(&server, &mut client, &argv);
+        assert_eq!(reply == REFUSED, !admitted, "the write in {ns}: {}", shown(&reply));
+        assert_eq!(refused, u64::from(!admitted), "the write in {ns}: refusals counted");
+        written = client.setup(&[b"JSON.GET", b"w", b"$"]);
+        assert_eq!(written != before, admitted, "the write in {ns} changed the document");
+    }
+    drop(client);
+    drop(server);
+    let server = Server::start(&dir);
+    let mut client = server.connect();
+    client.ok(&[b"INF.NS", b"USE", b"at"]);
+    let replayed = client.setup(&[b"JSON.GET", b"w", b"$"]);
+    assert!(replayed == written, "the restart replays the write to the same document");
+    assert_cells(&server, "lim", REFUSED, "the restarted node serves the limit it decoded");
+    assert_cells(&server, "open", EMPTY, "no key, the ceiling");
+}
+
+/// ADR-0244 F4 at the binary: the `CREATE` leg carries the limit to every
+/// peer, so `JSON.GET` over a key of every cell meters at it, whichever
+/// cell's connection sent the `CREATE`; a namespace at V answers on every
+/// cell; and the restarted node serves both limits as `META` holds them.
+#[test]
+fn the_create_leg_carries_the_limit_to_every_cell() {
+    let dir = dir("limit-leg");
+    let v = get_charge();
+    let server = Server::start(&dir);
+    let mut origin = server.connect_on(0);
+    create_limited(&mut origin, "lim", Some(v - 1));
+    create_limited(&mut origin, "at", Some(v));
+    let mut peer = server.connect_on(2);
+    create_limited(&mut peer, "lim2", Some(v - 1));
+    drop((origin, peer));
+    let peers = "the leg carried the limit to the peers";
+    assert_cells(&server, "lim", REFUSED, peers);
+    assert_cells(&server, "lim2", REFUSED, peers);
+    assert_cells(&server, "at", EMPTY, "at V");
+    drop(server);
+    let server = Server::start(&dir);
+    let restarted = "the restarted node serves the limit META holds";
+    assert_cells(&server, "lim", REFUSED, restarted);
+    assert_cells(&server, "lim2", REFUSED, restarted);
+}
