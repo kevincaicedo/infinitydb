@@ -44,6 +44,7 @@ impl InstanceId {
     }
 
     /// The stamp as a `.SCAN` position carries it (ADR-0141 A1.1).
+    #[cfg(feature = "doc")]
     pub(crate) fn nonzero(self) -> NonZeroU64 {
         self.0
     }

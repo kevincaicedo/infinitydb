@@ -267,13 +267,17 @@ impl WalkCursor {
     }
 }
 
+// A `.SCAN` position's fields, read by the scan walk (and its tests).
+#[cfg(any(feature = "doc", test))]
 impl ChainPos {
     /// Its home group.
+    #[cfg(feature = "doc")]
     pub(crate) fn home(&self) -> usize {
         self.home
     }
 
     /// The rebuild count it was cut under: a `.SCAN` position's epoch.
+    #[cfg(feature = "doc")]
     pub(crate) fn rebuilds(&self) -> u64 {
         self.rebuilds
     }
@@ -773,6 +777,7 @@ impl<M: SlotMode> Index<M> {
         })
     }
 
+    #[cfg(feature = "doc")]
     /// The live table's group mask, as a `.SCAN` position reads it: a
     /// position's `home` is read under it and its `stride` may not pass it
     /// (ADR-0241 D4.1).
@@ -780,6 +785,7 @@ impl<M: SlotMode> Index<M> {
         self.group_mask() as u64
     }
 
+    #[cfg(feature = "doc")]
     /// A position before `slot` of the `stride`-th group of `home`'s probe
     /// chain, issued by this table at its live rebuild count: what a `.SCAN`
     /// position inside a group resumes at once its instance and epoch are
@@ -804,6 +810,7 @@ impl<M: SlotMode> Index<M> {
         })
     }
 
+    #[cfg(feature = "doc")]
     /// This table's stamp as a `.SCAN` position carries it (ADR-0141 A1.1).
     pub(crate) fn instance_value(&self) -> core::num::NonZeroU64 {
         self.instance.nonzero()

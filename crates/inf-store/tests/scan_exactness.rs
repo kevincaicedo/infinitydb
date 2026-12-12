@@ -14,6 +14,7 @@
 //! once and no key twice; and every leg's next position differs from its
 //! start (a leg moves).
 
+#![cfg(feature = "doc")]
 #![allow(
     clippy::disallowed_types,
     reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
