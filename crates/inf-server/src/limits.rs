@@ -469,6 +469,7 @@ const _: () = assert!(QL_SCAN_BURST.get() == 1, "the pace's bucket holds one tok
 // A scan reply's head is inside a leg reply's header bound, so a scan
 // reply whose items the leg writer holds to `QL_LEG_BYTES_MAX` is one
 // chunk (ADR-0237 A2.3).
+#[cfg(feature = "query")]
 const _: () = assert!(
     inf_fabric::limits::SCAN_REPLY_HEAD_BYTES_MAX <= QL_LEG_HEADER_BYTES_MAX,
     "a scan reply's head is a leg reply's"
