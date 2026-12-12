@@ -363,6 +363,9 @@ fn judge(
     if expired && !cfg!(inf_canary_leg_serves_expired) {
         return Ok(Record::Expired);
     }
+    // The plant: the residual is not judged, so every live record matches at
+    // the range, count, point and fetch reads alike.
+    let residual = if cfg!(inf_canary_leg_residual_unjudged) { None } else { residual };
     let Some(residual) = residual else { return Ok(Record::Matched) };
     let outcome =
         residual.eval(member.root(), QL_PREDICATE_FUEL, meter).map_err(LegError::Predicate)?;
