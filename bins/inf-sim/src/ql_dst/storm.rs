@@ -85,13 +85,47 @@ enum Phase {
 }
 
 /// The cursor writer: on a page in four that ends with a cursor, one command
-/// on the page's last emitted item before the reader's next request; a moved
-/// document is moved back later.
+/// on the page's last emitted item, while that reader holds its next request
+/// until the command's reply, so the write has applied on the item's cell
+/// before the request is sent. A moved document goes back once that reader's
+/// next page is read.
 #[derive(Default)]
 struct CursorWriter {
     conn: usize,
-    inflight: Option<(usize, KeyState)>,
-    back: Vec<(usize, Fields)>,
+    inflight: Option<CursorCommand>,
+    back: Vec<MoveBack>,
+}
+
+/// A moved document owed its `p` back: its key, the fields to write again,
+/// and the reader whose next page is read first (`None` once read).
+struct MoveBack {
+    index: usize,
+    fields: Fields,
+    after: Option<usize>,
+}
+
+/// The cursor writer's command in flight and the key it writes.
+#[derive(Clone, Copy, Debug)]
+enum CursorCommand {
+    /// A `DEL` of a reader's last emitted item; that reader held.
+    Delete { index: usize, reader: usize },
+    /// An overwrite moving that item's `p` past the cursor; that reader held.
+    Move { index: usize, reader: usize },
+    /// A moved document's `p` back; no reader held.
+    Back { index: usize },
+}
+
+impl CursorWriter {
+    /// The reader (by connection) whose next request waits on the command in
+    /// flight.
+    fn holds(&self) -> Option<usize> {
+        match self.inflight? {
+            CursorCommand::Delete { reader, .. } | CursorCommand::Move { reader, .. } => {
+                Some(reader)
+            }
+            CursorCommand::Back { .. } => None,
+        }
+    }
 }
 
 pub fn run(scenario: &StormScenario) -> QlReport {
@@ -418,8 +452,11 @@ fn drive(
             life.stalled = true;
             return;
         }
+        let held = cursor.as_deref().and_then(CursorWriter::holds);
         for reader in readers.iter_mut() {
-            send_next(life, ns, reader, kind, per_reader);
+            if held != Some(reader.conn) {
+                send_next(life, ns, reader, kind, per_reader);
+            }
         }
         if let Some(cursor) = cursor.as_deref_mut() {
             cursor_send(life, cursor);
@@ -477,6 +514,11 @@ fn read_reply(
     }
     let Some(reply) = life.recv(reader.conn) else { return };
     reader.inflight = false;
+    if let Some(cursor) = cursor.as_deref_mut() {
+        for back in cursor.back.iter_mut().filter(|back| back.after == Some(reader.conn)) {
+            back.after = None;
+        }
+    }
     let recv = life.mark();
     let open = reader.open.as_mut().expect("a reply to an open statement");
     let (shadow, tally, violations) = (&life.shadow, &mut life.tally, &mut life.violations);
@@ -519,7 +561,8 @@ fn read_reply(
 
 /// The cursor writer's command on the page's last emitted item, a regular
 /// key: a `DEL`, or an overwrite moving its `p` past the cursor, moved back
-/// later. The reader's next request waits 1 to 3 steps.
+/// later. The reader holds its next request until the command's reply, then
+/// thinks 1 to 3 steps.
 fn cursor_write(life: &mut Life, cursor: &mut CursorWriter, reader: &mut Reader) {
     let Some(open) = reader.open.as_ref() else { return };
     let Some((pk, p)) = open.emitted.last().cloned() else { return };
@@ -531,15 +574,13 @@ fn cursor_write(life: &mut Life, cursor: &mut CursorWriter, reader: &mut Reader)
     if key.class != KeyClass::Regular || key.state != KeyState::Live {
         return;
     }
-    let before = key.state;
     reader.think = 1 + life.draw(3) as u32;
-    let argv = if life.draw(2) == 0 {
-        life.tally.cursor_deletes += 1;
-        life.delete(&pk)
+    let held = reader.conn;
+    let (command, argv) = if life.draw(2) == 0 {
+        (CursorCommand::Delete { index, reader: held }, life.delete(&pk))
     } else {
-        life.tally.cursor_moves += 1;
         let old = life.keys[index].fields;
-        cursor.back.push((index, old));
+        cursor.back.push(MoveBack { index, fields: old, after: Some(held) });
         let mut moved = p + 1 + life.draw(40) as i64;
         // A move never lands on a reserved `p`; the reserved values stand
         // 100 apart, so the next value is free.
@@ -549,50 +590,74 @@ fn cursor_write(life: &mut Life, cursor: &mut CursorWriter, reader: &mut Reader)
         let mut fields = Fields { p: moved, ..old };
         let argv = life.version(&pk, &mut fields);
         life.keys[index].fields = fields;
-        argv
+        (CursorCommand::Move { index, reader: held }, argv)
     };
     life.keys[index].state = KeyState::Busy;
-    cursor.inflight = Some((index, before));
+    cursor.inflight = Some(command);
     life.send(cursor.conn, &argv);
 }
 
-/// A moved document goes back when the cursor writer is idle.
+/// A moved document goes back when the cursor writer is idle and the reader
+/// it held has read its next page; one a writer deleted since stays gone.
 fn cursor_send(life: &mut Life, cursor: &mut CursorWriter) {
     if cursor.inflight.is_some() {
         return;
     }
-    let Some(&(index, fields)) = cursor.back.first() else { return };
-    if life.keys[index].state != KeyState::Live {
+    let Some(&MoveBack { index, fields, after }) = cursor.back.first() else { return };
+    if after.is_some() {
         return;
+    }
+    match life.keys[index].state {
+        KeyState::Live => {}
+        KeyState::Busy => return,
+        KeyState::Absent | KeyState::Expiring(_) => {
+            cursor.back.remove(0);
+            return;
+        }
     }
     cursor.back.remove(0);
     let pk = life.keys[index].pk.clone();
     let mut fields = fields;
     let argv = life.version(&pk, &mut fields);
     life.keys[index].fields = fields;
-    cursor.inflight = Some((index, KeyState::Live));
+    cursor.inflight = Some(CursorCommand::Back { index });
     life.keys[index].state = KeyState::Busy;
     life.send(cursor.conn, &argv);
 }
 
+/// The cursor writer's reply. A held reader's command counts where it landed,
+/// a `DEL` answered `:1` or a move `+OK`, read before that reader's next
+/// request is sent; the reader is then released (`CursorWriter::holds`).
 fn cursor_read(life: &mut Life, cursor: &mut CursorWriter) {
-    let Some((index, before)) = cursor.inflight else { return };
+    let Some(command) = cursor.inflight else { return };
     let Some(reply) = life.recv(cursor.conn) else { return };
     cursor.inflight = None;
-    life.keys[index].state = life.state_after(index, before, &reply);
+    let index = match command {
+        CursorCommand::Delete { index, .. } => {
+            life.tally.cursor_deletes += u64::from(reply == b":1\r\n");
+            index
+        }
+        CursorCommand::Move { index, .. } => {
+            life.tally.cursor_moves += u64::from(reply == b"+OK\r\n");
+            index
+        }
+        CursorCommand::Back { index } => index,
+    };
+    life.keys[index].state = life.state_after(index, KeyState::Live, &reply);
 }
 
+/// After the storm's readers: every moved document still owed goes back,
+/// its reader's pages all read; past a wait's bound, `ql-stall`.
 fn settle_cursor_writer(life: &mut Life, cursor: &mut CursorWriter) {
-    for _ in 0..super::WAIT_STEPS_MAX {
-        if cursor.inflight.is_none()
-            && cursor.back.iter().all(|(i, _)| life.keys[*i].state != KeyState::Live)
-        {
-            return;
+    for back in &mut cursor.back {
+        back.after = None;
+    }
+    life.until("the cursor writer's moves back", super::WAIT_STEPS_MAX, |life| {
+        cursor_read(life, cursor);
+        if cursor.inflight.is_none() && cursor.back.is_empty() {
+            return Some(());
         }
         cursor_send(life, cursor);
-        if !life.step() {
-            return;
-        }
-        cursor_read(life, cursor);
-    }
+        None
+    });
 }
