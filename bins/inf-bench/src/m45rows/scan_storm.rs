@@ -676,13 +676,17 @@ fn foreground_spec(port: u16, rate: u64, duration: Duration) -> LoadSpec {
 }
 
 /// The generator fell behind its own offered rate: under 95 % of it sent.
+/// Offered is sent plus skipped, so this is a skip fraction, and a skip may
+/// be either side's. It reads the generator on a correct build because a
+/// correct scan holds one cell of 8 for at most D6's 21.5 % of a window, so
+/// the skips the server causes stay under about 2.7 % of all slots.
 fn fell_behind(report: &LoadReport) -> bool {
     report.sent * 20 < report.offered * 19
 }
 
 /// The invalid conditions of a window, one home for the sweep and every leg.
 /// Each term reads the resource it names. The generator's own, in every
-/// window: it offered nothing, or sent under 95 % of what it offered. The
+/// window: it offered nothing, or fell behind (`fell_behind`). The
 /// server's, in a window without a scan alone: a slot skipped (it came due
 /// while the connection's pipeline waited on replies) and a cell at or over
 /// the tripwire R is set under. In a scan window a leg holds its cell by
