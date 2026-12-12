@@ -288,7 +288,7 @@ fn the_path_cache_key_is_the_node_secret_derived() {
 #[cfg(feature = "query")]
 const STATEMENT_SEED: u64 = 0x0238_0000_0000_00D1;
 
-/// ADR-0238 D5.1, P1: a plane's statement cache keys under its keyspace's
+/// ADR-0238 D5.1: a plane's statement cache keys under its keyspace's
 /// secret, derived under the cache's own domain: a node of a seeded secret,
 /// never the fixed test key, builds its plane, and the cell cache's key is
 /// that secret's derivation, neither the secret itself nor the path cache's.

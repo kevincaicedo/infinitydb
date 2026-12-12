@@ -1358,7 +1358,7 @@ fn memory_ns(id: u32, name: &[u8]) -> NsSpec {
     }
 }
 
-/// ADR-0238 D5.3, P3: a statement the cell's cache holds, compiled before
+/// ADR-0238 D5.3: a statement the cell's cache holds, compiled before
 /// its namespace, which holds no index, was dropped and created again under
 /// a new id, compiles again and reads the new `NsId`. The control runs
 /// first over a namespace holding an index, whose drop moves the index
@@ -1402,7 +1402,7 @@ fn statement_gauge(rig: &mut Rig) -> u64 {
     rig.cells[0].plane.shared.node.query_statement_cache_bytes.get()
 }
 
-/// ADR-0238 D5.5, P4: after MAINTAIN the cell's `query_statement_cache_bytes`
+/// ADR-0238 D5.5: after MAINTAIN the cell's `query_statement_cache_bytes`
 /// is its cache's `bytes()` to the byte, after 0, 1 and 1,025 distinct
 /// statements (the first through `INF.QL` on the wire's path, the last past
 /// the default capacity, so one is evicted), and `used_memory` holds it as a

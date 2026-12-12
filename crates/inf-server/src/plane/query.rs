@@ -460,7 +460,7 @@ pub(super) struct QueryCell {
     pub(in crate::plane) leg_frame: RefCell<query_leg::LegFrame>,
     /// The cell's compiled statements (ADR-0238 D5), keyed under its own
     /// derivation of the node's secret; borrowed for one synchronous lookup
-    /// at a time, never across a suspension (I7).
+    /// at a time, never across a suspension (ADR-0238 I7).
     statements: RefCell<StatementCache>,
 }
 

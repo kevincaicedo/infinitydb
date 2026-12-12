@@ -137,7 +137,7 @@ impl StatementCache {
         catalog: &C,
         max_bytes: usize,
     ) -> Result<Rc<CompiledStatement>, QlError> {
-        // The cap first (C7.5): a resident statement over a lowered cap is
+        // The cap first: a resident statement over a lowered cap is
         // refused as a cold one is, and no text past the ceiling is hashed.
         // Canary: the cap left to the compile, after the lookup.
         if !cfg!(inf_canary_ql_cache_hit_before_cap)
@@ -825,7 +825,7 @@ mod tests {
     /// A drawn secret's seed, in the source so a red replays.
     const DRAWN_SEED: u64 = 0x5011_C0DE_0238_0001;
 
-    /// ADR-0238 D5.1, P1b: 1,024 compilable statements chosen to share a
+    /// ADR-0238 D5.1: 1,024 compilable statements chosen to share a
     /// bucket under the fixed secret's derived key, about 2^11 tries a
     /// statement. The control caches them under the key they were chosen
     /// against, one chain of 1,024, or the test is vacuous; under a drawn
@@ -862,11 +862,11 @@ mod tests {
         assert!(drawn <= 10, "longest chain {drawn} under a drawn secret, past 10");
     }
 
-    /// ADR-0238 D5.2, P2 (C7.5's evidence): a 100-byte statement cached
-    /// under the ceiling and looked up under a cap of 50 is refused
-    /// `StatementTooLong`, as the capacity-0 path refuses the same call.
-    /// Oracle: that path's answer. Red when the cap is checked after the
-    /// lookup, and the resident statement is served.
+    /// ADR-0238 D5.2: a 100-byte statement cached under the ceiling and
+    /// looked up under a cap of 50 is refused `StatementTooLong`, as the
+    /// capacity-0 path refuses the same call. Oracle: that path's answer.
+    /// Red when the cap is checked after the lookup, and the resident
+    /// statement is served.
     #[test]
     fn a_resident_statement_over_a_lowered_cap_is_refused() {
         let catalog = TestCatalog::new();
@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(cache.hits(), 0, "the refusal took no hit");
     }
 
-    /// ADR-0238 I3, P5: two texts under one 64-bit hash are two entries,
+    /// ADR-0238 I3: two texts under one 64-bit hash are two entries,
     /// each answering its own compiled value. A shared hash is chance under
     /// the secret, so the test forces one through the module's own insert;
     /// a third text goes in last, so neither is the most recent. Oracle: a
