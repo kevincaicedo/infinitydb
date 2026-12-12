@@ -30,7 +30,7 @@ use inf_store::limits::INDEX_GROUP_SLOTS;
 use super::held::{HeldReply, ScanHeld};
 use super::query_leg::{ScanAsk, run_scan_here};
 use super::scan_cell::{HereArrival, Restarted};
-use super::scan_pace::PaceToken;
+use super::scan_pace::Paced;
 use super::*;
 
 /// The statement's text, its compiled access and its program's bytes.
@@ -199,7 +199,9 @@ async fn scan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let outcome = if cell == shared.cell {
         let now = shared.now.get();
         match shared.scan.arrive_here(shared, (program, ask), now) {
-            HereArrival::Walk(paced) => return here_walk(shared, (program, ask), paced),
+            HereArrival::Walk(token) => {
+                return shared.scan.walk(token, |paced| here_walk(shared, (program, ask), paced));
+            }
             HereArrival::Parked(wait) => wait.await,
             HereArrival::Busy => return Err(QlFailure::ScanBusy),
         }
@@ -222,14 +224,14 @@ async fn scan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// This cell's leg walked at once under its pace's token, read in place:
+/// This cell's leg walked at once inside its pace's walk, read in place:
 /// its reply copied once out of the leg frame, which the next leg reuses,
-/// as its receiver.
+/// as its receiver; with the units the leg spent, for the pace's debit.
 fn here_walk<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     leg: (&[u8], ScanAsk),
-    paced: PaceToken,
-) -> Result<Vec<u8>, QlFailure> {
+    paced: Paced<'_>,
+) -> (Result<Vec<u8>, QlFailure>, u64) {
     let read = |answer: Result<&[u8], &'static str>| match answer {
         Ok(bytes) => {
             let mut receiver = shared.take_reply_buf();
@@ -238,7 +240,8 @@ fn here_walk<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         Err(line) => Err(QlFailure::Leg(LegLine::Here(line))),
     };
-    run_scan_here(shared, leg, paced, read).unwrap_or(Err(QlFailure::LegInternal))
+    let (read, units) = run_scan_here(shared, leg, paced, read);
+    (read.unwrap_or(Err(QlFailure::LegInternal)), units)
 }
 
 /// A token's place as the wire sends it: a cell's start is no position.

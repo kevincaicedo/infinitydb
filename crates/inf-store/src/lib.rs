@@ -72,7 +72,8 @@ pub use extents::{
     ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
 };
 pub use index::{
-    ChainPos, HomeGroupCursor, Index, MemoryMode, ProbeEnd, SlotMode, TieredMode, WalkCursor,
+    ChainPos, HomeGroupCursor, Index, LegWork, MemoryMode, ProbeEnd, SlotMode, TieredMode,
+    WalkCursor,
 };
 pub use index_alias::{AliasLimit, AliasTally, AliasView, AliasWalk};
 pub use index_backfill::{
@@ -117,8 +118,8 @@ pub use index_trim::RECLAIM_QUEUE_RESIDENT_BYTES;
 pub use inf_alloc::ArenaConfig;
 #[cfg(feature = "doc")]
 pub use scan_read::{
-    ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep, ScanStop, ScanView, ScanVisitor,
-    ScanWithin, ScanWork, SoftMark,
+    LegStart, ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep, ScanStop, ScanView,
+    ScanVisitor, ScanWithin, ScanWork, SoftMark,
 };
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;

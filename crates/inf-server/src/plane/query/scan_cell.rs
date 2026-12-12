@@ -22,7 +22,7 @@ use inf_foundation::time::Nanos;
 use inf_runtime::{KeyedAdmission, KeyedGate, KeyedWait, TimerOwner, Timers};
 
 use super::query_leg::{ScanAsk, Walked, walk_parked};
-use super::scan_pace::{Arrived, PaceToken, ScanPace};
+use super::scan_pace::{Arrived, PaceToken, Paced, ScanPace};
 use super::*;
 use crate::exec::ScanGauges;
 use crate::limits::QL_SCAN_HERE_WAITS;
@@ -224,6 +224,18 @@ impl ScanCell {
         }
     }
 
+    /// Runs a walk under the pace's `token` and debits the units it returns,
+    /// on its answer and its error alike, in one call (ADR-0241 A2.1): each
+    /// of the cell's three walk starts, a peer's at its arrival, a fire's
+    /// and this cell's own, goes through it.
+    pub(in crate::plane) fn walk<R>(
+        &self,
+        token: PaceToken,
+        walk: impl for<'t> FnOnce(Paced<'t>) -> (R, u64),
+    ) -> R {
+        ScanPace::run(&self.pace, token, walk)
+    }
+
     /// The timer's fire at `now`: the oldest parked leg walks if a token
     /// exists, its reply sent to its origin, and the deadline its successor
     /// is armed for while a leg is still parked.
@@ -239,7 +251,8 @@ impl ScanCell {
             if matches!(leg.origin, Origin::Peer(..)) {
                 let _unit = self.planted.borrow_mut().0.pop();
             }
-            let walked = walk_parked(shared, &leg.program, leg.ask, paced);
+            let walked =
+                self.walk(paced, |paced| walk_parked(shared, &leg.program, leg.ask, paced));
             self.answer(shared, leg.origin, walked);
             shared.recycle_cmd_buf(leg.program);
         }
@@ -325,6 +338,7 @@ impl ScanCell {
             parked_bytes,
             paced_waits: counters.paced_waits,
             parked_refusals: counters.parked_refusals + own.parked_refusals,
+            pushed_intervals: counters.pushed_intervals,
             ..own
         }
     }

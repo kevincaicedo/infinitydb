@@ -22,6 +22,9 @@ inf-alloc = { workspace = true, features = ["test-counting-allocator"] }
 # Review F-L14-01 (batch 19): the boot test hand-places frames the
 # shipping writer never emits (a discarded life's residue behind a gap).
 inf-log.workspace = true
+# The wire's fuel test reads the residual's cap off the query limits it is
+# built from (ADR-0245 D7.4); the shipping binary names no query const.
+inf-query.workspace = true
 
 [features]
 # M4.5-S37 step 1: the blind-overwrite ceiling instrument

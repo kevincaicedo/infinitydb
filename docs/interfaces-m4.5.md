@@ -426,13 +426,15 @@ Status column tracks arrival.
   holds the residual's `PredicateVm` pools pre-decoded (the S08 cold
   path lives in the cache, not per execution). Rejections are never
   cached.
-- **Page step (ADR-0141 D3, D4):** `inf_query::page::RangePager` — the
+- **Page step (ADR-0245 D3, D4):** `inf_query::page::RangePager` — the
   resume-key length gate, the seek (`Seek::After`, `Seek::Within` or
   `Seek::At` a `(key, ref)` pair, clamped to the lower edge;
   `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
-  the scan quota (entries **examined**, not matched), then `peek` of a
-  candidate. `consume(peeked)` is the only call that moves the frontier
-  `F`, so a match the caller could not take is met again by the next page.
+  the scan quota in work units (an entry **examined**, and the units of
+  the residual that the leg's `judge` debits from the same counter, not
+  matches), then `peek` of a candidate. `consume(peeked)` is the only
+  call that moves the frontier `F`, so a match the caller could not take
+  is met again by the next page.
   The pager ends `ScanEnd::{Exhausted, Budget}`; it knows no `LIMIT`, which
   the leg holds, so a leg's page ends `PageEnd::{Exhausted, Limit, Budget}`,
   and only `Budget` has a next page. The next page's seek from `W` = (key, pk) is
@@ -442,12 +444,16 @@ Status column tracks arrival.
 - **A leg (ADR-0141 D2 to D4, ADR-0142 A1.3):** `inf_query::leg::run_leg`
   drives the pager inside `Keyspace::with_index` on its cell: each entry
   resolved to its records, each record passed when expired or refused by
-  the residual (`QL_PREDICATE_FUEL` an evaluation, the command's entry
-  meter), each match buffered as its canonical stored bytes while the
-  leg's reply holds `QL_LEG_BYTES_MAX`; a first match over it is a stub.
-  The leg counts and reports `F` by record, `(key, pk)`, so a leg that
-  stops inside an alias group leaves the group to the next leg's
-  `Within`. At most `QL_SCAN_QUOTA` entries a leg. A peer answers a
+  the residual (handed `QL_PREDICATE_FUEL`, or what the leg's work has
+  left when that is less, its steps charged to the leg's work by `judge`;
+  the command's entry meter: ADR-0245 D7), each match buffered as its
+  canonical stored bytes while the leg's reply holds `QL_LEG_BYTES_MAX`; a
+  first match over it is a stub. The leg counts and reports `F` by
+  record, `(key, pk)`, so a leg that stops inside an alias group leaves
+  the group to the next leg's `Within`. At most `QL_SCAN_QUOTA` work units
+  a leg, an entry one and a record's residual one for every
+  `QL_RESIDUAL_STEPS_PER_WORK` steps (1 as built), rounded up, but for its
+  last record's meter part (ADR-0245 D7.1, D7.6). A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
 - **A count leg (ADR-0237 D7):** `inf_query::leg::run_count_leg` walks

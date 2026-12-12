@@ -1,6 +1,6 @@
 //! Cell-owned query resource limits and their refusal boundaries (ADR-0146).
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 /// Statement cache entries per cell. Larger requests are refused before
 /// allocation; zero disables caching (ADR-0146 D1).
@@ -12,21 +12,50 @@ const _: () = assert!(DEFAULT_ENTRIES <= STATEMENT_CACHE_ENTRIES_MAX);
 /// Retained payload bytes admitted per configured cache entry.
 pub const STATEMENT_CACHE_ENTRY_SHARE_BYTES: usize = crate::partiql::STATEMENT_BYTES_CEILING;
 
-/// Fuel one residual evaluation may spend (ADR-0079 D6): op decodes,
-/// document nodes visited and `IN` members tested. Owner: an `INF.QL`
-/// leg, which hands it to each record's evaluation. Crossing: the
-/// statement's typed error, never a page end. A program's ops are at most
-/// its 64 KiB, so a predicate that only decodes passes; the path walks
-/// beside it are bounded by the command's entry meter as well.
-pub const QL_PREDICATE_FUEL: u64 = 1 << 20;
-
-/// A leg's work bound, one for a cell's two kinds of leg (ADR-0241 D7): an
-/// index leg's entries examined (ADR-0141 D3: examined, not matched, so a
-/// selective residual never makes a leg unbounded work), and a `.SCAN`
-/// leg's groups loaded and occupied slots examined, which the leg hands
-/// the store's walk. Owner: an `INF.QL` leg. Crossing: the leg ends
-/// `Budget` where it stopped, and the page carries a cursor.
+/// A leg's work bound, one for a cell's two kinds of leg (ADR-0241 D7;
+/// ADR-0245 D3, D5, D7.1), in work units: an index rows leg's entries
+/// examined (examined, not matched, so a selective residual never makes a
+/// leg unbounded work), a `.SCAN` leg's groups loaded and occupied slots
+/// examined, which the leg hands the store's walk, and either leg's
+/// residual's units, a unit every [`QL_RESIDUAL_STEPS_PER_WORK`] steps it
+/// spent; an index count leg's entries alone. Owner: an `INF.QL` leg.
+/// Crossing: the leg ends `Budget` where it stopped, or before a record it
+/// cannot pay, and the page carries a cursor; a `.SCAN` leg past it pushes
+/// its cell's next pace token (ADR-0241 D6).
 pub const QL_SCAN_QUOTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(2_048 - 1);
+
+/// Residual steps a work unit (ADR-0241 D7, ADR-0245 D7.1): a step is a unit
+/// of the residual's fuel (an op decoded, a node visited, an `IN` member
+/// tested) or a charge it made to the command's entry meter. A unit of
+/// steps costs no more than a slot's allowance at the worst probed step,
+/// so the quota bounds a leg's CPU; the value is set inside the band 1 to
+/// 4 by the probe's rule (82 ns a step reads 1). Owner: an `INF.QL` leg.
+/// Crossing: none; a term.
+pub const QL_RESIDUAL_STEPS_PER_WORK: NonZeroU64 = NonZeroU64::MIN;
+const _: () = assert!(QL_RESIDUAL_STEPS_PER_WORK.get() <= 4, "the scale's band is 1 to 4");
+
+/// Fuel one residual evaluation may spend, any `judge`'s (ADR-0079 D6;
+/// ADR-0245 D7.4): what a whole leg pays at its start, its quota less a
+/// scan leg's group load and slot before its first record, at the scale.
+/// A charged leg hands each record the less of this and what its work has
+/// left. Owner: an `INF.QL` leg. Crossing: this whole cap spent is the
+/// statement's typed error; a hand-off below it spent is the leg's own
+/// budget, a page end with a cursor, and the next leg judges the record
+/// whole.
+// The plant: the cap read as the value before a residual was charged.
+pub const QL_PREDICATE_FUEL: u64 = if cfg!(inf_canary_ql_fuel_cap_built) {
+    1 << 20
+} else {
+    (QL_SCAN_QUOTA.get() as u64 - 2) * QL_RESIDUAL_STEPS_PER_WORK.get()
+};
+
+/// A record's residual steps as work units, rounded up (ADR-0245 D7.1,
+/// D7.2): the one place that divides by the scale.
+#[must_use]
+pub const fn residual_units(steps: u64) -> u64 {
+    steps.div_ceil(QL_RESIDUAL_STEPS_PER_WORK.get())
+}
+
 // A page resumed `Within` its frontier's entry re-reads that entry, so it
 // needs one more to consume one: a quota of 1 would end every such page
 // `Budget` with no position.
@@ -54,9 +83,10 @@ const _: () = assert!(
     "a scan leg's quota pays one whole group"
 );
 
-/// The soft mark of a `.SCAN` leg's budgets (ADR-0141 D5): with any of its
-/// items, bytes or work at or past three quarters, a leg ends at the next
-/// home-group boundary, so a resumed page rarely starts inside a group.
+/// The soft mark of a `.SCAN` leg's budgets (ADR-0245 D5): with any of its
+/// items, bytes or work, its residual's units among it, at or past three
+/// quarters, a leg ends at the next home-group boundary, so a resumed page
+/// rarely starts inside a group.
 /// Owner: the scan leg, which hands it to the walk. Crossing: the leg ends
 /// `Budget` at a boundary position.
 pub const QL_SCAN_SOFT: inf_store::SoftMark =

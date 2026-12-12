@@ -437,10 +437,13 @@ pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 #[cfg(feature = "query")]
 const _: () = assert!(QL_RECEIVERS > QL_REFILL_ROUNDS_MAX, "a cell's leg and every round");
 
-/// `.SCAN` legs one cell starts a second (ADR-0241 D6, A1.2): the rate of
-/// the cell's one token bucket. Owner: the cell's scan pace, which alone
+/// `.SCAN` legs one cell starts a second at most (ADR-0241 D6, A1.2): the
+/// rate of the cell's one token bucket, a token paying for one leg's
+/// `QL_SCAN_QUOTA` work units. Owner: the cell's scan pace, which alone
 /// reads it. Crossing: paced: a leg that finds no token parks until the
-/// next, never refused for the rate.
+/// next, never refused for the rate; a leg that spent u units, more than
+/// `QL_SCAN_QUOTA`, moves the next token ⌈u ÷ quota⌉ − 1 intervals later,
+/// and one that spent fewer is refunded nothing (ADR-0241 A2.1).
 #[cfg(feature = "query")]
 pub const QL_SCAN_LEGS_PER_SEC: NonZeroU32 = NonZeroU32::MIN.saturating_add(500 - 1);
 

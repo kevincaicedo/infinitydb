@@ -196,12 +196,82 @@ fn fp15(hash: u64) -> u16 {
     ((hash >> 42) & 0x7FFF) as u16
 }
 
-/// Takes one unit of a walk's work, or answers `false` with none left.
-#[inline]
-fn spend(work: &mut u64) -> bool {
-    let Some(left) = work.checked_sub(1) else { return false };
-    *work = left;
-    true
+/// A leg's one work counter (ADR-0245 D5, D7.2): the units it may spend
+/// and the units it spent, its walk's or its pager's and its residual's.
+/// The walk takes a unit only while one is left and stops before what it
+/// cannot pay; a residual's units are debited whole after the record ran,
+/// past the limit if they pass it, and the counter then reads as spent, so
+/// the leg ends at its next charge. The store sees units, never fuel or a
+/// scale. Width: a leg spends at most its limit and one record's units, a
+/// `u64` no leg nears; the sums saturate there rather than wrap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegWork {
+    limit: u64,
+    spent: u64,
+    /// Units debited by the leg's residual, its records' charges.
+    debited: u64,
+    /// The most units of one debit counted after the work they paid for ran
+    /// (a residual's meter part, ADR-0245 D7.6): the one overrun a leg's
+    /// bound excuses.
+    late: u64,
+}
+
+impl LegWork {
+    /// A counter of `limit` units, none spent.
+    #[must_use]
+    pub const fn new(limit: u64) -> LegWork {
+        LegWork { limit, spent: 0, debited: 0, late: 0 }
+    }
+
+    /// The units the leg may spend.
+    #[must_use]
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// The units spent, past the limit by at most one debit.
+    #[must_use]
+    pub fn spent(&self) -> u64 {
+        self.spent
+    }
+
+    /// The units left: none once a debit passed the limit.
+    #[must_use]
+    pub fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.spent)
+    }
+
+    /// The units the residual's debits took, the walk's or pager's excluded.
+    #[must_use]
+    pub fn debited(&self) -> u64 {
+        self.debited
+    }
+
+    /// The most late units of one debit.
+    #[must_use]
+    pub fn late(&self) -> u64 {
+        self.late
+    }
+
+    /// Takes one unit of the walk's or the pager's, or answers `false` with
+    /// none left.
+    #[inline]
+    pub fn spend_one(&mut self) -> bool {
+        if self.spent >= self.limit {
+            return false;
+        }
+        self.spent += 1;
+        true
+    }
+
+    /// Debits `units` whole, past the limit if they pass it; `late` of them
+    /// were counted after the work they paid for ran.
+    pub fn debit(&mut self, units: u64, late: u64) {
+        debug_assert!(late <= units, "a debit's late part is part of it");
+        self.spent = self.spent.saturating_add(units);
+        self.debited = self.debited.saturating_add(units);
+        self.late = self.late.max(late);
+    }
 }
 
 /// Per-cell record index. Stores 48-bit addresses only; their meaning is
@@ -683,22 +753,23 @@ impl<M: SlotMode> Index<M> {
     /// One home group's probe chain, resumable at a [`ChainPos`] (ADR-0117
     /// D2): visits every live slot from the position (or the chain's head
     /// when `resume` is `None`, another table's or predates a rebuild), handing `visit`
-    /// the slot index and its position; `visit` returns `false` to stop
-    /// *before* consuming that slot, and the position comes back so the
-    /// next call resumes exactly there. `None` = the chain ended.
+    /// the slot index, its position and the walk's counter; `visit` returns
+    /// `false` to stop *before* consuming that slot, and the position comes
+    /// back so the next call resumes exactly there. `None` = the chain ended.
     ///
     /// `work` is charged here, one unit a group loaded and one an occupied
     /// slot examined, whatever its home, and the walk stops before the
-    /// group or slot it cannot pay for (ADR-0141 D5): a visitor sees home
+    /// group or slot it cannot pay for (ADR-0245 D5): a visitor sees home
     /// slots alone and a group of tombstones never calls it, so no visitor
-    /// can bound the walk. A caller with no budget passes `u64::MAX`, more
-    /// than a chain holds.
+    /// can bound the walk. The visit is handed the same counter, which a
+    /// leg's residual debits (D7.2). A caller with no budget passes
+    /// [`LegWork::new`] of `u64::MAX`, more than a chain holds.
     fn walk_chain(
         &self,
         home_group: usize,
         resume: Option<ChainPos>,
-        work: &mut u64,
-        mut visit: impl FnMut(usize, ChainPos) -> bool,
+        work: &mut LegWork,
+        mut visit: impl FnMut(usize, ChainPos, &mut LegWork) -> bool,
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
         let home = home_group & mask;
@@ -716,16 +787,16 @@ impl<M: SlotMode> Index<M> {
         // The plant: work is charged by the scan's visitor, at home slots alone.
         let charged = !cfg!(inf_canary_scan_work_in_visitor);
         loop {
-            if charged && !spend(work) {
+            if charged && !work.spend_one() {
                 return Some(pos);
             }
             let ctrl = self.ctrl_group(pos.group);
             while pos.slot < GROUP {
                 if ctrl[pos.slot] & 0x80 == 0 {
-                    if charged && !spend(work) {
+                    if charged && !work.spend_one() {
                         return Some(pos);
                     }
-                    if !visit(pos.group * GROUP + pos.slot, pos) {
+                    if !visit(pos.group * GROUP + pos.slot, pos, work) {
                         return Some(pos);
                     }
                 }
@@ -753,27 +824,30 @@ impl<M: SlotMode> Index<M> {
         hash_of: impl FnMut(M::Addr) -> u64,
         emit: impl FnMut(M::Addr, ChainPos) -> bool,
     ) -> Option<ChainPos> {
-        let mut unbudgeted = u64::MAX;
+        let mut unbudgeted = LegWork::new(u64::MAX);
+        let mut emit = emit;
+        let emit = |addr, pos, _: &mut LegWork| emit(addr, pos);
         self.scan_home_group_charged(home_group, resume, &mut unbudgeted, hash_of, emit)
     }
 
     /// [`scan_home_group_from`](Self::scan_home_group_from) under a work
-    /// budget, charged by the walk itself (ADR-0141 D5): a `.SCAN` leg's
+    /// budget, charged by the walk itself (ADR-0245 D5): a `.SCAN` leg's
     /// chain. It stops before the group or slot `work` cannot pay for, and
-    /// that position comes back as a stop of `emit`'s would.
+    /// that position comes back as a stop of `emit`'s would; `emit` is
+    /// handed `work` with each home slot, for the leg's residual to debit.
     pub(crate) fn scan_home_group_charged(
         &self,
         home_group: usize,
         resume: Option<ChainPos>,
-        work: &mut u64,
+        work: &mut LegWork,
         mut hash_of: impl FnMut(M::Addr) -> u64,
-        mut emit: impl FnMut(M::Addr, ChainPos) -> bool,
+        mut emit: impl FnMut(M::Addr, ChainPos, &mut LegWork) -> bool,
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
         let home = home_group & mask;
-        self.walk_chain(home_group, resume, work, |slot, pos| {
+        self.walk_chain(home_group, resume, work, |slot, pos, work| {
             let addr = M::addr_from_raw(self.slots[slot].addr_raw());
-            (hash_of(addr) as usize) & mask != home || emit(addr, pos)
+            (hash_of(addr) as usize) & mask != home || emit(addr, pos, work)
         })
     }
 
@@ -829,8 +903,8 @@ impl<M: SlotMode> Index<M> {
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
         let home = home_group & mask;
-        let mut unbudgeted = u64::MAX;
-        self.walk_chain(home_group, resume, &mut unbudgeted, |slot, pos| {
+        let mut unbudgeted = LegWork::new(u64::MAX);
+        self.walk_chain(home_group, resume, &mut unbudgeted, |slot, pos, _| {
             let hash = M::ext_hash(&self.ext, slot);
             (hash as usize) & mask != home
                 || emit(M::addr_from_raw(self.slots[slot].addr_raw()), hash, pos)
@@ -1432,21 +1506,21 @@ mod tests {
         let index = chained_table(CHAIN_TARGET, 410, false);
         let hash_of = |addr: ArenaAddr| !CHAIN_TARGET & !0x1FF | addr.to_raw() << 9 | 1;
         for budget in [1u64, 2, 17, 100, 2_048] {
-            let mut work = budget;
+            let mut work = LegWork::new(budget);
             let mut visits = 0u32;
             let stopped = index.scan_home_group_charged(
                 CHAIN_TARGET as usize,
                 None,
                 &mut work,
                 hash_of,
-                |_, _| {
+                |_, _, _| {
                     visits += 1;
                     true
                 },
             );
             assert_eq!(visits, 0, "no slot is the home's");
             let stopped = stopped.expect("a chain of 410 groups walked within its work");
-            assert_eq!(work, 0, "budget {budget}: spent whole before it stopped");
+            assert_eq!(work.left(), 0, "budget {budget}: spent whole before it stopped");
             // A group costs its load and its 16 occupied slots: the walk
             // stops before the slot, or the load, the rest cannot pay for.
             let per_group = 1 + GROUP as u64;
@@ -1472,35 +1546,36 @@ mod tests {
         assert_eq!(index.len(), 0, "every entry removed");
         let hash_of = |_: ArenaAddr| -> u64 { panic!("a tombstone hands no address") };
         for budget in [1u64, 2, 17, 100, 410] {
-            let mut work = budget;
+            let mut work = LegWork::new(budget);
             let mut visits = 0u32;
             let stopped = index.scan_home_group_charged(
                 CHAIN_TARGET as usize,
                 None,
                 &mut work,
                 hash_of,
-                |_, _| {
+                |_, _, _| {
                     visits += 1;
                     true
                 },
             );
             assert_eq!(visits, 0, "no slot is occupied");
             let stopped = stopped.expect("a chain of 410 tombstone groups walked within its work");
-            assert_eq!(work, 0, "budget {budget}: spent whole before it stopped");
+            assert_eq!(work.left(), 0, "budget {budget}: spent whole before it stopped");
             assert_eq!(stopped.stride() as u64, budget, "budget {budget}: a group a unit");
             assert_eq!(stopped.slot(), 0, "budget {budget}: before the group it cannot load");
         }
         // The group past the 410 holds an `EMPTY`: a budget that loads it
         // reaches the chain's end.
-        let mut work = 411;
+        let mut work = LegWork::new(411);
         let end = index.scan_home_group_charged(
             CHAIN_TARGET as usize,
             None,
             &mut work,
             hash_of,
-            |_, _| true,
+            |_, _, _| true,
         );
-        assert_eq!((end, work), (None, 0), "the chain ends at its first group with an EMPTY");
+        let ended = (end, work.left());
+        assert_eq!(ended, (None, 0), "the chain ends at its first group with an EMPTY");
     }
 
     /// The home group of every entry of [`one_chain`].

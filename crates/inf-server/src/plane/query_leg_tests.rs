@@ -856,10 +856,71 @@ fn leg_at(rig: &Rig, id: u32, limit: u64, leg: Leg) -> Vec<u8> {
         Leg::RangeCount => {
             answered(rig, QueryLeg::Count { program: &program, resume: None, bound: quota })
         }
-        Leg::ScanPage => scan_leg(rig, &program, None, (quota.get(), 10)),
-        Leg::ScanCount => scan_leg(rig, &program, None, (quota.get(), 0)),
+        Leg::ScanPage => {
+            past_any_push(rig);
+            scan_leg(rig, &program, None, (quota.get(), ten.get()))
+        }
+        Leg::ScanCount => {
+            past_any_push(rig);
+            scan_leg(rig, &program, None, (quota.get(), 0))
+        }
     };
-    reply.expect("a leg's reply")
+    unstamped(leg, &reply.expect("a leg's reply"), ten)
+}
+
+/// Moves cell 1's clock past any token a scan leg before this one pushed,
+/// so this leg walks rather than parks. A leg past its quota moves the next
+/// token an interval for each quota past the first, on its error as on its
+/// answer (ADR-0241 A2.1), and it spends at most its group and slot, a
+/// record's whole cap and the meter's whole limit, each step at most a unit.
+fn past_any_push(rig: &Rig) {
+    use inf_query::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
+    let units = QL_PREDICATE_FUEL.saturating_add(inf_doc::limits::PATH_WALK_ENTRIES_MAX);
+    let intervals = units.saturating_add(2).div_ceil(u64::from(QL_SCAN_QUOTA.get()));
+    let push = crate::limits::QL_SCAN_TOKEN_INTERVAL.0.saturating_mul(intervals);
+    let shared = &rig.cells[1].plane.shared;
+    shared.now.set(shared.now.get().saturating_add(inf_foundation::time::Nanos(push)));
+}
+
+/// A leg's reply with a scan position's table stamp read as one. The stamp
+/// names the namespace's own table (ADR-0245 D5), so two namespaces whose
+/// legs answer alike differ there, and a scan leg whose record spends past
+/// its work ends at a position (ADR-0245 D7.6). Any other reply, a
+/// statement's error among them, is returned as it is. `items`: what a
+/// scan page leg was sent.
+fn unstamped(leg: Leg, reply: &[u8], items: core::num::NonZeroU32) -> Vec<u8> {
+    use inf_fabric::{ScanPosition, decode_scan_count_reply, decode_scan_reply, encode_scan_reply};
+    let one = core::num::NonZeroU64::MIN;
+    let stamped_one = |next: Option<ScanPosition>| {
+        next.map(|at| match at {
+            ScanPosition::Boundary { home, .. } => ScanPosition::Boundary { instance: one, home },
+            ScanPosition::InGroup { home, epoch, stride, slot, .. } => {
+                ScanPosition::InGroup { instance: one, home, epoch, stride, slot }
+            }
+        })
+    };
+    let quota = inf_query::limits::QL_SCAN_QUOTA;
+    let mut out = Vec::new();
+    match leg {
+        Leg::PointPage | Leg::PointCount | Leg::RangePage | Leg::RangeCount => {
+            out.extend_from_slice(reply);
+        }
+        Leg::ScanPage => match decode_scan_reply(reply, quota, items) {
+            Ok(mut page) => {
+                page.next = stamped_one(page.next);
+                encode_scan_reply(&page, &mut out);
+            }
+            Err(_) => out.extend_from_slice(reply),
+        },
+        Leg::ScanCount => match decode_scan_count_reply(reply, quota) {
+            Ok(mut count) => {
+                count.next = stamped_one(count.next);
+                encode_scan_reply(&count, &mut out);
+            }
+            Err(_) => out.extend_from_slice(reply),
+        },
+    }
+    out
 }
 
 /// ADR-0244 D1, OD-3 (a): every `INF.QL` leg start meters at its
