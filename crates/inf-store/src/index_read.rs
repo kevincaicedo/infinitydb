@@ -75,6 +75,16 @@ pub struct IndexMember<'a> {
 }
 
 impl<'a> IndexMember<'a> {
+    /// A live record as a member: a `.SCAN` leg's, which no entry names.
+    pub(crate) fn live(record: RecordView<'a>, root: MatchValue<'a>) -> IndexMember<'a> {
+        IndexMember { key: record.key(), root, record, expired: false }
+    }
+
+    /// The record's bytes, for a reader's stored write.
+    pub(crate) fn record(&self) -> RecordView<'a> {
+        self.record
+    }
+
     /// The record's full primary key.
     #[must_use]
     pub fn key(&self) -> &'a [u8] {
@@ -306,8 +316,10 @@ impl<'a> IndexView<'a> {
         let root = doc_root_at(self.arena, self.docs, addr, record.encoded_len())?;
         let expired = record.is_expired(self.now);
         // The plant: no expired record is listed, so none is reaped.
-        if expired && self.reaps.len() < IDX_READ_REAPS_MAX && !cfg!(inf_canary_idx_read_reaps_none)
-        {
+        // The plant: the cap is read as no cap at the listing site.
+        let cap =
+            if cfg!(inf_canary_read_reaps_uncapped) { usize::MAX } else { IDX_READ_REAPS_MAX };
+        if expired && self.reaps.len() < cap && !cfg!(inf_canary_idx_read_reaps_none) {
             self.reaps.push(addr);
         }
         Some(IndexMember { key: record.key(), root, record, expired })
@@ -335,7 +347,7 @@ impl<'a> IndexView<'a> {
 
 /// A leg's write of a record's stored bytes, an index member's or a
 /// point's: one path, so both meet the same freeze bound and fault point.
-fn write_leg_stored(
+pub(crate) fn write_leg_stored(
     docs: &DocStore,
     record: RecordView<'_>,
     out: &mut Vec<u8>,

@@ -412,6 +412,28 @@ fn an_expired_record_a_leg_meets_is_reaped_after_the_read() {
     assert_eq!(records(&ks), 1, "the live record is kept");
 }
 
+/// An index read lists at most `IDX_READ_REAPS_MAX` expired records to reap
+/// after it (ADR-0241 D7): a leg that meets 257 passes each as absent, 256
+/// are reaped, and the 257th stays for the wheel. Planted
+/// (`read_reaps_uncapped`), the cap is no cap at the listing site, and the
+/// 257th is reaped.
+#[test]
+fn an_index_read_reaps_at_most_its_cap_of_expired_records() {
+    let over = inf_store::limits::IDX_READ_REAPS_MAX + 1;
+    let deadline = Some(Nanos(T0.0 + 1_000_000_000));
+    let keys: Vec<Vec<u8>> = (0..over).map(|i| format!("k:{i}").into_bytes()).collect();
+    let docs: Vec<(&[u8], i64, Option<Nanos>)> =
+        keys.iter().zip(0i64..).map(|(key, v)| (&key[..], v, deadline)).collect();
+    let mut ks = fixture(&docs);
+    let all = RangeEdge::Unbounded;
+    let later = Nanos(T0.0 + 2_000_000_000);
+    let page = leg_at(&mut ks, &request(&all, &all), ROOM, later).expect("a page");
+    assert!(pks(&page).is_empty(), "an expired record is passed as absent");
+    let db = ks.db(0).expect("db 0");
+    assert_eq!(db.stats().expired_lazy, over as u64 - 1, "the list's reaps");
+    assert_eq!(db.len(), 1, "the 257th is reaped by the wheel, not the read");
+}
+
 /// Inside an alias group resume goes by the full primary key (ADR-0141 D2):
 /// `W`'s own cell seeks within `W`'s entry and passes the group's records
 /// up to `W.pk`. Planted (`merge_own_cell_after`), `seek_for` sends the own

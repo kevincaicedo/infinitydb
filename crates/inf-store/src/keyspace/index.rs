@@ -779,6 +779,35 @@ impl Keyspace {
         out
     }
 
+    /// A `.SCAN` leg's read of `ns`'s record table on this cell (ADR-0141
+    /// D5): no index and no gate. `read` walks the table through the view;
+    /// `None`: no store of `ns` is here, so the cell's table is empty. `now`
+    /// is the read's one clock: an expired record the walk meets is passed
+    /// as absent, and the first `IDX_READ_REAPS_MAX` of them are reaped by
+    /// the store's expiry path after `read` returns (ADR-0241 D7).
+    #[cfg(feature = "doc")]
+    pub fn with_scan<R>(
+        &mut self,
+        ns: NsId,
+        now: Nanos,
+        read: impl FnOnce(&mut crate::ScanView<'_>) -> R,
+    ) -> Option<R> {
+        let (out, reaps) = {
+            let store = self.existing_store(ns)?;
+            let arena: &inf_alloc::Arena = &store.arena;
+            let index: &crate::index::Index = &store.index;
+            let mut view = crate::ScanView::new((arena, index, &store.docs), store.cfg.hasher, now);
+            let out = read(&mut view);
+            (out, view.into_reaps())
+        };
+        if !reaps.is_empty()
+            && let Some(mut store) = self.existing_store_mut(ns)
+        {
+            store.reap_expired_listed(reaps, now);
+        }
+        Some(out)
+    }
+
     /// The one gate a read of an index passes (ADR-0215 D5; ADR-0142 D4):
     /// the binding against the catalog, then the index's state on this cell,
     /// before any entry is read. `read` runs on the serving tree; what it

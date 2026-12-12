@@ -42,6 +42,11 @@ impl InstanceId {
     pub(crate) fn get(self) -> u64 {
         self.0.get()
     }
+
+    /// The stamp as a `.SCAN` position carries it (ADR-0141 A1.1).
+    pub(crate) fn nonzero(self) -> NonZeroU64 {
+        self.0
+    }
 }
 
 /// The bound every stamp of a cell stays below: under 2^63, so a stamp
