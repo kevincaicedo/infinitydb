@@ -19,7 +19,7 @@ use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::resp::{connect, parse_info, request};
 
-mod loop_scrape;
+pub(crate) mod loop_scrape;
 pub(crate) mod proc;
 mod saturation;
 pub(crate) mod serving;
@@ -597,6 +597,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "s37-controls",
         // M4.5-S42 (ADR-0091 D6): the stock first-boot row.
         "only-s42",
+        "only-s14",
         // M4.5-S34 (2026-08-25): the m2 everysec penalty row alone (the
         // barrier-class A/B leg).
         "only-everysec",
@@ -722,6 +723,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "index-memory-base",
         // M4.5-S42 / M4.5-S34.
         "only-s42",
+        "only-s14",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).

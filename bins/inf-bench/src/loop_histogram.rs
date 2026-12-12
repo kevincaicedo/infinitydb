@@ -131,6 +131,25 @@ impl Snapshot {
     }
 }
 
+/// One cell's iterations a bucket over a window: `after` less `before`,
+/// both of one cell and one incarnation (ADR-0136 D1, D6).
+pub fn window_counts(before: &Snapshot, after: &Snapshot) -> Result<Vec<u64>, String> {
+    if before.cell != after.cell || before.cells != after.cells || before.run_id != after.run_id {
+        return Err("loop histogram identity changed across window".into());
+    }
+    let counts: Vec<u64> = before
+        .counts
+        .iter()
+        .zip(after.counts.iter())
+        .map(|(&begin, &end)| delta(begin, end, "loop histogram bucket"))
+        .collect::<Result<_, _>>()?;
+    let samples = delta(before.samples, after.samples, "loop histogram samples")?;
+    if counts.iter().sum::<u64>() != samples {
+        return Err("inconsistent loop histogram delta".into());
+    }
+    Ok(counts)
+}
+
 #[derive(Debug)]
 pub struct CellWindow {
     pub cell: u16,

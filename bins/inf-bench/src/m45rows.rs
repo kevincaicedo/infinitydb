@@ -59,6 +59,7 @@ mod s39b;
 mod s39d;
 mod s40;
 mod s42;
+pub(crate) mod scan_storm;
 
 use s37::{
     S37_DEFAULT_KEYS, S37_DEL_DEFAULT_CYCLES, S37_DEL_DEFAULT_KEYS, s37_row, s37_ticketed_del_row,
@@ -165,6 +166,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let only_s37 = flags.bool("only-s37");
     // `--only-s42` (M4.5-S42, ADR-0091 D6): the stock first-boot row.
     let only_s42 = flags.bool("only-s42");
+    // `--only-s14`: row 6, the `.SCAN` foreground storm (ADR-0241 D6).
+    let only_s14 = flags.bool("only-s14");
     if usize::from(only_s27)
         + usize::from(only_s29)
         + usize::from(only_s35)
@@ -174,10 +177,11 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         + usize::from(only_s40)
         + usize::from(only_s37)
         + usize::from(only_s42)
+        + usize::from(only_s14)
         > 1
     {
-        return Err("--only-s27, --only-s29, --only-s35, --only-s36, --only-s37, --only-s39b, \
-                    --only-s39d, --only-s40 and --only-s42 exclude each other"
+        return Err("--only-s14, --only-s27, --only-s29, --only-s35, --only-s36, --only-s37, \
+                    --only-s39b, --only-s39d, --only-s40 and --only-s42 exclude each other"
             .into());
     }
 
@@ -250,6 +254,19 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S39b row only · \
                  {arms_note}"
             ),
+        );
+    }
+    if only_s14 {
+        m.note("--only-s14: every other row was skipped; their gate keys are absent");
+        scan_storm::scan_storm_row(&infinityd, &data_root, &mut m)?;
+        return finish_report(
+            "m4.5",
+            &gates_list,
+            &m,
+            env_ok,
+            reference_box,
+            &artifacts_root,
+            &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
         );
     }
     if only_s42 {
