@@ -393,10 +393,40 @@ A paging client cannot assume:
 
 ## 9. EXPLAIN
 
-`INF.QL EXPLAIN <stmt>` renders the compiled access program —
-deterministic text, stable field order: namespace id, projection, limit,
-the one access step (typed bounds where the S02 debug decoder applies;
-`hex:` for boundary byte strings no canonical key produces, e.g. a
-`begins_with` prefix-successor), and the residual op listing. The golden
-outputs in the S09 suite are the rendering contract; S12 wires the
-command surface and renders these bytes, never a re-derivation.
+`INF.QL EXPLAIN '<statement>'`, `EXPLAIN` in any letter case, compiles
+the statement as `INF.QL` compiles it, through the same statement cache
+and against the same catalog of the connection's cell, and runs nothing:
+no index or record is read and no other cell is asked. It answers one
+bulk string, the same bytes in RESP2 and RESP3, of lines that each end
+`\n`, in a stable order: namespace id, projection, limit when the
+statement has one, the one access step (typed bounds where the index-key
+decoder applies; `hex:` for boundary byte strings no canonical key
+produces, e.g. a `begins_with` prefix-successor), and the residual's op
+listing. The text is rendered from the compiled program's bytes, the
+bytes each cell's leg of the statement runs, never re-derived from the
+statement. The golden outputs of the statement suite are the rendering
+contract.
+
+A statement the compiler refuses answers its line, as `INF.QL` answers
+it (§7). `INF.QL EXPLAIN` with no statement, or with a word after the
+statement, is `ERR wrong number of arguments for 'inf.ql|explain'
+command`. Any other word in `EXPLAIN`'s place is a statement, so a
+misspelt `EXPLAIN` reaches the compiler and is refused; `EXPLAIN` alone
+as a statement is `expected SELECT at offset 0`.
+
+## 10. What `INFO` counts
+
+`INFO tripwires` carries each cell's `INF.QL` counters, each moved by one
+an event and never down, published once a maintenance pass:
+
+| Line | Counts |
+|---|---|
+| `query_statements` | `INF.QL '<statement>'` calls with no cursor, whatever they answered |
+| `query_pages` | `INF.QL` calls answered with a page, a first page or a resumed one |
+| `query_rejections_<class>` | `INF.QL` calls answered with a line, by class: `text` (size, syntax, a production outside the subset, a word past the cursor), `no_access_path` (no key condition an index or the primary key serves), `resolution` (the namespace or index named, and how it binds), `cursor` (a cursor not the statement's, a moved binding, a restarted scan), `capacity` (the `TRYAGAIN` and limit lines), `leg` (a cell's own error, relayed), `internal` (a broken invariant) |
+| `query_cache_hits`, `_misses`, `_evictions`, `_invalidations` | the cell's statement cache, `INF.QL` and `INF.QL EXPLAIN` lookups alike |
+| `query_fuel_exhaustions` | legs on this cell whose residual ran out of fuel |
+
+The statement, page and rejection lines are the coordinator's, the cell
+the client's connection is on; `INF.QL EXPLAIN` moves only the cache's.
+A `.SCAN` page is also a `scan_consent_uses`.
