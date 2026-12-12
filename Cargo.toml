@@ -339,6 +339,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_lastsave_floor_skipped)',
     'cfg(inf_canary_lazy_participation)',
     'cfg(inf_canary_ledger_rotation_unpaced)',
+    'cfg(inf_canary_leg_expires_at_deadline)',
     'cfg(inf_canary_leg_frame_unreserved)',
     'cfg(inf_canary_leg_page_unchecked)',
     'cfg(inf_canary_leg_passes_unfit)',
