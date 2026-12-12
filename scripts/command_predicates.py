@@ -125,6 +125,7 @@ TABLE_DATA = {
     ("crates/inf-wire/src/command/table_tests.rs", "static FIXTURES"): 9,
     ("crates/inf-wire/src/command/table_tests.rs", "static FULL"): 16,
     ("crates/inf-wire/src/command/table_tests.rs", "static QUERY"): 2,
+    ("crates/inf-wire/src/command/table_tests.rs", "static SHIPPED_QL"): 2,
 }
 # The one function that reads a form's slot (`SubId::slot`, private to the table's module):
 # check_rows's mark. A read anywhere else is a number a list can be keyed by.
