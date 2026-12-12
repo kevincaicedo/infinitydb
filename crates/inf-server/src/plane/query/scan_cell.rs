@@ -148,9 +148,14 @@ impl ScanCell {
         // when the leg walks or is refused: a route a parked leg alone holds.
         let permit = match self.here.reserve(key) {
             KeyedAdmission::Granted(permit) => permit,
-            // The gate's cap is the parked set's, and a key is minted once.
-            KeyedAdmission::Duplicate | KeyedAdmission::Full => {
-                debug_assert!(false, "an own leg's wait has a route while the set has room");
+            // Every route held, by parked legs and walked ones their tasks
+            // have not read: the set's capacity is in use.
+            KeyedAdmission::Full => {
+                self.note_refusal();
+                return HereArrival::Busy;
+            }
+            KeyedAdmission::Duplicate => {
+                debug_assert!(false, "a wait's key is minted once");
                 return HereArrival::Busy;
             }
         };
@@ -255,6 +260,14 @@ impl ScanCell {
         self.gauges.set(gauges);
     }
 
+    /// An own leg refused before the pace was asked: its wait found no
+    /// route.
+    fn note_refusal(&self) {
+        let mut gauges = self.gauges.get();
+        gauges.parked_refusals += 1;
+        self.gauges.set(gauges);
+    }
+
     /// A `.SCAN` page this cell coordinates.
     pub(in crate::plane) fn note_consent_use(&self) {
         let mut gauges = self.gauges.get();
@@ -279,11 +292,13 @@ impl ScanCell {
     pub(in crate::plane) fn gauges(&self) -> ScanGauges {
         let pace = self.pace.borrow();
         let counters = pace.counters();
+        let own = self.gauges.get();
+        let parked_bytes = pace.parked_bytes() as u64;
         ScanGauges {
-            parked_bytes: pace.parked_bytes() as u64,
+            parked_bytes,
             paced_waits: counters.paced_waits,
-            parked_refusals: counters.parked_refusals,
-            ..self.gauges.get()
+            parked_refusals: counters.parked_refusals + own.parked_refusals,
+            ..own
         }
     }
 }

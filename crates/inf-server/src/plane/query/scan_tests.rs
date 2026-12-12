@@ -237,6 +237,35 @@ fn an_own_leg_at_a_full_parked_set_answers_tryagain() {
     assert_eq!(reply.bytes(), b"-TRYAGAIN scan capacity in use\r\n");
 }
 
+/// An own leg's wait holds a route from its park until its task reads its
+/// reply: with every route held by parked legs and a walked one not yet
+/// read, an own arrival the pace has room for answers `Busy`, counted with
+/// the parked set's refusals, and takes nothing.
+#[test]
+fn an_own_leg_with_every_wait_route_held_answers_busy() {
+    let (rig, _) = rig_of(1, 0);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let now = shared.now.get();
+    let work = inf_query::limits::QL_SCAN_QUOTA;
+    let ask = query_leg::ScanAsk { at: None, work, items: None };
+    let taken = shared.scan.arrive_peer(&shared, (CellId(0), FabricToken(1)), (b"", ask), now);
+    assert!(matches!(taken, scan_cell::PeerArrival::Walk), "the token is taken");
+    let mut waits = Vec::new();
+    for _ in 0..QL_SCAN_PARKED_MAX {
+        match shared.scan.arrive_here(&shared, (b"", ask), now) {
+            scan_cell::HereArrival::Parked(wait) => waits.push(wait),
+            scan_cell::HereArrival::Walk | scan_cell::HereArrival::Busy => panic!("parked"),
+        }
+    }
+    let at = now.saturating_add(QL_SCAN_TOKEN_INTERVAL);
+    assert!(shared.scan.fire(&shared, at).is_some(), "one walked, the rest re-armed");
+    let refused = shared.scan.arrive_here(&shared, (b"", ask), at);
+    assert!(matches!(refused, scan_cell::HereArrival::Busy), "every route held");
+    let gauges = shared.scan.gauges();
+    assert_eq!((gauges.parked_refusals, gauges.paced_waits), (1, QL_SCAN_PARKED_MAX as u64));
+    drop(waits);
+}
+
 /// A token of another run is void (ADR-0141 D6): its page answers the stale
 /// line and the coordinator counts a restart of its cursor.
 #[test]
