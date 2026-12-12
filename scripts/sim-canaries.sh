@@ -2574,6 +2574,11 @@ ordered_rows=(
   # scan leg and an index leg. Planted, nothing is charged and a leg reads its quota of records.
   "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_a_scan_leg a scan leg consumed past its quota"
   "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_an_index_leg an index leg consumed past its quota"
+  # Consent is syntax (ADR-0238 D1): a statement with no key condition is the documented
+  # rejection, never a scan. Planted, the compiler's no-access-path arm compiles a scan with
+  # every conjunct residual: the golden's rejection line, and the wire's, answer a page.
+  "inf_canary_ql_scan_inferred crate-test inf-query test:partiql_suite partiql_suite_matches_golden golden mismatch"
+  "inf_canary_ql_scan_inferred crate-test infinityd test:ql_page ql_page_scan_consent is refused without consent"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"

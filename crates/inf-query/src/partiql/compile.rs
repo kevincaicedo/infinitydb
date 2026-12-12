@@ -156,7 +156,16 @@ fn resolve_ns_target<C: CatalogView>(
         let residual = (0..conjuncts.len()).filter(|&j| j != i).collect();
         return Ok((AccessStep::PkGet { key: key.clone().into_bytes() }, residual));
     }
-    let chosen = match_one_ready_index(conjuncts, ns, catalog)?;
+    let chosen = match match_one_ready_index(conjuncts, ns, catalog) {
+        // The plant: a missing key condition read as consent, every
+        // conjunct a residual. Consent is syntax (ADR-0238 D1).
+        Err(QlError { kind: QlErrorKind::NoAccessPath, .. })
+            if cfg!(inf_canary_ql_scan_inferred) =>
+        {
+            return Ok((AccessStep::Scan, keep_all(conjuncts)));
+        }
+        chosen => chosen?,
+    };
     fold_index_bounds(conjuncts, chosen, false)
 }
 
