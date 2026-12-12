@@ -113,7 +113,8 @@ pub fn encode_scan(scope: &ScanScope, resume: &ScanResume) -> Result<Token, Unen
 /// cell count.
 pub fn decode_scan(text: &[u8], scope: &ScanScope) -> Result<ScanResume, CursorError> {
     let bytes = unseal(text)?;
-    let frame = &bytes[..bytes.len().saturating_sub(super::TRAILER_BYTES)];
+    let (frame, _) =
+        bytes.split_last_chunk::<{ super::TRAILER_BYTES }>().ok_or(Cause::BytesTooShort.bad())?;
     let (cells, ns, resume, run) = parse_scan_frame(frame, scope).map_err(Cause::bad)?;
     if run != scope.run {
         return Err(Cause::Run.restart());

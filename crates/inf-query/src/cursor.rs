@@ -290,7 +290,7 @@ pub fn encode(scope: &CursorScope, resume: &CursorResume<'_>) -> Result<Token, U
 /// count, namespace, index or generation is not the live one.
 pub fn decode(text: &[u8], scope: &CursorScope) -> Result<Cursor, CursorError> {
     let bytes = unseal(text)?;
-    let frame = &bytes[..bytes.len().saturating_sub(TRAILER_BYTES)];
+    let (frame, _) = bytes.split_last_chunk::<TRAILER_BYTES>().ok_or(Cause::BytesTooShort.bad())?;
     let token = parse_frame(frame, scope).map_err(Cause::bad)?;
     live_cause(&token, scope).map_or(Ok(()), |cause| Err(cause.stale()))?;
     Ok(Cursor {
