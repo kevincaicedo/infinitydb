@@ -381,19 +381,32 @@ impl Life {
 
     /// Steps until `done`, at most `bound` steps: past it, `ql-stall`.
     pub(crate) fn wait(&mut self, what: &str, bound: u64, done: impl Fn(&Life) -> bool) -> bool {
+        self.until(what, bound, |life| done(life).then_some(())).is_some()
+    }
+
+    /// Polls, then steps, until `poll` yields, at most `bound` steps. Past the
+    /// bound `ql-stall` is pushed and the life stalls, so `None` always
+    /// carries its stall: no caller reads a hang as a value (ADR-0200 D7, a
+    /// bound that ends a hang).
+    pub(crate) fn until<T>(
+        &mut self,
+        what: impl std::fmt::Display,
+        bound: u64,
+        mut poll: impl FnMut(&mut Life) -> Option<T>,
+    ) -> Option<T> {
         for _ in 0..bound {
-            if done(self) {
-                return true;
+            if let Some(value) = poll(self) {
+                return Some(value);
             }
             if !self.step() {
-                return false;
+                return None;
             }
         }
         if !self.stalled {
             self.violations.push_named("ql-stall", format!("{what}: past {bound} steps"));
             self.stalled = true;
         }
-        false
+        None
     }
 
     pub(crate) fn mark(&self) -> Mark {
@@ -428,15 +441,17 @@ impl Life {
         self.conns[conn].recv(&mut self.node)
     }
 
-    /// One command and its reply, stepping the node until it arrives.
-    pub(crate) fn call(&mut self, conn: usize, argv: &[&[u8]]) -> Vec<u8> {
+    /// One command and its reply, stepping the node until it arrives; `None`
+    /// past a wait's bound, its `ql-stall` pushed.
+    pub(crate) fn call(&mut self, conn: usize, argv: &[&[u8]]) -> Option<Vec<u8>> {
         self.conns[conn].send(&mut self.node, argv);
         self.await_reply(conn)
     }
 
-    /// A call whose reply must be `want`, else `ql-premise`.
+    /// A call whose reply must be `want`, else `ql-premise`; false past a
+    /// wait's bound too, its `ql-stall` pushed.
     pub(crate) fn expect(&mut self, conn: usize, argv: &[&[u8]], want: &[u8]) -> bool {
-        let reply = self.call(conn, argv);
+        let Some(reply) = self.call(conn, argv) else { return false };
         if reply != want {
             let (got, cmd) = (String::from_utf8_lossy(&reply), String::from_utf8_lossy(argv[0]));
             self.violations.push_named("ql-premise", format!("{cmd} answered {got:?}"));
@@ -533,7 +548,7 @@ impl Life {
                 owed.push((conn, index));
             }
             for (conn, index) in owed {
-                let reply = self.await_reply(conn);
+                let Some(reply) = self.await_reply(conn) else { return false };
                 if reply != b"+OK\r\n" {
                     let text =
                         format!("corpus write answered {:?}", String::from_utf8_lossy(&reply));
@@ -546,17 +561,12 @@ impl Life {
         true
     }
 
-    /// Steps until `conn`'s next reply arrives, at most a wait's bound.
-    pub(crate) fn await_reply(&mut self, conn: usize) -> Vec<u8> {
-        for _ in 0..WAIT_STEPS_MAX {
-            if let Some(got) = self.recv(conn) {
-                return got;
-            }
-            if !self.step() {
-                break;
-            }
-        }
-        b"(no reply)".to_vec()
+    /// Steps until `conn`'s next reply arrives, at most a wait's bound; `None`
+    /// past it, its `ql-stall` pushed.
+    pub(crate) fn await_reply(&mut self, conn: usize) -> Option<Vec<u8>> {
+        self.until(format_args!("a reply on connection {conn}"), WAIT_STEPS_MAX, |life| {
+            life.recv(conn)
+        })
     }
 }
 
@@ -771,7 +781,7 @@ impl Life {
     fn premise(&mut self, conn: usize, ns: &str) -> bool {
         let Some(key) = self.keys.first().cloned() else { return false };
         let used = self.expect(conn, &[b"INF.NS", b"USE", ns.as_bytes()], b"+OK\r\n");
-        let reply = self.call(conn, &[b"JSON.GET", &key.pk]);
+        let Some(reply) = self.call(conn, &[b"JSON.GET", &key.pk]) else { return false };
         let history = self.shadow_ns.and_then(|ns| self.shadow.history(ns, &key.pk));
         let stamp = history.and_then(|h| h.segments.last()).and_then(|s| s.version);
         let want = stamp.map(|stamp| {
@@ -801,7 +811,9 @@ impl Life {
         let text = format!("SELECT COUNT(*) FROM {ns}.by_p WHERE p >= 0 AND p < 1");
         let start = self.steps;
         while self.steps - start < WAIT_STEPS_MAX {
-            let reply = self.call(conn, &[b"INF.QL", text.as_bytes()]);
+            let Some(reply) = self.call(conn, &[b"INF.QL", text.as_bytes()]) else {
+                return false;
+            };
             if Page::parse(&reply).is_some() {
                 return true;
             }
@@ -809,9 +821,6 @@ impl Life {
             if !line.is_some_and(|line| lines::allowed(classes, false, line)) {
                 let got = String::from_utf8_lossy(&reply[..reply.len().min(160)]).into_owned();
                 self.violations.push_named("ql-line", format!("the readiness wait: {got:?}"));
-                return false;
-            }
-            if self.stalled {
                 return false;
             }
         }

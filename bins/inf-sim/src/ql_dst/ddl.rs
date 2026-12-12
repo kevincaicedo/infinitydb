@@ -257,7 +257,7 @@ fn round(
     let statement = statement(life, scenario, n);
     let label = format!("round {n} ({ddl:?} {when:?}) on conn {conn}");
     let mut open = Open::new(statement.clone(), ns, life.mark(), label.clone());
-    let (ending, recv) = page(life, conn, &mut open, &[Class::Quiet]);
+    let Some((ending, recv)) = page(life, conn, &mut open, &[Class::Quiet]) else { return false };
     if let Some(ending) = ending {
         // Page 1 ended the statement: the round holds no cursor and meets
         // nothing (the life's `rounds_moved` falls short).
@@ -278,10 +278,7 @@ fn round(
             let offset = life.draw(scenario.mid_offset_max + 1);
             let sent = mid(life, rig, conn, &mut open, (ddl, line_class), offset);
             // The statement ended at page 2; `c` was issued before the DDL's send.
-            sent && {
-                old(life, conn, (&statement, &cursor), line_class, &label);
-                !life.stalled
-            }
+            sent && old(life, conn, (&statement, &cursor), line_class, &label).is_some()
         }
     };
     if !sent || !restore(life, scenario, rig, (conn, ddl)) {
@@ -291,27 +288,29 @@ fn round(
         resume(life, writers);
     }
     // The moved index serves again: the old cursor owes the stale line alone.
-    old(life, conn, (&statement, &cursor), Class::MovedServing, &label);
+    if old(life, conn, (&statement, &cursor), Class::MovedServing, &label).is_none() {
+        return false;
+    }
     life.tally.rounds_moved += 1;
     !life.stalled && reissue(life, conn, statement, &label)
 }
 
 /// Sends `open`'s next request on `conn`, awaits its reply and judges it
 /// against `classes` (W1, W5, W8): the statement's ending, if it ended, and
-/// the reply's mark.
+/// the reply's mark; `None` when no reply came (its `ql-stall` pushed).
 fn page(
     life: &mut Life,
     conn: usize,
     open: &mut Open,
     classes: &[Class],
-) -> (Option<Ending>, Mark) {
+) -> Option<(Option<Ending>, Mark)> {
     let argv = open.argv();
     open.sent = life.send(conn, &argv);
-    let reply = life.await_reply(conn);
+    let reply = life.await_reply(conn)?;
     let recv = life.mark();
     let (tally, violations) = (&mut life.tally, &mut life.violations);
     let ending = judge::reply(&life.shadow, open, (&reply, &recv), classes, (tally, violations));
-    (ending, recv)
+    Some((ending, recv))
 }
 
 /// W2 and W3 over a statement that ended at `last`.
@@ -322,32 +321,33 @@ fn end(life: &mut Life, open: &Open, ending: Ending, last: &Mark) {
 
 /// The old cursor sent back unchanged with its statement on `conn`. W6 owes a
 /// line, never a page (`ql-cursor-moved`), and W5 a line of `class`'s set
-/// (`ql-line`). The line when allowed, and the reply's mark.
+/// (`ql-line`). The line when allowed, and the reply's mark; `None` when no
+/// reply came (its `ql-stall` pushed).
 fn old(
     life: &mut Life,
     conn: usize,
     (statement, cursor): (&Statement, &[u8]),
     class: Class,
     label: &str,
-) -> (Option<Line>, Mark) {
+) -> Option<(Option<Line>, Mark)> {
     let text = statement.text();
-    let reply = life.call(conn, &[b"INF.QL", &text, cursor]);
+    let reply = life.call(conn, &[b"INF.QL", &text, cursor])?;
     let recv = life.mark();
     if Page::parse(&reply).is_some() {
         let what = format!("{label}: the old cursor answered a page where {class:?} owes a line");
         life.violations.push_named("ql-cursor-moved", what);
-        return (None, recv);
+        return Some((None, recv));
     }
     match lines::line_of(&reply, statement.ns, statement.index) {
         Some(line) if lines::allowed(&[class], false, line) => {
             life.tally.lines += 1;
-            (Some(line), recv)
+            Some((Some(line), recv))
         }
         Some(_) | None => {
             let got = String::from_utf8_lossy(&reply[..reply.len().min(160)]).into_owned();
             let what = format!("{label}: the old cursor, {class:?}: {got:?}");
             life.violations.push_named("ql-line", what);
-            (None, recv)
+            Some((None, recv))
         }
     }
 }
@@ -367,7 +367,9 @@ fn between(
     if !life.expect(rig.ddl, &argv, b"+OK\r\n") {
         return false;
     }
-    let (line, recv) = old(life, conn, (&open.statement, cursor), class, &open.label);
+    let Some((line, recv)) = old(life, conn, (&open.statement, cursor), class, &open.label) else {
+        return false;
+    };
     end(life, open, line.map_or(Ending::Abandoned, Ending::Lined), &recv);
     !life.stalled
 }
@@ -495,7 +497,9 @@ fn reissue(life: &mut Life, conn: usize, statement: Statement, label: &str) -> b
     let Some(ns) = life.shadow_ns else { return false };
     let mut open = Open::new(statement, ns, life.mark(), format!("{label} re-issued"));
     for _ in 0..=PAGES_MAX {
-        let (ending, recv) = page(life, conn, &mut open, &[Class::Quiet]);
+        let Some((ending, recv)) = page(life, conn, &mut open, &[Class::Quiet]) else {
+            return false;
+        };
         if let Some(ending) = ending {
             end(life, &open, ending, &recv);
             life.tally.reissued_drained += u64::from(ending == Ending::Drained);

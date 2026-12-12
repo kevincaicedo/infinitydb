@@ -197,7 +197,7 @@ fn merge_premise(life: &mut Life, ns: NsId) -> bool {
     if !life.expect(conn, &argv, b"+OK\r\n") {
         return false;
     }
-    let reply = life.call(conn, &[b"JSON.GET", &key.pk]);
+    let Some(reply) = life.call(conn, &[b"JSON.GET", &key.pk]) else { return false };
     let applied = life.shadow.history(ns, &key.pk).and_then(|h| h.segments.last()?.version);
     let text = super::statement::document(stamp, &key.fields);
     let mut want = format!("${}\r\n", text.len()).into_bytes();

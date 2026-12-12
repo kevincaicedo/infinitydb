@@ -261,7 +261,7 @@ fn rig(life: &mut Life, scenario: &QlTtlScenario) -> Option<Rig> {
         paging.chain([rig.crossing_count]).chain(rig.probes.iter().flatten().copied()).collect();
     let warm = format!("SELECT COUNT(*) FROM {NS}.{INDEX} WHERE p >= 0 AND p < 1");
     for conn in paging {
-        let reply = life.call(conn, &[b"INF.QL", warm.as_bytes()]);
+        let reply = life.call(conn, &[b"INF.QL", warm.as_bytes()])?;
         if Page::parse(&reply).is_none() {
             let got = String::from_utf8_lossy(&reply[..reply.len().min(160)]).into_owned();
             life.violations.push_named("ql-premise", format!("a paging connection: {got:?}"));
@@ -320,7 +320,9 @@ fn arm(life: &mut Life, rig: &Rig, wave: &Wave) -> bool {
         return true;
     }
     let d = wave.deadline_ms;
-    to_owners(life, rig, &wave.block, |life, pk, _| life.expire(pk, d, true));
+    if !to_owners(life, rig, &wave.block, |life, pk, _| life.expire(pk, d, true)) {
+        return false;
+    }
     let now_ms = life.now_ms();
     if now_ms >= d {
         let text = format!("wave {}: the arm ended at {now_ms} ms, its deadline {d}", wave.index);
@@ -331,14 +333,15 @@ fn arm(life: &mut Life, rig: &Rig, wave: &Wave) -> bool {
 }
 
 /// Sends `command` for each key on its owner cell's connection, all at once,
-/// and awaits each reply, the key's state then as its reply says.
+/// and awaits each reply, the key's state then as its reply says. False with
+/// no live namespace, or when a reply never came (its `ql-stall` pushed).
 fn to_owners(
     life: &mut Life,
     rig: &Rig,
     keys: &[usize],
     command: impl Fn(&mut Life, &[u8], usize) -> Vec<Vec<u8>>,
-) {
-    let Some(ns) = life.shadow_ns else { return };
+) -> bool {
+    let Some(ns) = life.shadow_ns else { return false };
     let mut owed = Vec::new();
     for &index in keys {
         let pk = life.keys[index].pk.clone();
@@ -350,9 +353,10 @@ fn to_owners(
         owed.push((rig.owners[cell], index, before));
     }
     for (conn, index, before) in owed {
-        let reply = life.await_reply(conn);
+        let Some(reply) = life.await_reply(conn) else { return false };
         life.keys[index].state = life.state_after(index, before, &reply);
     }
+    true
 }
 
 /// Up to `count` block documents to probe, at most one a probe connection
@@ -437,12 +441,15 @@ fn after(
         return false;
     }
     let half = &wave.block[..wave.block.len() / 2];
-    to_owners(life, rig, half, |life, pk, index| {
+    let written = to_owners(life, rig, half, |life, pk, index| {
         let mut fields = life.keys[index].fields;
         let argv = life.version(pk, &mut fields);
         life.keys[index].fields = fields;
         argv
     });
+    if !written {
+        return false;
+    }
     let mut again = vec![1; rig.readers.len()];
     run_until(life, rig, (wave, Stage::Again), (&mut again, others), ended)
 }
