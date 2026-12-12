@@ -182,6 +182,7 @@ fn refused_builds() -> [(&'static str, crate::ConfigStore, KeyspaceSeed, PlaneBu
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut catalog = inf_store::NsCatalog::empty();
     catalog.entries = vec![twice(16), twice(17)];

@@ -2164,7 +2164,7 @@ impl CellStore {
             stats: StoreStats::default(),
             evict,
             docs: new_docs(&cfg),
-            idx: crate::index_maint::CellIndexes::new(),
+            idx: crate::index_maint::CellIndexes::new(&cfg),
             cfg,
         }
     }
@@ -2738,6 +2738,7 @@ mod cap_tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         };
         ks.ns_create(spec, census).expect("create");
         let _ = ks.ns_store_mut(NsId(id)).expect("registered");
@@ -2962,6 +2963,7 @@ mod cap_tests {
             policy: None,
             maxmemory: Some(1 << 20),
             tier: None,
+            path_entries_max: None,
         };
         ks.ns_create(spec, &census).expect("create");
         let ns = Lent::Named(NsId(16));
@@ -3302,6 +3304,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 

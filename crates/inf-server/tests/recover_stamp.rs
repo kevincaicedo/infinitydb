@@ -40,6 +40,7 @@ fn tiered_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(8 << 20)),
+            path_entries_max: None,
         },
         &census,
     )

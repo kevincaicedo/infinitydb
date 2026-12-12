@@ -66,6 +66,10 @@ pub(super) struct Settled {
     refusals: u64,
     refused_bytes: u64,
     walks_refused: u64,
+    /// What the command's meter had left when it settled: a test reads a
+    /// command's own charge from it.
+    #[cfg(test)]
+    entries_left: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -96,6 +100,12 @@ impl Settled {
     /// Commands a spent meter refused: one for a reply declined with it.
     pub(super) fn walks_refused(&self) -> u64 {
         self.walks_refused
+    }
+
+    /// What the command's meter had left when it settled.
+    #[cfg(test)]
+    pub(super) fn entries_left(&self) -> u64 {
+        self.entries_left
     }
 }
 
@@ -404,7 +414,14 @@ impl<'w, 'b> JsonReply<'w, 'b> {
             cfg!(inf_canary_json_reply_uncharged) || cfg!(inf_canary_json_reply_framing_uncharged);
         let within = self.limit.admits(self.written_bytes()).is_ok();
         debug_assert!(planted || within, "charged writes stay in");
-        Settled { verdict: ReplyVerdict::Served, refusals: 0, refused_bytes: 0, walks_refused: 0 }
+        Settled {
+            verdict: ReplyVerdict::Served,
+            refusals: 0,
+            refused_bytes: 0,
+            walks_refused: 0,
+            #[cfg(test)]
+            entries_left: self.meter.left(),
+        }
     }
 
     /// Rolls the whole reply back and answers `ERR reply too large`.
@@ -413,7 +430,14 @@ impl<'w, 'b> JsonReply<'w, 'b> {
         self.writer.rollback(&self.mark);
         self.writer.error(REPLY_TOO_LARGE);
         let refused_bytes = u64::try_from(written + self.discarded_bytes).unwrap_or(u64::MAX);
-        Settled { verdict: ReplyVerdict::Refused, refusals: 1, refused_bytes, walks_refused: 0 }
+        Settled {
+            verdict: ReplyVerdict::Refused,
+            refusals: 1,
+            refused_bytes,
+            walks_refused: 0,
+            #[cfg(test)]
+            entries_left: self.meter.left(),
+        }
     }
 
     /// Rolls the whole reply back and answers the command's error line.
@@ -421,7 +445,14 @@ impl<'w, 'b> JsonReply<'w, 'b> {
         let walks_refused = u64::from(error.is_spent_meter());
         self.writer.rollback(&self.mark);
         error.write(self.writer);
-        Settled { verdict: ReplyVerdict::Declined, refusals: 0, refused_bytes: 0, walks_refused }
+        Settled {
+            verdict: ReplyVerdict::Declined,
+            refusals: 0,
+            refused_bytes: 0,
+            walks_refused,
+            #[cfg(test)]
+            entries_left: self.meter.left(),
+        }
     }
 
     /// Ends a builder's run: `Built` stands, the other two consume.

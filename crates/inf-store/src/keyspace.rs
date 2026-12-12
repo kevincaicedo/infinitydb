@@ -52,6 +52,7 @@ use crate::evict::{EvictStats, EvictionPolicy};
 use crate::index_backfill::{BackfillInfo, BackfillJob, BackfillTickStats};
 use crate::index_registry::{IndexError, IndexId, IndexRegistry, IndexSpec, IndexState};
 use crate::instance::InstanceIssuer;
+use crate::limits::PathEntriesMax;
 use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
@@ -1471,6 +1472,10 @@ impl Keyspace {
         };
         let mut cfg = self.cfg;
         cfg.evict_seed = self.cfg.evict_seed ^ u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // The store meters at the one limit its `CREATE` set, for its life
+        // (ADR-0244 D1, D4): nothing changes a spec's limit, so this copy
+        // is never stale.
+        cfg.doc_max_path_entries = spec.path_entries_max.unwrap_or(PathEntriesMax::CEILING);
         let store = Box::new(CellStore::new(cfg, &mut self.issuer));
         // Id order, so a lend finds a store by binary search (ADR-0224 D1).
         self.stores.insert_named(at, NamedStore::new(id, store, budget_share));
@@ -2692,6 +2697,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 
@@ -2938,6 +2944,7 @@ mod tests {
                 policy: Some(EvictionPolicy::AllKeysRandom),
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -3012,6 +3019,7 @@ mod tests {
             policy: Some(crate::EvictionPolicy::AllKeysRandom),
             maxmemory: Some(1 << 20),
             tier: None,
+            path_entries_max: None,
         };
         ks.ns_create(spec, &census).expect("create");
         let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
@@ -3041,6 +3049,7 @@ mod tests {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -3086,6 +3095,7 @@ mod tests {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )

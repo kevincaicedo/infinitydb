@@ -661,9 +661,11 @@ pub(crate) struct CellIndexes {
 }
 
 impl CellIndexes {
-    /// Empty attach block (cell-boot state: no indexes attached).
-    pub(crate) fn new() -> CellIndexes {
-        CellIndexes::default()
+    /// Empty attach block (cell-boot state: no indexes attached) of a store
+    /// built from `cfg`, its maintenance measured under the limits `cfg`
+    /// sets (ADR-0244 D1).
+    pub(crate) fn new(cfg: &crate::store::StoreConfig) -> CellIndexes {
+        CellIndexes { limits: MaintLimits::of(cfg), ..CellIndexes::default() }
     }
 
     /// The zero-index fast path: one predictable branch.

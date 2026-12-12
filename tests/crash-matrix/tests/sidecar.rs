@@ -98,6 +98,7 @@ fn catalog() -> NsCatalog {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )

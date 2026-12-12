@@ -377,6 +377,7 @@ fn a_named_namespaces_remote_json_get_streams() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut rig = Rig::with_namespaces(2, &[namespace]);
     rig.accept(0, REMOTE);

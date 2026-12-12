@@ -492,6 +492,7 @@ fn sessions_ns() -> NsSpec {
         policy: Some(EvictionPolicy::NoEviction),
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 

@@ -167,6 +167,7 @@ fn a_cell_samples_each_applied_hop_and_no_deferred_one() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut rig = Rig::with_namespaces(2, &[namespace]);
     rig.accept(0, CLIENT);

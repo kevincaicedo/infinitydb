@@ -174,6 +174,7 @@ pub fn keyspace_with(ns: NsId, table: TieredTable) -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(4 << 20)),
+            path_entries_max: None,
         },
         &census,
     )

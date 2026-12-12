@@ -303,6 +303,7 @@ fn tiered_namespace(cells: &Cells) {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(64 << 20)),
+            path_entries_max: None,
         };
         plane.shared.store.borrow_mut().ns_create(spec, &census).expect("a fresh tiered namespace");
     }

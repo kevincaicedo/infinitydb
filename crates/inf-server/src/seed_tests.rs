@@ -15,6 +15,7 @@ fn memory(id: u32, name: &[u8]) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 

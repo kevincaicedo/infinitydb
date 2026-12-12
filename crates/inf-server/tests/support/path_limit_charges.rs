@@ -1,0 +1,150 @@
+//! `S48_CHARGES`: each `JSON.*` command's own charge V over one document and
+//! one path, pinned once and read by both legs of the namespace limit's
+//! falsifier (ADR-0244 D1): the store tier reads V from the command's meter
+//! and holds it equal to the row; the node at four cells creates a namespace
+//! at V and at V − 1 and judges the replies. A V that drifts from what the
+//! command charges is red at one leg or the other.
+//!
+//! The document is a 40-deep `{"a":…}` chain; the path `$..a..a..a..a..zz`
+//! passes 2,382,385 entries (k = 5), and its tail matches nothing, so no
+//! match cap fires and no write changes the document.
+
+#![allow(dead_code, reason = "each including target reads its own part of the table")]
+
+/// The chain's depth.
+pub const CHAIN_DEPTH: usize = 40;
+
+/// The path every row walks.
+pub const PATH: &str = "$..a..a..a..a..zz";
+
+/// The key every row reads or writes.
+pub const KEY: &str = "d";
+
+/// `depth` nested `{"a":…}` around `{}`.
+pub fn chain(depth: usize) -> String {
+    format!("{}{{}}{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))
+}
+
+/// One command over [`KEY`] and [`PATH`], and the entries it charges.
+pub struct Charge {
+    /// The command's name.
+    pub command: &'static str,
+    /// The words after the path.
+    pub tail: &'static [&'static str],
+    /// V: the entries the command charges its meter, to its end.
+    pub entries: u64,
+}
+
+impl Charge {
+    /// The command's words: its name, the key, the path, its tail.
+    pub fn argv(&self) -> Vec<&'static str> {
+        let mut argv = vec![self.command, KEY, PATH];
+        argv.extend_from_slice(self.tail);
+        argv
+    }
+}
+
+/// One row a `JSON.*` command of the registry but `JSON.DEBUG`, which reads
+/// no path; a row whose V is under 2 is no row, since V − 1 sets no limit.
+pub const S48_CHARGES: &[Charge] = &[
+    Charge { command: "JSON.SET", tail: &["1"], entries: 2_382_385 },
+    Charge { command: "JSON.GET", tail: &[], entries: 2_382_386 },
+    Charge { command: "JSON.MGET", tail: &[], entries: 2_382_386 },
+    Charge { command: "JSON.DEL", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.FORGET", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.TYPE", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.NUMINCRBY", tail: &["1"], entries: 2_382_386 },
+    Charge { command: "JSON.NUMMULTBY", tail: &["2"], entries: 2_382_386 },
+    Charge { command: "JSON.STRAPPEND", tail: &["\"x\""], entries: 2_382_386 },
+    Charge { command: "JSON.STRLEN", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.TOGGLE", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.CLEAR", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.ARRAPPEND", tail: &["1"], entries: 2_382_385 },
+    Charge { command: "JSON.ARRINSERT", tail: &["0", "1"], entries: 2_382_385 },
+    Charge { command: "JSON.ARRINDEX", tail: &["1"], entries: 2_382_385 },
+    Charge { command: "JSON.ARRLEN", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.ARRPOP", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.ARRTRIM", tail: &["0", "1"], entries: 2_382_385 },
+    Charge { command: "JSON.OBJKEYS", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.OBJLEN", tail: &[], entries: 2_382_385 },
+    Charge { command: "JSON.MERGE", tail: &["{}"], entries: 2_382_385 },
+];
+
+/// `depth` nested `{"a":…}` around `{}`, the object at level 4 holding
+/// `"zz":1` first: [`PATH`]'s four `..a` reach it by one route, so it
+/// matches once, and it walks the chain as it does [`chain`].
+pub fn chain_with_zz(depth: usize) -> String {
+    let mut text = "{}".to_string();
+    for level in (0..depth).rev() {
+        let zz = if level == 4 { r#""zz":1,"# } else { "" };
+        text = format!(r#"{{{zz}"a":{text}}}"#);
+    }
+    text
+}
+
+/// A write over [`chain_with_zz`] that changes it, at its own charge: the
+/// write a node admits at v = V and replays after a restart to the same
+/// document, since replay reads no limit (ADR-0244 F3's wire leg).
+pub const REPLAYED_WRITE: Charge =
+    Charge { command: "JSON.NUMINCRBY", tail: &["1"], entries: 2_382_433 };
+
+/// The elements of the array each `INF.QL` row's residual reads.
+pub const QL_ELEMENTS: usize = 1_000;
+
+/// `{"price":<price>,"a":[0,…]}`, [`QL_ELEMENTS`] zeros: [`QL_RESIDUAL`]
+/// reads every one and matches none.
+pub fn ql_document(price: u32) -> String {
+    format!(r#"{{"price":{price},"a":[{}]}}"#, vec!["0"; QL_ELEMENTS].join(","))
+}
+
+/// Every row's residual: a document's whole array, compared.
+pub const QL_RESIDUAL: &str = "a[*] = 1";
+
+/// The index a range row's statement reads, over [`ql_document`]'s price.
+pub const QL_INDEX_PATH: &str = "$.price";
+
+/// An `INF.QL` leg whose meter starts at its namespace's limit, one row a
+/// leg start (ADR-0244 D1): a `$key` point's page and its count, an index
+/// range's page and its count, a `.SCAN`'s page and its count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leg {
+    PointPage,
+    PointCount,
+    RangePage,
+    RangeCount,
+    ScanPage,
+    ScanCount,
+}
+
+impl Leg {
+    /// The statement of this leg over `ns`, `key` the point's key.
+    pub fn statement(self, ns: &str, key: &str) -> String {
+        let (projection, target, condition) = match self {
+            Leg::PointPage => ("*", ns.to_string(), format!("$key = '{key}' AND ")),
+            Leg::PointCount => ("COUNT(*)", ns.to_string(), format!("$key = '{key}' AND ")),
+            Leg::RangePage => ("*", ns.to_string(), "price >= 0 AND ".to_string()),
+            Leg::RangeCount => ("COUNT(*)", ns.to_string(), "price >= 0 AND ".to_string()),
+            Leg::ScanPage => ("*", format!("{ns}.SCAN"), String::new()),
+            Leg::ScanCount => ("COUNT(*)", format!("{ns}.SCAN"), String::new()),
+        };
+        format!("SELECT {projection} FROM {target} WHERE {condition}{QL_RESIDUAL}")
+    }
+}
+
+/// One leg over one [`ql_document`] on its cell, and the entries it
+/// charges its meter: the least limit at which its namespace answers as
+/// with none, read at the crate tier.
+pub struct LegCharge {
+    pub leg: Leg,
+    pub entries: u64,
+}
+
+/// Every leg start's row; a row whose V is under 2 is no row.
+pub const QL_CHARGES: &[LegCharge] = &[
+    LegCharge { leg: Leg::PointPage, entries: 1_002 },
+    LegCharge { leg: Leg::PointCount, entries: 1_002 },
+    LegCharge { leg: Leg::RangePage, entries: 1_002 },
+    LegCharge { leg: Leg::RangeCount, entries: 1_002 },
+    LegCharge { leg: Leg::ScanPage, entries: 1_002 },
+    LegCharge { leg: Leg::ScanCount, entries: 1_002 },
+];

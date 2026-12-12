@@ -13,11 +13,13 @@ use crate::index_key::{
     IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
 };
 use crate::limits::{BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX, WALK_TICK_CHARGES_MAX};
+use crate::store::StoreConfig;
 
 /// What one store's maintenance measures under: B, the insert half's meter,
 /// the bracket's two caps (ADR-0227 D15, D5) and a walk's units a tick (its
-/// A1). Shipped, B is the ceiling, 2²², until a namespace sets its own; a test
-/// lowers each through `CellStore::maint_limits_for_test`.
+/// A1). Shipped, B is the store's namespace's path entry limit, 2²² where it
+/// sets none (ADR-0244 D1); a test lowers each through
+/// `CellStore::maint_limits_for_test`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MaintLimits {
     /// B: the entries an insert half may charge one state.
@@ -42,6 +44,19 @@ impl MaintLimits {
         walk_tick_units: WALK_TICK_CHARGES_MAX,
         removal_entries_max: PATH_WALK_ENTRIES_MAX,
     };
+
+    /// The limits a store built from `cfg` measures under: B is its
+    /// namespace's path entry limit (ADR-0227 D15 at ADR-0244 D1), the rest
+    /// shipped. The one constructor of a shipped store's limits.
+    pub(crate) fn of(cfg: &StoreConfig) -> MaintLimits {
+        // The planted canary keeps the ceiling, so a namespace's limit
+        // reaches its commands and not its maintenance.
+        if cfg!(inf_canary_ns_limit_unmaintained) {
+            return MaintLimits::SHIPPED;
+        }
+        let insert_entries_max = u64::from(cfg.doc_max_path_entries.get());
+        MaintLimits { insert_entries_max, ..MaintLimits::SHIPPED }
+    }
 
     /// T (ADR-0227 D15): an evaluation of b tape bytes charges at most 2b,
     /// yields at most b entries and encodes at most 8b key bytes, so n

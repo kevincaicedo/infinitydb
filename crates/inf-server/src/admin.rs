@@ -10,7 +10,8 @@
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PressureConfig, StoreMut, TierSpec,
+    EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PathEntriesMax, PressureConfig, StoreMut,
+    TierSpec,
 };
 use inf_wire::{CmdFlags, Protocol, ReplyBuf, RespWriter};
 
@@ -503,6 +504,11 @@ pub(crate) fn inf_ns(
             ));
             pairs.push(("tail-stall-timeout", tier.tail_stall_timeout_ms.to_string()));
         }
+        // Last, and only where the `CREATE` set it: every other namespace's
+        // map is unchanged (ADR-0244 D6).
+        if let Some(limit) = spec.path_entries_max {
+            pairs.push(("path-entries-max", limit.get().to_string()));
+        }
         w.map_header(pairs.len());
         for (k, v) in pairs {
             w.bulk(k.as_bytes());
@@ -566,6 +572,16 @@ pub(crate) fn parse_ns_set(
     let spec = ks
         .ns_get(&name)
         .ok_or_else(|| format!("ERR namespace '{}' not found", String::from_utf8_lossy(&name)))?;
+    // One scan before any arm, so a namespace of every mode refuses the
+    // limit alike: it is fixed at `CREATE` for the namespace's life
+    // (ADR-0244 D4). The planted canary skips it, and each arm answers its
+    // own line.
+    let keys = (3..argv.len()).step_by(2).map(|at| argv.arg(at));
+    if !cfg!(inf_canary_ns_limit_settable)
+        && keys.into_iter().any(|key| key.eq_ignore_ascii_case(PATH_ENTRIES_MAX_KEY))
+    {
+        return Err(create_only("PATH-ENTRIES-MAX", "ADR-0244 D4"));
+    }
     if let Some(current) = spec.tier {
         let update = parse_ns_set_tier(argv, current)?;
         return Ok((name, update));
@@ -591,10 +607,8 @@ fn parse_ns_set_tier(
         let opt = argv.arg(i);
         let value = argv.arg(i + 1);
         if opt.eq_ignore_ascii_case(b"TIER-IO-MODE") || opt.eq_ignore_ascii_case(b"COLD-READ-QD") {
-            return Err(format!(
-                "ERR {} is create-only (ADR-0062 D3 — drop and recreate to change it)",
-                String::from_utf8_lossy(opt).to_uppercase()
-            ));
+            let key = String::from_utf8_lossy(opt).to_uppercase();
+            return Err(create_only(&key, "ADR-0062 D3"));
         }
         if opt.eq_ignore_ascii_case(b"MAXMEMORY") || opt.eq_ignore_ascii_case(b"EVICTION") {
             return Err(format!(
@@ -724,6 +738,9 @@ pub(crate) struct NsSpecDraft {
     pub policy: Option<EvictionPolicy>,
     pub maxmemory: Option<u64>,
     pub tier: Option<TierSpec>,
+    /// `PATH-ENTRIES-MAX` (ADR-0244 D2): in range by its type, `None` where
+    /// the `CREATE` named none.
+    pub path_entries_max: Option<PathEntriesMax>,
 }
 
 impl NsSpecDraft {
@@ -736,12 +753,35 @@ impl NsSpecDraft {
             policy: self.policy,
             maxmemory: self.maxmemory,
             tier: self.tier,
+            path_entries_max: self.path_entries_max,
         }
     }
 }
 
+/// The `INF.NS` key of a namespace's path entry limit (ADR-0244 D2).
+const PATH_ENTRIES_MAX_KEY: &[u8] = b"PATH-ENTRIES-MAX";
+
+/// `PATH-ENTRIES-MAX`'s value: decimal text read as every integer key reads
+/// its own, then the one range check (ADR-0244 D2, D6).
+fn parse_path_entries_max(value: &[u8]) -> Result<PathEntriesMax, String> {
+    core::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .and_then(PathEntriesMax::new)
+        .ok_or_else(|| {
+            format!("ERR invalid PATH-ENTRIES-MAX value (1 to {})", inf_store::NS_PATH_ENTRIES_MAX)
+        })
+}
+
+/// The refusal of a key `INF.NS SET` cannot change, the decision that makes
+/// it create-only named (ADR-0062 D3, ADR-0244 D4): one spelling for the
+/// class.
+fn create_only(key: &str, decision: &str) -> String {
+    format!("ERR {key} is create-only ({decision} — drop and recreate to change it)")
+}
+
 /// Parses `INF.NS CREATE name [MODE m] [FSYNC always|everysec]
-/// [EVICTION p] [MAXMEMORY b] [<tier keys> ...]` — shared by the
+/// [EVICTION p] [MAXMEMORY b] [PATH-ENTRIES-MAX n] [<tier keys> ...]` — shared by the
 /// planeless arm and the pump's DDL program (registry rules validate
 /// after id assignment). Tier keys (M4-S19, ADR-0062 D1/D2) accumulate
 /// into a [`TierSpec`]; `MEM-BUDGET` is the tiered discriminator, so a
@@ -757,6 +797,7 @@ pub(crate) fn parse_ns_create(argv: &(impl Argv + ?Sized)) -> Result<NsSpecDraft
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut saw_mem_budget = false;
     let mut saw_blob_threshold = false;
@@ -792,6 +833,10 @@ pub(crate) fn parse_ns_create(argv: &(impl Argv + ?Sized)) -> Result<NsSpecDraft
                     .and_then(crate::config::parse_memory)
                     .ok_or("ERR invalid MAXMEMORY value")?,
             );
+        } else if opt.eq_ignore_ascii_case(PATH_ENTRIES_MAX_KEY) {
+            // A key given twice holds its last value; each is checked as it
+            // is read (ADR-0244 D2).
+            draft.path_entries_max = Some(parse_path_entries_max(value)?);
         } else if let Some(applied) = parse_tier_key(&mut draft.tier, opt, value)? {
             saw_mem_budget |= applied == TierKey::MemBudget;
             saw_blob_threshold |= applied == TierKey::BlobThreshold;
@@ -1708,6 +1753,7 @@ mod tests {
                     policy: Some(EvictionPolicy::AllKeysRandom),
                     maxmemory: Some(64 << 20),
                     tier: None,
+                    path_entries_max: None,
                 },
                 &census,
             )
@@ -2210,6 +2256,7 @@ mod tests {
                     policy: None,
                     maxmemory: None,
                     tier: Some(tier),
+                    path_entries_max: None,
                 },
                 &census,
             )
@@ -2256,6 +2303,128 @@ mod tests {
         // the one-budget-authority error, at SET like at CREATE.
         let r = run(&mut cx, &mut store, &[b"INF.NS", b"SET", b"tiered", b"MAXMEMORY", b"1mb"]);
         assert!(r.starts_with(b"-ERR MAXMEMORY does not apply to tiered namespaces"), "{r:?}");
+    }
+
+    /// The text `INF.NS CREATE … PATH-ENTRIES-MAX` refuses (ADR-0244 D6).
+    const PEM_RANGE: &[u8] = b"-ERR invalid PATH-ENTRIES-MAX value (1 to 4194304)\r\n";
+
+    /// `INF.NS INFO name`'s last pair, if it is `path-entries-max`.
+    fn info_limit(cx: &mut ConnCx, ks: &mut Keyspace, name: &[u8]) -> Option<String> {
+        let info = String::from_utf8(run(cx, ks, &[b"INF.NS", b"INFO", name])).expect("text");
+        let lines: Vec<&str> = info.split("\r\n").collect();
+        let at = lines.iter().rposition(|line| *line == "path-entries-max")?;
+        assert_eq!(at + 3, lines.len() - 1, "the pair is the map's last: {info:?}");
+        Some(lines[at + 2].to_string())
+    }
+
+    /// ADR-0244 D2 and D6, the parse: 1 to 4194304 is held, `+5` and `05`
+    /// read as 5, a key given twice holds its last value; any other text
+    /// answers the range line and creates nothing. `INFO` shows the limit
+    /// last where it was set, and nothing where it was not.
+    #[test]
+    fn inf_ns_create_holds_a_path_entry_limit_in_range() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let ceiling = inf_store::NS_PATH_ENTRIES_MAX;
+        let refused: [&[u8]; 11] = [
+            b"0",
+            b"4194305",
+            b"4294967296",
+            b"18446744073709551615",
+            b"18446744073709551616",
+            b"-1",
+            b"abc",
+            b"",
+            b"\xff\xfe",
+            b"1.5",
+            b" 5",
+        ];
+        for value in refused {
+            let argv: [&[u8]; 5] = [b"INF.NS", b"CREATE", b"lim", b"PATH-ENTRIES-MAX", value];
+            let reply = run(&mut cx, &mut ks, &argv);
+            assert_eq!(reply, PEM_RANGE, "{value:?} is refused at the parse");
+            assert!(ks.ns_get(b"lim").is_none(), "{value:?}: nothing is created");
+        }
+        // The loop answers its first error: MODE's, before the range's.
+        let argv: [&[u8]; 7] =
+            [b"INF.NS", b"CREATE", b"lim", b"MODE", b"x", b"PATH-ENTRIES-MAX", b"0"];
+        assert!(run(&mut cx, &mut ks, &argv).starts_with(b"-ERR unknown namespace mode"));
+        let held = [
+            (b"1".as_slice(), 1),
+            (b"4194303", ceiling - 1),
+            (b"4194304", ceiling),
+            (b"+5", 5),
+            (b"05", 5),
+        ];
+        for (at, (value, entries)) in held.into_iter().enumerate() {
+            let name = format!("lim{at}");
+            let argv = [b"INF.NS", b"CREATE", name.as_bytes(), b"path-entries-max", value];
+            assert_eq!(run(&mut cx, &mut ks, &argv), b"+OK\r\n", "{value:?}");
+            let spec = ks.ns_get(name.as_bytes()).expect("created");
+            assert_eq!(spec.path_entries_max.map(PathEntriesMax::get), Some(entries));
+            let shown = info_limit(&mut cx, &mut ks, name.as_bytes());
+            assert_eq!(shown, Some(entries.to_string()));
+        }
+        let twice: [&[u8]; 7] =
+            [b"INF.NS", b"CREATE", b"twice", b"PATH-ENTRIES-MAX", b"9", b"PATH-ENTRIES-MAX", b"7"];
+        assert_eq!(run(&mut cx, &mut ks, &twice), b"+OK\r\n");
+        assert_eq!(info_limit(&mut cx, &mut ks, b"twice"), Some("7".to_string()));
+        let twice_refused: [&[u8]; 7] =
+            [b"INF.NS", b"CREATE", b"t2", b"PATH-ENTRIES-MAX", b"9", b"PATH-ENTRIES-MAX", b"0"];
+        assert_eq!(run(&mut cx, &mut ks, &twice_refused), PEM_RANGE);
+        assert_eq!(run(&mut cx, &mut ks, &[b"INF.NS", b"CREATE", b"open"]), b"+OK\r\n");
+        assert_eq!(info_limit(&mut cx, &mut ks, b"open"), None, "no key, no pair");
+        assert_eq!(ks.ns_get(b"open").expect("created").path_entries_max, None);
+    }
+
+    /// ADR-0244 D4: `INF.NS SET` refuses the key at any key position on a
+    /// memory, a durable and a tiered namespace alike, with the one
+    /// create-only line, and changes nothing.
+    #[test]
+    fn inf_ns_set_refuses_the_path_entry_limit_on_every_mode() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let argv: [&[u8]; 5] = [b"INF.NS", b"CREATE", b"mem", b"PATH-ENTRIES-MAX", b"64"];
+        assert_eq!(run(&mut cx, &mut ks, &argv), b"+OK\r\n");
+        let limit = PathEntriesMax::new(64);
+        let spec = |id: u32, name: &[u8], fsync, tier| NsSpec {
+            id: inf_store::NsId(id),
+            name: name.to_vec(),
+            mode: NsMode::Durable,
+            fsync,
+            policy: None,
+            maxmemory: None,
+            tier,
+            path_entries_max: limit,
+        };
+        let durable = spec(30, b"dur", Some(inf_store::FsyncClass::Everysec), None);
+        ks.ns_create(durable, &census).expect("durable");
+        let tiered = spec(31, b"tier", None, Some(TierSpec::for_budget(8 << 20)));
+        ks.ns_create(tiered, &census).expect("tiered");
+        let line = b"-ERR PATH-ENTRIES-MAX is create-only (ADR-0244 D4 \xe2\x80\x94 drop and \
+                     recreate to change it)\r\n";
+        for name in [b"mem".as_slice(), b"dur", b"tier"] {
+            for argv in [
+                [b"INF.NS".as_slice(), b"SET", name, b"PATH-ENTRIES-MAX", b"32", b"", b""],
+                [b"INF.NS", b"SET", name, b"path-entries-max", b"4194304", b"", b""],
+                [b"INF.NS", b"SET", name, b"MAXMEMORY", b"1mb", b"PATH-ENTRIES-MAX", b"1"],
+                [b"INF.NS", b"SET", name, b"COLD-READ-QD", b"8", b"PATH-ENTRIES-MAX", b"0"],
+            ] {
+                let argv = if argv[5].is_empty() { &argv[..5] } else { &argv[..] };
+                let reply = run(&mut cx, &mut ks, argv);
+                let shown = String::from_utf8_lossy(&reply).into_owned();
+                assert_eq!(reply, line, "the create-only line: {argv:?} answered {shown}");
+                let held = ks.ns_get(name).expect("registered").path_entries_max;
+                assert_eq!(held, limit, "v unchanged");
+            }
+        }
+        // The class's one spelling: TIER-IO-MODE's refusal has its shape.
+        let argv: [&[u8]; 5] = [b"INF.NS", b"SET", b"tier", b"TIER-IO-MODE", b"direct"];
+        let tier_line = b"-ERR TIER-IO-MODE is create-only (ADR-0062 D3 \xe2\x80\x94 drop and \
+                          recreate to change it)\r\n";
+        assert_eq!(run(&mut cx, &mut ks, &argv), tier_line);
     }
 
     /// M4-S27 (ADR-0068 D3): the `INF.NS` memory-pressure surface —
@@ -2315,6 +2484,7 @@ mod tests {
                     policy: None,
                     maxmemory: None,
                     tier: None,
+                    path_entries_max: None,
                 },
                 &census,
             )

@@ -345,6 +345,7 @@ mod tests {
             policy,
             maxmemory,
             tier: None,
+            path_entries_max: None,
         };
         ks.ns_create(spec, &census).expect("create");
         ks.ns_store_mut(CACHE).expect("materialized");

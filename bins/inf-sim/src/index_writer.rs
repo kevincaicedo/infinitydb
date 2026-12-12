@@ -161,6 +161,7 @@ fn namespace(id: u32) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 

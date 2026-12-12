@@ -58,6 +58,7 @@ fn keyspace_report_is_the_per_namespace_field_sum() {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )

@@ -179,7 +179,16 @@ fn boot(seed: u64) -> Run {
 fn docs() -> NsSpec {
     let name = b"docs".to_vec();
     let (fsync, policy, maxmemory, tier) = (None, None, None, None);
-    NsSpec { id: NsId(21), name, mode: NsMode::Memory, fsync, policy, maxmemory, tier }
+    NsSpec {
+        id: NsId(21),
+        name,
+        mode: NsMode::Memory,
+        fsync,
+        policy,
+        maxmemory,
+        tier,
+        path_entries_max: None,
+    }
 }
 
 fn wire(argv: &[&[u8]]) -> Vec<u8> {

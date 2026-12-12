@@ -171,8 +171,9 @@ pub use scatter::{
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
 use shared::{
-    ApplyGate, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
-    ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply, tier_to_fan,
+    ApplyGate, CREATE_LEG_ARGS, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome,
+    NsApplyRead, Parked, ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply,
+    path_limit_to_fan, tier_to_fan,
 };
 pub(crate) use tasks::PlaneStarted;
 use tasks::{PeerPumps, PlaneTasks};

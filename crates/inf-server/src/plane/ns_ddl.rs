@@ -602,7 +602,7 @@ fn ns_error_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// The `INF.NSFAN CREATE` leg of `spec`: its fields as the peer parses
-/// them (`-` = none).
+/// them (`-` = none), its path entry limit last (ADR-0244 D3).
 fn create_fan(spec: &inf_store::NsSpec) -> Vec<Vec<u8>> {
     let fsync = spec.fsync.map_or("-", |f| match f {
         FsyncClass::Everysec => "everysec",
@@ -610,7 +610,11 @@ fn create_fan(spec: &inf_store::NsSpec) -> Vec<Vec<u8>> {
     });
     let policy = spec.policy.map_or("-", inf_store::EvictionPolicy::name);
     let maxmemory = spec.maxmemory.map_or_else(|| "-".to_string(), |b| b.to_string());
-    vec![
+    // The planted canary drops the limit from the leg, so the peers build
+    // the namespace at the ceiling.
+    let path_limit =
+        if cfg!(inf_canary_ns_limit_leg_dropped) { None } else { spec.path_entries_max };
+    let leg = vec![
         b"INF.NSFAN".to_vec(),
         b"CREATE".to_vec(),
         spec.name.clone(),
@@ -620,7 +624,10 @@ fn create_fan(spec: &inf_store::NsSpec) -> Vec<Vec<u8>> {
         maxmemory.into_bytes(),
         spec.id.0.to_string().into_bytes(),
         tier_to_fan(spec.tier.as_ref()),
-    ]
+        path_limit_to_fan(path_limit),
+    ];
+    debug_assert_eq!(leg.len(), CREATE_LEG_ARGS, "the leg the peer's guard reads");
+    leg
 }
 
 /// The `INF.NSFAN DROP name epoch id mode` leg of an accepted drop

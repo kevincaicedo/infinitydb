@@ -563,6 +563,7 @@ fn three_cells() -> Rig {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let rig = Rig::with_namespaces(3, &[spec]);
     let now = rig.clock.now();

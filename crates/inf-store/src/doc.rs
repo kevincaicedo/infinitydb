@@ -715,6 +715,13 @@ impl CellStore {
         self.cfg.doc_max_path_matches
     }
 
+    /// The entries one command's meter starts with on this store (ADR-0244
+    /// D1): its namespace's `PATH-ENTRIES-MAX`, else the ceiling.
+    #[inline]
+    pub fn doc_max_path_entries(&self) -> u64 {
+        u64::from(self.cfg.doc_max_path_entries.get())
+    }
+
     /// Namespace-resolved reply budget (ADR-0173 D1): one account for the
     /// whole RESP reply of a `JSON.*` command, `JSON.MGET` across cells
     /// included; a reply that would cross it answers the pinned
@@ -1274,6 +1281,12 @@ impl StoreMut<'_> {
         let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
         let doc = TapeDoc::from_validated_bytes(&frozen);
         let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
+        // The planted canary starts replay at the store's path entry limit,
+        // so a delta whose walk passed a lower one is refused at boot.
+        #[cfg(inf_canary_replay_reads_limit)]
+        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
+        let mut meter = inf_doc::path::EntryMeter::with_limit(self.store.doc_max_path_entries());
+        #[cfg(not(inf_canary_replay_reads_limit))]
         #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
         let mut meter = inf_doc::path::EntryMeter::replay();
         let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)

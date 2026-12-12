@@ -60,6 +60,7 @@ fn tiered_spec(id: u32, name: &[u8], tier: TierSpec) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: Some(tier),
+        path_entries_max: None,
     }
 }
 

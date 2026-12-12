@@ -32,6 +32,7 @@ fn rig_of(cells: u16, per_cell: usize) -> (Rig, Vec<Vec<u8>>) {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let rig = Rig::with_namespaces(cells, &[spec]);
     let mut keys = Vec::new();

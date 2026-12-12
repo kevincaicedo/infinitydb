@@ -1645,6 +1645,7 @@ mod hole_refusal_tests {
             policy: None,
             maxmemory: None,
             tier: Some(tier),
+            path_entries_max: None,
         };
         let fabric = Mesh::new(1, MeshConfig::default()).into_iter().next().expect("one cell");
         let seed =
