@@ -317,6 +317,7 @@ fn memory_spec(id: NsId) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 

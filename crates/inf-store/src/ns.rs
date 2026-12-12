@@ -22,6 +22,7 @@ use inf_log::{FsyncClass, NsId};
 use crate::demote::{DemotionConfig, MUTABLE_PERMILLE_DEFAULT};
 use crate::evict::EvictionPolicy;
 use crate::extents::{BLOB_THRESHOLD_DEFAULT, BlobConfig};
+use crate::limits::PathEntriesMax;
 use crate::tiered::compact::CompactionConfig;
 
 pub mod ddl;
@@ -310,6 +311,10 @@ pub struct NsSpec {
     /// Tiering configuration (M4-S19, ADR-0062 D1): `Some` ⇔ the
     /// namespace is durable-tiered. Requires `mode == Durable`.
     pub tier: Option<TierSpec>,
+    /// The entries one `JSON.*` command or `INF.QL` leg may pass on a cell
+    /// (ADR-0244 D1, D2): set at `CREATE` alone and never changed, `None`
+    /// where it named none, which meters at the ceiling.
+    pub path_entries_max: Option<PathEntriesMax>,
 }
 
 /// Typed registry failures (the command layer maps these to reply strings).
@@ -534,6 +539,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 

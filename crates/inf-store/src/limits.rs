@@ -3,7 +3,65 @@
 //! limit on everything"). Bounds older than this module still live
 //! beside their code; a new one lands here.
 
+use core::num::NonZeroU32;
+
 use inf_foundation::bounded::{Cap, CapError, CapFill};
+
+/// The document entries one `JSON.*` command, or one `INF.QL` leg, may pass
+/// on one cell, at most (ADR-0244 D1): the ceiling a namespace's
+/// `PATH-ENTRIES-MAX` lowers and never raises, and the range its parse, the
+/// `CREATE` leg and the catalog decode hold it to through
+/// [`PathEntriesMax::new`]. Owner: this module; the document engine's meter
+/// refuses. Crossing: at set, `ERR invalid PATH-ENTRIES-MAX value (1 to
+/// 4194304)` and nothing changed, or a boot's typed fail-stop; at use, the
+/// command's `ERR path examined too many entries`. Mirrored here because a
+/// slim build names no document engine and still decodes the catalog.
+pub const NS_PATH_ENTRIES_MAX: u32 = 1 << 22;
+
+#[cfg(feature = "doc")]
+const _: () = assert!(NS_PATH_ENTRIES_MAX as u64 == inf_doc::limits::PATH_WALK_ENTRIES_MAX);
+
+/// A namespace's path entry limit, 1 to [`NS_PATH_ENTRIES_MAX`] (ADR-0244
+/// D1): wherever it is held (a draft, a spec, a leg, the catalog, a store)
+/// it is in range, since [`PathEntriesMax::new`] is its one constructor.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct PathEntriesMax(NonZeroU32);
+
+impl PathEntriesMax {
+    /// The ceiling: what a namespace that sets no limit, and every numbered
+    /// database, meters under.
+    pub const CEILING: PathEntriesMax = match PathEntriesMax::new(NS_PATH_ENTRIES_MAX as u64) {
+        Some(ceiling) => ceiling,
+        None => panic!("the ceiling is in its own range"),
+    };
+
+    /// `Some` iff `1 <= value <= NS_PATH_ENTRIES_MAX`: the one range check
+    /// of the operator's text, the `CREATE` leg's and the catalog's bytes.
+    #[must_use]
+    pub const fn new(value: u64) -> Option<PathEntriesMax> {
+        // The planted canary passes any non-zero `u32`, so a limit above
+        // the ceiling is held wherever it is set.
+        let ceiling = if cfg!(inf_canary_ns_limit_above_b) {
+            u32::MAX as u64
+        } else {
+            NS_PATH_ENTRIES_MAX as u64
+        };
+        if value > ceiling {
+            return None;
+        }
+        // In range, so it fits a `u32`.
+        match NonZeroU32::new(value as u32) {
+            Some(entries) => Some(PathEntriesMax(entries)),
+            None => None,
+        }
+    }
+
+    /// The limit's entries.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
 
 /// The index-id counter's value once the last id, `u32::MAX - 1`, is
 /// declared (ADR-0216 D4): no id follows it for the data directory's life.

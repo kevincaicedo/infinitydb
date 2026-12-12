@@ -280,6 +280,17 @@ tier = "node"
 platform = "linux"
 test = "inf-server::node_e2e::created_namespace_survives_a_cut_after_its_swap"
 expect = "namespace-seeded-from-meta"
+# ADR-0244 F3: a `CREATE … PATH-ENTRIES-MAX` cut at the same point, four
+# cells.
+#   limit-seeded-from-meta — the restart serves the namespace on every cell
+#                         at the limit `META` holds: a command past it is
+#                         refused on each, one with no limit answers
+[[row]]
+point = "ns_create_after_meta"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::ns_path_limit::a_limit_cut_after_its_swap_is_served_on_every_cell_after_restart"
+expect = "limit-seeded-from-meta"
 # ADR-0108 D3 in ADR-0189 D5's order: a peer refuses its CREATE leg after
 # the catalog swap — the origin rolls the namespace back (the drop's
 # request and answer, then its apply and the DROP fan), answers the leg's

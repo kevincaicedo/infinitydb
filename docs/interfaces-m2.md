@@ -2152,7 +2152,8 @@ count the arrivals that found it full.
      reserved-VA arithmetic, applies nothing) →
      `ControlHandle::request_create(export, spec, reservation)` → wait
      for the request's own answer (`Requested::answer`) → apply locally
-     → fan `INF.NSFAN CREATE` (unchanged 9 args) → the `CreateApplied`
+     → fan `INF.NSFAN CREATE` (10 args: `pem`, the namespace's path
+     entry limit or `-`, after `tier`; ADR-0244 D3) → the `CreateApplied`
      notice → `+OK`*. No cell names a namespace before
      `META` does. `SET` keeps *apply → fan → persist → ack* (until
      ADR-0189 builds its order, below). `DROP`'s order is drawn once, at
@@ -2360,9 +2361,9 @@ count the arrivals that found it full.
 > answers `-TRYAGAIN catalog pacing checkpoint held`, and its checkpoint
 > request stands. Not built.
 
-> **ADR-0244 (2026-12-12):** a namespace's path entry limit, once accepted. `INF.NS CREATE … PATH-ENTRIES-MAX v` (1 to 4194304) sets the entries one `JSON.*` command or INF.QL leg may pass on a cell, for the namespace's life; `INF.NS SET` refuses the key.
+> **ADR-0244 (2026-12-12):** a namespace's path entry limit. `INF.NS CREATE … PATH-ENTRIES-MAX v` (1 to 4194304) sets the entries one `JSON.*` command or INF.QL leg may pass on a cell, for the namespace's life; `INF.NS SET` refuses the key.
 > The namespace catalog is v5 where an entry sets it: the entry gains `path_limit: u8` after its tier block, and `path_entries_max: u32` after that byte where it is 1. Every other catalog is written as v4, v3 or v2, as before.
-> The `INF.NSFAN CREATE` leg carries v after `tier`, `-` where it is unset. Not built.
+> The `INF.NSFAN CREATE` leg carries v after `tier`, `-` where it is unset.
 
 - **M4-S19 amendment (ADR-0062) — namespace catalog v2 + the `INF.NS`
   tiering surface.**

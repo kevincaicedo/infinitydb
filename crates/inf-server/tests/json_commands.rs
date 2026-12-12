@@ -679,6 +679,7 @@ fn durable_namespace_json_surface_is_reachable_after_s17() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     db.ks.ns_create(spec, &census).expect("namespace registers");
     db.cx.ns = inf_server::ConnNamespace::Named(inf_store::NsId(inf_store::FIRST_NAMED_NS_ID));
@@ -988,6 +989,7 @@ fn new_write_commands_run_in_durable_namespaces_after_s17() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     db.ks.ns_create(spec, &census).expect("namespace registers");
     db.cx.ns = inf_server::ConnNamespace::Named(inf_store::NsId(inf_store::FIRST_NAMED_NS_ID));

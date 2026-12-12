@@ -844,6 +844,7 @@ fn replayed_flood(dial: Option<MaintMode>) -> Keyspace {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     ks.ns_create(spec, &census).expect("create a durable namespace");
     for (id, path) in [(IDX_V, "$.v"), (IDX_A, "$.a[*]")] {

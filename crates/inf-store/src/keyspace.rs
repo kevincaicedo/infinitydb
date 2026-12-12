@@ -52,6 +52,7 @@ use crate::evict::{EvictStats, EvictionPolicy};
 use crate::index_backfill::{BackfillInfo, BackfillJob, BackfillTickStats};
 use crate::index_registry::{IndexError, IndexId, IndexRegistry, IndexSpec, IndexState};
 use crate::instance::InstanceIssuer;
+use crate::limits::PathEntriesMax;
 use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
@@ -532,6 +533,9 @@ impl Keyspace {
             let mut cfg = self.cfg;
             // Distinct per-db streams from one injected seed.
             cfg.evict_seed = self.cfg.evict_seed ^ (db as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            // A numbered database has no `CREATE`, so its store meters at the
+            // ceiling whatever the base config carries (ADR-0244 D1).
+            cfg.doc_max_path_entries = PathEntriesMax::CEILING;
             self.stores.materialize_db(db, CellStore::new(cfg, &mut self.issuer));
         }
         let mut store =
@@ -1471,6 +1475,10 @@ impl Keyspace {
         };
         let mut cfg = self.cfg;
         cfg.evict_seed = self.cfg.evict_seed ^ u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // The store meters at the one limit its `CREATE` set, for its life
+        // (ADR-0244 D1, D4): nothing changes a spec's limit, so this copy
+        // is never stale.
+        cfg.doc_max_path_entries = spec.path_entries_max.unwrap_or(PathEntriesMax::CEILING);
         let store = Box::new(CellStore::new(cfg, &mut self.issuer));
         // Id order, so a lend finds a store by binary search (ADR-0224 D1).
         self.stores.insert_named(at, NamedStore::new(id, store, budget_share));
@@ -1622,7 +1630,9 @@ impl Keyspace {
             let Keyspace { stores, holds, indexes, issuer, trees, .. } = self;
             for db in 0..DEFAULT_DBS {
                 if let Some(mut store) = stores.lend(holds, Lent::Db(db)) {
-                    *store.idx_mut() = crate::index_maint::CellIndexes::default();
+                    // Rebuilt under the limits the store was built with.
+                    let cfg = store.cfg;
+                    *store.idx_mut() = crate::index_maint::CellIndexes::new(&cfg);
                     install_ns_attaches(indexes, NsId(db as u32), &mut store, issuer, trees);
                 }
             }
@@ -2692,6 +2702,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 
@@ -2938,6 +2949,7 @@ mod tests {
                 policy: Some(EvictionPolicy::AllKeysRandom),
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -3012,6 +3024,7 @@ mod tests {
             policy: Some(crate::EvictionPolicy::AllKeysRandom),
             maxmemory: Some(1 << 20),
             tier: None,
+            path_entries_max: None,
         };
         ks.ns_create(spec, &census).expect("create");
         let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
@@ -3041,6 +3054,7 @@ mod tests {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )
@@ -3086,6 +3100,7 @@ mod tests {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             },
             &census,
         )

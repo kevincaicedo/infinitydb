@@ -67,6 +67,7 @@ fn tiered_keyspace_on(census: &std::rc::Rc<inf_foundation::bounded::CapCensus>) 
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(MEM_BUDGET)),
+            path_entries_max: None,
         },
         census,
     )
@@ -2150,6 +2151,7 @@ fn room_asks_count_across_suspensions_and_the_hostile_spec_boots() {
                 policy: None,
                 maxmemory: None,
                 tier: Some(spec),
+                path_entries_max: None,
             },
             &census,
         )
@@ -2893,6 +2895,7 @@ fn two_tier_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(MEM_BUDGET)),
+            path_entries_max: None,
         },
         &census,
     )

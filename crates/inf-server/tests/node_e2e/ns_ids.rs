@@ -66,6 +66,7 @@ fn a_catalog_counter_not_past_a_live_id_is_refused_at_load() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let seed = inf_store::NsCatalog {
         next_id: 21,

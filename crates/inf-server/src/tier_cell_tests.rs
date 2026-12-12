@@ -376,6 +376,7 @@ fn register_tiered(ks: &mut Keyspace, id: NsId, name: &[u8], tier: TierSpec) {
         policy: None,
         maxmemory: None,
         tier: Some(tier),
+        path_entries_max: None,
     };
     ks.ns_create(spec, &cell_census).expect("a fresh tiered namespace");
 }

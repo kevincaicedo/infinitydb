@@ -2533,6 +2533,7 @@ fn one_job_a_store(docs: u64) -> Keyspace {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             };
             ks.ns_create(spec, &census).expect("a named store");
         }
@@ -3622,6 +3623,7 @@ fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
                 policy: Some(policy),
                 maxmemory: Some(1),
                 tier: None,
+                path_entries_max: None,
             };
             ks.ns_create(spec, &census).expect("a named store");
         }
@@ -3672,6 +3674,7 @@ fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
                 policy: Some(policy),
                 maxmemory: Some(1),
                 tier: None,
+                path_entries_max: None,
             };
             ks.ns_create(spec, &census).expect("a named store");
         }

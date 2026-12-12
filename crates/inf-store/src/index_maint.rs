@@ -304,7 +304,7 @@ impl CellIndexes {
     // Unit-struct value, but constructed like the doc-lane type so the
     // one call site reads identically under both cfgs.
     #[inline]
-    pub(crate) fn new() -> CellIndexes {
+    pub(crate) fn new(_cfg: &crate::store::StoreConfig) -> CellIndexes {
         CellIndexes
     }
 

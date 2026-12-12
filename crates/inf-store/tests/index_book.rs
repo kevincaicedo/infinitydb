@@ -239,6 +239,7 @@ fn namespace(id: u32) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: tiered.then(|| TierSpec::for_budget(3 << 20)),
+        path_entries_max: None,
     }
 }
 

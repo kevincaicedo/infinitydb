@@ -2059,6 +2059,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         };
         PROBE.set((0, 0));
         let mut rig = Rig::with_control(2, &[spec]);

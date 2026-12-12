@@ -317,6 +317,7 @@ fn tiered_definition(id: u32) -> inf_store::NsSpec {
         policy: None,
         maxmemory: None,
         tier: Some(inf_store::TierSpec::for_budget(3 << 20)),
+        path_entries_max: None,
     }
 }
 

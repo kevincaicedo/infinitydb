@@ -290,6 +290,7 @@ fn memory_ns(id: u32, name: &[u8], policy: Option<EvictionPolicy>) -> NsSpec {
         policy,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 
@@ -400,6 +401,7 @@ fn durable_named_store_never_joins_any_hand() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     ks.ns_create(durable, &census).expect("create");
     for i in 0..100 {
@@ -692,6 +694,7 @@ fn tiered_shells_carry_no_resident_bytes_into_the_pool() {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )
