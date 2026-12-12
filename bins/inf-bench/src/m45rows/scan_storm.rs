@@ -662,16 +662,20 @@ fn foreground_spec(port: u16, rate: u64, duration: Duration) -> LoadSpec {
     }
 }
 
-/// The generator kept its offered rate: no slot skipped, 95 % of it sent.
-fn saturated(report: &LoadReport) -> bool {
-    report.skipped_pipeline_full > 0 || report.sent * 20 < report.offered * 19
+/// The generator fell behind its own offered rate: under 95 % of it sent.
+fn fell_behind(report: &LoadReport) -> bool {
+    report.sent * 20 < report.offered * 19
 }
 
-/// The invalid conditions of a window, one home for the sweep and every leg:
-/// the foreground offered nothing or saturated, so the reading is the
-/// generator's and not the server's, and, in a window without a scan, a
-/// cell at or over the tripwire R is set under. Invalid is never green: the
-/// run is repeated.
+/// The invalid conditions of a window, one home for the sweep and every leg.
+/// Each term reads the resource it names. The generator's own, in every
+/// window: it offered nothing, or sent under 95 % of what it offered. The
+/// server's, in a window without a scan alone: a slot skipped (it came due
+/// while the connection's pipeline waited on replies) and a cell at or over
+/// the tripwire R is set under. In a scan window a leg holds its cell by
+/// design, so a skip there is the server's and is printed on the leg's line,
+/// not judged. Invalid is never green: an INVALID alone is repeated, and a
+/// scanned cell's red beside one stands, judged as any red.
 fn invalid<'w>(
     scan: bool,
     report: &LoadReport,
@@ -680,10 +684,15 @@ fn invalid<'w>(
     let mut out = Vec::new();
     if report.offered == 0 {
         out.push("the foreground offered nothing".to_string());
-    } else if saturated(report) {
+    } else if fell_behind(report) {
         out.push(format!(
-            "the generator saturated: {} of {} offered sent, {} skipped",
+            "the generator fell behind: {} of {} offered sent, {} skipped",
             report.sent, report.offered, report.skipped_pipeline_full
+        ));
+    } else if !scan && report.skipped_pipeline_full > 0 {
+        out.push(format!(
+            "{} slots skipped with no scan beside the foreground",
+            report.skipped_pipeline_full
         ));
     }
     if !scan {
@@ -1088,8 +1097,12 @@ fn judge_leg(
     for why in vacuous(leg, read) {
         m.fail(format!("scan-storm session {session} leg {} VACUOUS: {why}", leg.name()));
     }
+    // A scanned cell's red beside an INVALID stands: the INVALID says so,
+    // and only an INVALID alone is repeated.
+    let red_beside = leg.gated() && !over_bar(read).0.is_empty();
     for why in leg_invalid(leg, read) {
-        m.fail(format!("scan-storm session {session} leg {} INVALID: {why}", leg.name()));
+        let stands = if red_beside { "; a scanned cell's red beside it stands" } else { "" };
+        m.fail(format!("scan-storm session {session} leg {} INVALID: {why}{stands}", leg.name()));
     }
     if read.cells.iter().any(|c| c.refusals > 0) {
         m.fail(format!("scan-storm session {session} leg {}: a parked leg refused", leg.name()));
@@ -1317,32 +1330,69 @@ mod tests {
         assert_eq!((METER_B - QUOTA * SCALE) / METER_KEYS, 63, "the meter leg's hops");
     }
 
-    /// The invalid conditions, one home for the sweep and every leg: a
-    /// foreground that offered nothing or saturated, and a control cell at
-    /// the tripwire. A canary's base invalid, or its candidate's within
-    /// from an invalid window, is no verdict; a planted red stands.
+    /// The invalid conditions, one home for the sweep and every leg: the
+    /// generator offered nothing or fell behind, in every window; a slot
+    /// skipped or a cell at the tripwire, in a window without a scan alone.
+    /// A scan window's skip is the server's holding its cell: printed on the
+    /// leg's line, not judged. A canary's base invalid, or its candidate's
+    /// within from an invalid window, is no verdict; a planted red stands.
     #[test]
     fn an_invalid_window_is_never_green() {
-        let saturated = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
+        let behind = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
         let skipped = LoadReport { skipped_pipeline_full: 1, ..kept() };
         let quiet = [window(&[(300, 1_000)])];
         assert!(invalid(true, &kept(), quiet.iter()).is_empty());
-        for report in [LoadReport::default(), saturated.clone(), skipped] {
+        for report in [LoadReport::default(), behind.clone()] {
             assert_eq!(invalid(true, &report, quiet.iter()).len(), 1, "{report:?}");
+            assert_eq!(invalid(false, &report, quiet.iter()).len(), 1, "{report:?}");
         }
+        assert!(invalid(true, &skipped, quiet.iter()).is_empty(), "a scan window's skip");
+        assert_eq!(invalid(false, &skipped, quiet.iter()).len(), 1, "a control's skip");
+        let mut skipping = live(0);
+        skipping.foreground = skipped;
+        assert!(
+            leg_line("base", Leg::Live, &skipping)
+                .ends_with("skipped 1; cold legs 750 of the rank count 101")
+        );
         let tripped = [window(&[(300, 1_000)]), window(&[(500, 1_000)])];
         let reasons = invalid(false, &kept(), tripped.iter());
         assert!(reasons.len() == 1 && reasons[0].starts_with("cell 1 p99.9 503 us"), "{reasons:?}");
         assert!(invalid(true, &kept(), tripped.iter()).is_empty(), "a scan leg's cell may pass it");
         let mut invalid_live = live(0);
-        invalid_live.foreground = saturated.clone();
+        invalid_live.foreground = behind.clone();
         assert_eq!(canary_verdict(Leg::Live, &invalid_live, &live(101)).1, 2, "an invalid base");
         let (lines, code) = canary_verdict(Leg::Live, &live(0), &invalid_live);
         assert_eq!(code, 2, "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("scan-storm: candidate leg live INVALID")));
         let mut invalid_red = live(101);
-        invalid_red.foreground = saturated;
+        invalid_red.foreground = behind;
         assert_eq!(canary_verdict(Leg::Live, &live(0), &invalid_red).1, 1, "a planted red stands");
+    }
+
+    /// In the gate, a scanned cell's red beside an INVALID stands: both fail
+    /// the row, and the INVALID line says the red stands, so it is never
+    /// repeated away. An INVALID alone says nothing of a red.
+    #[test]
+    fn a_red_beside_an_invalid_stands() {
+        let behind = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
+        let judged = |read: &LegRead| {
+            let mut m = crate::gaterun::Measurements::new();
+            judge_leg(0, Leg::Live, read, &mut m, &mut 0);
+            m.failures().to_vec()
+        };
+        let mut red = live(101);
+        red.foreground = behind.clone();
+        let failures = judged(&red);
+        assert!(
+            failures.iter().any(|f| f.starts_with("scan-storm-red: session 0 leg live cell 0"))
+        );
+        let invalid = failures.iter().find(|f| f.contains("INVALID")).expect("an INVALID line");
+        assert!(invalid.ends_with("; a scanned cell's red beside it stands"), "{failures:?}");
+        let mut alone = live(0);
+        alone.foreground = behind;
+        let failures = judged(&alone);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!failures[0].contains("stands"), "{failures:?}");
     }
 
     /// The A/A pair reads p99.9's bucket: one bucket apart passes, two fail.
