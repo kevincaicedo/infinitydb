@@ -552,6 +552,7 @@ dependencies = [
  "inf-foundation",
  "inf-log",
  "inf-probe",
+ "inf-query",
  "inf-runtime",
  "inf-server",
  "inf-store",

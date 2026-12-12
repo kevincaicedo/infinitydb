@@ -33,8 +33,8 @@ use core::num::NonZeroU32;
 use inf_foundation::time::Nanos;
 use inf_store::limits::INDEX_GROUP_SLOTS;
 use inf_store::{
-    Keyspace, NsId, ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep, ScanStop, ScanVisitor,
-    ScanWithin, ScanWork, SetOptions, SoftMark, StoreConfig,
+    Keyspace, LegStart, LegWork, NsId, ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep,
+    ScanStop, ScanVisitor, ScanWithin, ScanWork, SetOptions, SoftMark, StoreConfig,
 };
 
 const NS: NsId = NsId(0);
@@ -57,7 +57,7 @@ struct Emit {
 }
 
 impl<'a> ScanVisitor<'a> for Emit {
-    fn record(&mut self, record: ScanRecord<'a>) -> ScanStep {
+    fn record(&mut self, record: ScanRecord<'a>, _: &mut LegWork, _: LegStart) -> ScanStep {
         let key = match record {
             ScanRecord::Document(doc) => doc.member().key(),
             ScanRecord::NotDocument { key } => key,
@@ -100,7 +100,7 @@ fn leg(ks: &mut Keyspace, at: Option<Raw>, items: u32, budget: ScanBudget) -> Le
             }
         };
         let mut emit = Emit { keys: Vec::new(), items };
-        let next = match view.walk(from, budget, &mut emit) {
+        let next = match view.walk(from, budget, &mut emit).0 {
             ScanStop::Exhausted => None,
             ScanStop::At(pos) => {
                 Some(Raw { instance: pos.instance().get(), home: pos.home(), within: pos.within() })

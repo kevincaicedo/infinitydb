@@ -9,16 +9,22 @@
 //! A parked leg waits on the injected clock alone: it is parked before it
 //! takes any borrow, lease or gate unit, and holds only its own bytes, on
 //! the cell's `scan_parked_bytes`. The pace decides; its caller arms the
-//! timer for the deadline the pace answers and walks the leg it hands out,
-//! with the [`PaceToken`] only the pace constructs, which a scan leg's walk
-//! takes: no walk runs past the pace. A leg is built for its park alone:
-//! one that walks at once, or is refused, is read where it arrived and
-//! copies nothing.
+//! timer for the deadline the pace answers and walks the leg it hands out
+//! through [`ScanPace::run`], with the [`PaceToken`] only the pace
+//! constructs: the walk takes a [`Paced`] that `run` alone builds, and
+//! `run` debits the units the walk returns, on its answer and on its error,
+//! in the one call (ADR-0241 A2.1): no walk runs past the
+//! pace, and none goes undebited. A leg past `QL_SCAN_QUOTA` moves the
+//! bucket's next token one interval later for each quota past the first,
+//! a part counting as one; under it, no refund. A leg is built for its park
+//! alone: one that walks at once, or is refused, is read where it arrived
+//! and copies nothing.
 //!
 //! The tokens sit on the timer set's grid (ADR-0154): the next is one
 //! interval past the clock read rounded down to the set's resolution, so a
 //! parked leg's fire lands at the loop's first read at or after its token,
-//! never a resolution late, and parked legs start one interval apart.
+//! never a resolution late, and parked legs start at least one interval
+//! apart: a push moves the next token whole intervals.
 //!
 //! | Tokens | Parked | Event | Next |
 //! |---|---|---|---|
@@ -27,10 +33,15 @@
 //! | any | some, under the cap | a leg arrives | parked behind them |
 //! | any | at the cap | a leg arrives | refused `Busy` |
 //! | one | some | the timer fires | the oldest walks; re-armed while one is parked |
-//! | none | some | the timer fires | nothing walks; re-armed for the next token |
+//! | none | some | the timer fires | nothing walks; re-armed for the next token (a push's fire) |
 //! | any | none | the timer fires | nothing; the timer stays disarmed |
+//! | any | any | a walk returns u units | the next token ⌈u ÷ quota⌉ − 1 intervals later |
+
+use core::cell::RefCell;
+use core::marker::PhantomData;
 
 use inf_foundation::time::Nanos;
+use inf_query::limits::QL_SCAN_QUOTA;
 use inf_runtime::TIMER_RESOLUTION;
 
 use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
@@ -60,6 +71,9 @@ pub(in crate::plane) struct PaceCounters {
     pub(in crate::plane) paced_waits: u64,
     /// Legs refused at a full parked set (`scan_parked_refusals`).
     pub(in crate::plane) parked_refusals: u64,
+    /// Token intervals pushed by legs past their quota
+    /// (`scan_pace_pushed_intervals`).
+    pub(in crate::plane) pushed_intervals: u64,
 }
 
 /// The pace's receipt for one scan leg's walk (ADR-0241 D6): constructed
@@ -68,6 +82,11 @@ pub(in crate::plane) struct PaceCounters {
 /// compile. Neither `Clone` nor `Copy`: one walk a token.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::plane) struct PaceToken(());
+
+/// A walk under way inside [`ScanPace::run`], which alone builds it: a scan
+/// leg's walk takes it, so every walk is one whose units the pace debits.
+/// Its lifetime is `run`'s borrow of the token, so none outlives its call.
+pub(in crate::plane) struct Paced<'t>(PhantomData<&'t PaceToken>);
 
 /// What an arrival meets.
 #[derive(Debug, PartialEq, Eq)]
@@ -144,9 +163,13 @@ impl<L> ScanPace<L> {
         } else {
             None
         };
-        // The plant: a fire that started a leg arms nothing, so the rest
-        // wait for an arrival's arm that never comes.
-        let skip = walk.is_some() && cfg!(inf_canary_scan_pace_fire_no_rearm);
+        // The plants: a fire that started a leg, or one that found the token
+        // pushed past it, arms nothing, so the rest wait for an arrival's
+        // arm that never comes.
+        let skip = match walk {
+            Some(_) => cfg!(inf_canary_scan_pace_fire_no_rearm),
+            None => cfg!(inf_canary_scan_pace_no_token_fire_no_rearm),
+        };
         let rearm = (!self.parked.is_empty() && !skip).then(|| self.arm_for_token());
         Fired { walk, rearm }
     }
@@ -163,6 +186,37 @@ impl<L> ScanPace<L> {
         self.token_at = tick.saturating_add(QL_SCAN_TOKEN_INTERVAL);
         debug_assert!(self.token_at > now, "the next token is past the read that took one");
         true
+    }
+
+    /// Runs the walk `token` started and debits the units it returns, on its
+    /// answer and on its error alike (ADR-0241 A2.1): one call, so no
+    /// caller settles and none can skip it. The pace is borrowed for the
+    /// debit alone, after the walk.
+    pub(in crate::plane) fn run<R>(
+        pace: &RefCell<ScanPace<L>>,
+        token: PaceToken,
+        walk: impl for<'t> FnOnce(Paced<'t>) -> (R, u64),
+    ) -> R {
+        let (answer, units) = walk(Paced(PhantomData));
+        pace.borrow_mut().debit(token, units);
+        answer
+    }
+
+    /// A walk of `units` under `token`: past the quota, the next token moves
+    /// one interval later for each quota past the first, a part counting as
+    /// one; at or under it, nothing (no refund). A push is whole intervals,
+    /// so the token stays on the timer set's grid.
+    fn debit(&mut self, token: PaceToken, units: u64) {
+        let PaceToken(()) = token;
+        let quota = u64::from(QL_SCAN_QUOTA.get());
+        let intervals = units.div_ceil(quota).saturating_sub(1);
+        // The plant: a leg past its quota pushes nothing.
+        if intervals == 0 || cfg!(inf_canary_scan_pace_overrun_undebited) {
+            return;
+        }
+        let push = QL_SCAN_TOKEN_INTERVAL.0.saturating_mul(intervals);
+        self.token_at = self.token_at.saturating_add(Nanos(push));
+        self.counters.pushed_intervals = self.counters.pushed_intervals.saturating_add(intervals);
     }
 
     /// The timer's deadline for the next token, recorded as armed.
@@ -375,5 +429,90 @@ mod tests {
         assert_eq!(fired.walk, Some((1, PaceToken(()))), "one leg a fire, however long the step");
         assert_eq!(fired.rearm, Some(ms(10_000).saturating_add(TOKEN)));
         assert_eq!(pace.fire(ms(10_001)), Fired { walk: None, rearm: Some(ms(10_002)) });
+    }
+
+    /// Drives `pace` as `drive` does, each started leg walked through
+    /// [`ScanPace::run`], returning `units(leg)` on an answer, or on an error
+    /// when `err`.
+    fn drive_run(
+        pace: &RefCell<ScanPace<u32>>,
+        mut armed: Option<Nanos>,
+        reads: &[Nanos],
+        (units, err): (&dyn Fn(u32) -> u64, bool),
+    ) -> Vec<(u32, Nanos)> {
+        let due = |at: Nanos| Nanos(at.0.div_ceil(TIMER_RESOLUTION.0) * TIMER_RESOLUTION.0);
+        let mut started = Vec::new();
+        for &now in reads {
+            let Some(_) = armed.filter(|&at| due(at) <= now) else { continue };
+            let fired = pace.borrow_mut().fire(now);
+            if let Some((leg, token)) = fired.walk {
+                let answer = ScanPace::run(pace, token, |_paced| {
+                    (if err { Err(leg) } else { Ok(leg) }, units(leg))
+                });
+                assert_eq!(
+                    answer,
+                    if err { Err(leg) } else { Ok(leg) },
+                    "run hands the answer back"
+                );
+                started.push((leg, now));
+            }
+            armed = fired.rearm;
+        }
+        started
+    }
+
+    /// ADR-0241 Falsifier 8, the debit (A2.1): three legs arrive at once;
+    /// the first walks `QL_SCAN_QUOTA` units, no push; the second, started
+    /// at its token, walks 2 × quota + 1, so the next token moves two
+    /// intervals later; the fire at the old token finds none and re-arms for
+    /// the next, and the third starts at it, at 8 ms, not 4. An error debits
+    /// as an answer does. Control: the second walks the quota and the third
+    /// starts at 4 ms. Planted: `scan_pace_overrun_undebited`, the third
+    /// starts at 4 ms; `scan_pace_no_token_fire_no_rearm`, it never starts.
+    #[test]
+    fn a_leg_past_its_quota_pushes_the_next_token() {
+        let quota = u64::from(QL_SCAN_QUOTA.get());
+        let reads: Vec<Nanos> = (0..=40).map(|tick| Nanos(tick * 500_000)).collect();
+        let legs = |second: u64, err: bool| {
+            let pace = RefCell::new(ScanPace::new());
+            let mut arm = None;
+            for leg in 0..3u32 {
+                let arrived = pace.borrow_mut().arrive(ms(0), || (leg, 1));
+                match arrived {
+                    Arrived::Walk(token) => {
+                        let _: Result<u32, u32> = ScanPace::run(&pace, token, |_| (Ok(leg), quota));
+                    }
+                    Arrived::Parked { arm: first } => arm = arm.or(first),
+                    Arrived::Busy => panic!("three legs are under the cap"),
+                }
+            }
+            assert_eq!(
+                pace.borrow().counters().pushed_intervals,
+                0,
+                "a leg at its quota pushes none"
+            );
+            let units = move |leg: u32| if leg == 1 { second } else { quota };
+            let started = drive_run(&pace, arm, &reads, (&units, err));
+            let pushed = pace.borrow().counters().pushed_intervals;
+            (started, pushed)
+        };
+        let (control, pushed) = legs(quota, false);
+        assert_eq!(
+            (control, pushed),
+            (vec![(1, ms(2)), (2, ms(4))], 0),
+            "the control: one a token"
+        );
+        for err in [false, true] {
+            let (started, pushed) = legs(2 * quota + 1, err);
+            let order: Vec<u32> = started.iter().map(|(leg, _)| *leg).collect();
+            assert_eq!(
+                order,
+                vec![1, 2],
+                "a fire that finds the token pushed re-arms for the next"
+            );
+            let times: Vec<Nanos> = started.iter().map(|(_, at)| *at).collect();
+            assert_eq!(times, vec![ms(2), ms(8)], "a leg past its quota pushes the next token");
+            assert_eq!(pushed, 2, "scan_pace_pushed_intervals counts the push (err {err})");
+        }
     }
 }

@@ -72,8 +72,8 @@ inf-probe = ["inf-foundation"]
 
 # bins — infinityd assembles the node from the parts (cells, mesh, drivers).
 # Its shipping code names `inf-log` items through `inf-server`'s re-exports
-# and has no normal `inf-log` edge; its tests take `inf-log` as a
-# dev-dependency.
+# and has no normal `inf-log` edge; its tests take `inf-log` and
+# `inf-query` as dev-dependencies.
 infinityd = [
     "inf-foundation",
     "inf-alloc",

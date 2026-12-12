@@ -1,4 +1,4 @@
-//! The index-range page step (ADR-0141 D3, D4): one place owns a leg's
+//! The index-range page step (ADR-0245 D3, D4): one place owns a leg's
 //! paging semantics, in this order: the resume-key length gate, the seek
 //! (`After` or `At` a `(key, ref)` pair, clamped to the lower edge), the
 //! upper-edge check, the scan-quota check, then [`RangePager::peek`] of a
@@ -7,11 +7,14 @@
 //! moves the frontier `F`, or stops before it. So a match that did not fit
 //! is never passed: the next page meets it again.
 //!
-//! A page is bounded by entries **examined**, not matched: a selective
-//! residual never makes one page unbounded work (L6). A position is a pair,
-//! never a tree position: cursors re-seek, so rebalancing cannot break them.
-//! The pager knows no `LIMIT` and counts no match: a leg holds both, so the
-//! pager ends only at the range's end or its quota ([`ScanEnd`]).
+//! A page is bounded by work units, not matches: an entry examined is a
+//! unit, and so are its residual's steps at the scale, which the leg's
+//! judge debits from the pager's one counter, so neither a selective nor a
+//! costly residual makes one page unbounded work (L6; ADR-0245 D3, D7). A
+//! position is a pair, never a tree position: cursors re-seek, so
+//! rebalancing cannot break them. The pager knows no `LIMIT` and counts no
+//! match: a leg holds both, so the pager ends only at the range's end or
+//! its quota ([`ScanEnd`]).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -25,7 +28,7 @@
 
 use core::num::NonZeroU32;
 
-use inf_store::{IndexKeyType, IndexTree, OrderedCursor, PkRef};
+use inf_store::{IndexKeyType, IndexTree, LegWork, OrderedCursor, PkRef};
 
 use crate::access::{RangeEdge, edge_len_ok};
 
@@ -120,7 +123,10 @@ impl Peeked {
 pub struct RangePager {
     cursor: OrderedCursor,
     hi: RangeEdge,
-    scan_quota: NonZeroU32,
+    /// The leg's one work counter: an entry examined is a unit, and the
+    /// leg's judge debits its residual's units here (ADR-0245 D3).
+    work: LegWork,
+    /// Entries examined, which a count leg replies: the units' entries.
     examined: u32,
     /// The candidate shown and not yet consumed: a second `peek` shows it
     /// again, and the cursor does not move past it. Its key is `shown_key`.
@@ -138,8 +144,9 @@ impl RangePager {
     /// whichever is later. A resume pair is client input and may come from
     /// another statement over the same index, so a pair below `lo` seeds
     /// from `lo`: one clamp at the seek is a lower-edge check on every
-    /// candidate (ADR-0141 D3 step 2). `scan_quota` bounds this page's work
-    /// in entries examined, nonzero by type, so no page is zero work.
+    /// candidate (ADR-0245 D3 step 2). `scan_quota` bounds this page's work
+    /// in units, its entries examined and its residual's, nonzero by type,
+    /// so no page is zero work.
     ///
     /// # Errors
     /// [`PageError::BadResumeKey`] for a resume key the key type refuses.
@@ -177,7 +184,7 @@ impl RangePager {
         Ok(RangePager {
             cursor,
             hi: hi.clone(),
-            scan_quota,
+            work: LegWork::new(u64::from(scan_quota.get())),
             examined: 0,
             shown: None,
             shown_key: Vec::new(),
@@ -192,10 +199,10 @@ impl RangePager {
     ///
     /// # Errors
     /// The [`ScanEnd`] that stops the page: `Exhausted` past the range,
-    /// `Budget` once the scan quota is spent.
+    /// `Budget` once the scan quota is spent, its residual's units among it.
     #[allow(
         clippy::arithmetic_side_effects,
-        reason = "bound: the quota check above returned unless `examined < scan_quota`"
+        reason = "bound: an entry is examined only for a unit of the `u32` quota"
     )]
     pub fn peek(&mut self, tree: &IndexTree) -> Result<Peeked, ScanEnd> {
         if let Some(entry_ref) = self.shown {
@@ -204,11 +211,11 @@ impl RangePager {
         if let Some(end) = self.ended {
             return Err(end);
         }
-        // ADR-0141 D3 step 4: the upper edge before the scan quota, so a
+        // ADR-0245 D3 step 4: the upper edge before the scan quota, so a
         // quota spent at the range's last entry ends the range, not the
         // page. The entry read past the quota is not examined.
         // The plant: the quota first, so the range's end costs one more page.
-        if cfg!(inf_canary_page_quota_before_edge) && self.examined >= self.scan_quota.get() {
+        if cfg!(inf_canary_page_quota_before_edge) && self.work.left() == 0 {
             self.ended = Some(ScanEnd::Budget);
             return Err(ScanEnd::Budget);
         }
@@ -220,7 +227,7 @@ impl RangePager {
             self.ended = Some(ScanEnd::Exhausted);
             return Err(ScanEnd::Exhausted);
         }
-        if self.examined >= self.scan_quota.get() {
+        if !self.work.spend_one() {
             self.ended = Some(ScanEnd::Budget);
             return Err(ScanEnd::Budget);
         }
@@ -237,6 +244,15 @@ impl RangePager {
     pub fn key_of(&self, peeked: &Peeked) -> &[u8] {
         debug_assert_eq!(self.shown, Some(peeked.entry_ref), "the candidate shown");
         &self.shown_key
+    }
+
+    /// The key of the candidate `peeked`, with the leg's work counter, which
+    /// the leg's judge charges as it judges the candidate's records
+    /// (ADR-0245 D7.2): both borrowed until the next call that moves the
+    /// pager.
+    pub fn shown_with_work(&mut self, peeked: &Peeked) -> (&[u8], &mut LegWork) {
+        debug_assert_eq!(self.shown, Some(peeked.entry_ref), "the candidate shown");
+        (&self.shown_key, &mut self.work)
     }
 
     /// Passes the candidate `peeked`, matched or rejected: `F` moves to it.
@@ -267,5 +283,12 @@ impl RangePager {
     #[must_use]
     pub fn examined(&self) -> u32 {
         self.examined
+    }
+
+    /// The leg's work counter: its entries examined and its residual's
+    /// units.
+    #[must_use]
+    pub fn work(&self) -> &LegWork {
+        &self.work
     }
 }

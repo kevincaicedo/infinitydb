@@ -5,7 +5,8 @@
 //! a token of another run restarts; a scan page's stub rewritten, deleted or
 //! expired between its leg and its fetch is served as its record now or
 //! consumed, on a peer and on this cell; a `next` past a group is the leg's
-//! error before a cursor is written.
+//! error before a cursor is written; a leg's units past its quota, on its
+//! error and on its answer, push its cell's next token.
 
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -412,4 +413,48 @@ fn a_next_past_a_group_is_the_legs_error() {
     assert!(matches!(past, Err(QlFailure::LegInternal)), "a slot past a group");
     let last = after_leg(cells, CellId(0), (ScanEnd::Budget, Some(at(slots - 1))));
     assert!(last.is_ok(), "the group's last slot");
+}
+
+/// A one-cell `.SCAN` statement over `json` alone, its first page: the
+/// reply, and the token intervals the cell's legs pushed
+/// (`scan_pace_pushed_intervals`).
+fn pushed_by(json: &str, statement: &str) -> (Vec<u8>, u64) {
+    let (mut rig, _) = rig_of(1, 0);
+    write(&rig, 0, b"doc:costly", json, None);
+    let reply = page(&mut rig, statement.as_bytes(), None);
+    (reply, rig.cells[0].plane.shared.scan.gauges().pushed_intervals)
+}
+
+/// A scan leg's units reach its cell's pace from its real walk, on its
+/// error as on its answer (ADR-0241 A2.1; ADR-0245 D7.1, D7.6). On one
+/// cell, a record whose `[*]` walk passes the fuel cap answers the
+/// statement's error on a documents leg and a `COUNT(*)` leg: the leg is
+/// charged its group, its slot, the cap and the walk's meter charges, past
+/// `QL_SCAN_QUOTA`. A record whose lookup passes `QL_SCAN_QUOTA` keys before
+/// its array is served, its meter part past the quota. Each pushes the
+/// cell's next token. Control: the array alone, a leg within its quota, no
+/// push. Planted (`scan_pace_overrun_undebited`), nothing is pushed; a scan
+/// leg's error arm that returns no units leaves both errors unpushed.
+#[test]
+fn a_scan_legs_units_past_its_quota_push_its_cells_token() {
+    use inf_query::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
+    let filter = "a[*] IN (1001, 1002, 1003, 1004)";
+    let rows = format!("SELECT * FROM docs.SCAN WHERE {filter}");
+    let count = format!("SELECT COUNT(*) FROM docs.SCAN WHERE {filter}");
+    let (reply, pushed) = pushed_by(r#"{"a":[1001]}"#, &count);
+    assert_eq!(reply, b"*2\r\n$-1\r\n*2\r\n:1\r\n:1\r\n", "the control's count");
+    assert_eq!(pushed, 0, "the control: a leg within its quota pushes nothing");
+    // About five fuel a number under an `IN` of four members: past the cap.
+    let numbers: Vec<String> = (0..QL_PREDICATE_FUEL.div_ceil(4)).map(|n| n.to_string()).collect();
+    let past_cap = format!(r#"{{"a":[{}]}}"#, numbers.join(","));
+    for statement in [&rows, &count] {
+        let (reply, pushed) = pushed_by(&past_cap, statement);
+        assert_eq!(reply, b"-ERR predicate fuel exhausted\r\n", "{statement}");
+        assert!(pushed > 0, "a leg that erred past its quota pushes the next token: {statement}");
+    }
+    let pads: String = (0..QL_SCAN_QUOTA.get()).map(|i| format!(r#""p{i}":0,"#)).collect();
+    let (reply, pushed) = pushed_by(&format!(r#"{{{pads}"a":[1001]}}"#), &rows);
+    let (_, body) = split(&reply);
+    assert_eq!(keys_of(body), vec![b"doc:costly".to_vec()], "the record is served");
+    assert!(pushed > 0, "a leg whose meter part passes its quota pushes the next token");
 }

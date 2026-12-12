@@ -48,7 +48,7 @@ use inf_store::{
 };
 
 use super::scan_cell::{PeerArrival, Restarted};
-use super::scan_pace::PaceToken;
+use super::scan_pace::Paced;
 use inf_wire::{Domain, Refusal};
 
 use super::stream_producer::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
@@ -161,9 +161,11 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
                 Some(leg) => {
                     let now = shared.now.get();
                     match shared.scan.arrive_peer(shared, (from, token), (program, ask), now) {
-                        PeerArrival::Walk(paced) => {
-                            Some(scan_answer(shared, leg, paced, &mut frame))
-                        }
+                        PeerArrival::Walk(token) => Some(
+                            shared
+                                .scan
+                                .walk(token, |paced| scan_answer(shared, leg, paced, &mut frame)),
+                        ),
                         PeerArrival::Parked => return,
                         PeerArrival::Busy => Some(scan_busy(&mut frame.bytes, ask.items)),
                     }
@@ -238,23 +240,26 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// Runs this cell's own scan leg in place behind its pace's token
+/// Runs this cell's own scan leg in place inside its pace's walk
 /// (ADR-0241 D6), its reply's bytes read from the frame by `read`, as
-/// [`run_here`] reads a range leg's. `None`: a leg off its rows.
+/// [`run_here`] reads a range leg's; with the units the leg spent, for the
+/// pace's debit. `None`: a leg off its rows, which walks nothing.
 pub(super) fn run_scan_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
     shared: &Shared<O, F>,
     (program, ask): (&[u8], ScanAsk),
-    paced: PaceToken,
+    paced: Paced<'_>,
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
-) -> Option<T> {
-    let leg = scan_checked(program, &ask)?;
+) -> (Option<T>, u64) {
+    let Some(leg) = scan_checked(program, &ask) else { return (None, 0) };
     let mut frame = shared.query_leg_frame.borrow_mut();
-    match scan_answer(shared, leg, paced, &mut frame) {
+    let (answer, units) = scan_answer(shared, leg, paced, &mut frame);
+    let read = match answer {
         Answer::Error(line) => Some(read(Err(line))),
         Answer::Frame(at) => Some(read(Ok(&frame.bytes[at..]))),
         // A scan leg opens no stream (ADR-0237 A2.3).
         Answer::Stream(..) => None,
-    }
+    };
+    (read, units)
 }
 
 /// A scan leg's question, as the wire carries it (ADR-0237 A2.1).
@@ -388,13 +393,15 @@ fn scan_checked(program: &[u8], ask: &ScanAsk) -> Option<ScanLeg> {
 }
 
 /// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
-/// cell's table of the program's namespace, behind its pace's token.
+/// cell's table of the program's namespace, inside its pace's walk; with
+/// the units the leg spent, on its answer and on its error alike, which the
+/// pace debits (ADR-0245 D7.6). A restart or a missing store walks nothing.
 fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     leg: ScanLeg,
-    _paced: PaceToken,
+    _paced: Paced<'_>,
     frame: &mut LegFrame,
-) -> Answer {
+) -> (Answer, u64) {
     let ScanLeg { access, at, work, items } = leg;
     let residual = access.residual.as_ref().map(PredicateVm::new);
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
@@ -403,37 +410,20 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     bytes.clear();
     let now = shared.now.get();
     let Some(items) = items else {
-        let counted = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
-            let from = live_position(view, at)?;
-            let counted = run_scan_count_leg(view, from, residual.as_ref(), work, &mut meter);
-            Ok(counted.map(|leg| (leg.matched, leg.examined, leg.next.map(wire_position))))
-        });
-        let reply = match counted {
-            None => {
-                shared.scan.note_leg(false);
-                scan_whole(ScanEnd::Exhausted, ScanCounts::default())
-            }
-            Some(Err(cause)) => {
-                shared.scan.note_restart(cause);
-                scan_whole(ScanEnd::Restart, ScanCounts::default())
-            }
-            Some(Ok(Err(error))) => return dropped(bytes, error_text(error)),
-            Some(Ok(Ok((matched, examined, next)))) => {
-                shared.scan.note_leg(matches!(next, Some(ScanPosition::InGroup { .. })));
-                let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
-                ScanReply { end, next, body: ScanCounts { matched, examined } }
-            }
-        };
-        encode_scan_reply(&reply, bytes);
-        return Answer::Frame(0);
+        let ask = (access.ns, at, work, now);
+        return scan_count_answer(shared, ask, residual.as_ref(), &mut meter, bytes);
     };
     let request = ScanRequest { residual: residual.as_ref(), items, work };
+    let mut units = 0;
     let read = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
         let from = live_position(view, at)?;
         let writer = ScanReplyWriter::begin(bytes, QL_LEG_BYTES_MAX);
-        Ok(run_scan_leg(view, from, &request, &mut meter, ScanFrameSink { writer, freeze }))
+        let spent =
+            run_scan_leg(view, from, &request, &mut meter, ScanFrameSink { writer, freeze });
+        units = spent.work.spent();
+        Ok(spent.outcome)
     });
-    match read {
+    let answer = match read {
         None => {
             shared.scan.note_leg(false);
             scan_frame(bytes, scan_whole(ScanEnd::Exhausted, ScanItems::new()))
@@ -451,7 +441,43 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             dropped(bytes, ERR_LEG_INTERNAL)
         }
         Some(Ok(Err(error))) => dropped(bytes, error_text(error)),
-    }
+    };
+    (answer, units)
+}
+
+/// A scan `COUNT(*)` leg's reply into `bytes`, with the units it spent.
+fn scan_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    (ns, at, work, now): (NsId, Option<ScanPosition>, ScanWork, Nanos),
+    residual: Option<&PredicateVm>,
+    meter: &mut EntryMeter,
+    bytes: &mut Vec<u8>,
+) -> (Answer, u64) {
+    let mut units = 0;
+    let counted = shared.store.borrow_mut().with_scan(ns, now, |view| {
+        let from = live_position(view, at)?;
+        let spent = run_scan_count_leg(view, from, residual, work, meter);
+        units = spent.work.spent();
+        Ok(spent.outcome.map(|leg| (leg.matched, leg.examined, leg.next.map(wire_position))))
+    });
+    let reply = match counted {
+        None => {
+            shared.scan.note_leg(false);
+            scan_whole(ScanEnd::Exhausted, ScanCounts::default())
+        }
+        Some(Err(cause)) => {
+            shared.scan.note_restart(cause);
+            scan_whole(ScanEnd::Restart, ScanCounts::default())
+        }
+        Some(Ok(Err(error))) => return (dropped(bytes, error_text(error)), units),
+        Some(Ok(Ok((matched, examined, next)))) => {
+            shared.scan.note_leg(matches!(next, Some(ScanPosition::InGroup { .. })));
+            let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
+            ScanReply { end, next, body: ScanCounts { matched, examined } }
+        }
+    };
+    encode_scan_reply(&reply, bytes);
+    (Answer::Frame(0), units)
 }
 
 /// A scan reply that carries no position: an empty table, a restart, or a
@@ -485,22 +511,22 @@ pub(in crate::plane) enum Walked {
     Refused,
 }
 
-/// A parked scan leg's walk at its pace's fire (ADR-0241 D6), behind the
-/// fire's token, written into a reply buffer of its own, one chunk at most:
+/// A parked scan leg's walk at its pace's fire (ADR-0241 D6), inside the
+/// pace's walk, written into a reply buffer of its own, one chunk at most:
 /// the frame's bytes, or the statement's error line with its outcome
-/// `Error`. A parked leg holds its program's bytes alone, so it is decoded
-/// again here.
+/// `Error`; with the units the leg spent. A parked leg holds its program's
+/// bytes alone, so it is decoded again here.
 pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
     ask: ScanAsk,
-    paced: PaceToken,
-) -> Walked {
+    paced: Paced<'_>,
+) -> (Walked, u64) {
     let Some(leg) = scan_checked(program, &ask) else {
-        return Walked::Refused;
+        return (Walked::Refused, 0);
     };
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let answer = scan_answer(shared, leg, paced, &mut frame);
+    let (answer, units) = scan_answer(shared, leg, paced, &mut frame);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
     match answer {
@@ -512,7 +538,7 @@ pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + C
             w.error(ERR_LEG_INTERNAL);
         }
     }
-    Walked::Reply(reply.finish())
+    (Walked::Reply(reply.finish()), units)
 }
 
 /// Whether this cell owns `key`, `cell_of(slot_of(key))`: a point is read
@@ -881,7 +907,9 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     let read = shared.store.borrow_mut().with_index(access.ns, binding, now, |view| {
         let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, QL_LEG_BYTES_MAX);
-        run_leg(view, &request, &mut meter, FrameSink { writer, freeze })
+        // An index leg is not paced (ADR-0241 D6 is `.SCAN`'s): its units
+        // have no debit.
+        run_leg(view, &request, &mut meter, FrameSink { writer, freeze }).outcome
     });
     Some(match read {
         // No store of the namespace or no copy of the index here: no entry.

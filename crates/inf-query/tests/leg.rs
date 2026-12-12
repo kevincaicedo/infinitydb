@@ -214,7 +214,7 @@ fn leg_at(
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
     let read = ks.with_index(NS, BINDING, now, |view| {
-        run_leg(view, request, &mut meter, Collect::with_room(room))
+        run_leg(view, request, &mut meter, Collect::with_room(room)).outcome
     });
     let sink = read.expect("the binding holds").expect("the store and its copy exist")?;
     let (end, frontier) = sink.closed.expect("a leg that answers closes its page");
@@ -255,7 +255,7 @@ fn a_leg_writes_its_matches_once_into_one_frame() {
     let mut meter = EntryMeter::new();
     let request = request(&lo, &hi);
     let read = ks.with_index(NS, BINDING, T0, |view| {
-        run_leg(view, &request, &mut meter, Collect::with_room(ROOM))
+        run_leg(view, &request, &mut meter, Collect::with_room(ROOM)).outcome
     });
     let sink = read.expect("serves").expect("exists").expect("a page");
     let expected: Vec<u8> = [stored(1), stored(2), stored(3)].concat();
@@ -274,7 +274,8 @@ fn a_match_written_off_its_measured_length_is_the_legs_error() {
     let mut meter = EntryMeter::new();
     let request = request(&all, &all);
     let skewed = Collect { skewed: true, ..Collect::with_room(ROOM) };
-    let read = ks.with_index(NS, BINDING, T0, |view| run_leg(view, &request, &mut meter, skewed));
+    let read =
+        ks.with_index(NS, BINDING, T0, |view| run_leg(view, &request, &mut meter, skewed).outcome);
     let answer = read.expect("serves").expect("exists").map(|sink| sink.items.len());
     assert_eq!(answer, Err(LegError::BodyLength), "the leg's error, no page");
 }
@@ -590,7 +591,7 @@ fn scan_leg(
         });
         let from = from.transpose().expect("the position is the live table's");
         let sink = ScanCollect { room: ROOM as u64, ..ScanCollect::default() };
-        run_scan_leg(view, from, &request, &mut meter, sink).expect("a scan page")
+        run_scan_leg(view, from, &request, &mut meter, sink).outcome.expect("a scan page")
     })
     .expect("the store exists")
 }
@@ -631,4 +632,557 @@ fn a_scan_leg_ends_at_its_items_inside_one_home_group() {
         assert_eq!(seen.len(), keys.len(), "items {items}: the drain reads every document");
         assert!(in_group > 0, "VACUOUS: items {items}: no leg ended inside the group");
     }
+}
+
+// A leg's work counts its residual (ADR-0245 D7): `judge` charges each
+// record's steps, its fuel and its meter charges, at the scale, to the leg's
+// one counter; a record the leg cannot pay is left whole for the next leg.
+// The oracle is the test's own count: each record's units read off the VM
+// on its own, the naive model's matches, and the quota's arithmetic.
+
+/// A document as the residual's tests seed it: its key, its `v`, its JSON.
+type Doc = (Vec<u8>, i64, String);
+
+/// The residual's namespace as a statement names it; no index is needed,
+/// since a rows leg takes its edges and its residual as given.
+struct Docs;
+
+impl inf_query::partiql::CatalogView for Docs {
+    fn resolve_ns(&self, name: &[u8]) -> Option<NsId> {
+        (name == b"docs").then_some(NS)
+    }
+
+    fn index_by_name(&self, _: NsId, _: &[u8]) -> Option<&IndexSpec> {
+        None
+    }
+
+    fn indexes(&self, _: NsId) -> impl Iterator<Item = &IndexSpec> {
+        core::iter::empty()
+    }
+
+    fn catalog_epoch(&self) -> u64 {
+        1
+    }
+}
+
+/// The residual of ADR-0245 Falsifier 1: an `IN` over every member of `a`,
+/// no match among the test's numbers but 1001.
+const FILTER: &str = "a[*] IN (1001, 1002, 1003, 1004)";
+
+fn residual(filter: &str) -> inf_query::predicate::PredicateVm {
+    let text = format!("SELECT COUNT(*) FROM docs.SCAN WHERE {filter}");
+    let compiled = inf_query::partiql::compile(text.as_bytes(), &Docs).expect("compiles");
+    compiled.vm.expect("a residual")
+}
+
+/// A document's steps under `vm`, read as `judge` reads them: its fuel used
+/// and the charges it made to a fresh meter.
+fn steps(vm: &inf_query::predicate::PredicateVm, json: &str) -> (u64, u64) {
+    let doc = JsonParser::new().parse(json.as_bytes()).expect("json");
+    let canonical = CanonicalDoc::validate(&doc).expect("canonical");
+    let tape = inf_doc::TapeDoc::from_bytes(canonical.as_bytes()).expect("tape");
+    #[allow(clippy::disallowed_methods, reason = "meter: one an evaluation, as a leg's")]
+    let mut meter = EntryMeter::new();
+    let before = meter.left();
+    let outcome = vm.eval(tape.root(), u64::MAX, &mut meter).expect("evaluates");
+    (outcome.fuel_used, before - meter.left())
+}
+
+/// A document's units: its steps at the scale.
+fn units_of(vm: &inf_query::predicate::PredicateVm, json: &str) -> u64 {
+    let (fuel, meter) = steps(vm, json);
+    inf_query::limits::residual_units(fuel + meter)
+}
+
+/// A document `{"v":v,"p0":0,…,"a":[…]}`: `pads` keys before `a`, each an
+/// entry its lookup passes, and an array of `numbers` numbers and `texts`
+/// strings, with 1001 first when it matches.
+fn shaped(v: i64, hit: bool, (numbers, texts, pads): (usize, usize, usize)) -> String {
+    let mut members: Vec<String> = Vec::new();
+    if hit {
+        members.push("1001".to_string());
+    }
+    members.extend((0..numbers).map(|i| i.to_string()));
+    members.extend((0..texts).map(|i| format!("\"t{i}\"")));
+    let pads: String = (0..pads).map(|i| format!(r#""p{i}":0,"#)).collect();
+    format!(r#"{{"v":{v},{pads}"a":[{}]}}"#, members.join(","))
+}
+
+/// A shape of `want` by `measure`, the array's members tried from the
+/// fewest: the VM's schedule decides each member's price, so the test finds
+/// a shape rather than assuming one.
+fn shape_of(
+    vm: &inf_query::predicate::PredicateVm,
+    hit: bool,
+    want: u64,
+    measure: impl Fn(&inf_query::predicate::PredicateVm, &str) -> u64,
+) -> (usize, usize, usize) {
+    for numbers in 0..=usize::try_from(want).expect("a shape's size") {
+        for texts in 0..4 {
+            for pads in 0..4 {
+                let shape = (numbers, texts, pads);
+                if measure(vm, &shaped(0, hit, shape)) == want {
+                    return shape;
+                }
+            }
+        }
+    }
+    panic!("no array of {want} (hit {hit}) under the residual's schedule");
+}
+
+/// The documents `(pk, v, json)` and the strings `(pk, value)`, a `$.v`
+/// index `Ready` and converged, each document's entry put in by hand.
+fn residual_fixture(docs: &[Doc], strings: &[Vec<u8>]) -> Keyspace {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = Keyspace::new(StoreConfig::default(), &census);
+    for (key, _, json) in docs {
+        let doc = JsonParser::new().parse(json.as_bytes()).expect("json");
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0).expect("no index yet");
+    }
+    for key in strings {
+        ks.db_mut(0).set(key, b"text", inf_store::SetOptions::default(), T0).expect("set");
+    }
+    let program = compile(b"$.v").expect("valid path").as_bytes().to_vec();
+    let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
+    let spec = IndexSpec { id: ID, generation: 1, ns: NS, name, program, key_type, state };
+    ks.idx_create(spec).expect("declare");
+    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_converged(NS, ID);
+    for (key, v, _) in docs {
+        let entry_ref = PkRef::from_key_hash(KeyHasher::default().hash(key));
+        ks.idx_tree_insert(NS, ID, &enc(*v), entry_ref).expect("attached").expect("put");
+    }
+    ks
+}
+
+/// A scan position as the test carries it between legs.
+fn scan_from<'v>(
+    view: &inf_store::ScanView<'v>,
+    at: Option<ScanRaw>,
+) -> Option<inf_store::ScanPos<'v>> {
+    let from = at.map(|(instance, home, within)| match within {
+        None => inf_store::ScanPos::boundary(view, instance, home),
+        Some(within) => inf_store::ScanPos::in_group(view, instance, home, within),
+    });
+    from.transpose().expect("the position is the live table's")
+}
+
+fn raw_of(pos: inf_store::ScanPos<'_>) -> ScanRaw {
+    (pos.instance().get(), pos.home(), pos.within())
+}
+
+/// One scan count leg's answer: its counts, where it stopped, its counter.
+struct CountOut {
+    matched: u32,
+    examined: u32,
+    next: Option<ScanRaw>,
+    work: inf_store::LegWork,
+}
+
+fn scan_count(
+    ks: &mut Keyspace,
+    at: Option<ScanRaw>,
+    vm: Option<&inf_query::predicate::PredicateVm>,
+    work: u32,
+) -> CountOut {
+    let work = inf_store::ScanWork::new(work).expect("a group's work");
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    ks.with_scan(NS, T0, |view| {
+        let from = scan_from(view, at);
+        let spent = inf_query::leg::run_scan_count_leg(view, from, vm, work, &mut meter);
+        let count = spent.outcome.expect("no statement error");
+        let next = count.next.map(raw_of);
+        CountOut { matched: count.matched, examined: count.examined, next, work: spent.work }
+    })
+    .expect("the store exists")
+}
+
+/// One scan documents leg's answer: its matches' pks, where it stopped, its
+/// counter.
+fn scan_docs(
+    ks: &mut Keyspace,
+    at: Option<ScanRaw>,
+    vm: Option<&inf_query::predicate::PredicateVm>,
+    (work, items): (u32, u32),
+) -> (Vec<Vec<u8>>, Option<ScanRaw>, inf_store::LegWork) {
+    use inf_query::leg::{ScanRequest, run_scan_leg};
+    let items = core::num::NonZeroU32::new(items).expect("items");
+    let work = inf_store::ScanWork::new(work).expect("a group's work");
+    let request = ScanRequest { residual: vm, items, work };
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    ks.with_scan(NS, T0, |view| {
+        let from = scan_from(view, at);
+        let sink = ScanCollect { room: ROOM as u64, ..ScanCollect::default() };
+        let spent = run_scan_leg(view, from, &request, &mut meter, sink);
+        let (pks, _, next) = spent.outcome.expect("no statement error");
+        (pks, next, spent.work)
+    })
+    .expect("the store exists")
+}
+
+/// One index rows leg from `resume` (`Within` its entry, as `W`'s own cell
+/// seeks): its matches' pks, its end, `F`, its counter.
+fn rows(
+    ks: &mut Keyspace,
+    resume: &Frontier,
+    vm: Option<&inf_query::predicate::PredicateVm>,
+) -> (LegPage, inf_store::LegWork) {
+    let all = RangeEdge::Unbounded;
+    let mut page = request(&all, &all);
+    page.residual = vm;
+    page.resume = resume.as_ref().map(|(key, pk)| LegResume { seek: Seek::Within, key, pk });
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    let read = ks.with_index(NS, BINDING, T0, |view| {
+        run_leg(view, &page, &mut meter, Collect::with_room(ROOM))
+    });
+    let spent = read.expect("the binding holds").expect("the store and its copy exist");
+    let sink = spent.outcome.expect("no statement error");
+    let (end, frontier) = sink.closed.expect("a leg that answers closes its page");
+    (LegPage { end, frontier, items: sink.items }, spent.work)
+}
+
+/// The most records a leg sent the quota consumes under `u` units a record:
+/// its quota less the walk's group and slot before the first, a unit of
+/// slot or entry and `u` a record, and the record that passes it.
+fn records_bound(u: u64) -> u64 {
+    (u64::from(QUOTA) - 2) / (1 + u) + 1
+}
+
+const QUOTA: u32 = inf_query::limits::QL_SCAN_QUOTA.get();
+
+/// ADR-0245 Falsifier 1's table: 4,096 documents `{"v":i,"a":[0..100]}`, no match.
+fn wide_arrays() -> Vec<Doc> {
+    (0..4_096i64)
+        .map(|i| {
+            let members: Vec<String> = (0..100).map(|n| n.to_string()).collect();
+            (
+                format!("w:{i}").into_bytes(),
+                i,
+                format!(r#"{{"v":{i},"a":[{}]}}"#, members.join(",")),
+            )
+        })
+        .collect()
+}
+
+/// ADR-0245 Falsifier 1 on a `.SCAN` `COUNT(*)` leg (D7.1, D7.6): over 4,096
+/// arrays of 100 numbers under an `IN` of four members, no match, a leg
+/// consumes at most what its quota pays at `u` units a record, and spends at
+/// most its quota but for its last record's meter part; each record is read
+/// once, and the units `judge` charged, summed over the drain, are over 0.
+/// Control: the same table with no residual, a leg about 1,900 records.
+/// Planted (`ql_residual_uncharged`), the units sum 0 and a leg consumes
+/// about 1,900 records.
+#[test]
+fn a_leg_charges_its_residual_on_a_scan_leg() {
+    let docs = wide_arrays();
+    let mut ks = residual_fixture(&docs, &[]);
+    let vm = residual(FILTER);
+    let u = units_of(&vm, &docs[0].2);
+    assert!(u > 100, "a residual of many steps: {u} units a record");
+    let (mut at, mut examined, mut charged, mut legs) = (None, 0u64, 0u64, 0u32);
+    loop {
+        let leg = scan_count(&mut ks, at, Some(&vm), QUOTA);
+        legs += 1;
+        let bound = records_bound(u);
+        let consumed = u64::from(leg.examined);
+        assert!(consumed <= bound, "a scan leg consumed past its quota: {consumed} > {bound}");
+        let spent = leg.work.spent();
+        assert!(spent <= u64::from(QUOTA) + leg.work.late(), "a scan leg spent {spent} units");
+        assert_eq!(leg.matched, 0, "no record matches");
+        examined += consumed;
+        charged += leg.work.debited();
+        let Some(next) = leg.next else { break };
+        at = Some(next);
+        assert!(legs <= 4_096, "every leg consumes a record");
+    }
+    assert_eq!(examined, docs.len() as u64, "the drain reads each record once");
+    assert!(charged > 0, "VACUOUS: the units judge charged, summed over the drain, are 0");
+    let (mut at, mut most) = (None, 0u32);
+    loop {
+        let leg = scan_count(&mut ks, at, None, QUOTA);
+        most = most.max(leg.examined);
+        let Some(next) = leg.next else { break };
+        at = Some(next);
+    }
+    assert!(u64::from(most) > 1_000, "the control: a leg with no residual reads {most} records");
+}
+
+/// ADR-0245 Falsifier 1 on an index rows leg (`SELECT *`, the rows leg's
+/// charge, D3): the same table and bound, each leg's consumed records read
+/// off its frontier `F`, each record once. Control: no residual, a leg ends
+/// at its items. Planted (`ql_residual_uncharged`), a leg consumes its 2,048
+/// entries.
+#[test]
+fn a_leg_charges_its_residual_on_an_index_leg() {
+    let docs = wide_arrays();
+    let mut ks = residual_fixture(&docs, &[]);
+    let vm = residual(FILTER);
+    let u = units_of(&vm, &docs[0].2);
+    let v_of: std::collections::BTreeMap<Vec<u8>, i64> =
+        docs.iter().map(|(_, v, _)| (enc(*v), *v)).collect();
+    let (mut resume, mut last, mut charged, mut legs): (Frontier, i64, u64, u32) = (None, -1, 0, 0);
+    loop {
+        let (page, work) = rows(&mut ks, &resume, Some(&vm));
+        legs += 1;
+        assert!(page.items.is_empty(), "no record matches");
+        let at = page.frontier.as_ref().map_or(last, |(key, _)| v_of[key]);
+        let consumed = u64::try_from(at - last).expect("F moves forward");
+        let bound = records_bound(u);
+        assert!(consumed <= bound, "an index leg consumed past its quota: {consumed} > {bound}");
+        let spent = work.spent();
+        assert!(spent <= u64::from(QUOTA) + work.late(), "an index leg spent {spent} units");
+        charged += work.debited();
+        last = at;
+        if page.end != PageEnd::Budget {
+            break;
+        }
+        resume = page.frontier;
+        assert!(legs <= 4_096, "every leg consumes a record");
+    }
+    assert_eq!(last, 4_095, "the drain reads each record once, to the last");
+    assert!(charged > 0, "VACUOUS: the units judge charged, summed over the drain, are 0");
+    let (page, _) = rows(&mut ks, &None, None);
+    assert_eq!((page.end, page.items.len()), (PageEnd::Budget, 100), "the control's items");
+}
+
+/// The fuel a document's residual uses, alone.
+fn fuel_of(vm: &inf_query::predicate::PredicateVm, json: &str) -> u64 {
+    steps(vm, json).0
+}
+
+/// ADR-0245 Falsifier 2's mixed table: strings, which cost a leg their slot alone;
+/// documents with no `a`, the least a residual costs; a cheap match; and
+/// documents of 300 and `QL_SCAN_QUOTA` − 2 units, matching or not:
+/// `(docs, strings)`.
+fn mixed(vm: &inf_query::predicate::PredicateVm) -> (Vec<Doc>, Vec<Vec<u8>>) {
+    let whole = u64::from(QUOTA) - 2;
+    let shapes = [
+        (false, shape_of(vm, false, 300, units_of)),
+        (true, shape_of(vm, true, 300, units_of)),
+        (false, shape_of(vm, false, whole, units_of)),
+        (true, shape_of(vm, true, whole, units_of)),
+    ];
+    let docs = (0..256i64)
+        .map(|i| {
+            let json = match i % 6 {
+                0 => format!(r#"{{"v":{i}}}"#),
+                1 => shaped(i, true, (0, 0, 0)),
+                k => {
+                    let (hit, shape) = shapes[usize::try_from(k - 2).expect("a shape")];
+                    shaped(i, hit, shape)
+                }
+            };
+            (format!("m:{i}").into_bytes(), i, json)
+        })
+        .collect();
+    let strings = (0..32).map(|i| format!("s:{i}").into_bytes()).collect();
+    (docs, strings)
+}
+
+/// ADR-0245 Falsifier 2, its drain rows: `.SCAN` documents, `.SCAN` `COUNT(*)` and an
+/// index rows drain each read every record once, the documents and counts
+/// the naive model's, and the summed `ScannedCount` the records; with no
+/// residual, every document. Engagement, on each of the three drains: it
+/// charged more units than its records cost, the unpaid records' hand-offs
+/// (`paid_once`).
+fn every_record_once(ks: &mut Keyspace, vm: Option<&inf_query::predicate::PredicateVm>) {
+    let (docs, strings) = mixed(&residual(FILTER));
+    let model = |json: &str| vm.is_none() || json.contains("1001");
+    let mut want: Vec<Vec<u8>> =
+        docs.iter().filter(|(_, _, json)| model(json)).map(|(pk, _, _)| pk.clone()).collect();
+    want.sort();
+    let cost: u64 = vm.map_or(0, |vm| docs.iter().map(|(_, _, json)| units_of(vm, json)).sum());
+    let (mut at, mut seen, mut charged, mut legs) = (None, Vec::new(), 0u64, 0u32);
+    loop {
+        let (pks, next, work) = scan_docs(ks, at, vm, (QUOTA, 100));
+        assert!(at.is_none() || next != at, "a leg answers its own position");
+        seen.extend(pks);
+        charged += work.debited();
+        legs += 1;
+        assert!(legs <= 4_096, "a drain past its page bound");
+        let Some(next) = next else { break };
+        at = Some(next);
+    }
+    seen.sort();
+    assert_eq!(seen.len(), want.len(), "a match lost, or emitted twice");
+    assert_eq!(seen, want, "the documents are the naive model's, each once");
+    paid_once(vm, (charged, cost), "the documents drain");
+    let (mut at, mut counted, mut scanned, mut charged) = (None, 0u64, 0u64, 0u64);
+    loop {
+        let leg = scan_count(ks, at, vm, QUOTA);
+        assert!(at.is_none() || leg.next != at, "a leg answers its own position");
+        counted += u64::from(leg.matched);
+        scanned += u64::from(leg.examined);
+        charged += leg.work.debited();
+        let Some(next) = leg.next else { break };
+        at = Some(next);
+    }
+    assert_eq!(counted, want.len() as u64, "the summed COUNT(*) is the naive model's");
+    let records = (docs.len() + strings.len()) as u64;
+    assert_eq!(scanned, records, "the summed ScannedCount over the records read");
+    paid_once(vm, (charged, cost), "the COUNT(*) drain");
+    let (mut resume, mut served, mut charged): (Frontier, Vec<Vec<u8>>, u64) =
+        (None, Vec::new(), 0);
+    loop {
+        let (page, work) = rows(ks, &resume, vm);
+        served.extend(pks(&page));
+        charged += work.debited();
+        if page.end != PageEnd::Budget {
+            break;
+        }
+        assert!(page.frontier != resume, "a leg answers its own position");
+        resume = page.frontier;
+    }
+    served.sort();
+    assert_eq!(served, want, "the index drain's documents are the naive model's, each once");
+    paid_once(vm, (charged, cost), "the index rows drain");
+}
+
+/// A drain's charge under a residual: each record paid once, so at least
+/// the records' cost, and more by the hand-offs of the records a leg stopped
+/// before, unpaid, which the next leg paid whole. Equal is `VACUOUS`: no leg
+/// of the drain reached the unpaid stop (ADR-0245 D7.3's second row), and
+/// the drain's exactness proved nothing about it.
+fn paid_once(
+    vm: Option<&inf_query::predicate::PredicateVm>,
+    (charged, cost): (u64, u64),
+    arm: &str,
+) {
+    if vm.is_none() {
+        assert_eq!(charged, 0, "{arm}: no residual, no charge");
+        return;
+    }
+    assert!(charged >= cost, "{arm}: every record paid once: {charged} of {cost}");
+    assert!(charged > cost, "VACUOUS: {arm}: no leg stopped before a record it could not pay");
+}
+
+/// The live table's stamp, which a boundary position carries.
+fn live_instance(ks: &mut Keyspace) -> u64 {
+    ks.with_scan(NS, T0, |view| view.live_instance().get()).expect("the store exists")
+}
+
+/// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4): over documents of
+/// `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent `work` 17 at a
+/// record's slot pays the record whole, so it moves and spends at most the
+/// quota. Planted (`ql_unpaid_at_start`), it is handed what its work has
+/// left, stops before the record, and answers its own position.
+fn a_leg_at_its_start_pays_its_record(vm: &inf_query::predicate::PredicateVm) {
+    let whole = u64::from(QUOTA) - 2;
+    let shape = shape_of(vm, true, whole, units_of);
+    // One home group: every key hashes alike, so a leg of one item stops
+    // inside the group, before the next record.
+    let docs: Vec<Doc> = (0..64i64)
+        .map(|i| {
+            let mut key = alias_key(0);
+            key[32..40].copy_from_slice(&i.to_le_bytes());
+            (key, i, shaped(i, true, shape))
+        })
+        .collect();
+    let mut ks = residual_fixture(&docs, &[]);
+    let mut at = None;
+    let (at_record, record) = loop {
+        let (pks, next, _) = scan_docs(&mut ks, at, None, (QUOTA, 1));
+        let next = next.expect("a record past the first, inside its group");
+        if next.2.is_some() {
+            let (record, _, _) = scan_docs(&mut ks, Some(next), None, (QUOTA, 1));
+            break (next, record);
+        }
+        assert_eq!(pks.len(), 1, "a leg of one item");
+        at = Some(next);
+    };
+    let (pks, next, work) = scan_docs(&mut ks, Some(at_record), Some(vm), (17, 100));
+    assert_ne!(next, Some(at_record), "a leg sent 17 answers its own position");
+    assert_eq!(pks, record, "a leg at its start pays its record whole");
+    assert!(work.spent() <= u64::from(QUOTA), "a leg at its start spent {}", work.spent());
+}
+
+/// Every boundary leg over `docs`, each from a home's boundary under the
+/// quota: its items, where it stopped and its counter. Homes past the mask
+/// read under it, so every home of the table is sent.
+fn boundary_legs(
+    docs: &[Doc],
+    vm: &inf_query::predicate::PredicateVm,
+) -> Vec<(Vec<Vec<u8>>, Option<ScanRaw>, inf_store::LegWork)> {
+    let mut ks = residual_fixture(docs, &[]);
+    let instance = live_instance(&mut ks);
+    let budget = (QUOTA, 100);
+    (0..256u64)
+        .map(|home| scan_docs(&mut ks, Some((instance, home, None)), Some(vm), budget))
+        .collect()
+}
+
+/// Documents whose residual's fuel is the whole cap, all matching: six, so
+/// some homes of the table are empty and a leg sent their boundary walks
+/// another home's group or slot before its first record.
+fn cap_fuel_docs(vm: &inf_query::predicate::PredicateVm) -> Vec<Doc> {
+    let shape = shape_of(vm, true, inf_query::limits::QL_PREDICATE_FUEL, fuel_of);
+    (0..6i64).map(|i| (format!("c:{i}").into_bytes(), i, shaped(i, true, shape))).collect()
+}
+
+/// ADR-0245 D7.3's start flag at a boundary: a leg sent a boundary is
+/// never at its start, so with another home's slot before a record whose
+/// fuel is the cap, its hand-off is under the cap and it stops before the
+/// record; a boundary leg that consumes its first record walked no slot
+/// before it, and spends at most the quota but for its meter part.
+/// Engagement: some boundary leg stopped before its first record. Planted
+/// (`scan_start_flag_at_boundary`), a boundary leg's first record is at its
+/// start, handed the cap and consumed one unit past the quota.
+fn a_boundary_leg_is_never_at_its_start(vm: &inf_query::predicate::PredicateVm) {
+    let mut stopped = 0u32;
+    for (pks, next, work) in boundary_legs(&cap_fuel_docs(vm), vm) {
+        let over = work.spent() - work.late();
+        assert!(
+            pks.is_empty() || over <= u64::from(QUOTA),
+            "a boundary leg consumes the record past its quota: {over}"
+        );
+        stopped += u32::from(pks.is_empty() && next.is_some_and(|(_, _, within)| within.is_some()));
+    }
+    assert!(stopped > 0, "VACUOUS: no boundary leg stopped before a record it could not pay");
+}
+
+/// ADR-0245 Falsifier 2 (D7.3, D7.4): a record a leg cannot pay is judged
+/// whole by the next; every record is read once, on `.SCAN` and index legs;
+/// a leg at its start pays its record; a boundary leg is never at its
+/// start. Control: the same drains with no residual. Planted:
+/// `ql_unpaid_consumed`, a match lost; `ql_unpaid_counted`, the summed
+/// `ScannedCount` one over each unpaid stop; `ql_unpaid_at_start`, a leg
+/// answers its own position; `scan_start_flag_at_boundary`, a boundary leg
+/// consumes the record.
+#[test]
+fn a_record_a_leg_cannot_pay_is_judged_by_the_next() {
+    let vm = residual(FILTER);
+    let (docs, strings) = mixed(&vm);
+    let mut ks = residual_fixture(&docs, &strings);
+    every_record_once(&mut ks, None);
+    every_record_once(&mut ks, Some(&vm));
+    a_leg_at_its_start_pays_its_record(&vm);
+    a_boundary_leg_is_never_at_its_start(&vm);
+}
+
+/// ADR-0245 D7.1's error charge: an error carries no fuel used, so an unpaid
+/// record is charged the fuel it was handed and the meter's difference; a
+/// boundary leg sent the quota that stops before a record whose fuel is the
+/// cap, its `[*]` walk charging the meter, returns the quota and that
+/// difference, over the quota. Planted (`ql_unpaid_meter_uncharged`), the
+/// leg's units read the quota.
+#[test]
+fn an_unpaid_records_meter_is_charged_with_its_handoff() {
+    let vm = residual(FILTER);
+    let mut unpaid = 0u32;
+    for (pks, next, work) in boundary_legs(&cap_fuel_docs(&vm), &vm) {
+        let stopped_before = next.is_some_and(|(_, _, within)| within.is_some());
+        if !(pks.is_empty() && stopped_before) {
+            continue;
+        }
+        unpaid += 1;
+        let (spent, quota) = (work.spent(), u64::from(QUOTA));
+        assert!(spent > quota, "an unpaid record's meter uncharged: the leg returns {spent}");
+        assert_eq!(spent, quota + work.late(), "the quota and the record's meter difference");
+    }
+    assert!(unpaid > 0, "VACUOUS: no boundary leg stopped before a record it could not pay");
 }
