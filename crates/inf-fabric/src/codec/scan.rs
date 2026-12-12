@@ -8,6 +8,16 @@
 //!
 //! The codec refuses a shape no scan leg sends (A2.4); whether a position
 //! is the live table's and the counts true is the peer's.
+// ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 use core::num::{NonZeroU32, NonZeroU64};
 

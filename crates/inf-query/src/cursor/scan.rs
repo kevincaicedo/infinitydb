@@ -10,6 +10,17 @@
 //! `ScanRestart`, the cell count `StaleCursor`. The `instance` and the
 //! `stride` against the live table are its leg's (ADR-0241 D4.1).
 
+// ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
+
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use inf_foundation::CellId;

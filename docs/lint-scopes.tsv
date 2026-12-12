@@ -23,6 +23,7 @@ inf-doc/path_program	crates/inf-doc/src/path/ast.rs	cast,arith	deny
 inf-doc/path_program	crates/inf-doc/src/path/cache.rs	cast	deny
 inf-doc/path_program	crates/inf-doc/src/path/cache.rs	arith	ratchet
 inf-fabric/fabric_codec	crates/inf-fabric/src/codec.rs	cast,arith	deny
+inf-fabric/fabric_codec	crates/inf-fabric/src/codec/scan.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/mod.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/census.rs	cast,arith	deny
 inf-foundation/bounded_ops	crates/inf-foundation/src/bounded/deque.rs	cast,arith	deny
@@ -50,6 +51,7 @@ inf-query/fuzz_partiql_parse	crates/inf-query/src/partiql/cache.rs	cast,arith	de
 inf-query/fuzz_partiql_parse	crates/inf-query/src/page.rs	cast,arith	deny
 inf-query/fuzz_predicate_program	crates/inf-query/src/predicate/program.rs	cast,arith	deny
 inf-query/fuzz_query_cursor	crates/inf-query/src/cursor.rs	cast,arith	deny
+inf-query/fuzz_query_cursor	crates/inf-query/src/cursor/scan.rs	cast,arith	deny
 inf-query/fuzz_predicate_program	crates/inf-query/src/predicate/vm.rs	cast	deny
 inf-query/fuzz_predicate_program	crates/inf-query/src/predicate/vm.rs	arith	ratchet
 inf-server/command_resolve	crates/inf-wire/src/command/table.rs	cast,arith	deny
@@ -63,6 +65,7 @@ inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_counts	
 inf-server/scatter_replies	crates/inf-server/src/plane/scatter.rs::parse_take_reply	cast,arith	deny
 inf-server/scatter_replies	crates/inf-server/src/plane/json_gather.rs::parse_json_mget_leg	cast,arith	deny
 inf-store/fuzz_catalog	crates/inf-store/src/catalog.rs	cast,arith	deny
+inf-store/fuzz_catalog	crates/inf-store/src/catalog/index_book.rs	cast,arith	deny
 inf-store/fuzz_cold_key	crates/inf-store/src/record.rs::from_window	cast,arith	deny
 inf-store/tier_span_select	crates/inf-store/src/tiered/select.rs	cast,arith	deny
 inf-store/fuzz_index_key	crates/inf-store/src/index_key.rs	cast,arith	deny
