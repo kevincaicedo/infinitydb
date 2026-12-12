@@ -2166,6 +2166,26 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.durable.borrow().as_ref().map(|cell| cell.ack_gate.waiting_view())
     }
 
+    /// Every unit this cell's fabric gate has not issued, held by the caller
+    /// until it drops them (`None` when none is free): the simulator holds a
+    /// cell's whole gate across a window, so every unit is some holder's and
+    /// none is free to a task the window did not count. Used only between
+    /// scheduler steps.
+    pub fn hold_free_gate_units_for_sim(&self) -> Option<inf_runtime::GateUnits> {
+        let gate = self.shared.gate.borrow();
+        let free = gate.units_free();
+        if free == 0 {
+            return None;
+        }
+        gate.units(free)
+    }
+
+    /// The units this cell's fabric gate has not issued, read between
+    /// scheduler steps.
+    pub fn gate_units_free_for_sim(&self) -> u32 {
+        self.shared.gate.borrow().units_free()
+    }
+
     /// Cold-read members this cell's turns have yet to visit (its cold
     /// host's pending delivery; 0 on a cell with no cold host), for the
     /// simulator's park test: used only between scheduler steps.

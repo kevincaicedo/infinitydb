@@ -2,29 +2,32 @@
 //! no gate unit while it waits.
 //!
 //! One node of [`CELLS`] cells, `maxclients` [`PER_CELL`] a cell. The owner, cell 1, holds the
-//! `docs` namespace's documents and [`PER_CELL`] connections, every slot of its `conn` class, so
-//! every unit its tasks are issued is held: the `conn` class's 32 a slot and the `ns-apply`
-//! pump's. The `idx-rebuild` class's one unit is free, as no rebuild runs. The origins, cells 0
-//! and 2, each run the seed's count of `.SCAN` statements, 4 to 7, so a slot of each stays free
-//! and its units with it; each statement's first page is cell
-//! 0's empty table, its cursor cell 1's start. Every statement then sends its second page at
-//! once, within the seed's jitter, inside one token: one leg walks, the rest park.
+//! `docs` namespace's documents and [`PER_CELL`] connections, every slot of its `conn` class,
+//! each a task with its units: the `conn` class's 32 a slot and the `ns-apply` pump's. The
+//! scenario holds every unit the owner's gate has not issued (the `idx-rebuild` class's, as no
+//! rebuild runs) from before the second pages to the window's end, so every gate unit of the
+//! owner is held while its legs park and walk. The origins, cells 0 and 2, each run the seed's
+//! count of `.SCAN` statements, 4 to 7, so a slot of each stays free and its units with it; each
+//! statement's first page is cell 0's empty table, its cursor cell 1's start. Every statement
+//! then sends its second page at once, within the seed's jitter, inside one token: one leg
+//! walks, the rest park.
 //!
 //! The window: the origins are held, so the fabric toward them is stalled, and the owner alone
 //! runs while the simulator steps the clock, by the seed's step, past a token for every parked
-//! leg and two more, each token an interval and the timer set's resolution, since a fire lands
-//! up to a millisecond past its token. The oracle, `pace.unit`: at the window's end no byte is
-//! parked on the
-//! owner and each parked leg walked once in it, though every unit a task holds stayed held and
-//! no origin read a reply. Then the origins run, and each statement drains: `scan.contents`,
-//! its pages hold each document once; an error reply is red.
+//! leg and two more, each token an interval and one step, since the tokens sit on the timer
+//! set's grid and a fire lands at the first read at or after its token. The oracle,
+//! `pace.unit`: at the window's end no byte is parked on the owner and each parked leg walked
+//! once in it, though every gate unit of the owner stayed held and no origin read a reply. Then
+//! the units go back, the origins run, and each statement drains: `scan.contents`, its pages
+//! hold each document once; an error reply is red.
 //!
 //! The plant `inf_canary_scan_pace_unit_before_park` takes a gate unit as a leg arrives, held
-//! while it parks: the second takes the last free unit and the third finds none and never
-//! starts, so its bytes stay parked past every token, red on `pace.unit`.
+//! while it parks: with every unit held, the first finds none and never starts, so its bytes
+//! stay parked past every token, red on `pace.unit`.
 //!
-//! Engagement, read once a run is green: legs parked while every `conn` slot of the owner was
-//! held, and legs that walked in the window; zero is `VACUOUS` (ADR-0117).
+//! Engagement, read once a run is green: legs parked while every gate unit of the owner was
+//! held, the gate read at none free from the window's start to its end, and legs that walked in
+//! the window; zero is `VACUOUS` (ADR-0117).
 
 use std::collections::BTreeSet;
 use std::os::fd::RawFd;
@@ -52,9 +55,6 @@ const PER_CELL: usize = 8;
 const STEP_NS: u64 = 10_000;
 /// Steps the second pages' legs take to reach the owner, well inside one token (200 steps).
 const ARRIVAL_STEPS: u64 = 64;
-/// The timer set's resolution: a deadline fires at the first whole millisecond at or past it, so
-/// a fire lands up to this past its token, and the next token is an interval past the fire.
-const TIMER_RESOLUTION_NS: u64 = 1_000_000;
 /// A phase's hang bound, in steps: past it the run is red.
 const PHASE_STEPS_MAX: u64 = 200_000;
 const STATEMENT: &[u8] = b"SELECT * FROM docs.SCAN";
@@ -67,8 +67,10 @@ pub struct Reached {
     /// The documents, and the statements across both origins.
     pub docs: usize,
     pub statements: usize,
-    /// Legs parked on the owner while every `conn` slot of it was held.
+    /// Legs parked on the owner while every gate unit of it was held.
     pub parked_held: u64,
+    /// Whether the owner's gate read no unit free at the window's start and end.
+    pub units_held: bool,
     /// Legs the owner walked in the window, the origins held.
     pub walked_window: u64,
     /// The window's virtual length, in milliseconds.
@@ -355,6 +357,8 @@ fn window(run: &mut Run, clients: &[usize]) -> bool {
         sends.push((client, run.rng.next_u64() % 4, cursor));
     }
     let [_, waits_before, _] = run.owner_gauges();
+    // Every unit of the owner's gate held from the arrivals to the window's end.
+    let hold = run.cells[OWNER].plane.hold_free_gate_units_for_sim();
     for jitter in 0..ARRIVAL_STEPS {
         for (client, at, cursor) in &sends {
             if *at == jitter {
@@ -368,14 +372,18 @@ fn window(run: &mut Run, clients: &[usize]) -> bool {
     run.reached.parked_held = parked;
     let read_before: usize = clients.iter().map(|&c| run.clients[c].frames.len()).sum();
     let start = run.clock.now();
-    let token = inf_server::limits::QL_SCAN_TOKEN_INTERVAL.0 + TIMER_RESOLUTION_NS;
-    let tokens = (parked + 2) * token;
+    let free_at_start = run.cells[OWNER].plane.gate_units_free_for_sim();
     run.step_ns = if run.rng.next_u64().is_multiple_of(2) { STEP_NS } else { 1_000_000 };
+    // A token is an interval on the timer set's grid, its fire at the first step at or past it.
+    let tokens = (parked + 2) * (inf_server::limits::QL_SCAN_TOKEN_INTERVAL.0 + run.step_ns);
     while run.clock.now().0 - start.0 < tokens {
         run.step(&|cell| cell == OWNER);
     }
     run.step_ns = STEP_NS;
     run.reached.window_ms = (run.clock.now().0 - start.0) / 1_000_000;
+    let free_at_end = run.cells[OWNER].plane.gate_units_free_for_sim();
+    run.reached.units_held = free_at_start == 0 && free_at_end == 0;
+    drop(hold);
     let [held, _, legs] = run.owner_gauges();
     let walked = legs - legs_arrived;
     run.reached.walked_window = walked;
@@ -441,6 +449,7 @@ impl Run {
         let reached = self.reached;
         for (clause, engaged) in [
             ("parked-under-held-units", reached.parked_held > 0),
+            ("every-unit-held", reached.units_held),
             ("walked-in-window", reached.walked_window > 0),
         ] {
             if !engaged {
