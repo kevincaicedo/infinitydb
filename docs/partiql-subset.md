@@ -294,11 +294,19 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   `Count`/`ScannedCount` analogy: `Count` = documents matching the
   statement in this page, `ScannedCount` = what its access step
   examined for it: index entries for a range, the one record for a
-  `$key` point (0 or 1), records for `.SCAN`. A count page is
+  `$key` point (0 or 1), the records its walk read for `.SCAN`. A
+  record already expired when it is read counts in neither a point's
+  nor a `.SCAN`'s `ScannedCount`, so no expiry pass moves either.
+  A count page is
   `[cursor or null, [Count, ScannedCount]]`; it drains one cell at a
   time on one quota of entries, resumes strictly after the last entry
   it read, so summed over a statement `ScannedCount` counts each entry
   in range once. `LIMIT` with `COUNT(*)` is rejected (§7 `paging`).
+- A `.SCAN` cursor names a place in one cell's record table. If that
+  table was replaced since the cursor's page, or rebuilt while the page
+  ended inside a home group, the statement answers `ERR stale query,
+  re-issue the statement`: the cursor is void and the statement is
+  re-issued from its start; a `COUNT(*)` summed under it is discarded.
 - Pages observe per-cell read-committed state; cross-page snapshot
   semantics are documented with the execution surface (S11).
 
