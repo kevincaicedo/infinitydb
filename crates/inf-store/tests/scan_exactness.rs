@@ -50,7 +50,7 @@ struct Emit {
 impl<'a> ScanVisitor<'a> for Emit {
     fn record(&mut self, record: ScanRecord<'a>) -> ScanStep {
         let key = match record {
-            ScanRecord::Document(member) => member.key(),
+            ScanRecord::Document(doc) => doc.member().key(),
             ScanRecord::NotDocument { key } => key,
         };
         self.keys.push(key.to_vec());

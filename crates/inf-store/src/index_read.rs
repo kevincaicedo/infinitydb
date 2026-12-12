@@ -80,11 +80,6 @@ impl<'a> IndexMember<'a> {
         IndexMember { key: record.key(), root, record, expired: false }
     }
 
-    /// The record's bytes, for a reader's stored write.
-    pub(crate) fn record(&self) -> RecordView<'a> {
-        self.record
-    }
-
     /// The record's full primary key.
     #[must_use]
     pub fn key(&self) -> &'a [u8] {
@@ -347,7 +342,7 @@ impl<'a> IndexView<'a> {
 
 /// A leg's write of a record's stored bytes, an index member's or a
 /// point's: one path, so both meet the same freeze bound and fault point.
-pub(crate) fn write_leg_stored(
+fn write_leg_stored(
     docs: &DocStore,
     record: RecordView<'_>,
     out: &mut Vec<u8>,
@@ -394,6 +389,11 @@ impl core::fmt::Debug for PointView<'_> {
 }
 
 impl<'a> PointView<'a> {
+    /// A live record read where no entry names it: a `.SCAN` leg's.
+    pub(crate) fn of(member: IndexMember<'a>, docs: &'a DocStore) -> PointView<'a> {
+        PointView { member, docs }
+    }
+
     /// The record as a member, for the legs' one `judge`.
     #[must_use]
     pub fn member(&self) -> IndexMember<'a> {

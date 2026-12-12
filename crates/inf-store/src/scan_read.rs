@@ -18,11 +18,11 @@ use inf_alloc::{Arena, ArenaAddr};
 use inf_foundation::KeyHasher;
 use inf_foundation::time::Nanos;
 
-use crate::IndexMember;
 use crate::doc::{DocStore, doc_root_at};
 use crate::index::{ChainPos, Index};
 use crate::limits::IDX_READ_REAPS_MAX;
 use crate::store::{next_rev_cursor, record_at};
+use crate::{IndexMember, PointView};
 
 /// The position a cursor named is not this table's: another instance, an
 /// in-group position under another epoch, or a stride past the live mask.
@@ -184,10 +184,11 @@ pub struct ScanBudget {
 }
 
 /// A live record of the walked home, as the leg judges it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum ScanRecord<'a> {
-    /// A document, handed as an index read hands a member.
-    Document(IndexMember<'a>),
+    /// A document, handed as a point's read hands its record: its member
+    /// for the leg's judge, and its stored bytes' writer.
+    Document(PointView<'a>),
     /// A live record that is no document: read, and never a match.
     NotDocument { key: &'a [u8] },
 }
@@ -260,26 +261,6 @@ impl<'a> ScanView<'a> {
     #[must_use]
     pub fn live_epoch(&self) -> u64 {
         self.index.rebuilds()
-    }
-
-    /// `member`'s canonical plain bytes' length, the leg's byte axis.
-    #[must_use]
-    pub fn stored_len(&self, member: &IndexMember<'a>) -> u32 {
-        self.docs.canonical_len(member.record())
-    }
-
-    /// Appends `member`'s canonical plain bytes to `out`, as an index
-    /// read's [`write_stored`](crate::IndexView::write_stored).
-    ///
-    /// # Errors
-    /// The store's [`OpError`](crate::OpError); `out` is then cut back.
-    pub fn write_stored(
-        &self,
-        member: &IndexMember<'a>,
-        out: &mut Vec<u8>,
-        scratch: &mut inf_doc::FreezeScratch,
-    ) -> Result<(), crate::OpError> {
-        crate::index_read::write_leg_stored(self.docs, member.record(), out, scratch)
     }
 
     /// One leg's walk from `from` (`None`: the table's first home group)
@@ -384,7 +365,9 @@ impl<'a> ScanView<'a> {
                     return true;
                 }
                 let read = match doc_root_at(arena, docs, addr, record.encoded_len()) {
-                    Some(root) => ScanRecord::Document(IndexMember::live(record, root)),
+                    Some(root) => {
+                        ScanRecord::Document(PointView::of(IndexMember::live(record, root), docs))
+                    }
                     None => ScanRecord::NotDocument { key: record.key() },
                 };
                 match visit.record(read) {

@@ -517,3 +517,117 @@ fn an_empty_count_leg_names_no_position() {
     assert_eq!((empty.end, empty.matched, empty.examined), (CountLegEnd::Exhausted, 0, 0));
     assert_eq!(empty.position(), None);
 }
+
+/// A scan leg's reply as a test reads it: its pks, end and next position's
+/// raw fields.
+#[derive(Default)]
+struct ScanCollect {
+    pks: Vec<Vec<u8>>,
+    bytes: u64,
+    room: u64,
+}
+
+type ScanRaw = (u64, u64, Option<inf_store::ScanWithin>);
+
+impl inf_query::leg::ScanSink for ScanCollect {
+    type Closed = (Vec<Vec<u8>>, inf_query::leg::ScanLegEnd, Option<ScanRaw>);
+
+    fn inline(
+        &mut self,
+        pk: &[u8],
+        stored_len: usize,
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), inf_store::OpError>,
+    ) -> Result<(), Unheld> {
+        if self.bytes + stored_len as u64 > self.room {
+            return Err(Unheld::Unfit);
+        }
+        let mut out = Vec::new();
+        write(&mut out, &mut FreezeScratch::default()).map_err(Unheld::Store)?;
+        self.bytes += out.len() as u64;
+        self.pks.push(pk.to_vec());
+        Ok(())
+    }
+
+    fn stub(&mut self, pk: &[u8], _: u64) -> Result<(), Unfit> {
+        if !self.pks.is_empty() {
+            return Err(Unfit);
+        }
+        self.pks.push(pk.to_vec());
+        Ok(())
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        (self.bytes, self.room)
+    }
+
+    fn close(
+        self,
+        end: inf_query::leg::ScanLegEnd,
+        next: Option<inf_store::ScanPos<'_>>,
+    ) -> Self::Closed {
+        let raw = next.map(|pos| (pos.instance().get(), pos.home(), pos.within()));
+        (self.pks, end, raw)
+    }
+}
+
+/// One scan leg over `ks`'s table from `at`, at most `items` matches.
+fn scan_leg(
+    ks: &mut Keyspace,
+    at: Option<ScanRaw>,
+    items: u32,
+) -> <ScanCollect as inf_query::leg::ScanSink>::Closed {
+    use inf_query::leg::{ScanRequest, run_scan_leg};
+    use inf_store::ScanPos;
+    let items = core::num::NonZeroU32::new(items).expect("items");
+    let request = ScanRequest { residual: None, items, work: inf_query::limits::QL_SCAN_QUOTA };
+    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
+    let mut meter = EntryMeter::new();
+    ks.with_scan(NS, T0, |view| {
+        let from = at.map(|(instance, home, within)| match within {
+            None => ScanPos::boundary(view, instance, home),
+            Some(within) => ScanPos::in_group(view, instance, home, within),
+        });
+        let from = from.transpose().expect("the position is the live table's");
+        let sink = ScanCollect { room: ROOM as u64, ..ScanCollect::default() };
+        run_scan_leg(view, from, &request, &mut meter, sink).expect("a scan page")
+    })
+    .expect("the store exists")
+}
+
+/// A scan leg ends at its items wherever its walk is (ADR-0141 D5): over one
+/// home group of 1,200 documents, a leg of 1, 100 or 1,000 items holds at
+/// most that many, ends inside the group before the next record, and the
+/// drain reads each document once. Planted (`scan_quota_to_group_end`),
+/// the leg rounds its items up to the group's end.
+#[test]
+fn a_scan_leg_ends_at_its_items_inside_one_home_group() {
+    let keys: Vec<Vec<u8>> = (0..1_200u32)
+        .map(|i| {
+            let mut key = alias_key(0);
+            key[32..36].copy_from_slice(&i.to_le_bytes());
+            key
+        })
+        .collect();
+    let docs: Vec<(&[u8], i64, Option<Nanos>)> = keys.iter().map(|k| (&k[..], 1, None)).collect();
+    let mut ks = fixture(&docs);
+    for items in [1u32, 100, 1_000] {
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut at, mut in_group) = (None, 0u32);
+        for _ in 0..5_000 {
+            let (pks, end, next) = scan_leg(&mut ks, at, items);
+            assert!(pks.len() as u32 <= items, "items {items}: a page over its items");
+            for pk in pks {
+                assert!(seen.insert(pk), "items {items}: a document twice");
+            }
+            if next.is_some_and(|(_, _, within)| within.is_some()) {
+                in_group += 1;
+            }
+            if end == inf_query::leg::ScanLegEnd::Exhausted {
+                break;
+            }
+            at = next;
+        }
+        assert_eq!(seen.len(), keys.len(), "items {items}: the drain reads every document");
+        assert!(in_group > 0, "VACUOUS: items {items}: no leg ended inside the group");
+    }
+}
