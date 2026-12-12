@@ -86,6 +86,7 @@ fn cadence_of(value: &[u8]) -> DocCadence {
 /// (ADR-0217 D7). The planted canary starts it at the store's path entry
 /// limit instead, so a delta whose walk passed a lower one is refused at
 /// boot.
+#[cfg(feature = "doc")]
 fn replay_meter(store: &CellStore) -> inf_doc::path::EntryMeter {
     if cfg!(inf_canary_replay_reads_limit) {
         #[allow(clippy::disallowed_methods, reason = "meter: the planted canary's replay start")]
