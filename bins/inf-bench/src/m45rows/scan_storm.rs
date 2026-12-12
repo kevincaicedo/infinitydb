@@ -86,6 +86,10 @@ const METER_KEYS: u64 = 1 << 16;
 /// cap at a leg's start, not that edge: a leg's units before its record also
 /// count the groups it loads.
 const PRICE_OBJECTS: u64 = 2_045;
+/// `fuel`'s `IN` members. Its records' numbers start past the greatest, so
+/// no record is a member and every one walks its whole array, comparing each
+/// number with every member.
+const FUEL_MEMBERS: [u64; 4] = [1_001, 1_002, 1_003, 1_004];
 /// A scan leg's reap cap (`IDX_READ_REAPS_MAX`).
 const REAP_CAP: u64 = 256;
 const SECTIONS: [&[u8]; 2] = [b"stats", b"tripwires"];
@@ -152,7 +156,10 @@ impl Leg {
     /// The residual of the leg's statement, as its `WHERE` clause.
     fn filter(self) -> String {
         match self {
-            Leg::Fuel => " WHERE a[*] IN (1001, 1002, 1003, 1004)".to_string(),
+            Leg::Fuel => {
+                let members: Vec<String> = FUEL_MEMBERS.iter().map(u64::to_string).collect();
+                format!(" WHERE a[*] IN ({})", members.join(", "))
+            }
             Leg::Price => " WHERE a[*].b = 1001".to_string(),
             Leg::Meter => format!(" WHERE {}", meter_filter()),
             Leg::Control | Leg::ControlAgain | Leg::Live | Leg::Expired => String::new(),
@@ -172,10 +179,7 @@ impl Leg {
     /// A record of the leg's table.
     fn record(self, i: u64) -> String {
         match self {
-            Leg::Fuel => {
-                let numbers: Vec<String> = (0..CAP / 6).map(|n| n.to_string()).collect();
-                format!(r#"{{"a":[{}]}}"#, numbers.join(","))
-            }
+            Leg::Fuel => fuel_record(CAP / 6),
             Leg::Price => {
                 let objects: Vec<String> =
                     (0..PRICE_OBJECTS).map(|n| format!(r#"{{"b":{n}}}"#)).collect();
@@ -195,6 +199,14 @@ impl Leg {
 
 fn count_statement(ns: &str, filter: &str) -> String {
     format!("SELECT COUNT(*) FROM {ns}.SCAN{filter}")
+}
+
+/// A record of `fuel`'s shape: an array of `numbers` numbers, each past
+/// every one of `FUEL_MEMBERS`, so no record is a member.
+fn fuel_record(numbers: u64) -> String {
+    let first = FUEL_MEMBERS.iter().max().map_or(0, |m| m + 1);
+    let numbers: Vec<String> = (first..first + numbers).map(|n| n.to_string()).collect();
+    format!(r#"{{"a":[{}]}}"#, numbers.join(","))
 }
 
 /// `meter`'s residual: h failed hops over the 2¹⁶-key object, h the most
@@ -524,16 +536,16 @@ type Mirror = (&'static str, fn(u16) -> Result<(), String>);
 
 const MIRRORS: [Mirror; 2] = [("CAP", cap_matches), ("PRICE_OBJECTS", price_matches)];
 
-/// `CAP` on the node (ADR-0241 A2.2's wire rows): a record of ⌊cap ÷ 6⌋
-/// numbers is served at a leg's start, one of ⌈cap ÷ 4⌉ is refused at the
-/// cap. At about 5 fuel a number that holds the node's cap between about
-/// 0.83 and 1.25 × `CAP`, which inside the band is `SCALE` at `QUOTA`.
+/// `CAP` on the node (ADR-0241 A2.2's wire rows, no number a member): a
+/// record of ⌊cap ÷ 6⌋ numbers, `fuel`'s own, is served at a leg's start,
+/// one of ⌈cap ÷ 4⌉ is refused at the cap. At about 5 fuel a number that
+/// holds the node's cap between about 0.83 and 1.25 × `CAP`, which inside
+/// the band is `SCALE` at `QUOTA`.
 fn cap_matches(port: u16) -> Result<(), String> {
     create_ns(port, "cap")?;
     let statement = count_statement("cap", &Leg::Fuel.filter());
     for (numbers, served) in [(CAP / 6, true), (CAP.div_ceil(4), false)] {
-        let members: Vec<String> = (0..numbers).map(|n| n.to_string()).collect();
-        let doc = format!(r#"{{"a":[{}]}}"#, members.join(","));
+        let doc = fuel_record(numbers);
         let mut stream = connect_bounded(port)?;
         for argv in
             [&[&b"INF.NS"[..], b"USE", b"cap"][..], &[b"JSON.SET", b"one", b"$", doc.as_bytes()]]
@@ -1393,6 +1405,22 @@ mod tests {
         let failures = judged(&alone);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(!failures[0].contains("stands"), "{failures:?}");
+    }
+
+    /// `fuel`'s record holds ⌊cap ÷ 6⌋ numbers and none is a member of its
+    /// filter's `IN`: read from the record and the statement, not the consts.
+    #[test]
+    fn no_fuel_record_is_a_member() {
+        let record = Leg::Fuel.record(0);
+        let inner = record.trim_start_matches(r#"{"a":["#).trim_end_matches("]}");
+        let numbers: Vec<u64> = inner.split(',').map(|n| n.parse().expect("a number")).collect();
+        let filter = Leg::Fuel.filter();
+        let (_, list) = filter.split_once('(').expect("an IN list");
+        let members: Vec<u64> =
+            list.trim_end_matches(')').split(", ").map(|n| n.parse().expect("a member")).collect();
+        assert_eq!(members.len(), 4, "{filter}");
+        assert_eq!(numbers.len() as u64, CAP / 6, "{record:.40}");
+        assert!(numbers.iter().all(|n| !members.contains(n)), "a member in {record:.80}");
     }
 
     /// The A/A pair reads p99.9's bucket: one bucket apart passes, two fail.
