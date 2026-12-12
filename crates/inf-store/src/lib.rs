@@ -118,7 +118,7 @@ pub use inf_alloc::ArenaConfig;
 #[cfg(feature = "doc")]
 pub use scan_read::{
     ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep, ScanStop, ScanView, ScanVisitor,
-    ScanWithin, SoftMark,
+    ScanWithin, ScanWork, SoftMark,
 };
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;

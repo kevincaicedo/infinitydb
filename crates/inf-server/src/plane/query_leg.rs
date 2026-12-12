@@ -38,13 +38,13 @@ use inf_query::leg::{
     ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg, run_point,
     run_scan_count_leg, run_scan_leg, run_stub_fetch,
 };
-use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA, QL_SCAN_WORK_MIN};
+use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA};
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
 use inf_store::limits::INDEX_GROUP_SLOTS;
 use inf_store::{
     IndexBinding, IndexReadRefusal, Lent, NsId, OpError, ScanPos, ScanRestart, ScanView,
-    ScanWithin, SlotRouter,
+    ScanWithin, ScanWork, SlotRouter,
 };
 
 use super::scan_cell::{PeerArrival, Restarted};
@@ -155,12 +155,12 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
         // of its row, so a leg no coordinator sends never parks.
         QueryLeg::Scan { program, at, work, items } => {
             let ask = ScanAsk { at, work, items };
-            match scan_access(program, &ask) {
+            match scan_checked(program, &ask) {
                 None => None,
-                Some(_) => {
+                Some(leg) => {
                     let now = shared.now.get();
                     match shared.scan.arrive_peer(shared, (from, token), (program, ask), now) {
-                        PeerArrival::Walk => scan_answer(shared, program, ask, &mut frame),
+                        PeerArrival::Walk => Some(scan_answer(shared, leg, &mut frame)),
                         PeerArrival::Parked => return,
                         PeerArrival::Busy => Some(scan_busy(&mut frame.bytes, ask.items)),
                     }
@@ -229,7 +229,8 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame, from?),
         QueryLeg::Scan { program, at, work, items } => {
-            scan_answer(shared, program, ScanAsk { at, work, items }, frame)
+            let leg = scan_checked(program, &ScanAsk { at, work, items })?;
+            Some(scan_answer(shared, leg, frame))
         }
     }
 }
@@ -301,67 +302,87 @@ fn wire_position(pos: ScanPos<'_>) -> ScanPosition {
 
 /// A wire position judged against the live table (ADR-0141 A1.2): another
 /// instance, an in-group position at another epoch, or a stride past the
-/// live mask is `ScanRestart`, read back to its cause for its counter.
+/// live mask is `ScanRestart`, its cause for its counter.
 fn live_position<'v>(
     view: &ScanView<'v>,
     at: Option<ScanPosition>,
 ) -> Result<Option<ScanPos<'v>>, Restarted> {
-    match at {
-        None => Ok(None),
+    let judged = match at {
+        None => return Ok(None),
         Some(ScanPosition::Boundary { instance, home }) => {
             ScanPos::boundary(view, instance.get(), home)
-                .map(Some)
-                .map_err(|ScanRestart| Restarted::Instance)
         }
         Some(ScanPosition::InGroup { instance, home, epoch, stride, slot }) => {
-            let within = ScanWithin { epoch, stride, slot };
-            ScanPos::in_group(view, instance.get(), home, within).map(Some).map_err(|ScanRestart| {
-                if instance != view.live_instance() {
-                    Restarted::Instance
-                } else if epoch != view.live_epoch() {
-                    Restarted::Epoch
-                } else {
-                    Restarted::Stride
-                }
-            })
+            ScanPos::in_group(view, instance.get(), home, ScanWithin { epoch, stride, slot })
         }
-    }
+    };
+    judged.map(Some).map_err(|restart| match restart {
+        ScanRestart::Instance => Restarted::Instance,
+        ScanRestart::Epoch => Restarted::Epoch,
+        ScanRestart::Stride => Restarted::Stride,
+        ScanRestart::Slot => {
+            // `scan_checked` refused it before the walk (ADR-0237 A2.2).
+            debug_assert!(false, "a scan leg's slot past a group reached its walk");
+            Restarted::Stride
+        }
+    })
 }
 
-/// Whether a scan leg's bounds are on A2.2's rows: `work` from
-/// `QL_SCAN_WORK_MIN` to `QL_SCAN_QUOTA`, a documents leg's `items` at most
-/// `QL_PAGE_ITEMS_MAX`, and a position's `slot` inside a group.
-fn scan_ask_on_row(ask: &ScanAsk) -> bool {
+/// A scan leg on ADR-0237 A2.2's rows: its program decoded once, a `.SCAN` of the
+/// projection its `items` names, its work a walk's, its position's slot
+/// inside a group.
+struct ScanLeg {
+    access: Access,
+    at: Option<ScanPosition>,
+    work: ScanWork,
+    items: Option<NonZeroU32>,
+}
+
+/// A scan leg's bounds and program checked on ADR-0237 A2.2's rows: `work` from
+/// `QL_SCAN_WORK_MIN` (`ScanWork`'s least) to `QL_SCAN_QUOTA`, read before
+/// the program, as a count leg's bound is; a documents leg's `items` at
+/// most `QL_PAGE_ITEMS_MAX`; a position's `slot` inside a group; then a
+/// `.SCAN` of the projection its `items` names. `None`: the peer's
+/// protocol refusal.
+fn scan_checked(program: &[u8], ask: &ScanAsk) -> Option<ScanLeg> {
+    let work = ScanWork::new(ask.work.get()).filter(|work| work.get() <= QL_SCAN_QUOTA)?;
     let slot = match ask.at {
         Some(ScanPosition::InGroup { slot, .. }) => usize::from(slot),
         Some(ScanPosition::Boundary { .. }) | None => 0,
     };
-    ask.work >= QL_SCAN_WORK_MIN
-        && ask.work <= QL_SCAN_QUOTA
-        && ask.items.is_none_or(|items| items.get() <= QL_PAGE_ITEMS_MAX)
-        && slot < INDEX_GROUP_SLOTS
+    let items_on_row = ask.items.is_none_or(|items| items.get() <= QL_PAGE_ITEMS_MAX);
+    if !items_on_row || slot >= INDEX_GROUP_SLOTS {
+        return None;
+    }
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    match (&access.step, access.projection, ask.items) {
+        (AccessStep::Scan, Projection::Documents, Some(_))
+        | (AccessStep::Scan, Projection::Count, None) => {}
+        (AccessStep::Scan, Projection::Documents, None)
+        | (AccessStep::Scan, Projection::Count, Some(_))
+        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, _, _) => return None,
+    }
+    Some(ScanLeg { access, at: ask.at, work, items: ask.items })
 }
 
 /// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
-/// cell's table of the program's namespace, or `None` for a leg off its row
-/// or a program that is not a `.SCAN` of its projection.
-pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// cell's table of the program's namespace.
+fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    program: &[u8],
-    ask: ScanAsk,
+    leg: ScanLeg,
     frame: &mut LegFrame,
-) -> Option<Answer> {
-    let access = scan_access(program, &ask)?;
+) -> Answer {
+    let ScanLeg { access, at, work, items } = leg;
     let residual = access.residual.as_ref().map(PredicateVm::new);
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
-    let Some(items) = ask.items else {
+    let Some(items) = items else {
         let counted = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
-            let from = live_position(view, ask.at)?;
-            let counted = run_scan_count_leg(view, from, residual.as_ref(), ask.work, &mut meter);
+            let from = live_position(view, at)?;
+            let counted = run_scan_count_leg(view, from, residual.as_ref(), work, &mut meter);
             Ok(counted.map(|leg| (leg.matched, leg.examined, leg.next.map(wire_position))))
         });
         let reply = match counted {
@@ -373,7 +394,7 @@ pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + C
                 shared.scan.note_restart(cause);
                 scan_whole(ScanEnd::Restart, ScanCounts::default())
             }
-            Some(Ok(Err(error))) => return Some(dropped(bytes, error_text(error))),
+            Some(Ok(Err(error))) => return dropped(bytes, error_text(error)),
             Some(Ok(Ok((matched, examined, next)))) => {
                 shared.scan.note_leg(matches!(next, Some(ScanPosition::InGroup { .. })));
                 let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
@@ -381,15 +402,15 @@ pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + C
             }
         };
         encode_scan_reply(&reply, bytes);
-        return Some(Answer::Frame(0));
+        return Answer::Frame(0);
     };
-    let request = ScanRequest { residual: residual.as_ref(), items, work: ask.work };
+    let request = ScanRequest { residual: residual.as_ref(), items, work };
     let read = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
-        let from = live_position(view, ask.at)?;
+        let from = live_position(view, at)?;
         let writer = ScanReplyWriter::begin(bytes, QL_LEG_BYTES_MAX);
         Ok(run_scan_leg(view, from, &request, &mut meter, ScanFrameSink { writer, freeze }))
     });
-    Some(match read {
+    match read {
         None => {
             shared.scan.note_leg(false);
             scan_frame(bytes, scan_whole(ScanEnd::Exhausted, ScanItems::new()))
@@ -407,7 +428,7 @@ pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + C
             dropped(bytes, ERR_LEG_INTERNAL)
         }
         Some(Ok(Err(error))) => dropped(bytes, error_text(error)),
-    })
+    }
 }
 
 /// A scan reply that carries no position: an empty table, a restart, or a
@@ -421,24 +442,6 @@ fn scan_frame(bytes: &mut Vec<u8>, reply: ScanReply<ScanItems<'_>>) -> Answer {
     bytes.clear();
     encode_scan_reply(&reply, bytes);
     Answer::Frame(0)
-}
-
-/// A scan leg's program, decoded, when the leg is on A2.2's rows: its
-/// bounds first (`work` is read before the program, as a count leg's bound
-/// is), then a `.SCAN` of the projection its `items` names. `None`: the
-/// peer's protocol refusal.
-fn scan_access(program: &[u8], ask: &ScanAsk) -> Option<Access> {
-    if !scan_ask_on_row(ask) {
-        return None;
-    }
-    let access = AccessProgram::from_bytes(program).ok()?.decode();
-    match (&access.step, access.projection, ask.items) {
-        (AccessStep::Scan, Projection::Documents, Some(_))
-        | (AccessStep::Scan, Projection::Count, None) => Some(access),
-        (AccessStep::Scan, Projection::Documents, None)
-        | (AccessStep::Scan, Projection::Count, Some(_))
-        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, _, _) => None,
-    }
 }
 
 /// A scan leg refused at a full parked set: `Busy`, nothing walked, its body
@@ -460,17 +463,20 @@ pub(in crate::plane) enum Walked {
 }
 
 /// A parked scan leg's walk at its pace's fire (ADR-0241 D6),
-/// written into a reply buffer of its own, one chunk at most: the frame's
-/// bytes, or the statement's error line with its outcome `Error`.
+/// written into a reply buffer of its own, one chunk at most:
+/// the frame's bytes, or the statement's error line with its outcome
+/// `Error`. A parked leg holds its program's bytes alone, so it is decoded
+/// again here.
 pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
     ask: ScanAsk,
 ) -> Walked {
-    let mut frame = shared.query_leg_frame.borrow_mut();
-    let Some(answer) = scan_answer(shared, program, ask, &mut frame) else {
+    let Some(leg) = scan_checked(program, &ask) else {
         return Walked::Refused;
     };
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    let answer = scan_answer(shared, leg, &mut frame);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
     match answer {

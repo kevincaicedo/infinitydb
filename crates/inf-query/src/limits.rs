@@ -39,10 +39,10 @@ const _: () = assert!(
 );
 
 /// The least work a peer admits on a `.SCAN` leg: one group's load and its
-/// slots (ADR-0237 A2.2). Owner: the peer's leg. Crossing: a scan leg sent
+/// slots (ADR-0237 A2.2), the least [`inf_store::ScanWork`] the store's
+/// walk is built with. Owner: the peer's leg. Crossing: a scan leg sent
 /// less is the peer's protocol refusal.
-pub const QL_SCAN_WORK_MIN: NonZeroU32 =
-    NonZeroU32::MIN.saturating_add(inf_store::limits::INDEX_GROUP_SLOTS as u32);
+pub const QL_SCAN_WORK_MIN: NonZeroU32 = inf_store::ScanWork::MIN.get();
 const _: () = assert!(
     QL_SCAN_WORK_MIN.get() as usize == inf_store::limits::INDEX_GROUP_SLOTS + 1,
     "a group's load and its slots"

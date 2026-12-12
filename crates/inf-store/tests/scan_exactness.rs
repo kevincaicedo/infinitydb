@@ -74,7 +74,7 @@ struct LegOut {
 }
 
 fn leg(ks: &mut Keyspace, at: Option<Raw>, items: u32, work: u32) -> LegOut {
-    let budget = ScanBudget { work: NonZeroU32::new(work).expect("work"), soft: SOFT };
+    let budget = ScanBudget { work: inf_store::ScanWork::new(work).expect("work"), soft: SOFT };
     ks.with_scan(NS, NOW, |view| {
         let live = (view.live_instance().get(), view.live_epoch());
         let from = match at {
@@ -163,7 +163,7 @@ fn statement(seed: u64, engaged: &mut Engaged) {
             _ => false,
         };
         let (keys, next) = match out.answer {
-            Err(ScanRestart) => {
+            Err(_restart) => {
                 assert!(expect_restart, "seed {seed} step {step}: a restart the table issued");
                 engaged.restarts += 1;
                 return;

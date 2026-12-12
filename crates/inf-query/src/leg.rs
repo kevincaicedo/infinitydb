@@ -33,7 +33,7 @@ use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, EvalError};
 use inf_store::{
     IndexMember, IndexView, OpError, PointRead, PointView, Resolved, ScanBudget, ScanPos,
-    ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, SoftMark,
+    ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, ScanWork, SoftMark,
 };
 
 use crate::access::RangeEdge;
@@ -623,7 +623,7 @@ impl<S: LegSink> Leg<S> {
 pub struct ScanRequest<'r> {
     pub residual: Option<&'r PredicateVm>,
     pub items: NonZeroU32,
-    pub work: NonZeroU32,
+    pub work: ScanWork,
 }
 
 /// How a scan leg ended (ADR-0237 A2.3): its cell's table walked to its end,
@@ -757,10 +757,27 @@ pub fn run_scan_leg<'a, S: ScanSink>(
     if let Some(error) = leg.error {
         return Err(error);
     }
+    // A leg holds at most its items, the reader's bound (ADR-0237 A2.4); the
+    // item plant breaks it on purpose, so the leg's oracle must be what sees it.
+    debug_assert!(
+        cfg!(inf_canary_scan_quota_to_group_end) || leg.held <= request.items.get(),
+        "a scan leg past its items"
+    );
+    debug_assert!(stop_moved(from, stop), "a scan leg stopped where it started");
     Ok(match stop {
         ScanStop::Exhausted => leg.sink.close(ScanLegEnd::Exhausted, None),
         ScanStop::At(next) => leg.sink.close(ScanLegEnd::Budget, Some(next)),
     })
+}
+
+/// Whether a walk moved its leg's position (I4): with a [`ScanWork`] a leg
+/// loads its group and examines a record before it can stop, so it never
+/// stops where it started.
+fn stop_moved(from: Option<ScanPos<'_>>, stop: ScanStop<'_>) -> bool {
+    match stop {
+        ScanStop::Exhausted => true,
+        ScanStop::At(next) => from != Some(next),
+    }
 }
 
 /// A `.SCAN` `COUNT(*)` leg's answer (ADR-0237 A2.3): the records the
@@ -817,7 +834,7 @@ pub fn run_scan_count_leg<'a>(
     view: &mut ScanView<'a>,
     from: Option<ScanPos<'a>>,
     residual: Option<&PredicateVm>,
-    work: NonZeroU32,
+    work: ScanWork,
     meter: &mut EntryMeter,
 ) -> Result<ScanCount<'a>, LegError> {
     let budget = ScanBudget { work, soft: QL_SCAN_SOFT };
@@ -826,6 +843,11 @@ pub fn run_scan_count_leg<'a>(
     if let Some(error) = leg.error {
         return Err(error);
     }
+    // Each record examined paid a unit of the work, and a match is one of
+    // them: the reader's two bounds (ADR-0237 A2.4).
+    debug_assert!(leg.examined <= work.get().get(), "a count leg examined past its work");
+    debug_assert!(leg.matched <= leg.examined, "a count leg matched past what it examined");
+    debug_assert!(stop_moved(from, stop), "a scan leg stopped where it started");
     let next = match stop {
         ScanStop::Exhausted => None,
         ScanStop::At(next) => Some(next),

@@ -579,7 +579,8 @@ fn scan_leg(
     use inf_query::leg::{ScanRequest, run_scan_leg};
     use inf_store::ScanPos;
     let items = core::num::NonZeroU32::new(items).expect("items");
-    let request = ScanRequest { residual: None, items, work: inf_query::limits::QL_SCAN_QUOTA };
+    let work = inf_store::ScanWork::new(inf_query::limits::QL_SCAN_QUOTA.get()).expect("a group");
+    let request = ScanRequest { residual: None, items, work };
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
     ks.with_scan(NS, T0, |view| {

@@ -20,15 +20,26 @@ use inf_foundation::time::Nanos;
 
 use crate::doc::{DocStore, doc_root_at};
 use crate::index::{ChainPos, Index};
-use crate::limits::IDX_READ_REAPS_MAX;
+use crate::limits::{IDX_READ_REAPS_MAX, INDEX_GROUP_SLOTS};
 use crate::store::{next_rev_cursor, record_at};
 use crate::{IndexMember, PointView};
 
-/// The position a cursor named is not this table's: another instance, an
-/// in-group position under another epoch, or a stride past the live mask.
-/// The statement's cursor is void (ADR-0141 D6); nothing was read.
+/// Why the position a cursor named is not this table's (ADR-0141 A1.2):
+/// the statement's cursor is void (ADR-0141 D6); nothing was read. One
+/// variant a cause, so a leg's counter matches each with no wildcard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScanRestart;
+pub enum ScanRestart {
+    /// Another table instance issued it.
+    Instance,
+    /// An in-group position cut under another epoch of its instance.
+    Epoch,
+    /// An in-group position whose stride is past the live mask: at one
+    /// instance and epoch the mask is the issuer's, so a forged cursor's.
+    Stride,
+    /// An in-group position whose slot is past a group: no table issues
+    /// one, and a leg's peer refuses it before the walk (ADR-0237 A2.2).
+    Slot,
+}
 
 /// Where a `.SCAN` leg starts or stopped in one record table (ADR-0141
 /// A1.1): before a home group, nothing of it walked, or inside a home's
@@ -44,7 +55,10 @@ pub struct ScanPos<'v> {
 }
 
 /// An in-group position's place: the epoch it was cut under and the slot
-/// of its home's chain it stops before.
+/// of its home's chain it stops before. Width: a table's stride is a
+/// `usize` under its group mask and the wire's is a `u32`; no table within
+/// the envelope has 2^32 groups, so a stride past `u32` is never issued, and
+/// a leg sent one past the live mask answers `Restart`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanWithin {
     pub epoch: u64,
@@ -58,7 +72,7 @@ impl<'v> ScanPos<'v> {
     /// mask (ADR-0141 A1.2).
     ///
     /// # Errors
-    /// [`ScanRestart`]: another instance issued it.
+    /// [`ScanRestart::Instance`]: another instance issued it.
     pub fn boundary(view: &ScanView<'v>, instance: u64, home: u64) -> Result<Self, ScanRestart> {
         let live = view.index.instance_value();
         // The plant: a boundary's instance is never compared, so a position
@@ -67,7 +81,7 @@ impl<'v> ScanPos<'v> {
             && !cfg!(inf_canary_scan_instance_ignored)
             && !cfg!(inf_canary_scan_boundary_instance_ignored)
         {
-            return Err(ScanRestart);
+            return Err(ScanRestart::Instance);
         }
         Ok(ScanPos {
             instance: live,
@@ -82,8 +96,8 @@ impl<'v> ScanPos<'v> {
     /// only the table can judge (ADR-0241 D4.1).
     ///
     /// # Errors
-    /// [`ScanRestart`]: another instance, another epoch, or a stride past
-    /// the live mask.
+    /// [`ScanRestart`] by its cause: another instance, another epoch, a
+    /// stride past the live mask, or a slot past a group.
     pub fn in_group(
         view: &ScanView<'v>,
         instance: u64,
@@ -92,7 +106,7 @@ impl<'v> ScanPos<'v> {
     ) -> Result<Self, ScanRestart> {
         let live = view.index.instance_value();
         if instance != live.get() && !cfg!(inf_canary_scan_instance_ignored) {
-            return Err(ScanRestart);
+            return Err(ScanRestart::Instance);
         }
         let mut within = within;
         if within.epoch != view.index.rebuilds() {
@@ -100,16 +114,16 @@ impl<'v> ScanPos<'v> {
                 // The plant: the slot is honoured under a moved epoch.
                 within.epoch = view.index.rebuilds();
             } else if !cfg!(inf_canary_scan_in_group_restarts_at_head) {
-                return Err(ScanRestart);
+                return Err(ScanRestart::Epoch);
             }
         }
         if u64::from(within.stride) > view.index.scan_mask() {
-            return Err(ScanRestart);
+            return Err(ScanRestart::Stride);
         }
         // A slot past a group is the peer's protocol refusal, judged before
         // this; no table issues one.
-        if usize::from(within.slot) >= crate::limits::INDEX_GROUP_SLOTS {
-            return Err(ScanRestart);
+        if usize::from(within.slot) >= INDEX_GROUP_SLOTS {
+            return Err(ScanRestart::Slot);
         }
         let home = home & view.index.scan_mask();
         Ok(ScanPos { instance: live, home, within: Some(within), view: PhantomData })
@@ -134,9 +148,13 @@ impl<'v> ScanPos<'v> {
     }
 
     fn of_chain(index: &Index, pos: ChainPos) -> ScanPos<'v> {
+        // A stride is at most the mask and a slot under a group: both fit
+        // within the envelope (`ScanWithin`'s width); past it a leg sent the
+        // saturated stride answers `Restart`, never a duplicate emission.
+        debug_assert!(u32::try_from(pos.stride()).is_ok(), "a stride past the wire's u32");
+        debug_assert!(pos.slot() < INDEX_GROUP_SLOTS, "a slot past a group");
         let within = ScanWithin {
             epoch: pos.rebuilds(),
-            // A stride is at most the mask and a slot under a group: both fit.
             stride: u32::try_from(pos.stride()).unwrap_or(u32::MAX),
             slot: u8::try_from(pos.slot()).unwrap_or(u8::MAX),
         };
@@ -175,11 +193,48 @@ impl SoftMark {
     }
 }
 
+/// A `.SCAN` leg's work: groups loaded and occupied slots examined, at
+/// least one group's load and its slots (ADR-0237 A2.2). A leg loads its
+/// group and examines one occupied slot before it can stop, so with this
+/// much every leg moves its position, a leg resumed inside a group too,
+/// whose first unit is its group's load. Built only by [`ScanWork::new`],
+/// which refuses less, so no walk is handed a budget that cannot move it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScanWork(NonZeroU32);
+
+impl ScanWork {
+    /// The least work a leg is built with: one group's load and its slots.
+    pub const MIN: ScanWork = ScanWork(NonZeroU32::MIN.saturating_add(INDEX_GROUP_SLOTS as u32));
+
+    /// `work` units, or `None` under [`ScanWork::MIN`].
+    #[must_use]
+    pub const fn new(work: u32) -> Option<ScanWork> {
+        if work < ScanWork::MIN.0.get() {
+            return None;
+        }
+        match NonZeroU32::new(work) {
+            Some(work) => Some(ScanWork(work)),
+            None => None,
+        }
+    }
+
+    /// Its units.
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
+const _: () = assert!(
+    ScanWork::MIN.0.get() as usize == INDEX_GROUP_SLOTS + 1,
+    "a group's load and its slots"
+);
+
 /// A leg's work budget and its soft mark, built by the leg from its limits
 /// and passed in (ADR-0241 D7): groups loaded and occupied slots examined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanBudget {
-    pub work: NonZeroU32,
+    pub work: ScanWork,
     pub soft: SoftMark,
 }
 
@@ -286,10 +341,13 @@ impl<'a> ScanView<'a> {
                 (home, None)
             }
             Some(ScanPos { home, within: Some(at), .. }) => {
-                (home, index.chain_pos_at(home, at.stride.into(), at.slot.into()))
+                let resume = index.chain_pos_at(home, at.stride.into(), at.slot.into());
+                // The constructor judged stride and slot against this table.
+                debug_assert!(resume.is_some(), "a judged position the table refuses");
+                (home, resume)
             }
         };
-        let limit = u64::from(budget.work.get());
+        let limit = u64::from(budget.work.get().get());
         let mut work = limit;
         let mut walked_home = false;
         let mut seeking_end = false;
@@ -424,7 +482,8 @@ mod tests {
             ks.db_mut(0).set(key.as_bytes(), b"v", options, T0).expect("set");
         }
         let later = Nanos(T0.0 + 2_000_000_000);
-        let budget = ScanBudget { work: NonZeroU32::MAX, soft: SoftMark::new(1, NonZeroU32::MIN) };
+        let work = ScanWork::new(u32::MAX).expect("past a group");
+        let budget = ScanBudget { work, soft: SoftMark::new(1, NonZeroU32::MIN) };
         let mut live = Live(0);
         let stop = ks.with_scan(NsId(0), later, |view| {
             matches!(view.walk(None, budget, &mut live), ScanStop::Exhausted)
