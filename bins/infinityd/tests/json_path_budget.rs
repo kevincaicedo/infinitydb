@@ -782,12 +782,6 @@ fn a_namespace_limit_bounds_each_json_command_at_its_charge_last_rows() {
     rows_answer_at_their_charges("limit-rows-2", 2);
 }
 
-/// `JSON.GET`'s own charge over the chain, the table's row.
-fn get_charge() -> u64 {
-    let row = charges::S48_CHARGES.iter().find(|row| row.command == "JSON.GET");
-    row.expect("a JSON.GET row").entries
-}
-
 /// In `ns`, the chain under a key of each cell, read with the table's path
 /// by `JSON.GET`: each answers `want`, and a refusal counts one on the node.
 fn assert_cells(server: &Server, ns: &str, want: &[u8], what: &str) {
@@ -814,7 +808,7 @@ fn assert_cells(server: &Server, ns: &str, want: &[u8], what: &str) {
 fn a_namespace_limit_and_a_write_at_it_survive_a_restart() {
     let dir = dir("limit-restart");
     let write = &charges::REPLAYED_WRITE;
-    let v = get_charge();
+    let v = charges::JSON_GET.entries;
     let server = Server::start(&dir);
     let mut client = server.connect();
     let under = write.entries - 1;
@@ -854,7 +848,7 @@ fn a_namespace_limit_and_a_write_at_it_survive_a_restart() {
 #[test]
 fn the_create_leg_carries_the_limit_to_every_cell() {
     let dir = dir("limit-leg");
-    let v = get_charge();
+    let v = charges::JSON_GET.entries;
     let server = Server::start(&dir);
     let mut origin = server.connect_on(0);
     create_limited(&mut origin, "lim", Some(v - 1));

@@ -185,6 +185,7 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
     Ok(())
 }
 
+#[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
 pub(crate) fn execute_json(
     id: CommandId,
     argv: &(impl Argv + ?Sized),
@@ -203,27 +204,7 @@ pub(crate) fn execute_json(
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let meter = EntryMeter::with_limit(entries_max);
     let reply = JsonReply::open(w, store.doc_reply_limit(), meter);
-    let settled = dispatch(id, argv, store, cx, now, reply);
-    debug_assert!(
-        settled.refusals() == 0 || settled.verdict() != ReplyVerdict::Declined,
-        "a declined reply refused nothing"
-    );
-    fold_reply_refusals(&cx.node, settled.refusals(), settled.refused_bytes());
-    let walks_refused = &cx.node.json_path_walks_refused_cell;
-    walks_refused.set(walks_refused.get().saturating_add(settled.walks_refused()));
-}
-
-/// The family's handlers, each answering into the command's one reply.
-#[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
-fn dispatch(
-    id: CommandId,
-    argv: &(impl Argv + ?Sized),
-    store: &mut StoreMut<'_>,
-    cx: &ConnCx,
-    now: Nanos,
-    reply: JsonReply<'_, '_>,
-) -> Settled {
-    match id {
+    let settled = match id {
         CommandId::JsonSet => set(argv, store, cx, now, reply),
         CommandId::JsonGet => get(argv, store, cx, now, reply),
         CommandId::JsonMget => mget(argv, store, cx, now, reply),
@@ -247,7 +228,14 @@ fn dispatch(
         CommandId::JsonMerge => merge(argv, store, cx, now, reply),
         CommandId::JsonDebug => debug(argv, store, now, reply),
         _ => unreachable!("execute_db routes exactly the JSON family here"),
-    }
+    };
+    debug_assert!(
+        settled.refusals() == 0 || settled.verdict() != ReplyVerdict::Declined,
+        "a declined reply refused nothing"
+    );
+    fold_reply_refusals(&cx.node, settled.refusals(), settled.refused_bytes());
+    let walks_refused = &cx.node.json_path_walks_refused_cell;
+    walks_refused.set(walks_refused.get().saturating_add(settled.walks_refused()));
 }
 
 /// The one fold of a reply's refusal figures into this cell's counters
@@ -2343,55 +2331,29 @@ mod tests {
         (keyspace, cx)
     }
 
-    /// A row's command run at the ceiling through its handler, its own
-    /// charge read from the meter's left: V.
-    fn measured_charge(argv: &[&[u8]], store: &mut StoreMut<'_>, cx: &ConnCx) -> u64 {
-        let ceiling = inf_doc::limits::PATH_WALK_ENTRIES_MAX;
-        #[allow(clippy::disallowed_methods, reason = "test-only: a command's meter, read back")]
-        let meter = EntryMeter::with_limit(ceiling);
-        let mut out = inf_wire::ReplyStream::new(Vec::new());
-        let id = inf_wire::lookup(argv[0]).expect("registered").id;
-        let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
-        let reply = JsonReply::open(&mut writer, store.doc_reply_limit(), meter);
-        let settled = dispatch(id, argv, store, cx, Nanos::from_millis(2), reply);
-        assert_eq!(settled.walks_refused(), 0, "{:?} runs to its end at the ceiling", argv[0]);
-        ceiling - settled.entries_left()
-    }
-
     const SPENT: &[u8] = b"-ERR path examined too many entries\r\n";
 
     /// ADR-0244 D1 at the store tier: every `JSON.*` command of the registry
-    /// but `JSON.DEBUG` has its row, whose V is what the command's meter
-    /// reads it charged. Through the one start, a store at v = V answers
-    /// what one with no limit answers, and one at V − 1 answers the meter's
-    /// error, counts one refused walk, and writes and logs nothing.
+    /// whose key is its first argument (all but `JSON.DEBUG`, which reads no
+    /// path) has one row. Through the one start, a store at the row's V
+    /// answers what one with no limit answers, and one at V − 1 answers the
+    /// meter's error, counts one refused walk, and writes and logs nothing:
+    /// V is the command's own charge, the least limit it answers at, since
+    /// the meter refuses exactly a charge past its limit.
     #[test]
     fn a_namespace_limit_bounds_every_json_command_at_its_own_charge() {
         let rows = charges::S48_CHARGES;
         let family: Vec<&str> = inf_wire::COMMANDS
             .iter()
+            .filter(|meta| meta.keys.first == 1)
             .map(|meta| meta.name)
-            .filter(|name| name.starts_with("JSON.") && *name != "JSON.DEBUG")
+            .filter(|name| name.starts_with("JSON."))
             .collect();
         for name in &family {
             let count = rows.iter().filter(|row| row.command == *name).count();
             assert_eq!(count, 1, "{name}: one row of S48_CHARGES");
         }
         assert_eq!(rows.len(), family.len(), "no row names a command outside the family");
-        let mut measured = Vec::new();
-        for row in rows {
-            let argv: Vec<&[u8]> = row.argv().into_iter().map(str::as_bytes).collect();
-            let (mut keyspace, cx) = limited_stores(&[None], &charges::chain(charges::CHAIN_DEPTH));
-            let mut open = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
-            measured.push((row.command, measured_charge(&argv, &mut open, &cx)));
-        }
-        let drift: Vec<_> = measured
-            .iter()
-            .zip(rows)
-            .filter(|((_, v), row)| *v != row.entries)
-            .map(|((command, v), _)| format!("{command}: {v}"))
-            .collect();
-        assert!(drift.is_empty(), "the table's V drifts from the meter: {drift:?}");
         for row in rows {
             assert!(row.entries >= 2, "{}: V - 1 must be a limit", row.command);
             a_row_answers_at_its_charge(row);
@@ -2426,18 +2388,15 @@ mod tests {
     }
 
     /// The write the node replays after a restart (ADR-0244 F3's wire leg)
-    /// at the store tier: its V is what its meter reads it charged; at
-    /// v = V it changes the document and logs it, at V − 1 it answers the
-    /// meter's error and leaves the document as it was.
+    /// at the store tier, its V the least limit it is admitted at: at v = V
+    /// it changes the document and logs it, at V − 1 it answers the meter's
+    /// error and leaves the document as it was.
     #[test]
     fn the_replayed_write_changes_its_document_at_its_own_charge() {
         let row = &charges::REPLAYED_WRITE;
         let argv: Vec<&[u8]> = row.argv().into_iter().map(str::as_bytes).collect();
         let document = charges::chain_with_zz(charges::CHAIN_DEPTH);
-        let (mut keyspace, cx) = limited_stores(&[None], &document);
-        let mut open = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
-        let v = measured_charge(&argv, &mut open, &cx);
-        assert_eq!(v, row.entries, "the table's V drifts from the meter");
+        let v = row.entries;
         assert!(v >= 2, "V - 1 must be a limit");
         let (mut keyspace, cx) = limited_stores(&[Some(v), Some(v - 1)], &document);
         let now = Nanos::from_millis(3);

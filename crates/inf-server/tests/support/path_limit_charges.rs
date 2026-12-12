@@ -1,9 +1,10 @@
 //! `S48_CHARGES`: each `JSON.*` command's own charge V over one document and
 //! one path, pinned once and read by both legs of the namespace limit's
-//! falsifier (ADR-0244 D1): the store tier reads V from the command's meter
-//! and holds it equal to the row; the node at four cells creates a namespace
-//! at V and at V − 1 and judges the replies. A V that drifts from what the
-//! command charges is red at one leg or the other.
+//! falsifier (ADR-0244 D1): the store tier and the node at four cells each
+//! create a namespace at V and one at V − 1 and judge the replies. The meter
+//! refuses exactly a charge past its limit, so V is the least limit a
+//! command answers at, and a V that drifts from what the command charges is
+//! red at V or at V − 1.
 //!
 //! The document is a 40-deep `{"a":…}` chain; the path `$..a..a..a..a..zz`
 //! passes 2,382,385 entries (k = 5), and its tail matches nothing, so no
@@ -44,11 +45,14 @@ impl Charge {
     }
 }
 
+/// `JSON.GET`'s row, which the node's restart and leg rows read.
+pub const JSON_GET: Charge = Charge { command: "JSON.GET", tail: &[], entries: 2_382_386 };
+
 /// One row a `JSON.*` command of the registry but `JSON.DEBUG`, which reads
 /// no path; a row whose V is under 2 is no row, since V − 1 sets no limit.
 pub const S48_CHARGES: &[Charge] = &[
     Charge { command: "JSON.SET", tail: &["1"], entries: 2_382_385 },
-    Charge { command: "JSON.GET", tail: &[], entries: 2_382_386 },
+    JSON_GET,
     Charge { command: "JSON.MGET", tail: &[], entries: 2_382_386 },
     Charge { command: "JSON.DEL", tail: &[], entries: 2_382_385 },
     Charge { command: "JSON.FORGET", tail: &[], entries: 2_382_385 },

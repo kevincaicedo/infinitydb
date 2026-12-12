@@ -3,17 +3,12 @@
 //! restart, and a command over keys of every cell meters at it. A row's
 //! verdict is its reply and the refusing cell's counter.
 
-use super::path_limit_charges::{CHAIN_DEPTH, PATH, S48_CHARGES, chain};
+use super::path_limit_charges::{CHAIN_DEPTH, JSON_GET, PATH, chain};
 use super::*;
 
 const CELLS: u16 = 4;
 const SPENT: &[u8] = b"-ERR path examined too many entries\r\n";
 const EMPTY: &[u8] = b"$2\r\n[]\r\n";
-
-/// `JSON.GET`'s own charge over the chain, the table's row.
-fn get_charge() -> u64 {
-    S48_CHARGES.iter().find(|row| row.command == "JSON.GET").expect("a JSON.GET row").entries
-}
 
 /// Sets the chain under a key of each cell in `ns` and reads it back with
 /// the table's path: each reply, and whether the cell counted a refusal.
@@ -65,7 +60,7 @@ fn assert_cells(node: &Node, ns: &[u8], want: &[u8], what: &str) {
 #[test]
 fn a_limit_cut_after_its_swap_is_served_on_every_cell_after_restart() {
     use inf_foundation::fault::FaultSpec;
-    let v = get_charge();
+    let v = JSON_GET.entries;
     let dir = temp_data_dir("pem-cut-after-meta");
     let faults = vec![(inf_server::fault::NS_CREATE_AFTER_META, FaultSpec::Nth(1))];
     let node = Node::start_durable_with_faults(CELLS, &dir, faults);
@@ -92,7 +87,7 @@ fn a_limit_cut_after_its_swap_is_served_on_every_cell_after_restart() {
 /// peer's connection persists it too, and a restart serves both at it.
 #[test]
 fn the_create_leg_carries_the_limit_to_every_cell() {
-    let v = get_charge();
+    let v = JSON_GET.entries;
     let dir = temp_data_dir("pem-leg");
     let node = Node::start_durable(CELLS, &dir);
     let mut origin = conn_on_cell(&node, 0);
