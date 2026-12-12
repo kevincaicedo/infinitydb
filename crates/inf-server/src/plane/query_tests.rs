@@ -705,10 +705,11 @@ fn arm(failure: &QlFailure) -> usize {
         QlFailure::Stuck => 10,
         QlFailure::Send(_) => 11,
         QlFailure::NotServed(_) => 12,
+        QlFailure::Cursor(CursorRefusal::ScanRestart) => 13,
     }
 }
 
-const ARMS: usize = 13;
+const ARMS: usize = 14;
 
 /// A reply a peer or a send answered whole: an error line, outcome `Error`.
 fn kept(line: &[u8]) -> OwnedReply {
@@ -730,6 +731,10 @@ fn every_failure(
         (QlFailure::Cursor(CursorRefusal::BadCursor), line("-ERR invalid cursor\r\n")),
         (
             QlFailure::Cursor(CursorRefusal::StaleCursor),
+            line("-ERR stale query, re-issue the statement\r\n"),
+        ),
+        (
+            QlFailure::Cursor(CursorRefusal::ScanRestart),
             line("-ERR stale query, re-issue the statement\r\n"),
         ),
         (

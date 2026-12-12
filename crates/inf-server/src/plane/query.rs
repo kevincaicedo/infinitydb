@@ -350,7 +350,11 @@ impl QlFailure {
             QlFailure::Syntax => ERR_SYNTAX.into(),
             QlFailure::Statement(error) => format!("ERR {error}").into(),
             QlFailure::Cursor(CursorRefusal::BadCursor) => ERR_BAD_CURSOR.into(),
-            QlFailure::Cursor(CursorRefusal::StaleCursor) => ERR_STALE.into(),
+            // A scan token of another run or namespace id is void: the
+            // statement is re-issued from its start (ADR-0141 D6).
+            QlFailure::Cursor(CursorRefusal::StaleCursor | CursorRefusal::ScanRestart) => {
+                ERR_STALE.into()
+            }
             QlFailure::Refused(LegRefusal::Unbound) => ERR_STALE.into(),
             QlFailure::Refused(LegRefusal::CapacityBusy) => {
                 Refusal::CapacityBusy(Domain::Index).render().into()
