@@ -19,6 +19,7 @@ saturating	10	crates/inf-log/src/manifest.rs
 saturating	1	crates/inf-log/src/meta.rs
 saturating	3	crates/inf-log/src/reader.rs
 saturating	3	crates/inf-query/src/access.rs
+saturating	1	crates/inf-query/src/leg.rs
 saturating	10	crates/inf-query/src/partiql/cache.rs
 wrapping	1	crates/inf-query/src/partiql/cache.rs
 saturating	5	crates/inf-query/src/predicate/program.rs

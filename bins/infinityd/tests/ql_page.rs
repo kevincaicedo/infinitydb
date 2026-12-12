@@ -946,3 +946,94 @@ fn ql_page_empty() {
     let bound = misses / ((CELLS + rounds) * 2_048);
     assert!(empty >= bound, "the quota bounds a page's work: {empty} empty pages");
 }
+
+/// Drains `statement` from its first page, each page's pairs read off
+/// `want`: the pairs served, or the error line a page answered instead.
+fn served_or_refused(
+    c: &mut Conn,
+    statement: &str,
+    want: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+    let (mut served, mut token, mut pages) = (Vec::new(), None::<Vec<u8>>, 0);
+    loop {
+        pages += 1;
+        let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        argv.extend(token.as_deref());
+        let reply = c.call_bytes(&argv);
+        if reply.starts_with(b"-") {
+            return Err(reply);
+        }
+        served.extend(page_pairs(&reply, want));
+        let Some(next) = cursor_of(&reply) else { return Ok(served) };
+        token = Some(next);
+        assert!(pages <= 64, "every page moves");
+    }
+}
+
+/// The residual's cap as built (ADR-0245 D7.4): (`QL_SCAN_QUOTA` − 2) ×
+/// the scale, the test's own reading of its inputs. An `IN` of four members
+/// over `a[*]` costs about five fuel a number it passes, so a document
+/// whose array holds ⌊cap ÷ 6⌋ numbers before its match is served on a
+/// `.SCAN` drain, an index drain and its `$key` point, and one of ⌈cap ÷
+/// 4⌉ answers `-ERR predicate fuel exhausted` on all three; a drain may
+/// first answer pages without it, a `.SCAN` page with no item and a cursor
+/// (its leg stopped before the record it could not pay). RESP2 and RESP3.
+/// Planted (`ql_fuel_cap_built`), the cap reads its old 2^20 and the long
+/// array is served.
+#[test]
+fn ql_page_fuel() {
+    let quota = u64::from(inf_server::QL_SCAN_QUOTA.get());
+    let cap = (quota - 2) * inf_server::QL_RESIDUAL_STEPS_PER_WORK.get();
+    let doc = |price: u32, numbers: u64| {
+        let mut members: Vec<String> = (0..numbers).map(|n| n.to_string()).collect();
+        members.push("1001".to_string());
+        format!("{{\"price\":{price},\"a\":[{}]}}", members.join(","))
+    };
+    let server = start("fuel", CELLS);
+    let mut want = seed(&server, &[("fuel:ok".to_string(), doc(0, cap / 6))]);
+    let filter = "a[*] IN (1001, 1002, 1003, 1004)";
+    let statements = |key: &str| {
+        [
+            format!("SELECT * FROM docs.SCAN WHERE {filter}"),
+            format!("SELECT * FROM docs WHERE price >= 0 AND {filter}"),
+            format!("SELECT * FROM docs WHERE $key = '{key}' AND {filter}"),
+        ]
+    };
+    let connect = |resp3: bool| {
+        let mut c = Conn::open(server.port).expect("connect");
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        assert_eq!(c.call(&["INF.NS", "USE", "docs"]), b"+OK\r\n");
+        c
+    };
+    for resp3 in [false, true] {
+        let mut c = connect(resp3);
+        for statement in statements("fuel:ok") {
+            let served = served_or_refused(&mut c, &statement, &want);
+            assert_eq!(
+                served,
+                Ok(want.clone()),
+                "under the cap, served: {statement}, resp3 {resp3}"
+            );
+        }
+    }
+    let big = doc(1, cap.div_ceil(4));
+    let mut c = connect(false);
+    assert_eq!(c.call(&["JSON.SET", "fuel:big", "$", &big]), b"+OK\r\n");
+    let mut pair = bulk(b"fuel:big");
+    pair.extend_from_slice(&c.call(&["JSON.GET", "fuel:big"]));
+    want.push(pair);
+    for resp3 in [false, true] {
+        let mut c = connect(resp3);
+        for statement in statements("fuel:big") {
+            let at = format!("{statement}, resp3 {resp3}");
+            match served_or_refused(&mut c, &statement, &want) {
+                Err(line) => assert_eq!(line, b"-ERR predicate fuel exhausted\r\n", "{at}"),
+                Ok(served) => {
+                    panic!("a residual past the cap is served: {} pairs, {at}", served.len())
+                }
+            }
+        }
+    }
+}

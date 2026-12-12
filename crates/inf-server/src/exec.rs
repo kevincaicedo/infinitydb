@@ -121,6 +121,8 @@ pub struct ScanGauges {
     /// full parked set.
     pub paced_waits: u64,
     pub parked_refusals: u64,
+    /// Token intervals the pace pushed for legs past their quota.
+    pub pushed_intervals: u64,
     /// Scan legs walked, and those that ended inside a home group.
     pub legs: u64,
     pub legs_in_group: u64,

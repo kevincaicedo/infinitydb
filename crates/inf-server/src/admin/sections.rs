@@ -601,7 +601,8 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
 }
 
 /// The cell's `.SCAN` counters (cell scope): its parked legs' bytes, its
-/// pages, its pace, the legs it walked and their restarts by cause.
+/// pages, its pace and the token intervals legs past their quota pushed, the
+/// legs it walked and their restarts by cause.
 fn scan_lines(text: &mut String, node: &NodeInfo) {
     use inf_foundation::tripwire as tw;
     let scan = node.scan.get();
@@ -609,6 +610,7 @@ fn scan_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("scan_consent_uses:{}", scan.consent_uses));
     push(text, &format!("scan_paced_waits:{}", scan.paced_waits));
     push(text, &format!("scan_parked_refusals:{}", scan.parked_refusals));
+    push(text, &format!("scan_pace_pushed_intervals:{}", scan.pushed_intervals));
     push(text, &format!("scan_legs:{}", scan.legs));
     push(text, &format!("scan_legs_in_group:{}", scan.legs_in_group));
     push(text, &format!("scan_restarts_cursor:{}", scan.restarts_cursor));

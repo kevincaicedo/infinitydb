@@ -2512,6 +2512,9 @@ ordered_rows=(
   # A first round whose send meets `NoUnit` with a leg in flight settles the
   # oldest leg and sends again (ADR-0177 D4): planted, it answers the send's line.
   "inf_canary_ql_first_round_no_unit_refuses crate-test inf-server lib a_first_round_under_one_unit_settles_its_oldest_leg_and_sends_again the page under one unit"
+  # One document's fuel is capped at (QL_SCAN_QUOTA − 2) × the scale (ADR-0245 D7.4), the
+  # wire's reading of the cap. Planted, the cap is the value before a residual was charged.
+  "inf_canary_ql_fuel_cap_built crate-test infinityd test:ql_page ql_page_fuel a residual past the cap is served"
   # The coordinator places a leg's position in T by its pk: a pk of another
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
@@ -2532,6 +2535,10 @@ ordered_rows=(
   # A `$key` point's leg goes to its key's owner wherever the connection landed (ADR-0237
   # D8.7). Planted, the point runs on the coordinator, and a key another cell owns reads absent.
   "inf_canary_ql_point_runs_here crate-test infinityd test:ql_page ql_page_point the point's pair"
+  # `judge` charges a record's residual steps to its leg's work (ADR-0245 D7.1, D7.2), on a
+  # scan leg and an index leg. Planted, nothing is charged and a leg reads its quota of records.
+  "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_a_scan_leg a scan leg consumed past its quota"
+  "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_an_index_leg an index leg consumed past its quota"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
@@ -2541,6 +2548,13 @@ ordered_rows=(
   # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
   # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
   "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
+  # A record a leg cannot pay is left whole for the next leg (ADR-0245 D7.3, D7.4): a leg at
+  # its start is handed the cap; an unpaid record is not consumed, not counted, and is charged
+  # its hand-off and its meter. Each plant breaks one of them.
+  "inf_canary_ql_unpaid_at_start crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a leg sent 17 answers its own position"
+  "inf_canary_ql_unpaid_consumed crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a match lost"
+  "inf_canary_ql_unpaid_counted crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next the summed ScannedCount"
+  "inf_canary_ql_unpaid_meter_uncharged crate-test inf-query test:leg an_unpaid_records_meter_is_charged_with_its_handoff an unpaid record's meter uncharged"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
@@ -2986,12 +3000,19 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
+  # A walk's units past its quota push the next token (ADR-0241 D6, its A2.1), and a fire
+  # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
+  "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
+  "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token a leg past its quota pushes the next token"
   # A parked leg waits on its cell's clock alone (ADR-0241 D6). Planted, a leg takes a
   # gate unit as it arrives: with every unit of the cell held, the first finds none and never
   # starts.
   "inf_canary_scan_pace_unit_before_park m45-scan-pace pace.unit"
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
+  # A boundary or a cell start is never a leg's start (ADR-0245 D7.3). Planted, a leg's first
+  # record is at its start wherever it was sent, handed the cap past its work.
+  "inf_canary_scan_start_flag_at_boundary crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a boundary leg consumes the record past its quota"
   # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home
   # slots alone, and a chain of other homes' slots, or of tombstones, is walked unbudgeted.
   "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"

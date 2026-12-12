@@ -1,9 +1,10 @@
-//! A `.SCAN` leg's read of one cell's record table (ADR-0141 D5 and A1;
+//! A `.SCAN` leg's read of one cell's record table (ADR-0245 D5;
 //! ADR-0241 D4.1, D7): home groups in reverse-binary order, each home's
 //! probe chain walked to its end, under a work budget the walk charges
 //! itself and a soft mark that ends a leg at a home-group boundary. Its
 //! one output is a [`ScanPos`] issued by the live table, or the table's
-//! end.
+//! end, with the leg's one work counter, which the walk hands the leg with
+//! each record for its residual's units (ADR-0245 D7.2).
 //!
 //! A position is honoured only by the table that issued it, and inside a
 //! group only at the epoch it was cut under: [`ScanPos`]'s constructors
@@ -19,7 +20,7 @@ use inf_foundation::KeyHasher;
 use inf_foundation::time::Nanos;
 
 use crate::doc::{DocStore, doc_root_at};
-use crate::index::{ChainPos, Index};
+use crate::index::{ChainPos, Index, LegWork};
 use crate::limits::{IDX_READ_REAPS_MAX, INDEX_GROUP_SLOTS};
 use crate::store::{next_rev_cursor, record_at};
 use crate::{IndexMember, PointView};
@@ -193,8 +194,9 @@ impl SoftMark {
     }
 }
 
-/// A `.SCAN` leg's work: groups loaded and occupied slots examined, at
-/// least one group's load and its slots (ADR-0237 A2.2). A leg loads its
+/// A `.SCAN` leg's work: groups loaded and occupied slots examined, and its
+/// residual's units (ADR-0245 D5), at least one group's load and its slots
+/// (ADR-0237 A2.2). A leg loads its
 /// group and examines one occupied slot before it can stop, so with this
 /// much every leg moves its position, a leg resumed inside a group too,
 /// whose first unit is its group's load. Built only by [`ScanWork::new`],
@@ -231,7 +233,8 @@ const _: () = assert!(
 );
 
 /// A leg's work budget and its soft mark, built by the leg from its limits
-/// and passed in (ADR-0241 D7): groups loaded and occupied slots examined.
+/// and passed in (ADR-0241 D7): groups loaded and occupied slots examined,
+/// and the residual's units the leg debits (ADR-0245 D5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanBudget {
     pub work: ScanWork,
@@ -261,10 +264,25 @@ pub enum ScanStep {
     Before,
 }
 
+/// Whether a record is its leg's first at the position the leg was sent
+/// (ADR-0245 D7.3): no slot of the leg consumed, and the record's slot the
+/// in-group position the leg resumed at. A leg sent a boundary, a cell's
+/// start or no position is never at its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegStart {
+    /// At the leg's start: stopping before this record would answer the
+    /// position the leg was sent.
+    At,
+    /// Past it.
+    Past,
+}
+
 /// A leg's judge of each live record of the walked home.
 pub trait ScanVisitor<'a> {
-    /// One live record of the walked home, in walk order.
-    fn record(&mut self, record: ScanRecord<'a>) -> ScanStep;
+    /// One live record of the walked home, in walk order, with the leg's
+    /// one work counter, the walk's own units already taken from it, and
+    /// the start flag; the leg debits the record's residual units there.
+    fn record(&mut self, record: ScanRecord<'a>, work: &mut LegWork, start: LegStart) -> ScanStep;
 
     /// At a home-group boundary: whether the leg's items or bytes are at
     /// their soft mark. A count leg's never are.
@@ -320,16 +338,19 @@ impl<'a> ScanView<'a> {
 
     /// One leg's walk from `from` (`None`: the table's first home group)
     /// under `budget`, each live record of a walked home handed to `visit`
-    /// (ADR-0141 D5): at a boundary after a home it walked, a budget at its
-    /// soft mark ends the leg there; work spent ends it before the group or
-    /// slot it cannot pay for; `visit` ends it before a record, or after one
-    /// that filled it. Expired records are passed as absent and listed.
+    /// with the leg's work counter and its start flag (ADR-0245 D5, D7.3):
+    /// at a boundary after a home it walked, a budget at its soft mark, work
+    /// read with the residual's units, ends the leg there; work spent ends it
+    /// before the group or slot it cannot pay for; `visit` ends it before a
+    /// record, or after one that filled it. Expired records are passed as
+    /// absent and listed. Answers where it stopped and the counter, its
+    /// units spent.
     pub fn walk(
         &mut self,
         from: Option<ScanPos<'a>>,
         budget: ScanBudget,
         visit: &mut impl ScanVisitor<'a>,
-    ) -> ScanStop<'a> {
+    ) -> (ScanStop<'a>, LegWork) {
         let index = self.index;
         let mask = index.scan_mask();
         let (mut home, mut resume) = match from {
@@ -347,24 +368,24 @@ impl<'a> ScanView<'a> {
                 (home, resume)
             }
         };
-        let limit = u64::from(budget.work.get().get());
-        let mut work = limit;
+        let mut work = LegWork::new(u64::from(budget.work.get().get()));
+        let mut leg = LegState { start: resume, fresh: true, seeking_end: false };
         let mut walked_home = false;
-        let mut seeking_end = false;
         loop {
-            if walked_home {
-                let used = limit - work;
-                if seeking_end
-                    || budget.soft.reached(used, limit)
-                    || visit.soft_reached(budget.soft)
-                {
-                    return ScanStop::At(self.boundary_at(home));
-                }
+            if walked_home
+                && (leg.seeking_end
+                    || budget.soft.reached(work.spent(), work.limit())
+                    || visit.soft_reached(budget.soft))
+            {
+                return (ScanStop::At(self.boundary_at(home)), work);
             }
-            match self.walk_home(home, resume.take(), &mut work, &mut seeking_end, visit) {
-                Some(pos) => return ScanStop::At(ScanPos::of_chain(index, pos)),
+            match self.walk_home(home, resume.take(), &mut work, &mut leg, visit) {
+                Some(pos) => return (ScanStop::At(ScanPos::of_chain(index, pos)), work),
                 None => walked_home = true,
             }
+            // The position the leg was sent is its first home's: a later
+            // home's chain may pass the same slot, never as the leg's start.
+            leg.start = None;
             // The plant: homes in forward order, which a doubling between
             // two legs breaks.
             home = if cfg!(inf_canary_scan_forward_cursor) {
@@ -373,7 +394,7 @@ impl<'a> ScanView<'a> {
                 next_rev_cursor(home, mask)
             };
             if home == 0 {
-                return ScanStop::Exhausted;
+                return (ScanStop::Exhausted, work);
             }
         }
     }
@@ -388,8 +409,8 @@ impl<'a> ScanView<'a> {
         &mut self,
         home: u64,
         resume: Option<ChainPos>,
-        work: &mut u64,
-        seeking_end: &mut bool,
+        work: &mut LegWork,
+        leg: &mut LegState,
         visit: &mut impl ScanVisitor<'a>,
     ) -> Option<ChainPos> {
         let (arena, docs, hasher, now) = (self.arena, self.docs, self.hasher, self.now);
@@ -401,18 +422,25 @@ impl<'a> ScanView<'a> {
         let cap =
             if cfg!(inf_canary_read_reaps_uncapped) { usize::MAX } else { IDX_READ_REAPS_MAX };
         let home_group = usize::try_from(home).unwrap_or(usize::MAX);
-        let mut walk_work = if in_visitor { u64::MAX } else { *work };
-        let stopped = self.index.scan_home_group_charged(
+        let mut unbudgeted = LegWork::new(u64::MAX);
+        let (walk_work, mut planted) =
+            if in_visitor { (&mut unbudgeted, Some(work)) } else { (work, None) };
+        self.index.scan_home_group_charged(
             home_group,
             resume,
-            &mut walk_work,
+            walk_work,
             |addr| hasher.hash(record_at(arena, addr).key()),
-            |addr, _| {
-                if in_visitor {
-                    let Some(left) = work.checked_sub(1) else { return false };
-                    *work = left;
-                }
-                if *seeking_end {
+            |addr, pos, walked| {
+                let work = match planted.as_deref_mut() {
+                    Some(real) => {
+                        if !real.spend_one() {
+                            return false;
+                        }
+                        real
+                    }
+                    None => walked,
+                };
+                if leg.seeking_end {
                     return false;
                 }
                 let record = record_at(arena, addr);
@@ -420,6 +448,7 @@ impl<'a> ScanView<'a> {
                     if reaps.len() < cap {
                         reaps.push(addr);
                     }
+                    leg.fresh = false;
                     return true;
                 }
                 let read = match doc_root_at(arena, docs, addr, record.encoded_len()) {
@@ -428,20 +457,42 @@ impl<'a> ScanView<'a> {
                     }
                     None => ScanRecord::NotDocument { key: record.key() },
                 };
-                match visit.record(read) {
-                    ScanStep::Consumed => true,
+                match visit.record(read, work, leg.start_of(pos)) {
+                    ScanStep::Consumed => {
+                        leg.fresh = false;
+                        true
+                    }
                     ScanStep::ConsumedLast => {
-                        *seeking_end = true;
+                        leg.fresh = false;
+                        leg.seeking_end = true;
                         true
                     }
                     ScanStep::Before => false,
                 }
             },
-        );
-        if !in_visitor {
-            *work = walk_work;
-        }
-        stopped
+        )
+    }
+}
+
+/// What one leg's walk carries from record to record.
+struct LegState {
+    /// The in-group position the leg was sent, if any: its start's slot.
+    start: Option<ChainPos>,
+    /// No record of this leg consumed yet.
+    fresh: bool,
+    /// The leg is full: it ends before its next record, or at the next
+    /// boundary if the chain ends first.
+    seeking_end: bool,
+}
+
+impl LegState {
+    /// The start flag of a record at `pos` (ADR-0245 D7.3): no record of the
+    /// leg consumed, and `pos` the position the leg was sent.
+    fn start_of(&self, pos: ChainPos) -> LegStart {
+        // The plant: the flag set at a leg's first record wherever it was
+        // sent, a boundary's or no position's too.
+        let sent_here = cfg!(inf_canary_scan_start_flag_at_boundary) || self.start == Some(pos);
+        if self.fresh && sent_here { LegStart::At } else { LegStart::Past }
     }
 }
 
@@ -455,7 +506,7 @@ mod tests {
     struct Live(u32);
 
     impl<'a> ScanVisitor<'a> for Live {
-        fn record(&mut self, _: ScanRecord<'a>) -> ScanStep {
+        fn record(&mut self, _: ScanRecord<'a>, _: &mut LegWork, _: LegStart) -> ScanStep {
             self.0 += 1;
             ScanStep::Consumed
         }
@@ -486,7 +537,7 @@ mod tests {
         let budget = ScanBudget { work, soft: SoftMark::new(1, NonZeroU32::MIN) };
         let mut live = Live(0);
         let stop = ks.with_scan(NsId(0), later, |view| {
-            matches!(view.walk(None, budget, &mut live), ScanStop::Exhausted)
+            matches!(view.walk(None, budget, &mut live).0, ScanStop::Exhausted)
         });
         assert_eq!(stop, Some(true), "the leg walked the table");
         assert_eq!(live.0, 0, "an expired record is passed as absent");

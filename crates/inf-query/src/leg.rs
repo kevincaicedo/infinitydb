@@ -16,6 +16,14 @@
 //! buffers nothing: it judges every member of each entry it examines and
 //! ends only at `peek`, between entries, so its position is the last member
 //! of an entry it read whole and a next page resumes strictly after it.
+//!
+//! Every residual a leg runs is judged in one place, [`judge`], which takes
+//! the leg's one work counter and charges it the record's steps at the
+//! scale (ADR-0245 D7): a rows leg's is its pager's, a scan leg's its walk's.
+//! A record the leg cannot pay from what it has left is left whole for the
+//! next leg; one no leg can pay, its whole cap spent, is the statement's
+//! error. A point, a stub's fetch and an index count leg judge under the
+//! cap, uncharged by name.
 
 #![cfg_attr(
     not(test),
@@ -32,12 +40,14 @@ use core::num::NonZeroU32;
 use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, EvalError};
 use inf_store::{
-    IndexMember, IndexView, OpError, PointRead, PointView, Resolved, ScanBudget, ScanPos,
-    ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, ScanWork, SoftMark,
+    IndexMember, IndexView, LegStart, LegWork, OpError, PkRef, PointRead, PointView, Resolved,
+    ScanBudget, ScanPos, ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, ScanWork, SoftMark,
 };
 
 use crate::access::RangeEdge;
-use crate::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA, QL_SCAN_SOFT};
+use crate::limits::{
+    QL_PREDICATE_FUEL, QL_RESIDUAL_STEPS_PER_WORK, QL_SCAN_QUOTA, QL_SCAN_SOFT, residual_units,
+};
 use crate::page::{PageEnd, PageError, PagePosition, RangePager, ScanEnd, Seek};
 use crate::predicate::{PredicateEvalError, PredicateVm};
 
@@ -159,11 +169,82 @@ enum Record {
     /// Refused by the residual: consumed.
     Rejected,
     Matched,
+    /// Its residual spent the hand-off, under the cap (ADR-0245 D7.3): the
+    /// leg ends before it, not consumed, and the next leg judges it whole.
+    Unpaid,
+}
+
+/// A charged leg's answer and its work counter at its end: the units it
+/// spent, its walk's or its pager's and its residual's, on its answer and
+/// on its error alike (ADR-0245 D7.6). The cell that ran a `.SCAN` leg
+/// paces its next leg by them (ADR-0241 D6); they cross no wire.
+#[must_use]
+#[derive(Debug)]
+pub struct Spent<T> {
+    pub outcome: Result<T, LegError>,
+    pub work: LegWork,
+}
+
+/// Whose work a [`judge`] charges (ADR-0245 D7.2): a charged leg's one
+/// counter with the record's start flag, or no counter, by name.
+enum LegCharge<'w> {
+    Leg(&'w mut LegWork, LegStart),
+    Uncharged(Uncharged),
+}
+
+/// A judge that charges no counter, by its caller: a `$key` point and a
+/// stub's fetch judge one record; an index count leg is not charged, its
+/// bound entries alone (ADR-0245 D3's red row).
+#[derive(Clone, Copy)]
+enum Uncharged {
+    Point,
+    StubFetch,
+    IndexCount,
+}
+
+impl LegCharge<'_> {
+    /// The fuel a record is handed (ADR-0245 D7.3): the cap at a leg's start
+    /// and to an uncharged judge; else the less of the cap and what the
+    /// leg's work has left, at the scale.
+    fn hand_off(&self) -> u64 {
+        match self {
+            LegCharge::Uncharged(
+                Uncharged::Point | Uncharged::StubFetch | Uncharged::IndexCount,
+            ) => QL_PREDICATE_FUEL,
+            // The plant: D7.3's third row removed, so a leg at its start is
+            // handed what it has left, as any other.
+            LegCharge::Leg(_, LegStart::At) if !cfg!(inf_canary_ql_unpaid_at_start) => {
+                QL_PREDICATE_FUEL
+            }
+            LegCharge::Leg(work, LegStart::At | LegStart::Past) => {
+                // A clamp (ADR-0165 D1): the cap governs a product past it.
+                let left = work.left().saturating_mul(QL_RESIDUAL_STEPS_PER_WORK.get());
+                QL_PREDICATE_FUEL.min(left)
+            }
+        }
+    }
+
+    /// Debits a record's steps, its fuel and its meter charges, as units
+    /// (ADR-0245 D7.1); the meter's part is counted after the record ran.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: fuel is at most its hand-off, the cap, and the meter's part at most \
+                  the command's meter, 2^22: far under u64"
+    )]
+    fn debit(self, fuel: u64, meter: u64) {
+        let LegCharge::Leg(work, _) = self else { return };
+        // The plant: the residual's units never reach the leg's work.
+        if cfg!(inf_canary_ql_residual_uncharged) {
+            return;
+        }
+        work.debit(residual_units(fuel + meter), residual_units(meter));
+    }
 }
 
 /// Runs one leg on `view`'s tree into `sink`. `meter` is the command's,
 /// one a leg. On `Ok` the sink was closed, and its answer is returned; on
-/// an error it is dropped unclosed.
+/// an error it is dropped unclosed. Either way the leg's work counter comes
+/// back with its units, its entries and its residual's.
 ///
 /// # Errors
 /// [`LegError`]: the statement's typed error, or `Found` for the gate.
@@ -172,27 +253,54 @@ pub fn run_leg<S: LegSink>(
     request: &LegRequest<'_>,
     meter: &mut EntryMeter,
     sink: S,
-) -> Result<S::Closed, LegError> {
+) -> Spent<S::Closed> {
     let resume = request.resume.map(|r| {
         let position = PagePosition { key: r.key.to_vec(), entry_ref: view.entry_ref_of(r.pk) };
         (position, r.seek)
     });
     let resume_at = resume.as_ref().map(|(position, seek)| (position, *seek));
-    let mut pager =
-        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), QL_SCAN_QUOTA)
-            .map_err(|PageError::BadResumeKey| LegError::BadResumeKey)?;
+    let pager = RangePager::new(request.lo, request.hi, resume_at, view.key_type(), QL_SCAN_QUOTA);
+    let mut pager = match pager {
+        Ok(pager) => pager,
+        Err(PageError::BadResumeKey) => {
+            let work = LegWork::new(u64::from(QL_SCAN_QUOTA.get()));
+            return Spent { outcome: Err(LegError::BadResumeKey), work };
+        }
+    };
     let within = request
         .resume
         .filter(|r| r.seek == Seek::Within)
         .zip(resume.as_ref())
         .map(|(r, (position, _))| (position.entry_ref, r.key, r.pk));
     let mut leg = Leg::new(sink);
+    let end = rows(view, request, meter, (&mut pager, &mut leg), within);
+    let work = pager.work().clone();
+    // ADR-0245 I1; the cap's plant pays a record at its start past the quota.
+    debug_assert!(
+        cfg!(inf_canary_ql_fuel_cap_built) || within_work(&work, false),
+        "a rows leg past its work"
+    );
+    Spent { outcome: end.map(|end| leg.ended(end)), work }
+}
+
+/// A rows leg's walk over its pager: each entry's members judged, each
+/// charged to the pager's counter, each match handed to the sink, until the
+/// range's end, the quota, the leg's chunk or `LIMIT`, or a member the leg
+/// cannot pay. `within`: the resume entry and the pk its members are passed
+/// to.
+fn rows<S: LegSink>(
+    view: &mut IndexView<'_>,
+    request: &LegRequest<'_>,
+    meter: &mut EntryMeter,
+    (pager, leg): (&mut RangePager, &mut Leg<S>),
+    within: Option<(PkRef, &[u8], &[u8])>,
+) -> Result<PageEnd, LegError> {
     loop {
         let peeked = match pager.peek(view.tree()) {
             Ok(peeked) => peeked,
-            Err(end) => return Ok(leg.ended(PageEnd::from(end))),
+            Err(end) => return Ok(PageEnd::from(end)),
         };
-        let key = pager.key_of(&peeked);
+        let (key, work) = pager.shown_with_work(&peeked);
         let members = match view.resolve(key, peeked.entry_ref(), meter)? {
             Resolved::Members(members) => members,
             Resolved::Empty | Resolved::Over(_) => return Err(LegError::Found),
@@ -201,21 +309,42 @@ pub fn run_leg<S: LegSink>(
             let resumed =
                 within.filter(|(entry_ref, at, _)| *entry_ref == peeked.entry_ref() && *at == key);
             let resumed_pk = resumed.map(|(_, _, pk)| pk);
-            match judge(&member, resumed_pk, request.residual, meter)? {
+            // A rows leg is at its start until it consumes a record.
+            let start = if leg.consumed { LegStart::Past } else { LegStart::At };
+            let charge = LegCharge::Leg(&mut *work, start);
+            match judge(&member, resumed_pk, request.residual, meter, charge)? {
                 Record::Before => continue,
                 Record::Expired | Record::Rejected => leg.pass(key, member.key()),
                 Record::Matched => {
                     if let Some(end) = leg.buffer(view, &member, key)? {
-                        return Ok(leg.ended(end));
+                        return Ok(end);
                     }
                 }
+                // Not consumed: `F` stays at the last record consumed, so the
+                // next page resumes `Within` its entry and judges this member
+                // whole, first (ADR-0245 D3, D7.3).
+                Record::Unpaid => return Ok(PageEnd::Budget),
             }
             if let Some(end) = leg.full(request) {
-                return Ok(leg.ended(end));
+                return Ok(end);
             }
         }
         pager.consume(peeked);
     }
+}
+
+/// ADR-0245 I1: a charged leg spends at most the work it was sent, or the
+/// quota if it paid a record at its start, but for one record's late units,
+/// its meter part (D7.6).
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: a leg's limit is a u32 quota and a debit's late part at most the \
+              command's meter, 2^22: far under u64"
+)]
+fn within_work(work: &LegWork, paid_at_start: bool) -> bool {
+    let quota = u64::from(QL_SCAN_QUOTA.get());
+    let bound = if paid_at_start { work.limit().max(quota) } else { work.limit() };
+    work.spent() <= bound + work.late()
 }
 
 /// A count leg's question (ADR-0237 D7.1): no items and no `LIMIT`.
@@ -322,11 +451,13 @@ pub fn run_count_leg(
         let mut entry_matched = false;
         // No exit inside an entry: the member loop runs to the group's end.
         for member in members.iter() {
-            let matched = match judge(&member, None, request.residual, meter)? {
+            let uncharged = LegCharge::Uncharged(Uncharged::IndexCount);
+            let matched = match judge(&member, None, request.residual, meter, uncharged)? {
                 // A count leg resumes `After` an entry, so no member is before.
                 Record::Before => continue,
                 Record::Expired | Record::Rejected => false,
                 Record::Matched => true,
+                Record::Unpaid => return Err(unpaid_uncharged()),
             };
             leg.pass(key, member.key());
             // The plant: entries with a match counted for their members, so a
@@ -348,12 +479,16 @@ pub fn run_count_leg(
 
 /// A record's fate: before the resume position on its own entry, expired
 /// (by the store's one predicate, at the read's clock), refused by the
-/// residual, or a match.
+/// residual, a match, or unpaid. The one place a leg's residual runs
+/// (ADR-0245 D7.2): it hands the record its fuel by `charge` and debits the
+/// record's steps there, on a verdict and on an error alike, so no caller
+/// sees a record's units and none can drop them.
 fn judge(
     member: &IndexMember<'_>,
     resumed_pk: Option<&[u8]>,
     residual: Option<&PredicateVm>,
     meter: &mut EntryMeter,
+    charge: LegCharge<'_>,
 ) -> Result<Record, LegError> {
     if resumed_pk.is_some_and(|pk| member.key() <= pk) {
         return Ok(Record::Before);
@@ -364,9 +499,51 @@ fn judge(
         return Ok(Record::Expired);
     }
     let Some(residual) = residual else { return Ok(Record::Matched) };
-    let outcome =
-        residual.eval(member.root(), QL_PREDICATE_FUEL, meter).map_err(LegError::Predicate)?;
-    Ok(if outcome.verdict { Record::Matched } else { Record::Rejected })
+    let handed = charge.hand_off();
+    let before = meter.left();
+    let outcome = residual.eval(member.root(), handed, meter);
+    let metered = metered(before, meter.left());
+    let error = match outcome {
+        Ok(outcome) => {
+            charge.debit(outcome.fuel_used, metered);
+            return Ok(if outcome.verdict { Record::Matched } else { Record::Rejected });
+        }
+        Err(error) => error,
+    };
+    // An error carries no fuel used: its charge is the fuel it was handed
+    // and the meter's difference (ADR-0245 D7.1). The plant: the hand-off
+    // alone, so an unpaid record's meter part goes uncharged.
+    let metered = if cfg!(inf_canary_ql_unpaid_meter_uncharged) { 0 } else { metered };
+    charge.debit(handed, metered);
+    match error {
+        // A hand-off below the cap spent is the leg's own budget.
+        PredicateEvalError::FuelExhausted if handed < QL_PREDICATE_FUEL => {
+            // The plant: an unpaid record consumed as rejected, so a match
+            // the next leg would find is lost.
+            Ok(if cfg!(inf_canary_ql_unpaid_consumed) { Record::Rejected } else { Record::Unpaid })
+        }
+        PredicateEvalError::FuelExhausted | PredicateEvalError::TooManyEntries => {
+            Err(LegError::Predicate(error))
+        }
+    }
+}
+
+/// The charges an evaluation made to the meter: what it had left before
+/// less what it has after.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: an evaluation only charges the meter, so it has at most as much left after"
+)]
+fn metered(before: u64, after: u64) -> u64 {
+    debug_assert!(after <= before, "the meter's left grew under an evaluation");
+    before - after
+}
+
+/// An uncharged judge's `Unpaid`: never answered, since it is handed the
+/// cap, whose spending is the statement's error.
+fn unpaid_uncharged() -> LegError {
+    debug_assert!(false, "an uncharged judge is handed the whole cap");
+    LegError::Predicate(PredicateEvalError::FuelExhausted)
 }
 
 /// A `$key` point's record judged (ADR-0237 D8.3): absent (no record, or
@@ -400,11 +577,13 @@ pub fn judge_point<'p, 'a>(
         PointRead::NotDocument { .. } => return Ok(PointFate::Rejected),
         PointRead::Document(view) => view,
     };
-    Ok(match judge(&view.member(), None, residual, meter)? {
+    let uncharged = LegCharge::Uncharged(Uncharged::Point);
+    Ok(match judge(&view.member(), None, residual, meter, uncharged)? {
         // `Before` needs a resume, which a point has none of.
         Record::Before | Record::Expired => PointFate::Absent,
         Record::Rejected => PointFate::Rejected,
         Record::Matched => PointFate::Matched(view),
+        Record::Unpaid => return Err(unpaid_uncharged()),
     })
 }
 
@@ -510,11 +689,12 @@ pub fn run_stub_fetch<S: LegSink>(
     // The plant: the fetch skips the residual, so a version rewritten to
     // fail it between the stub's leg and its fetch is served.
     let residual = if cfg!(inf_canary_ql_fetch_unjudged) { None } else { request.residual };
-    match judge(&member, None, residual, meter)? {
+    match judge(&member, None, residual, meter, LegCharge::Uncharged(Uncharged::StubFetch))? {
         // `Before` needs a resume, which a fetch has none of.
         Record::Before | Record::Expired => return Ok(Some(sink.close(PageEnd::Exhausted, None))),
         Record::Rejected => return Ok(Some(sink.close(PageEnd::Exhausted, at))),
         Record::Matched => {}
+        Record::Unpaid => return Err(unpaid_uncharged()),
     }
     let stored = usize::try_from(view.stored_len(&member)).unwrap_or(usize::MAX);
     let write =
@@ -666,25 +846,32 @@ pub trait ScanSink {
     fn close(self, end: ScanLegEnd, next: Option<ScanPos<'_>>) -> Self::Closed;
 }
 
-/// A scan documents leg in flight: its sink, the matches it holds, and the
-/// first error its judge met, which ends the walk.
+/// A scan documents leg in flight: its sink, the matches it holds, the
+/// first error its judge met, which ends the walk, and whether it paid a
+/// record at its start.
 struct ScanLeg<'r, 'm, S: ScanSink> {
     sink: S,
     request: &'r ScanRequest<'r>,
     meter: &'m mut EntryMeter,
     held: u32,
     error: Option<LegError>,
+    started: bool,
 }
 
 impl<'a, S: ScanSink> ScanVisitor<'a> for ScanLeg<'_, '_, S> {
-    fn record(&mut self, record: ScanRecord<'a>) -> ScanStep {
+    fn record(&mut self, record: ScanRecord<'a>, work: &mut LegWork, start: LegStart) -> ScanStep {
         let ScanRecord::Document(doc) = record else { return ScanStep::Consumed };
-        match judge(&doc.member(), None, self.request.residual, self.meter) {
+        self.started |= start == LegStart::At;
+        let charge = LegCharge::Leg(work, start);
+        match judge(&doc.member(), None, self.request.residual, self.meter, charge) {
             Err(error) => self.failed(error),
             // A walk hands live records alone: `Before` and `Expired` need a
             // resume or a deadline it never hands.
             Ok(Record::Before | Record::Expired | Record::Rejected) => ScanStep::Consumed,
             Ok(Record::Matched) => self.buffer(&doc),
+            // Not consumed: the walk stops before its slot, and the next leg,
+            // at its start there, judges it whole (ADR-0245 D7.3).
+            Ok(Record::Unpaid) => ScanStep::Before,
         }
     }
 
@@ -739,8 +926,9 @@ impl<S: ScanSink> ScanLeg<'_, '_, S> {
 }
 
 /// Runs one `.SCAN` documents leg on `view`'s table from `from` into `sink`
-/// (ADR-0141 D5; ADR-0237 A2.2): its matches at `(b"", pk)`, then its end
-/// and the position its walk stopped at, issued by the live table.
+/// (ADR-0245 D5; ADR-0237 A2.2): its matches at `(b"", pk)`, then its end
+/// and the position its walk stopped at, issued by the live table; with
+/// its work counter, the units it spent, on its answer and its error alike.
 ///
 /// # Errors
 /// [`LegError`]: the residual's, the store's, or `Unfit`.
@@ -750,12 +938,13 @@ pub fn run_scan_leg<'a, S: ScanSink>(
     request: &ScanRequest<'_>,
     meter: &mut EntryMeter,
     sink: S,
-) -> Result<S::Closed, LegError> {
+) -> Spent<S::Closed> {
     let budget = ScanBudget { work: request.work, soft: QL_SCAN_SOFT };
-    let mut leg = ScanLeg { sink, request, meter, held: 0, error: None };
-    let stop = view.walk(from, budget, &mut leg);
+    let mut leg = ScanLeg { sink, request, meter, held: 0, error: None, started: false };
+    let (stop, work) = view.walk(from, budget, &mut leg);
+    debug_assert!(scan_within_work(&work, leg.started), "a scan leg past its work");
     if let Some(error) = leg.error {
-        return Err(error);
+        return Spent { outcome: Err(error), work };
     }
     // A leg holds at most its items, the reader's bound (ADR-0237 A2.4); the
     // item plant breaks it on purpose, so the leg's oracle must be what sees it.
@@ -764,16 +953,34 @@ pub fn run_scan_leg<'a, S: ScanSink>(
         "a scan leg past its items"
     );
     debug_assert!(stop_moved(from, stop), "a scan leg stopped where it started");
-    Ok(match stop {
+    let outcome = Ok(match stop {
         ScanStop::Exhausted => leg.sink.close(ScanLegEnd::Exhausted, None),
         ScanStop::At(next) => leg.sink.close(ScanLegEnd::Budget, Some(next)),
-    })
+    });
+    Spent { outcome, work }
 }
 
-/// Whether a walk moved its leg's position (ADR-0237 A2.2): with a [`ScanWork`] a leg
-/// loads its group and examines a record before it can stop, so it never
-/// stops where it started.
+/// ADR-0245 I1 at a scan leg's end. Two plants break it on purpose, so the
+/// leg's test must be what sees them: the cap read as its old value pays a
+/// record at its start past the quota, and the start flag at a boundary
+/// pays one past what the leg was sent.
+fn scan_within_work(work: &LegWork, started: bool) -> bool {
+    cfg!(inf_canary_ql_fuel_cap_built)
+        || cfg!(inf_canary_scan_start_flag_at_boundary)
+        || within_work(work, started)
+}
+
+/// Whether a walk moved its leg's position (ADR-0237 A2.2; ADR-0245 D7.4):
+/// with a [`ScanWork`] a leg loads its group and examines a record before it
+/// can stop, a leg at its start pays its record whole, and one past it that
+/// stops before a record it cannot pay stops at another slot than it was
+/// sent, so it never stops where it started. The plant that hands a leg at
+/// its start what it has left breaks it on purpose, for the leg's test to
+/// see.
 fn stop_moved(from: Option<ScanPos<'_>>, stop: ScanStop<'_>) -> bool {
+    if cfg!(inf_canary_ql_unpaid_at_start) {
+        return true;
+    }
     match stop {
         ScanStop::Exhausted => true,
         ScanStop::At(next) => from != Some(next),
@@ -796,6 +1003,7 @@ struct ScanCountLeg<'r, 'm> {
     matched: u32,
     examined: u32,
     error: Option<LegError>,
+    started: bool,
 }
 
 impl<'a> ScanVisitor<'a> for ScanCountLeg<'_, '_> {
@@ -803,30 +1011,51 @@ impl<'a> ScanVisitor<'a> for ScanCountLeg<'_, '_> {
         clippy::arithmetic_side_effects,
         reason = "bound: each record examined costs a unit of the leg's `u32` work"
     )]
-    fn record(&mut self, record: ScanRecord<'a>) -> ScanStep {
-        self.examined += 1;
-        let ScanRecord::Document(doc) = record else { return ScanStep::Consumed };
-        match judge(&doc.member(), None, self.residual, self.meter) {
+    fn record(&mut self, record: ScanRecord<'a>, work: &mut LegWork, start: LegStart) -> ScanStep {
+        // The plant: a record counted before its verdict, so an unpaid one is
+        // counted by its leg and again by the next.
+        let early = cfg!(inf_canary_ql_unpaid_counted);
+        if early {
+            self.examined += 1;
+        }
+        let consumed = u32::from(!early);
+        let ScanRecord::Document(doc) = record else {
+            self.examined += consumed;
+            return ScanStep::Consumed;
+        };
+        self.started |= start == LegStart::At;
+        let charge = LegCharge::Leg(work, start);
+        // A record is examined once consumed (ADR-0245 D7.4): an unpaid one
+        // is the next leg's, so a drain's `ScannedCount` counts it once.
+        match judge(&doc.member(), None, self.residual, self.meter, charge) {
             Err(error) => {
                 self.error = Some(error);
                 ScanStep::Before
             }
             Ok(Record::Matched) => {
                 self.matched += 1;
+                self.examined += consumed;
                 ScanStep::Consumed
             }
-            Ok(Record::Before | Record::Expired | Record::Rejected) => ScanStep::Consumed,
+            Ok(Record::Before | Record::Expired | Record::Rejected) => {
+                self.examined += consumed;
+                ScanStep::Consumed
+            }
+            Ok(Record::Unpaid) => ScanStep::Before,
         }
     }
 
-    /// A count leg is bounded by work alone (ADR-0141 D5).
+    /// A count leg is bounded by work alone, its residual's units among it,
+    /// which the walk's own soft mark reads (ADR-0245 D5).
     fn soft_reached(&self, _: SoftMark) -> bool {
         false
     }
 }
 
 /// Runs one `.SCAN` `COUNT(*)` leg on `view`'s table from `from` under
-/// `work`: it buffers nothing and is bounded by work alone.
+/// `work`: it buffers nothing and is bounded by work alone, its residual's
+/// units among it; with its work counter, the units it spent, on its
+/// answer and its error alike.
 ///
 /// # Errors
 /// The residual's [`LegError::Predicate`].
@@ -836,12 +1065,14 @@ pub fn run_scan_count_leg<'a>(
     residual: Option<&PredicateVm>,
     work: ScanWork,
     meter: &mut EntryMeter,
-) -> Result<ScanCount<'a>, LegError> {
+) -> Spent<ScanCount<'a>> {
     let budget = ScanBudget { work, soft: QL_SCAN_SOFT };
-    let mut leg = ScanCountLeg { residual, meter, matched: 0, examined: 0, error: None };
-    let stop = view.walk(from, budget, &mut leg);
+    let mut leg =
+        ScanCountLeg { residual, meter, matched: 0, examined: 0, error: None, started: false };
+    let (stop, spent) = view.walk(from, budget, &mut leg);
+    debug_assert!(scan_within_work(&spent, leg.started), "a count leg past its work");
     if let Some(error) = leg.error {
-        return Err(error);
+        return Spent { outcome: Err(error), work: spent };
     }
     // Each record examined paid a unit of the work, and a match is one of
     // them: the reader's two bounds (ADR-0237 A2.4).
@@ -852,5 +1083,6 @@ pub fn run_scan_count_leg<'a>(
         ScanStop::Exhausted => None,
         ScanStop::At(next) => Some(next),
     };
-    Ok(ScanCount { matched: leg.matched, examined: leg.examined, next })
+    let outcome = Ok(ScanCount { matched: leg.matched, examined: leg.examined, next });
+    Spent { outcome, work: spent }
 }
