@@ -137,13 +137,14 @@ fn drain(rig: &mut Rig, statement: &[u8]) -> (Vec<Vec<u8>>, usize) {
     }
 }
 
-/// A drain at one cell and at three: each record once, one leg a page, so
-/// a cell's table read whole is its page and the drain one page a cell; its
-/// `COUNT(*)` pages sum to `[records, records]`. Each cell walked one leg a
-/// page, none of them inside a group.
+/// A drain at one cell, at two and at eight, the reference box's cells:
+/// each record once, one leg a page, so a cell's table read whole is its
+/// page and the drain one page a cell; its `COUNT(*)` pages sum to
+/// `[records, records]`. Each cell walked one leg a page, none of them
+/// inside a group.
 #[test]
 fn a_scan_drain_pages_each_record_once_cells_in_order() {
-    for cells in [1u16, 3] {
+    for cells in [1u16, 2, 8] {
         let (mut rig, mut want) = rig_of(cells, 4);
         let (mut seen, pages) = drain(&mut rig, b"SELECT * FROM docs.SCAN");
         seen.sort();
