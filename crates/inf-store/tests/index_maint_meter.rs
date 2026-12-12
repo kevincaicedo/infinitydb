@@ -1557,7 +1557,7 @@ fn kept_building_beside_holder() -> Keyspace {
     for key in [&b"d0"[..], b"d1"] {
         put(&mut ks, key, r#"{"h":[0]}"#);
     }
-    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(2), 3).expect("a ready index rebuilds");
     ks.idx_backfill_tick(NOW, SLICE);
     assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks again");
@@ -1779,7 +1779,7 @@ fn a_move_under_a_build_keeps_the_served_index() {
     }
     let passed = passed.expect("VACUOUS: the walk passed a document");
     assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks");
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 3).expect("a ready index rebuilds");
     assert_eq!(phase(&ks, 1), AttachState::Queued, "VACUOUS: the served index waits");
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
@@ -1851,7 +1851,7 @@ fn behind_a_build(paths: &[&str], moved: &str, waits: &[u32]) -> (Keyspace, &'st
     declare(&mut ks, id, build[0]);
     let passed = walked_past(&mut ks, id);
     for &id in waits {
-        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
         ks.idx_rebuild(IndexId(id), 100 + u64::from(id)).expect("a ready index rebuilds");
         assert_eq!(phase(&ks, id), AttachState::Queued, "VACUOUS: index {id} waits");
     }
@@ -2627,7 +2627,7 @@ fn the_turn_takes_the_kept_before_a_lower_id() {
     assert!(mark(&mut ks, 1, 1), "index 1's kept bit cleared by its mark");
     for id in [1, 2] {
         let generation = ks.idx_registry().get_by_id(IndexId(id)).expect("declared").generation;
-        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("ready");
+        ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("ready");
         ks.idx_rebuild(IndexId(id), generation + 10).expect("a ready index rebuilds");
     }
     ks.idx_backfill_tick(NOW, SLICE);
@@ -3200,7 +3200,7 @@ fn kept_waiting(how: Waits) -> Keyspace {
     put(&mut ks, b"d", &format!(r#"{{"x":{}}}"#, array(1_100, "0")));
     match how {
         Waits::Rebuilt => {
-            ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+            ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
             ks.idx_rebuild(IndexId(1), 3).expect("a ready index rebuilds");
         }
         Waits::Swept => put_tripped(&mut ks, b"t", r#"{"x":[1]}"#),
@@ -3339,7 +3339,7 @@ fn a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none() {
     let groups = group_count(&mut ks);
     let p = keys_in_group("p", 1, groups, groups / 2).remove(0);
     assert_eq!(del_keys(&mut ks, &[&d, &p]), Ok(()), "a `DEL` measures no kept index");
-    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(2), 5).expect("a ready index rebuilds");
     settle(&mut ks, &[2], 16);
     assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the later walk ends");
@@ -3358,7 +3358,7 @@ fn a_later_walk_strikes_again_where_a_parked_walk_struck() {
     let groups = group_count(&mut ks);
     let p = keys_in_group("p", 1, groups, groups / 2).remove(0);
     assert_eq!(del_keys(&mut ks, &[&p]), Ok(()), "a `DEL` measures no kept index");
-    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(2), 5).expect("a ready index rebuilds");
     settle(&mut ks, &[2], 16);
     assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the later walk ends");
@@ -3387,7 +3387,7 @@ fn a_kept_walker_is_measured_before_the_kept_it_strikes() {
     let mut ks = keyspace(&["$.x[*]".to_string(), "$.y[*]".to_string()]);
     put(&mut ks, b"d", &format!(r#"{{"x":{},"y":{}}}"#, array(600, "0"), array(600, "1")));
     for id in [1, 2] {
-        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
         ks.idx_rebuild(IndexId(id), u64::from(10 + id)).expect("a ready index rebuilds");
     }
     ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
@@ -3855,7 +3855,7 @@ fn a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready() {
     );
     let mut served = cell(false);
     settle(&mut served, &[1, 2], 16);
-    served.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
+    served.idx_set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
     // The bit is read before the board: a copy that has read `Ready` costs
     // no board read, every pass, in the steady state.
     let board_reads = std::cell::Cell::new(0u32);
@@ -3970,7 +3970,7 @@ fn a_copy_that_read_ready_stops_alone_and_marks_nothing() {
     declare(&mut ks, 2, "$.b[*]");
     settle(&mut ks, &[1, 2], 16);
     assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the first walk converges");
-    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
+    ks.idx_set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
     ks.idx_rebuild(IndexId(2), 3).expect("a ready index rebuilds");
     let served = ks.idx_registry().served(IndexId(2));
     assert_eq!(served, Some(true), "a REBUILD's apply leaves the bit");

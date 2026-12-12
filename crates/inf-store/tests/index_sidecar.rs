@@ -475,9 +475,7 @@ fn converged_fixture_over(
     declare_indexes(&mut ks);
     backfill_to_convergence(&mut ks, now);
     for &(id, ..) in INDEXES {
-        ks.idx_registry_mut()
-            .set_catalog_state(IndexId(id), IndexState::Ready)
-            .expect("fleet flip model");
+        ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("fleet flip model");
     }
     (ks, corpus, rng, now)
 }
@@ -1447,7 +1445,7 @@ fn a_tail_pre_image_past_the_ceiling_sweeps_the_loaded_trees() {
     assert!(bracketed(&mut ks1, &[&wide], |store| store.del(&wide, now)), "the `DEL`");
     backfill_to_convergence(&mut ks1, now);
     for id in [1, 2] {
-        ks1.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("flip");
+        ks1.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("flip");
     }
     let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
     let mut ks2 = rebooted(&ks1, &corpus, now);

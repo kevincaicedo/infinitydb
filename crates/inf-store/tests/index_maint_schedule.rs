@@ -2262,8 +2262,7 @@ impl Judge {
             let ready = registry.cell_state(IndexId(ix.id)) == Some(IndexState::Ready);
             let catalog = registry.get_by_id(IndexId(ix.id)).expect("live").state;
             if ready && catalog == IndexState::Backfilling {
-                let flip =
-                    ks.idx_registry_mut().set_catalog_state(IndexId(ix.id), IndexState::Ready);
+                let flip = ks.idx_set_catalog_state(IndexId(ix.id), IndexState::Ready);
                 flip.expect("Backfilling → Ready");
             }
         }

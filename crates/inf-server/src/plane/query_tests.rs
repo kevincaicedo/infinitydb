@@ -586,8 +586,8 @@ fn three_cells() -> Rig {
         let (key_type, state) = (IndexKeyType::I64, IndexState::Declared);
         let spec = IndexSpec { id: BY_V, generation: 1, ns: DOCS, name, program, key_type, state };
         ks.idx_create(spec).expect("declare");
-        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
-        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
+        ks.idx_set_catalog_state(BY_V, IndexState::Ready).expect("edge");
         ks.idx_set_converged(DOCS, BY_V);
         let binding = IndexBinding { id: BY_V, generation: 1 };
         for (key, v) in &docs {

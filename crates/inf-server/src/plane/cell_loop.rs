@@ -1452,8 +1452,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             // The ADR-0216 D7 flip: monotone, per cell,
                             // generation-exact.
                             store
-                                .idx_registry_mut()
-                                .set_catalog_state(id, inf_store::IndexState::Ready)
+                                .idx_set_catalog_state(id, inf_store::IndexState::Ready)
                                 .expect("Backfilling → Ready is an ADR-0075 D3 edge");
                         }
                     }
