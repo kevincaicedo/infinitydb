@@ -61,10 +61,12 @@ const SESSIONS: usize = 3;
 /// The foreground: 10⁴ keys of 1 KiB documents, 90 % reads.
 const FOREGROUND_KEYS: u64 = 10_000;
 const FOREGROUND_BYTES: usize = 1_024;
-/// The sweep: offered rates 10⁴ × 2ᵏ ops a second, 10 s a point.
+/// The sweep: offered rates 10⁴ × 2ᵏ ops a second, each point a control
+/// leg's window, so R holds no skip over as long a window as each control
+/// at R is judged on.
 const SWEEP_FROM: u64 = 10_000;
 const SWEEP_POINTS: u32 = 8;
-const SWEEP_WINDOW: Duration = Duration::from_secs(10);
+const SWEEP_WINDOW: Duration = WINDOW;
 /// A canary run's offered rate: the sweep's first point.
 const CANARY_RATE: u64 = SWEEP_FROM;
 /// A leg's work quota and the residual's scale, as `inf_query::limits`
