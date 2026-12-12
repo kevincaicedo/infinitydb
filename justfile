@@ -206,6 +206,7 @@ durable-sweep seeds="10000" base="0xD5EE0000":
 # Usage: just ql-sweep [seeds] [base]
 ql-sweep seeds="1000" base="0x51150000":
     ./scripts/run-sweep.sh m45-ql-storm {{seeds}} {{base}}
+    ./scripts/run-sweep.sh m45-ql-ttl {{seeds}} {{base}}
 
 # M4.5-S36 device-budget sweep (ADR-0088 D8): the m2 durable shape under
 # a tight budget model over a bandwidth-modeled disk — the accounting

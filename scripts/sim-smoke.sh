@@ -177,6 +177,10 @@ rows=(
   # INF.QL paged across four cells under writes: each item judged at a gap of
   # its page's bracket on its owner, a quiesced control before and after.
   "m45-ql-storm --verify-determinism"
+  # A block of documents expiring at one millisecond, paged across it: a
+  # crossing leg reads its cell's block expired and unreaped, serves none of it
+  # and reaps it.
+  "m45-ql-ttl --verify-determinism"
   "m45-sidecar"
   # The pressure storm on a ring past the seal marks' reach at one page: their
   # stride is two pages, so a seal step may overrun its slice by one stride.

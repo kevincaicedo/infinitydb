@@ -26,8 +26,10 @@ mod lines;
 mod shadow;
 mod statement;
 mod storm;
+mod ttl;
 
 pub use storm::StormScenario;
+pub use ttl::QlTtlScenario;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -187,6 +189,9 @@ pub(crate) enum KeyClass {
     Ttl,
     /// A document past one leg's bytes: the flip writer's.
     Large,
+    /// A wave's block document: its deadline the wave's, never written by a
+    /// writer.
+    Block,
 }
 
 /// What the harness knows of a key from the replies it read.
@@ -226,6 +231,8 @@ pub(crate) enum WriterKind {
     Storm,
     /// One large document a command, its `t` alternating `a` and `z`.
     Flip,
+    /// Overwrite 60 %, create 20 %, `DEL` 20 % of regular keys: no deadline.
+    Churn,
 }
 
 /// One life: the node, its clients, the shadow and the oracle's tallies.
@@ -475,7 +482,8 @@ impl Life {
         true
     }
 
-    fn await_reply(&mut self, conn: usize) -> Vec<u8> {
+    /// Steps until `conn`'s next reply arrives, at most a wait's bound.
+    pub(crate) fn await_reply(&mut self, conn: usize) -> Vec<u8> {
         for _ in 0..WAIT_STEPS_MAX {
             if let Some(got) = self.recv(conn) {
                 return got;
@@ -530,6 +538,13 @@ impl Life {
             }
             (WriterKind::Storm, 55..) => (KeyClass::Regular, ready_to_create, Verb::Create),
             (WriterKind::Storm, _) => {
+                (KeyClass::Regular, |s, _| s == KeyState::Live, Verb::Overwrite)
+            }
+            (WriterKind::Churn, 80..) => {
+                (KeyClass::Regular, |s, _| s == KeyState::Live, Verb::Delete)
+            }
+            (WriterKind::Churn, 60..) => (KeyClass::Regular, ready_to_create, Verb::Create),
+            (WriterKind::Churn, _) => {
                 (KeyClass::Regular, |s, _| s == KeyState::Live, Verb::Overwrite)
             }
         };
@@ -774,7 +789,7 @@ pub fn single(mut report: QlReport) -> QlReport {
 }
 
 /// The scenarios' names, as the registry and the CLI name them.
-pub const SCENARIO_NAMES: [&str; 1] = ["m45-ql-storm"];
+pub const SCENARIO_NAMES: [&str; 2] = ["m45-ql-storm", "m45-ql-ttl"];
 
 /// The sweep's cell counts, drawn by seed: 2, 4 or 8.
 const SWEEP_CELLS: [u16; 3] = [2, 4, 8];
@@ -787,6 +802,10 @@ pub fn run_named(name: &str, seed: u64, cells: Option<u16>) -> Option<QlReport> 
         "m45-ql-storm" => {
             let shape = StormScenario::m45_ql_storm(seed);
             storm::run(&StormScenario { cells: cells.unwrap_or(shape.cells), ..shape })
+        }
+        "m45-ql-ttl" => {
+            let shape = QlTtlScenario::m45_ql_ttl(seed);
+            ttl::run(&QlTtlScenario { cells: cells.unwrap_or(shape.cells), ..shape })
         }
         _ => return None,
     })
