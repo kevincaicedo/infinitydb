@@ -188,6 +188,29 @@ pub(crate) fn spawn_infinityd(
     }
 }
 
+/// Spawns infinityd on a fresh data directory and waits until it serves
+/// ([`serve`]): the start of a row whose first command writes. An accept
+/// proves nothing: the listener binds before recovery, and until every cell
+/// serves each command without the loading flag answers `-LOADING`.
+pub(crate) fn spawn_serving(bin: &str, cells: u16, extra: &[&str]) -> Result<ServerGuard, String> {
+    let (mut guard, spawned_at) = launch_infinityd(bin, cells, extra)?;
+    serve(&mut guard, spawned_at)?;
+    Ok(guard)
+}
+
+/// Waits from `spawned_at` until `guard`'s node serves: its first `+PONG`,
+/// each `-LOADING` before it ridden out, then `DBSIZE` `:0`, within
+/// [`serving::EMPTY_BOOT_DEADLINE_S`]; the node's exit ends the wait.
+pub(crate) fn serve(
+    guard: &mut ServerGuard,
+    spawned_at: Instant,
+) -> Result<serving::Serving, String> {
+    let port = guard.port;
+    let deadline = Duration::from_secs(serving::EMPTY_BOOT_DEADLINE_S);
+    serving::wait_pong(port, spawned_at, deadline, || guard.try_exited())
+        .map_err(|e| format!("boot on port {port}: {e}"))
+}
+
 /// Spawns infinityd without waiting for it: the guard and the spawn
 /// instant, from which a caller times its own readiness.
 pub(crate) fn launch_infinityd(

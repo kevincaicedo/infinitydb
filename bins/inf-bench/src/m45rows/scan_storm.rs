@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gaterun::loop_scrape::LoopScraper;
-use crate::gaterun::{ServerGuard, spawn_infinityd};
+use crate::gaterun::{ServerGuard, spawn_serving};
 use crate::load::split::{CellSplit, Placement};
 use crate::load::{LoadReport, LoadSpec, run_checked};
 use crate::loop_histogram::{Snapshot, TRIPWIRE_US, WindowReading, window_reading};
@@ -635,12 +635,13 @@ fn hold_mirrors(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// A fresh node of `CELLS` cells under `root`, its foreground namespace
-/// filled, with its cells' scrape connections.
+/// A fresh node of `CELLS` cells under `root`, serving before its first
+/// write, its foreground namespace filled, with its cells' scrape
+/// connections: every node the row and the canary arms start.
 fn node_up(bin: &str, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper), String> {
     let dir = format!("{root}/scan-storm-{}-{tag}", std::process::id());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
-    let guard = spawn_infinityd(bin, CELLS, &["--data-dir", &dir])?;
+    let guard = spawn_serving(bin, CELLS, &["--data-dir", &dir])?;
     let port = guard.port;
     create_ns(port, "fg")?;
     let fill =
