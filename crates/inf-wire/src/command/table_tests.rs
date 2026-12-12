@@ -391,6 +391,27 @@ fn resolve_answers_as_the_model_over_every_shape_origin_argc_and_word() {
     }
 }
 
+/// The shipped `INF.QL` row as literals (ADR-0143 A2.5's P1 over a real
+/// row): written here, never read from the table.
+static SHIPPED_QL: Row<SubId> = Row {
+    name: "INF.QL",
+    internal: false,
+    shape: Shape::SubsOrOther,
+    own: Some((-2, SubId::Ql)),
+    subs: &[("EXPLAIN", 3, SubId::QlExplain)],
+};
+
+/// `resolve` answers the shipped `INF.QL` row as its literal over P1's axes:
+/// `EXPLAIN` in any letter case its sub-row at argc 3 and its arity error at
+/// any other argc, every other `argv[1]` the base form's statement.
+#[test]
+fn resolve_answers_the_shipped_query_row_as_its_literal() {
+    let row = TABLE.find(SHIPPED_QL.name.as_bytes()).expect("INF.QL is a shipped row");
+    let judged = judge_row(row, &SHIPPED_QL, &words_at_every_argc(), &words_at_argc_2_and_3());
+    assert!(judged.differs.is_empty(), "P1 differs on INF.QL: {:#?}", judged.differs);
+    assert_engaged(&SHIPPED_QL, &judged);
+}
+
 /// The index finds a row by exactly its name in some letter case: its
 /// case spellings, every byte at every position, one byte short and long,
 /// and every legacy name, against the standard library's equality. No

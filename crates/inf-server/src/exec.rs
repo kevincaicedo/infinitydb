@@ -136,6 +136,102 @@ pub struct ScanGauges {
     pub restarts_stride: u64,
 }
 
+/// Why a base-form `INF.QL` call answered a line and no page: its failure's
+/// variant decides it, never the line's text. `ALL` is the order
+/// `INFO`'s `query_rejections_<class>` lines render in; a new class is a
+/// variant here and a line there, with no list to keep beside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectClass {
+    /// The statement's text: its size, syntax, a production outside the
+    /// subset, a word past the cursor.
+    Text,
+    /// No key condition an index or the primary key serves.
+    NoAccessPath,
+    /// The namespace or index the statement names, and how it binds.
+    Resolution,
+    /// A cursor not this statement's, a moved binding, a restarted scan.
+    Cursor,
+    /// An index or a scan pace without room: the `TRYAGAIN` and limit lines.
+    Capacity,
+    /// A leg's own error, relayed; its cause is counted on the leg's cell.
+    Leg,
+    /// A broken invariant of a leg's reply or of the page, or a send's
+    /// refusal.
+    Internal,
+}
+
+impl RejectClass {
+    pub const ALL: [RejectClass; 7] = [
+        RejectClass::Text,
+        RejectClass::NoAccessPath,
+        RejectClass::Resolution,
+        RejectClass::Cursor,
+        RejectClass::Capacity,
+        RejectClass::Leg,
+        RejectClass::Internal,
+    ];
+
+    /// The class's name in its `INFO` line.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RejectClass::Text => "text",
+            RejectClass::NoAccessPath => "no_access_path",
+            RejectClass::Resolution => "resolution",
+            RejectClass::Cursor => "cursor",
+            RejectClass::Capacity => "capacity",
+            RejectClass::Leg => "leg",
+            RejectClass::Internal => "internal",
+        }
+    }
+
+    /// The class's slot in [`QueryCounters`]: a `match`, so no slot is a
+    /// number a caller keys a list by.
+    const fn slot(self) -> usize {
+        match self {
+            RejectClass::Text => 0,
+            RejectClass::NoAccessPath => 1,
+            RejectClass::Resolution => 2,
+            RejectClass::Cursor => 3,
+            RejectClass::Capacity => 4,
+            RejectClass::Leg => 5,
+            RejectClass::Internal => 6,
+        }
+    }
+}
+
+/// A cell's `INF.QL` counters, cell scope, each moved by one an event at
+/// one synchronous site of the cell and never down: as a coordinator, its
+/// base-form calls with no cursor, its pages and its lines by class; its
+/// statement cache's lookups, as the cache counts them; its legs whose
+/// residual ran out of fuel. MAINTAIN publishes them at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryCounters {
+    /// Base-form calls with no cursor that reached the handler's exit,
+    /// whatever they answered.
+    pub statements: u64,
+    /// Base-form calls answered with a page, first or resumed.
+    pub pages: u64,
+    rejections: [u64; RejectClass::ALL.len()],
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub cache_invalidations: u64,
+    /// Legs on this cell whose residual ran out of fuel (ADR-0079 D6).
+    pub fuel_exhaustions: u64,
+}
+
+impl QueryCounters {
+    /// Base-form calls answered with a line of `class`.
+    pub fn rejections(&self, class: RejectClass) -> u64 {
+        self.rejections[class.slot()]
+    }
+
+    /// One base-form call answered with a line of `class`.
+    pub fn note_rejection(&mut self, class: RejectClass) {
+        self.rejections[class.slot()] += 1;
+    }
+}
+
 /// Default-initializable state surfaced through the command layer (M0-S19 + M1-S03):
 /// the frozen tripwire snapshot, the memory-attribution domains the store
 /// can't see, and the M1 cell-local registries (clients, config), the
@@ -199,6 +295,8 @@ pub struct NodeState {
     pub query_gather_held_bytes_max: Cell<u64>,
     /// The cell's `.SCAN` counters, flushed by MAINTAIN.
     pub scan: Cell<ScanGauges>,
+    /// The cell's `INF.QL` counters, flushed by MAINTAIN.
+    pub query: Cell<QueryCounters>,
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,

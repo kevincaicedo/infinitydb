@@ -555,6 +555,11 @@ const BY_V: IndexId = IndexId(1);
 /// A three-cell rig whose `docs` namespace holds `{"v":v}` under two keys a
 /// cell, and a `$.v` index `Ready` and converged over them on every cell.
 fn three_cells() -> Rig {
+    indexed_cells(3)
+}
+
+/// [`three_cells`]'s namespace and index over `cells` cells.
+fn indexed_cells(cells: u16) -> Rig {
     let spec = NsSpec {
         id: DOCS,
         name: b"docs".to_vec(),
@@ -565,10 +570,10 @@ fn three_cells() -> Rig {
         tier: None,
         path_entries_max: None,
     };
-    let rig = Rig::with_namespaces(3, &[spec]);
+    let rig = Rig::with_namespaces(cells, &[spec]);
     let now = rig.clock.now();
     let path = inf_doc::path::compile(b"$.v").expect("path").as_bytes().to_vec();
-    for cell in 0..3u16 {
+    for cell in 0..cells {
         let docs: Vec<(Vec<u8>, i64)> = rig
             .keys_on(cell, "doc", 2)
             .into_iter()
@@ -1436,4 +1441,210 @@ fn the_statement_cache_gauge_reads_its_bytes() {
         shared.node.query_statement_cache_bytes.set(gauge);
         assert_eq!(used - without, gauge, "used_memory does not hold the cache's bytes");
     }
+}
+
+// ---- `INF.QL EXPLAIN` and the `query_*` counters ---------------------------
+
+/// `argv` on cell 0 by a task of 32 gate units, the clock moved one scan
+/// token's interval and every cell run a round between polls: its bytes.
+fn ql_argv(rig: &mut Rig, argv: &[&[u8]]) -> Vec<u8> {
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = shared.gate.borrow().units(32).expect("a task's units");
+    let conn = ConnKey { slot: 0, generation: 0 };
+    let mut answer = pin!(ql(&shared, &units, conn, Protocol::Resp2, argv));
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..256 {
+        if let Poll::Ready(reply) = answer.as_mut().poll(&mut cx) {
+            return match reply {
+                QlReply::Whole(reply) => reply.into_bytes(),
+                QlReply::Streamed(_) => panic!("a rig's page streams nothing"),
+            };
+        }
+        rig.clock.advance(crate::limits::QL_SCAN_TOKEN_INTERVAL);
+        rig.rounds(1);
+    }
+    panic!("the statement never answered");
+}
+
+/// A page's cursor, or `None` for the null or a line.
+fn cursor_of(reply: &[u8]) -> Option<Vec<u8>> {
+    let rest = reply.strip_prefix(b"*2\r\n$")?;
+    let at = rest.iter().position(|&b| b == b'\r')?;
+    let len: usize = std::str::from_utf8(&rest[..at]).ok()?.parse().ok()?;
+    rest.get(at + 2..at + 2 + len).map(<[u8]>::to_vec)
+}
+
+/// `INF.QL EXPLAIN statement` on `cell`, in `proto`: its reply's bytes.
+fn explain_on(rig: &Rig, cell: usize, proto: Protocol, statement: &[u8]) -> Vec<u8> {
+    let shared = &rig.cells[cell].plane.shared;
+    explain(shared, proto, &[b"INF.QL", b"EXPLAIN", statement]).into_bytes()
+}
+
+/// A bulk string's bytes, written here.
+fn bulk_of(text: &str) -> Vec<u8> {
+    format!("${}\r\n{text}\r\n", text.len()).into_bytes()
+}
+
+/// `EXPLAIN` on cell 0 is the text of the program bytes the first leg of the
+/// same statement carried to cell 1, read by the tap at the peer's leg arm,
+/// which every leg kind reaches: a range with a residual, its `COUNT(*)`, a
+/// point whose key cell 1 owns, and a `.SCAN` statement, whose second page is
+/// cell 1's leg. The oracle is the bytes a leg ran, never a second compile.
+/// The plant `inf_canary_explain_from_ast` renders a re-derivation with the
+/// residual dropped: the range differs.
+#[test]
+fn explain_is_what_a_leg_runs() {
+    let mut rig = indexed_cells(2);
+    let owned = String::from_utf8(rig.key_on(1, "doc")).expect("a key");
+    let cases = [
+        ("range", "SELECT * FROM docs WHERE v >= 0 AND w = 1".to_string()),
+        ("count", "SELECT COUNT(*) FROM docs WHERE v >= 0".to_string()),
+        ("point", format!("SELECT * FROM docs WHERE $key = '{owned}'")),
+        ("scan", "SELECT * FROM docs.SCAN".to_string()),
+    ];
+    for (label, statement) in cases {
+        let explained = explain_on(&rig, 0, Protocol::Resp2, statement.as_bytes());
+        let tap = &rig.cells[1].plane.shared.query.legs_run;
+        tap.borrow_mut().clear();
+        let mut token: Option<Vec<u8>> = None;
+        for _ in 0..8 {
+            let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+            argv.extend(token.as_deref());
+            let reply = ql_argv(&mut rig, &argv);
+            if !rig.cells[1].plane.shared.query.legs_run.borrow().is_empty() {
+                break;
+            }
+            let shown = String::from_utf8_lossy(&reply).into_owned();
+            token = Some(cursor_of(&reply).unwrap_or_else(|| panic!("{label}: ended: {shown}")));
+        }
+        let ran = rig.cells[1].plane.shared.query.legs_run.borrow().first().cloned();
+        let ran = ran.unwrap_or_else(|| panic!("{label}: no leg reached cell 1"));
+        let program = inf_query::access::AccessProgram::from_bytes(&ran).expect("a leg's program");
+        assert_eq!(
+            String::from_utf8_lossy(&explained),
+            String::from_utf8_lossy(&bulk_of(&program.explain())),
+            "{label}: EXPLAIN is not the program a leg ran"
+        );
+    }
+}
+
+/// `EXPLAIN` answers what compile answers on the connection's cell and fans
+/// nothing: the same bytes in RESP2 and RESP3; with the index parked on cell
+/// 1, where a page's round meets it, the page answers the limit's line and
+/// `EXPLAIN` the text it answered before; an index declared and not `Ready`
+/// in this cell's catalog is the compiler's line.
+#[test]
+fn explain_answers_its_cells_compile_and_fans_nothing() {
+    let mut rig = three_cells();
+    let range = b"SELECT * FROM docs WHERE v >= 0";
+    let before = explain_on(&rig, 0, Protocol::Resp2, range);
+    let shown = String::from_utf8_lossy(&before).into_owned();
+    assert!(before.starts_with(b"$") && before.ends_with(b"\n\r\n"), "a bulk of lines: {shown}");
+    assert_eq!(explain_on(&rig, 0, Protocol::Resp3, range), before, "RESP3's bytes are RESP2's");
+    {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        assert!(ks.idx_park_by_mark((DOCS, BY_V, 1), CellId(0)), "cell 1's copy parks");
+    }
+    let page = ql_under(&mut rig, 32, range);
+    assert_eq!(page, b"-ERR index limit reached\r\n", "the page's round meets the parked copy");
+    assert_eq!(explain_on(&rig, 0, Protocol::Resp2, range), before, "EXPLAIN fans nothing");
+    let program = inf_doc::path::compile(b"$.w").expect("path").as_bytes().to_vec();
+    let (name, key_type, state) = (b"by-w".to_vec(), IndexKeyType::I64, IndexState::Declared);
+    let spec =
+        IndexSpec { id: IndexId(2), generation: 1, ns: DOCS, name, program, key_type, state };
+    rig.cells[0].plane.shared.store.borrow_mut().idx_create(spec).expect("declare");
+    let refused = explain_on(&rig, 0, Protocol::Resp2, b"SELECT * FROM docs WHERE w = 1");
+    let line = b"-ERR index 'by-w' is declared; only ready indexes serve queries\r\n";
+    assert_eq!(String::from_utf8_lossy(&refused), String::from_utf8_lossy(line));
+}
+
+/// Each base-form call that reaches `ql`'s exit moves exactly one of
+/// `query_pages` and the seven class lines, and `query_statements` when it
+/// carried no cursor (I1). On cell 0: three pages, one of them resumed,
+/// then one call of each class the rig provokes: a word past the cursor and
+/// a statement the parser refuses, a missing index, an unknown namespace, a
+/// foreign cursor, a page broken after its stub's stream opened (its
+/// control a page), a peer's leg out of fuel, a full parked set. Each line
+/// moves by its own count and the sum is the calls; the fuel is counted on
+/// the cell that ran the leg. The plants `inf_canary_ql_count_skips_abandoned`
+/// (the broken page uncounted) and `inf_canary_ql_no_access_path_as_resolution`
+/// (the missing index a resolution) each move another line.
+#[test]
+fn query_counters_partition_every_answer() {
+    use inf_foundation::fault::{self, FaultSpec};
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    let range: &[u8] = b"SELECT * FROM docs WHERE v >= 0";
+    let scan: &[u8] = b"SELECT * FROM docs.SCAN";
+    assert!(ql_argv(&mut rig, &[b"INF.QL", range]).starts_with(b"*2\r\n$-1\r\n"), "a page");
+    let first = ql_argv(&mut rig, &[b"INF.QL", scan]);
+    let token = cursor_of(&first).expect("a scan's first page carries the next cell's cursor");
+    assert!(ql_argv(&mut rig, &[b"INF.QL", scan, &token]).starts_with(b"*2\r\n"), "resumed");
+    let syntax = ql_argv(&mut rig, &[b"INF.QL", range, b"AAAA", b"FOO"]);
+    assert_eq!(syntax, b"-ERR syntax error\r\n");
+    let parse = ql_argv(&mut rig, &[b"INF.QL", b"SELEC"]);
+    assert_eq!(parse, b"-ERR expected SELECT at offset 0\r\n");
+    let unindexed = ql_argv(&mut rig, &[b"INF.QL", b"SELECT * FROM docs WHERE w = 1"]);
+    assert!(unindexed.starts_with(b"-ERR no key condition names"), "no access path");
+    let unknown = ql_argv(&mut rig, &[b"INF.QL", b"SELECT * FROM nope WHERE v >= 0"]);
+    assert_eq!(unknown, b"-ERR unknown namespace 'nope'\r\n");
+    let foreign = ql_argv(&mut rig, &[b"INF.QL", range, b"AAAA"]);
+    assert_eq!(foreign, b"-ERR invalid cursor\r\n");
+    // The page broken after its stub's stream opened, through the pump.
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "big");
+    let doc = format!(r#"{{"v":100,"pad":"{}"}}"#, "x".repeat(70_000));
+    write_doc(&rig, 1, &key, &doc, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let statement: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs WHERE v >= 100 AND v < 1000"];
+    let mut pair = format!("${}\r\n", doc.len()).into_bytes();
+    pair.extend_from_slice(doc.as_bytes());
+    pair.extend_from_slice(b"\r\n");
+    assert!(wire_call(&mut rig, CONN, &statement, &pair).starts_with(b"*2\r\n"), "the control");
+    fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
+    let line = b"-ERR internal: query page\r\n";
+    let broken = wire_call(&mut rig, CONN, &statement, line);
+    let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
+    fault::disarm_all();
+    assert_eq!((fired, broken.as_slice()), (1, &line[..]), "the page broke after its stream");
+    // A peer's leg out of fuel: its line relayed, its fuel counted on cell 1.
+    let fuel = format!(r#"{{"v":1000,"a":[{}]}}"#, vec!["0"; 2_048].join(","));
+    write_doc(&rig, 1, &rig.key_on(1, "fuel"), &fuel, None);
+    let residual: &[u8] =
+        b"SELECT * FROM docs WHERE v >= 1000 AND a[*] IN (1001, 1002, 1003, 1004)";
+    let spent = ql_argv(&mut rig, &[b"INF.QL", residual]);
+    assert_eq!(spent, b"-ERR predicate fuel exhausted\r\n");
+    // A full parked set on cell 0: its own `.SCAN` leg is refused at once.
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let compiled = compile(scan, &Catalog(&shared.store.borrow())).expect("compiled");
+    let (program, now) = (compiled.program.as_bytes().to_vec(), shared.now.get());
+    let items = core::num::NonZeroU32::new(1);
+    let ask = query_leg::ScanAsk { at: None, work: inf_query::limits::QL_SCAN_QUOTA, items };
+    for token in 0..=crate::limits::QL_SCAN_PARKED_MAX as u64 {
+        let from = (CellId(0), inf_fabric::FabricToken(token));
+        let _ = shared.scan.arrive_peer(&shared, from, (&program, ask), now);
+    }
+    let busy = ql_argv(&mut rig, &[b"INF.QL", scan]);
+    assert_eq!(busy, b"-TRYAGAIN scan capacity in use\r\n");
+
+    let counts = shared.query.counters();
+    let want = [
+        (RejectClass::Text, 2),
+        (RejectClass::NoAccessPath, 1),
+        (RejectClass::Resolution, 1),
+        (RejectClass::Cursor, 1),
+        (RejectClass::Capacity, 1),
+        (RejectClass::Leg, 1),
+        (RejectClass::Internal, 1),
+    ];
+    for (class, count) in want {
+        let name = class.name();
+        assert_eq!(counts.rejections(class), count, "query_rejections_{name} by its own count");
+    }
+    assert_eq!(counts.pages, 4, "query_pages: three pages and the broken page's control");
+    assert_eq!(counts.statements, 9, "query_statements: the calls with no cursor");
+    let lines = RejectClass::ALL.iter().map(|&class| counts.rejections(class)).sum::<u64>();
+    assert_eq!(lines + counts.pages, 12, "I1: one line a call, twelve calls");
+    let fuel = rig.cells[1].plane.shared.query.counters().fuel_exhaustions;
+    assert_eq!(fuel, 1, "query_fuel_exhaustions on the cell that ran the leg");
 }

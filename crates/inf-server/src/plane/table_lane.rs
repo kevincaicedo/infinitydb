@@ -102,9 +102,11 @@ async fn run<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             super::query::QlReply::Whole(reply) => reply,
             super::query::QlReply::Streamed(opened) => return PendingReply::Opened(opened),
         },
+        #[cfg(feature = "query")]
+        SubId::QlExplain => super::query::explain(shared, proto, argv),
         // A build without the query surface serves no statement.
         #[cfg(not(feature = "query"))]
-        SubId::Ql => {
+        SubId::Ql | SubId::QlExplain => {
             let _ = key;
             not_served(shared, &pass, proto)
         }

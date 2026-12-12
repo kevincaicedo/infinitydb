@@ -1776,6 +1776,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         #[cfg(feature = "query")]
         node.scan.set(self.shared.scan.gauges());
+        // The cell's `INF.QL` counters with its statement cache's, at once.
+        #[cfg(feature = "query")]
+        node.query.set(self.shared.query.counters());
         #[cfg(feature = "doc")]
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
     }

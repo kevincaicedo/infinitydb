@@ -1158,3 +1158,294 @@ fn ql_page_fuel() {
         }
     }
 }
+
+/// The lines of an `INF.QL EXPLAIN` bulk, as the test writes them for its own
+/// catalog: each line ends `\n`.
+fn explained(lines: &[&str]) -> Vec<u8> {
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    bulk(text.as_bytes())
+}
+
+/// The sub-row's arity line.
+const EXPLAIN_ARITY: &[u8] = b"-ERR wrong number of arguments for 'inf.ql|explain' command\r\n";
+
+/// `INF.QL EXPLAIN '<statement>'` at the binary, two cells: one bulk of the
+/// compiled program's lines, the same bytes in RESP2 and RESP3 and with
+/// `explain` in lower case, each the literal this test writes for its own
+/// catalog (`docs`, `by_price` over `$.price` as `f64`, `by_name` over
+/// `$.name` as `string`): a point, its `COUNT(*)`, a range with a residual,
+/// a range's `COUNT(*)`, a `LIMIT`, a `begins_with` whose edges no canonical
+/// key holds (hex), and `.SCAN`. A refused statement answers its line; argc
+/// 2 and 4 the sub-row's arity line; a RESP2 subscriber the guard's line,
+/// naming the sub-row. A statement of 8,192 bytes is its text, one of 8,193
+/// the size line; an index dropped is the compiler's line; after `MULTI`,
+/// no command yet, it answers at once.
+#[test]
+fn ql_explain() {
+    let (server, _) = seeded("explain");
+    let mut c = Conn::open(server.port).expect("connect");
+    let by_name =
+        ["INF.IDX", "CREATE", "by_name", "ON", "docs", "PATH", "$.name", "TYPE", "string"];
+    assert_eq!(c.call(&by_name), b"+OK\r\n");
+    let begins = "SELECT * FROM docs.by_name WHERE begins_with(name, 'd1')";
+    let begins_text = explained(&[
+        "ns=16",
+        "project=documents",
+        "access=index-range index=2 gen=2 type=utf8",
+        "lo=incl hex:6431",
+        "hi=excl hex:6432",
+        "residual=none",
+    ]);
+    // The index serves on this cell once its backfill ends; until then its
+    // state is the compiler's line.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let reply = c.call(&["INF.QL", "EXPLAIN", begins]);
+        if reply == begins_text {
+            break;
+        }
+        let shown = String::from_utf8_lossy(&reply).into_owned();
+        assert!(shown.starts_with("-ERR index 'by_name' is "), "not ready, or its text: {shown}");
+        assert!(shown.ends_with("; only ready indexes serve queries\r\n"), "{shown}");
+        assert!(Instant::now() < deadline, "by_name never served: {shown}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let range = |rest: &[&'static str]| {
+        let mut lines = vec!["ns=16", "project=documents"];
+        lines.extend_from_slice(rest);
+        explained(&lines)
+    };
+    let edges = ["access=index-range index=1 gen=1 type=f64", "lo=incl f64:0.0", "hi=unbounded"];
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "SELECT * FROM docs WHERE $key = 'doc:1'",
+            range(&["access=pk-get key=\"doc:1\"", "residual=none"]),
+        ),
+        (
+            "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'",
+            explained(&["ns=16", "project=count", "access=pk-get key=\"doc:1\"", "residual=none"]),
+        ),
+        (
+            "SELECT * FROM docs WHERE price >= 0 AND tags[*] = 'x'",
+            range(&[
+                edges[0],
+                edges[1],
+                edges[2],
+                "residual:",
+                "  cmp op=eq path=$.tags.* const=utf8:\"x\"",
+            ]),
+        ),
+        (
+            "SELECT COUNT(*) FROM docs WHERE price >= 0",
+            explained(&["ns=16", "project=count", edges[0], edges[1], edges[2], "residual=none"]),
+        ),
+        (
+            "SELECT * FROM docs WHERE price >= 0 LIMIT 3",
+            explained(&[
+                "ns=16",
+                "project=documents",
+                "limit=3",
+                edges[0],
+                edges[1],
+                edges[2],
+                "residual=none",
+            ]),
+        ),
+        (begins, begins_text.clone()),
+        ("SELECT * FROM docs.SCAN", range(&["access=scan", "residual=none"])),
+        (
+            "SELECT * FROM docs ORDER BY price",
+            b"-ERR unsupported: ORDER BY (results follow index-key order)\r\n".to_vec(),
+        ),
+    ];
+    let mut resp3 = Conn::open(server.port).expect("connect");
+    assert!(resp3.call(&["HELLO", "3"]).starts_with(b"%"));
+    for (statement, want) in &cases {
+        let shown = String::from_utf8_lossy(want).into_owned();
+        assert_eq!(c.call(&["INF.QL", "EXPLAIN", statement]), *want, "RESP2: {shown}");
+        assert_eq!(resp3.call(&["INF.QL", "explain", statement]), *want, "RESP3: {shown}");
+    }
+    let range_text = range(&[edges[0], edges[1], edges[2], "residual=none"]);
+    assert_eq!(c.call(&["INF.QL", "EXPLAIN"]), EXPLAIN_ARITY, "argc 2");
+    assert_eq!(c.call(&["INF.QL", "EXPLAIN", RANGE, "AAAA"]), EXPLAIN_ARITY, "argc 4");
+    let padded = format!("{RANGE}{}", " ".repeat(8_192 - RANGE.len()));
+    assert_eq!(c.call(&["INF.QL", "EXPLAIN", &padded]), range_text, "8,192 bytes");
+    let over = format!("{padded} ");
+    let size = b"-ERR statement exceeds the size limit\r\n";
+    assert_eq!(c.call(&["INF.QL", "EXPLAIN", &over]), size, "8,193 bytes");
+    let mut sub = Conn::open(server.port).expect("connect");
+    assert!(sub.call(&["SUBSCRIBE", "ch"]).starts_with(b"*3\r\n"));
+    let guard = "-ERR Can't execute 'inf.ql|explain': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / \
+                 PING / QUIT / RESET are allowed in this context\r\n";
+    assert_eq!(sub.call(&["INF.QL", "EXPLAIN", RANGE]), guard.as_bytes(), "the guard");
+    assert!(c.call(&["MULTI"]).starts_with(b"-ERR unknown command"), "no MULTI yet");
+    assert_eq!(c.call(&["INF.QL", "EXPLAIN", RANGE]), range_text, "after MULTI, at once");
+    assert_eq!(c.call(&["INF.IDX", "DROP", "by_name", "ON", "docs"]), b"+OK\r\n");
+    let dropped = b"-ERR unknown index 'by_name'\r\n";
+    assert_eq!(c.call(&["INF.QL", "EXPLAIN", begins]), dropped, "an index dropped");
+}
+
+/// The `query_*` lines of `# Tripwires`, in the order `INFO` renders them.
+const QUERY_LINES: [&str; 14] = [
+    "query_statements",
+    "query_pages",
+    "query_rejections_text",
+    "query_rejections_no_access_path",
+    "query_rejections_resolution",
+    "query_rejections_cursor",
+    "query_rejections_capacity",
+    "query_rejections_leg",
+    "query_rejections_internal",
+    "query_cache_hits",
+    "query_cache_misses",
+    "query_cache_evictions",
+    "query_cache_invalidations",
+    "query_fuel_exhaustions",
+];
+
+/// Every line of [`QUERY_LINES`] on the connection's cell, each present once
+/// and in that order, and the cell's statement-cache gauge.
+fn query_lines(c: &mut Conn) -> (Vec<u64>, u64) {
+    let info = c.call(&["INFO", "tripwires"]);
+    let text = String::from_utf8_lossy(&info).into_owned();
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if QUERY_LINES.contains(&name) {
+            names.push(name);
+            values.push(value.trim().parse().expect("a count"));
+        }
+    }
+    assert_eq!(names, QUERY_LINES, "each query_* line once, in its order: {text}");
+    (values, tripwire(c, "query_statement_cache_bytes"))
+}
+
+/// A fence after a step's calls: a point whose text no call sent, which the
+/// cache admits, then `INFO` until the cache's gauge grows past `gauge`, so
+/// the lines read were published by a MAINTAIN after every call. The fence is
+/// a statement, a page and a miss of its own.
+fn fenced(c: &mut Conn, fence: usize, gauge: u64) -> (Vec<u64>, u64) {
+    let point = format!("SELECT * FROM docs WHERE $key = 'fence:{fence}'");
+    assert_eq!(c.call(&["INF.QL", &point]), b"*2\r\n$-1\r\n*0\r\n", "the fence's page");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (lines, now) = query_lines(c);
+        if now > gauge {
+            return (lines, now);
+        }
+        assert!(Instant::now() < deadline, "no MAINTAIN published fence {fence}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The `query_*` counters at the binary, one cell, read on the statements'
+/// connection, each read after a fence a MAINTAIN published: every line by
+/// the literal list, in its order; none goes down; a new statement's page,
+/// its repeat a cache hit, `EXPLAIN` of it a hit that moves no statement,
+/// page or class line, a refused statement its class, and a `.SCAN` whose
+/// residual runs out of fuel over 16,384 zeros (`IN` of 100 members, none
+/// equal) its line, the leg's class and `query_fuel_exhaustions`. The
+/// plants `inf_canary_ql_cache_counts_unpublished` (the repeat's hit) and
+/// `inf_canary_ql_fuel_uncounted` (the fuel line) each leave a line still.
+#[test]
+fn ql_counters() {
+    let server = start("counters", 1);
+    let docs: Vec<(String, String)> =
+        (0..4).map(|i| (format!("doc:{i}"), format!("{{\"price\":{i}}}"))).collect();
+    seed(&server, &docs);
+    let mut c = Conn::open(server.port).expect("connect");
+    assert_eq!(c.call(&["INF.NS", "CREATE", "fuel"]), b"+OK\r\n");
+    assert_eq!(c.call(&["INF.NS", "USE", "fuel"]), b"+OK\r\n");
+    let zeros = vec!["0"; 16_384].join(",");
+    let doc = format!("{{\"a\":[{zeros}]}}");
+    assert_eq!(c.call(&["JSON.SET", "fuel:1", "$", &doc]), b"+OK\r\n");
+    let (_, gauge) = query_lines(&mut c);
+    let (_, gauge) = fenced(&mut c, 0, gauge);
+    let (mut before, mut gauge) = fenced(&mut c, 1, gauge);
+    let statement = "SELECT * FROM docs WHERE price >= 0 LIMIT 2";
+    let members: Vec<String> = (1001..=1100).map(|n| n.to_string()).collect();
+    let fuel = format!("SELECT * FROM fuel.SCAN WHERE a[*] IN ({})", members.join(", "));
+    let unknown = "SELECT * FROM nope WHERE price >= 0";
+    // Each step's calls, its line, and each line's move with its fence's
+    // (a statement, a page, a miss): statements, pages, the seven classes,
+    // hits, misses, evictions, invalidations, fuel.
+    type Step<'s> = (&'s str, Vec<&'s str>, &'s [u8], [u64; 14]);
+    let steps: [Step<'_>; 5] = [
+        ("a new statement", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 0, 2, false)),
+        ("its repeat", vec!["INF.QL", statement], b"*2\r\n", moves(2, 2, None, 1, 1, false)),
+        (
+            "EXPLAIN of it",
+            vec!["INF.QL", "EXPLAIN", statement],
+            b"$",
+            moves(1, 1, None, 1, 1, false),
+        ),
+        (
+            "a refusal",
+            vec!["INF.QL", unknown],
+            b"-ERR unknown namespace",
+            moves(2, 1, Some(4), 0, 2, false),
+        ),
+        (
+            "the fuel",
+            vec!["INF.QL", &fuel],
+            b"-ERR predicate fuel exhausted\r\n",
+            moves(2, 1, Some(7), 0, 2, true),
+        ),
+    ];
+    for (fence, (what, argv, starts, mut want)) in (2..).zip(steps) {
+        let argv: Vec<&[u8]> = argv.iter().map(|word| word.as_bytes()).collect();
+        let (reply, resumed) = drained(&mut c, &argv);
+        let shown = String::from_utf8_lossy(&reply).into_owned();
+        assert!(reply.starts_with(starts), "{what}: {shown}");
+        // A `.SCAN` leg may stop before the record it cannot pay: each page
+        // it answers before the line is a page and a cache hit, no statement.
+        want[1] += resumed;
+        want[9] += resumed;
+        let (after, now) = fenced(&mut c, fence, gauge);
+        for (index, name) in QUERY_LINES.iter().enumerate() {
+            assert!(after[index] >= before[index], "{what}: {name} went down");
+            let moved = after[index] - before[index];
+            assert_eq!(moved, want[index], "{what}: {name} moves by its own count");
+        }
+        (before, gauge) = (after, now);
+    }
+}
+
+/// `argv` sent, and while it answers an empty page with a cursor, sent again
+/// with that cursor: the last reply, and the pages before it.
+fn drained(c: &mut Conn, argv: &[&[u8]]) -> (Vec<u8>, u64) {
+    let mut reply = c.call_bytes(argv);
+    let mut resumed = 0;
+    let empty = |reply: &[u8]| reply.starts_with(b"*2\r\n$") && reply.ends_with(b"*0\r\n");
+    while let Some(token) = Some(&reply).filter(|reply| empty(reply)).and_then(|r| cursor_of(r)) {
+        resumed += 1;
+        assert!(resumed <= 64, "every page moves");
+        let mut again = argv.to_vec();
+        again.push(&token);
+        reply = c.call_bytes(&again);
+    }
+    (reply, resumed)
+}
+
+/// A step's moves with its fence's, in [`QUERY_LINES`]' order: `statements`,
+/// `pages`, one class line at its index, `hits`, `misses`, and the fuel.
+fn moves(
+    statements: u64,
+    pages: u64,
+    class: Option<usize>,
+    hits: u64,
+    misses: u64,
+    fuel: bool,
+) -> [u64; 14] {
+    let mut want = [0u64; 14];
+    want[0] = statements;
+    want[1] = pages;
+    if let Some(index) = class {
+        want[index] = 1;
+    }
+    want[9] = hits;
+    want[10] = misses;
+    want[13] = u64::from(fuel);
+    want
+}

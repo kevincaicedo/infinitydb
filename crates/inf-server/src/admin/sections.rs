@@ -592,6 +592,7 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     let held_max = node.query_gather_held_bytes_max.get();
     push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
     scan_lines(text, node);
+    query_lines(text, node);
     // The producer's streams in use (ADR-0229 D3).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
@@ -620,6 +621,24 @@ fn scan_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("scan_restarts_instance:{}", scan.restarts_instance));
     push(text, &format!("scan_restarts_epoch:{}", scan.restarts_epoch));
     push(text, &format!("scan_restarts_stride:{}", scan.restarts_stride));
+}
+
+/// The cell's `INF.QL` counters (cell scope): base-form calls with no
+/// cursor, pages, lines by class in `RejectClass::ALL`'s order, the
+/// statement cache's lookups, and legs whose residual ran out of fuel.
+fn query_lines(text: &mut String, node: &NodeInfo) {
+    let query = node.query.get();
+    push(text, &format!("query_statements:{}", query.statements));
+    push(text, &format!("query_pages:{}", query.pages));
+    for class in crate::exec::RejectClass::ALL {
+        let count = query.rejections(class);
+        push(text, &format!("query_rejections_{}:{count}", class.name()));
+    }
+    push(text, &format!("query_cache_hits:{}", query.cache_hits));
+    push(text, &format!("query_cache_misses:{}", query.cache_misses));
+    push(text, &format!("query_cache_evictions:{}", query.cache_evictions));
+    push(text, &format!("query_cache_invalidations:{}", query.cache_invalidations));
+    push(text, &format!("query_fuel_exhaustions:{}", query.fuel_exhaustions));
 }
 
 /// `INFO` — the keyspace lines.
