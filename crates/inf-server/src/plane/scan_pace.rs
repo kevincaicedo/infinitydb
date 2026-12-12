@@ -10,6 +10,8 @@
 //! takes any borrow, lease or gate unit, and holds only its own bytes, on
 //! the cell's `scan_parked_bytes`. The pace decides; its caller arms the
 //! timer for the deadline the pace answers and walks the leg it hands out.
+//! A leg is built for its park alone: one that walks at once, or is refused,
+//! is read where it arrived and copies nothing.
 //!
 //! | Tokens | Parked | Event | Next |
 //! |---|---|---|---|
@@ -47,13 +49,13 @@ pub(in crate::plane) struct PaceCounters {
 
 /// What an arrival meets.
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::plane) enum Arrived<L> {
+pub(in crate::plane) enum Arrived {
     /// It walks now, a token taken.
-    Walk(L),
+    Walk,
     /// Parked; `arm` is the timer's deadline when this park armed it.
     Parked { arm: Option<Nanos> },
     /// The parked set is full: refused, nothing walked.
-    Busy(L),
+    Busy,
 }
 
 /// What a fire does: the oldest parked leg it starts, if a token exists,
@@ -75,21 +77,30 @@ impl<L> ScanPace<L> {
         }
     }
 
-    /// A leg of `bytes` retained bytes arrives at `now`.
-    pub(in crate::plane) fn arrive(&mut self, leg: L, bytes: usize, now: Nanos) -> Arrived<L> {
+    /// A leg arrives at `now`; `park` builds it, and the bytes it retains,
+    /// when it parks.
+    pub(in crate::plane) fn arrive(
+        &mut self,
+        now: Nanos,
+        park: impl FnOnce() -> (L, usize),
+    ) -> Arrived {
         // The plant: an arrival that finds a token walks past the parked.
         let behind = !self.parked.is_empty() && !cfg!(inf_canary_scan_pace_arrival_jumps);
         if !behind && self.take_token(now) {
-            return Arrived::Walk(leg);
+            return Arrived::Walk;
         }
-        match self.parked.push(leg, bytes) {
-            Ok(()) => {}
+        if self.parked.is_full() {
             // The plant: a full set walks its arrival, unpaced.
-            Err(leg) if cfg!(inf_canary_scan_pace_no_cap) => return Arrived::Walk(leg),
-            Err(leg) => {
-                self.counters.parked_refusals += 1;
-                return Arrived::Busy(leg);
+            if cfg!(inf_canary_scan_pace_no_cap) {
+                return Arrived::Walk;
             }
+            self.counters.parked_refusals += 1;
+            return Arrived::Busy;
+        }
+        let (leg, bytes) = park();
+        if self.parked.push(leg, bytes).is_err() {
+            debug_assert!(false, "a set not full takes its arrival");
+            return Arrived::Busy;
         }
         self.counters.paced_waits += 1;
         if self.armed.is_some() {
@@ -137,7 +148,8 @@ impl<L> ScanPace<L> {
     }
 
     /// The legs parked now.
-    pub(in crate::plane) fn parked(&self) -> usize {
+    #[cfg(test)]
+    fn parked(&self) -> usize {
         self.parked.len
     }
 
@@ -169,9 +181,13 @@ impl<L> Parked<L> {
         self.len == 0
     }
 
+    fn is_full(&self) -> bool {
+        self.len == QL_SCAN_PARKED_MAX
+    }
+
     /// Parks `leg` at the back, or hands it back when the set is full.
     fn push(&mut self, leg: L, bytes: usize) -> Result<(), L> {
-        if self.len == QL_SCAN_PARKED_MAX {
+        if self.is_full() {
             return Err(leg);
         }
         let at = (self.head + self.len) % QL_SCAN_PARKED_MAX;
@@ -237,10 +253,10 @@ mod tests {
         let mut arms = Vec::new();
         let mut walked_at_once = Vec::new();
         for leg in 0..5u32 {
-            match pace.arrive(leg, 100, ms(0)) {
-                Arrived::Walk(leg) => walked_at_once.push(leg),
+            match pace.arrive(ms(0), || (leg, 100)) {
+                Arrived::Walk => walked_at_once.push(leg),
                 Arrived::Parked { arm } => arms.extend(arm),
-                Arrived::Busy(_) => panic!("five legs are under the cap"),
+                Arrived::Busy => panic!("five legs are under the cap"),
             }
         }
         assert_eq!(walked_at_once, vec![0], "one leg a token");
@@ -262,13 +278,13 @@ mod tests {
     #[test]
     fn an_arrival_at_a_token_parks_behind_the_parked() {
         let mut pace = ScanPace::new();
-        assert_eq!(pace.arrive(0, 1, ms(0)), Arrived::Walk(0));
-        let arm = match pace.arrive(1, 1, ms(1)) {
+        assert_eq!(pace.arrive(ms(0), || (0, 1)), Arrived::Walk);
+        let arm = match pace.arrive(ms(1), || (1, 1)) {
             Arrived::Parked { arm } => arm,
             other => panic!("parked: {other:?}"),
         };
         let jumped = ms(10_000);
-        assert_eq!(pace.arrive(2, 1, jumped), Arrived::Parked { arm: None }, "oldest first");
+        assert_eq!(pace.arrive(jumped, || (2, 1)), Arrived::Parked { arm: None }, "oldest first");
         let started = drive(&mut pace, arm, &[jumped, jumped.saturating_add(TOKEN)]);
         assert_eq!(started, vec![(1, jumped), (2, jumped.saturating_add(TOKEN))]);
     }
@@ -279,20 +295,17 @@ mod tests {
     #[test]
     fn the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one() {
         let mut pace = ScanPace::new();
-        assert_eq!(pace.arrive(0, 7, ms(0)), Arrived::Walk(0));
+        assert_eq!(pace.arrive(ms(0), || (0, 7)), Arrived::Walk);
         let mut arm = None;
         for leg in 1..=QL_SCAN_PARKED_MAX as u32 {
-            match pace.arrive(leg, 7, ms(0)) {
+            match pace.arrive(ms(0), || (leg, 7)) {
                 Arrived::Parked { arm: first } => arm = arm.or(first),
                 other => panic!("parked under the cap: {other:?}"),
             }
         }
         let over = QL_SCAN_PARKED_MAX as u32 + 1;
-        assert_eq!(
-            pace.arrive(over, 7, ms(0)),
-            Arrived::Busy(over),
-            "the 65th parked leg is refused"
-        );
+        let refused = pace.arrive(ms(0), || panic!("a refused leg is never built: {over}"));
+        assert_eq!(refused, Arrived::Busy, "the 65th parked leg is refused");
         assert_eq!(pace.counters().parked_refusals, 1);
         assert_eq!(pace.parked_bytes(), 7 * QL_SCAN_PARKED_MAX);
         let fired = pace.fire(ms(10_000));

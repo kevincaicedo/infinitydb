@@ -64,14 +64,18 @@ mod held;
 
 // A cell's pace of `.SCAN` legs (ADR-0241 D6).
 #[path = "scan_pace.rs"]
-#[allow(dead_code, reason = "its caller, the cell's scan-pace timer role, is not built yet")]
-pub(super) mod scan_pace;
+mod scan_pace;
+
+// The pace wired to its cell: its timer, its parked legs, its counters.
+pub(super) mod scan_cell;
+
+// A `.SCAN` statement's page: one leg a page, cells in order.
+mod scan;
 
 const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
 const ERR_STALE: &str = "ERR stale query, re-issue the statement";
 const ERR_PAGE_INTERNAL: &str = "ERR internal: query page";
-const NOT_SERVED_SCAN: &str = "ERR 'inf.ql' a .SCAN statement is not served by this build";
 
 /// What `INF.QL` answers its table lane (ADR-0237 D8.4): a reply whole, or
 /// a page whose one document streams from its owner after the page's head,
@@ -318,8 +322,9 @@ enum QlFailure {
     Stuck,
     /// A send's refusal, answered whole.
     Send(OwnedReply),
-    /// A statement form this build does not serve yet.
-    NotServed(&'static str),
+    /// A `.SCAN` leg found its cell's parked set full (ADR-0241 D6): the
+    /// cursor unchanged.
+    ScanBusy,
 }
 
 /// A statement that answers no page: its failure, or its failure after its
@@ -370,7 +375,7 @@ impl QlFailure {
             QlFailure::Leg(LegLine::Here(line)) => line.into(),
             QlFailure::LegInternal => ERR_LEG_INTERNAL.into(),
             QlFailure::Stuck => ERR_PAGE_INTERNAL.into(),
-            QlFailure::NotServed(line) => line.into(),
+            QlFailure::ScanBusy => Refusal::CapacityBusy(Domain::Scan).render().into(),
         };
         let mut reply = OpenReply::new(shared.take_reply_buf());
         RespWriter::new(reply.reply(), proto).error_bytes(text.as_bytes());
@@ -392,7 +397,7 @@ impl QlFailure {
             | QlFailure::LegInternal
             | QlFailure::Stuck
             | QlFailure::Send(_)
-            | QlFailure::NotServed(_) => 3,
+            | QlFailure::ScanBusy => 3,
         }
     }
 
@@ -409,7 +414,7 @@ impl QlFailure {
             | QlFailure::Leg(LegLine::Here(_))
             | QlFailure::LegInternal
             | QlFailure::Stuck
-            | QlFailure::NotServed(_) => {}
+            | QlFailure::ScanBusy => {}
         }
     }
 }
@@ -487,7 +492,11 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 }
             };
         }
-        (AccessStep::Scan, _) => return Err(QlFailure::NotServed(NOT_SERVED_SCAN).into()),
+        (AccessStep::Scan, Projection::Documents | Projection::Count) => {
+            let program = compiled.program.as_bytes();
+            let statement = scan::Statement { text, access, program };
+            return scan::scan_page(shared, units, (conn, proto), statement, token).await;
+        }
     };
     let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
     let scope = CursorScope::of_statement(text, access, cells).ok_or(QlFailure::Stuck)?;
@@ -841,6 +850,11 @@ impl Derive {
             cell: self.router.cell_of(SlotRouter::slot_of(pk)),
             pk: pk.to_vec(),
         }
+    }
+
+    /// Whether `pk`'s record lives on `cell`.
+    fn owns(&self, cell: CellId, pk: &[u8]) -> bool {
+        self.router.cell_of(SlotRouter::slot_of(pk)) == cell
     }
 
     /// A leg's position, refused when its pk's cell is not the leg's: a

@@ -588,6 +588,7 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{held}", tw::QUERY_GATHER_HELD_BYTES));
     let held_max = node.query_gather_held_bytes_max.get();
     push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
+    scan_lines(text, node);
     // The producer's streams in use (ADR-0229 D3).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
@@ -597,6 +598,23 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("reply_pool_bytes:{}", node.reply_pool_bytes.get()));
     push(text, &format!("cmd_pool_bytes:{}", node.cmd_pool_bytes.get()));
     push(text, &format!("cold_pool_bytes:{}", node.cold_pool_bytes.get()));
+}
+
+/// The cell's `.SCAN` counters (cell scope): its parked legs' bytes, its
+/// pages, its pace, the legs it walked and their restarts by cause.
+fn scan_lines(text: &mut String, node: &NodeInfo) {
+    use inf_foundation::tripwire as tw;
+    let scan = node.scan.get();
+    push(text, &format!("{}:{}", tw::SCAN_PARKED_BYTES, scan.parked_bytes));
+    push(text, &format!("scan_consent_uses:{}", scan.consent_uses));
+    push(text, &format!("scan_paced_waits:{}", scan.paced_waits));
+    push(text, &format!("scan_parked_refusals:{}", scan.parked_refusals));
+    push(text, &format!("scan_legs:{}", scan.legs));
+    push(text, &format!("scan_legs_in_group:{}", scan.legs_in_group));
+    push(text, &format!("scan_restarts_cursor:{}", scan.restarts_cursor));
+    push(text, &format!("scan_restarts_instance:{}", scan.restarts_instance));
+    push(text, &format!("scan_restarts_epoch:{}", scan.restarts_epoch));
+    push(text, &format!("scan_restarts_stride:{}", scan.restarts_stride));
 }
 
 /// `INFO` — the keyspace lines.

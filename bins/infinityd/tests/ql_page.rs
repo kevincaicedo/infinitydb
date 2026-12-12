@@ -594,27 +594,117 @@ fn ql_page_cursor_bound() {
     assert_eq!(rest, count_page(None, false, 1, 1), "the entry after the token ends the drain");
 }
 
-/// The form this build does not serve answers its line, byte for byte,
-/// before any frame: a `.SCAN` statement (the stub's fetch, the table's
-/// last row, is `ql_page_stub_not_served`'s, since only a page that meets
-/// the stub first answers it). The same bytes in RESP3, the arity and
-/// syntax lines too;
-/// a RESP2 subscriber's guard line; and the unavailable guard's line in both
-/// protocols, on a memory-only node whose `--conn-default-ns` names no
-/// namespace, until `SELECT` binds the connection and the statement reaches
-/// its own refusal.
+/// A `.SCAN` statement drains its namespace's record tables at the binary
+/// (ADR-0237 A2): its pages, cells in order, hold each document once as
+/// `[key, JSON.GET key]`, in RESP2 and RESP3; its `COUNT(*)` pages sum to
+/// the documents, counted and scanned; and each cell's counters read its
+/// pages and its legs, none parked when the statements are done. A token of
+/// another statement is the stale line.
 #[test]
-fn ql_page_not_served_and_guards() {
-    let (server, _) = seeded("not-served");
+fn ql_page_scan() {
+    let (server, pairs) = seeded("scan");
+    let mut want = pairs.clone();
+    want.sort();
+    for resp3 in [false, true] {
+        let mut c = Conn::open(server.port).expect("connect");
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        let (mut seen, mut token, mut pages) = (Vec::new(), None::<Vec<u8>>, 0);
+        loop {
+            pages += 1;
+            let mut argv: Vec<&[u8]> = vec![b"INF.QL", b"SELECT * FROM docs.SCAN"];
+            argv.extend(token.as_deref());
+            let reply = c.call_bytes(&argv);
+            let next = cursor_of(&reply);
+            let body = page_pairs(&reply, &want);
+            assert_eq!(reply, page(next.as_deref(), resp3, &body), "page {pages} is its literal");
+            seen.extend(body);
+            let Some(next) = next else { break };
+            token = Some(next);
+            assert!(pages <= DOCS, "every page moves");
+        }
+        seen.sort();
+        assert_eq!(seen, want, "resp3 {resp3}: each document once");
+        let (mut counted, mut token) = ((0, 0), None::<Vec<u8>>);
+        loop {
+            let mut argv: Vec<&[u8]> = vec![b"INF.QL", b"SELECT COUNT(*) FROM docs.SCAN"];
+            argv.extend(token.as_deref());
+            let reply = c.call_bytes(&argv);
+            let next = cursor_of(&reply);
+            let (count, scanned) = counts_of(&reply);
+            assert_eq!(reply, count_page(next.as_deref(), resp3, count, scanned), "a count page");
+            counted = (counted.0 + count, counted.1 + scanned);
+            let Some(next) = next else { break };
+            token = Some(next);
+        }
+        assert_eq!(counted, (DOCS, DOCS), "resp3 {resp3}: the counts sum to the documents");
+    }
     let mut c = Conn::open(server.port).expect("connect");
-    let scan = b"-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n".to_vec();
+    let first = c.call_bytes(&[b"INF.QL", b"SELECT * FROM docs.SCAN"]);
+    if let Some(token) = cursor_of(&first) {
+        let other = c.call_bytes(&[b"INF.QL", b"SELECT * FROM docs.SCAN LIMIT 7", &token]);
+        assert_eq!(other, b"-ERR invalid cursor\r\n", "a token of another statement");
+    }
+    assert_eq!(tripwire(&mut c, "scan_parked_bytes"), 0, "no leg parked once answered");
+    assert!(tripwire(&mut c, "scan_consent_uses") > 0, "this cell's pages are counted");
+}
+
+/// The pairs of `want` a page's body holds, in its order; red on any other.
+fn page_pairs(reply: &[u8], want: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let shown = String::from_utf8_lossy(reply).into_owned();
+    let rest = reply.strip_prefix(b"*2\r\n").unwrap_or_else(|| panic!("a page: {shown}"));
+    let at = rest.iter().position(|&b| b == b'\n').expect("the cursor's line") + 1;
+    let header_len = match &rest[..at] {
+        b"$-1\r\n" | b"_\r\n" => 0,
+        line => {
+            std::str::from_utf8(&line[1..line.len() - 2])
+                .expect("utf8")
+                .parse::<usize>()
+                .expect("len")
+                + 2
+        }
+    };
+    let mut body = &rest[at + header_len..];
+    let line = body.iter().position(|&b| b == b'\n').expect("the body's header") + 1;
+    body = &body[line..];
+    let mut pairs = Vec::new();
+    while !body.is_empty() {
+        let pair = want.iter().find(|pair| body.starts_with(pair)).unwrap_or_else(|| {
+            panic!("a pair no document is: {shown}");
+        });
+        pairs.push(pair.clone());
+        body = &body[pair.len()..];
+    }
+    pairs
+}
+
+/// A count page's `[count, scanned]`.
+fn counts_of(reply: &[u8]) -> (usize, usize) {
+    let text = String::from_utf8_lossy(reply).into_owned();
+    let ints: Vec<usize> =
+        text.split("\r\n").filter_map(|l| l.strip_prefix(':')?.parse().ok()).collect();
+    match ints.as_slice() {
+        [count, scanned] => (*count, *scanned),
+        other => panic!("a count page's two integers: {other:?} in {text}"),
+    }
+}
+
+/// The arity and syntax lines, byte for byte, before any frame, in RESP2
+/// and RESP3; a RESP2 subscriber's guard line; and the unavailable guard's
+/// line in both protocols, on a memory-only node whose `--conn-default-ns`
+/// names no namespace, until `SELECT` binds the connection and the
+/// statement reaches its own refusal.
+#[test]
+fn ql_page_arity_syntax_and_guards() {
+    let (server, _) = seeded("guards");
+    let mut c = Conn::open(server.port).expect("connect");
     let arity = b"-ERR wrong number of arguments for 'inf.ql' command\r\n".to_vec();
     let syntax = b"-ERR syntax error\r\n".to_vec();
     for resp3 in [false, true] {
         if resp3 {
             assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
         }
-        assert_eq!(c.call(&["INF.QL", "SELECT * FROM docs.SCAN"]), scan, "resp3 {resp3}");
         assert_eq!(c.call(&["INF.QL"]), arity, "resp3 {resp3}");
         assert_eq!(c.call(&["INF.QL", RANGE, "AAAA", "FOO"]), syntax, "resp3 {resp3}");
         assert_eq!(c.call(&["INF.QL", RANGE, "AAAA"]), b"-ERR invalid cursor\r\n");

@@ -14,8 +14,9 @@ use core::ops::Range;
 
 use inf_doc::{CanonicalDoc, LentEmit, LentMeasureStep, SerializeOpts, StepBudget, TapeDoc};
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
-use inf_fabric::{ItemBody, LegEnd, decode_page_reply};
+use inf_fabric::{ItemBody, LegEnd, ScanEnd, ScanPosition, decode_page_reply, decode_scan_reply};
 use inf_foundation::CellId;
+use inf_query::limits::QL_PAGE_BYTES_MAX;
 use inf_query::merge::{ItemHandle, LegItem, LegPage, OrderKey, ReplyHandle, Shipped};
 use inf_query::page::PageEnd;
 
@@ -85,35 +86,46 @@ impl HeldReply {
     /// refused whole. A refused reply leaves nothing behind: no document, no
     /// receiver.
     pub(super) fn admit(
-        mut bytes: Vec<u8>,
+        bytes: Vec<u8>,
         derive: &Derive,
         (cell, reply): (CellId, u32),
         after: Option<&OrderKey>,
         bound: Bound,
     ) -> Result<(HeldReply, LegPage), Refused> {
-        // A leg's reply travels inline, at most one chunk (ADR-0241 D2.4): a
-        // longer one is no leg's. A fetch read whole on its coordinator's
-        // cell travels no fabric: its bound is one whole stored document.
-        let bound = bound.bytes();
-        if bytes.len() > bound {
-            return Err((QlFailure::LegInternal, bytes));
-        }
-        // A receiver is billed by capacity, and its bound is the reply's: a
-        // buffer grown past it gives back its spare bytes, and one that
-        // stays past it is refused, so the bound holds by this check, not
-        // by the allocator's growth rule. Shrinking moves the bytes, so it
-        // comes before any span is taken.
-        if bytes.capacity() > bound {
-            bytes.shrink_to(bytes.len());
-        }
-        if bytes.capacity() > bound {
-            return Err((QlFailure::LegInternal, bytes));
-        }
+        let bytes = within(bytes, &bound).map_err(|bytes| (QlFailure::LegInternal, bytes))?;
         let mut docs = Vec::new();
         match page_of(&bytes, derive, (cell, after), reply, &mut docs) {
             Ok(page) => Ok((HeldReply { bytes, docs }, page)),
             Err(failure) => Err((failure, bytes)),
         }
+    }
+
+    /// A scan leg's reply (ADR-0237 A2.3), the bytes of `cell`'s leg sent
+    /// `work` and `items`, admitted as a receiver of one chunk, or refused
+    /// whole: each item a record of `cell`'s, each inline document checked
+    /// and measured where it enters, and the page's pairs within `B`. A
+    /// stub's pk and the reply's `next` are copied out, so its receiver
+    /// holds nothing the page reads once its documents are written, and can
+    /// go back before a stub's fetch (ADR-0241 D2.3).
+    pub(super) fn admit_scan(
+        bytes: Vec<u8>,
+        derive: &Derive,
+        cell: CellId,
+        (work, items): (NonZeroU32, NonZeroU32),
+    ) -> Result<(HeldReply, ScanHeld), Refused> {
+        let bytes =
+            within(bytes, &Bound::Chunk).map_err(|bytes| (QlFailure::LegInternal, bytes))?;
+        let mut docs = Vec::new();
+        match scan_of(&bytes, derive, cell, (work, items), &mut docs) {
+            Ok(held) => Ok((HeldReply { bytes, docs }, held)),
+            Err(failure) => Err((failure, bytes)),
+        }
+    }
+
+    /// The inline documents this reply holds, each item's handle under
+    /// `reply`, in the order its leg read them.
+    pub(super) fn handles(&self, reply: u32) -> impl Iterator<Item = ItemHandle> {
+        (0..self.docs.len() as u32).map(move |item| ItemHandle::new(reply, item))
     }
 
     /// Whether `item` names one of this reply's inline documents.
@@ -157,6 +169,72 @@ impl HeldReply {
         self.docs.clear();
         core::mem::take(&mut self.bytes)
     }
+}
+
+/// A reply held within `bound`, or its buffer handed back. A leg's reply
+/// travels inline, at most one chunk (ADR-0241 D2.4): a longer one is no
+/// leg's. A fetch read whole on its coordinator's cell travels no fabric:
+/// its bound is one whole stored document. A receiver is billed by
+/// capacity, and its bound is the reply's: a buffer grown past it gives
+/// back its spare bytes, and one that stays past it is refused, so the
+/// bound holds by this check, not by the allocator's growth rule.
+/// Shrinking moves the bytes, so it comes before any span is taken.
+fn within(mut bytes: Vec<u8>, bound: &Bound) -> Result<Vec<u8>, Vec<u8>> {
+    let bound = bound.bytes();
+    if bytes.len() > bound {
+        return Err(bytes);
+    }
+    if bytes.capacity() > bound {
+        bytes.shrink_to(bytes.len());
+    }
+    if bytes.capacity() > bound {
+        return Err(bytes);
+    }
+    Ok(bytes)
+}
+
+/// What a scan page reads of its leg's reply once admitted: its end, where
+/// a next leg on its cell starts, and its stub's pk when its one item is a
+/// stub; its inline documents are the receiver's.
+pub(super) struct ScanHeld {
+    pub(super) end: ScanEnd,
+    pub(super) next: Option<ScanPosition>,
+    pub(super) stub: Option<Vec<u8>>,
+}
+
+/// A scan leg's reply read under the bounds it was sent, each item held to
+/// the leg's cell, each inline document checked, measured and recorded in
+/// `docs`, the pairs' bytes within `B`.
+fn scan_of(
+    bytes: &[u8],
+    derive: &Derive,
+    cell: CellId,
+    (work, items): (NonZeroU32, NonZeroU32),
+    docs: &mut Vec<HeldDoc>,
+) -> Result<ScanHeld, QlFailure> {
+    let reply = decode_scan_reply(bytes, work, items).map_err(|_| QlFailure::LegInternal)?;
+    let mut stub = None;
+    let mut pairs_bytes = 0u64;
+    for item in &reply.body {
+        // A leg walks its own cell's table: a record of another is no leg's.
+        if !derive.owns(cell, item.pk) {
+            return Err(QlFailure::LegInternal);
+        }
+        match item.body {
+            ItemBody::Inline(stored) => {
+                let doc = HeldDoc::measured(bytes, item.pk, stored)?;
+                pairs_bytes += doc.encoded_len;
+                docs.push(doc);
+            }
+            ItemBody::Stub { .. } => stub = Some(item.pk.to_vec()),
+        }
+    }
+    // One chunk's documents are within `B` (4 MiB): a page of more is no
+    // leg's.
+    if pairs_bytes > QL_PAGE_BYTES_MAX {
+        return Err(QlFailure::LegInternal);
+    }
+    Ok(ScanHeld { end: reply.end, next: reply.next, stub })
 }
 
 /// The page a leg's reply carries, each position placed in T and held to

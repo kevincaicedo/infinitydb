@@ -119,6 +119,32 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
     }
 
+    /// The scan pace's delivery (ADR-0241 D6): the oldest parked `.SCAN` leg
+    /// walks if a token exists, its reply to its origin, and the successor
+    /// is armed for the next token while a leg is still parked. A refused
+    /// successor is owed to MAINTAIN, which arms it.
+    #[cfg(feature = "query")]
+    fn scan_pace_tick<'n>(&self, cx: &mut LoopCx<'_>, notice: &'n TimerNotice) -> TimerOutcome<'n> {
+        self.shared.now.set(cx.now);
+        let Some(deadline) = self.shared.scan.fire(&self.shared, cx.now) else {
+            return TimerOutcome::Complete;
+        };
+        match cx.timers().successor(notice, deadline) {
+            Ok(next) => TimerOutcome::Successor(next),
+            Err(_) => {
+                self.shared.scan.owe_arm(deadline);
+                TimerOutcome::Complete
+            }
+        }
+    }
+
+    /// A build with no query surface arms no scan pace.
+    #[cfg(not(feature = "query"))]
+    fn scan_pace_tick<'n>(&self, _: &mut LoopCx<'_>, _: &'n TimerNotice) -> TimerOutcome<'n> {
+        debug_assert!(false, "a build with no query surface never arms the scan pace");
+        TimerOutcome::Complete
+    }
+
     fn arm_initial_listener(&mut self, cx: &mut LoopCx<'_>) -> bool {
         use crate::cache_boot::CacheBootStatus;
 
@@ -901,6 +927,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             // iteration's LOG step seals the held frame.
             Some(TimerRole::FillHold | TimerRole::GroupHold) => TimerOutcome::Complete,
             Some(TimerRole::TierRetire) => self.tier_retire_tick(cx, notice),
+            Some(TimerRole::ScanPace) => self.scan_pace_tick(cx, notice),
             None => {
                 debug_assert!(false, "a notice routed {} names no timer role", notice.route());
                 TimerOutcome::Complete
@@ -1089,6 +1116,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     fn maintain(&mut self, cx: &mut LoopCx<'_>) {
         self.shared.now.set(cx.now);
         self.drive_stop();
+        // ---- the scan pace's arm a park this iteration owes (ADR-0241 D6):
+        // its deadline is the park's, so its fire is the one an arm in place
+        // would be, the next iteration's at the earliest.
+        #[cfg(feature = "query")]
+        self.shared.scan.arm(&mut cx.timers());
         // ---- checkpoint-board sweep (ADR-0159 D4, A1.4): MAINTAIN's first
         // budgeted step, so nothing charged before it can starve it.
         self.maintain_ckpt_sweep(cx);
@@ -1733,10 +1765,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // scratch and its answers (L5: every allocation in a counted domain).
         #[cfg(feature = "doc")]
         node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
-        // The cell's `INF.QL` leg frame, reserved with the plane.
+        // The cell's `INF.QL` leg frame, reserved with the plane, and its
+        // `.SCAN` counters with its parked legs' bytes.
         #[cfg(feature = "query")]
         node.query_leg_frame_bytes
             .set(self.shared.query_leg_frame.borrow().retained_bytes() as u64);
+        #[cfg(feature = "query")]
+        node.scan.set(self.shared.scan.gauges());
         #[cfg(feature = "doc")]
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
     }

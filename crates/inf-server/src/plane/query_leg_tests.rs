@@ -509,16 +509,91 @@ fn scan_program(projection: Projection) -> Vec<u8> {
     encode(&access).expect("a valid program").as_bytes().to_vec()
 }
 
-/// A scan leg on cell 1 from `at` under `work`, `items` 0 a count leg.
+/// A scan leg on cell 1 from `at` under `work`, `items` 0 a count leg, a
+/// token after the last: cell 1's clock steps one token interval first, so
+/// each leg walks at once (ADR-0241 D6).
 fn scan_leg(
     rig: &Rig,
     program: &[u8],
     at: Option<inf_fabric::ScanPosition>,
     (work, items): (u32, u32),
 ) -> Option<Vec<u8>> {
+    let shared = &rig.cells[1].plane.shared;
+    shared.now.set(shared.now.get().saturating_add(crate::limits::QL_SCAN_TOKEN_INTERVAL));
     let work = core::num::NonZeroU32::new(work).expect("the codec refuses work 0");
     let items = core::num::NonZeroU32::new(items);
     answered(rig, inf_fabric::QueryLeg::Scan { program, at, work, items })
+}
+
+/// A scan leg of `token` from cell 0 through cell 1's fabric arm at its
+/// clock now: what it staged, its reply's bytes when it staged one.
+fn scan_staged(rig: &Rig, program: &[u8], token: u64) -> (usize, Option<Vec<u8>>) {
+    let leg = inf_fabric::QueryLeg::Scan {
+        program,
+        at: None,
+        work: inf_query::limits::QL_SCAN_QUOTA,
+        items: core::num::NonZeroU32::new(1),
+    };
+    let op = Op::QueryOp { token: FabricToken(token), leg };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let owner = &rig.cells[1].plane.shared;
+    let now = owner.now.get();
+    super::fabric::handle_fabric_op(
+        owner,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    let bytes = match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => {
+            Some(scratch.as_bytes()[*start..*end].to_vec())
+        }
+        [] => None,
+        other => panic!("at most one staged reply: {}", other.len()),
+    };
+    (staged.len(), bytes)
+}
+
+/// A peer's scan legs meet its pace (ADR-0241 D6; DRR M4.5-S11-scan §1.4):
+/// at one clock reading the first walks, the next `QL_SCAN_PARKED_MAX` park
+/// with nothing staged, and the one past them answers `Busy` at once,
+/// nothing walked and nothing carried; the cell's gauges read the parked
+/// legs' bytes and the refusal. Stepping the clock past the tokens, the
+/// cell's timer walks the parked legs, one a token, and the gauges read
+/// them gone. The plant `inf_canary_scan_pace_no_cap` walks the 65th.
+#[test]
+fn a_peer_scan_leg_past_the_parked_cap_answers_busy() {
+    use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
+    use inf_fabric::{ScanEnd, decode_scan_reply};
+    let (mut rig, _) = scan_rig(3);
+    let documents = scan_program(Projection::Documents);
+    let (staged, walked) = scan_staged(&rig, &documents, 1);
+    assert_eq!((staged, walked.is_some()), (1, true), "the first leg walks at once");
+    for token in 0..QL_SCAN_PARKED_MAX as u64 {
+        assert_eq!(scan_staged(&rig, &documents, 2 + token), (0, None), "parked {token}");
+    }
+    let parked = rig.cells[1].plane.shared.scan.gauges();
+    assert_eq!(parked.paced_waits, QL_SCAN_PARKED_MAX as u64);
+    assert!(parked.parked_bytes >= (QL_SCAN_PARKED_MAX * documents.len()) as u64, "{parked:?}");
+    let (_, busy) = scan_staged(&rig, &documents, 99);
+    let busy = busy.expect("answered at once");
+    let nz = |n| core::num::NonZeroU32::new(n).expect("nonzero");
+    let reply = decode_scan_reply(&busy, inf_query::limits::QL_SCAN_QUOTA, nz(1)).expect("read");
+    let read = (reply.end, reply.next, reply.body.len());
+    assert_eq!(read, (ScanEnd::Busy, None, 0), "the 65th: Busy");
+    assert_eq!(rig.cells[1].plane.shared.scan.gauges().parked_refusals, 1);
+    let legs = rig.cells[1].plane.shared.scan.gauges().legs;
+    for _ in 0..=QL_SCAN_PARKED_MAX {
+        rig.clock.advance(QL_SCAN_TOKEN_INTERVAL);
+        rig.rounds(1);
+    }
+    let after = rig.cells[1].plane.shared.scan.gauges();
+    assert_eq!(after.legs - legs, QL_SCAN_PARKED_MAX as u64, "each parked leg walked once");
+    assert_eq!(after.parked_bytes, 0, "a walked leg's bytes leave the gauge");
 }
 
 /// `n` documents `{"v":i}` on keys cell 1 owns.
@@ -653,4 +728,31 @@ fn a_scan_pages_stub_is_fetched_as_a_point_on_its_owner() {
     assert_eq!(fetch(&documents, b"k", &keys[0]), None, "a key in its at");
     assert_eq!(fetch(&scan_program(Projection::Count), b"", &keys[0]), None, "a count program");
     assert_eq!(fetch(&documents, b"", &theirs), None, "off its owner");
+}
+
+/// D8.2's `Scan` row judges a stub's record by the residual now (ADR-0237
+/// D8.3): a live document the residual refuses is rejected, no item, as a
+/// point's is; the same record under a residual it meets is found, the
+/// control. Red with the row's residual dropped.
+#[test]
+fn a_scan_pages_stub_the_residual_refuses_now_is_rejected() {
+    use inf_fabric::{LegPosition, QueryLeg, decode_fetch_reply};
+    use inf_query::predicate::{CmpOp, Constant, Predicate, encode as encode_predicate};
+    let (rig, keys) = scan_rig(1);
+    let gated = |at_least: i64| {
+        let path = inf_doc::path::compile(b"$.v").expect("path");
+        let residual = Predicate::Cmp { op: CmpOp::Ge, path, constant: Constant::I64(at_least) };
+        let residual = Some(encode_predicate(&residual).expect("a predicate"));
+        let (projection, step) = (Projection::Documents, AccessStep::Scan);
+        let access = Access { ns: NsId(0), projection, limit: None, step, residual };
+        encode(&access).expect("a valid program").as_bytes().to_vec()
+    };
+    let at = LegPosition { key: b"", pk: &keys[0] };
+    for (at_least, items) in [(0, 1), (1, 0)] {
+        let program = gated(at_least);
+        let leg = QueryLeg::Fetch { program: &program, at: Some(at) };
+        let bytes = answered(&rig, leg).expect("the row is served");
+        let page = decode_fetch_reply(&bytes, at).expect("one record at its position");
+        assert_eq!((page.end, page.items.len()), (LegEnd::Exhausted, items), "v >= {at_least}");
+    }
 }

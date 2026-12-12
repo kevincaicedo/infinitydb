@@ -2492,6 +2492,7 @@ ordered_rows=(
   # coordinator's cell is written in that step (ADR-0241 D2.4). Planted, the page yields once
   # holding the read, and a Pending reads it on the gauge.
   "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_statement_holds_one_chunk_a_receiver_at_every_suspension B held at a Pending, past 655,360 B"
+  "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_scan_stub_changed_between_its_leg_and_its_fetch_is_its_record_now B held at a Pending, past 131,072 B"
   # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
   # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
@@ -2983,6 +2984,7 @@ ordered_rows=(
   "inf_canary_scan_pace_arrival_jumps crate-test inf-server lib an_arrival_at_a_token_parks_behind_the_parked oldest first"
   "inf_canary_scan_pace_fire_no_rearm crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first re-armed while a leg is parked"
   "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
+  "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"

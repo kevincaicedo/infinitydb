@@ -39,6 +39,10 @@ pub enum PlaneBuildError {
     /// The node's path cache was keyed under another secret (ADR-0239 D2.3).
     #[cfg(feature = "doc")]
     PathCacheKey(crate::PathCacheKeyMismatch),
+    /// The waits of the cell's own parked `.SCAN` legs were refused
+    /// (ADR-0241 D6): the census or the allocator.
+    #[cfg(feature = "query")]
+    ScanWaits(inf_foundation::bounded::CapError),
 }
 
 impl core::fmt::Display for PlaneBuildError {
@@ -59,6 +63,8 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::ReplyStreams(refused) => write!(f, "the reply streams: {refused}"),
             #[cfg(feature = "doc")]
             PlaneBuildError::PathCacheKey(refused) => write!(f, "the path cache: {refused}"),
+            #[cfg(feature = "query")]
+            PlaneBuildError::ScanWaits(refused) => write!(f, "the scan waits: {refused}"),
         }
     }
 }

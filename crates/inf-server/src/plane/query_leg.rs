@@ -18,7 +18,9 @@
 //! coordinator to compose the round's reply; a leg that errs answers the
 //! statement's error line, its outcome `Error`. A scan leg walks its cell's
 //! record table from its position under the work and items it was sent,
-//! each refused off its row (ADR-0237 A2.2), and answers one `ScanReply`.
+//! each refused off its row (ADR-0237 A2.2), and answers one `ScanReply`;
+//! it meets its cell's pace first (ADR-0241 D6): it walks at once, parks
+//! for its pace's fire, which answers it then, or answers `Busy`.
 
 use core::num::NonZeroU32;
 
@@ -44,6 +46,8 @@ use inf_store::{
     IndexBinding, IndexReadRefusal, Lent, NsId, OpError, ScanPos, ScanRestart, ScanView,
     ScanWithin, SlotRouter,
 };
+
+use super::scan_cell::{PeerArrival, Restarted};
 use inf_wire::{Domain, Refusal};
 
 use super::stream_producer::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
@@ -146,7 +150,28 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let Some(answer) = answer(shared, leg, &mut frame, Some((from, token))) else {
+    let answer = match leg {
+        // A scan leg meets its cell's pace (ADR-0241 D6), after the checks
+        // of its row, so a leg no coordinator sends never parks.
+        QueryLeg::Scan { program, at, work, items } => {
+            let ask = ScanAsk { at, work, items };
+            match scan_access(program, &ask) {
+                None => None,
+                Some(_) => {
+                    let now = shared.now.get();
+                    match shared.scan.arrive_peer(shared, (from, token), (program, ask), now) {
+                        PeerArrival::Walk => scan_answer(shared, program, ask, &mut frame),
+                        PeerArrival::Parked => return,
+                        PeerArrival::Busy => Some(scan_busy(&mut frame.bytes, ask.items)),
+                    }
+                }
+            }
+        }
+        leg @ (QueryLeg::Range { .. } | QueryLeg::Count { .. } | QueryLeg::Fetch { .. }) => {
+            answer(shared, leg, &mut frame, Some((from, token)))
+        }
+    };
+    let Some(answer) = answer else {
         staged.push((from, token, StagedReply::Refused));
         return;
     };
@@ -225,8 +250,9 @@ struct ScanFrameSink<'f> {
 }
 
 impl ScanSink for ScanFrameSink<'_> {
-    /// The reply's first byte in the frame.
-    type Closed = Result<usize, HeadOverGap>;
+    /// The reply's first byte in the frame, and whether the leg ended inside
+    /// a home group.
+    type Closed = Result<(usize, bool), HeadOverGap>;
 
     fn inline(
         &mut self,
@@ -257,7 +283,8 @@ impl ScanSink for ScanFrameSink<'_> {
             ScanLegEnd::Exhausted => ScanEnd::Exhausted,
             ScanLegEnd::Budget => ScanEnd::Budget,
         };
-        self.writer.finish(end, next.map(wire_position))
+        let in_group = next.is_some_and(|pos| pos.within().is_some());
+        self.writer.finish(end, next.map(wire_position)).map(|start| (start, in_group))
     }
 }
 
@@ -274,19 +301,29 @@ fn wire_position(pos: ScanPos<'_>) -> ScanPosition {
 
 /// A wire position judged against the live table (ADR-0141 A1.2): another
 /// instance, an in-group position at another epoch, or a stride past the
-/// live mask is `ScanRestart`.
+/// live mask is `ScanRestart`, read back to its cause for its counter.
 fn live_position<'v>(
     view: &ScanView<'v>,
     at: Option<ScanPosition>,
-) -> Result<Option<ScanPos<'v>>, ScanRestart> {
+) -> Result<Option<ScanPos<'v>>, Restarted> {
     match at {
         None => Ok(None),
         Some(ScanPosition::Boundary { instance, home }) => {
-            ScanPos::boundary(view, instance.get(), home).map(Some)
+            ScanPos::boundary(view, instance.get(), home)
+                .map(Some)
+                .map_err(|ScanRestart| Restarted::Instance)
         }
         Some(ScanPosition::InGroup { instance, home, epoch, stride, slot }) => {
             let within = ScanWithin { epoch, stride, slot };
-            ScanPos::in_group(view, instance.get(), home, within).map(Some)
+            ScanPos::in_group(view, instance.get(), home, within).map(Some).map_err(|ScanRestart| {
+                if instance != view.live_instance() {
+                    Restarted::Instance
+                } else if epoch != view.live_epoch() {
+                    Restarted::Epoch
+                } else {
+                    Restarted::Stride
+                }
+            })
         }
     }
 }
@@ -314,18 +351,7 @@ pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + C
     ask: ScanAsk,
     frame: &mut LegFrame,
 ) -> Option<Answer> {
-    // `work` is read before the program, as a count leg's bound is.
-    if !scan_ask_on_row(&ask) {
-        return None;
-    }
-    let access = AccessProgram::from_bytes(program).ok()?.decode();
-    match (&access.step, access.projection, ask.items) {
-        (AccessStep::Scan, Projection::Documents, Some(_))
-        | (AccessStep::Scan, Projection::Count, None) => {}
-        (AccessStep::Scan, Projection::Documents, None)
-        | (AccessStep::Scan, Projection::Count, Some(_))
-        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, _, _) => return None,
-    }
+    let access = scan_access(program, &ask)?;
     let residual = access.residual.as_ref().map(PredicateVm::new);
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
     let mut meter = EntryMeter::new();
@@ -339,10 +365,17 @@ pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + C
             Ok(counted.map(|leg| (leg.matched, leg.examined, leg.next.map(wire_position))))
         });
         let reply = match counted {
-            None => scan_whole(ScanEnd::Exhausted, ScanCounts::default()),
-            Some(Err(ScanRestart)) => scan_whole(ScanEnd::Restart, ScanCounts::default()),
+            None => {
+                shared.scan.note_leg(false);
+                scan_whole(ScanEnd::Exhausted, ScanCounts::default())
+            }
+            Some(Err(cause)) => {
+                shared.scan.note_restart(cause);
+                scan_whole(ScanEnd::Restart, ScanCounts::default())
+            }
             Some(Ok(Err(error))) => return Some(dropped(bytes, error_text(error))),
             Some(Ok(Ok((matched, examined, next)))) => {
+                shared.scan.note_leg(matches!(next, Some(ScanPosition::InGroup { .. })));
                 let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
                 ScanReply { end, next, body: ScanCounts { matched, examined } }
             }
@@ -357,9 +390,18 @@ pub(in crate::plane) fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + C
         Ok(run_scan_leg(view, from, &request, &mut meter, ScanFrameSink { writer, freeze }))
     });
     Some(match read {
-        None => scan_frame(bytes, scan_whole(ScanEnd::Exhausted, ScanItems::new())),
-        Some(Err(ScanRestart)) => scan_frame(bytes, scan_whole(ScanEnd::Restart, ScanItems::new())),
-        Some(Ok(Ok(Ok(start)))) => Answer::Frame(start),
+        None => {
+            shared.scan.note_leg(false);
+            scan_frame(bytes, scan_whole(ScanEnd::Exhausted, ScanItems::new()))
+        }
+        Some(Err(cause)) => {
+            shared.scan.note_restart(cause);
+            scan_frame(bytes, scan_whole(ScanEnd::Restart, ScanItems::new()))
+        }
+        Some(Ok(Ok(Ok((start, in_group))))) => {
+            shared.scan.note_leg(in_group);
+            Answer::Frame(start)
+        }
         Some(Ok(Ok(Err(HeadOverGap)))) => {
             debug_assert!(false, "a scan leg's head fits its gap");
             dropped(bytes, ERR_LEG_INTERNAL)
@@ -379,6 +421,68 @@ fn scan_frame(bytes: &mut Vec<u8>, reply: ScanReply<ScanItems<'_>>) -> Answer {
     bytes.clear();
     encode_scan_reply(&reply, bytes);
     Answer::Frame(0)
+}
+
+/// A scan leg's program, decoded, when the leg is on A2.2's rows: its
+/// bounds first (`work` is read before the program, as a count leg's bound
+/// is), then a `.SCAN` of the projection its `items` names. `None`: the
+/// peer's protocol refusal.
+fn scan_access(program: &[u8], ask: &ScanAsk) -> Option<Access> {
+    if !scan_ask_on_row(ask) {
+        return None;
+    }
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    match (&access.step, access.projection, ask.items) {
+        (AccessStep::Scan, Projection::Documents, Some(_))
+        | (AccessStep::Scan, Projection::Count, None) => Some(access),
+        (AccessStep::Scan, Projection::Documents, None)
+        | (AccessStep::Scan, Projection::Count, Some(_))
+        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, _, _) => None,
+    }
+}
+
+/// A scan leg refused at a full parked set: `Busy`, nothing walked, its body
+/// empty of the kind its leg reads (ADR-0237 A2.3).
+fn scan_busy(bytes: &mut Vec<u8>, items: Option<NonZeroU32>) -> Answer {
+    bytes.clear();
+    match items {
+        Some(_) => encode_scan_reply(&scan_whole(ScanEnd::Busy, ScanItems::new()), bytes),
+        None => encode_scan_reply(&scan_whole(ScanEnd::Busy, ScanCounts::default()), bytes),
+    }
+    Answer::Frame(0)
+}
+
+/// A parked scan leg walked at its pace's fire: its reply, as its `Reply`
+/// carries it, or `Refused` for a leg the peer refuses.
+pub(in crate::plane) enum Walked {
+    Reply(OwnedReply),
+    Refused,
+}
+
+/// A parked scan leg's walk at its pace's fire (DRR M4.5-S11-scan §1.4),
+/// written into a reply buffer of its own, one chunk at most: the frame's
+/// bytes, or the statement's error line with its outcome `Error`.
+pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    program: &[u8],
+    ask: ScanAsk,
+) -> Walked {
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    let Some(answer) = scan_answer(shared, program, ask, &mut frame) else {
+        return Walked::Refused;
+    };
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
+    match answer {
+        Answer::Error(text) => w.error(text),
+        Answer::Frame(at) => w.encoded(&frame.bytes[at..]),
+        // A scan leg opens no stream (ADR-0237 A2.3).
+        Answer::Stream(..) => {
+            debug_assert!(false, "a scan leg opens no stream");
+            w.error(ERR_LEG_INTERNAL);
+        }
+    }
+    Walked::Reply(reply.finish())
 }
 
 /// Whether this cell owns `key`, `cell_of(slot_of(key))`: a point is read

@@ -706,7 +706,7 @@ fn arm(failure: &QlFailure) -> usize {
         QlFailure::LegInternal => 9,
         QlFailure::Stuck => 10,
         QlFailure::Send(_) => 11,
-        QlFailure::NotServed(_) => 12,
+        QlFailure::ScanBusy => 12,
         QlFailure::Cursor(CursorRefusal::ScanRestart) => 13,
     }
 }
@@ -759,10 +759,7 @@ fn every_failure(
             QlFailure::Send(kept(b"-ERR cross-cell execution failed\r\n")),
             line("-ERR cross-cell execution failed\r\n"),
         ),
-        (
-            QlFailure::NotServed(NOT_SERVED_SCAN),
-            line("-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n"),
-        ),
+        (QlFailure::ScanBusy, line("-TRYAGAIN scan capacity in use\r\n")),
     ]
 }
 

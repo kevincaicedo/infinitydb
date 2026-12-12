@@ -107,6 +107,32 @@ pub enum ColdGauge {
 /// The number of [`ColdGauge`] slots.
 pub const COLD_GAUGES: usize = ColdGauge::GateFull as usize + 1;
 
+/// A cell's `.SCAN` counters (DRR M4.5-S11-scan §4), cell scope: as a
+/// coordinator, its pages and the cursors its decoder voided; as an owner,
+/// the legs it walked, their restarts by cause and its pace. MAINTAIN
+/// flushes them from the plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanGauges {
+    /// The bytes the cell's parked scan legs hold now (an attribution domain).
+    pub parked_bytes: u64,
+    /// `.SCAN` pages this cell coordinated: each use of the consent form.
+    pub consent_uses: u64,
+    /// Scan legs that parked before they walked, and those refused at a
+    /// full parked set.
+    pub paced_waits: u64,
+    pub parked_refusals: u64,
+    /// Scan legs walked, and those that ended inside a home group.
+    pub legs: u64,
+    pub legs_in_group: u64,
+    /// Restarts by cause: a token of another run or namespace id, at its
+    /// coordinator; a position of another table instance, an in-group
+    /// position under a moved epoch, a stride past the live mask, at its leg.
+    pub restarts_cursor: u64,
+    pub restarts_instance: u64,
+    pub restarts_epoch: u64,
+    pub restarts_stride: u64,
+}
+
 /// Default-initializable state surfaced through the command layer (M0-S19 + M1-S03):
 /// the frozen tripwire snapshot, the memory-attribution domains the store
 /// can't see, and the M1 cell-local registries (clients, config), the
@@ -164,6 +190,8 @@ pub struct NodeState {
     /// The most one of the cell's `INF.QL` statements has held, by
     /// capacity: the cell's high-water.
     pub query_gather_held_bytes_max: Cell<u64>,
+    /// The cell's `.SCAN` counters, flushed by MAINTAIN.
+    pub scan: Cell<ScanGauges>,
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,

@@ -62,7 +62,7 @@ pub const ACK_WAKES_PER_TURN: NonZeroU32 = NonZeroU32::MIN.saturating_add(1_024 
 
 /// Timer owner positions one server cell holds (ADR-0154 D1, D4): its roles'
 /// count, `TimerRole::COUNT` (one listener's accept retry, everysec, fill
-/// hold, group hold, the tier retirement's retry), so the cap is derived
+/// hold, group hold, the tier retirement's retry, the scan pace), so the cap is derived
 /// from the producers and a role added is a position added. Owner:
 /// `ServerTimers::build`, the cell's one constructor of its set and its
 /// owners, inside `ServerPlane::new`.
@@ -457,6 +457,15 @@ pub const QL_SCAN_BURST: NonZeroU32 = NonZeroU32::MIN;
 /// `TRYAGAIN scan capacity in use`, its cursor unchanged.
 #[cfg(feature = "query")]
 pub const QL_SCAN_PARKED_MAX: usize = 64;
+
+/// The waits of this cell's own parked `.SCAN` legs (DRR M4.5-S11-scan
+/// §1.4): a coordinator's leg that parks on its own cell waits on a keyed
+/// route its pace's fire completes with the leg's reply, at most one a
+/// parked leg. Owner: the cell's scan pace. Crossing: none; a leg parked
+/// takes one, so the parked set's cap is the gate's (`Full` derived never).
+#[cfg(feature = "query")]
+pub const QL_SCAN_HERE_WAITS: Cap =
+    Cap::entries::<{ QL_SCAN_PARKED_MAX as u32 }>("scan-here-waits", CapFill::Serving);
 
 /// The scan pace's token interval, one second over the rate: 2 ms.
 #[cfg(feature = "query")]
