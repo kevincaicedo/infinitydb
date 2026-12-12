@@ -430,14 +430,15 @@ fn pushed_by(json: &str, statement: &str) -> (Vec<u8>, u64) {
 /// cell, a record whose `[*]` walk passes the fuel cap answers the
 /// statement's error on a documents leg and a `COUNT(*)` leg: the leg is
 /// charged its group, its slot, the cap and the walk's meter charges, past
-/// `QL_SCAN_QUOTA`. A record whose lookup passes `QL_SCAN_QUOTA` keys before
-/// its array is served, its meter part past the quota. Each pushes the
+/// `QL_SCAN_QUOTA`. A record whose lookup passes a quota of units in keys,
+/// `QL_RESIDUAL_STEPS_PER_WORK` keys a unit, before its array is served,
+/// its meter part past the quota. Each pushes the
 /// cell's next token. Control: the array alone, a leg within its quota, no
 /// push. Planted (`scan_pace_overrun_undebited`), nothing is pushed; a scan
 /// leg's error arm that returns no units leaves both errors unpushed.
 #[test]
 fn a_scan_legs_units_past_its_quota_push_its_cells_token() {
-    use inf_query::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
+    use inf_query::limits::{QL_PREDICATE_FUEL, QL_RESIDUAL_STEPS_PER_WORK, QL_SCAN_QUOTA};
     let filter = "a[*] IN (1001, 1002, 1003, 1004)";
     let rows = format!("SELECT * FROM docs.SCAN WHERE {filter}");
     let count = format!("SELECT COUNT(*) FROM docs.SCAN WHERE {filter}");
@@ -452,7 +453,9 @@ fn a_scan_legs_units_past_its_quota_push_its_cells_token() {
         assert_eq!(reply, b"-ERR predicate fuel exhausted\r\n", "{statement}");
         assert!(pushed > 0, "a leg that erred past its quota pushes the next token: {statement}");
     }
-    let pads: String = (0..QL_SCAN_QUOTA.get()).map(|i| format!(r#""p{i}":0,"#)).collect();
+    // A key looked up is a meter step; the quota is in units, at the scale.
+    let keys = u64::from(QL_SCAN_QUOTA.get()) * QL_RESIDUAL_STEPS_PER_WORK.get();
+    let pads: String = (0..keys).map(|i| format!(r#""p{i}":0,"#)).collect();
     let (reply, pushed) = pushed_by(&format!(r#"{{{pads}"a":[1001]}}"#), &rows);
     let (_, body) = split(&reply);
     assert_eq!(keys_of(body), vec![b"doc:costly".to_vec()], "the record is served");
