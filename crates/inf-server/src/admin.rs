@@ -462,53 +462,7 @@ pub(crate) fn inf_ns(
             return w
                 .error(&format!("ERR namespace '{}' not found", String::from_utf8_lossy(name)));
         };
-        let policy = spec.policy.map_or("inherit", EvictionPolicy::name).to_string();
-        let maxmemory = spec.maxmemory.map_or("inherit".to_string(), |b| b.to_string());
-        let fsync = spec.fsync.map_or("-", |f| match f {
-            inf_store::FsyncClass::Everysec => "everysec",
-            inf_store::FsyncClass::Always => "always",
-        });
-        // Named namespaces are addressable since M2-S08: live per-cell
-        // counters (same documented cell-slice scope as `INFO`).
-        let (keys, expires) = match ks.ns_store(spec.id) {
-            Some(store) => (store.len(), store.stats().ttl_live),
-            None => (0, 0),
-        };
-        let mut pairs = vec![
-            ("name", String::from_utf8_lossy(&spec.name).into_owned()),
-            ("id", spec.id.0.to_string()),
-            ("mode", spec.mode.name().to_string()),
-            ("fsync", fsync.to_string()),
-            ("eviction", policy),
-            ("maxmemory", maxmemory),
-            ("keys", keys.to_string()),
-            ("expires", expires.to_string()),
-        ];
-        // The tier block, key-for-key (M4-S19 — the ADR-0062 D2 table
-        // read back; `INFO tiering` carries the live counters).
-        if let Some(tier) = &spec.tier {
-            pairs.push(("mem-budget", tier.mem_budget_bytes.to_string()));
-            pairs.push(("disk-budget", tier.disk_budget_bytes.to_string()));
-            pairs.push(("mutable-fraction", tier.mutable_permille.to_string()));
-            pairs.push(("maintain-slice", tier.maintain_slice_bytes.to_string()));
-            pairs.push(("cold-read-qd", tier.cold_read_qd.to_string()));
-            pairs.push(("compaction-dead-ratio", tier.compaction_dead_ratio_pct.to_string()));
-            pairs.push(("compaction-slice", tier.compaction_slice_bytes.to_string()));
-            pairs.push(("blob-threshold", tier.blob_threshold_bytes.to_string()));
-            pairs.push((
-                "tier-io-mode",
-                match tier.tier_io_mode {
-                    inf_log::fs::TierIoMode::Direct => "direct".to_string(),
-                    inf_log::fs::TierIoMode::Buffered => "buffered".to_string(),
-                },
-            ));
-            pairs.push(("tail-stall-timeout", tier.tail_stall_timeout_ms.to_string()));
-        }
-        // Last, and only where the `CREATE` set it: every other namespace's
-        // map is unchanged (ADR-0244 D6).
-        if let Some(limit) = spec.path_entries_max {
-            pairs.push(("path-entries-max", limit.get().to_string()));
-        }
+        let pairs = ns_info_pairs(spec, ks.ns_store(spec.id));
         w.map_header(pairs.len());
         for (k, v) in pairs {
             w.bulk(k.as_bytes());
@@ -521,6 +475,63 @@ pub(crate) fn inf_ns(
             String::from_utf8_lossy(sub)
         ));
     }
+}
+
+/// A named namespace's `INF.NS INFO` map, in reply order: its registry
+/// config, this cell's counters of `store`, the tier block where it is
+/// tiered, and its path entry limit last.
+fn ns_info_pairs(
+    spec: &NsSpec,
+    store: Option<&inf_store::CellStore>,
+) -> Vec<(&'static str, String)> {
+    let policy = spec.policy.map_or("inherit", EvictionPolicy::name).to_string();
+    let maxmemory = spec.maxmemory.map_or("inherit".to_string(), |b| b.to_string());
+    let fsync = spec.fsync.map_or("-", |f| match f {
+        inf_store::FsyncClass::Everysec => "everysec",
+        inf_store::FsyncClass::Always => "always",
+    });
+    // Named namespaces are addressable since M2-S08: live per-cell
+    // counters (same documented cell-slice scope as `INFO`).
+    let (keys, expires) = match store {
+        Some(store) => (store.len(), store.stats().ttl_live),
+        None => (0, 0),
+    };
+    let mut pairs = vec![
+        ("name", String::from_utf8_lossy(&spec.name).into_owned()),
+        ("id", spec.id.0.to_string()),
+        ("mode", spec.mode.name().to_string()),
+        ("fsync", fsync.to_string()),
+        ("eviction", policy),
+        ("maxmemory", maxmemory),
+        ("keys", keys.to_string()),
+        ("expires", expires.to_string()),
+    ];
+    // The tier block, key-for-key (M4-S19 — the ADR-0062 D2 table
+    // read back; `INFO tiering` carries the live counters).
+    if let Some(tier) = &spec.tier {
+        pairs.push(("mem-budget", tier.mem_budget_bytes.to_string()));
+        pairs.push(("disk-budget", tier.disk_budget_bytes.to_string()));
+        pairs.push(("mutable-fraction", tier.mutable_permille.to_string()));
+        pairs.push(("maintain-slice", tier.maintain_slice_bytes.to_string()));
+        pairs.push(("cold-read-qd", tier.cold_read_qd.to_string()));
+        pairs.push(("compaction-dead-ratio", tier.compaction_dead_ratio_pct.to_string()));
+        pairs.push(("compaction-slice", tier.compaction_slice_bytes.to_string()));
+        pairs.push(("blob-threshold", tier.blob_threshold_bytes.to_string()));
+        pairs.push((
+            "tier-io-mode",
+            match tier.tier_io_mode {
+                inf_log::fs::TierIoMode::Direct => "direct".to_string(),
+                inf_log::fs::TierIoMode::Buffered => "buffered".to_string(),
+            },
+        ));
+        pairs.push(("tail-stall-timeout", tier.tail_stall_timeout_ms.to_string()));
+    }
+    // Last, and only where the `CREATE` set it: every other namespace's
+    // map is unchanged (ADR-0244 D6).
+    if let Some(limit) = spec.path_entries_max {
+        pairs.push(("path-entries-max", limit.get().to_string()));
+    }
+    pairs
 }
 
 /// What one `INF.NS SET` call updates — decided by the target namespace's
