@@ -973,6 +973,19 @@ the pre-seal queries). `sync_due()`, `due()` (the due's target, the coverage
 tail and the next frame's owing, for a stop's diagnostic), `drained()`,
 `frames_unwritten()`.
 
+> **Accepted 2026-12-12, implementation open — ADR-0243:** ADR-0243 restates
+> ADR-0087 whole; D1 to D8 keep their numbers. New: `Hold` gains `Unattested`.
+> `frame_plan` answers `Wait(Hold::Unattested)` while the bytes queued above
+> the durable watermark, with the pending frame, pass the cell's bound
+> (`UNATTESTED_TAIL_BYTES`, or two staging buffers' extents where that is
+> greater). At half the bound the plane registers one standalone fdatasync
+> over the written prefix (reason `Attest`) when the FLUSH slot is free and
+> the discretionary class has room. `frame_plan` gains the pending frame's
+> padded length. `SyncReason` gains `Attest`, of the discretionary class and
+> under `push_pending`'s slot assert; `register_attest_fsync` is new. No
+> signature of `note_frame_queued`, `note_frame_written` or
+> `register_standalone_fsync` moves.
+
 **M4.5-S34 amendment (ADR-0086 D5):** `SyncReason::WriteThrough` (ticket
 registered with its frame by `note_frame_queued`, completed from
 `LogWritten`; `write_through_due()` = `sync_due` ∧ **the prefix rule** —
@@ -2470,6 +2483,13 @@ so promotion is free.
 | 1.22 | `DurableCell::note_issued`: a hold episode (`frame_held`, `fill_since`, `group_since`) ends only at the issue — the frame's `queue_frame` or the standalone's fdatasync; a reservation that waits keeps the episode | The standalone path left `group_since` open, so the next episode's first sight read as elapsed and sealed at once (the hold intermittently inert, `frame_waits_group` under-counted); the reservation-failure returns inflated `frame_waits_*` by one per return | two `assert!` **release** at each decision (`open group-hold episode without a held frame`, the fill twin); `DurableStats::{hold_open, fill_hold_open, group_hold_open}` under the DST's hold-episode oracle on every durable scenario (`m2-group-hold` 24/24 seeds red pre-fix, `m2-durable` 6/24 — the ARM seeds) | keep — **added 2026-09-13 (ADR-0092 D1 rule 6 amendment)** |
 | 1.28 | `sync_due()`: a due exists only while its target is above the coverage tail or the next frame owes a barrier; nothing clears it, and the registration whose coverage reaches it discharges it | A due set over an entry in flight that already covered every queued byte outlived that entry on a quiet cell, so a graceful stop's `quiescent()` never held | type (`Owed`; `sync_due()` is the comparison, and the next frame's owing exists only beside a staged record); pinned by `a_tick_over_a_covering_standalone_owes_nothing`, `a_tick_over_a_covering_linked_sync_owes_nothing` and `a_tick_over_a_covering_write_through_ticket_owes_nothing`; the clean-stop liveness oracle on the `m2-stop-tick` DST scenario | keep — added (ADR-0199) |
 
+> **Accepted 2026-12-12, implementation open — ADR-0243:** three rows join with
+> the hold: at every seal the bytes queued above the greater of the frame's
+> stamp and the life's resume point, the frame included, are within the
+> cell's bound; a held frame waits on a completion (a write, a barrier or the
+> attesting fdatasync); a frame's stamp is the durable watermark, never the
+> coverage tail (ADR-0243 D9).
+
 ---
 
 ## 2. `WatermarkGate` — LSN-keyed ack gate (`inf-runtime/src/gate.rs`)
@@ -2636,6 +2656,11 @@ on-disk state, so per §Panics they are typed errors, not assertions).
 **Verdict:** correctly hardened — the corruption-class invariants are
 fail-stop typed errors (the right tool; an `assert!` here would be *wrong*
 because on-disk state is an operating condition). No promotions.
+
+> **Accepted 2026-12-12, implementation open — ADR-0243:** over the root the open
+> rewrites every byte it read above the greater of the last `counted` end and
+> the greatest stamp of the replayed prefix, and none below that end
+> (ADR-0243 D6).
 
 ---
 
