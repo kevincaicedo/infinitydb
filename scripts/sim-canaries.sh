@@ -2525,6 +2525,14 @@ ordered_rows=(
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # ADR-0238 I3: an entry is its text. Planted, the walk matches on the hash alone.
+  "inf_canary_ql_cache_hash_is_identity crate-test inf-query lib a_shared_hash_is_two_entries answered another program"
+  # ADR-0238 D5.2: the cap is checked before the lookup. Planted, it is left to the compile
+  # after the lookup, and a resident statement over a lowered cap is served.
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_resident_statement_over_a_lowered_cap_is_refused was served"
+  # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
+  # fixed secret's derivation, and the chosen statements share one chain.
+  "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"

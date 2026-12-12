@@ -1,4 +1,4 @@
-//! The PartiQL subset compiler (M4.5-S09, ADR-0080): statement text →
+//! The PartiQL subset compiler (M4.5-S09, ADR-0238): statement text →
 //! one access program, or a documented rejection. Total by
 //! construction — there is no cost model, no plan search, and the
 //! output type has exactly one access-step field (ADR-0024 D2).
@@ -14,7 +14,7 @@ mod compile;
 mod lex;
 mod parse;
 
-pub use cache::{STATEMENT_CACHE_DEFAULT_ENTRIES, StatementCache};
+pub use cache::{QL_STATEMENT_CACHE_DOMAIN, STATEMENT_CACHE_DEFAULT_ENTRIES, StatementCache};
 
 use inf_store::{IndexSpec, NsId};
 
@@ -22,11 +22,11 @@ use crate::access::{Access, AccessProgram};
 use crate::predicate::PredicateVm;
 
 /// Statement-size ceiling: DynamoDB's PartiQL statement cap, deliberate
-/// register parity (ADR-0080 D6). Config-lowerable; raising it is a
+/// register parity (ADR-0238 D6). Config-lowerable; raising it is a
 /// successor ADR.
 pub const STATEMENT_BYTES_CEILING: usize = 8192;
 
-/// The compiler's catalog input (ADR-0080 D5): planning reads **catalog**
+/// The compiler's catalog input (ADR-0238 D5): planning reads **catalog**
 /// state only (ADR-0216 D13) — per-cell machine states never influence
 /// compilation. `inf-server` implements this over the real namespace
 /// catalog + `IndexRegistry` (S10/S11); tests implement it over
@@ -41,11 +41,11 @@ pub trait CatalogView {
     fn indexes(&self, ns: NsId) -> impl Iterator<Item = &IndexSpec>;
     /// Monotone DDL epoch: changes iff a statement could now compile
     /// differently (index create/drop/state/rebuild + namespace DDL).
-    /// The statement cache guards entries with it (ADR-0080 D5).
+    /// The statement cache guards entries with it (ADR-0238 D5.3).
     fn catalog_epoch(&self) -> u64;
 }
 
-/// One compiled statement — the cache value (ADR-0080 D5): the frozen
+/// One compiled statement — the cache value (ADR-0238 D5): the frozen
 /// serialized form, its decoded fields (executors read these), and the
 /// residual's VM with pools pre-decoded (the S08 cold path lives here,
 /// not per execution).
