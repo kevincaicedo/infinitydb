@@ -8,7 +8,7 @@
 //!
 //! Seven legs a session, one binary, in order: `control` (no scan), `live`
 //! (8 `COUNT(*)` drains over 10⁷ records, no residual), `fuel` (a record at
-//! the cap in fuel and meter), `price` (the step-price probe's worst shape,
+//! the cap in fuel and meter), `price` (the worst shape of ADR-0241 A2.2's probe,
 //! a record of a leg's quota less 2 units), `meter` (failed hops whose
 //! meter part passes a leg: printed on a `scan-storm-deviation:` line and
 //! gated by none, ADR-0245 D7.6), `expired` (every record's deadline the
@@ -78,9 +78,9 @@ const CAP: u64 = (QUOTA - 2) * SCALE;
 const METER_B: u64 = 1 << 22;
 /// `meter`'s object: 2¹⁶ keys, a failed hop passing each.
 const METER_KEYS: u64 = 1 << 16;
-/// `price`'s record: the step-price probe's worst shape, `a[*].b` over
+/// `price`'s record: the worst shape of ADR-0241 A2.2's probe, `a[*].b` over
 /// objects, of the most objects whose record charges at most `QUOTA` − 2
-/// units at `SCALE` (the step-price probe's `storm size walk-hop` line at
+/// units at `SCALE` (the probe's `storm size walk-hop` line at
 /// scale 4: 8,071 steps of a record's 8,184).
 const PRICE_OBJECTS: u64 = 2_017;
 /// A scan leg's reap cap (`IDX_READ_REAPS_MAX`).
