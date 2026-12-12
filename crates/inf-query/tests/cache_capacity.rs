@@ -1,6 +1,7 @@
 //! ADR-0146: resource boundaries and an allocator-owned census of cached statements.
 
 use inf_alloc::CountingAllocator;
+use inf_foundation::KeyHasher;
 use inf_query::limits::{STATEMENT_CACHE_ENTRIES_MAX, StatementCacheCapacity};
 use inf_query::partiql::{CatalogView, StatementCache};
 use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId};
@@ -50,7 +51,7 @@ fn capacity_boundary_refuses_before_any_allocation() {
     for requested in [0, 1024, usize::from(STATEMENT_CACHE_ENTRIES_MAX)] {
         let capacity = StatementCacheCapacity::try_from(requested).unwrap();
         let before = ALLOC.thread_allocations();
-        let cache = StatementCache::try_new(capacity).unwrap();
+        let cache = StatementCache::try_new(capacity, KeyHasher::default()).unwrap();
         assert_eq!(ALLOC.thread_allocations() - before, if requested == 0 { 0 } else { 2 });
         assert!(cache.is_empty());
     }
@@ -60,12 +61,12 @@ fn capacity_boundary_refuses_before_any_allocation() {
 fn either_metadata_reservation_can_refuse_without_replacing_the_cache() {
     let catalog = Catalog::new();
     let capacity = StatementCacheCapacity::try_from(4).unwrap();
-    let mut current = StatementCache::try_new(capacity).unwrap();
+    let mut current = StatementCache::try_new(capacity, KeyHasher::default()).unwrap();
     current.get_or_compile(b"SELECT * FROM ns WHERE v = 1", &catalog, 8192).unwrap();
     let before = (current.len(), current.bytes(), current.hits(), current.misses());
     for skip in 0..2 {
         let guard = ALLOC.refuse_after(skip).unwrap();
-        let replacement = StatementCache::try_new(capacity);
+        let replacement = StatementCache::try_new(capacity, KeyHasher::default());
         let triggered = guard.was_triggered();
         drop(guard);
         assert!(triggered, "reservation refusal was never reached");
@@ -77,7 +78,8 @@ fn either_metadata_reservation_can_refuse_without_replacing_the_cache() {
 #[test]
 fn resident_byte_gauge_counts_decoded_buffers_and_shared_program_once() {
     let catalog = Catalog::new();
-    let mut cache = StatementCache::try_new(StatementCacheCapacity::try_from(4).unwrap()).unwrap();
+    let capacity = StatementCacheCapacity::try_from(4).unwrap();
+    let mut cache = StatementCache::try_new(capacity, KeyHasher::default()).unwrap();
     let statements: &[&[u8]] = &[
         b"SELECT * FROM ns WHERE $key = 'alpha'",
         b"SELECT * FROM ns WHERE v BETWEEN 1 AND 9 AND label = 'open'",

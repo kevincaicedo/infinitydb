@@ -1452,8 +1452,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             // The ADR-0216 D7 flip: monotone, per cell,
                             // generation-exact.
                             store
-                                .idx_registry_mut()
-                                .set_catalog_state(id, inf_store::IndexState::Ready)
+                                .idx_set_catalog_state(id, inf_store::IndexState::Ready)
                                 .expect("Backfilling → Ready is an ADR-0075 D3 edge");
                         }
                     }
@@ -1765,11 +1764,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // scratch and its answers (L5: every allocation in a counted domain).
         #[cfg(feature = "doc")]
         node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
-        // The cell's `INF.QL` leg frame, reserved with the plane, and its
-        // `.SCAN` counters with its parked legs' bytes.
+        // The cell's `INF.QL` leg frame and statement cache, reserved with
+        // the plane, and its `.SCAN` counters with its parked legs' bytes.
         #[cfg(feature = "query")]
         node.query_leg_frame_bytes
-            .set(self.shared.query_leg_frame.borrow().retained_bytes() as u64);
+            .set(self.shared.query.leg_frame.borrow().retained_bytes() as u64);
+        // Canary: MAINTAIN leaves the statement cache's gauge unset.
+        #[cfg(feature = "query")]
+        if !cfg!(inf_canary_ql_cache_gauge_unset) {
+            node.query_statement_cache_bytes.set(self.shared.query.statement_cache_bytes() as u64);
+        }
         #[cfg(feature = "query")]
         node.scan.set(self.shared.scan.gauges());
         #[cfg(feature = "doc")]

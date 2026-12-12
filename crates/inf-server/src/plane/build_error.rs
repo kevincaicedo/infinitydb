@@ -43,6 +43,10 @@ pub enum PlaneBuildError {
     /// (ADR-0241 D6): the census or the allocator.
     #[cfg(feature = "query")]
     ScanWaits(inf_foundation::bounded::CapError),
+    /// The cell's `INF.QL` statement cache could not reserve its slab and
+    /// buckets (ADR-0146 D2; ADR-0238 D5.4).
+    #[cfg(feature = "query")]
+    StatementCache(std::collections::TryReserveError),
 }
 
 impl core::fmt::Display for PlaneBuildError {
@@ -65,6 +69,8 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::PathCacheKey(refused) => write!(f, "the path cache: {refused}"),
             #[cfg(feature = "query")]
             PlaneBuildError::ScanWaits(refused) => write!(f, "the scan waits: {refused}"),
+            #[cfg(feature = "query")]
+            PlaneBuildError::StatementCache(refused) => write!(f, "the statement cache: {refused}"),
         }
     }
 }

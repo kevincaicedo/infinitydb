@@ -245,6 +245,12 @@ pub struct Keyspace {
     /// (ADR-0139 D1). Consulted at DDL/MAINTAIN rate only — the mutation
     /// path reads a cached flag (S04).
     indexes: IndexRegistry,
+    /// The namespace half of [`catalog_epoch`](Self::catalog_epoch)
+    /// (ADR-0238 D5.3): moved by 1 at every namespace create and drop, and
+    /// by the whole epoch it replaces plus 1 at a seed. It lives here,
+    /// outside the `NsRegistry` a seed replaces, and wraps: a `u64` moved
+    /// once a DDL event repeats only after 2^64 of them.
+    ns_epoch: u64,
     /// The cell's log as the plane read it for this MAINTAIN tick: the last
     /// staged durable seq and the watermark (ADR-0227 D21 rule 5). 0 and 0
     /// on a cell that has staged nothing, so its words wait for nothing.
@@ -447,7 +453,8 @@ impl Keyspace {
             tier_shadow_reconcile: true,
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
-            indexes: IndexRegistry::default(),
+            indexes: IndexRegistry::empty(),
+            ns_epoch: 0,
             #[cfg(feature = "doc")]
             idx_log: IdxLog::default(),
             backfill: Vec::new(),
@@ -1303,6 +1310,8 @@ impl Keyspace {
                 } => NsError::TierVaLimitExceeded { requested_bytes, admitted_bytes, limit_bytes },
             });
         }
+        // A name now resolves to this id: compiles that read it are stale.
+        self.ns_epoch = self.ns_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -1400,8 +1409,20 @@ impl Keyspace {
         // A namespace drop takes its index declarations and trees
         // with it (M4.5-S03) — their ids stay retired.
         self.indexes.remove_ns(id);
+        // The name resolves to nothing now, whether or not an index went.
+        self.ns_epoch = self.ns_epoch.wrapping_add(1);
         self.refresh_pressure();
         Ok(spec)
+    }
+
+    /// The catalog's epoch, the one a compile's validity reads (ADR-0238
+    /// D5.3): the index registry's epoch plus, wrapping, the namespace
+    /// epoch. Each half moves by at least 1 at every event that changes a
+    /// fact compilation reads (an index created, dropped, flipped or
+    /// rebuilt; a namespace created or dropped; a seed) and never down, so
+    /// the sum moves at every one and repeats only after 2^64 events.
+    pub fn catalog_epoch(&self) -> u64 {
+        self.indexes.epoch().wrapping_add(self.ns_epoch)
     }
 
     /// True when the boot catalog tombstoned `ns` (ADR-0100 D6): residue
@@ -1580,10 +1601,14 @@ impl Keyspace {
         cat: &NsCatalog,
         census: &Rc<CapCensus>,
     ) -> Result<(), NsError> {
+        // The registry's epoch restarts at 0 below, so the namespace half
+        // takes the whole epoch it replaces plus 1: the sum passes every
+        // value it held, and no compile from before the seed is served.
+        self.ns_epoch = self.catalog_epoch().wrapping_add(1);
         self.named = NsRegistry::default();
         self.stores.drop_all_named(&mut self.holds);
         self.tiered_stores.clear();
-        self.indexes = IndexRegistry::default();
+        self.indexes = IndexRegistry::empty();
         self.dropped_ns = cat.dropped.iter().map(|&id| NsId(id)).collect();
         self.seed_normalized_thresholds = 0;
         // Boot restarts every build (ADR-0216 D15): jobs re-derive from
@@ -2779,6 +2804,31 @@ mod tests {
         fresh.seed_catalog(&cat, &census).expect("seed");
         assert_eq!(fresh.export_catalog(17).entries, cat.entries);
         assert!(fresh.ns_store_mut(NsId(16)).is_some());
+    }
+
+    /// ADR-0238 D5.3: the catalog epoch moves at a namespace's create and
+    /// drop with no index on it, and a seed lifts it past every value it
+    /// held though the registry's half restarts at 0. Oracle: the epoch
+    /// read before each event, never equal after it.
+    #[test]
+    fn catalog_epoch_moves_at_namespace_ddl_and_past_a_seed() {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let start = ks.catalog_epoch();
+        ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
+        let created = ks.catalog_epoch();
+        assert_ne!(created, start, "a create moves the epoch");
+        ks.ns_drop_uncataloged(b"ledger").expect("drop");
+        let dropped = ks.catalog_epoch();
+        assert_ne!(dropped, created, "a drop with no index moves the epoch");
+        ks.ns_create(durable_spec(17, b"ledger"), &census).expect("recreate");
+        let held = ks.catalog_epoch();
+        assert!(held > dropped, "the epoch only moves up");
+        assert_eq!(ks.ns_create(durable_spec(17, b"ledger"), &census), Err(NsError::Exists));
+        assert_eq!(ks.catalog_epoch(), held, "a refused create moves nothing");
+        let cat = ks.export_catalog(18).with_index(IndexCatalog::default());
+        ks.seed_catalog(&cat, &census).expect("seed");
+        assert!(ks.catalog_epoch() > held, "a seed passes every value the epoch held");
     }
 
     /// ADR-0189 D4: the node's keyspace answers the uncataloged family

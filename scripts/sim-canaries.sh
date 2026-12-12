@@ -2525,6 +2525,28 @@ ordered_rows=(
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # L5: every cell domain `used_memory` sums from the node's state is a cell-sum row of the
+  # attribution domains. Planted, the statement cache's row is dropped from that list.
+  "inf_canary_ql_cache_domain_unlisted crate-test inf-server lib every_node_memory_domain_is_a_cell_sum_attribution_domain query_statement_cache_bytes: no cell-sum domain row"
+  # ADR-0238 D5.3: a compile's validity reads the keyspace's catalog epoch, namespace DDL
+  # folded in. Planted, the view's epoch is the index registry's alone, and a statement over a
+  # namespace with no index, dropped and created again, is served its stale compile.
+  "inf_canary_ql_cache_epoch_index_only crate-test inf-server lib a_namespace_recreated_without_an_index_recompiles no index: a stale compile served"
+  # ADR-0238 D5.1: a cell's statement cache keys under the node's secret. Planted, the cell
+  # builds it with the fixed test secret, and its key is not the node's derivation.
+  "inf_canary_ql_cache_fixed_hasher crate-test inf-server lib the_statement_cache_hashes_with_the_node_secret is not the node secret"
+  # ADR-0238 D5.5: MAINTAIN sets the cell's statement-cache gauge from its bytes. Planted, it
+  # leaves the gauge at 0.
+  "inf_canary_ql_cache_gauge_unset crate-test inf-server lib the_statement_cache_gauge_reads_its_bytes the gauge is not the cache"
+  # ADR-0238 I3: an entry is its text. Planted, the walk matches on the hash alone.
+  "inf_canary_ql_cache_hash_is_identity crate-test inf-query lib a_shared_hash_is_two_entries answered another program"
+  # ADR-0238 D5.2: the cap is checked before the lookup. Planted, it is left to the compile
+  # after the lookup, and a resident statement over a lowered cap is served.
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_resident_statement_over_a_lowered_cap_is_refused was served"
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was looked up"
+  # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
+  # fixed secret's derivation, and the chosen statements share one chain.
+  "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
@@ -2613,6 +2635,10 @@ ordered_rows=(
   # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
   # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
   "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
+  # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
+  # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
+  # compiles under no lowered cap.
+  "inf_canary_ql_statement_cap_unceiled crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was admitted"
   # A record a leg cannot pay is left whole for the next leg (ADR-0245 D7.3, D7.4): a leg at
   # its start is handed the cap; an unpaid record is not consumed, not counted, and is charged
   # its hand-off and its meter. Each plant breaks one of them.

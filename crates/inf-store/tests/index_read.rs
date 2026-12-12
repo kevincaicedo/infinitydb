@@ -84,8 +84,8 @@ fn declared(docs: &[(&[u8], i64)]) -> Keyspace {
         state: IndexState::Declared,
     })
     .expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks
 }
 

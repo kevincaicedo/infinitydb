@@ -586,8 +586,8 @@ fn three_cells() -> Rig {
         let (key_type, state) = (IndexKeyType::I64, IndexState::Declared);
         let spec = IndexSpec { id: BY_V, generation: 1, ns: DOCS, name, program, key_type, state };
         ks.idx_create(spec).expect("declare");
-        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
-        ks.idx_registry_mut().set_catalog_state(BY_V, IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
+        ks.idx_set_catalog_state(BY_V, IndexState::Ready).expect("edge");
         ks.idx_set_converged(DOCS, BY_V);
         let binding = IndexBinding { id: BY_V, generation: 1 };
         for (key, v) in &docs {
@@ -1342,4 +1342,98 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     let mut out = false;
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
     assert!(!out, "the connection's stream entry is free");
+}
+
+/// A memory namespace `name` under the id `id`.
+fn memory_ns(id: u32, name: &[u8]) -> NsSpec {
+    NsSpec {
+        id: NsId(id),
+        name: name.to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: None,
+    }
+}
+
+/// ADR-0238 D5.3: a statement the cell's cache holds, compiled before
+/// its namespace, which holds no index, was dropped and created again under
+/// a new id, compiles again and reads the new `NsId`. The control runs
+/// first over a namespace holding an index, whose drop moves the index
+/// registry's epoch, and passes on both builds. Oracle: a fresh compile of
+/// the same text after the DDL, by program bytes. Red when the view's epoch
+/// is the registry's alone: the stale `NsId` is served.
+#[test]
+fn a_namespace_recreated_without_an_index_recompiles() {
+    let rig = Rig::with_namespaces(1, &[memory_ns(40, b"plain"), memory_ns(42, b"indexed")]);
+    let shared = &rig.cells[0].plane.shared;
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let program = inf_doc::path::compile(b"$.v").expect("path").as_bytes().to_vec();
+    let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
+    let spec =
+        IndexSpec { id: IndexId(7), generation: 1, ns: NsId(42), name, program, key_type, state };
+    shared.store.borrow_mut().idx_create(spec).expect("declare");
+    let legs: [(&[u8], u32, u32, &str); 2] = [
+        (b"indexed", 42, 43, "the control, an index dropped with it"),
+        (b"plain", 40, 41, "no index"),
+    ];
+    for (name, old, new, leg) in legs {
+        let text = [&b"SELECT * FROM "[..], name, &b" WHERE $key = 'k'"[..]].concat();
+        let cached = shared.query.compile(&text, &shared.store.borrow()).expect("compiles");
+        assert_eq!(cached.access.ns, NsId(old), "{leg}: the first compile's namespace");
+        {
+            let mut ks = shared.store.borrow_mut();
+            ks.ns_drop_uncataloged(name).expect("drop");
+            ks.ns_create(memory_ns(new, name), &census).expect("recreate");
+        }
+        let served = shared.query.compile(&text, &shared.store.borrow()).expect("compiles");
+        let fresh = compile(&text, &Catalog(&shared.store.borrow())).expect("compiles");
+        let (served, fresh) = (served.program.as_bytes(), fresh.program.as_bytes());
+        assert_eq!(served, fresh, "{leg}: a stale compile served");
+    }
+}
+
+/// The cell's statement-cache gauge once MAINTAIN flushed it.
+fn statement_gauge(rig: &mut Rig) -> u64 {
+    rig.clock.advance(Nanos::from_secs(2));
+    rig.rounds(4);
+    rig.cells[0].plane.shared.node.query_statement_cache_bytes.get()
+}
+
+/// ADR-0238 D5.5: after MAINTAIN the cell's `query_statement_cache_bytes`
+/// is its cache's `bytes()` to the byte, after 0, 1 and 1,025 distinct
+/// statements (the first through `INF.QL` on the wire's path, the last past
+/// the default capacity, so one is evicted), and `used_memory` holds it as a
+/// term. The control is the node before any statement: the reserve alone.
+/// Oracle: `StatementCache::bytes()` read beside the gauge. Red when
+/// MAINTAIN leaves the gauge unset.
+#[test]
+fn the_statement_cache_gauge_reads_its_bytes() {
+    let mut rig = three_cells();
+    let mut before = 0;
+    for statements in [0u32, 1, 1_025] {
+        if statements == 1 {
+            let page = ql_under(&mut rig, 32, b"SELECT * FROM docs WHERE v >= 0");
+            assert!(page.starts_with(b"*2\r\n"), "the statement's page");
+        }
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        for v in 2..statements.max(1) + 1 {
+            let text = format!("SELECT * FROM docs WHERE v >= {v}").into_bytes();
+            shared.query.compile(&text, &shared.store.borrow()).expect("compiles");
+        }
+        let gauge = statement_gauge(&mut rig);
+        let bill = shared.query.statement_cache_bytes() as u64;
+        assert_eq!(gauge, bill, "after {statements} statements the gauge is not the cache's bill");
+        assert!(gauge > before, "after {statements} statements the bill did not grow");
+        before = gauge;
+        let ks = shared.store.borrow();
+        let report = ks.report();
+        let used = crate::exec::memory_gauges_of(&report, &shared.node, &ks).used_bytes;
+        shared.node.query_statement_cache_bytes.set(0);
+        let without = crate::exec::memory_gauges_of(&report, &shared.node, &ks).used_bytes;
+        shared.node.query_statement_cache_bytes.set(gauge);
+        assert_eq!(used - without, gauge, "used_memory does not hold the cache's bytes");
+    }
 }

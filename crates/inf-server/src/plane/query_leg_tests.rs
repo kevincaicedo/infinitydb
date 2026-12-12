@@ -38,8 +38,8 @@ fn rig_with(docs: &[(&[u8], i64)]) -> Rig {
     let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
     let spec = IndexSpec { id: ID, generation: 1, ns: NsId(0), name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NsId(0), ID);
     let binding = IndexBinding { id: ID, generation: 1 };
     for (key, v) in docs {
@@ -224,8 +224,8 @@ fn wide_rig() -> (Rig, Vec<u8>) {
     let (key_type, state) = (IndexKeyType::Utf8, IndexState::Declared);
     let spec = IndexSpec { id: WIDE, generation: 1, ns: NsId(0), name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(WIDE, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(WIDE, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(WIDE, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(WIDE, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NsId(0), WIDE);
     let binding = IndexBinding { id: WIDE, generation: 1 };
     for (pk, key) in &docs {
@@ -284,7 +284,7 @@ fn the_leg_frame_retains_its_reserve_leg_after_leg() {
     let short = leg_of(&rig, &program, 1);
     assert_eq!(short, leg_of(&control, &program, 1), "the short leg's reply is a fresh frame's");
     assert_eq!(frame_gauge(&mut rig), reserve as u64, "the gauge after the legs");
-    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    let frame = rig.cells[1].plane.shared.query.leg_frame.borrow();
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "never grown");
 }
 
@@ -307,7 +307,7 @@ fn a_freeze_that_fails_partway_clears_the_frame_before_the_error_line() {
     fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
     assert_eq!(fired, 1, "the second match's freeze failed");
     assert_eq!(reply, b"-ERR document could not be read\r\n", "the error line alone");
-    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    let frame = rig.cells[1].plane.shared.query.leg_frame.borrow();
     assert!(frame.bytes.is_empty(), "the frame is cleared");
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "and kept");
 }
@@ -796,8 +796,8 @@ fn limited_ns(rig: &Rig, id: u32, limit: u64, key: &[u8]) {
     let (name, key_type, state) = (b"by-price".to_vec(), IndexKeyType::F64, IndexState::Declared);
     let spec = IndexSpec { id: index, generation: 1, ns: NsId(id), name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(index, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(index, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(index, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(index, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NsId(id), index);
     let binding = IndexBinding { id: index, generation: 1 };
     let entry_ref = ks.with_index(NsId(id), binding, Nanos(0), |view| view.entry_ref_of(key));

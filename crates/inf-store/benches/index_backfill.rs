@@ -303,7 +303,7 @@ fn shape_walk(indexes: u32, bytes: usize, docs: u64) -> Walk {
         assert_eq!(ks.idx_phase(ns, IndexId(id)), Some(AttachState::Converged), "index {id}");
         // The catalog flips `Ready`, as the plane's does once every cell
         // reports, so the next tick retires the job (ADR-0216 D7).
-        let catalog = ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready);
+        let catalog = ks.idx_set_catalog_state(IndexId(id), IndexState::Ready);
         catalog.expect("Backfilling → Ready is an ADR-0075 D3 edge");
     }
     let (bytes_a, bytes_b) = (fields_doc(bytes, 0), fields_doc(bytes, 1_000));

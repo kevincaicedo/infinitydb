@@ -68,8 +68,8 @@ fn fixture(docs: &[(&[u8], i64, Option<Nanos>)]) -> Keyspace {
     let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
     let spec = IndexSpec { id: ID, generation: 1, ns: NS, name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NS, ID);
     // Aliases of one value share one entry: it is put once.
     let mut put = Vec::new();
@@ -742,8 +742,8 @@ fn residual_fixture(docs: &[Doc], strings: &[Vec<u8>]) -> Keyspace {
     let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
     let spec = IndexSpec { id: ID, generation: 1, ns: NS, name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NS, ID);
     for (key, v, _) in docs {
         let entry_ref = PkRef::from_key_hash(KeyHasher::default().hash(key));

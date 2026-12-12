@@ -583,6 +583,9 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
     // The cell's `INF.QL` leg frame, reserved with the plane; in `used_memory`.
     push(text, &format!("{}:{}", tw::QUERY_LEG_FRAME_BYTES, node.query_leg_frame_bytes.get()));
+    // The cell's `INF.QL` statement cache, reserved with the plane; in `used_memory`.
+    let statements = node.query_statement_cache_bytes.get();
+    push(text, &format!("{}:{statements}", tw::QUERY_STATEMENT_CACHE_BYTES));
     // The leg replies the cell's statements hold now, and the most one held.
     let held = node.query_gather_held_bytes.get();
     push(text, &format!("{}:{held}", tw::QUERY_GATHER_HELD_BYTES));

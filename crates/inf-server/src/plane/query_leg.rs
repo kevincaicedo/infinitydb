@@ -149,7 +149,7 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     scratch: &mut ReplyStream,
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let answer = match leg {
         // A scan leg meets its cell's pace (ADR-0241 D6), after the checks
         // of its row, so a leg no coordinator sends never parks.
@@ -207,7 +207,7 @@ pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     leg: QueryLeg<'_>,
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
 ) -> Option<T> {
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let answer = answer(shared, leg, &mut frame, None)?;
     match answer {
         Answer::Error(line) => Some(read(Err(line))),
@@ -250,7 +250,7 @@ pub(super) fn run_scan_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
 ) -> (Option<T>, u64) {
     let Some(leg) = scan_checked(program, &ask) else { return (None, 0) };
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let (answer, units) = scan_answer(shared, leg, paced, &mut frame);
     let read = match answer {
         Answer::Error(line) => Some(read(Err(line))),
@@ -523,7 +523,7 @@ pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + C
     let Some(leg) = scan_checked(program, &ask) else {
         return (Walked::Refused, 0);
     };
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let (answer, units) = scan_answer(shared, leg, paced, &mut frame);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
@@ -589,7 +589,7 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     at: Option<LegPosition<'_>>,
 ) -> Option<Result<HereRead, &'static str>> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let mut bytes = shared.take_reply_buf();
     let freeze = &mut frame.freeze;
     let mut allowance = Allowance::OneLeg;

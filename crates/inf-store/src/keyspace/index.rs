@@ -357,8 +357,31 @@ impl Keyspace {
         }
     }
 
-    pub fn idx_registry_mut(&mut self) -> &mut IndexRegistry {
+    /// The registry, lent mutably inside this crate alone: a caller holding
+    /// two keyspaces' `&mut IndexRegistry` could swap them and restart the
+    /// catalog epoch unseen (ADR-0238 D5.3), so a caller outside it moves an
+    /// index through the keyspace's own transitions below.
+    pub(crate) fn idx_registry_mut(&mut self) -> &mut IndexRegistry {
         &mut self.indexes
+    }
+
+    /// One catalog-state transition of `id` on this cell, ADR-0075 D3's
+    /// edges: the MAINTAIN edge's `Ready` flip, and the walks tests make.
+    ///
+    /// # Errors
+    /// `Unknown` / the explicit `InvalidTransition`.
+    pub fn idx_set_catalog_state(&mut self, id: IndexId, to: IndexState) -> Result<(), IndexError> {
+        self.indexes.set_catalog_state(id, to)
+    }
+
+    /// Tests alone: one cell-machine transition of `id`, as this cell's
+    /// backfill makes it.
+    ///
+    /// # Errors
+    /// `Unknown` / the explicit `InvalidTransition`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn idx_set_cell_state(&mut self, id: IndexId, to: IndexState) -> Result<(), IndexError> {
+        self.indexes.set_cell_state(id, to)
     }
 
     /// Whether `ns` carries any live index declaration — the recompute
