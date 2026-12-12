@@ -43,6 +43,14 @@ use core::num::{NonZeroU32, NonZeroU64};
 use crate::limits::{COUNT_ENTRY_MEMBERS_MAX, PAGE_HEAD_BYTES_MAX, REPLY_CHUNK_BYTES_MAX};
 use crate::msg::FabricToken;
 
+// A `.SCAN` leg's position and answer (ADR-0237 A2).
+mod scan;
+
+pub use scan::{
+    ScanBody, ScanCounts, ScanEnd, ScanItem, ScanItems, ScanPosition, ScanReply, ScanReplyWriter,
+    decode_scan_count_reply, decode_scan_reply, encode_scan_reply, scan_reply_len,
+};
+
 /// Wire version emitted and accepted by this codec.
 pub const CODEC_VERSION: u8 = 0;
 
@@ -103,6 +111,8 @@ const QUERY_LEG_RANGE: u8 = 1;
 const QUERY_LEG_COUNT: u8 = 2;
 /// A fetch leg (ADR-0237 D8.1): one directed read of one record.
 const QUERY_LEG_FETCH: u8 = 3;
+/// A scan leg (ADR-0237 A2.1): one walk of a cell's record table.
+const QUERY_LEG_SCAN: u8 = 4;
 
 const RESUME_NONE: u8 = 0;
 const RESUME_AFTER: u8 = 1;
@@ -577,6 +587,17 @@ pub enum QueryLeg<'a> {
     /// `at` is `None`, a stub's document at `at` otherwise. It seeks
     /// nothing; whether `program` and `at` pair is the peer's to check.
     Fetch { program: &'a [u8], at: Option<LegPosition<'a>> },
+    /// One walk of the record table of `program`'s namespace on the cell it
+    /// is sent to (ADR-0237 A2.1), from `at` (`None`: the table's first home
+    /// group), under `work`, and for a documents leg at most `items`
+    /// matches (`None`: a `COUNT(*)` leg). Whether they suit the program
+    /// and the live table is the peer's.
+    Scan {
+        program: &'a [u8],
+        at: Option<ScanPosition>,
+        work: NonZeroU32,
+        items: Option<NonZeroU32>,
+    },
 }
 
 /// Where a leg starts: a position `(key, pk)`, the whole of one (ADR-0141
@@ -842,6 +863,17 @@ pub enum CodecError {
     /// A fetch's page with a second item, or a frontier or an item at
     /// another position than the record the fetch named.
     FetchOffRecord,
+    /// A scan leg that may do no work (ADR-0237 A2.1).
+    ScanWorkZero,
+    /// A scan position whose `instance` is 0, which no table stamps.
+    ScanInstanceZero,
+    /// A scan reply that walked its table to its end and names a position.
+    ExhaustedWithPosition,
+    /// A scan reply's item with a key: a scan's item is at `(b"", pk)`.
+    ScanItemKeyed,
+    /// A scan reply with more items than its leg asked or its work paid
+    /// for, or a count that examined more than its work.
+    ScanOffBudget,
 }
 
 impl fmt::Display for CodecError {
@@ -889,6 +921,11 @@ impl fmt::Display for CodecError {
             }
             CodecError::FetchOpenEnd => write!(f, "fetch leg page has an open end"),
             CodecError::FetchOffRecord => write!(f, "fetch leg page holds another record"),
+            CodecError::ScanWorkZero => write!(f, "scan leg may do no work"),
+            CodecError::ScanInstanceZero => write!(f, "scan position names table instance 0"),
+            CodecError::ExhaustedWithPosition => write!(f, "exhausted scan leg names a position"),
+            CodecError::ScanItemKeyed => write!(f, "scan leg item has a key"),
+            CodecError::ScanOffBudget => write!(f, "scan leg reply is off its budget"),
         }
     }
 }
@@ -991,6 +1028,10 @@ fn query_leg_len(leg: &QueryLeg<'_>) -> usize {
         QueryLeg::Fetch { program, at } => {
             let at = at.map_or(0, |at| at.encoded_len());
             1usize.saturating_add(bytes_len(program)).saturating_add(at)
+        }
+        // `at`'s measure holds its tag byte.
+        QueryLeg::Scan { program, at, .. } => {
+            (4usize + 4).saturating_add(bytes_len(program)).saturating_add(scan::scan_at_len(*at))
         }
     }
 }
@@ -1169,6 +1210,13 @@ fn encode_query_leg(token: FabricToken, leg: &QueryLeg<'_>, out: &mut Vec<u8>) {
             out.push(QUERY_LEG_FETCH);
             encode_bytes(program, out);
             encode_optional_position(at, out);
+        }
+        QueryLeg::Scan { program, at, work, items } => {
+            out.push(QUERY_LEG_SCAN);
+            encode_bytes(program, out);
+            scan::encode_scan_at(at, out);
+            out.extend_from_slice(&work.get().to_le_bytes());
+            out.extend_from_slice(&items.map_or(0, NonZeroU32::get).to_le_bytes());
         }
     }
 }
@@ -1371,8 +1419,28 @@ impl<'b> PageReplyWriter<'b> {
             Ok(()),
             "a leg's page has its shape"
         );
+        let items = self.items;
+        self.place_head(page_head_len(frontier, items), |out| {
+            out.push(end_tag(end));
+            match frontier {
+                None => out.push(FRONTIER_NONE),
+                Some(at) => {
+                    out.push(FRONTIER_SOME);
+                    encode_position(at, out);
+                }
+            }
+            varint::encode_u64(items as u64, out);
+        })
+    }
+
+    /// Writes a head of `head_len` bytes by `write` right-aligned in the
+    /// gap, a page's or a scan reply's, and returns the reply's first byte.
+    fn place_head(
+        self,
+        head_len: usize,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<usize, HeadOverGap> {
         let tail = self.out.len();
-        let head_len = page_head_len(frontier, self.items);
         let start = self.gap_end.checked_sub(head_len);
         let Some(start) = start.filter(|&start| start >= self.base) else {
             return Err(HeadOverGap);
@@ -1380,15 +1448,7 @@ impl<'b> PageReplyWriter<'b> {
         // The plant: the head at the gap's first byte, so the gap's spare
         // bytes stand between it and the items.
         let start = if cfg!(inf_canary_page_head_left_aligned) { self.base } else { start };
-        self.out.push(end_tag(end));
-        match frontier {
-            None => self.out.push(FRONTIER_NONE),
-            Some(at) => {
-                self.out.push(FRONTIER_SOME);
-                encode_position(at, self.out);
-            }
-        }
-        varint::encode_u64(self.items as u64, self.out);
+        write(self.out);
         debug_assert_eq!(self.out.len().checked_sub(tail), Some(head_len), "the head's length");
         self.out.copy_within(tail.., start);
         self.out.truncate(tail);
@@ -2088,6 +2148,11 @@ impl<'a> Reader<'a> {
                 let program = self.bytes()?;
                 let at = self.optional_position()?;
                 Ok(QueryLeg::Fetch { program, at })
+            }
+            QUERY_LEG_SCAN => {
+                let program = self.bytes()?;
+                let (at, work, items) = self.scan_leg_tail()?;
+                Ok(QueryLeg::Scan { program, at, work, items })
             }
             other => Err(CodecError::InvalidTag(other)),
         }
@@ -2848,9 +2913,9 @@ mod tests {
         let fixed = HEADER_LEN + 8 + 1 + 2 + 1 + 4 + 4;
         assert_eq!((out[1], out.len()), (OP_QUERY_OP, fixed), "token, tag, program, seek, two u32");
         let mut bad = out.clone();
-        // Tags 1 to 3 are the range, count and fetch legs; 4 is no leg's.
-        bad[HEADER_LEN + 8] = 4;
-        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(4)));
+        // Tags 1 to 4 are the range, count, fetch and scan legs; 5 is no leg's.
+        bad[HEADER_LEN + 8] = 5;
+        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(5)));
         let mut bad = out.clone();
         bad[HEADER_LEN + 8 + 1 + 2] = 4;
         assert_eq!(decode(&bad), Err(CodecError::InvalidTag(4)));

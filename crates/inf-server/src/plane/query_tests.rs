@@ -435,7 +435,9 @@ fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
     let ask = |limit| Ask { program: b"p", chunk: QL_PAGE_ITEMS, limit: NonZeroU32::new(limit) };
     let limit_of = |leg: QueryLeg<'_>| match leg {
         QueryLeg::Range { limit, .. } => limit,
-        QueryLeg::Count { .. } | QueryLeg::Fetch { .. } => panic!("a page's leg is a range leg"),
+        QueryLeg::Count { .. } | QueryLeg::Fetch { .. } | QueryLeg::Scan { .. } => {
+            panic!("a page's leg is a range leg")
+        }
     };
     let three = ask(3);
     assert_eq!(three.leg(None, 2).map(limit_of).ok(), Some(NonZeroU32::new(1)));

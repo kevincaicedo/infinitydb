@@ -194,6 +194,8 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             count_answer(shared, program, resume, bound, frame)
         }
         QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame, from?),
+        // No peer walks a scan leg yet: a protocol refusal.
+        QueryLeg::Scan { .. } => None,
     }
 }
 

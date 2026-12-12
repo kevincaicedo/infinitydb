@@ -52,6 +52,15 @@ pub const COUNT_ENTRY_MEMBERS_MAX: u32 = 8;
 /// cannot saturate. Crossing: none; a caller's head bound is under it.
 pub const PAGE_HEAD_BYTES_MAX: usize = REPLY_CHUNK_BYTES_MAX;
 
+/// Bytes of a `.SCAN` leg's reply before its items (ADR-0237 A2.3): its end
+/// (1), an in-group `next` (1 + 8 + 8 + 8 + 4 + 1) and its item count's
+/// varint (at most 5 for a `u32`). Owner: the scan reply's writer, whose
+/// gap it is, and its reader. Crossing: none; a term, held under the leg
+/// header's bound where the leg writer sizes its frame.
+pub const SCAN_REPLY_HEAD_BYTES_MAX: usize = 1 + (1 + 8 + 8 + 8 + 4 + 1) + 5;
+const _: () = assert!(SCAN_REPLY_HEAD_BYTES_MAX == 36, "A2.3's head");
+const _: () = assert!(SCAN_REPLY_HEAD_BYTES_MAX <= PAGE_HEAD_BYTES_MAX, "a gap the writer admits");
+
 /// Bytes a `StreamResult` frame's payload adds before its chunk's bytes
 /// (ADR-0212 D3, D4): the progress token (8), the stream (16), the sequence
 /// (8), the result (1), `last` (1) and the length (4). Owner: the codec,

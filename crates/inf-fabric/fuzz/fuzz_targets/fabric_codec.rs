@@ -9,6 +9,9 @@
 //! skips the arm), the rest the reply (ADR-0237 D7). And as a fetch leg's
 //! reply, its leading two varint-prefixed fields the record it is read at,
 //! the rest the reply (ADR-0237 D8.5): a page at its record or a typed error.
+//! And as a scan leg's reply (ADR-0237 A2.3), its first four bytes the
+//! `work` it is read under (0 skips the arm), the next four its `items` (0:
+//! a `COUNT(*)` leg's door), the rest the reply.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -50,5 +53,26 @@ fuzz_target!(|data: &[u8]| {
         let mut reencoded = Vec::with_capacity(rest.len());
         inf_fabric::encode_page_reply(&page, &mut reencoded);
         assert_eq!(reencoded.as_slice(), rest, "a fetch reply re-encodes byte-exact");
+    }
+    if let [a, b, c, d, e, f, g, h, rest @ ..] = data
+        && let Some(work) = core::num::NonZeroU32::new(u32::from_le_bytes([*a, *b, *c, *d]))
+    {
+        let mut reencoded = Vec::with_capacity(rest.len());
+        let measured = match core::num::NonZeroU32::new(u32::from_le_bytes([*e, *f, *g, *h])) {
+            Some(items) => inf_fabric::decode_scan_reply(rest, work, items).ok().map(|reply| {
+                assert!(reply.body.len() <= items.get() as usize, "at most its items");
+                inf_fabric::encode_scan_reply(&reply, &mut reencoded);
+                inf_fabric::scan_reply_len(&reply)
+            }),
+            None => inf_fabric::decode_scan_count_reply(rest, work).ok().map(|reply| {
+                assert!(reply.body.matched <= reply.body.examined, "matched within examined");
+                inf_fabric::encode_scan_reply(&reply, &mut reencoded);
+                inf_fabric::scan_reply_len(&reply)
+            }),
+        };
+        if let Some(measured) = measured {
+            assert_eq!(reencoded.as_slice(), rest, "a scan reply re-encodes byte-exact");
+            assert_eq!(measured, rest.len(), "its measure is its length");
+        }
     }
 });
