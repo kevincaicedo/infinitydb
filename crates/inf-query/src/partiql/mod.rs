@@ -91,14 +91,32 @@ pub fn compile_with_max_bytes<C: CatalogView>(
     catalog: &C,
     max_bytes: usize,
 ) -> Result<CompiledStatement, QlError> {
-    if text.len() > max_bytes.min(STATEMENT_BYTES_CEILING) {
-        return Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
-    }
+    statement_size_gate(text, max_bytes)?;
     if let Err(e) = core::str::from_utf8(text) {
         return Err(QlError { offset: e.valid_up_to(), kind: QlErrorKind::InvalidUtf8 });
     }
     let statement = parse::parse(text)?;
     compile::compile_statement(statement, catalog)
+}
+
+/// The size gate a statement meets first, in the compiler and in the
+/// statement cache alike (ADR-0238 D5.2): a text longer than `max_bytes`, or
+/// than the ceiling whatever `max_bytes` says, is `StatementTooLong`. Config
+/// lowers the cap, never raises it.
+///
+/// # Errors
+/// `StatementTooLong` at offset 0.
+pub(crate) fn statement_size_gate(text: &[u8], max_bytes: usize) -> Result<(), QlError> {
+    // Canary: the ceiling dropped, the caller's cap alone.
+    let cap = if cfg!(inf_canary_ql_statement_cap_unceiled) {
+        max_bytes
+    } else {
+        max_bytes.min(STATEMENT_BYTES_CEILING)
+    };
+    if text.len() > cap {
+        return Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
+    }
+    Ok(())
 }
 
 /// A documented statement rejection: byte offset + typed kind. The

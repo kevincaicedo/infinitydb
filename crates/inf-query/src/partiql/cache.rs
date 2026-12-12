@@ -34,10 +34,7 @@ use inf_foundation::{KeyHashId, KeyHasher};
 pub use crate::limits::STATEMENT_CACHE_DEFAULT_ENTRIES;
 use crate::limits::{STATEMENT_CACHE_ENTRIES_MAX, StatementCacheCapacity};
 
-use super::{
-    CatalogView, CompiledStatement, QlError, QlErrorKind, STATEMENT_BYTES_CEILING,
-    compile_with_max_bytes,
-};
+use super::{CatalogView, CompiledStatement, QlError, compile_with_max_bytes, statement_size_gate};
 
 /// The domain the cache derives its own key under from the node's secret
 /// (ADR-0238 D5.1): its own, so the path cache's key and the placing key
@@ -137,13 +134,12 @@ impl StatementCache {
         catalog: &C,
         max_bytes: usize,
     ) -> Result<Rc<CompiledStatement>, QlError> {
-        // The cap first: a resident statement over a lowered cap is
-        // refused as a cold one is, and no text past the ceiling is hashed.
-        // Canary: the cap left to the compile, after the lookup.
-        if !cfg!(inf_canary_ql_cache_hit_before_cap)
-            && text.len() > max_bytes.min(STATEMENT_BYTES_CEILING)
-        {
-            return Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
+        // The cap first, the compiler's own gate: a resident statement over a
+        // lowered cap is refused as a cold one is, and no text past the
+        // ceiling is hashed. Canary: the cap left to the compile, after the
+        // lookup.
+        if !cfg!(inf_canary_ql_cache_hit_before_cap) {
+            statement_size_gate(text, max_bytes)?;
         }
         let epoch = catalog.catalog_epoch();
         if self.capacity == 0 {
@@ -864,7 +860,8 @@ mod tests {
 
     /// ADR-0238 D5.2: a 100-byte statement cached under the ceiling and
     /// looked up under a cap of 50 is refused `StatementTooLong`, as the
-    /// capacity-0 path refuses the same call. Oracle: that path's answer.
+    /// capacity-0 path refuses the same call, and before the lookup: no hit
+    /// and no miss counted. Oracle: that path's answer and the counters.
     /// Red when the cap is checked after the lookup, and the resident
     /// statement is served.
     #[test]
@@ -877,9 +874,31 @@ mod tests {
         let uncached = cache_with_capacity(0).get_or_compile(&text, &catalog, 50).map(|_| ());
         let expected = Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
         assert_eq!(uncached, expected, "the capacity-0 path refuses it");
+        let misses = cache.misses();
         let cached = cache.get_or_compile(&text, &catalog, 50).map(|_| ());
         assert_eq!(cached, expected, "a resident statement over the cap was served");
         assert_eq!(cache.hits(), 0, "the refusal took no hit");
+        assert_eq!(cache.misses(), misses, "the refusal was looked up");
+    }
+
+    /// ADR-0238 D5.2's ceiling, under no lowered cap (`max_bytes` at its
+    /// maximum): a text of 8,192 B is looked up and compiles, one miss; one
+    /// of 8,193 B is refused `StatementTooLong` before the lookup, no miss
+    /// counted. Oracle: the answers and the counters. Red when the ceiling
+    /// is dropped (the text compiles) or the cap is left to the compile
+    /// after the lookup (a miss).
+    #[test]
+    fn a_text_past_the_ceiling_is_refused_before_the_lookup() {
+        let catalog = TestCatalog::new();
+        let mut cache = cache_with_capacity(8);
+        let ceiling = padded(1, STATEMENT_BYTES_CEILING);
+        cache.get_or_compile(&ceiling, &catalog, usize::MAX).expect("the ceiling is admitted");
+        assert_eq!(cache.misses(), 1, "the ceiling's text was looked up and compiled");
+        let past = padded(2, STATEMENT_BYTES_CEILING + 1);
+        let refused = cache.get_or_compile(&past, &catalog, usize::MAX).map(|_| ());
+        let expected = Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
+        assert_eq!(refused, expected, "a text past the ceiling was admitted");
+        assert_eq!(cache.misses(), 1, "a text past the ceiling was looked up");
     }
 
     /// ADR-0238 I3: two texts under one 64-bit hash are two entries,

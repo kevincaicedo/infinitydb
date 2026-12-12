@@ -2543,6 +2543,7 @@ ordered_rows=(
   # ADR-0238 D5.2: the cap is checked before the lookup. Planted, it is left to the compile
   # after the lookup, and a resident statement over a lowered cap is served.
   "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_resident_statement_over_a_lowered_cap_is_refused was served"
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was looked up"
   # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
   # fixed secret's derivation, and the chosen statements share one chain.
   "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
@@ -2634,6 +2635,10 @@ ordered_rows=(
   # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
   # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
   "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
+  # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
+  # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
+  # compiles under no lowered cap.
+  "inf_canary_ql_statement_cap_unceiled crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was admitted"
   # A record a leg cannot pay is left whole for the next leg (ADR-0245 D7.3, D7.4): a leg at
   # its start is handed the cap; an unpaid record is not consumed, not counted, and is charged
   # its hand-off and its meter. Each plant breaks one of them.
