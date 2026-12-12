@@ -1900,23 +1900,6 @@ ordered_rows=(
   # An expired record an index read meets is reaped after the read (ADR-0215 D5's gate);
   # planted, none is listed, so the record stays until the wheel reaches it.
   "inf_canary_idx_read_reaps_none crate-test inf-query test:leg an_expired_record_a_leg_meets_is_reaped_after_the_read the expired record met was reaped"
-  # A read lists at most IDX_READ_REAPS_MAX expired records to reap after it, a scan leg's and
-  # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
-  "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
-  "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
-  # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): each plant honours a position
-  # its table did not issue, or walks homes in forward order across a doubling.
-  "inf_canary_scan_forward_cursor crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a key emitted twice"
-  "inf_canary_scan_in_group_restarts_at_head crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
-  "inf_canary_scan_epoch_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
-  "inf_canary_scan_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
-  "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
-  # A scan leg's work is charged by the walk, a group loaded and an occupied slot examined
-  # (ADR-0141 D5). Planted, the visitor charges home slots alone, and a chain of other homes'
-  # slots is walked unbudgeted.
-  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
-  # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
-  "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
   # A readiness delta declares the pair it names, or acts past the generation it names (D20).
   "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
   "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
@@ -2572,6 +2555,10 @@ ordered_rows=(
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
+  # A read lists at most IDX_READ_REAPS_MAX expired records to reap after it, a scan leg's and
+  # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
+  "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
+  "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
   # A reap weighs every entry its hook offers a tree, found or not (ADR-0223 A1 rule 1).
   # Planted, only an entry the tree held weighs, and a tick reaps past its budget.
   "inf_canary_reap_entry_found_only crate-test inf-store test:index_maint_meter a_reap_weighs_the_entries_it_offers 45 expired such reaped in one tick"
@@ -2976,6 +2963,22 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
+  # is honoured across a replacement of its table.
+  "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, an in-group position is honoured under a moved epoch (ADR-0141 A1.2).
+  "inf_canary_scan_epoch_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, homes are walked in forward order, which a doubling between legs breaks.
+  "inf_canary_scan_forward_cursor crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a key emitted twice"
+  # Planted, an in-group position under a moved epoch restarts its chain at its head.
+  "inf_canary_scan_in_group_restarts_at_head crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, no position's instance is compared, so a replaced table pages on.
+  "inf_canary_scan_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
+  "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
+  # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home
+  # slots alone, and a chain of other homes' slots is walked unbudgeted.
+  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
   "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
