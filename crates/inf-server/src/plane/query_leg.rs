@@ -25,7 +25,6 @@
 use core::num::NonZeroU32;
 
 use inf_doc::FreezeScratch;
-use inf_doc::path::EntryMeter;
 use inf_fabric::{
     CountEnd, CountReply, HeadOverGap, InlineRefused, LegEnd, LegPosition, LegRefusal, PageReply,
     PageReplyWriter, QueryLeg, QueryResume, QuerySeek, ScanCounts, ScanEnd, ScanItems,
@@ -34,9 +33,9 @@ use inf_fabric::{
 };
 use inf_query::access::{Access, AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
-    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, ScanLegEnd, ScanRequest,
-    ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg, run_point,
-    run_scan_count_leg, run_scan_leg, run_stub_fetch,
+    CountLegEnd, CountRequest, LegError, LegMeter, LegRequest, LegResume, LegSink, ScanLegEnd,
+    ScanRequest, ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg,
+    run_point, run_scan_count_leg, run_scan_leg, run_stub_fetch,
 };
 use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA};
 use inf_query::page::{PageEnd, Seek};
@@ -387,22 +386,6 @@ fn scan_checked(program: &[u8], ask: &ScanAsk) -> Option<ScanLeg> {
     Some(ScanLeg { access, at: ask.at, work, items: ask.items })
 }
 
-/// The entries a leg over `ns` may pass on this cell, its one meter's start:
-/// the namespace's path entry limit, read from the cell's store of it, else
-/// the ceiling where the cell holds none, so the leg reads no document here
-/// (ADR-0244 D1).
-fn leg_entries_max<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    ns: NsId,
-) -> u64 {
-    let ceiling = inf_doc::limits::PATH_WALK_ENTRIES_MAX;
-    // The planted canary starts every leg at the ceiling.
-    if cfg!(inf_canary_ns_limit_ql_ignored) {
-        return ceiling;
-    }
-    shared.store.borrow().ns_store(ns).map_or(ceiling, |store| store.doc_max_path_entries())
-}
-
 /// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
 /// cell's table of the program's namespace, behind its pace's token.
 fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -413,8 +396,7 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Answer {
     let ScanLeg { access, at, work, items } = leg;
     let residual = access.residual.as_ref().map(PredicateVm::new);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::with_limit(leg_entries_max(shared, access.ns));
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
@@ -692,8 +674,7 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<Fetched> {
     let allowance = allowance.bytes();
     let residual = access.residual.as_ref().map(PredicateVm::new);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::with_limit(leg_entries_max(shared, access.ns));
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     bytes.clear();
     let now = shared.now.get();
     let (record, read) = match (&access.step, access.projection, at) {
@@ -772,7 +753,7 @@ fn point_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     (ns, key): (NsId, &[u8]),
     residual: Option<&PredicateVm>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     (bytes, freeze, allowance): (&mut Vec<u8>, &mut FreezeScratch, usize),
 ) -> Option<Result<Result<usize, HeadOverGap>, LegError>> {
     if !owns(shared, key) {
@@ -834,8 +815,7 @@ fn point_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         return None;
     }
     let residual = residual.map(PredicateVm::new);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::with_limit(leg_entries_max(shared, ns));
+    let mut meter = LegMeter::start(&shared.store.borrow(), ns);
     let now = shared.now.get();
     let counted = shared
         .store
@@ -883,8 +863,7 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         items,
         limit_remaining: limit,
     };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::with_limit(leg_entries_max(shared, access.ns));
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
@@ -955,8 +934,7 @@ fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         resume: resume.map(|at| (at.key, at.pk)),
         bound,
     };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::with_limit(leg_entries_max(shared, access.ns));
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     let bytes = &mut frame.bytes;
     bytes.clear();
     let now = shared.now.get();

@@ -32,14 +32,50 @@ use core::num::NonZeroU32;
 use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, EvalError};
 use inf_store::{
-    IndexMember, IndexView, OpError, PointRead, PointView, Resolved, ScanBudget, ScanPos,
-    ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, ScanWork, SoftMark,
+    IndexMember, IndexView, Keyspace, NsId, OpError, PointRead, PointView, Resolved, ScanBudget,
+    ScanPos, ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, ScanWork, SoftMark,
 };
 
 use crate::access::RangeEdge;
 use crate::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA, QL_SCAN_SOFT};
 use crate::page::{PageEnd, PageError, PagePosition, RangePager, ScanEnd, Seek};
 use crate::predicate::{PredicateEvalError, PredicateVm};
+
+/// A leg's entry meter on its cell, the one meter every runner here takes:
+/// started once a leg at its namespace's path entry limit as the cell's store
+/// holds it (ADR-0244 D1; ADR-0217 D6). [`LegMeter::start`] is its one
+/// constructor, so no leg meters at another limit: a meter started any other
+/// way is a bare [`EntryMeter`], which no runner takes.
+///
+/// ```compile_fail,E0308
+/// fn leg(view: &mut inf_store::IndexView<'_>, request: &inf_query::leg::CountRequest<'_>) {
+///     let mut meter = inf_doc::path::EntryMeter::new();
+///     let _ = inf_query::leg::run_count_leg(view, request, &mut meter);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct LegMeter(EntryMeter);
+
+impl LegMeter {
+    /// The meter of one leg over `ns` on `keyspace`'s cell.
+    #[must_use]
+    pub fn start(keyspace: &Keyspace, ns: NsId) -> LegMeter {
+        // The planted canary starts every leg at the ceiling.
+        let entries_max = if cfg!(inf_canary_ns_limit_ql_ignored) {
+            inf_doc::limits::PATH_WALK_ENTRIES_MAX
+        } else {
+            keyspace.doc_max_path_entries(ns)
+        };
+        #[allow(clippy::disallowed_methods, reason = "meter: one a leg on its cell (ADR-0217 D6)")]
+        let meter = EntryMeter::with_limit(entries_max);
+        LegMeter(meter)
+    }
+
+    /// The meter the leg's reads charge.
+    fn entries(&mut self) -> &mut EntryMeter {
+        &mut self.0
+    }
+}
 
 /// Where a leg starts: a position `(key, pk)`, the whole of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,9 +206,10 @@ enum Record {
 pub fn run_leg<S: LegSink>(
     view: &mut IndexView<'_>,
     request: &LegRequest<'_>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     sink: S,
 ) -> Result<S::Closed, LegError> {
+    let meter = meter.entries();
     let resume = request.resume.map(|r| {
         let position = PagePosition { key: r.key.to_vec(), entry_ref: view.entry_ref_of(r.pk) };
         (position, r.seek)
@@ -292,8 +329,9 @@ impl CountLeg {
 pub fn run_count_leg(
     view: &mut IndexView<'_>,
     request: &CountRequest<'_>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
 ) -> Result<CountLeg, LegError> {
+    let meter = meter.entries();
     let resume = request
         .resume
         .map(|(key, pk)| PagePosition { key: key.to_vec(), entry_ref: view.entry_ref_of(pk) });
@@ -388,7 +426,7 @@ pub enum PointFate<'p, 'a> {
 ///
 /// # Errors
 /// The residual's [`LegError::Predicate`].
-pub fn judge_point<'p, 'a>(
+fn judge_point<'p, 'a>(
     read: &'p PointRead<'a>,
     residual: Option<&PredicateVm>,
     meter: &mut EntryMeter,
@@ -422,11 +460,11 @@ pub fn run_point<S: LegSink>(
     read: &PointRead<'_>,
     key: &[u8],
     residual: Option<&PredicateVm>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     mut sink: S,
 ) -> Result<S::Closed, LegError> {
     let at = Some((&b""[..], key));
-    let view = match judge_point(read, residual, meter)? {
+    let view = match judge_point(read, residual, meter.entries())? {
         PointFate::Absent => return Ok(sink.close(PageEnd::Exhausted, None)),
         PointFate::Rejected => return Ok(sink.close(PageEnd::Exhausted, at)),
         PointFate::Matched(view) => view,
@@ -450,9 +488,9 @@ pub fn run_point<S: LegSink>(
 pub fn count_point(
     read: &PointRead<'_>,
     residual: Option<&PredicateVm>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
 ) -> Result<(u32, u32), LegError> {
-    Ok(match judge_point(read, residual, meter)? {
+    Ok(match judge_point(read, residual, meter.entries())? {
         PointFate::Absent => (0, 0),
         PointFate::Rejected => (0, 1),
         PointFate::Matched(_) => (1, 1),
@@ -484,9 +522,10 @@ pub struct StubRequest<'r> {
 pub fn run_stub_fetch<S: LegSink>(
     view: &mut IndexView<'_>,
     request: &StubRequest<'_>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     mut sink: S,
 ) -> Result<Option<S::Closed>, LegError> {
+    let meter = meter.entries();
     let (key, pk) = (request.key, request.pk);
     let in_range = request.lo.admits_from_below(key) && request.hi.admits_from_above(key);
     if !crate::access::edge_len_ok(key.len(), view.key_type()) || !in_range {
@@ -751,11 +790,11 @@ pub fn run_scan_leg<'a, S: ScanSink>(
     view: &mut ScanView<'a>,
     from: Option<ScanPos<'a>>,
     request: &ScanRequest<'_>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     sink: S,
 ) -> Result<S::Closed, LegError> {
     let budget = ScanBudget { work: request.work, soft: QL_SCAN_SOFT };
-    let mut leg = ScanLeg { sink, request, meter, held: 0, error: None };
+    let mut leg = ScanLeg { sink, request, meter: meter.entries(), held: 0, error: None };
     let stop = view.walk(from, budget, &mut leg);
     if let Some(error) = leg.error {
         return Err(error);
@@ -838,9 +877,10 @@ pub fn run_scan_count_leg<'a>(
     from: Option<ScanPos<'a>>,
     residual: Option<&PredicateVm>,
     work: ScanWork,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
 ) -> Result<ScanCount<'a>, LegError> {
     let budget = ScanBudget { work, soft: QL_SCAN_SOFT };
+    let meter = meter.entries();
     let mut leg = ScanCountLeg { residual, meter, matched: 0, examined: 0, error: None };
     let stop = view.walk(from, budget, &mut leg);
     if let Some(error) = leg.error {
