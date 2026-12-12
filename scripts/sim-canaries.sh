@@ -2986,6 +2986,9 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
+  # A parked leg waits on its cell's clock alone (DRR M4.5-S11-scan I7). Planted, a leg takes a
+  # gate unit as it arrives: with every task's unit held, the third finds none and never starts.
+  "inf_canary_scan_pace_unit_before_park m45-scan-pace pace.unit"
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
   # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home

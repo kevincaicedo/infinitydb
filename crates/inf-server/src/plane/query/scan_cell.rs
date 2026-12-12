@@ -43,6 +43,10 @@ pub(in crate::plane) struct ScanCell {
     /// most once a parked leg).
     here_next: Cell<u64>,
     gauges: Cell<ScanGauges>,
+    /// The plant's: a gate unit each parked peer leg took, and the legs
+    /// that found none.
+    #[cfg(inf_canary_scan_pace_unit_before_park)]
+    planted: RefCell<(Vec<inf_runtime::GateUnits>, Vec<Vec<u8>>)>,
 }
 
 /// A parked leg: where its reply goes, its program's bytes (a pool buffer
@@ -108,6 +112,8 @@ impl ScanCell {
             here: KeyedGate::build(QL_SCAN_HERE_WAITS, census)?,
             here_next: Cell::new(0),
             gauges: Cell::new(ScanGauges::default()),
+            #[cfg(inf_canary_scan_pace_unit_before_park)]
+            planted: RefCell::default(),
         })
     }
 
@@ -123,12 +129,24 @@ impl ScanCell {
         (program, ask): (&[u8], ScanAsk),
         now: Nanos,
     ) -> PeerArrival {
+        // The plant: a leg takes a gate unit of its cell before it parks,
+        // and one that finds none never starts.
+        #[cfg(inf_canary_scan_pace_unit_before_park)]
+        let Some(unit) = shared.gate.borrow().units(1) else {
+            self.planted.borrow_mut().1.push(program.to_vec());
+            return PeerArrival::Parked;
+        };
         let origin = Origin::Peer(from, token);
-        match self.arrive(shared, (origin, program, ask), now) {
+        let arrived = match self.arrive(shared, (origin, program, ask), now) {
             Arrived::Walk => PeerArrival::Walk,
             Arrived::Parked { .. } => PeerArrival::Parked,
             Arrived::Busy => PeerArrival::Busy,
+        };
+        #[cfg(inf_canary_scan_pace_unit_before_park)]
+        if matches!(arrived, PeerArrival::Parked) {
+            self.planted.borrow_mut().0.push(unit);
         }
+        arrived
     }
 
     /// This cell's own leg arrives at `now`. Its wait is registered in the
@@ -216,6 +234,11 @@ impl ScanCell {
     ) -> Option<Nanos> {
         let fired = self.pace.borrow_mut().fire(now);
         if let Some(leg) = fired.walk {
+            // The plant: a peer leg's unit goes back as it walks.
+            #[cfg(inf_canary_scan_pace_unit_before_park)]
+            if matches!(leg.origin, Origin::Peer(..)) {
+                let _unit = self.planted.borrow_mut().0.pop();
+            }
             let walked = walk_parked(shared, &leg.program, leg.ask);
             self.answer(shared, leg.origin, walked);
             shared.recycle_cmd_buf(leg.program);
@@ -294,6 +317,10 @@ impl ScanCell {
         let counters = pace.counters();
         let own = self.gauges.get();
         let parked_bytes = pace.parked_bytes() as u64;
+        // The plant's legs that never started are parked bytes too.
+        #[cfg(inf_canary_scan_pace_unit_before_park)]
+        let parked_bytes = parked_bytes
+            + self.planted.borrow().1.iter().map(|leg| leg.capacity() as u64).sum::<u64>();
         ScanGauges {
             parked_bytes,
             paced_waits: counters.paced_waits,

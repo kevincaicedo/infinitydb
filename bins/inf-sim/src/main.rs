@@ -468,6 +468,29 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0241 D6, I7: parked `.SCAN` legs walk at their tokens while every unit of their
+    // cell's tasks is held and the fabric to their origins is stalled; the drain's contents.
+    if scenario_name == "m45-scan-pace" {
+        let exit =
+            driver::run_single(seed, determinism, inf_sim::run_scan_pace_scenario, |report| {
+                let reached = &report.reached;
+                println!(
+                    "inf-sim: scenario m45-scan-pace seed {seed:#x}: {} documents, {} statements, \
+                 {} legs parked under held units, {} walked in a window of {} ms, {} pages, \
+                 {} steps, hash {:#018x}",
+                    reached.docs,
+                    reached.statements,
+                    reached.parked_held,
+                    reached.walked_window,
+                    reached.window_ms,
+                    reached.pages,
+                    report.scheduler_steps,
+                    report.trace_hash
+                );
+                Ok(())
+            });
+        std::process::exit(exit.code());
+    }
     // ADR-0229 A2: the retained account's port over the armed effect log, K39's row, the
     // flush, expiry and write phases, the drain check and FB15/FB16's liveness counters.
     if scenario_name == "m45-reply-retained" {
