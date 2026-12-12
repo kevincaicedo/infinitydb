@@ -1577,7 +1577,25 @@ pub(crate) struct TraceObserver(
     Rc<RefCell<Vec<u8>>>,
     crate::state::Recorder,
     Rc<RefCell<crate::census::CensusVerdict>>,
+    Rc<RefCell<Option<Vec<Applied>>>>,
 );
+
+/// One command a cell applied, as an armed feed holds it until its scenario
+/// takes it: each argument cut at [`APPLIED_ARG_BYTES_MAX`], so a large
+/// document costs the feed what a small one does. The feed writes nothing to
+/// the trace or the state hash, so arming it moves no other reading.
+#[derive(Clone, Debug)]
+pub(crate) struct Applied {
+    pub(crate) cell: CellId,
+    pub(crate) scope: ExecScope,
+    pub(crate) argv: Vec<Vec<u8>>,
+    pub(crate) reply: Vec<u8>,
+    pub(crate) now: Nanos,
+}
+
+/// Bytes of each argument an [`Applied`] keeps: a scenario's document names
+/// its version in its first fields.
+pub(crate) const APPLIED_ARG_BYTES_MAX: usize = 64;
 
 /// A run's observer once every node has been dropped: the state hash (the
 /// determinism artifact) and the verdict of every life, which each node
@@ -1607,6 +1625,28 @@ impl TraceObserver {
         Sealed { state_hash: self.1.value(), census: self.2.take() }
     }
 
+    /// Arms the apply feed: from now on every command a cell applies is held
+    /// for [`take_applied`](Self::take_applied), in the order the cells
+    /// applied them.
+    pub(crate) fn arm_feed(&self) {
+        self.3.borrow_mut().get_or_insert_with(Vec::new);
+    }
+
+    /// The commands applied since the last take, in apply order; empty when
+    /// the feed is not armed.
+    pub(crate) fn take_applied(&self) -> Vec<Applied> {
+        self.3.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Folds the trace held since the last fold into `hash` and clears it: a
+    /// long life holds its trace as a running hash, not as its bytes.
+    pub(crate) fn fold_trace(&self, hash: u64) -> u64 {
+        let mut trace = self.0.borrow_mut();
+        let folded = hash64(&trace, hash);
+        trace.clear();
+        folded
+    }
+
     pub(crate) fn power_cut(&self, disk: &SimDisk, now: Nanos, seed: u64) {
         self.1.update(|state| {
             state.number(b"cut-time", now.0);
@@ -1632,6 +1672,11 @@ impl PlaneObserver for TraceObserver {
         let mut trace = self.0.borrow_mut();
         crate::harness::trace_head(&mut trace, cell, origin, scope, argv);
         crate::harness::trace_reply(&mut trace, reply);
+        if let Some(feed) = self.3.borrow_mut().as_mut() {
+            let cut = |arg: &&[u8]| arg[..arg.len().min(APPLIED_ARG_BYTES_MAX)].to_vec();
+            let argv = argv.iter().map(cut).collect();
+            feed.push(Applied { cell, scope, argv, reply: reply.to_vec(), now });
+        }
     }
 
     /// A streamed reply's events, each in the trace as it fires: the
@@ -2779,6 +2824,11 @@ impl MiniClient {
     /// [`recv`](Self::recv)s.
     pub(crate) fn send(&mut self, node: &mut Node, argv: &[&[u8]]) {
         node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
+    }
+
+    /// The cell the client is connected to.
+    pub(crate) fn cell(&self) -> usize {
+        self.cell
     }
 
     /// Closes the client's socket with any reply unread: a disconnect.
