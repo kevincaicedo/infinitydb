@@ -437,6 +437,43 @@ pub const QL_RECEIVERS: u32 = GATE_UNITS_PER_CONN_TASK;
 #[cfg(feature = "query")]
 const _: () = assert!(QL_RECEIVERS > QL_REFILL_ROUNDS_MAX, "a cell's leg and every round");
 
+/// `.SCAN` legs one cell starts a second (ADR-0241 D6, A1.2): the rate of
+/// the cell's one token bucket. Owner: the cell's scan pace, which alone
+/// reads it. Crossing: paced: a leg that finds no token parks until the
+/// next, never refused for the rate.
+#[cfg(feature = "query")]
+pub const QL_SCAN_LEGS_PER_SEC: NonZeroU32 = NonZeroU32::MIN.saturating_add(500 - 1);
+
+/// Tokens the scan pace's bucket holds: one, no burst, so two scan legs
+/// never start in one loop iteration. Owner: the cell's scan pace.
+/// Crossing: none; it bounds the legs an iteration starts.
+#[cfg(feature = "query")]
+pub const QL_SCAN_BURST: NonZeroU32 = NonZeroU32::MIN;
+
+/// `.SCAN` legs parked on one cell at most (ADR-0241 D6, A1.2), each
+/// holding its frame until it walks. Owner: the cell's scan pace, whose
+/// parked set is an array of this many. Crossing: a leg that finds the set
+/// full is answered `Busy`, nothing walked, and its statement
+/// `TRYAGAIN scan capacity in use`, its cursor unchanged.
+#[cfg(feature = "query")]
+pub const QL_SCAN_PARKED_MAX: usize = 64;
+
+/// The scan pace's token interval, one second over the rate: 2 ms.
+#[cfg(feature = "query")]
+pub const QL_SCAN_TOKEN_INTERVAL: Nanos = Nanos(1_000_000_000 / QL_SCAN_LEGS_PER_SEC.get() as u64);
+#[cfg(feature = "query")]
+const _: () = assert!(QL_SCAN_TOKEN_INTERVAL.0 == 2_000_000, "500 legs a second");
+#[cfg(feature = "query")]
+const _: () = assert!(QL_SCAN_BURST.get() == 1, "the pace's bucket holds one token");
+
+// A scan reply's head is inside a leg reply's header bound, so a scan
+// reply whose items the leg writer holds to `QL_LEG_BYTES_MAX` is one
+// chunk (ADR-0237 A2.3).
+const _: () = assert!(
+    inf_fabric::limits::SCAN_REPLY_HEAD_BYTES_MAX <= QL_LEG_HEADER_BYTES_MAX,
+    "a scan reply's head is a leg reply's"
+);
+
 /// Refill rounds a page may run at most (ADR-0241 D2.3,
 /// `REFILL_ROUNDS_MAX`); a page runs min(this, `QL_RECEIVERS` − cells),
 /// [`ql_page_receivers`]'s. Owner: the page's assembly. Crossing: the page

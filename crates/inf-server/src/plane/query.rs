@@ -62,6 +62,11 @@ pub(super) mod query_leg;
 // A leg's reply held as its receiver, admitted where it enters.
 mod held;
 
+// A cell's pace of `.SCAN` legs (ADR-0241 D6).
+#[path = "scan_pace.rs"]
+#[allow(dead_code, reason = "its caller, the cell's scan-pace timer role, is not built yet")]
+pub(super) mod scan_pace;
+
 const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_BAD_CURSOR: &str = "ERR invalid cursor";
 const ERR_STALE: &str = "ERR stale query, re-issue the statement";

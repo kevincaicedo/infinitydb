@@ -2977,6 +2977,13 @@ ordered_rows=(
   "inf_canary_scan_in_group_restarts_at_head crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
   # Planted, no position's instance is compared, so a replaced table pages on.
   "inf_canary_scan_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # A cell's scan pace (ADR-0241 D6): one token a 2 ms, at most 64 parked, oldest first,
+  # re-armed while a leg is parked, the head at its token. Each plant breaks one of them.
+  "inf_canary_scan_pace_arm_late crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first the head starts at its token"
+  "inf_canary_scan_pace_arrival_jumps crate-test inf-server lib an_arrival_at_a_token_parks_behind_the_parked oldest first"
+  "inf_canary_scan_pace_fire_no_rearm crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first re-armed while a leg is parked"
+  "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
+  "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
   # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home
