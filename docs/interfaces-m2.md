@@ -2152,7 +2152,8 @@ count the arrivals that found it full.
      reserved-VA arithmetic, applies nothing) →
      `ControlHandle::request_create(export, spec, reservation)` → wait
      for the request's own answer (`Requested::answer`) → apply locally
-     → fan `INF.NSFAN CREATE` (unchanged 9 args) → the `CreateApplied`
+     → fan `INF.NSFAN CREATE` (10 args: `pem`, the namespace's path
+     entry limit or `-`, after `tier`; ADR-0244 D3) → the `CreateApplied`
      notice → `+OK`*. No cell names a namespace before
      `META` does. `SET` keeps *apply → fan → persist → ack* (until
      ADR-0189 builds its order, below). `DROP`'s order is drawn once, at

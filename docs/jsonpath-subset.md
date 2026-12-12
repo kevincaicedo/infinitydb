@@ -190,7 +190,9 @@ ERR path examined too many entries
 
 and changes nothing: no partial match set is served, and the refusing cell's
 `json_path_walks_refused_cell` (`INFO stats`) counts it. The limit is a ceiling
-that no build or configuration raises. Every path and every key a command names on that cell
+that no build or configuration raises. A namespace created with
+`INF.NS CREATE name PATH-ENTRIES-MAX n` (1 to 4194304) lowers it to n for
+the namespace's life; `INF.NS SET` refuses the key. Every path and every key a command names on that cell
 spends it together. A `JSON.MGET` whose keys lie on several cells spends one
 limit on each, so whether it is refused depends on how its keys spread. A
 write the log holds is replayed whatever its walk charges. A walk does not
