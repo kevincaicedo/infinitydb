@@ -41,6 +41,8 @@ mod ns;
 mod ordered;
 mod record;
 mod router;
+#[cfg(feature = "doc")]
+mod scan_read;
 mod schedule;
 mod store;
 mod tiered;
@@ -113,6 +115,11 @@ pub use index_trim::AttachedTree;
 #[cfg(feature = "doc")]
 pub use index_trim::RECLAIM_QUEUE_RESIDENT_BYTES;
 pub use inf_alloc::ArenaConfig;
+#[cfg(feature = "doc")]
+pub use scan_read::{
+    ScanBudget, ScanPos, ScanRecord, ScanRestart, ScanStep, ScanStop, ScanView, ScanVisitor,
+    ScanWithin, ScanWork, SoftMark,
+};
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;
 pub use inf_foundation::{KeyHashId, KeyHasher};

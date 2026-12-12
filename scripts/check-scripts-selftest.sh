@@ -9630,6 +9630,27 @@ expect green "arith-spellings: an item scope counts inside its fn" \
     env INF_CHECK_ROOT="$work/as-item" "$SPELL"
 as_root item-wide "$D::g" "saturating	2	$D::g"
 as_red item-wide "g: 1 .saturating_.. call(s), docs/arith-spellings.tsv says 2"
+# A child module of a deny-arith scope (`dec.rs`'s `dec/sub.rs`) is counted
+# under a row of its own; one whose `mod` is gated to test builds needs none.
+as_child() { # <name> <declaration>: dec.rs declares `sub`, which holds one site
+    mkdir -p "$work/as-$1/crates/fake/src/dec"
+    printf 'pub fn h(a: usize) -> usize {\n    a.saturating_add(1)\n}\n' \
+        >"$work/as-$1/crates/fake/src/dec/sub.rs"
+    printf '%b' "$2" >>"$work/as-$1/$D"
+}
+as_root child "$D" "saturating	2	$D" "wrapping	2	$D"
+as_child child 'mod sub;\n'
+as_red child "dec/sub.rs., a child module of deny-arith scope"
+as_root child-row "$D" "saturating	2	$D" "wrapping	2	$D" \
+    "saturating	1	crates/fake/src/dec/sub.rs"
+printf 't/x\tcrates/fake/src/dec/sub.rs\tcast,arith\tdeny\n' >>"$work/as-child-row/docs/lint-scopes.tsv"
+as_child child-row 'pub(crate) mod sub;\n'
+expect green "arith-spellings: a child module with its own row is counted" \
+    env INF_CHECK_ROOT="$work/as-child-row" "$SPELL"
+as_root child-test "$D" "saturating	2	$D" "wrapping	2	$D"
+as_child child-test '#[cfg(any(test, fuzzing))]\nmod sub;\n'
+expect green "arith-spellings: a child module gated to test builds needs no row" \
+    env INF_CHECK_ROOT="$work/as-child-test" "$SPELL"
 }
 
 # ------------------------------------------------- fuzz targets (ADR-0198)

@@ -860,13 +860,16 @@ pub static MATRIX: &[Case] = &[
     ),
     skip(
         &["INF.QL", "SELECT COUNT(*) FROM docs WHERE $key = 'doc:1'"],
-        "InfinityDB deviation (M4.5-S11, until 2027-01-15): a `.SCAN` statement answers `ERR \
-         'inf.ql' a .SCAN statement is not served by this build`. A `$key` point is served on its \
+        "InfinityDB extension (M4.5-S11, ADR-0237 D8 and A2): a `$key` point is served on its \
          key's owner: its page is the record's one pair or none, the cursor null; its `COUNT(*)` \
          is `[1, 1]` for a match, `[0, 1]` for a live record rejected or not a document, `[0, 0]` \
-         absent or expired. A document past one leg's stored bytes, a point's or a stub a range \
-         page meets, is fetched alone from its owner, its page that one pair, the document's \
-         bytes those `JSON.GET` answers",
+         absent or expired. A `FROM <ns>.SCAN` statement walks each cell's records in its \
+         table's order, one cell after another, and a drain to the null cursor holds once each \
+         record live throughout it; its `COUNT(*)` pages are what matched and the records the \
+         walk read. A page whose owning cell already holds its most waiting scan legs is \
+         `TRYAGAIN scan capacity in use`, the cursor unchanged. A document past one leg's \
+         stored bytes, a point's or a stub a range or `.SCAN` page meets, is fetched alone from \
+         its owner, its page that one pair, the document's bytes those `JSON.GET` answers",
     ),
     skip(
         &["INF.QL", "SELECT * FROM docs WHERE price >= 0"],

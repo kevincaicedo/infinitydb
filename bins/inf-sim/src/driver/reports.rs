@@ -7,7 +7,7 @@ use crate::{
     BackfillReport, BootStormReport, CapacityReport, ColdStormReport, CombinedReport, DdlReport,
     DiskfullReport, DurableReport, ExtentWindowReport, NsCreateWindowReport, NsDdlRaceReport,
     NsDropWindowReport, NsLifetimesReport, PressureReport, PushOrderReport, RecoveryReport,
-    ReplyRetainedReport, RequestBytesReport, SidecarReport, SimReport, SteelReport,
+    ReplyRetainedReport, RequestBytesReport, ScanPaceReport, SidecarReport, SimReport, SteelReport,
     TieredNodeReport, WakeReport,
 };
 
@@ -222,6 +222,7 @@ hashed!(
     RecoveryReport,
     RequestBytesReport,
     ReplyRetainedReport,
+    ScanPaceReport,
     ColdStormReport,
     BootStormReport,
 );

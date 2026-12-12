@@ -39,7 +39,7 @@ use inf_simd::{eq_mask16, high_bit_mask16, prefetch_read};
 
 use crate::instance::{InstanceId, InstanceStamp};
 
-pub(crate) const GROUP: usize = 16;
+pub(crate) const GROUP: usize = crate::limits::INDEX_GROUP_SLOTS;
 const CTRL_EMPTY: u8 = 0x80;
 const CTRL_TOMB: u8 = 0xFE;
 /// Numerator of the maximum load factor (live + tombstones ≤ 85% of slots).
@@ -196,6 +196,14 @@ fn fp15(hash: u64) -> u16 {
     ((hash >> 42) & 0x7FFF) as u16
 }
 
+/// Takes one unit of a walk's work, or answers `false` with none left.
+#[inline]
+fn spend(work: &mut u64) -> bool {
+    let Some(left) = work.checked_sub(1) else { return false };
+    *work = left;
+    true
+}
+
 /// Per-cell record index. Stores 48-bit addresses only; their meaning is
 /// the table's [`SlotMode`].
 pub struct Index<M: SlotMode = MemoryMode> {
@@ -256,6 +264,32 @@ impl WalkCursor {
     #[must_use]
     pub fn at_start(&self) -> bool {
         self.group == 0 && self.chain.is_none()
+    }
+}
+
+// A `.SCAN` position's fields, read by the scan walk (and its tests).
+#[cfg(any(feature = "doc", test))]
+impl ChainPos {
+    /// Its home group.
+    #[cfg(feature = "doc")]
+    pub(crate) fn home(&self) -> usize {
+        self.home
+    }
+
+    /// The rebuild count it was cut under: a `.SCAN` position's epoch.
+    #[cfg(feature = "doc")]
+    pub(crate) fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    /// The probe step of its group in its home's chain.
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// The slot inside its group it stops before.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
     }
 }
 
@@ -652,10 +686,18 @@ impl<M: SlotMode> Index<M> {
     /// the slot index and its position; `visit` returns `false` to stop
     /// *before* consuming that slot, and the position comes back so the
     /// next call resumes exactly there. `None` = the chain ended.
+    ///
+    /// `work` is charged here, one unit a group loaded and one an occupied
+    /// slot examined, whatever its home, and the walk stops before the
+    /// group or slot it cannot pay for (ADR-0141 D5): a visitor sees home
+    /// slots alone and a group of tombstones never calls it, so no visitor
+    /// can bound the walk. A caller with no budget passes `u64::MAX`, more
+    /// than a chain holds.
     fn walk_chain(
         &self,
         home_group: usize,
         resume: Option<ChainPos>,
+        work: &mut u64,
         mut visit: impl FnMut(usize, ChainPos) -> bool,
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
@@ -671,11 +713,21 @@ impl<M: SlotMode> Index<M> {
                 slot: 0,
             },
         };
+        // The plant: work is charged by the scan's visitor, at home slots alone.
+        let charged = !cfg!(inf_canary_scan_work_in_visitor);
         loop {
+            if charged && !spend(work) {
+                return Some(pos);
+            }
             let ctrl = self.ctrl_group(pos.group);
             while pos.slot < GROUP {
-                if ctrl[pos.slot] & 0x80 == 0 && !visit(pos.group * GROUP + pos.slot, pos) {
-                    return Some(pos);
+                if ctrl[pos.slot] & 0x80 == 0 {
+                    if charged && !spend(work) {
+                        return Some(pos);
+                    }
+                    if !visit(pos.group * GROUP + pos.slot, pos) {
+                        return Some(pos);
+                    }
                 }
                 pos.slot += 1;
             }
@@ -698,15 +750,72 @@ impl<M: SlotMode> Index<M> {
         &self,
         home_group: usize,
         resume: Option<ChainPos>,
+        hash_of: impl FnMut(M::Addr) -> u64,
+        emit: impl FnMut(M::Addr, ChainPos) -> bool,
+    ) -> Option<ChainPos> {
+        let mut unbudgeted = u64::MAX;
+        self.scan_home_group_charged(home_group, resume, &mut unbudgeted, hash_of, emit)
+    }
+
+    /// [`scan_home_group_from`](Self::scan_home_group_from) under a work
+    /// budget, charged by the walk itself (ADR-0141 D5): a `.SCAN` leg's
+    /// chain. It stops before the group or slot `work` cannot pay for, and
+    /// that position comes back as a stop of `emit`'s would.
+    pub(crate) fn scan_home_group_charged(
+        &self,
+        home_group: usize,
+        resume: Option<ChainPos>,
+        work: &mut u64,
         mut hash_of: impl FnMut(M::Addr) -> u64,
         mut emit: impl FnMut(M::Addr, ChainPos) -> bool,
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
         let home = home_group & mask;
-        self.walk_chain(home_group, resume, |slot, pos| {
+        self.walk_chain(home_group, resume, work, |slot, pos| {
             let addr = M::addr_from_raw(self.slots[slot].addr_raw());
             (hash_of(addr) as usize) & mask != home || emit(addr, pos)
         })
+    }
+
+    #[cfg(feature = "doc")]
+    /// The live table's group mask, as a `.SCAN` position reads it: a
+    /// position's `home` is read under it and its `stride` may not pass it
+    /// (ADR-0241 D4.1).
+    pub(crate) fn scan_mask(&self) -> u64 {
+        self.group_mask() as u64
+    }
+
+    #[cfg(feature = "doc")]
+    /// A position before `slot` of the `stride`-th group of `home`'s probe
+    /// chain, issued by this table at its live rebuild count: what a `.SCAN`
+    /// position inside a group resumes at once its instance and epoch are
+    /// judged. The group is derived from `home` and `stride`, the probe's
+    /// triangular step, never carried. `None`: a `stride` past the mask or a
+    /// `slot` past a group, which this table never issued.
+    pub(crate) fn chain_pos_at(&self, home: u64, stride: u64, slot: u64) -> Option<ChainPos> {
+        let mask = self.scan_mask();
+        if stride > mask || slot >= GROUP as u64 {
+            return None;
+        }
+        // stride ≤ mask < 2^58, so stride × (stride + 1) fits a u128 exactly;
+        // `as u64` keeps it mod 2^64, which keeps it mod mask + 1, a power of
+        // two no larger: the group the probe's wrapping step reaches.
+        let step = (u128::from(stride) * (u128::from(stride) + 1) / 2) as u64;
+        let group = (home & mask).wrapping_add(step) & mask;
+        Some(ChainPos {
+            instance: self.instance,
+            rebuilds: self.rebuilds,
+            home: (home & mask) as usize,
+            group: group as usize,
+            stride: stride as usize,
+            slot: slot as usize,
+        })
+    }
+
+    #[cfg(feature = "doc")]
+    /// This table's stamp as a `.SCAN` position carries it (ADR-0141 A1.1).
+    pub(crate) fn instance_value(&self) -> core::num::NonZeroU64 {
+        self.instance.nonzero()
     }
 
     /// [`scan_home_group_ext`](Self::scan_home_group_ext) resumable at a
@@ -720,7 +829,8 @@ impl<M: SlotMode> Index<M> {
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
         let home = home_group & mask;
-        self.walk_chain(home_group, resume, |slot, pos| {
+        let mut unbudgeted = u64::MAX;
+        self.walk_chain(home_group, resume, &mut unbudgeted, |slot, pos| {
             let hash = M::ext_hash(&self.ext, slot);
             (hash as usize) & mask != home
                 || emit(M::addr_from_raw(self.slots[slot].addr_raw()), hash, pos)
@@ -1213,22 +1323,33 @@ mod tests {
     /// `same_fragment` every entry passes `target`'s 22-bit filter; with
     /// it off none does, so only the traversal can bound the walk.
     fn chained_table(target: u64, full: usize, same_fragment: bool) -> Index {
+        chained_entries(target, full, same_fragment).0
+    }
+
+    /// [`chained_table`] and each `(hash, addr)` it inserted, in order.
+    fn chained_entries(
+        target: u64,
+        full: usize,
+        same_fragment: bool,
+    ) -> (Index, Vec<(u64, ArenaAddr)>) {
         let mut index: Index = Index::with_capacity(6_900, stamp());
         assert_eq!(index.group_count(), 512);
         let mask = index.group_mask();
         let fragment = if same_fragment { target } else { !target } & !(mask as u64);
         let mut group = (target as usize) & mask;
         let mut next_addr = 0u64;
+        let mut entries = Vec::new();
         for stride in 1..=full {
             for _ in 0..GROUP {
                 assert!(!index.needs_grow(), "the state is admitted by the load rule");
                 let addr = ArenaAddr::from_raw(next_addr).expect("small");
                 index.insert(fragment | group as u64, addr);
+                entries.push((fragment | group as u64, addr));
                 next_addr += 1;
             }
             group = (group + stride) & mask;
         }
-        index
+        (index, entries)
     }
 
     const CHAIN_TARGET: u64 = 0xA5A5_5A5A_DEAD_0000;
@@ -1298,6 +1419,88 @@ mod tests {
         assert_eq!(visits.get(), 13, "small hashes all carry the zero fragment");
         assert_eq!(index.probe_exact_bounded(0, 0, count), ProbeEnd::GroupBudget);
         assert_eq!(visits.get(), 13, "a zero budget loads no group");
+    }
+
+    /// A `.SCAN` leg's chain is bounded by its work, charged by the walk a
+    /// group loaded and an occupied slot examined (ADR-0141 D5): over 410
+    /// full groups of other homes' entries no visit runs, and the walk
+    /// stops where its budget does, before the group or slot it cannot pay
+    /// for. Planted (`scan_work_in_visitor`), the walk charges nothing, and
+    /// the whole chain is walked.
+    #[test]
+    fn a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot() {
+        let index = chained_table(CHAIN_TARGET, 410, false);
+        let hash_of = |addr: ArenaAddr| !CHAIN_TARGET & !0x1FF | addr.to_raw() << 9 | 1;
+        for budget in [1u64, 2, 17, 100, 2_048] {
+            let mut work = budget;
+            let mut visits = 0u32;
+            let stopped = index.scan_home_group_charged(
+                CHAIN_TARGET as usize,
+                None,
+                &mut work,
+                hash_of,
+                |_, _| {
+                    visits += 1;
+                    true
+                },
+            );
+            assert_eq!(visits, 0, "no slot is the home's");
+            let stopped = stopped.expect("a chain of 410 groups walked within its work");
+            assert_eq!(work, 0, "budget {budget}: spent whole before it stopped");
+            // A group costs its load and its 16 occupied slots: the walk
+            // stops before the slot, or the load, the rest cannot pay for.
+            let per_group = 1 + GROUP as u64;
+            assert_eq!(stopped.stride() as u64, budget / per_group, "budget {budget}: its group");
+            let slot = (budget % per_group).saturating_sub(1);
+            assert_eq!(stopped.slot() as u64, slot, "budget {budget}: its slot");
+        }
+    }
+
+    /// The same chain as tombstones: 410 full groups emptied, each group
+    /// then holding tombstones and no `EMPTY`, so the chain still runs
+    /// through them. No slot is occupied, so no visitor can charge the walk
+    /// at all: each group's load is charged by the walk, and the walk stops
+    /// before the group its budget cannot load, at that group's first slot.
+    /// Planted (`scan_work_in_visitor`), nothing is charged and the whole
+    /// chain is walked.
+    #[test]
+    fn a_scan_chain_of_tombstones_stops_where_its_work_is_spent() {
+        let (mut index, entries) = chained_entries(CHAIN_TARGET, 410, false);
+        for (hash, addr) in entries {
+            index.remove(hash, addr);
+        }
+        assert_eq!(index.len(), 0, "every entry removed");
+        let hash_of = |_: ArenaAddr| -> u64 { panic!("a tombstone hands no address") };
+        for budget in [1u64, 2, 17, 100, 410] {
+            let mut work = budget;
+            let mut visits = 0u32;
+            let stopped = index.scan_home_group_charged(
+                CHAIN_TARGET as usize,
+                None,
+                &mut work,
+                hash_of,
+                |_, _| {
+                    visits += 1;
+                    true
+                },
+            );
+            assert_eq!(visits, 0, "no slot is occupied");
+            let stopped = stopped.expect("a chain of 410 tombstone groups walked within its work");
+            assert_eq!(work, 0, "budget {budget}: spent whole before it stopped");
+            assert_eq!(stopped.stride() as u64, budget, "budget {budget}: a group a unit");
+            assert_eq!(stopped.slot(), 0, "budget {budget}: before the group it cannot load");
+        }
+        // The group past the 410 holds an `EMPTY`: a budget that loads it
+        // reaches the chain's end.
+        let mut work = 411;
+        let end = index.scan_home_group_charged(
+            CHAIN_TARGET as usize,
+            None,
+            &mut work,
+            hash_of,
+            |_, _| true,
+        );
+        assert_eq!((end, work), (None, 0), "the chain ends at its first group with an EMPTY");
     }
 
     /// The home group of every entry of [`one_chain`].

@@ -90,8 +90,8 @@ pub use reactor::{
 };
 pub use sched::{GroupClass, GroupScheduler};
 pub use timer::{
-    ArmError, Cancelled, Closed, Consumed, OwnerPhase, Reserved, Successor, TimerArm, TimerNotice,
-    TimerOutcome, TimerOwner, TimerSet, Timers,
+    ArmError, Cancelled, Closed, Consumed, OwnerPhase, Reserved, Successor, TIMER_RESOLUTION,
+    TimerArm, TimerNotice, TimerOutcome, TimerOwner, TimerSet, Timers,
 };
 pub use token::{CompletionToken, MAX_SLOT, TokenClass};
 

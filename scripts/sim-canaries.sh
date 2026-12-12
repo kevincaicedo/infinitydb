@@ -2492,6 +2492,7 @@ ordered_rows=(
   # coordinator's cell is written in that step (ADR-0241 D2.4). Planted, the page yields once
   # holding the read, and a Pending reads it on the gauge.
   "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_statement_holds_one_chunk_a_receiver_at_every_suspension B held at a Pending, past 655,360 B"
+  "inf_canary_ql_fetch_here_across_yield crate-test inf-server lib a_scan_stub_changed_between_its_leg_and_its_fetch_is_its_record_now B held at a Pending, past 131,072 B"
   # A stub's fetch's inline answer, a peer's or read here, is the page's pair (ADR-0237 D8.4).
   # Planted, it is read as no record, so a stub shrunk under one leg since its leg is dropped.
   "inf_canary_ql_fetch_inline_dropped crate-test inf-server lib a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal read as nothing"
@@ -2537,6 +2538,9 @@ ordered_rows=(
   # A page holds a leg a cell and min(2, 32 − cells) refill rounds: one count its gather,
   # merge and test read (ADR-0241 D2.3). Planted, it keeps a receiver for a fetched stub.
   "inf_canary_ql_rounds_reserve_fetch crate-test inf-server lib a_pages_receivers_are_a_leg_a_cell_and_its_rounds cells 1: D2.3's rounds and receivers"
+  # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
+  # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
+  "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
@@ -2555,6 +2559,10 @@ ordered_rows=(
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
+  # A read lists at most IDX_READ_REAPS_MAX expired records to reap after it, a scan leg's and
+  # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
+  "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
+  "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
   # A reap weighs every entry its hook offers a tree, found or not (ADR-0223 A1 rule 1).
   # Planted, only an entry the tree held weighs, and a tick reaps past its budget.
   "inf_canary_reap_entry_found_only crate-test inf-store test:index_maint_meter a_reap_weighs_the_entries_it_offers 45 expired such reaped in one tick"
@@ -2959,6 +2967,35 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
+  # is honoured across a replacement of its table.
+  "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, an in-group position is honoured under a moved epoch (ADR-0141 A1.2).
+  "inf_canary_scan_epoch_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, homes are walked in forward order, which a doubling between legs breaks.
+  "inf_canary_scan_forward_cursor crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a key emitted twice"
+  # Planted, an in-group position under a moved epoch restarts its chain at its head.
+  "inf_canary_scan_in_group_restarts_at_head crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # Planted, no position's instance is compared, so a replaced table pages on.
+  "inf_canary_scan_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"
+  # A cell's scan pace (ADR-0241 D6): one token a 2 ms, at most 64 parked, oldest first,
+  # re-armed while a leg is parked, the head at its token. Each plant breaks one of them.
+  "inf_canary_scan_pace_arm_late crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first the head starts at its token"
+  "inf_canary_scan_pace_arrival_jumps crate-test inf-server lib an_arrival_at_a_token_parks_behind_the_parked oldest first"
+  "inf_canary_scan_pace_fire_no_rearm crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first re-armed while a leg is parked"
+  "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
+  "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
+  "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
+  # A parked leg waits on its cell's clock alone (ADR-0241 D6). Planted, a leg takes a
+  # gate unit as it arrives: with every unit of the cell held, the first finds none and never
+  # starts.
+  "inf_canary_scan_pace_unit_before_park m45-scan-pace pace.unit"
+  # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
+  "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
+  # A scan leg's work is charged by the walk (ADR-0141 D5). Planted, the visitor charges home
+  # slots alone, and a chain of other homes' slots, or of tombstones, is walked unbudgeted.
+  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_stops_where_its_work_is_spent_with_no_home_slot a chain of 410 groups walked within its work"
+  "inf_canary_scan_work_in_visitor crate-test inf-store lib a_scan_chain_of_tombstones_stops_where_its_work_is_spent a chain of 410 tombstone groups walked within its work"
   "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"

@@ -8,14 +8,19 @@
 //!                · ns_id u32 · statement_fp u64 · limit_remaining u32
 //! variant 1  IndexMerge : index_id u32 · generation u64 · key_len u16 · key · pk_len u8 · pk
 //! variant 2  IndexCount : the same fields · cell u16
+//! variant 3  Scan       : run u64 · cell u16 · instance u64 · home u64 · epoch u64
+//!                         · in_group u8 · stride u32 · slot u8
 //! trailer    : crc32c u32 over everything before it
 //! ```
 //!
 //! The decoder is a [`Cursor`]'s only constructor (parse, don't validate)
 //! and pays its checks in this order: the text's length, base64, the
 //! decoded length, the trailer, the frame (each a `BadCursor`), then the
-//! live values (`StaleCursor`). Variant 3, a scan's position (ADR-0141
-//! A1.2), is refused as an unknown variant until a scan pages.
+//! live values (`StaleCursor`). A scan's token (variant 3, ADR-0241 D4.1)
+//! is a table position or a cell's start, `instance`, `home` and
+//! `in_group` 0; after its frame, another `run` or namespace id is
+//! `ScanRestart`. Its `instance` and `stride` are judged at its leg, against
+//! the live table, never here.
 //!
 //! `limit_remaining` is 0 for a statement without `LIMIT`, and else in
 //! `1..=LIMIT`: one encoding a position.
@@ -38,12 +43,17 @@ use inf_store::{IndexId, IndexKeyType, MAX_KEY_LEN, NsId};
 use crate::access::{Access, AccessStep, Projection, edge_len_ok};
 use crate::limits::{QL_CURSOR_BYTES_MAX, QL_CURSOR_TEXT_MAX};
 
+mod scan;
+
+pub use scan::{ScanAt, ScanResume, ScanScope, decode_scan, encode_scan};
+
 /// The token's first two bytes, `Q` `C` as a little-endian `u16`
 /// (ADR-0142 A2.2): one byte tells a token from every engine format.
 pub const CURSOR_MAGIC: u16 = 0x4351;
 const VERSION: u8 = 1;
 const VARIANT_INDEX_MERGE: u8 = 1;
 const VARIANT_INDEX_COUNT: u8 = 2;
+const VARIANT_SCAN: u8 = 3;
 const HEADER_BYTES: usize = 24;
 const TRAILER_BYTES: usize = 4;
 /// The shortest frame read past the length check: a header and a trailer.
@@ -65,6 +75,8 @@ pub enum CursorKind {
     IndexMerge,
     /// A `COUNT(*)` drain's position on its cell.
     IndexCount,
+    /// A `.SCAN` drain's position, documents or `COUNT(*)` (variant 3).
+    Scan,
 }
 
 /// What a token is checked against: the statement and the live catalog
@@ -150,6 +162,9 @@ pub enum CursorRefusal {
     /// A token of a topology, namespace or index binding that is no
     /// longer live.
     StaleCursor,
+    /// A scan token of another run or namespace id (ADR-0141 D5, A1.2): the
+    /// cursor is void and the statement restarts from its start.
+    ScanRestart,
 }
 
 /// A refused token and, for the crate's tests, the check that refused it.
@@ -189,6 +204,10 @@ pub(crate) enum Cause {
     Namespace,
     Index,
     Generation,
+    InGroup,
+    Slot,
+    Start,
+    Run,
 }
 
 impl Cause {
@@ -198,6 +217,10 @@ impl Cause {
 
     fn stale(self) -> CursorError {
         CursorError { refusal: CursorRefusal::StaleCursor, cause: self }
+    }
+
+    fn restart(self) -> CursorError {
+        CursorError { refusal: CursorRefusal::ScanRestart, cause: self }
     }
 }
 
@@ -256,13 +279,7 @@ pub fn encode(scope: &CursorScope, resume: &CursorResume<'_>) -> Result<Token, U
     if let Some(cell) = resume.cell {
         bytes.extend_from_slice(&cell.0.to_le_bytes());
     }
-    let trailer = trailer_of(&bytes);
-    bytes.extend_from_slice(&trailer.to_le_bytes());
-    debug_assert!(bytes.len() <= QL_CURSOR_BYTES_MAX, "the writer's bound is the reader's");
-    let mut text = String::with_capacity(QL_CURSOR_TEXT_MAX);
-    base64_encode(&bytes, &mut text);
-    debug_assert!(text.len() <= QL_CURSOR_TEXT_MAX, "a token's text is in the reader's bound");
-    Ok(Token(text))
+    Ok(seal(bytes))
 }
 
 /// The cursor `text` names under `scope`, checked in the module's order.
@@ -272,6 +289,22 @@ pub fn encode(scope: &CursorScope, resume: &CursorResume<'_>) -> Result<Token, U
 /// statement's format; [`CursorRefusal::StaleCursor`] for one whose cell
 /// count, namespace, index or generation is not the live one.
 pub fn decode(text: &[u8], scope: &CursorScope) -> Result<Cursor, CursorError> {
+    let bytes = unseal(text)?;
+    let (frame, _) = bytes.split_last_chunk::<TRAILER_BYTES>().ok_or(Cause::BytesTooShort.bad())?;
+    let token = parse_frame(frame, scope).map_err(Cause::bad)?;
+    live_cause(&token, scope).map_or(Ok(()), |cause| Err(cause.stale()))?;
+    Ok(Cursor {
+        key: token.key.to_vec(),
+        pk: token.pk.to_vec(),
+        limit_remaining: token.limit_remaining,
+        cell: token.cell,
+    })
+}
+
+/// A token's bytes from its text, its trailer checked: the text's length,
+/// base64, the decoded length and the trailer, each a `BadCursor`, in that
+/// order. The trailer's 4 bytes end the answer.
+fn unseal(text: &[u8]) -> Result<Vec<u8>, CursorError> {
     if text.len() > QL_CURSOR_TEXT_MAX {
         return Err(Cause::TextTooLong.bad());
     }
@@ -291,14 +324,19 @@ pub fn decode(text: &[u8], scope: &CursorScope) -> Result<Cursor, CursorError> {
     if u32::from_le_bytes(*trailer) != trailer_of(frame) {
         return Err(Cause::Trailer.bad());
     }
-    let token = parse_frame(frame, scope).map_err(Cause::bad)?;
-    live_cause(&token, scope).map_or(Ok(()), |cause| Err(cause.stale()))?;
-    Ok(Cursor {
-        key: token.key.to_vec(),
-        pk: token.pk.to_vec(),
-        limit_remaining: token.limit_remaining,
-        cell: token.cell,
-    })
+    Ok(bytes)
+}
+
+/// A frame's trailer appended and its text written: the one sealing step of
+/// every variant's encoder.
+fn seal(mut bytes: Vec<u8>) -> Token {
+    let trailer = trailer_of(&bytes);
+    bytes.extend_from_slice(&trailer.to_le_bytes());
+    debug_assert!(bytes.len() <= QL_CURSOR_BYTES_MAX, "the writer's bound is the reader's");
+    let mut text = String::with_capacity(QL_CURSOR_TEXT_MAX);
+    base64_encode(&bytes, &mut text);
+    debug_assert!(text.len() <= QL_CURSOR_TEXT_MAX, "a token's text is in the reader's bound");
+    Token(text)
 }
 
 /// A frame's fields, read but not yet compared with the live values.
@@ -326,6 +364,7 @@ fn parse_frame<'a>(frame: &'a [u8], scope: &CursorScope) -> Result<FrameFields<'
     let kind = match at.u8()? {
         VARIANT_INDEX_MERGE => CursorKind::IndexMerge,
         VARIANT_INDEX_COUNT => CursorKind::IndexCount,
+        VARIANT_SCAN => CursorKind::Scan,
         _ => return Err(Cause::Variant),
     };
     let cells = at.u16()?;
@@ -349,6 +388,8 @@ fn parse_frame<'a>(frame: &'a [u8], scope: &CursorScope) -> Result<FrameFields<'
     let cell = match kind {
         CursorKind::IndexMerge => None,
         CursorKind::IndexCount => Some(at.u16()?),
+        // The kind equals the scope's, an index statement's.
+        CursorKind::Scan => return Err(Cause::Kind),
     };
     if !at.rest.is_empty() {
         return Err(Cause::Length);
@@ -384,7 +425,9 @@ fn field_cause(scope: &CursorScope, resume: &CursorResume<'_>, cells: u16) -> Op
     let cell_ok = match (scope.kind, resume.cell) {
         (CursorKind::IndexMerge, None) => true,
         (CursorKind::IndexCount, Some(cell)) => cell.0 < cells,
-        (CursorKind::IndexMerge, Some(_)) | (CursorKind::IndexCount, None) => false,
+        (CursorKind::IndexMerge, Some(_))
+        | (CursorKind::IndexCount, None)
+        | (CursorKind::Scan, _) => false,
     };
     (!cell_ok).then_some(Cause::Cell)
 }
@@ -408,6 +451,7 @@ fn variant_of(kind: CursorKind) -> u8 {
     match kind {
         CursorKind::IndexMerge => VARIANT_INDEX_MERGE,
         CursorKind::IndexCount => VARIANT_INDEX_COUNT,
+        CursorKind::Scan => VARIANT_SCAN,
     }
 }
 
@@ -780,7 +824,8 @@ mod tests {
         let mut cases: Vec<(Raw, &CursorScope, Cause)> = vec![
             (Raw { magic: [0x43, 0x51], ..base.clone() }, &merge, Cause::Magic),
             (Raw { version: 2, ..base.clone() }, &merge, Cause::Version),
-            (Raw { variant: 3, ..base.clone() }, &merge, Cause::Variant),
+            (Raw { variant: 3, ..base.clone() }, &merge, Cause::Kind),
+            (Raw { variant: 4, ..base.clone() }, &merge, Cause::Variant),
             (Raw { variant: 0, ..base.clone() }, &merge, Cause::Variant),
             (Raw { reserved: 1, ..base.clone() }, &merge, Cause::Reserved),
             (raw_count(0), &merge, Cause::Kind),

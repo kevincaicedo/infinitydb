@@ -502,3 +502,262 @@ fn a_peer_point_judges_a_strings_deadline_before_its_type() {
     assert_eq!(expired, b"\x00\x00\x00", "a string past its deadline: absent");
     assert_eq!(counted, (0, 0), "a string past its deadline: counted absent");
 }
+
+fn scan_program(projection: Projection) -> Vec<u8> {
+    let step = AccessStep::Scan;
+    let access = Access { ns: NsId(0), projection, limit: None, step, residual: None };
+    encode(&access).expect("a valid program").as_bytes().to_vec()
+}
+
+/// A scan leg on cell 1 from `at` under `work`, `items` 0 a count leg, a
+/// token after the last: cell 1's clock steps one token interval first, so
+/// each leg walks at once (ADR-0241 D6).
+fn scan_leg(
+    rig: &Rig,
+    program: &[u8],
+    at: Option<inf_fabric::ScanPosition>,
+    (work, items): (u32, u32),
+) -> Option<Vec<u8>> {
+    let shared = &rig.cells[1].plane.shared;
+    shared.now.set(shared.now.get().saturating_add(crate::limits::QL_SCAN_TOKEN_INTERVAL));
+    let work = core::num::NonZeroU32::new(work).expect("the codec refuses work 0");
+    let items = core::num::NonZeroU32::new(items);
+    answered(rig, inf_fabric::QueryLeg::Scan { program, at, work, items })
+}
+
+/// A scan leg of `token` from cell 0 through cell 1's fabric arm at its
+/// clock now: what it staged, its reply's bytes when it staged one.
+fn scan_staged(rig: &Rig, program: &[u8], token: u64) -> (usize, Option<Vec<u8>>) {
+    let leg = inf_fabric::QueryLeg::Scan {
+        program,
+        at: None,
+        work: inf_query::limits::QL_SCAN_QUOTA,
+        items: core::num::NonZeroU32::new(1),
+    };
+    let op = Op::QueryOp { token: FabricToken(token), leg };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let owner = &rig.cells[1].plane.shared;
+    let now = owner.now.get();
+    super::fabric::handle_fabric_op(
+        owner,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    let bytes = match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => {
+            Some(scratch.as_bytes()[*start..*end].to_vec())
+        }
+        [] => None,
+        other => panic!("at most one staged reply: {}", other.len()),
+    };
+    (staged.len(), bytes)
+}
+
+/// A peer's scan legs meet its pace (ADR-0241 D6):
+/// at one clock reading the first walks, the next `QL_SCAN_PARKED_MAX` park
+/// with nothing staged, and the one past them answers `Busy` at once,
+/// nothing walked and nothing carried; the cell's gauges read the parked
+/// legs' bytes and the refusal. Stepping the clock one token interval a
+/// round past the tokens, the cell's timer walks the parked legs, one a
+/// token, and the gauges read them gone. The legs arrive half a
+/// millisecond off the timer set's grid, where a token an interval past the
+/// read would fall due a millisecond late and walk one leg every other
+/// round. The plant `inf_canary_scan_pace_no_cap` walks the 65th.
+#[test]
+fn a_peer_scan_leg_past_the_parked_cap_answers_busy() {
+    use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
+    use inf_fabric::{ScanEnd, decode_scan_reply};
+    let (mut rig, _) = scan_rig(3);
+    rig.clock.advance(Nanos(500_000));
+    rig.rounds(1);
+    let documents = scan_program(Projection::Documents);
+    let (staged, walked) = scan_staged(&rig, &documents, 1);
+    assert_eq!((staged, walked.is_some()), (1, true), "the first leg walks at once");
+    for token in 0..QL_SCAN_PARKED_MAX as u64 {
+        assert_eq!(scan_staged(&rig, &documents, 2 + token), (0, None), "parked {token}");
+    }
+    let parked = rig.cells[1].plane.shared.scan.gauges();
+    assert_eq!(parked.paced_waits, QL_SCAN_PARKED_MAX as u64);
+    assert!(parked.parked_bytes >= (QL_SCAN_PARKED_MAX * documents.len()) as u64, "{parked:?}");
+    let (_, busy) = scan_staged(&rig, &documents, 99);
+    let busy = busy.expect("answered at once");
+    let nz = |n| core::num::NonZeroU32::new(n).expect("nonzero");
+    let reply = decode_scan_reply(&busy, inf_query::limits::QL_SCAN_QUOTA, nz(1)).expect("read");
+    let read = (reply.end, reply.next, reply.body.len());
+    assert_eq!(read, (ScanEnd::Busy, None, 0), "the 65th: Busy");
+    assert_eq!(rig.cells[1].plane.shared.scan.gauges().parked_refusals, 1);
+    let legs = rig.cells[1].plane.shared.scan.gauges().legs;
+    for _ in 0..=QL_SCAN_PARKED_MAX {
+        rig.clock.advance(QL_SCAN_TOKEN_INTERVAL);
+        rig.rounds(1);
+    }
+    let after = rig.cells[1].plane.shared.scan.gauges();
+    assert_eq!(after.legs - legs, QL_SCAN_PARKED_MAX as u64, "each parked leg walked once");
+    assert_eq!(after.parked_bytes, 0, "a walked leg's bytes leave the gauge");
+}
+
+/// `n` documents `{"v":i}` on keys cell 1 owns.
+fn scan_rig(n: usize) -> (Rig, Vec<Vec<u8>>) {
+    let rig = Rig::new(2);
+    let keys: Vec<Vec<u8>> = (0..n).map(|i| key_on(&rig, &format!("w{i}-"), 1)).collect();
+    let never = Nanos(u64::MAX / 2);
+    for (i, key) in keys.iter().enumerate() {
+        set_until(&rig, key, &format!(r#"{{"v":{i}}}"#), never);
+    }
+    (rig, keys)
+}
+
+/// A scan leg walks its cell's record table (ADR-0237 A2.2): a documents
+/// leg answers each record once across its legs, each leg's `next` the
+/// next one's `at`; a count leg its counts. Each pairing off A2.2's rows is
+/// the peer's protocol refusal, `None`, read before anything is walked.
+#[test]
+fn a_peer_scan_leg_walks_its_table_once_and_refuses_off_its_rows() {
+    use inf_fabric::{ScanEnd, ScanPosition, decode_scan_count_reply, decode_scan_reply};
+    let (rig, keys) = scan_rig(3);
+    let nz = |n| core::num::NonZeroU32::new(n).expect("nonzero");
+    let documents = scan_program(Projection::Documents);
+    let count = scan_program(Projection::Count);
+    let whole = scan_leg(&rig, &documents, None, (2_048, 100)).expect("a reply");
+    let whole = decode_scan_reply(&whole, nz(2_048), nz(100)).expect("the codec reads it");
+    assert_eq!((whole.end, whole.next, whole.body.len()), (ScanEnd::Exhausted, None, 3));
+    let (mut seen, mut at, mut legs) = (Vec::new(), None, 0);
+    loop {
+        legs += 1;
+        let bytes = scan_leg(&rig, &documents, at, (2_048, 1)).expect("a reply");
+        let reply = decode_scan_reply(&bytes, nz(2_048), nz(1)).expect("read");
+        seen.extend(reply.body.iter().map(|item| item.pk.to_vec()));
+        at = reply.next;
+        if reply.end == ScanEnd::Exhausted {
+            break;
+        }
+        assert!(legs < 10, "every leg moves");
+    }
+    seen.sort();
+    let mut want = keys.clone();
+    want.sort();
+    assert_eq!(seen, want, "each record once across its legs");
+    let counted = scan_leg(&rig, &count, None, (2_048, 0)).expect("a reply");
+    let counted = decode_scan_count_reply(&counted, nz(2_048)).expect("read");
+    assert_eq!((counted.body.matched, counted.body.examined), (3, 3));
+    let off = [
+        (&documents, None, (16, 100), "work under a group's"),
+        (&documents, None, (2_049, 100), "work over the quota"),
+        (&documents, None, (2_048, 1_001), "items over the page's"),
+        (&documents, None, (2_048, 0), "a documents program on a count leg"),
+        (&count, None, (2_048, 1), "a count program on a documents leg"),
+    ];
+    for (program, at, bounds, why) in off {
+        assert_eq!(scan_leg(&rig, program, at, bounds), None, "{why}");
+    }
+    let range = program(Projection::Documents, 1);
+    assert_eq!(scan_leg(&rig, &range, None, (2_048, 1)), None, "a program that is no scan");
+    let instance = core::num::NonZeroU64::MIN;
+    let slot = ScanPosition::InGroup { instance, home: 0, epoch: 0, stride: 0, slot: 16 };
+    assert_eq!(scan_leg(&rig, &documents, Some(slot), (2_048, 1)), None, "a slot past a group");
+}
+
+/// A position the live table did not issue restarts its statement with
+/// nothing read (ADR-0141 A1.2; ADR-0241 D4.1): another instance, an
+/// in-group position at another epoch, a stride past the live mask.
+#[test]
+fn a_peer_scan_leg_at_a_position_not_the_tables_answers_restart_reading_nothing() {
+    use inf_fabric::{ScanEnd, ScanPosition, decode_scan_reply};
+    let (rig, _) = scan_rig(3);
+    let nz = |n| core::num::NonZeroU32::new(n).expect("nonzero");
+    let documents = scan_program(Projection::Documents);
+    let first = scan_leg(&rig, &documents, None, (2_048, 1)).expect("a reply");
+    let first = decode_scan_reply(&first, nz(2_048), nz(1)).expect("read");
+    let (instance, home, epoch, stride, slot) = match first.next.expect("a budget's next") {
+        ScanPosition::Boundary { instance, home } => (instance, home, 0, 0, 0),
+        ScanPosition::InGroup { instance, home, epoch, stride, slot } => {
+            (instance, home, epoch, stride, slot)
+        }
+    };
+    let other = instance.checked_add(1).expect("a stamp under the maximum");
+    let positions = [
+        ScanPosition::Boundary { instance: other, home },
+        ScanPosition::InGroup { instance, home, epoch: epoch + 1, stride, slot },
+        ScanPosition::InGroup { instance, home, epoch, stride: u32::MAX, slot },
+    ];
+    for at in positions {
+        let bytes = scan_leg(&rig, &documents, Some(at), (2_048, 1)).expect("a reply");
+        let reply = decode_scan_reply(&bytes, nz(2_048), nz(1)).expect("read");
+        assert_eq!(
+            (reply.end, reply.next, reply.body.len()),
+            (ScanEnd::Restart, None, 0),
+            "{at:?}"
+        );
+    }
+}
+
+/// D8.2's `Scan` row (ADR-0237 A2): a scan page's stub is fetched at
+/// `(b"", pk)` on its owner and judged now, as a point: found, its one item;
+/// absent or expired, nothing; not a document, its position alone. A `Scan`
+/// fetch with no `at`, a key in `at`, a count program, or off its owner is
+/// the peer's refusal. The plant `inf_canary_ql_scan_fetch_refused` refuses
+/// the row: the found stub answers `None`, red.
+#[test]
+fn a_scan_pages_stub_is_fetched_as_a_point_on_its_owner() {
+    use inf_fabric::{LegPosition, QueryLeg, decode_fetch_reply};
+    let (rig, keys) = scan_rig(1);
+    let deadline = Nanos(rig.clock.now().0 + 10_000_000);
+    let (gone, string, theirs) = (key_on(&rig, "g", 1), key_on(&rig, "s", 1), key_on(&rig, "t", 0));
+    let expired = key_on(&rig, "e", 1);
+    set_until(&rig, &string, "hello", Nanos(u64::MAX / 2));
+    set_until(&rig, &expired, r#"{"v":1}"#, deadline);
+    let documents = scan_program(Projection::Documents);
+    let fetch = |program: &[u8], key: &'static [u8], pk: &[u8]| {
+        answered(&rig, QueryLeg::Fetch { program, at: Some(LegPosition { key, pk }) })
+    };
+    let at = LegPosition { key: b"", pk: &keys[0] };
+    let found = fetch(&documents, b"", &keys[0]).expect("the row is served");
+    let page = decode_fetch_reply(&found, at).expect("one record at its position");
+    assert_eq!((page.end, page.items.len()), (LegEnd::Exhausted, 1), "found");
+    assert_eq!(fetch(&documents, b"", &gone).expect("a page"), b"\x00\x00\x00", "absent");
+    let not_doc = fetch(&documents, b"", &string).expect("a page");
+    let page = decode_fetch_reply(&not_doc, LegPosition { key: b"", pk: &string }).expect("a page");
+    assert_eq!(page.items.len(), 0, "not a document: rejected");
+    let shared = &rig.cells[1].plane.shared;
+    let before = shared.now.replace(Nanos(deadline.0 + 1_000_000));
+    let past = fetch(&documents, b"", &expired);
+    shared.now.set(before);
+    assert_eq!(past.expect("a page"), b"\x00\x00\x00", "expired: absent at the read");
+    let none = answered(&rig, QueryLeg::Fetch { program: &documents, at: None });
+    assert_eq!(none, None, "a scan fetch with no record");
+    assert_eq!(fetch(&documents, b"k", &keys[0]), None, "a key in its at");
+    assert_eq!(fetch(&scan_program(Projection::Count), b"", &keys[0]), None, "a count program");
+    assert_eq!(fetch(&documents, b"", &theirs), None, "off its owner");
+}
+
+/// D8.2's `Scan` row judges a stub's record by the residual now (ADR-0237
+/// D8.3): a live document the residual refuses is rejected, no item, as a
+/// point's is; the same record under a residual it meets is found, the
+/// control. Red with the row's residual dropped.
+#[test]
+fn a_scan_pages_stub_the_residual_refuses_now_is_rejected() {
+    use inf_fabric::{LegPosition, QueryLeg, decode_fetch_reply};
+    use inf_query::predicate::{CmpOp, Constant, Predicate, encode as encode_predicate};
+    let (rig, keys) = scan_rig(1);
+    let gated = |at_least: i64| {
+        let path = inf_doc::path::compile(b"$.v").expect("path");
+        let residual = Predicate::Cmp { op: CmpOp::Ge, path, constant: Constant::I64(at_least) };
+        let residual = Some(encode_predicate(&residual).expect("a predicate"));
+        let (projection, step) = (Projection::Documents, AccessStep::Scan);
+        let access = Access { ns: NsId(0), projection, limit: None, step, residual };
+        encode(&access).expect("a valid program").as_bytes().to_vec()
+    };
+    let at = LegPosition { key: b"", pk: &keys[0] };
+    for (at_least, items) in [(0, 1), (1, 0)] {
+        let program = gated(at_least);
+        let leg = QueryLeg::Fetch { program: &program, at: Some(at) };
+        let bytes = answered(&rig, leg).expect("the row is served");
+        let page = decode_fetch_reply(&bytes, at).expect("one record at its position");
+        assert_eq!((page.end, page.items.len()), (LegEnd::Exhausted, items), "v >= {at_least}");
+    }
+}

@@ -20,21 +20,47 @@ pub const STATEMENT_CACHE_ENTRY_SHARE_BYTES: usize = crate::partiql::STATEMENT_B
 /// beside it are bounded by the command's entry meter as well.
 pub const QL_PREDICATE_FUEL: u64 = 1 << 20;
 
-/// Index entries one leg examines (ADR-0141 D3: entries examined, not
-/// matched), so a selective residual never makes a leg unbounded work.
-/// Owner: an `INF.QL` leg's page step. Crossing: the leg ends `Budget` and
-/// the page carries a cursor. The value is `.SCAN`'s work bound per leg
-/// (ADR-0142 D7, `QL_SCAN_WORK_MAX`), so both legs of a cell cost alike.
+/// A leg's work bound, one for a cell's two kinds of leg (ADR-0241 D7): an
+/// index leg's entries examined (ADR-0141 D3: examined, not matched, so a
+/// selective residual never makes a leg unbounded work), and a `.SCAN`
+/// leg's groups loaded and occupied slots examined, which the leg hands
+/// the store's walk. Owner: an `INF.QL` leg. Crossing: the leg ends
+/// `Budget` where it stopped, and the page carries a cursor.
 pub const QL_SCAN_QUOTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(2_048 - 1);
 // A page resumed `Within` its frontier's entry re-reads that entry, so it
 // needs one more to consume one: a quota of 1 would end every such page
 // `Budget` with no position.
 const _: () = assert!(QL_SCAN_QUOTA.get() >= 2, "a resumed page reads its entry and one more");
-// A read lists, to reap after it, the expired records one leg's quota meets.
+// One step's reap is at most an eighth of the walk it follows, whatever
+// either value becomes (ADR-0241 D7).
 const _: () = assert!(
-    QL_SCAN_QUOTA.get() as usize == inf_store::limits::IDX_READ_REAPS_MAX,
-    "a read's reap list is a leg's quota"
+    inf_store::limits::IDX_READ_REAPS_MAX * 8 <= QL_SCAN_QUOTA.get() as usize,
+    "a read's reap list is at most an eighth of a leg's quota"
 );
+
+/// The least work a peer admits on a `.SCAN` leg: one group's load and its
+/// slots (ADR-0237 A2.2), the least [`inf_store::ScanWork`] the store's
+/// walk is built with. Owner: the peer's leg. Crossing: a scan leg sent
+/// less is the peer's protocol refusal.
+pub const QL_SCAN_WORK_MIN: NonZeroU32 = inf_store::ScanWork::MIN.get();
+const _: () = assert!(
+    QL_SCAN_WORK_MIN.get() as usize == inf_store::limits::INDEX_GROUP_SLOTS + 1,
+    "a group's load and its slots"
+);
+// Every scan leg moves its position: it loads its group and examines one
+// occupied slot before it can stop, and the quota pays a whole group.
+const _: () = assert!(
+    QL_SCAN_QUOTA.get() >= QL_SCAN_WORK_MIN.get(),
+    "a scan leg's quota pays one whole group"
+);
+
+/// The soft mark of a `.SCAN` leg's budgets (ADR-0141 D5): with any of its
+/// items, bytes or work at or past three quarters, a leg ends at the next
+/// home-group boundary, so a resumed page rarely starts inside a group.
+/// Owner: the scan leg, which hands it to the walk. Crossing: the leg ends
+/// `Budget` at a boundary position.
+pub const QL_SCAN_SOFT: inf_store::SoftMark =
+    inf_store::SoftMark::new(3, NonZeroU32::MIN.saturating_add(3));
 
 /// Bytes of an `INF.QL` cursor token before base64 (ADR-0142 D4, D7, A2.3)
 /// at its longest, a count drain's: the 24-byte header, `index_id` 4,

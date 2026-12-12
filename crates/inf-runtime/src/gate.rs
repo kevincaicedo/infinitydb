@@ -424,6 +424,14 @@ impl<V, C: Cleanup<V>> FabricGate<V, C> {
         Some(GateUnits { book: Rc::clone(&self.units), count, free: Cell::new(count) })
     }
 
+    /// The units this gate has not issued: the most a task admitted now may
+    /// take.
+    pub fn units_free(&self) -> u32 {
+        let (issued, max) = (self.units.issued.get(), self.units.max);
+        debug_assert!(issued <= max, "the gate issues at most its units");
+        max - issued
+    }
+
     /// Reserves a holder for one request under one of `units`, and mints its
     /// key from the holder's handle before it is published (ADR-0194 A2's
     /// named reservation). The permit is registered after a successful send

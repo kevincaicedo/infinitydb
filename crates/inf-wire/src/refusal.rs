@@ -117,6 +117,8 @@ refusal_table! {
         /// A producer cell's reply streams: its stream slots, version
         /// references, retained bytes and own results (ADR-0229 D9, D11).
         Reply => "reply";
+        /// A cell's parked `.SCAN` legs (ADR-0241 D6).
+        Scan => "scan";
     ]
 }
 
@@ -136,6 +138,8 @@ mod tests {
         assert_eq!(namespace.render(), "ERR namespace identity space exhausted");
         let busy = Refusal::CapacityBusy(Domain::TieredNamespace);
         assert_eq!(busy.render(), "TRYAGAIN tiered namespace capacity in use");
+        let scan = Refusal::CapacityBusy(Domain::Scan);
+        assert_eq!(scan.render(), "TRYAGAIN scan capacity in use");
         let limit = Refusal::LimitReached(Domain::TieredNamespace);
         assert_eq!(limit.render(), "ERR tiered namespace limit reached");
         assert_eq!(Refusal::LimitReached(Domain::Catalog).render(), "ERR catalog limit reached");

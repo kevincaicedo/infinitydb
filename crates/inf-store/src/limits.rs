@@ -38,13 +38,22 @@ pub const IDX_ALIAS_REHASH_MAX: usize = 16;
 /// allocates nothing. Crossing (a 9th view member) ⇒ `AliasWalk::Over`.
 pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 
-/// Expired records one read of an index lists to reap after its call
-/// ([`Keyspace::with_index`](crate::Keyspace::with_index)), an `INF.QL`
-/// leg's scan quota of entries: a leg meets a record whose deadline passed
-/// under its stale entry and passes it as absent; the first this many it
-/// meets are reaped by the store's expiry path once the read returns.
-/// Crossing: the record is not listed, and the expiry wheel reaps it.
-pub const IDX_READ_REAPS_MAX: usize = 2_048;
+/// Expired records one read lists to reap after its call, an index read's
+/// ([`Keyspace::with_index`](crate::Keyspace::with_index)) or a `.SCAN`
+/// leg's ([`Keyspace::with_scan`](crate::Keyspace::with_scan)): a read
+/// passes a record whose deadline passed as absent, and the first this many
+/// it meets are reaped by the store's expiry path once the read returns, so
+/// one step's reap stays an eighth of the walk it follows (ADR-0241 D7).
+/// Crossing: the record is not listed, and the expiry wheel or a later read
+/// reaps it; no reply moves.
+pub const IDX_READ_REAPS_MAX: usize = 256;
+
+/// Slots in one control group of the record table: the unit a probe loads
+/// and a `.SCAN` position's `slot` indexes (ADR-0241 D4.1). Owner: the
+/// record table. Crossing: a cursor whose `slot` is at or past it is
+/// refused by its decoder; a scan leg's least work is one group's load and
+/// its slots.
+pub const INDEX_GROUP_SLOTS: usize = 16;
 
 /// The least time between two log lines for one (index, limit) on a cell
 /// when a read's alias walk passes that limit (ADR-0215 D5): a read inside

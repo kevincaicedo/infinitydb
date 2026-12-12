@@ -16,7 +16,11 @@
 //! never a page. A count leg's reply is its `CountReply`, written whole.
 //! A leg that reads nothing answers its refusal's class, typed, for the
 //! coordinator to compose the round's reply; a leg that errs answers the
-//! statement's error line, its outcome `Error`.
+//! statement's error line, its outcome `Error`. A scan leg walks its cell's
+//! record table from its position under the work and items it was sent,
+//! each refused off its row (ADR-0237 A2.2), and answers one `ScanReply`;
+//! it meets its cell's pace first (ADR-0241 D6): it walks at once, parks
+//! for its pace's fire, which answers it then, or answers `Busy`.
 
 use core::num::NonZeroU32;
 
@@ -24,17 +28,27 @@ use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
     CountEnd, CountReply, HeadOverGap, InlineRefused, LegEnd, LegPosition, LegRefusal, PageReply,
-    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, encode_count_reply, encode_page_reply,
+    PageReplyWriter, QueryLeg, QueryResume, QuerySeek, ScanCounts, ScanEnd, ScanItems,
+    ScanPosition, ScanReply, ScanReplyWriter, encode_count_reply, encode_page_reply,
+    encode_scan_reply,
 };
 use inf_query::access::{Access, AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
-    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, StubRequest, Unfit,
-    Unheld, count_point, run_count_leg, run_leg, run_point, run_stub_fetch,
+    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, ScanLegEnd, ScanRequest,
+    ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg, run_point,
+    run_scan_count_leg, run_scan_leg, run_stub_fetch,
 };
-use inf_query::limits::QL_SCAN_QUOTA;
+use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA};
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
-use inf_store::{IndexBinding, IndexReadRefusal, Lent, NsId, OpError, SlotRouter};
+use inf_store::limits::INDEX_GROUP_SLOTS;
+use inf_store::{
+    IndexBinding, IndexReadRefusal, Lent, NsId, OpError, ScanPos, ScanRestart, ScanView,
+    ScanWithin, ScanWork, SlotRouter,
+};
+
+use super::scan_cell::{PeerArrival, Restarted};
+use super::scan_pace::PaceToken;
 use inf_wire::{Domain, Refusal};
 
 use super::stream_producer::{FetchOpen, Unmeasured, WithinReplyLimit, measure_fetched};
@@ -51,7 +65,7 @@ use crate::limits::{
 /// refuses an item past the allowance; the stacks at a stored document's
 /// depth.
 pub(in crate::plane) struct LegFrame {
-    bytes: Vec<u8>,
+    pub(in crate::plane) bytes: Vec<u8>,
     freeze: FreezeScratch,
 }
 
@@ -74,7 +88,7 @@ impl LegFrame {
 }
 
 /// What a leg answers its coordinator.
-enum Answer {
+pub(in crate::plane) enum Answer {
     /// The leg's page reply, `bytes[start..]` of the frame.
     Frame(usize),
     /// The statement's typed error, as its reply's line; the frame dropped.
@@ -137,7 +151,30 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
     let mut frame = shared.query_leg_frame.borrow_mut();
-    let Some(answer) = answer(shared, leg, &mut frame, Some((from, token))) else {
+    let answer = match leg {
+        // A scan leg meets its cell's pace (ADR-0241 D6), after the checks
+        // of its row, so a leg no coordinator sends never parks.
+        QueryLeg::Scan { program, at, work, items } => {
+            let ask = ScanAsk { at, work, items };
+            match scan_checked(program, &ask) {
+                None => None,
+                Some(leg) => {
+                    let now = shared.now.get();
+                    match shared.scan.arrive_peer(shared, (from, token), (program, ask), now) {
+                        PeerArrival::Walk(paced) => {
+                            Some(scan_answer(shared, leg, paced, &mut frame))
+                        }
+                        PeerArrival::Parked => return,
+                        PeerArrival::Busy => Some(scan_busy(&mut frame.bytes, ask.items)),
+                    }
+                }
+            }
+        }
+        leg @ (QueryLeg::Range { .. } | QueryLeg::Count { .. } | QueryLeg::Fetch { .. }) => {
+            answer(shared, leg, &mut frame, Some((from, token)))
+        }
+    };
+    let Some(answer) = answer else {
         staged.push((from, token, StagedReply::Refused));
         return;
     };
@@ -161,8 +198,9 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
 /// answer a peer's `QueryOp` gets, its reply's bytes read in place from the
 /// frame by `read`, or the statement's error line. The frame is borrowed
 /// for the call alone, so `read` decodes what it keeps before the leg
-/// returns. `None`: a leg the peer refuses as a protocol error, and a
-/// fetch, which its coordinator reads through [`fetch_here`].
+/// returns. `None`: a leg the peer refuses as a protocol error, a fetch,
+/// which its coordinator reads through [`fetch_here`], and a scan leg,
+/// which walks behind its pace's token through [`run_scan_here`].
 pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
     shared: &Shared<O, F>,
     leg: QueryLeg<'_>,
@@ -194,7 +232,287 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             count_answer(shared, program, resume, bound, frame)
         }
         QueryLeg::Fetch { program, at } => fetch_answer(shared, program, at, frame, from?),
+        // A scan leg walks only behind its cell's pace (ADR-0241 D6): its
+        // walk takes the pace's token, which no arm here holds.
+        QueryLeg::Scan { .. } => None,
     }
+}
+
+/// Runs this cell's own scan leg in place behind its pace's token
+/// (ADR-0241 D6), its reply's bytes read from the frame by `read`, as
+/// [`run_here`] reads a range leg's. `None`: a leg off its rows.
+pub(super) fn run_scan_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, T>(
+    shared: &Shared<O, F>,
+    (program, ask): (&[u8], ScanAsk),
+    paced: PaceToken,
+    read: impl FnOnce(Result<&[u8], &'static str>) -> T,
+) -> Option<T> {
+    let leg = scan_checked(program, &ask)?;
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    match scan_answer(shared, leg, paced, &mut frame) {
+        Answer::Error(line) => Some(read(Err(line))),
+        Answer::Frame(at) => Some(read(Ok(&frame.bytes[at..]))),
+        // A scan leg opens no stream (ADR-0237 A2.3).
+        Answer::Stream(..) => None,
+    }
+}
+
+/// A scan leg's question, as the wire carries it (ADR-0237 A2.1).
+#[derive(Clone, Copy)]
+pub(in crate::plane) struct ScanAsk {
+    pub(in crate::plane) at: Option<ScanPosition>,
+    pub(in crate::plane) work: NonZeroU32,
+    pub(in crate::plane) items: Option<NonZeroU32>,
+}
+
+/// A documents scan leg's sink: the codec's scan writer over the plane's leg
+/// frame, which holds the reply's allowance.
+struct ScanFrameSink<'f> {
+    writer: ScanReplyWriter<'f>,
+    freeze: &'f mut FreezeScratch,
+}
+
+impl ScanSink for ScanFrameSink<'_> {
+    /// The reply's first byte in the frame, and whether the leg ended inside
+    /// a home group.
+    type Closed = Result<(usize, bool), HeadOverGap>;
+
+    fn inline(
+        &mut self,
+        pk: &[u8],
+        stored_len: usize,
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), OpError>,
+    ) -> Result<(), Unheld> {
+        let freeze = &mut *self.freeze;
+        let body = |frame: &mut Vec<u8>| write(frame, freeze);
+        self.writer.inline_item(pk, stored_len, body).map_err(|refused| match refused {
+            InlineRefused::Item(_) => Unheld::Unfit,
+            InlineRefused::Write(error) => Unheld::Store(error),
+            InlineRefused::BodyLength => Unheld::BodyLength,
+        })
+    }
+
+    fn stub(&mut self, pk: &[u8], stored_len: u64) -> Result<(), Unfit> {
+        self.writer.stub_item(pk, stored_len).map_err(|_| Unfit)
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        let allowance = QL_LEG_BYTES_MAX as u64;
+        (allowance.saturating_sub(self.writer.room() as u64), allowance)
+    }
+
+    fn close(self, end: ScanLegEnd, next: Option<ScanPos<'_>>) -> Self::Closed {
+        let end = match end {
+            ScanLegEnd::Exhausted => ScanEnd::Exhausted,
+            ScanLegEnd::Budget => ScanEnd::Budget,
+        };
+        let in_group = next.is_some_and(|pos| pos.within().is_some());
+        self.writer.finish(end, next.map(wire_position)).map(|start| (start, in_group))
+    }
+}
+
+/// A walk's position as the wire carries it.
+fn wire_position(pos: ScanPos<'_>) -> ScanPosition {
+    let (instance, home) = (pos.instance(), pos.home());
+    match pos.within() {
+        None => ScanPosition::Boundary { instance, home },
+        Some(ScanWithin { epoch, stride, slot }) => {
+            ScanPosition::InGroup { instance, home, epoch, stride, slot }
+        }
+    }
+}
+
+/// A wire position judged against the live table (ADR-0141 A1.2): another
+/// instance, an in-group position at another epoch, or a stride past the
+/// live mask is `ScanRestart`, its cause for its counter.
+fn live_position<'v>(
+    view: &ScanView<'v>,
+    at: Option<ScanPosition>,
+) -> Result<Option<ScanPos<'v>>, Restarted> {
+    let judged = match at {
+        None => return Ok(None),
+        Some(ScanPosition::Boundary { instance, home }) => {
+            ScanPos::boundary(view, instance.get(), home)
+        }
+        Some(ScanPosition::InGroup { instance, home, epoch, stride, slot }) => {
+            ScanPos::in_group(view, instance.get(), home, ScanWithin { epoch, stride, slot })
+        }
+    };
+    judged.map(Some).map_err(|restart| match restart {
+        ScanRestart::Instance => Restarted::Instance,
+        ScanRestart::Epoch => Restarted::Epoch,
+        ScanRestart::Stride => Restarted::Stride,
+        ScanRestart::Slot => {
+            // `scan_checked` refused it before the walk (ADR-0237 A2.2).
+            debug_assert!(false, "a scan leg's slot past a group reached its walk");
+            Restarted::Stride
+        }
+    })
+}
+
+/// A scan leg on ADR-0237 A2.2's rows: its program decoded once, a `.SCAN` of the
+/// projection its `items` names, its work a walk's, its position's slot
+/// inside a group.
+struct ScanLeg {
+    access: Access,
+    at: Option<ScanPosition>,
+    work: ScanWork,
+    items: Option<NonZeroU32>,
+}
+
+/// A scan leg's bounds and program checked on ADR-0237 A2.2's rows: `work` from
+/// `QL_SCAN_WORK_MIN` (`ScanWork`'s least) to `QL_SCAN_QUOTA`, read before
+/// the program, as a count leg's bound is; a documents leg's `items` at
+/// most `QL_PAGE_ITEMS_MAX`; a position's `slot` inside a group; then a
+/// `.SCAN` of the projection its `items` names. `None`: the peer's
+/// protocol refusal.
+fn scan_checked(program: &[u8], ask: &ScanAsk) -> Option<ScanLeg> {
+    let work = ScanWork::new(ask.work.get()).filter(|work| work.get() <= QL_SCAN_QUOTA)?;
+    let slot = match ask.at {
+        Some(ScanPosition::InGroup { slot, .. }) => usize::from(slot),
+        Some(ScanPosition::Boundary { .. }) | None => 0,
+    };
+    let items_on_row = ask.items.is_none_or(|items| items.get() <= QL_PAGE_ITEMS_MAX);
+    if !items_on_row || slot >= INDEX_GROUP_SLOTS {
+        return None;
+    }
+    let access = AccessProgram::from_bytes(program).ok()?.decode();
+    match (&access.step, access.projection, ask.items) {
+        (AccessStep::Scan, Projection::Documents, Some(_))
+        | (AccessStep::Scan, Projection::Count, None) => {}
+        (AccessStep::Scan, Projection::Documents, None)
+        | (AccessStep::Scan, Projection::Count, Some(_))
+        | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, _, _) => return None,
+    }
+    Some(ScanLeg { access, at: ask.at, work, items: ask.items })
+}
+
+/// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
+/// cell's table of the program's namespace, behind its pace's token.
+fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    leg: ScanLeg,
+    _paced: PaceToken,
+    frame: &mut LegFrame,
+) -> Answer {
+    let ScanLeg { access, at, work, items } = leg;
+    let residual = access.residual.as_ref().map(PredicateVm::new);
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let mut meter = EntryMeter::new();
+    let LegFrame { bytes, freeze } = frame;
+    bytes.clear();
+    let now = shared.now.get();
+    let Some(items) = items else {
+        let counted = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
+            let from = live_position(view, at)?;
+            let counted = run_scan_count_leg(view, from, residual.as_ref(), work, &mut meter);
+            Ok(counted.map(|leg| (leg.matched, leg.examined, leg.next.map(wire_position))))
+        });
+        let reply = match counted {
+            None => {
+                shared.scan.note_leg(false);
+                scan_whole(ScanEnd::Exhausted, ScanCounts::default())
+            }
+            Some(Err(cause)) => {
+                shared.scan.note_restart(cause);
+                scan_whole(ScanEnd::Restart, ScanCounts::default())
+            }
+            Some(Ok(Err(error))) => return dropped(bytes, error_text(error)),
+            Some(Ok(Ok((matched, examined, next)))) => {
+                shared.scan.note_leg(matches!(next, Some(ScanPosition::InGroup { .. })));
+                let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
+                ScanReply { end, next, body: ScanCounts { matched, examined } }
+            }
+        };
+        encode_scan_reply(&reply, bytes);
+        return Answer::Frame(0);
+    };
+    let request = ScanRequest { residual: residual.as_ref(), items, work };
+    let read = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
+        let from = live_position(view, at)?;
+        let writer = ScanReplyWriter::begin(bytes, QL_LEG_BYTES_MAX);
+        Ok(run_scan_leg(view, from, &request, &mut meter, ScanFrameSink { writer, freeze }))
+    });
+    match read {
+        None => {
+            shared.scan.note_leg(false);
+            scan_frame(bytes, scan_whole(ScanEnd::Exhausted, ScanItems::new()))
+        }
+        Some(Err(cause)) => {
+            shared.scan.note_restart(cause);
+            scan_frame(bytes, scan_whole(ScanEnd::Restart, ScanItems::new()))
+        }
+        Some(Ok(Ok(Ok((start, in_group))))) => {
+            shared.scan.note_leg(in_group);
+            Answer::Frame(start)
+        }
+        Some(Ok(Ok(Err(HeadOverGap)))) => {
+            debug_assert!(false, "a scan leg's head fits its gap");
+            dropped(bytes, ERR_LEG_INTERNAL)
+        }
+        Some(Ok(Err(error))) => dropped(bytes, error_text(error)),
+    }
+}
+
+/// A scan reply that carries no position: an empty table, a restart, or a
+/// full parked set.
+pub(in crate::plane) fn scan_whole<B>(end: ScanEnd, body: B) -> ScanReply<B> {
+    ScanReply { end, next: None, body }
+}
+
+/// `reply` as the frame's whole reply; what the leg wrote before is dropped.
+fn scan_frame(bytes: &mut Vec<u8>, reply: ScanReply<ScanItems<'_>>) -> Answer {
+    bytes.clear();
+    encode_scan_reply(&reply, bytes);
+    Answer::Frame(0)
+}
+
+/// A scan leg refused at a full parked set: `Busy`, nothing walked, its body
+/// empty of the kind its leg reads (ADR-0237 A2.3).
+fn scan_busy(bytes: &mut Vec<u8>, items: Option<NonZeroU32>) -> Answer {
+    bytes.clear();
+    match items {
+        Some(_) => encode_scan_reply(&scan_whole(ScanEnd::Busy, ScanItems::new()), bytes),
+        None => encode_scan_reply(&scan_whole(ScanEnd::Busy, ScanCounts::default()), bytes),
+    }
+    Answer::Frame(0)
+}
+
+/// A parked scan leg walked at its pace's fire: its reply, as its `Reply`
+/// carries it, or `Refused` for a leg the peer refuses.
+pub(in crate::plane) enum Walked {
+    Reply(OwnedReply),
+    Refused,
+}
+
+/// A parked scan leg's walk at its pace's fire (ADR-0241 D6), behind the
+/// fire's token, written into a reply buffer of its own, one chunk at most:
+/// the frame's bytes, or the statement's error line with its outcome
+/// `Error`. A parked leg holds its program's bytes alone, so it is decoded
+/// again here.
+pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    program: &[u8],
+    ask: ScanAsk,
+    paced: PaceToken,
+) -> Walked {
+    let Some(leg) = scan_checked(program, &ask) else {
+        return Walked::Refused;
+    };
+    let mut frame = shared.query_leg_frame.borrow_mut();
+    let answer = scan_answer(shared, leg, paced, &mut frame);
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
+    match answer {
+        Answer::Error(text) => w.error(text),
+        Answer::Frame(at) => w.encoded(&frame.bytes[at..]),
+        // A scan leg opens no stream (ADR-0237 A2.3).
+        Answer::Stream(..) => {
+            debug_assert!(false, "a scan leg opens no stream");
+            w.error(ERR_LEG_INTERNAL);
+        }
+    }
+    Walked::Reply(reply.finish())
 }
 
 /// Whether this cell owns `key`, `cell_of(slot_of(key))`: a point is read
@@ -364,13 +682,8 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let now = shared.now.get();
     let (record, read) = match (&access.step, access.projection, at) {
         (AccessStep::PkGet { key }, Projection::Documents, None) => {
-            if !owns(shared, key) {
-                return None;
-            }
-            let read = shared.store.borrow_mut().with_point(access.ns, key, now, |point| {
-                let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
-                run_point(&point, key, residual.as_ref(), &mut meter, FrameSink { writer, freeze })
-            });
+            let into = (&mut *bytes, &mut *freeze, allowance);
+            let read = point_read(shared, (access.ns, key), residual.as_ref(), &mut meter, into)?;
             (&key[..], read)
         }
         (
@@ -409,10 +722,21 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             };
             (at.pk, read)
         }
+        // A scan page's stub, read as a point at `(b"", pk)` on its owner
+        // (ADR-0237 A2, D8.2's `Scan` row). The plant refuses the row, as
+        // every `Scan` fetch was refused before it.
+        (AccessStep::Scan, Projection::Documents, Some(at))
+            if at.key.is_empty() && !cfg!(inf_canary_ql_scan_fetch_refused) =>
+        {
+            let into = (&mut *bytes, &mut *freeze, allowance);
+            let read = point_read(shared, (access.ns, at.pk), residual.as_ref(), &mut meter, into)?;
+            (at.pk, read)
+        }
         (AccessStep::PkGet { .. }, Projection::Documents, Some(_))
         | (AccessStep::IndexRange { .. }, Projection::Documents, None)
         | (AccessStep::PkGet { .. } | AccessStep::IndexRange { .. }, Projection::Count, _)
-        | (AccessStep::Scan, _, _) => return None,
+        | (AccessStep::Scan, Projection::Documents, _)
+        | (AccessStep::Scan, Projection::Count, _) => return None,
     };
     Some(match read {
         Ok(Ok(start)) => Fetched::Page(start),
@@ -423,6 +747,26 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Err(LegError::Unfit) => Fetched::Unfit(record.to_vec()),
         Err(error) => Fetched::Line(error_text(error)),
     })
+}
+
+/// A record read and judged as a point on its key's owner, a `$key`
+/// point's or a scan page's stub's (D8.2's `PkGet` and `Scan` rows),
+/// written by the leg writer under `allowance`; `None` off its owner.
+fn point_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    (ns, key): (NsId, &[u8]),
+    residual: Option<&PredicateVm>,
+    meter: &mut EntryMeter,
+    (bytes, freeze, allowance): (&mut Vec<u8>, &mut FreezeScratch, usize),
+) -> Option<Result<Result<usize, HeadOverGap>, LegError>> {
+    if !owns(shared, key) {
+        return None;
+    }
+    let now = shared.now.get();
+    Some(shared.store.borrow_mut().with_point(ns, key, now, |point| {
+        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, allowance);
+        run_point(&point, key, residual, meter, FrameSink { writer, freeze })
+    }))
 }
 
 /// A fetch's match past one leg's bytes opened as a read stream under the

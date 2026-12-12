@@ -31,6 +31,17 @@
 //! | the decoder reads what is declared: [`IndexDeclaration`]'s one constructor | type |
 //! | no record is `Dropping`: the seed drops it, no row writes it | test only: a decode rule |
 
+// ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
+
 use inf_log::NsId;
 
 use super::IndexCatalog;

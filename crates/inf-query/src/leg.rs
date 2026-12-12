@@ -31,10 +31,13 @@ use core::num::NonZeroU32;
 
 use inf_doc::FreezeScratch;
 use inf_doc::path::{EntryMeter, EvalError};
-use inf_store::{IndexMember, IndexView, OpError, PointRead, PointView, Resolved};
+use inf_store::{
+    IndexMember, IndexView, OpError, PointRead, PointView, Resolved, ScanBudget, ScanPos,
+    ScanRecord, ScanStep, ScanStop, ScanView, ScanVisitor, ScanWork, SoftMark,
+};
 
 use crate::access::RangeEdge;
-use crate::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
+use crate::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA, QL_SCAN_SOFT};
 use crate::page::{PageEnd, PageError, PagePosition, RangePager, ScanEnd, Seek};
 use crate::predicate::{PredicateEvalError, PredicateVm};
 
@@ -613,4 +616,241 @@ impl<S: LegSink> Leg<S> {
         self.pass(key, pk);
         self.held += 1;
     }
+}
+
+/// A `.SCAN` documents leg's question (ADR-0237 A2.1, A2.2): at most
+/// `items` matches under `work`, the peer's checked bounds.
+pub struct ScanRequest<'r> {
+    pub residual: Option<&'r PredicateVm>,
+    pub items: NonZeroU32,
+    pub work: ScanWork,
+}
+
+/// How a scan leg ended (ADR-0237 A2.3): its cell's table walked to its end,
+/// or a budget reached where its walk stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanLegEnd {
+    Exhausted,
+    Budget,
+}
+
+/// Where a scan leg writes its matches, each at `(b"", pk)`, then its end
+/// and next position once. As [`LegSink`], the sink holds the reply's
+/// allowance and charges each match before a byte of it is written.
+pub trait ScanSink {
+    /// What the sink answers once its reply is closed.
+    type Closed;
+
+    /// A match at `pk`, its stored bytes `stored_len` long, written by
+    /// `write` into the sink's frame.
+    ///
+    /// # Errors
+    /// [`Unheld`], as [`LegSink::inline`].
+    fn inline(
+        &mut self,
+        pk: &[u8],
+        stored_len: usize,
+        write: impl FnOnce(&mut Vec<u8>, &mut FreezeScratch) -> Result<(), OpError>,
+    ) -> Result<(), Unheld>;
+
+    /// A stub at `pk`: a first match over the leg's allowance.
+    ///
+    /// # Errors
+    /// [`Unfit`]: the reply holds an item, or the stub is past the allowance.
+    fn stub(&mut self, pk: &[u8], stored_len: u64) -> Result<(), Unfit>;
+
+    /// The stored bytes the reply holds and its allowance, for the soft mark.
+    fn bytes(&self) -> (u64, u64);
+
+    /// The leg's end and where its walk stopped; it takes the sink.
+    fn close(self, end: ScanLegEnd, next: Option<ScanPos<'_>>) -> Self::Closed;
+}
+
+/// A scan documents leg in flight: its sink, the matches it holds, and the
+/// first error its judge met, which ends the walk.
+struct ScanLeg<'r, 'm, S: ScanSink> {
+    sink: S,
+    request: &'r ScanRequest<'r>,
+    meter: &'m mut EntryMeter,
+    held: u32,
+    error: Option<LegError>,
+}
+
+impl<'a, S: ScanSink> ScanVisitor<'a> for ScanLeg<'_, '_, S> {
+    fn record(&mut self, record: ScanRecord<'a>) -> ScanStep {
+        let ScanRecord::Document(doc) = record else { return ScanStep::Consumed };
+        match judge(&doc.member(), None, self.request.residual, self.meter) {
+            Err(error) => self.failed(error),
+            // A walk hands live records alone: `Before` and `Expired` need a
+            // resume or a deadline it never hands.
+            Ok(Record::Before | Record::Expired | Record::Rejected) => ScanStep::Consumed,
+            Ok(Record::Matched) => self.buffer(&doc),
+        }
+    }
+
+    fn soft_reached(&self, soft: SoftMark) -> bool {
+        let (bytes, allowance) = self.sink.bytes();
+        soft.reached(u64::from(self.held), u64::from(self.request.items.get()))
+            || soft.reached(bytes, allowance)
+    }
+}
+
+impl<S: ScanSink> ScanLeg<'_, '_, S> {
+    fn failed(&mut self, error: LegError) -> ScanStep {
+        self.error = Some(error);
+        ScanStep::Before
+    }
+
+    /// Hands a match to the sink at `(b"", pk)`: inside the allowance, or a
+    /// stub when it is the leg's first; else the leg ends before it.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: the leg ends once `held` reaches `items`, a `u32`"
+    )]
+    fn buffer(&mut self, doc: &PointView<'_>) -> ScanStep {
+        let pk = doc.member().key();
+        let stored_len = doc.stored_len();
+        let stored = usize::try_from(stored_len).unwrap_or(usize::MAX);
+        let write =
+            |frame: &mut Vec<u8>, freeze: &mut FreezeScratch| doc.write_stored(frame, freeze);
+        match self.sink.inline(pk, stored, write) {
+            Ok(()) => {
+                self.held += 1;
+                // The plant: the item budget rounds up to the group's end.
+                let full = self.held >= self.request.items.get();
+                if full && !cfg!(inf_canary_scan_quota_to_group_end) {
+                    return ScanStep::ConsumedLast;
+                }
+                return ScanStep::Consumed;
+            }
+            Err(Unheld::Store(error)) => return self.failed(LegError::Store(error)),
+            Err(Unheld::BodyLength) => return self.failed(LegError::BodyLength),
+            Err(Unheld::Unfit) => {}
+        }
+        if self.held > 0 {
+            return ScanStep::Before;
+        }
+        if self.sink.stub(pk, u64::from(stored_len)).is_err() {
+            return self.failed(LegError::Unfit);
+        }
+        self.held = 1;
+        ScanStep::ConsumedLast
+    }
+}
+
+/// Runs one `.SCAN` documents leg on `view`'s table from `from` into `sink`
+/// (ADR-0141 D5; ADR-0237 A2.2): its matches at `(b"", pk)`, then its end
+/// and the position its walk stopped at, issued by the live table.
+///
+/// # Errors
+/// [`LegError`]: the residual's, the store's, or `Unfit`.
+pub fn run_scan_leg<'a, S: ScanSink>(
+    view: &mut ScanView<'a>,
+    from: Option<ScanPos<'a>>,
+    request: &ScanRequest<'_>,
+    meter: &mut EntryMeter,
+    sink: S,
+) -> Result<S::Closed, LegError> {
+    let budget = ScanBudget { work: request.work, soft: QL_SCAN_SOFT };
+    let mut leg = ScanLeg { sink, request, meter, held: 0, error: None };
+    let stop = view.walk(from, budget, &mut leg);
+    if let Some(error) = leg.error {
+        return Err(error);
+    }
+    // A leg holds at most its items, the reader's bound (ADR-0237 A2.4); the
+    // item plant breaks it on purpose, so the leg's oracle must be what sees it.
+    debug_assert!(
+        cfg!(inf_canary_scan_quota_to_group_end) || leg.held <= request.items.get(),
+        "a scan leg past its items"
+    );
+    debug_assert!(stop_moved(from, stop), "a scan leg stopped where it started");
+    Ok(match stop {
+        ScanStop::Exhausted => leg.sink.close(ScanLegEnd::Exhausted, None),
+        ScanStop::At(next) => leg.sink.close(ScanLegEnd::Budget, Some(next)),
+    })
+}
+
+/// Whether a walk moved its leg's position (ADR-0237 A2.2): with a [`ScanWork`] a leg
+/// loads its group and examines a record before it can stop, so it never
+/// stops where it started.
+fn stop_moved(from: Option<ScanPos<'_>>, stop: ScanStop<'_>) -> bool {
+    match stop {
+        ScanStop::Exhausted => true,
+        ScanStop::At(next) => from != Some(next),
+    }
+}
+
+/// A `.SCAN` `COUNT(*)` leg's answer (ADR-0237 A2.3): the records the
+/// residual matched, the records live at the read whose home it walked,
+/// and where its walk stopped (`None`: the table's end).
+#[derive(Debug)]
+pub struct ScanCount<'a> {
+    pub matched: u32,
+    pub examined: u32,
+    pub next: Option<ScanPos<'a>>,
+}
+
+struct ScanCountLeg<'r, 'm> {
+    residual: Option<&'r PredicateVm>,
+    meter: &'m mut EntryMeter,
+    matched: u32,
+    examined: u32,
+    error: Option<LegError>,
+}
+
+impl<'a> ScanVisitor<'a> for ScanCountLeg<'_, '_> {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: each record examined costs a unit of the leg's `u32` work"
+    )]
+    fn record(&mut self, record: ScanRecord<'a>) -> ScanStep {
+        self.examined += 1;
+        let ScanRecord::Document(doc) = record else { return ScanStep::Consumed };
+        match judge(&doc.member(), None, self.residual, self.meter) {
+            Err(error) => {
+                self.error = Some(error);
+                ScanStep::Before
+            }
+            Ok(Record::Matched) => {
+                self.matched += 1;
+                ScanStep::Consumed
+            }
+            Ok(Record::Before | Record::Expired | Record::Rejected) => ScanStep::Consumed,
+        }
+    }
+
+    /// A count leg is bounded by work alone (ADR-0141 D5).
+    fn soft_reached(&self, _: SoftMark) -> bool {
+        false
+    }
+}
+
+/// Runs one `.SCAN` `COUNT(*)` leg on `view`'s table from `from` under
+/// `work`: it buffers nothing and is bounded by work alone.
+///
+/// # Errors
+/// The residual's [`LegError::Predicate`].
+pub fn run_scan_count_leg<'a>(
+    view: &mut ScanView<'a>,
+    from: Option<ScanPos<'a>>,
+    residual: Option<&PredicateVm>,
+    work: ScanWork,
+    meter: &mut EntryMeter,
+) -> Result<ScanCount<'a>, LegError> {
+    let budget = ScanBudget { work, soft: QL_SCAN_SOFT };
+    let mut leg = ScanCountLeg { residual, meter, matched: 0, examined: 0, error: None };
+    let stop = view.walk(from, budget, &mut leg);
+    if let Some(error) = leg.error {
+        return Err(error);
+    }
+    // Each record examined paid a unit of the work, and a match is one of
+    // them: the reader's two bounds (ADR-0237 A2.4).
+    debug_assert!(leg.examined <= work.get().get(), "a count leg examined past its work");
+    debug_assert!(leg.matched <= leg.examined, "a count leg matched past what it examined");
+    debug_assert!(stop_moved(from, stop), "a scan leg stopped where it started");
+    let next = match stop {
+        ScanStop::Exhausted => None,
+        ScanStop::At(next) => Some(next),
+    };
+    Ok(ScanCount { matched: leg.matched, examined: leg.examined, next })
 }

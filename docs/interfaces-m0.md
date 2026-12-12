@@ -776,14 +776,19 @@ pub enum Op<'a> {
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
     /// ADR-0141 D3, D4 (opcode 11): an INF.QL page's leg, never in a Batch,
     /// no flags; answered by Reply, read by the leg sent: a PageReply for
-    /// Range and Fetch, a CountReply for Count (ADR-0237 D6 to D8); a Fetch
-    /// past one leg's bytes by StreamReady, a read hold on that version.
+    /// Range and Fetch, a CountReply for Count, a ScanReply for Scan
+    /// (ADR-0237 D6 to D8, A2); a Fetch past one leg's bytes by StreamReady,
+    /// a read hold on that version.
     QueryOp { token: FabricToken, leg: QueryLeg<'a> },
     // QueryLeg: Range { program, resume, items, limit }   // tag 1
     //           Count { program, resume: Option<LegPosition>, bound: NonZeroU32 } // tag 2,
     //           its resume sought After its entry; a bound of 0 is a decode error
     //           Fetch { program, at: Option<LegPosition> }  // tag 3: one record, a $key
     //           point (no at) or a stub's (key, pk); read by decode_fetch_reply(bytes, at)
+    //           Scan { program, at: Option<ScanPosition>, work: NonZeroU32,
+    //           items: Option<NonZeroU32> }  // tag 4: a cell's record table walked
+    //           from at; read by decode_scan_reply(bytes, work, items), or for a
+    //           count leg decode_scan_count_reply(bytes, work) (ADR-0237 A2.3's two doors)
 }
 pub enum IdxLeg<'a> {   // leg tag byte; an unknown tag is a decode error
     ValidateCreate { id: u32, generation: u64, ns: u32, key_type: u8,

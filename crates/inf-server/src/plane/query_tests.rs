@@ -435,7 +435,9 @@ fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
     let ask = |limit| Ask { program: b"p", chunk: QL_PAGE_ITEMS, limit: NonZeroU32::new(limit) };
     let limit_of = |leg: QueryLeg<'_>| match leg {
         QueryLeg::Range { limit, .. } => limit,
-        QueryLeg::Count { .. } | QueryLeg::Fetch { .. } => panic!("a page's leg is a range leg"),
+        QueryLeg::Count { .. } | QueryLeg::Fetch { .. } | QueryLeg::Scan { .. } => {
+            panic!("a page's leg is a range leg")
+        }
     };
     let three = ask(3);
     assert_eq!(three.leg(None, 2).map(limit_of).ok(), Some(NonZeroU32::new(1)));
@@ -704,11 +706,12 @@ fn arm(failure: &QlFailure) -> usize {
         QlFailure::LegInternal => 9,
         QlFailure::Stuck => 10,
         QlFailure::Send(_) => 11,
-        QlFailure::NotServed(_) => 12,
+        QlFailure::ScanBusy => 12,
+        QlFailure::Cursor(CursorRefusal::ScanRestart) => 13,
     }
 }
 
-const ARMS: usize = 13;
+const ARMS: usize = 14;
 
 /// A reply a peer or a send answered whole: an error line, outcome `Error`.
 fn kept(line: &[u8]) -> OwnedReply {
@@ -733,6 +736,10 @@ fn every_failure(
             line("-ERR stale query, re-issue the statement\r\n"),
         ),
         (
+            QlFailure::Cursor(CursorRefusal::ScanRestart),
+            line("-ERR scan restarted, re-issue the statement\r\n"),
+        ),
+        (
             QlFailure::Refused(LegRefusal::Unbound),
             line("-ERR stale query, re-issue the statement\r\n"),
         ),
@@ -752,10 +759,7 @@ fn every_failure(
             QlFailure::Send(kept(b"-ERR cross-cell execution failed\r\n")),
             line("-ERR cross-cell execution failed\r\n"),
         ),
-        (
-            QlFailure::NotServed(NOT_SERVED_SCAN),
-            line("-ERR 'inf.ql' a .SCAN statement is not served by this build\r\n"),
-        ),
+        (QlFailure::ScanBusy, line("-TRYAGAIN scan capacity in use\r\n")),
     ]
 }
 
@@ -784,6 +788,24 @@ fn every_failure_answers_its_line_with_outcome_error() {
         }
         assert!(arms.iter().all(|&hit| hit), "a row for every arm: {arms:?}");
     }
+}
+
+/// Each cursor refusal answers a line no other one answers (ADR-0172 D1),
+/// so a stale index cursor and a restarted scan are told apart; the rows
+/// hold every refusal, as `arm`'s match and the test above hold them.
+#[test]
+fn each_cursor_refusal_answers_its_own_line() {
+    let rig = Rig::with_namespaces(1, &[]);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let mut lines: Vec<Vec<u8>> = every_failure(&shared)
+        .into_iter()
+        .filter(|(failure, _)| matches!(failure, QlFailure::Cursor(_)))
+        .map(|(_, line)| line)
+        .collect();
+    let rows = lines.len();
+    lines.sort();
+    lines.dedup();
+    assert_eq!(lines.len(), rows, "two cursor refusals share a line: {lines:?}");
 }
 
 /// A peer leg's error reply, as the fabric hands it over (outcome `Error`),

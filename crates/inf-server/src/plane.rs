@@ -638,6 +638,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// reused leg after leg: `QL_LEG_FRAME_BYTES_MAX`, reserved here.
     #[cfg(feature = "query")]
     query_leg_frame: RefCell<query::query_leg::LegFrame>,
+    /// The cell's pace of `.SCAN` legs (ADR-0241 D6), its timer's owner and
+    /// its counters.
+    #[cfg(feature = "query")]
+    scan: query::scan_cell::ScanCell,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
     /// not spread a listener group, the accepting cell rotates accepted
     /// sockets across the node. `handoff_next` is this cell's own cursor;
@@ -1263,6 +1267,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let producer =
             StreamMark::build(streams.streams_max).map_err(PlaneBuildError::ReplyStreams)?;
         let (timer_set, timers) = ServerTimers::build(&census).map_err(PlaneBuildError::Timers)?;
+        // A build with no query surface holds the scan pace's owner unarmed.
+        #[cfg(not(feature = "query"))]
+        let _unarmed = timers.scan_pace;
         let parked = ParkedDeques::build(cell, cells, fabric.data_credits(), &census)
             .map_err(PlaneBuildError::Parked)?;
         let units = crate::limits::gate_units(&caps);
@@ -1310,6 +1317,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let (fabric, fan_reserve) =
             PlaneFabric::new(fabric, &census).map_err(PlaneBuildError::PairCharges)?;
         let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
+        #[cfg(feature = "query")]
+        let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)
+            .map_err(PlaneBuildError::ScanWaits)?;
         let plane = ServerPlane {
             shared: Rc::new(Shared {
                 cell,
@@ -1343,6 +1353,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 producer,
                 #[cfg(feature = "query")]
                 query_leg_frame: RefCell::new(query::query_leg::LegFrame::reserved()),
+                #[cfg(feature = "query")]
+                scan,
                 accept_handoff: Cell::new(false),
                 handoff_next: Cell::new(0),
                 adopted: RefCell::new(Vec::new()),
@@ -2152,6 +2164,26 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// teardown left queued. Used only between scheduler steps.
     pub fn ack_waiting_view_for_sim(&self) -> Option<inf_runtime::WaitingView> {
         self.shared.durable.borrow().as_ref().map(|cell| cell.ack_gate.waiting_view())
+    }
+
+    /// Every unit this cell's fabric gate has not issued, held by the caller
+    /// until it drops them (`None` when none is free): the simulator holds a
+    /// cell's whole gate across a window, so every unit is some holder's and
+    /// none is free to a task the window did not count. Used only between
+    /// scheduler steps.
+    pub fn hold_free_gate_units_for_sim(&self) -> Option<inf_runtime::GateUnits> {
+        let gate = self.shared.gate.borrow();
+        let free = gate.units_free();
+        if free == 0 {
+            return None;
+        }
+        gate.units(free)
+    }
+
+    /// The units this cell's fabric gate has not issued, read between
+    /// scheduler steps.
+    pub fn gate_units_free_for_sim(&self) -> u32 {
+        self.shared.gate.borrow().units_free()
     }
 
     /// Cold-read members this cell's turns have yet to visit (its cold

@@ -75,6 +75,11 @@ pub struct IndexMember<'a> {
 }
 
 impl<'a> IndexMember<'a> {
+    /// A live record as a member: a `.SCAN` leg's, which no entry names.
+    pub(crate) fn live(record: RecordView<'a>, root: MatchValue<'a>) -> IndexMember<'a> {
+        IndexMember { key: record.key(), root, record, expired: false }
+    }
+
     /// The record's full primary key.
     #[must_use]
     pub fn key(&self) -> &'a [u8] {
@@ -306,8 +311,10 @@ impl<'a> IndexView<'a> {
         let root = doc_root_at(self.arena, self.docs, addr, record.encoded_len())?;
         let expired = record.is_expired(self.now);
         // The plant: no expired record is listed, so none is reaped.
-        if expired && self.reaps.len() < IDX_READ_REAPS_MAX && !cfg!(inf_canary_idx_read_reaps_none)
-        {
+        // The plant: the cap is read as no cap at the listing site.
+        let cap =
+            if cfg!(inf_canary_read_reaps_uncapped) { usize::MAX } else { IDX_READ_REAPS_MAX };
+        if expired && self.reaps.len() < cap && !cfg!(inf_canary_idx_read_reaps_none) {
             self.reaps.push(addr);
         }
         Some(IndexMember { key: record.key(), root, record, expired })
@@ -382,6 +389,11 @@ impl core::fmt::Debug for PointView<'_> {
 }
 
 impl<'a> PointView<'a> {
+    /// A live record read where no entry names it: a `.SCAN` leg's.
+    pub(crate) fn of(member: IndexMember<'a>, docs: &'a DocStore) -> PointView<'a> {
+        PointView { member, docs }
+    }
+
     /// The record as a member, for the legs' one `judge`.
     #[must_use]
     pub fn member(&self) -> IndexMember<'a> {

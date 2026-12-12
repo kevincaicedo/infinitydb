@@ -41,6 +41,9 @@ pub const QUERY_GATHER_HELD_BYTES: &str = "query_gather_held_bytes";
 /// The most one `INF.QL` statement has held on its cell, by capacity: a
 /// high-water, never resident bytes, so no attribution domain.
 pub const QUERY_GATHER_HELD_BYTES_MAX: &str = "query_gather_held_bytes_max";
+/// The `.SCAN` legs parked on a cell's pace, by the bytes each holds until
+/// it walks (at most its parked-set cap of legs).
+pub const SCAN_PARKED_BYTES: &str = "scan_parked_bytes";
 pub const PROCESS_RSS: &str = "process_rss";
 
 /// Whose bytes an attribution domain's INFO field counts, so a fold over
@@ -72,6 +75,7 @@ pub const ATTRIBUTION_DOMAINS: &[(&str, Population)] = &[
     (CONN_STATE_BYTES, Population::CellSum),
     (QUERY_LEG_FRAME_BYTES, Population::CellSum),
     (QUERY_GATHER_HELD_BYTES, Population::CellSum),
+    (SCAN_PARKED_BYTES, Population::CellSum),
     ("pubsub_state_bytes", Population::CellSum),
     ("log_staging_bytes", Population::CellSum),
     ("ckpt_buffer_bytes", Population::CellSum),
@@ -105,5 +109,6 @@ pub const ALL: &[&str] = &[
     QUERY_LEG_FRAME_BYTES,
     QUERY_GATHER_HELD_BYTES,
     QUERY_GATHER_HELD_BYTES_MAX,
+    SCAN_PARKED_BYTES,
     PROCESS_RSS,
 ];
