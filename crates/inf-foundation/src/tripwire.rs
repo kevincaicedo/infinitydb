@@ -35,6 +35,9 @@ pub const CONN_STATE_BYTES: &str = "conn_state_bytes";
 /// A cell's `INF.QL` leg frame, reserved with its plane: the frame's
 /// capacity and its freeze stacks.
 pub const QUERY_LEG_FRAME_BYTES: &str = "query_leg_frame_bytes";
+/// A cell's `INF.QL` statement cache: its slab and buckets by capacity,
+/// and each resident entry's text and compiled value.
+pub const QUERY_STATEMENT_CACHE_BYTES: &str = "query_statement_cache_bytes";
 /// The leg replies a cell's `INF.QL` statements hold now, by capacity, each
 /// held as its receiver until its page is written.
 pub const QUERY_GATHER_HELD_BYTES: &str = "query_gather_held_bytes";
@@ -74,6 +77,7 @@ pub const ATTRIBUTION_DOMAINS: &[(&str, Population)] = &[
     (WIRE_BUFFERS_BYTES, Population::CellSum),
     (CONN_STATE_BYTES, Population::CellSum),
     (QUERY_LEG_FRAME_BYTES, Population::CellSum),
+    (QUERY_STATEMENT_CACHE_BYTES, Population::CellSum),
     (QUERY_GATHER_HELD_BYTES, Population::CellSum),
     (SCAN_PARKED_BYTES, Population::CellSum),
     ("pubsub_state_bytes", Population::CellSum),
@@ -107,6 +111,7 @@ pub const ALL: &[&str] = &[
     WIRE_BUFFERS_BYTES,
     CONN_STATE_BYTES,
     QUERY_LEG_FRAME_BYTES,
+    QUERY_STATEMENT_CACHE_BYTES,
     QUERY_GATHER_HELD_BYTES,
     QUERY_GATHER_HELD_BYTES_MAX,
     SCAN_PARKED_BYTES,

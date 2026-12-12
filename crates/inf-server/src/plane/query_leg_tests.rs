@@ -284,7 +284,7 @@ fn the_leg_frame_retains_its_reserve_leg_after_leg() {
     let short = leg_of(&rig, &program, 1);
     assert_eq!(short, leg_of(&control, &program, 1), "the short leg's reply is a fresh frame's");
     assert_eq!(frame_gauge(&mut rig), reserve as u64, "the gauge after the legs");
-    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    let frame = rig.cells[1].plane.shared.query.leg_frame.borrow();
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "never grown");
 }
 
@@ -307,7 +307,7 @@ fn a_freeze_that_fails_partway_clears_the_frame_before_the_error_line() {
     fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
     assert_eq!(fired, 1, "the second match's freeze failed");
     assert_eq!(reply, b"-ERR document could not be read\r\n", "the error line alone");
-    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    let frame = rig.cells[1].plane.shared.query.leg_frame.borrow();
     assert!(frame.bytes.is_empty(), "the frame is cleared");
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "and kept");
 }

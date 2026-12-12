@@ -34,12 +34,15 @@ use inf_fabric::{
 };
 use inf_query::access::{AccessStep, Projection};
 use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
+use inf_query::limits::StatementCacheCapacity;
 use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
 use inf_query::merge::{
     ItemHandle, LegPage, Merge, OrderKey, PageClose, PageRoom, ReplyHandle, Shipped, Step, seek_for,
 };
 use inf_query::page::Seek;
-use inf_query::partiql::{CatalogView, QlError, compile};
+use inf_query::partiql::{
+    CatalogView, CompiledStatement, QlError, STATEMENT_BYTES_CEILING, StatementCache,
+};
 use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
 use inf_wire::{Domain, Refusal};
 
@@ -448,6 +451,63 @@ fn kept_whole<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     pasted.finish()
 }
 
+/// The query feature's cell state (ADR-0238 D5.7): the one frame a leg on
+/// this cell writes its reply into and the cell's statement cache, both
+/// reserved with the plane and dropped with it.
+pub(super) struct QueryCell {
+    /// The one frame an `INF.QL` leg on this cell writes its reply into,
+    /// reused leg after leg: `QL_LEG_FRAME_BYTES_MAX`, reserved here.
+    pub(in crate::plane) leg_frame: RefCell<query_leg::LegFrame>,
+    /// The cell's compiled statements (ADR-0238 D5), keyed under its own
+    /// derivation of the node's secret; borrowed for one synchronous lookup
+    /// at a time, never across a suspension (I7).
+    statements: RefCell<StatementCache>,
+}
+
+impl QueryCell {
+    /// Both parts, reserved before the plane serves (ADR-0146 D2). `node`
+    /// is the keyspace's own hasher, the node's secret, from which the
+    /// cache derives its key (ADR-0238 D5.1).
+    ///
+    /// # Errors
+    /// The cache's reservation refused: the plane's build fails typed.
+    pub(super) fn try_reserved(
+        node: inf_foundation::KeyHasher,
+    ) -> Result<QueryCell, std::collections::TryReserveError> {
+        // Canary: the cache keyed under the fixed test secret, whatever the
+        // node's is.
+        #[cfg(inf_canary_ql_cache_fixed_hasher)]
+        let node = {
+            let _ = node;
+            inf_foundation::KeyHasher::default()
+        };
+        let statements = StatementCache::try_new(StatementCacheCapacity::default(), node)?;
+        Ok(QueryCell {
+            leg_frame: RefCell::new(query_leg::LegFrame::reserved()),
+            statements: RefCell::new(statements),
+        })
+    }
+
+    /// `text` compiled against this cell's catalog through its cache: one
+    /// synchronous step, so neither borrow outlives it (ADR-0238 D5.2).
+    fn compile(&self, text: &[u8], store: &Keyspace) -> Result<Rc<CompiledStatement>, QlError> {
+        let mut statements = self.statements.borrow_mut();
+        statements.get_or_compile(text, &Catalog(store), STATEMENT_BYTES_CEILING)
+    }
+
+    /// The cache's bill, `query_statement_cache_bytes` (ADR-0238 D5.5).
+    pub(in crate::plane) fn statement_cache_bytes(&self) -> usize {
+        self.statements.borrow().bytes()
+    }
+
+    /// The identity of the cache's key, for the test that holds it to the
+    /// node's secret.
+    #[cfg(test)]
+    pub(in crate::plane) fn statement_key_identity(&self) -> inf_foundation::KeyHashId {
+        self.statements.borrow().key_identity()
+    }
+}
+
 /// The compiler's catalog over this cell's keyspace: catalog state only
 /// (ADR-0216 D13).
 struct Catalog<'k>(&'k Keyspace);
@@ -465,8 +525,14 @@ impl CatalogView for Catalog<'_> {
         self.0.idx_registry().iter().filter(move |spec| spec.ns == ns)
     }
 
+    /// The keyspace's catalog epoch, index and namespace DDL folded
+    /// (ADR-0238 D5.3). Canary: the registry's alone, blind to a namespace
+    /// with no index.
     fn catalog_epoch(&self) -> u64 {
-        self.0.idx_registry().epoch()
+        if cfg!(inf_canary_ql_cache_epoch_index_only) {
+            return self.0.idx_registry().epoch();
+        }
+        self.0.catalog_epoch()
     }
 }
 
@@ -483,7 +549,8 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         [_, text, token] => (*text, Some(*token)),
         _ => return Err(QlFailure::Syntax.into()),
     };
-    let compiled = compile(text, &Catalog(&shared.store.borrow())).map_err(QlFailure::Statement)?;
+    let compiled =
+        shared.query.compile(text, &shared.store.borrow()).map_err(QlFailure::Statement)?;
     let access = &compiled.access;
     // Each form's leg (ADR-0237 D8.7): a point's arms come before the
     // cursor's scope, which has none for a point, so its token is refused.

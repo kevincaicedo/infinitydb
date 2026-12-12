@@ -184,6 +184,10 @@ pub struct NodeState {
     /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
     /// stacks, reserved with the plane and flushed by MAINTAIN.
     pub query_leg_frame_bytes: Cell<u64>,
+    /// The cell's `INF.QL` statement cache: its slab and buckets by
+    /// capacity and each resident entry's text and compiled value, set by
+    /// MAINTAIN from `StatementCache::bytes()` (ADR-0238 D5.5).
+    pub query_statement_cache_bytes: Cell<u64>,
     /// Capacity of the leg replies the cell's `INF.QL` statements hold
     /// now, each its receiver until its page is written, with the merge's
     /// copies of each page's positions (keys and pks): added when a reply
@@ -726,7 +730,8 @@ pub(crate) fn memory_gauges_of(
         used_bytes: report.attributed_bytes()
             + node.wire_buffers_bytes.get()
             + node.conn_state_bytes.get()
-            + node.query_leg_frame_bytes.get(),
+            + node.query_leg_frame_bytes.get()
+            + node.query_statement_cache_bytes.get(),
         pool_used_bytes: ks.pool_used_bytes(),
         docs_live: report.docs_live,
         doc_tape_bytes: report.doc_tape_bytes,

@@ -2525,6 +2525,16 @@ ordered_rows=(
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # ADR-0238 D5.3: a compile's validity reads the keyspace's catalog epoch, namespace DDL
+  # folded in. Planted, the view's epoch is the index registry's alone, and a statement over a
+  # namespace with no index, dropped and created again, is served its stale compile.
+  "inf_canary_ql_cache_epoch_index_only crate-test inf-server lib a_namespace_recreated_without_an_index_recompiles no index: a stale compile served"
+  # ADR-0238 D5.1: a cell's statement cache keys under the node's secret. Planted, the cell
+  # builds it with the fixed test secret, and its key is not the node's derivation.
+  "inf_canary_ql_cache_fixed_hasher crate-test inf-server lib the_statement_cache_hashes_with_the_node_secret is not the node secret"
+  # ADR-0238 D5.5: MAINTAIN sets the cell's statement-cache gauge from its bytes. Planted, it
+  # leaves the gauge at 0.
+  "inf_canary_ql_cache_gauge_unset crate-test inf-server lib the_statement_cache_gauge_reads_its_bytes the gauge is not the cache"
   # ADR-0238 I3: an entry is its text. Planted, the walk matches on the hash alone.
   "inf_canary_ql_cache_hash_is_identity crate-test inf-query lib a_shared_hash_is_two_entries answered another program"
   # ADR-0238 D5.2: the cap is checked before the lookup. Planted, it is left to the compile
