@@ -93,12 +93,6 @@ const _: () = assert!(
     "T at the shipped limits is its limits row"
 );
 
-impl Default for MaintLimits {
-    fn default() -> MaintLimits {
-        MaintLimits::SHIPPED
-    }
-}
-
 /// Whether a half owes its counts (ADR-0227 D15's skip): `indexes` rows over
 /// a state of `tape_bytes` plain canonical bytes pass T. Below it no row can
 /// stop, so every count is passed over. No overflow: ≤ 64 rows of < 2³² B.

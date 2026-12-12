@@ -533,6 +533,9 @@ impl Keyspace {
             let mut cfg = self.cfg;
             // Distinct per-db streams from one injected seed.
             cfg.evict_seed = self.cfg.evict_seed ^ (db as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            // A numbered database has no `CREATE`, so its store meters at the
+            // ceiling whatever the base config carries (ADR-0244 D1).
+            cfg.doc_max_path_entries = PathEntriesMax::CEILING;
             self.stores.materialize_db(db, CellStore::new(cfg, &mut self.issuer));
         }
         let mut store =
@@ -1627,7 +1630,9 @@ impl Keyspace {
             let Keyspace { stores, holds, indexes, issuer, trees, .. } = self;
             for db in 0..DEFAULT_DBS {
                 if let Some(mut store) = stores.lend(holds, Lent::Db(db)) {
-                    *store.idx_mut() = crate::index_maint::CellIndexes::default();
+                    // Rebuilt under the limits the store was built with.
+                    let cfg = store.cfg;
+                    *store.idx_mut() = crate::index_maint::CellIndexes::new(&cfg);
                     install_ns_attaches(indexes, NsId(db as u32), &mut store, issuer, trees);
                 }
             }

@@ -57,6 +57,39 @@ fn keyspace_at(limit: u32) -> Keyspace {
     ks
 }
 
+/// A read's limit on a cell is its store's (ADR-0244 D1): a named
+/// namespace's v; a numbered database's the ceiling, whatever the base
+/// config carries, as it has no `CREATE`; the ceiling where the cell holds no
+/// store of the namespace, so the read finds no document there.
+#[test]
+fn a_reads_limit_on_a_cell_is_its_stores() {
+    let ceiling = u64::from(inf_store::NS_PATH_ENTRIES_MAX);
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let base = StoreConfig {
+        doc_max_path_entries: PathEntriesMax::new(7).expect("in range"),
+        ..StoreConfig::default()
+    };
+    let mut ks = Keyspace::new(base, &census);
+    let spec = NsSpec {
+        id: NS,
+        name: b"limited".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: PathEntriesMax::new(u64::from(V)),
+    };
+    ks.ns_create(spec, &census).expect("the namespace");
+    ks.ns_store_mut(NS).expect("materialized");
+    assert_eq!(ks.doc_max_path_entries(NsId(0)), ceiling, "db0 keeps the ceiling");
+    assert_eq!(ks.doc_max_path_entries(NsId(5)), ceiling, "no store of db5 yet");
+    let _ = ks.db_mut(5);
+    assert_eq!(ks.doc_max_path_entries(NsId(5)), ceiling, "db5 keeps the ceiling");
+    assert_eq!(ks.doc_max_path_entries(NS), u64::from(V), "the named namespace's v");
+    assert_eq!(ks.doc_max_path_entries(NsId(17)), ceiling, "no store of namespace 17");
+}
+
 fn declare(ks: &mut Keyspace, id: u32, path: &str) {
     ks.idx_create(IndexSpec {
         id: IndexId(id),

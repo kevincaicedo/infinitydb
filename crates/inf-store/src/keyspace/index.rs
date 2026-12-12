@@ -394,6 +394,17 @@ impl Keyspace {
         }
     }
 
+    /// The entries a read over `ns`'s documents may pass on this cell: its
+    /// store's path entry limit, a numbered database's as a named
+    /// namespace's, else the ceiling where this cell holds no store of `ns`,
+    /// so the read finds no document here (ADR-0244 D1).
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn doc_max_path_entries(&self, ns: NsId) -> u64 {
+        self.existing_store(ns)
+            .map_or(inf_doc::limits::PATH_WALK_ENTRIES_MAX, CellStore::doc_max_path_entries)
+    }
+
     /// Enters the cell's guard for one bracket on `ns` (ADR-0139 A1.1): the
     /// plane takes it before `begin`, as an RAII value whose drop is
     /// [`idx_bracket_exit`](Self::idx_bracket_exit) on every path out.
