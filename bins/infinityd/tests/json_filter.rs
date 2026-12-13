@@ -675,7 +675,11 @@ fn statement_surface(
     condition: &str,
 ) -> Result<Vec<usize>, Vec<u8>> {
     client.ok(&[b"INF.NS", b"USE", ns.as_bytes()]);
-    let text = format!("SELECT * FROM {ns}.SCAN WHERE {condition}");
+    served(client, &format!("SELECT * FROM {ns}.SCAN WHERE {condition}"))
+}
+
+/// A statement's drained keys, `d{i}` read as `i`, in order.
+fn served(client: &mut Client, text: &str) -> Result<Vec<usize>, Vec<u8>> {
     let mut selected = Vec::new();
     let mut token: Option<Vec<u8>> = None;
     for _page in 0..64 {
@@ -854,6 +858,42 @@ fn the_published_filter_figures_are_the_constants() {
     let built = count_after("zeros(", ')');
     assert!(built > inf_query::limits::QL_PREDICATE_FUEL, "{built} values stay under the cap");
     assert_eq!(count_after("== 1` over ", ' '), built, "the deviation states the document");
+}
+
+// ---------------------------------------------------------------------
+// An index beside a filter.
+
+/// ADR-0246 at the binary: a filter path is no index path, and a write
+/// through a filter maintains an index over every site it changed. The index
+/// on `$.a[*].b` serves `= 0` only once the filter write's new value is in
+/// it; a bracket that pruned the write by a program of its path that misses
+/// the site leaves it out, red.
+#[test]
+fn an_index_follows_a_write_through_a_filter() {
+    let dir = dir("index");
+    let server = Server::start(&dir);
+    let mut client = server.connect();
+    client.ok(&[b"INF.NS", b"CREATE", b"idx"]);
+    client.ok(&[b"INF.NS", b"USE", b"idx"]);
+    let create = |name: &str, path: &str| {
+        let words = ["INF.IDX", "CREATE", name, "ON", "idx", "PATH", path, "TYPE", "i64"];
+        words.map(|word| word.as_bytes().to_vec())
+    };
+    let argv = create("by_f", "$.a[?(@.b > 1)]");
+    let refused = client.call(&argv.each_ref().map(Vec::as_slice));
+    assert_eq!(refused, b"-ERR invalid index path\r\n", "{}", shown(&refused));
+    client.ok(&[b"JSON.SET", b"d0", b"$", br#"{"a":[{"b":1},{"b":5}]}"#]);
+    client.ok(&create("by_b", "$.a[*].b").each_ref().map(Vec::as_slice));
+    let deadline = Instant::now() + BOUND;
+    while served(&mut client, "SELECT * FROM idx WHERE a[*].b = 5") != Ok(vec![0]) {
+        assert!(Instant::now() < deadline, "the index never served");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.ok(&[b"JSON.SET", b"d0", b"$.a[?(@.b > 1)].b", b"0"]);
+    let zero = served(&mut client, "SELECT * FROM idx WHERE a[*].b = 0");
+    assert_eq!(zero, Ok(vec![0]), "the index holds the filter write's new value");
+    let five = served(&mut client, "SELECT * FROM idx WHERE a[*].b = 5");
+    assert_eq!(five, Ok(vec![]), "and not the value it replaced");
 }
 
 // ---------------------------------------------------------------------

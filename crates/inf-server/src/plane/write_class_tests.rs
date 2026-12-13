@@ -445,6 +445,30 @@ fn a_pruned_index_equals_a_rebuild_over_the_planes_verbs() {
     assert!(removals > 0, "VACUOUS: the table classes no removal");
 }
 
+/// A filter path never prunes (ADR-0246, the full-image rule): every JSON
+/// write through one gives the bracket no path, so it evaluates the write in
+/// full, while its plain twin gives one. A filter read as some prune program
+/// could miss a site the write changed, and the index would serve stale rows.
+#[test]
+fn a_filter_path_gives_the_prune_no_path() {
+    let rig = Rig::new(1);
+    let shared = &rig.cells[0].plane.shared;
+    let mut rng = SplitMix64::new(0);
+    let mut writes = 0;
+    for meta in &COMMANDS {
+        if !crate::json::is_json_write(meta.id) {
+            continue;
+        }
+        for (path, prunes) in [("$.a[?(@.b > 1)].b", false), ("$.a[1].b", true)] {
+            let argv = arguments(meta, path, Leaves::Numbers, &mut rng).expect("a shape");
+            let mutation = shared.json_mutation_path(meta.id, &words(&argv));
+            assert_eq!(mutation.is_some(), prunes, "{} over {path}", meta.name);
+        }
+        writes += 1;
+    }
+    assert!(writes > 0, "VACUOUS: no JSON write");
+}
+
 /// Every JSON write gives the prune its path, read where the command names
 /// it, and its class; no other command gives one. A write the table missed
 /// would evaluate in full, and a removal it missed would never be judged.
