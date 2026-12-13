@@ -803,6 +803,59 @@ fn the_fuel_cap_answers_alike_on_both_surfaces() {
     }
 }
 
+/// `count` with a thousands separator, as the published text writes it.
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The published figures read against the constants that own them: a test's
+/// fuel cap (`QL_PREDICATE_FUEL`) and a path's filters (`PATH_FILTERS_MAX`).
+/// A scale change moves the cap; each text that states it goes red here, the
+/// generated matrix through the generator's strings it is rendered from.
+#[test]
+fn the_published_filter_figures_are_the_constants() {
+    let fuel = grouped(inf_query::limits::QL_PREDICATE_FUEL);
+    let filters = match inf_doc::limits::PATH_FILTERS_MAX {
+        4 => "four",
+        other => panic!("{other}: name the count in words here and in the guide"),
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rows: [(&str, String); 7] = [
+        ("docs/jsonpath-subset.md", format!("most {fuel} steps")),
+        ("docs/compat-matrix.md", format!("runs at most {fuel} steps")),
+        ("docs/compat-matrix.md", format!("a filter test past {fuel} steps")),
+        ("tests/compat/src/matrixgen.rs", format!("runs at most {fuel} steps")),
+        ("tests/compat/src/json_oracle.rs", format!("the {fuel} steps one test may run")),
+        ("tests/compat/src/json_oracle.rs", format!("a filter test past {fuel} steps")),
+        ("website/src/docs/json.html", format!("filter expressions, up to {filters} of them")),
+    ];
+    for (file, phrase) in &rows {
+        let text = std::fs::read_to_string(root.join(file)).expect("a published file");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains(phrase.as_str()), "{file} does not say \"{phrase}\"");
+    }
+    // The RedisJSON diff's cap row needs a test past the cap, one fuel a
+    // value: the document it builds, and the count its deviation states.
+    let oracle = std::fs::read_to_string(root.join("tests/compat/src/json_oracle.rs"))
+        .expect("the oracle");
+    let count_after = |marker: &str, end: char| {
+        let rest = oracle.split(marker).nth(1).unwrap_or_else(|| panic!("no {marker}"));
+        let count = rest.split(end).next().expect("a count").replace([',', '_'], "");
+        count.parse::<u64>().unwrap_or_else(|_| panic!("{marker}: {count}"))
+    };
+    let built = count_after("zeros(", ')');
+    assert!(built > inf_query::limits::QL_PREDICATE_FUEL, "{built} values stay under the cap");
+    assert_eq!(count_after("== 1` over ", ' '), built, "the deviation states the document");
+}
+
 // ---------------------------------------------------------------------
 // A write through a filter survives a restart.
 
