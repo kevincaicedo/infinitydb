@@ -1325,6 +1325,12 @@ fn query_lines(c: &mut Conn) -> (Vec<u64>, u64) {
 /// cache admits, then `INFO` until the cache's gauge grows past `gauge`, so
 /// the lines read were published by a MAINTAIN after every call. The fence is
 /// a statement, a page and a miss of its own.
+/// Premise: MAINTAIN's stats flush runs every reactor iteration, after that
+/// iteration's commands, so `INFO`, sent after the fence's reply, reads a
+/// flush that follows every call. The gauge alone does not prove it for a
+/// step that admits an entry itself (a new statement, the fuel): a flush
+/// before the fence may already read past `gauge`. A flush that runs less
+/// often than once an iteration breaks this fence.
 fn fenced(c: &mut Conn, fence: usize, gauge: u64) -> (Vec<u64>, u64) {
     let point = format!("SELECT * FROM docs WHERE $key = 'fence:{fence}'");
     assert_eq!(c.call(&["INF.QL", &point]), b"*2\r\n$-1\r\n*0\r\n", "the fence's page");
