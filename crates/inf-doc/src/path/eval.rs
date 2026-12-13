@@ -25,7 +25,7 @@ use crate::cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
 use super::PathProgram;
-use super::program::{Op, read_op};
+use super::program::{FilterPath, Op, read_op};
 
 /// Evaluation bounds (ADR-0217 D6). `max_matches` is a product limit
 /// (documented at S22): the pathological `$..*` over a 16 MiB document
@@ -59,6 +59,108 @@ impl core::fmt::Display for EvalError {
 }
 
 impl core::error::Error for EvalError {}
+
+/// The filter a `Filter(k)` op names, below `limits::PATH_FILTERS_MAX`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FilterIndex(u8);
+
+impl FilterIndex {
+    pub fn get(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// One test's verdict on one candidate and the fuel it spent, which the walk
+/// charges to the command's meter (ADR-0246 D3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FilterVerdict {
+    pub selected: bool,
+    pub fuel_used: u64,
+}
+
+/// Why a test stopped: its whole fuel cap spent, or the command's meter.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FilterStop {
+    Fuel,
+    Entries,
+}
+
+/// The seam between the walk and the one predicate evaluator (ADR-0246 D3):
+/// a test judges `candidate` by the path's k-th filter, synchronously, its
+/// walks and compares charged to `meter`. It returns no continuation, so it
+/// never suspends (I3).
+pub trait NodeFilter {
+    fn test(
+        &mut self,
+        k: FilterIndex,
+        candidate: MatchValue<'_>,
+        meter: &mut EntryMeter,
+    ) -> Result<FilterVerdict, FilterStop>;
+}
+
+/// A filtered walk's stop (ADR-0246 D4): `E`'s own, or a test's fuel,
+/// which no filterless walk can meet, so `EvalError` gains no arm.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FilteredError<E = EvalError> {
+    Eval(E),
+    Fuel,
+}
+
+impl From<EvalError> for FilteredError {
+    fn from(error: EvalError) -> Self {
+        FilteredError::Eval(error)
+    }
+}
+
+/// How a walk judges a `Filter(k)` op's candidates.
+pub(crate) trait Judge {
+    type Stop: From<EvalError> + core::fmt::Debug + PartialEq;
+    fn judge(
+        &mut self,
+        k: u8,
+        candidate: MatchValue<'_>,
+        meter: &mut EntryMeter,
+    ) -> Result<bool, Self::Stop>;
+}
+
+/// A `PathProgram`'s judge: it holds no `Filter` op by its constructors
+/// (ADR-0246 I2), so the walk never calls it and a filterless walk keeps
+/// `EvalError` as its stop.
+pub(crate) struct NoFilter;
+
+impl Judge for NoFilter {
+    type Stop = EvalError;
+
+    fn judge(&mut self, _: u8, _: MatchValue<'_>, _: &mut EntryMeter) -> Result<bool, EvalError> {
+        unreachable!("a PathProgram holds no filter op")
+    }
+}
+
+/// A filter path's judge: the test, then its fuel charged to the meter, the
+/// one place a test's work reaches it (ADR-0246 D3, I7).
+struct Charged<'f, F: NodeFilter>(&'f mut F);
+
+impl<F: NodeFilter> Judge for Charged<'_, F> {
+    type Stop = FilteredError;
+
+    fn judge(
+        &mut self,
+        k: u8,
+        candidate: MatchValue<'_>,
+        meter: &mut EntryMeter,
+    ) -> Result<bool, FilteredError> {
+        let verdict = match self.0.test(FilterIndex(k), candidate, meter) {
+            Ok(verdict) => verdict,
+            Err(FilterStop::Fuel) => return Err(FilteredError::Fuel),
+            Err(FilterStop::Entries) => return Err(FilteredError::Eval(EvalError::TooManyEntries)),
+        };
+        // The planted canary drops the test's fuel: the meter rows go red.
+        if !cfg!(inf_canary_filter_uncharged) {
+            meter.charge(verdict.fuel_used)?;
+        }
+        Ok(verdict.selected)
+    }
+}
 
 /// A command's meter on one cell: the document entries its loops may still
 /// pass (ADR-0217 D6). A start is a lint's to count, so a command has one,
@@ -625,6 +727,10 @@ impl<'a> ProgramView<'a> {
     fn new(program: &'a PathProgram) -> Self {
         Self { bytes: program.as_bytes() }
     }
+
+    fn filtered(path: &'a FilterPath) -> Self {
+        Self { bytes: path.op_bytes() }
+    }
 }
 
 /// A read's evaluation: each match's value, every selection charged to the
@@ -635,7 +741,23 @@ pub fn eval<'a>(
     limits: &EvalLimits,
     meter: &mut EntryMeter,
 ) -> Result<Evaluation<'a>, EvalError> {
-    let kept: Values<'a> = run(program, root, limits, meter)?;
+    let view = ProgramView::new(program);
+    let kept: Values<'a> = run(view, root, limits, meter, &mut NoFilter)?;
+    Ok(Evaluation { values: kept.kept })
+}
+
+/// A filter path's read (ADR-0246 D3): [`eval`]'s walk, each `Filter(k)`
+/// op's candidates judged by `filters` and each test's fuel charged to
+/// `meter`. A stop leaves no partial match set.
+pub fn eval_filtered<'a, F: NodeFilter>(
+    path: &FilterPath,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+    filters: &mut F,
+) -> Result<Evaluation<'a>, FilteredError> {
+    let view = ProgramView::filtered(path);
+    let kept: Values<'a> = run(view, root, limits, meter, &mut Charged(filters))?;
     Ok(Evaluation { values: kept.kept })
 }
 
@@ -648,28 +770,44 @@ pub fn eval_located<'a>(
     limits: &EvalLimits,
     meter: &mut EntryMeter,
 ) -> Result<Located<'a>, EvalError> {
-    let kept: Placed<'a> = run(program, root, limits, meter)?;
+    let view = ProgramView::new(program);
+    let kept: Placed<'a> = run(view, root, limits, meter, &mut NoFilter)?;
+    Ok(Located { matches: kept.trail.matches, values: kept.values })
+}
+
+/// A filter path's located walk, `apply_filtered`'s.
+pub(crate) fn eval_located_filtered<'a, F: NodeFilter>(
+    path: &FilterPath,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+    filters: &mut F,
+) -> Result<Located<'a>, FilteredError> {
+    let view = ProgramView::filtered(path);
+    let kept: Placed<'a> = run(view, root, limits, meter, &mut Charged(filters))?;
     Ok(Located { matches: kept.trail.matches, values: kept.values })
 }
 
 /// One whole walk. In debug builds it runs twice, and the two agree in their
 /// end, their spend and what they kept: the determinism invariant, absent
-/// from release hot paths (ADR-0217 D5).
-fn run<'a, R: Recorder<'a> + Default>(
-    program: &PathProgram,
+/// from release hot paths (ADR-0217 D5). A filter's tests run in both, and
+/// a test is pure, so both spend alike (ADR-0246 I9).
+fn run<'a, R: Recorder<'a> + Default, J: Judge>(
+    program: ProgramView<'_>,
     root: MatchValue<'a>,
     limits: &EvalLimits,
     meter: &mut EntryMeter,
-) -> Result<R, EvalError> {
+    judge: &mut J,
+) -> Result<R, J::Stop> {
     #[cfg(debug_assertions)]
     #[allow(clippy::disallowed_methods, reason = "meter: the debug re-run's own (ADR-0217 D6)")]
     let mut scratch = meter.scratch();
     let mut kept = R::default();
-    let ended = walk(program, root, limits, meter, &mut kept);
+    let ended = walk(program, root, limits, meter, &mut kept, judge);
     #[cfg(debug_assertions)]
     {
         let mut again = R::default();
-        let end_again = walk(program, root, limits, &mut scratch, &mut again);
+        let end_again = walk(program, root, limits, &mut scratch, &mut again, judge);
         debug_assert_eq!(ended, end_again, "a re-run ends as the first run did");
         debug_assert_eq!(meter.left, scratch.left, "a re-run spends what the first run spent");
         kept.assert_same(&again);
@@ -677,19 +815,19 @@ fn run<'a, R: Recorder<'a> + Default>(
     ended.map(|()| kept)
 }
 
-fn walk<'a, R: Recorder<'a>>(
-    program: &PathProgram,
+fn walk<'a, R: Recorder<'a>, J: Judge>(
+    program: ProgramView<'_>,
     root: MatchValue<'a>,
     limits: &EvalLimits,
     meter: &mut EntryMeter,
     kept: &mut R,
-) -> Result<(), EvalError> {
-    let program = ProgramView::new(program);
+    judge: &mut J,
+) -> Result<(), J::Stop> {
     let end = program_end(program);
     let mut stack = Vec::new();
     consume(root_item(program, root), &mut stack, kept, end, limits)?;
     while let Some(top) = stack.last_mut() {
-        match advance(top, program, meter)? {
+        match advance(top, program, meter, judge)? {
             Some(item) => consume(item, &mut stack, kept, end, limits)?,
             None => {
                 if top.stepped {
@@ -876,7 +1014,7 @@ where
         let Some(top) = frames.last_mut() else {
             return VisitOutcome { end: VisitEnd::Complete, nodes_visited };
         };
-        let item = match advance(top, program, meter) {
+        let item = match advance(top, program, meter, &mut NoFilter) {
             Ok(Some(item)) => item,
             Ok(None) => {
                 frames.pop_discard();
@@ -1013,11 +1151,12 @@ fn program_end(program: ProgramView<'_>) -> u32 {
 
 /// Advance one frame by one selection, charged before it is handed on.
 /// `None` ⇒ the frame is exhausted.
-fn advance<'a>(
+fn advance<'a, J: Judge>(
     frame: &mut Frame<'a>,
     program: ProgramView<'_>,
     meter: &mut EntryMeter,
-) -> Result<Option<Item<'a>>, EvalError> {
+    judge: &mut J,
+) -> Result<Option<Item<'a>>, J::Stop> {
     let (op, _) = read_op(program.bytes, frame.op_at as usize);
     match op {
         Op::Child(key) => {
@@ -1036,8 +1175,12 @@ fn advance<'a>(
             let found = select_index(array, index, meter)?;
             Ok(found.map(|(ord, value)| child_item(frame, program, value, ord)))
         }
-        Op::ChildAny => advance_child_any(frame, program, meter),
-        Op::Slice(spec) => advance_slice(frame, program, &spec, meter),
+        Op::ChildAny => {
+            let child = next_child(frame, meter)?;
+            Ok(child.map(|(value, ord)| child_item(frame, program, value, ord)))
+        }
+        Op::Filter(k) => advance_filter(frame, program, meter, k, judge),
+        Op::Slice(spec) => Ok(advance_slice(frame, program, &spec, meter)?),
         Op::Union(u) => {
             let member = match &frame.progress {
                 Progress::Fresh => 0,
@@ -1060,9 +1203,27 @@ fn advance<'a>(
             let pc = union_member_pc(&u, member);
             Ok(Some(Item { node: frame.node, pc, cont: frame.next_pc, step: None }))
         }
-        Op::Descend => advance_descend(frame, program, meter),
+        Op::Descend => Ok(advance_descend(frame, program, meter)?),
         Op::Root => unreachable!("Root never becomes a frame"),
     }
+}
+
+/// `Filter(k)`: the node's children as `*` visits them, each entry charged,
+/// each tested; the next one selected is the selection (ADR-0246 D3). The
+/// loop ends with the children, and every child charges the meter.
+fn advance_filter<'a, J: Judge>(
+    frame: &mut Frame<'a>,
+    program: ProgramView<'_>,
+    meter: &mut EntryMeter,
+    k: u8,
+    judge: &mut J,
+) -> Result<Option<Item<'a>>, J::Stop> {
+    while let Some((value, ord)) = next_child(frame, meter)? {
+        if judge.judge(k, value, meter)? {
+            return Ok(Some(child_item(frame, program, value, ord)));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a one-shot op's frame has not fired yet; it has now.
@@ -1080,12 +1241,11 @@ fn union_member_pc(union: &super::program::UnionRef<'_>, member: u8) -> u32 {
     union.member_at(member) as u32
 }
 
-/// `*`: each entry is one selection.
-fn advance_child_any<'a>(
+/// `*`'s and a filter's next child and its ordinal, its entry charged.
+fn next_child<'a>(
     frame: &mut Frame<'a>,
-    program: ProgramView<'_>,
     meter: &mut EntryMeter,
-) -> Result<Option<Item<'a>>, EvalError> {
+) -> Result<Option<(MatchValue<'a>, u32)>, EvalError> {
     if let Progress::Fresh = frame.progress {
         frame.progress = match frame.node {
             MatchValue::Obj(o) => Progress::Obj { it: o.entries(), next_ord: 0 },
@@ -1111,7 +1271,7 @@ fn advance_child_any<'a>(
     let Some(value) = value else { return Ok(None) };
     let ord = *next_ord;
     *next_ord += 1;
-    Ok(Some(child_item(frame, program, value, ord)))
+    Ok(Some((value, ord)))
 }
 
 /// A positive step passes the array once, every entry up to the slice's stop

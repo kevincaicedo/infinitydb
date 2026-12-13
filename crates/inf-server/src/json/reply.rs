@@ -22,9 +22,10 @@
 //! | `decline` | to the mark | the command's error line | `Declined` |
 //! | `FixedReply::write` | nothing | the one fixed value | `Served` |
 
+use inf_doc::apply::ApplyError as FilteredApplyError;
 use inf_doc::apply::{ApplyError, Number, Unapplied};
 use inf_doc::json::{JsonErrorKind, JsonParseError};
-use inf_doc::path::{EntryMeter, EvalError, PathError};
+use inf_doc::path::{EntryMeter, EvalError, FilteredError, PathError};
 use inf_doc::ser::{
     Reply, ReplyTooLarge, SerializeOpts, SerializeStop, serialize_into_bounded,
     serialize_reply_into_bounded,
@@ -66,6 +67,7 @@ pub(super) struct Settled {
     refusals: u64,
     refused_bytes: u64,
     walks_refused: u64,
+    filter_fuel_refused: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -96,6 +98,12 @@ impl Settled {
     /// Commands a spent meter refused: one for a reply declined with it.
     pub(super) fn walks_refused(&self) -> u64 {
         self.walks_refused
+    }
+
+    /// Commands a filter test's spent fuel refused: one for a reply declined
+    /// with it (ADR-0246 D4).
+    pub(super) fn filter_fuel_refused(&self) -> u64 {
+        self.filter_fuel_refused
     }
 }
 
@@ -134,6 +142,32 @@ impl From<EvalError> for ReplyStop<'_> {
     }
 }
 
+impl From<FilteredError> for ReplyStop<'_> {
+    fn from(error: FilteredError) -> Self {
+        ReplyStop::Declined(ReplyError::from(error))
+    }
+}
+
+/// A filtered walk's stop (ADR-0246 D4): the meter's or the match cap's
+/// line, or a test's fuel.
+impl From<FilteredError> for ReplyError<'_> {
+    fn from(error: FilteredError) -> Self {
+        match error {
+            FilteredError::Eval(error) => ReplyError::Eval(error),
+            FilteredError::Fuel => ReplyError::FilterFuel,
+        }
+    }
+}
+
+impl From<FilteredError<FilteredApplyError>> for ReplyError<'_> {
+    fn from(error: FilteredError<FilteredApplyError>) -> Self {
+        match error {
+            FilteredError::Eval(error) => ReplyError::Apply(error),
+            FilteredError::Fuel => ReplyError::FilterFuel,
+        }
+    }
+}
+
 /// A builder's outcome (ADR-0099 A1's `ReplyBuild`): `Ok(())` is `Built`,
 /// `Err(ReplyStop::Refused)` and `Err(ReplyStop::Declined)` the other two.
 /// A builder holds only `&mut JsonReply`; it cannot write an error line,
@@ -147,6 +181,9 @@ pub(super) enum ReplyError<'a> {
     Line(&'static str),
     Path(PathError),
     Eval(EvalError),
+    /// A filter test spent its whole fuel cap: `ERR predicate fuel
+    /// exhausted`, ADR-0079 D6's documented text (ADR-0246 D4).
+    FilterFuel,
     Json(JsonParseError),
     Op(OpError),
     Apply(ApplyError),
@@ -159,7 +196,15 @@ pub(super) enum ReplyError<'a> {
     },
 }
 
+/// A filter test's fuel stop: the text `INF.QL` answers for the same cap.
+pub(super) const FILTER_FUEL_EXHAUSTED: &str = "ERR predicate fuel exhausted";
+
 impl ReplyError<'_> {
+    /// Whether a filter test's fuel stopped the command (ADR-0246 D4).
+    fn is_filter_fuel(&self) -> bool {
+        matches!(self, ReplyError::FilterFuel)
+    }
+
     /// Whether the command's meter is spent (ADR-0217 D6).
     fn is_spent_meter(&self) -> bool {
         match self {
@@ -176,6 +221,7 @@ impl ReplyError<'_> {
             )
             | ReplyError::Line(_)
             | ReplyError::Path(_)
+            | ReplyError::FilterFuel
             | ReplyError::Json(_)
             | ReplyError::Op(_)
             | ReplyError::PathMissing(_)
@@ -188,6 +234,7 @@ impl ReplyError<'_> {
             ReplyError::Line(line) => w.error(line),
             ReplyError::Path(error) => w.error(&format!("ERR {error}")),
             ReplyError::Eval(error) => w.error(&format!("ERR {error}")),
+            ReplyError::FilterFuel => w.error(FILTER_FUEL_EXHAUSTED),
             ReplyError::Json(error) => json_error(&error, w),
             ReplyError::Op(error) => op_error(error, w),
             ReplyError::Apply(ApplyError::TooLarge) => w.error("ERR document too large"),
@@ -404,7 +451,13 @@ impl<'w, 'b> JsonReply<'w, 'b> {
             cfg!(inf_canary_json_reply_uncharged) || cfg!(inf_canary_json_reply_framing_uncharged);
         let within = self.limit.admits(self.written_bytes()).is_ok();
         debug_assert!(planted || within, "charged writes stay in");
-        Settled { verdict: ReplyVerdict::Served, refusals: 0, refused_bytes: 0, walks_refused: 0 }
+        Settled {
+            verdict: ReplyVerdict::Served,
+            refusals: 0,
+            refused_bytes: 0,
+            walks_refused: 0,
+            filter_fuel_refused: 0,
+        }
     }
 
     /// Rolls the whole reply back and answers `ERR reply too large`.
@@ -413,15 +466,28 @@ impl<'w, 'b> JsonReply<'w, 'b> {
         self.writer.rollback(&self.mark);
         self.writer.error(REPLY_TOO_LARGE);
         let refused_bytes = u64::try_from(written + self.discarded_bytes).unwrap_or(u64::MAX);
-        Settled { verdict: ReplyVerdict::Refused, refusals: 1, refused_bytes, walks_refused: 0 }
+        Settled {
+            verdict: ReplyVerdict::Refused,
+            refusals: 1,
+            refused_bytes,
+            walks_refused: 0,
+            filter_fuel_refused: 0,
+        }
     }
 
     /// Rolls the whole reply back and answers the command's error line.
     pub(super) fn decline(self, error: ReplyError<'_>) -> Settled {
         let walks_refused = u64::from(error.is_spent_meter());
+        let filter_fuel_refused = u64::from(error.is_filter_fuel());
         self.writer.rollback(&self.mark);
         error.write(self.writer);
-        Settled { verdict: ReplyVerdict::Declined, refusals: 0, refused_bytes: 0, walks_refused }
+        Settled {
+            verdict: ReplyVerdict::Declined,
+            refusals: 0,
+            refused_bytes: 0,
+            walks_refused,
+            filter_fuel_refused,
+        }
     }
 
     /// Ends a builder's run: `Built` stands, the other two consume.

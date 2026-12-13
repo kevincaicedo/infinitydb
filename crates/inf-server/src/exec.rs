@@ -511,6 +511,11 @@ pub struct NodeState {
     /// `INFO stats`, cell scope). A lifetime metric that saturates.
     #[cfg(feature = "doc")]
     pub json_path_walks_refused_cell: Cell<u64>,
+    /// `JSON.*` commands a filter test's spent fuel refused on this cell
+    /// (ADR-0246 D4; `INFO stats`, cell scope), apart from the meter's. A
+    /// lifetime metric that saturates.
+    #[cfg(feature = "doc")]
+    pub json_path_filter_fuel_refused_cell: Cell<u64>,
     /// The index this cell's last refusal of its own rebuild named, until its
     /// program applies: the `inf_canary_ddl_held_refusal_sets_no_delay` plant's.
     #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]

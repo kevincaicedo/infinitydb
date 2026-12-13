@@ -31,7 +31,7 @@
     deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)
 )]
 
-use super::{PATH_BYTES_CEILING, PathError, PathErrorKind, PathProgram, compile_with_max_bytes};
+use super::{CompiledPath, PATH_BYTES_CEILING, PathError, PathErrorKind, compile_filtered};
 use crate::limits::{PROGRAM_CACHE_ENTRIES_MAX, ProgramCacheCapacity};
 use inf_foundation::KeyHasher;
 use std::collections::TryReserveError;
@@ -49,7 +49,9 @@ const NIL: u32 = u32::MAX;
 struct Entry {
     hash: u64,
     key: Box<[u8]>,
-    program: PathProgram,
+    /// Either kind (ADR-0246 D1, changing ADR-0239 D2's value): a filter
+    /// path's heap counts its filters' nodes.
+    program: CompiledPath,
     /// Bucket chain link.
     chain: u32,
     /// LRU list links (`prev` toward the head = most recent).
@@ -82,7 +84,7 @@ pub struct ProgramCache {
     /// Holds the compiled program when caching is off (capacity 0) or
     /// the entry exceeds the whole budget — the borrow the caller gets
     /// must live somewhere.
-    uncached: Option<PathProgram>,
+    uncached: Option<CompiledPath>,
     /// The cache's own key, derived from the node's secret once, at
     /// construction; no setter (ADR-0239 D2.1). Outside `bytes()`: inline.
     hasher: KeyHasher,
@@ -130,13 +132,13 @@ impl ProgramCache {
         &mut self,
         text: &[u8],
         max_bytes: usize,
-    ) -> Result<&PathProgram, PathError> {
+    ) -> Result<&CompiledPath, PathError> {
         if text.len() > max_bytes.min(PATH_BYTES_CEILING) {
             return Err(PathError { offset: 0, kind: PathErrorKind::PathTooLong });
         }
         if self.capacity == 0 {
             self.misses += 1;
-            let program = compile_with_max_bytes(text, max_bytes)?;
+            let program = compile_filtered(text, max_bytes)?;
             return Ok(self.uncached.insert(program));
         }
         let hot = self.lru_head;
@@ -156,7 +158,7 @@ impl ProgramCache {
             return Ok(&self.slab[slot as usize].program);
         }
         self.misses += 1;
-        let program = compile_with_max_bytes(text, max_bytes)?;
+        let program = compile_filtered(text, max_bytes)?;
         let entry_heap = text.len().saturating_add(program.heap_bytes());
         if entry_heap > self.budget_bytes {
             return Ok(self.uncached.insert(program));
@@ -171,7 +173,7 @@ impl ProgramCache {
         self.slab.capacity() * size_of::<Entry>()
             + self.entry_bytes
             + self.buckets.capacity() * size_of::<u32>()
-            + self.uncached.as_ref().map_or(0, PathProgram::heap_bytes)
+            + self.uncached.as_ref().map_or(0, CompiledPath::heap_bytes)
     }
 
     pub fn len(&self) -> usize {
@@ -281,7 +283,7 @@ impl ProgramCache {
         reason = "bound: the eviction loop exits only with slab.len() < capacity, a u32, and the \
                   slot is read before the push"
     )]
-    fn insert(&mut self, hash: u64, text: &[u8], program: PathProgram, entry_heap: usize) -> u32 {
+    fn insert(&mut self, hash: u64, text: &[u8], program: CompiledPath, entry_heap: usize) -> u32 {
         debug_assert!(entry_heap <= self.budget_bytes, "oversize entries stay uncached");
         // Every victim leaves the slab (F-L09-01's class): unlinking alone
         // kept the slot resident — unreachable, uncounted, with stale links.
@@ -373,6 +375,7 @@ impl ProgramCache {
 
 #[cfg(test)]
 mod tests {
+    use super::super::compile_with_max_bytes;
 
     fn cache_with_capacity(entries: usize) -> ProgramCache {
         let capacity = ProgramCacheCapacity::try_from(entries).expect("test capacity");
@@ -407,9 +410,15 @@ mod tests {
     #[test]
     fn hit_returns_the_cached_program_and_counts() {
         let mut cache = cache_with_capacity(8);
-        let a = cache.get_or_compile(b"$.a.b", 4096).expect("compiles").clone();
+        let a = cache
+            .get_or_compile(b"$.a.b", 4096)
+            .expect("compiles")
+            .plain()
+            .cloned()
+            .expect("plain");
         assert_eq!((cache.hits(), cache.misses()), (0, 1));
-        let b = cache.get_or_compile(b"$.a.b", 4096).expect("hits").clone();
+        let b =
+            cache.get_or_compile(b"$.a.b", 4096).expect("hits").plain().cloned().expect("plain");
         assert_eq!((cache.hits(), cache.misses()), (1, 1));
         assert_eq!(a, b);
         assert_eq!(cache.len(), 1);
@@ -420,8 +429,14 @@ mod tests {
         // `['a']` and `.a` compile to identical programs (escape
         // insensitivity, ADR-0217 D2) but cache under their own texts.
         let mut cache = cache_with_capacity(8);
-        let bracket = cache.get_or_compile(b"$['a']", 4096).expect("compiles").clone();
-        let dot = cache.get_or_compile(b"$.a", 4096).expect("compiles").clone();
+        let bracket = cache
+            .get_or_compile(b"$['a']", 4096)
+            .expect("compiles")
+            .plain()
+            .cloned()
+            .expect("plain");
+        let dot =
+            cache.get_or_compile(b"$.a", 4096).expect("compiles").plain().cloned().expect("plain");
         assert_eq!(bracket, dot);
         assert_eq!(cache.len(), 2);
     }
@@ -429,8 +444,10 @@ mod tests {
     #[test]
     fn legacy_and_dollar_mode_share_the_key_space() {
         let mut cache = cache_with_capacity(8);
-        let legacy = cache.get_or_compile(b".a", 4096).expect("compiles").clone();
-        let dollar = cache.get_or_compile(b"$.a", 4096).expect("compiles").clone();
+        let legacy =
+            cache.get_or_compile(b".a", 4096).expect("compiles").plain().cloned().expect("plain");
+        let dollar =
+            cache.get_or_compile(b"$.a", 4096).expect("compiles").plain().cloned().expect("plain");
         assert!(legacy.is_legacy());
         assert!(!dollar.is_legacy());
         assert_eq!(cache.len(), 2, "mode rides the text bytes — no collision");
@@ -479,7 +496,8 @@ mod tests {
     #[test]
     fn capacity_zero_disables_but_still_serves() {
         let mut cache = cache_with_capacity(0);
-        let p = cache.get_or_compile(b"$.a", 4096).expect("compiles").clone();
+        let p =
+            cache.get_or_compile(b"$.a", 4096).expect("compiles").plain().cloned().expect("plain");
         assert!(!p.is_legacy());
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.misses(), 1);
@@ -534,7 +552,7 @@ mod tests {
         let expected = heap
             + cache.slab.capacity() * size_of::<Entry>()
             + cache.buckets.capacity() * size_of::<u32>()
-            + cache.uncached.as_ref().map_or(0, PathProgram::heap_bytes);
+            + cache.uncached.as_ref().map_or(0, CompiledPath::heap_bytes);
         assert_eq!(cache.bytes(), expected, "bytes() is not exact");
     }
 
@@ -583,7 +601,7 @@ mod tests {
             cache.budget_bytes = charge - short_by;
             for _ in 0..2 {
                 assert_eq!(
-                    cache.get_or_compile(text, NS_CAP).unwrap().as_bytes(),
+                    cache.get_or_compile(text, NS_CAP).unwrap().plain().expect("plain").as_bytes(),
                     program.as_bytes(),
                 );
             }
@@ -685,14 +703,14 @@ mod tests {
         for text in ["$.a", "$.b"] {
             let program = compile_with_max_bytes(text.as_bytes(), NS_CAP).expect("compiles");
             let charge = text.len() + program.heap_bytes();
-            cache.insert(shared, text.as_bytes(), program, charge);
+            cache.insert(shared, text.as_bytes(), CompiledPath::Plain(program), charge);
         }
         cache.get_or_compile(b"$.c", NS_CAP).expect("compiles");
         assert_eq!(cache.len(), 3, "three entries resident");
         for text in ["$.a", "$.b"] {
             let slot = cache.find(shared, text.as_bytes()).expect("resident");
             let fresh = compile_with_max_bytes(text.as_bytes(), NS_CAP).expect("compiles");
-            let answered = cache.slab[slot as usize].program.as_bytes();
+            let answered = cache.slab[slot as usize].program.plain().expect("plain").as_bytes();
             assert_eq!(answered, fresh.as_bytes(), "{text} answered another program");
         }
         check_invariants(&cache);

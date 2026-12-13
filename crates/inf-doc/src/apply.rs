@@ -42,7 +42,8 @@ use crate::header::HEADER_LEN;
 use crate::limits::{DEPTH_MAX, DOC_BYTES_MAX, DocLimits};
 use crate::merge::{MergePatch, Merged, on_tape};
 use crate::path::{
-    EntryMeter, EvalError, EvalLimits, Located, Matches, PathProgram, SimpleStep, eval_located,
+    EntryMeter, EvalError, EvalLimits, FilterPath, FilteredError, Located, Matches, NodeFilter,
+    PathProgram, SimpleStep, eval_located, eval_located_filtered,
 };
 use crate::tape::{
     CanonicalDoc, Dict, TAG_ARR, TAG_FALSE, TAG_OBJ, TAG_TRUE, TapeDoc, ValueRef, nesting_depth,
@@ -487,9 +488,42 @@ pub fn apply(
         return Err(ApplyError::RootDelete);
     }
     debug_assert!(doc.is_plain(), "apply requires the plain canonical form (ADR-0038 D3)");
+    let located = eval_located(program, doc.root(), limits, meter)?;
+    plan_located(doc, located, op, doc_limits, meter)
+}
+
+/// [`apply`] over a filter path (ADR-0246 D3): its located walk judges each
+/// filter's candidates by `filters`, every test before any plan (I8); a
+/// filter path is never the root, so it deletes no document.
+pub fn apply_filtered<F: NodeFilter>(
+    doc: &TapeDoc<'_>,
+    path: &FilterPath,
+    op: &ApplyOp<'_>,
+    limits: &EvalLimits,
+    doc_limits: DocLimits,
+    meter: &mut EntryMeter,
+    filters: &mut F,
+) -> Result<ApplyOutcome, FilteredError<ApplyError>> {
+    debug_assert!(doc.is_plain(), "apply requires the plain canonical form (ADR-0038 D3)");
+    let located = match eval_located_filtered(path, doc.root(), limits, meter, filters) {
+        Ok(located) => located,
+        Err(FilteredError::Eval(error)) => return Err(FilteredError::Eval(error.into())),
+        Err(FilteredError::Fuel) => return Err(FilteredError::Fuel),
+    };
+    plan_located(doc, located, op, doc_limits, meter).map_err(FilteredError::Eval)
+}
+
+/// The plan and the output of a located walk's match set.
+fn plan_located(
+    doc: &TapeDoc<'_>,
+    located: Located<'_>,
+    op: &ApplyOp<'_>,
+    doc_limits: DocLimits,
+    meter: &mut EntryMeter,
+) -> Result<ApplyOutcome, ApplyError> {
     #[allow(clippy::disallowed_methods, reason = "raw: a slice, for the two one-pass uses below")]
     let body = doc.body();
-    let Located { matches, values } = eval_located(program, doc.root(), limits, meter)?;
+    let Located { matches, values } = located;
     let canon = matches.canonical();
     let sites = locate_all(body, &matches, &canon.ids);
     debug_assert_eq!(sites.len(), canon.ids.len(), "every match locates on its own tape");

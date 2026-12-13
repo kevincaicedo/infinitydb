@@ -15,6 +15,7 @@ inf-doc/idoc_decode	crates/inf-doc/src/model.rs	cast,arith	deny
 inf-doc/idoc_decode	crates/inf-doc/src/arena.rs	cast	deny
 inf-doc/idoc_decode	crates/inf-doc/src/arena.rs	arith	ratchet
 inf-doc/json_parse	crates/inf-doc/src/json.rs	cast,arith	deny
+inf-doc/path_program	crates/inf-doc/src/path/filter.rs	cast,arith	deny
 inf-doc/path_program	crates/inf-doc/src/path/parse.rs	cast,arith	deny
 inf-doc/path_program	crates/inf-doc/src/path/program.rs	cast,arith	deny
 inf-doc/path_program	crates/inf-doc/src/path/eval.rs	cast	deny

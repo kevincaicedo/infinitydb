@@ -1,0 +1,247 @@
+//! A `JSON.*` path argument compiled for one command (ADR-0246 D1, D3): a
+//! plain program, or a filter path with its filters' VMs, built once a
+//! command from the cell's cached `FilterPath` and dropped at its end.
+//! Every consumer reads it through these methods, which match both arms.
+
+use inf_doc::TapeDoc;
+use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, apply};
+use inf_doc::cursor::MatchValue;
+use inf_doc::limits::DocLimits;
+use inf_doc::path::{
+    CompiledPath, EntryMeter, EvalLimits, Evaluation, FilteredError, PathProgram, eval,
+};
+
+use super::reply::ReplyError;
+
+pub(super) enum JsonPath {
+    Plain(PathProgram),
+    Filtered(FilteredPath),
+}
+
+/// What a path edit logs (ADR-0246 I4): a delta names a `PathProgram`, which
+/// no filter reaches, so a filter path's write logs its full image.
+#[derive(Clone, Copy)]
+pub(super) enum EditLog<'p> {
+    Delta(&'p PathProgram),
+    #[cfg_attr(not(feature = "query"), allow(dead_code, reason = "a doc-only build has no filter"))]
+    Full,
+}
+
+impl JsonPath {
+    /// The cached compile's arm, a filter path's VMs built here, before any
+    /// read (the record's OD-3: once a filter path a command).
+    pub(super) fn new(compiled: &CompiledPath) -> Result<JsonPath, ReplyError<'static>> {
+        match compiled {
+            CompiledPath::Plain(program) => Ok(JsonPath::Plain(program.clone())),
+            CompiledPath::Filtered(path) => Ok(JsonPath::Filtered(FilteredPath::build(path)?)),
+        }
+    }
+
+    pub(super) fn is_root(&self) -> bool {
+        match self {
+            JsonPath::Plain(program) => program.is_root(),
+            JsonPath::Filtered(_) => false,
+        }
+    }
+
+    pub(super) fn is_legacy(&self) -> bool {
+        match self {
+            JsonPath::Plain(program) => program.is_legacy(),
+            JsonPath::Filtered(path) => path.is_legacy(),
+        }
+    }
+
+    /// The plain program, for the scalar probe and the index prune alone.
+    pub(super) fn plain(&self) -> Option<&PathProgram> {
+        match self {
+            JsonPath::Plain(program) => Some(program),
+            JsonPath::Filtered(_) => None,
+        }
+    }
+
+    pub(super) fn log(&self) -> EditLog<'_> {
+        match self {
+            JsonPath::Plain(program) => EditLog::Delta(program),
+            JsonPath::Filtered(path) => path.log(),
+        }
+    }
+
+    pub(super) fn eval<'a>(
+        &mut self,
+        root: MatchValue<'a>,
+        limits: &EvalLimits,
+        meter: &mut EntryMeter,
+    ) -> Result<Evaluation<'a>, FilteredError> {
+        match self {
+            JsonPath::Plain(program) => Ok(eval(program, root, limits, meter)?),
+            JsonPath::Filtered(path) => path.eval(root, limits, meter),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        doc: &TapeDoc<'_>,
+        op: &ApplyOp<'_>,
+        limits: &EvalLimits,
+        doc_limits: DocLimits,
+        meter: &mut EntryMeter,
+    ) -> Result<ApplyOutcome, FilteredError<ApplyError>> {
+        match self {
+            JsonPath::Plain(program) => {
+                apply(doc, program, op, limits, doc_limits, meter).map_err(FilteredError::Eval)
+            }
+            JsonPath::Filtered(path) => path.apply(doc, op, limits, doc_limits, meter),
+        }
+    }
+
+    /// A creation's parent and name (ADR-0239 D6): `CompiledPath::parent`'s
+    /// cut, never a re-parse; a filter path's parent keeps its VMs.
+    pub(super) fn into_parent(self) -> Option<(JsonPath, Vec<u8>)> {
+        match self {
+            JsonPath::Plain(program) => {
+                let compiled = CompiledPath::Plain(program);
+                let (parent, name) = compiled.parent()?;
+                let parent = match parent {
+                    CompiledPath::Plain(program) => JsonPath::Plain(program),
+                    CompiledPath::Filtered(_) => return None,
+                };
+                Some((parent, name.to_vec()))
+            }
+            JsonPath::Filtered(path) => path.into_parent(),
+        }
+    }
+}
+
+/// A doc-only build's refusal of a filter path, before any read (L11).
+#[cfg_attr(feature = "query", allow(dead_code, reason = "the doc-only build's line"))]
+const FILTER_NEEDS_QUERY: &str = "ERR filter expressions need the query engine";
+
+#[cfg(feature = "query")]
+pub(super) use with_query::FilteredPath;
+#[cfg(not(feature = "query"))]
+pub(super) use without_query::FilteredPath;
+
+#[cfg(feature = "query")]
+mod with_query {
+    use inf_doc::apply::apply_filtered;
+    use inf_doc::path::{FilterPath, eval_filtered};
+    use inf_query::filter::VmFilters;
+
+    use super::*;
+
+    /// A filter path and its VMs, paired by its one constructor.
+    pub(in crate::json) struct FilteredPath {
+        path: FilterPath,
+        filters: VmFilters,
+        /// The planted canary's delta program: each filter read as `*`.
+        #[cfg(inf_canary_filter_delta)]
+        delta: PathProgram,
+    }
+
+    impl FilteredPath {
+        pub(super) fn build(path: &FilterPath) -> Result<FilteredPath, ReplyError<'static>> {
+            let filters =
+                VmFilters::compile(path).map_err(|error| ReplyError::Line(error.line()))?;
+            Ok(FilteredPath {
+                path: path.clone(),
+                filters,
+                #[cfg(inf_canary_filter_delta)]
+                delta: path.as_wildcard_program(),
+            })
+        }
+
+        pub(super) fn is_legacy(&self) -> bool {
+            self.path.is_legacy()
+        }
+
+        pub(super) fn log(&self) -> EditLog<'_> {
+            #[cfg(inf_canary_filter_delta)]
+            return EditLog::Delta(&self.delta);
+            #[cfg(not(inf_canary_filter_delta))]
+            EditLog::Full
+        }
+
+        pub(super) fn eval<'a>(
+            &mut self,
+            root: MatchValue<'a>,
+            limits: &EvalLimits,
+            meter: &mut EntryMeter,
+        ) -> Result<Evaluation<'a>, FilteredError> {
+            eval_filtered(&self.path, root, limits, meter, &mut self.filters)
+        }
+
+        pub(super) fn apply(
+            &mut self,
+            doc: &TapeDoc<'_>,
+            op: &ApplyOp<'_>,
+            limits: &EvalLimits,
+            doc_limits: DocLimits,
+            meter: &mut EntryMeter,
+        ) -> Result<ApplyOutcome, FilteredError<ApplyError>> {
+            apply_filtered(doc, &self.path, op, limits, doc_limits, meter, &mut self.filters)
+        }
+
+        pub(super) fn into_parent(self) -> Option<(JsonPath, Vec<u8>)> {
+            let compiled = CompiledPath::Filtered(self.path);
+            let (parent, name) = compiled.parent()?;
+            let parent = match parent {
+                CompiledPath::Filtered(path) => JsonPath::Filtered(FilteredPath {
+                    #[cfg(inf_canary_filter_delta)]
+                    delta: path.as_wildcard_program(),
+                    path,
+                    filters: self.filters,
+                }),
+                CompiledPath::Plain(program) => JsonPath::Plain(program),
+            };
+            Some((parent, name.to_vec()))
+        }
+    }
+}
+
+#[cfg(not(feature = "query"))]
+mod without_query {
+    use super::*;
+
+    /// A doc-only build holds no filter path: `build` refuses each.
+    pub(in crate::json) enum FilteredPath {}
+
+    impl FilteredPath {
+        pub(super) fn build(
+            _: &inf_doc::path::FilterPath,
+        ) -> Result<FilteredPath, ReplyError<'static>> {
+            Err(ReplyError::Line(FILTER_NEEDS_QUERY))
+        }
+
+        pub(super) fn is_legacy(&self) -> bool {
+            match *self {}
+        }
+
+        pub(super) fn log(&self) -> EditLog<'_> {
+            match *self {}
+        }
+
+        pub(super) fn eval<'a>(
+            &mut self,
+            _: MatchValue<'a>,
+            _: &EvalLimits,
+            _: &mut EntryMeter,
+        ) -> Result<Evaluation<'a>, FilteredError> {
+            match *self {}
+        }
+
+        pub(super) fn apply(
+            &mut self,
+            _: &TapeDoc<'_>,
+            _: &ApplyOp<'_>,
+            _: &EvalLimits,
+            _: DocLimits,
+            _: &mut EntryMeter,
+        ) -> Result<ApplyOutcome, FilteredError<ApplyError>> {
+            match *self {}
+        }
+
+        pub(super) fn into_parent(self) -> Option<(JsonPath, Vec<u8>)> {
+            match self {}
+        }
+    }
+}

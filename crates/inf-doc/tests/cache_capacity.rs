@@ -42,7 +42,7 @@ fn either_metadata_reservation_can_refuse_without_replacing_the_cache() {
         assert_eq!((current.len(), current.bytes(), current.hits(), current.misses()), before);
     }
     assert_eq!(
-        current.get_or_compile(b"$.kept", 4096).unwrap().as_bytes(),
+        current.get_or_compile(b"$.kept", 4096).unwrap().plain().expect("plain").as_bytes(),
         inf_doc::path::compile(b"$.kept").unwrap().as_bytes()
     );
 }

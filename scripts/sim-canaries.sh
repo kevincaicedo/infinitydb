@@ -361,6 +361,11 @@ rows=(
   # D9: an excluded record's fetch is not charged to the re-hash budget.
   "inf_canary_fetch_uncharged crate-test inf-store lib an_excluded_record_is_a_charged_fetch"
   "inf_canary_fetch_uncharged crate-test inf-store test:index_alias a_write_set_of_aliases_is_charged_per_record_fetch"
+  "inf_canary_filter_delta crate-test inf-server lib a_filter_write_logs_its_full_image"
+  "inf_canary_filter_fuel_uncapped crate-test inf-server lib a_test_past_the_fuel_cap_refuses_the_command"
+  "inf_canary_filter_op_persisted crate-test inf-doc test:path_filter a_persisted_filter_op_is_refused"
+  "inf_canary_filter_second_evaluator crate-test inf-server test:json_commands filter_paths_select_by_the_predicate_vm"
+  "inf_canary_filter_uncharged crate-test inf-server lib a_filter_row_answers_at_its_own_charge"
   # D10: the death side shrinks without clearing (a no-op past the length).
   "inf_canary_death_scratch_kept crate-test inf-store lib death_scratch_is_released_after_a_large_death_and_a_large_backfill"
   "inf_canary_write_set_split_cap crate-test inf-store lib write_set_table_retention_is_one_combined_bound"
