@@ -15,6 +15,13 @@
 //! Text arm: arbitrary bytes never panic the parser; accepted text
 //! prints canonically, reparses to the identical AST, and compiles to
 //! the identical program (the full S08 round-trip under fuzz).
+//!
+//! Filter arm (ADR-0246 D2, D3): arbitrary bytes never panic the filter
+//! production; an accepted filter path prints and reads back to itself, and
+//! its walk with a test filter is the reference walker's: selecting every
+//! child, it matches and charges as the path with each filter read as `*`,
+//! plus each test's fuel; selecting none, it matches nothing; selecting by
+//! the child's kind, it is deterministic.
 
 #![no_main]
 
@@ -22,9 +29,13 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
 use inf_doc::TapeDoc;
+use inf_doc::cursor::MatchValue;
 use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{self, EntryMeter, EvalError, EvalLimits, PathProgram};
+use inf_doc::path::{
+    self, CompiledPath, EntryMeter, EvalError, EvalLimits, FilterIndex, FilterPath, FilterSegment,
+    FilterStop, FilterVerdict, NodeFilter, PathAst, PathProgram, Segment,
+};
 
 #[path = "../oracles/path_walker.rs"]
 mod path_walker;
@@ -160,6 +171,94 @@ fn exercise_metered(program: &PathProgram) {
     }
 }
 
+/// Which children a test filter selects; every test charges `fuel`.
+#[derive(Copy, Clone)]
+enum Rule {
+    All,
+    Nothing,
+    Scalars,
+}
+
+struct TestFilter {
+    rule: Rule,
+    fuel: u64,
+    tests: u64,
+}
+
+impl NodeFilter for TestFilter {
+    fn test(
+        &mut self,
+        _: FilterIndex,
+        candidate: MatchValue<'_>,
+        _: &mut EntryMeter,
+    ) -> Result<FilterVerdict, FilterStop> {
+        self.tests += 1;
+        let selected = match self.rule {
+            Rule::All => true,
+            Rule::Nothing => false,
+            Rule::Scalars => !matches!(candidate, MatchValue::Obj(_) | MatchValue::Arr(_)),
+        };
+        Ok(FilterVerdict { selected, fuel_used: self.fuel })
+    }
+}
+
+/// The filter path's walk over the substrate under `rule`: its values, the
+/// entries it charged and the tests it ran.
+fn filtered_walk(path: &FilterPath, rule: Rule, fuel: u64) -> (Vec<Value>, u64, u64) {
+    let doc = TapeDoc::from_validated_bytes(&substrate().bytes);
+    let mut filter = TestFilter { rule, fuel, tests: 0 };
+    let mut meter = EntryMeter::replay();
+    let read =
+        path::eval_filtered(path, doc.root(), &EvalLimits::default(), &mut meter, &mut filter)
+            .expect("the substrate is far below every cap");
+    let values = read.values().iter().map(|&value| model::from_cursor(value)).collect();
+    (values, EntryMeter::replay().left() - meter.left(), filter.tests)
+}
+
+/// The same path with each filter read as `*`, `..[?(…)]` as `..*`.
+fn star_twin(path: &FilterPath) -> PathProgram {
+    let ast = path.decode();
+    let segments = ast
+        .segments
+        .into_iter()
+        .map(|segment| match segment {
+            FilterSegment::Plain(plain) => plain,
+            FilterSegment::Filter(_) => Segment::ChildAny,
+            FilterSegment::DescendFilter(_) => Segment::Descend(Box::new(Segment::ChildAny)),
+        })
+        .collect();
+    path::encode_ast(&PathAst { legacy: ast.legacy, segments })
+        .expect("`*` is no longer than a filter's op")
+}
+
+fn exercise_filtered(path: &FilterPath) {
+    let ast = path.decode();
+    let printed = path::print_filtered(&ast);
+    let Ok(CompiledPath::Filtered(again)) =
+        path::compile_filtered(printed.as_bytes(), path::PATH_BYTES_CEILING)
+    else {
+        panic!("a printed filter path reads back: {printed}");
+    };
+    assert_eq!(again.decode(), ast, "print(parse(text)) reads back: {printed}");
+    let star = star_twin(path);
+    exercise(&star);
+    let walker = Walker::run(&star, &substrate().value);
+    let want: Vec<Value> = walker.matches.iter().map(|(_, value)| (*value).clone()).collect();
+    let (values, spent, _) = filtered_walk(path, Rule::All, 0);
+    assert_eq!(values, want, "selecting every child, the values of the `*` twin");
+    assert_eq!(spent, walker.spent, "selecting every child at no fuel, the `*` twin's charges");
+    let (fueled, fueled_spent, tests) = filtered_walk(path, Rule::All, 3);
+    assert_eq!(fueled, want, "fuel moves no selection");
+    // A debug build walks twice, the second on a scratch meter, so each child
+    // is tested twice and charged once.
+    let runs = if cfg!(debug_assertions) { 2 } else { 1 };
+    assert_eq!(tests % runs, 0, "each run tests alike");
+    assert_eq!(fueled_spent, spent + 3 * (tests / runs), "each test's fuel, on the meter");
+    let (none, _, _) = filtered_walk(path, Rule::Nothing, 1);
+    assert!(none.is_empty(), "every match passes a filter that selects nothing");
+    assert_eq!(filtered_walk(path, Rule::Scalars, 2), filtered_walk(path, Rule::Scalars, 2));
+}
+
 fuzz_target!(|data: &[u8]| {
     // Program-byte arm (the replay trust boundary).
     if let Ok(program) = PathProgram::from_bytes(data) {
@@ -192,5 +291,11 @@ fuzz_target!(|data: &[u8]| {
             }
             (a, b) => panic!("compile ≢ parse+encode: {:?} vs {:?}", a.err(), b.err()),
         }
+    }
+    // Filter arm (the production `compile_filtered` alone reads).
+    if let Ok(CompiledPath::Filtered(filtered)) =
+        path::compile_filtered(data, path::PATH_BYTES_CEILING)
+    {
+        exercise_filtered(&filtered);
     }
 });
