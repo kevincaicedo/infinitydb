@@ -1,8 +1,9 @@
 //! JSONPath filter expressions over the predicate VM (ADR-0246 D3): the one
 //! implementor of `inf_doc`'s `NodeFilter` seam. Each filter of a path is
-//! built through the path S09's residuals take, `Predicate` → `encode` →
-//! `PredicateVm`, with the AND/OR builder PartiQL shares, so a filter and
-//! its statement twin are one program and one verdict (ADR-0079 D1).
+//! built through the path an `INF.QL` residual takes, `Predicate` →
+//! `encode` → `PredicateVm`, with the AND/OR builder PartiQL shares, so a
+//! filter and its statement twin are one program and one verdict (ADR-0079
+//! D1).
 //!
 //! A test is the VM over the candidate as its root, handed the whole
 //! `QL_PREDICATE_FUEL` (ADR-0245 D7.2's one cap); the walk charges the fuel
@@ -45,7 +46,7 @@ impl FilterBuildError {
 }
 
 /// One VM a filter of one path, built once a command and dropped at its end
-/// (ADR-0246 D3, the record's OD-3): at most `PATH_FILTERS_MAX` builds.
+/// (ADR-0246 D3): at most `PATH_FILTERS_MAX` builds.
 #[derive(Debug)]
 pub struct VmFilters {
     vms: Vec<PredicateVm>,
@@ -132,7 +133,8 @@ fn cmp_op(op: FilterCmp) -> CmpOp {
     match op {
         FilterCmp::Eq => CmpOp::Eq,
         FilterCmp::Ne => CmpOp::Ne,
-        // The planted canary judges `<` as `<=`: F1's corpus goes red.
+        // The planted canary judges `<` as `<=`: the three-surface corpus
+        // (ADR-0246 F1) goes red.
         FilterCmp::Lt if cfg!(inf_canary_filter_second_evaluator) => CmpOp::Le,
         FilterCmp::Lt => CmpOp::Lt,
         FilterCmp::Le => CmpOp::Le,

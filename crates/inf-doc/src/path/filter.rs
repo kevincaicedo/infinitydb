@@ -425,7 +425,7 @@ fn parse_operand(text: &[u8], at: usize) -> Result<(Term, usize), PathError> {
     }
 }
 
-/// `@` then names, indexes and `*` (OD-2 (a)); `..`, a slice, a union and a
+/// `@` then names, indexes and `*` (ADR-0246 D2); `..`, a slice, a union and a
 /// filter are refused shapes.
 #[allow(
     clippy::arithmetic_side_effects,

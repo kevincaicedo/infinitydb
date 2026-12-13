@@ -2476,8 +2476,10 @@ mod tests {
     /// plant answers it, red.
     #[test]
     fn a_test_past_the_fuel_cap_refuses_the_command() {
-        // Past the cap (4,092 at scale 2): one fuel a node the walk visits.
-        let tags = vec!["0"; 6_000].join(",");
+        // Past the cap whatever it is: one fuel a node the walk visits, so a
+        // test over cap + 2 values spends more than the cap.
+        let count = usize::try_from(inf_query::limits::QL_PREDICATE_FUEL).expect("a count") + 2;
+        let tags = vec!["0"; count].join(",");
         let document = format!(r#"[{{"t":[{tags}]}}]"#);
         let (mut keyspace, cx) = limited_stores(&[None], &document);
         let now = Nanos::from_millis(3);

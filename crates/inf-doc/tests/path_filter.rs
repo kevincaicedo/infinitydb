@@ -155,7 +155,7 @@ fn compile_and_parse_ast_take_no_filter() {
     assert_eq!(program, compile(b"$.a[0]..b").expect("plain"));
 }
 
-/// F3: a persisted program never holds the filter op; the canary
+/// ADR-0246 F3: a persisted program never holds the filter op; the canary
 /// `inf_canary_filter_op_persisted` admits it, and this row goes red.
 #[test]
 fn a_persisted_filter_op_is_refused() {
@@ -197,7 +197,7 @@ fn arb_plain_path() -> impl Strategy<Value = String> {
 }
 
 proptest! {
-    /// F3: `parent()` is the retired parse-pop-encode route over every
+    /// ADR-0246 F3: `parent()` is the retired parse-pop-encode route over every
     /// plain program, `$..a` (no parent) among them.
     #[test]
     fn parent_is_the_retired_route(text in arb_plain_path()) {
