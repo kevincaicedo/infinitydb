@@ -77,9 +77,9 @@ Status: **Done** (built, tested, and its exit gates run), **In progress**, or
   graceful stop that keeps every acknowledged write.
 - **Secondary indexes and a PartiQL subset (in progress):** the ordered index,
   index maintenance and backfill, the predicate VM and the query compiler are
-  built and tested; the command surface (index DDL, queries, `EXPLAIN`,
-  JSONPath filters) comes next, after the work that bounds and reserves
-  capacity across the engine.
+  built and tested, and so is their command surface: index DDL (`INF.IDX`),
+  paged statements (`INF.QL`) and `EXPLAIN`. JSONPath filter expressions
+  come next.
 - **Trust and safety (planned):** bind-address control with a protected
   default, `AUTH`/`requirepass`, an end-to-end request envelope (output,
   request-size and work limits with typed refusal causes), and published
