@@ -848,8 +848,8 @@ fn the_published_filter_figures_are_the_constants() {
     }
     // The RedisJSON diff's cap row needs a test past the cap, one fuel a
     // value: the document it builds, and the count its deviation states.
-    let oracle = std::fs::read_to_string(root.join("tests/compat/src/json_oracle.rs"))
-        .expect("the oracle");
+    let oracle =
+        std::fs::read_to_string(root.join("tests/compat/src/json_oracle.rs")).expect("the oracle");
     let count_after = |marker: &str, end: char| {
         let rest = oracle.split(marker).nth(1).unwrap_or_else(|| panic!("no {marker}"));
         let count = rest.split(end).next().expect("a count").replace([',', '_'], "");

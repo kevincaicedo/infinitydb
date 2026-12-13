@@ -218,4 +218,3 @@ pub struct FilterWrite {
     pub argv: [&'static str; 4],
     pub entries: u64,
 }
-
