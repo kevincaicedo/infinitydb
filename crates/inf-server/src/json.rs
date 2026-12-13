@@ -2450,6 +2450,48 @@ mod tests {
         }
     }
 
+    /// ADR-0246 F2's write leg at the store tier: a filter write that changes
+    /// the document commits and logs its full image at v = V, and at V − 1
+    /// answers the meter's error with the document unchanged and nothing
+    /// logged. Both selected elements change at V, so a stop between them
+    /// would show as one changed element.
+    #[test]
+    fn a_committing_filter_write_answers_at_its_own_charge() {
+        let row = &charges::FILTER_WRITE;
+        let argv = row.argv.map(str::as_bytes);
+        let v = row.entries;
+        assert!(v >= 2, "V - 1 must be a limit");
+        let (mut keyspace, cx) =
+            limited_stores(&[None, Some(v), Some(v - 1)], charges::FILTER_DOCUMENT);
+        let now = Nanos::from_millis(3);
+        let mut written = Vec::new();
+        for (id, admitted) in [(16, true), (17, true), (18, false)] {
+            let mut store = keyspace.ns_store_mut(inf_store::NsId(id)).expect("store");
+            let before = store.json_freeze(b"d", now).unwrap().expect("the document");
+            let refused = cx.node.json_path_walks_refused_cell.get();
+            let reply = run(&argv, &mut store, &cx, now);
+            let shown = String::from_utf8_lossy(&reply).into_owned();
+            let want: &[u8] = if admitted { b"+OK\r\n" } else { SPENT };
+            assert_eq!(reply, want, "ns {id}: {shown}");
+            let counted = cx.node.json_path_walks_refused_cell.get() - refused;
+            assert_eq!(counted, u64::from(!admitted), "ns {id}: refusals counted");
+            let after = store.json_freeze(b"d", now).unwrap().expect("the document");
+            assert_eq!(after != before, admitted, "ns {id}: the document changed");
+            {
+                let intent = &cx.node.doc_log.borrow().intent;
+                match admitted {
+                    true => assert!(matches!(intent, DocLogIntent::Full), "ns {id}: {intent:?}"),
+                    false => assert!(matches!(intent, DocLogIntent::None), "ns {id}: {intent:?}"),
+                }
+            }
+            cx.node.doc_log.borrow_mut().clear();
+            written.push(run(&[b"JSON.GET", b"d", b"$.a[*].p"], &mut store, &cx, now));
+        }
+        assert_eq!(written[0], b"$7\r\n[0,9,9]\r\n", "both selected elements change");
+        assert_eq!(written[1], written[0], "V commits as with no limit");
+        assert_eq!(written[2], b"$7\r\n[0,2,3]\r\n", "V - 1 changes no element");
+    }
+
     /// ADR-0246 I4: a write through a filter logs its full image, where the
     /// same edit named plainly logs a delta (the `inf_canary_filter_delta`
     /// plant logs a delta, red).

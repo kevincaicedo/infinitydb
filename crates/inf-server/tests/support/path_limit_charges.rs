@@ -204,3 +204,18 @@ pub const FILTER_CHARGES: &[FilterCharge] = &[
     FilterCharge { command: "JSON.OBJLEN", tail: &[], entries: 36 },
     FilterCharge { command: "JSON.MERGE", tail: &["{}"], entries: 36 },
 ];
+
+/// The committing filter row (ADR-0246 F2's write leg): a write through the
+/// filter that changes both selected elements, and V, the entries it charges
+/// to its end, each test's fuel included. At V it commits; at V − 1 the
+/// meter stops it before any element changes, which a write that tested and
+/// edited element by element would not do.
+pub const FILTER_WRITE: FilterWrite =
+    FilterWrite { argv: ["JSON.SET", KEY, "$.a[?(@.p > 1)].p", "9"], entries: 30 };
+
+/// A write over [`FILTER_DOCUMENT`] and the entries it charges.
+pub struct FilterWrite {
+    pub argv: [&'static str; 4],
+    pub entries: u64,
+}
+
