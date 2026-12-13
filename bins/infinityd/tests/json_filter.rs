@@ -320,8 +320,14 @@ fn corpus() -> Vec<Expr> {
         cmp(&price, Op::Eq, Lit::Int(9_007_199_254_740_993)),
         cmp(&price, Op::Gt, Lit::Int(9_007_199_254_740_992)),
         cmp(&price, Op::Ge, Lit::Float(9_007_199_254_740_992.0)),
+        // Literal first, every comparison, each at equality (10), so a
+        // mirrored arm that swaps strictness reads apart.
         Expr::Mirror(Lit::Int(10), Op::Lt, path(&price)),
         Expr::Mirror(Lit::Float(10.0), Op::Ge, path(&price)),
+        Expr::Mirror(Lit::Int(10), Op::Gt, path(&price)),
+        Expr::Mirror(Lit::Int(10), Op::Le, path(&price)),
+        Expr::Mirror(Lit::Int(10), Op::Eq, path(&price)),
+        Expr::Mirror(Lit::Int(10), Op::Ne, path(&price)),
         cmp(&[Name("n")], Op::Ge, Lit::Str("f")),
         cmp(&t_any, Op::Eq, Lit::Str("x")),
         cmp(&t_any, Op::Ne, Lit::Str("x")),
