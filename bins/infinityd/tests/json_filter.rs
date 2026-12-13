@@ -821,18 +821,32 @@ fn grouped(count: u64) -> String {
 }
 
 /// The published figures read against the constants that own them: a test's
-/// fuel cap (`QL_PREDICATE_FUEL`) and a path's filters (`PATH_FILTERS_MAX`).
-/// A scale change moves the cap; each text that states it goes red here, the
-/// generated matrix through the generator's strings it is rendered from.
+/// fuel cap (`QL_PREDICATE_FUEL`), a path's filters (`PATH_FILTERS_MAX`, as a
+/// figure, in words and as the ordinal refused) and a filter's nesting
+/// (`FILTER_NESTING_MAX`). Every published text stating one is a row, so a
+/// change to a constant reds each text that states it, the generated matrix
+/// and the generator's strings it is rendered from alike.
 #[test]
+    let nesting = inf_doc::limits::FILTER_NESTING_MAX;
 fn the_published_filter_figures_are_the_constants() {
     let fuel = grouped(inf_query::limits::QL_PREDICATE_FUEL);
-    let filters = match inf_doc::limits::PATH_FILTERS_MAX {
-        4 => "four",
-        other => panic!("{other}: name the count in words here and in the guide"),
+    let most = inf_doc::limits::PATH_FILTERS_MAX;
+    // The count in words, and the ordinal of the first filter refused.
+    let (filters, refused) = match most {
+        4 => ("four", "fifth"),
+        other => panic!("{other}: name the count and its successor in words, then every row"),
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let rows: [(&str, String); 7] = [
+        ("docs/interfaces-m4.5.md", format!("most `PATH_FILTERS_MAX` ({most}) a path")),
+        ("docs/jsonpath-subset.md", format!("A path holds at most {most} filters")),
+        ("docs/jsonpath-subset.md", format!("| a {refused} filter in one path |")),
+        ("docs/compat-matrix.md", format!("a {refused} filter in a path")),
+        ("tests/compat/src/matrixgen.rs", format!("a {refused} filter in a path")),
+        ("docs/jsonpath-subset.md", format!("one filter nests at most {nesting} levels")),
+        ("docs/jsonpath-subset.md", format!("| a filter nesting past {nesting} levels |")),
+        ("docs/compat-matrix.md", format!("a filter nesting past {nesting} levels")),
+        ("tests/compat/src/matrixgen.rs", format!("a filter nesting past {nesting} levels")),
+    let rows: [(&str, String); 16] = [
         ("docs/jsonpath-subset.md", format!("most {fuel} steps")),
         ("docs/compat-matrix.md", format!("runs at most {fuel} steps")),
         ("docs/compat-matrix.md", format!("a filter test past {fuel} steps")),
