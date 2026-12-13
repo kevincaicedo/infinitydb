@@ -2623,8 +2623,8 @@ mod tests {
     /// `RejectClass::ALL` is every class once, in `INFO`'s order. Each class
     /// is noted its position in `ALL` plus one times, and the counters must
     /// read as the literal below, which names every field: a class missing
-    /// from `ALL` leaves its field 0, one listed twice doubles another's
-    /// count, and two out of order swap counts. A new class builds only once
+    /// from `ALL` leaves its field 0, one listed twice sums both its places,
+    /// and two out of order swap their counts. A new class builds only once
     /// `Rejections::counter` names its field, and this test only once the
     /// literal does.
     #[test]
