@@ -274,7 +274,7 @@ struct LegRead {
     host: HostWindow,
 }
 
-/// The box at an instant (DRR M4.5-S14 §8 T5): `/proc/stat`'s idle ticks
+/// The box at an instant: `/proc/stat`'s idle ticks
 /// (idle and iowait) and its softirq, its CPUs, the node's and this
 /// generator's CPU ticks (`/proc/<pid>/stat`), the load average, the clock.
 /// The box's busy is its CPUs over the window less that idle: a tickless
@@ -1084,7 +1084,7 @@ fn vacuous(leg: Leg, read: &LegRead) -> Vec<String> {
     out
 }
 
-/// A gated leg's engagement in a session (DRR M4.5-S14 §8 T3): a paced leg
+/// A gated leg's engagement in a session: a paced leg
 /// is one loop iteration, so p99.9 ranks a leg's hold only when the scanned
 /// cell's legs reach its rank count, ⌊n ÷ 1,000⌋ + 1; under it the leg is
 /// `VACUOUS`. Never a canary arm's: a canary's base is its plant's control.
@@ -1500,7 +1500,7 @@ fn spread(session: usize, controls: &[LegRead], lines: &mut Lines) {
     }
 }
 
-/// env-check's two probes a scaling drift moves (DRR M4.5-S14 §8 T2): the
+/// env-check's two probes a scaling drift moves: the
 /// thermal-throttle counters and the governors, read at a session's start
 /// and again at its end.
 struct EnvAt {
@@ -1680,7 +1680,7 @@ mod tests {
         assert_eq!(code, 2, "{lines:?}");
     }
 
-    /// The engagement is a session's (§8 T3): a gated leg whose scanned
+    /// The engagement is a session's: a gated leg whose scanned
     /// cell's legs are one under its rank count is `VACUOUS`, at the rank
     /// count it is judged; `RUN`'s 4 × 10⁴ `live` legs read so. A canary's
     /// base under its rank count still gives a verdict.
@@ -1860,7 +1860,7 @@ mod tests {
         assert!(numbers.iter().all(|n| !members.contains(n)), "a member in {record:.80}");
     }
 
-    /// The A/A pair at the bar's bucket (§8 T2): 32 µs apart passes, 33
+    /// The A/A pair at the bar's bucket: 32 µs apart passes, 33
     /// fails, at the controls' few µs and in the bar's octave alike.
     #[test]
     fn the_aa_pair_fails_past_32_us() {
@@ -1873,7 +1873,7 @@ mod tests {
         assert!(!aa_apart(&at(14), &at(7)), "the dev smokes' 14 and 7 µs");
     }
 
-    /// The box (§8 T5): its CPUs less `/proc/stat`'s idle, less the node's and this
+    /// The box: its CPUs less `/proc/stat`'s idle, less the node's and this
     /// generator's; past 2 cores on the reference tier the window is invalid
     /// (2.01 is, 2.00 is not), a dev tier prints it; a node read at 0, or a
     /// box busy under the node and the generator, is `VACUOUS`.
@@ -1935,7 +1935,7 @@ mod tests {
         assert!(reasons.iter().any(|r| r.starts_with("the box was not alone")), "{reasons:?}");
     }
 
-    /// env-check's drift probes at a session's two ends (§8 T2): a throttle
+    /// env-check's drift probes at a session's two ends: a throttle
     /// counter moved, a governor changed or a probe read at one end alone is
     /// invalid; unchanged reads none.
     #[test]
