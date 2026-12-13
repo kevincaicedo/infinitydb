@@ -317,7 +317,7 @@ fn scalar_probe(
 ) -> Result<Option<JsonScalarPatch>, OpError> {
     match program.plain() {
         Some(program) => store.json_patch_scalar(key, program, op, now),
-        None => Ok(Some(JsonScalarPatch::Unsupported(inf_doc::Unapplied::held()))),
+        None => Ok(Some(JsonScalarPatch::Unsupported(inf_doc::Unapplied::not_probed()))),
     }
 }
 

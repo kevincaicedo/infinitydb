@@ -284,6 +284,14 @@ impl Unapplied {
     pub fn held() -> Unapplied {
         Unapplied::new()
     }
+
+    /// A probe its caller never ran: a filter path holds no plain program
+    /// for the in-place lane, so its edit takes the general apply and logs
+    /// its full image (ADR-0246 D1).
+    #[must_use]
+    pub fn not_probed() -> Unapplied {
+        Unapplied::new()
+    }
 }
 
 /// The caller's answer when an in-place probe has decided it will patch:

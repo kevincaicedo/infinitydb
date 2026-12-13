@@ -22,7 +22,6 @@
 //! | `decline` | to the mark | the command's error line | `Declined` |
 //! | `FixedReply::write` | nothing | the one fixed value | `Served` |
 
-use inf_doc::apply::ApplyError as FilteredApplyError;
 use inf_doc::apply::{ApplyError, Number, Unapplied};
 use inf_doc::json::{JsonErrorKind, JsonParseError};
 use inf_doc::path::{EntryMeter, EvalError, FilteredError, PathError};
@@ -159,8 +158,8 @@ impl From<FilteredError> for ReplyError<'_> {
     }
 }
 
-impl From<FilteredError<FilteredApplyError>> for ReplyError<'_> {
-    fn from(error: FilteredError<FilteredApplyError>) -> Self {
+impl From<FilteredError<ApplyError>> for ReplyError<'_> {
+    fn from(error: FilteredError<ApplyError>) -> Self {
         match error {
             FilteredError::Eval(error) => ReplyError::Apply(error),
             FilteredError::Fuel => ReplyError::FilterFuel,
