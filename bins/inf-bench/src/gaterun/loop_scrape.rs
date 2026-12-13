@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::loop_histogram::{REPLY_BYTES_MAX, Snapshot};
 use crate::resp::{connect, parse_info, request_bounded};
 
-pub(super) struct LoopScraper {
+pub(crate) struct LoopScraper {
     streams: Vec<TcpStream>,
 }
 
@@ -34,6 +34,17 @@ impl LoopScraper {
             }
         }
         Err(format!("scraped {}/{} loop histogram cells", streams.len(), cells))
+    }
+
+    /// Each cell's `INFO <sections>`, read on that cell's own connection,
+    /// in cell order: a cell-scope counter is its cell's, never a peer's.
+    pub fn info(&mut self, sections: &[&[u8]]) -> Result<Vec<BTreeMap<String, String>>, String> {
+        let mut argv: Vec<&[u8]> = vec![b"INFO"];
+        argv.extend_from_slice(sections);
+        self.streams
+            .iter_mut()
+            .map(|stream| Ok(parse_info(&request_bounded(stream, &argv, REPLY_BYTES_MAX)?)))
+            .collect()
     }
 
     pub fn fresh(&mut self) -> Result<Vec<Snapshot>, String> {

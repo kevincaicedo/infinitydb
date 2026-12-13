@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
 use crate::gaterun::proc::read_memlock_limit;
-use crate::gaterun::serving::{EMPTY_BOOT_DEADLINE_S, Serving, wait_pong};
+use crate::gaterun::serving::Serving;
 use crate::gaterun::{
     CLOCK_TICKS_PER_S, CleanStop, GRACEFUL_STOP_DEADLINE_S, Measurements, ProcReadError,
-    ProcSample, ServerGuard, SourceValue, launch_infinityd, read_proc,
+    ProcSample, SourceValue, launch_infinityd, read_proc, serve,
 };
 use crate::gates::Gate;
 
@@ -339,13 +339,6 @@ where
 
 fn idle_durations() -> (Duration, Duration) {
     (Duration::from_secs(EMPTY_NODE_SETTLE_S), Duration::from_secs(EMPTY_NODE_IDLE_WINDOW_S))
-}
-
-fn serve(guard: &mut ServerGuard, spawned_at: Instant) -> Result<Serving, String> {
-    let port = guard.port;
-    let deadline = Duration::from_secs(EMPTY_BOOT_DEADLINE_S);
-    wait_pong(port, spawned_at, deadline, || guard.try_exited())
-        .map_err(|e| format!("boot on port {port}: {e}"))
 }
 
 /// The memory plants: one flag each over the shipped default.

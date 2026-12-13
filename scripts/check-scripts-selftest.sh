@@ -4998,6 +4998,12 @@ expect red "canaries: the node stub cargo refuses a node build with a feature" e
 dir=$(binary_fixture binary-featured idle-resident bench-diagnostics "$bin_flags")
 expect green "canaries: a binary row's features reach its planted node, its instrument named bare" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect red "canaries: the featured row's stub refuses a planted build without its features" env RUSTFLAGS="--cfg inf_canary_fixture" "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-inf_canary_fixture"
+dir=$(binary_fixture binary-scan-storm scan-storm "" "--leg live")
+expect green "canaries: a scan-storm row naming its leg is a catch" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+dir=$(binary_fixture binary-scan-storm-no-leg scan-storm "" "--drains 63")
+expect red "canaries: a scan-storm row without --leg is a scope error" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+dir=$(binary_fixture binary-scan-storm-featured scan-storm bench-diagnostics "--leg live")
+expect red "canaries: a scan-storm row with features is a scope error" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(binary_fixture binary-fork-cost fork-cost "" "--liveness-only --unsafe-env")
 expect green "canaries: a fork-cost row runs its control on the plain node" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"

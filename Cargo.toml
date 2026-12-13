@@ -542,6 +542,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_round_rank_first)',
     'cfg(inf_canary_ql_rounds_reserve_fetch)',
     'cfg(inf_canary_ql_scan_fetch_refused)',
+    'cfg(inf_canary_ql_scan_inferred)',
     'cfg(inf_canary_ql_statement_cap_unceiled)',
     'cfg(inf_canary_ql_unpaid_at_start)',
     'cfg(inf_canary_ql_unpaid_consumed)',

@@ -697,6 +697,74 @@ fn ql_page_scan_stub() {
     }
 }
 
+/// Consent is syntax (ADR-0238 D1): a filter on a path no ready index
+/// serves, with no target suffix, and `FROM docs.by_price` with no
+/// condition on its path, each answer its documented rejection byte for
+/// byte, the literal written here from `docs/partiql-subset.md` §7; the
+/// same filters under `.SCAN` and `.scan` drain to exactly the documents
+/// they admit. RESP2 and RESP3. A missing key condition compiled to a scan
+/// answers a page where the first line is expected.
+#[test]
+fn ql_page_scan_consent() {
+    const NO_PATH: &[u8] = b"-ERR no key condition names the primary key or a ready index; \
+        declare one (INF.IDX CREATE) or scan with explicit consent (FROM ns.SCAN)\r\n";
+    const UNCONSTRAINED: &[u8] = b"-ERR no key condition constrains index 'by_price'; \
+        walking a whole index needs FROM ns.SCAN consent\r\n";
+    let (server, pairs) = seeded("scan-consent");
+    let admitted = |names: &[usize]| -> Vec<Vec<u8>> {
+        let mut want: Vec<Vec<u8>> = names.iter().map(|&i| pairs[i].clone()).collect();
+        want.sort();
+        want
+    };
+    let filters = [
+        ("docs", "name IN ('d3', 'd7', 'd11')", NO_PATH, admitted(&[3, 7, 11])),
+        ("docs.by_price", "name = 'd42'", UNCONSTRAINED, admitted(&[42])),
+    ];
+    for resp3 in [false, true] {
+        let mut c = Conn::open(server.port).expect("connect");
+        if resp3 {
+            assert!(c.call(&["HELLO", "3"]).starts_with(b"%"));
+        }
+        for (target, filter, refusal, want) in &filters {
+            let refused = format!("SELECT * FROM {target} WHERE {filter}");
+            let reply = c.call(&["INF.QL", &refused]);
+            assert_eq!(
+                reply,
+                *refusal,
+                "resp3 {resp3}: `{refused}` is refused without consent: {:?}",
+                String::from_utf8_lossy(&reply)
+            );
+            // The consent is the statement's target, not a command's name.
+            for consent in ["docs.SCAN", "docs.scan"] {
+                let statement = format!("SELECT * FROM {consent} WHERE {filter}");
+                let seen = scan_drain(&mut c, &statement, resp3, want);
+                assert_eq!(&seen, want, "resp3 {resp3}: `{statement}` admits its documents once");
+            }
+        }
+    }
+}
+
+/// Drains a `.SCAN` statement, each page its literal over pairs of `want`:
+/// the pairs the drain saw, sorted.
+fn scan_drain(c: &mut Conn, statement: &str, resp3: bool, want: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let (mut seen, mut token, mut pages) = (Vec::new(), None::<Vec<u8>>, 0);
+    loop {
+        pages += 1;
+        let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        argv.extend(token.as_deref());
+        let reply = c.call_bytes(&argv);
+        let next = cursor_of(&reply);
+        let body = page_pairs(&reply, want);
+        assert_eq!(reply, page(next.as_deref(), resp3, &body), "page {pages} is its literal");
+        seen.extend(body);
+        let Some(next) = next else { break };
+        token = Some(next);
+        assert!(pages <= DOCS, "every page moves");
+    }
+    seen.sort();
+    seen
+}
+
 /// The pairs of `want` a page's body holds, in its order; red on any other.
 fn page_pairs(reply: &[u8], want: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let shown = String::from_utf8_lossy(reply).into_owned();

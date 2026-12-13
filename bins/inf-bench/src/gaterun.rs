@@ -19,7 +19,7 @@ use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::resp::{connect, parse_info, request};
 
-mod loop_scrape;
+pub(crate) mod loop_scrape;
 pub(crate) mod proc;
 mod saturation;
 pub(crate) mod serving;
@@ -186,6 +186,29 @@ pub(crate) fn spawn_infinityd(
         }
         std::thread::yield_now();
     }
+}
+
+/// Spawns infinityd on a fresh data directory and waits until it serves
+/// ([`serve`]): the start of a row whose first command writes. An accept
+/// proves nothing: the listener binds before recovery, and until every cell
+/// serves each command without the loading flag answers `-LOADING`.
+pub(crate) fn spawn_serving(bin: &str, cells: u16, extra: &[&str]) -> Result<ServerGuard, String> {
+    let (mut guard, spawned_at) = launch_infinityd(bin, cells, extra)?;
+    serve(&mut guard, spawned_at)?;
+    Ok(guard)
+}
+
+/// Waits from `spawned_at` until `guard`'s node serves: its first `+PONG`,
+/// each `-LOADING` before it ridden out, then `DBSIZE` `:0`, within
+/// [`serving::EMPTY_BOOT_DEADLINE_S`]; the node's exit ends the wait.
+pub(crate) fn serve(
+    guard: &mut ServerGuard,
+    spawned_at: Instant,
+) -> Result<serving::Serving, String> {
+    let port = guard.port;
+    let deadline = Duration::from_secs(serving::EMPTY_BOOT_DEADLINE_S);
+    serving::wait_pong(port, spawned_at, deadline, || guard.try_exited())
+        .map_err(|e| format!("boot on port {port}: {e}"))
 }
 
 /// Spawns infinityd without waiting for it: the guard and the spawn
@@ -597,6 +620,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "s37-controls",
         // M4.5-S42 (ADR-0091 D6): the stock first-boot row.
         "only-s42",
+        "only-s14",
         // M4.5-S34 (2026-08-25): the m2 everysec penalty row alone (the
         // barrier-class A/B leg).
         "only-everysec",
@@ -722,6 +746,7 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "index-memory-base",
         // M4.5-S42 / M4.5-S34.
         "only-s42",
+        "only-s14",
         "only-everysec",
         // M4.5-S39d baseline: `recycling-off` (ADR-0090 A10) or
         // `flush-class` (the S34 C38b replay clause).

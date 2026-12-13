@@ -6,6 +6,7 @@ use super::walk::{
 };
 use super::*;
 use crate::gaterun::serving::tests::{Step, fake_node};
+use crate::gaterun::serving::wait_pong;
 
 fn row_gate(row: Row, threshold: f64) -> Gate {
     Gate {

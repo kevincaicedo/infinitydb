@@ -130,6 +130,15 @@ USAGE:
                     candidate must raise table_commands_resolved_cell, else VACUOUS.
                     Exit 0 within or LIVE, 1 a regression or VACUOUS, 2 no verdict.
                     Run under `taskset -c <loadgen cpus>`)
+    inf-bench scan-storm --preflight
+    inf-bench scan-storm --base PATH --candidate PATH --leg live|fuel|price|meter
+                   [--drains 8] [--data-root DIR]
+                   (one .SCAN storm leg at its canary size on each node, 8 cells, a
+                    foreground of 10^4 ops/s: `scan-storm-red:` the candidate's scanned
+                    cell's loop p99.9 at or over 2 ms, the base's under; `scan-storm-
+                    vacuous:` the meter leg's pushed intervals 0 where the base's push
+                    once a leg. Exit 0 within, 1 caught, 2 no verdict; Linux only.
+                    The whole row is `gate-run m4.5 --only-s14`)
     inf-bench zipfian [--keyspace N] [--ops N] [--warmup N] [--theta F] [--seed N]
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
                    [--threshold-pp F] [--infinityd-bin PATH] [--redis-bin PATH]
@@ -174,6 +183,10 @@ fn main() -> ExitCode {
     if cmd == "fork-cost" {
         // A verdict's codes, never the generic failure's: 1 means red.
         return ExitCode::from(forkcost::cmd_fork_cost(rest));
+    }
+    if cmd == "scan-storm" {
+        // A verdict's codes: 1 means the planted node read red.
+        return ExitCode::from(m45rows::scan_storm::cmd_scan_storm(rest));
     }
     if cmd == "idle-resident" {
         // A verdict's codes, never the generic failure's: 1 means over.

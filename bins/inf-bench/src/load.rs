@@ -80,6 +80,10 @@ pub struct LoadSpec {
     /// connects each connection on its own thread as the load starts,
     /// wherever the kernel puts it.
     pub cell_split: Option<CellSplit>,
+    /// The document verbs instead of the string ones: each write is
+    /// `JSON.SET key $ <value>`, the value a JSON string of `value_size`
+    /// bytes, and each read `JSON.GET key`.
+    pub json: bool,
 }
 
 /// The command fill mode sends per key.
@@ -134,6 +138,7 @@ impl Default for LoadSpec {
             setup: Vec::new(),
             target_ops_per_sec: None,
             cell_split: None,
+            json: false,
         }
     }
 }
@@ -244,6 +249,20 @@ struct ConnResult {
     skipped_pipeline_full: u64,
 }
 
+/// A write of `key`: `SET`, or `JSON.SET key $ value` under the document verbs.
+fn write_command(json: bool, key: &[u8], value: &[u8]) -> Vec<u8> {
+    if json {
+        encode_command(&[b"JSON.SET", key, b"$", value])
+    } else {
+        encode_command(&[b"SET", key, value])
+    }
+}
+
+/// A read of `key`: `GET`, or `JSON.GET key` under the document verbs.
+fn read_command(json: bool, key: &[u8]) -> Vec<u8> {
+    if json { encode_command(&[b"JSON.GET", key]) } else { encode_command(&[b"GET", key]) }
+}
+
 pub(crate) fn make_key(spec: &LoadSpec, index: u64) -> Vec<u8> {
     let digits = spec.key_size.saturating_sub(spec.key_prefix.len()).max(1);
     format!("{}{:0digits$}", spec.key_prefix, index, digits = digits).into_bytes()
@@ -272,7 +291,14 @@ fn run_conn(
         }
     }
     let mut rng = SplitMix64::new(spec.seed ^ (0xB0A7 + conn_index as u64));
-    let value = vec![0xABu8; spec.value_size];
+    let value = if spec.json {
+        let mut quoted = vec![b'x'; spec.value_size.max(2)];
+        let last = quoted.len() - 1;
+        (quoted[0], quoted[last]) = (b'"', b'"');
+        quoted
+    } else {
+        vec![0xABu8; spec.value_size]
+    };
     let mut result = ConnResult {
         ops: 0,
         errors: 0,
@@ -357,9 +383,9 @@ fn run_conn(
                 let key = make_key(spec, rng.next_u64() % spec.keys);
                 let total = spec.set_weight + spec.get_weight;
                 if rng.next_u64() % total < spec.set_weight {
-                    tx.extend_from_slice(&encode_command(&[b"SET", &key, &value]));
+                    tx.extend_from_slice(&write_command(spec.json, &key, &value));
                 } else {
-                    tx.extend_from_slice(&encode_command(&[b"GET", &key]));
+                    tx.extend_from_slice(&read_command(spec.json, &key));
                 }
                 // Latency from the *intended* instant (a late wake-up
                 // is queueing and counts); the actual instant rides
@@ -388,7 +414,7 @@ fn run_conn(
                                 at.as_bytes(),
                             ]));
                         } else {
-                            tx.extend_from_slice(&encode_command(&[b"SET", &key, &value]));
+                            tx.extend_from_slice(&write_command(spec.json, &key, &value));
                         }
                     }
                     None => {
@@ -414,10 +440,10 @@ fn run_conn(
                                 px.as_bytes(),
                             ]));
                         } else {
-                            tx.extend_from_slice(&encode_command(&[b"SET", &key, &value]));
+                            tx.extend_from_slice(&write_command(spec.json, &key, &value));
                         }
                     } else {
-                        tx.extend_from_slice(&encode_command(&[b"GET", &key]));
+                        tx.extend_from_slice(&read_command(spec.json, &key));
                     }
                 }
             }

@@ -218,8 +218,8 @@ these declared semantics.
   silently-false result. One document's fuel is capped at
   `QL_PREDICATE_FUEL`: (`QL_SCAN_QUOTA`, 2,048, − 2) ×
   `QL_RESIDUAL_STEPS_PER_WORK`, the filter's steps a page-budget work
-  unit (§8; 1 as built, a step a unit of fuel or a meter charge), so
-  2,046 as built (ADR-0245 D7.4); past it the statement answers `-ERR
+  unit (§8; a step a unit of fuel or a meter charge; ADR-0245 D7.4);
+  past it the statement answers `-ERR
   predicate fuel exhausted`. A leg whose own work ends before a document
   it cannot pay is no error: its page ends there and the next page's leg
   judges that document whole, so a `.SCAN` drain may answer a page with
@@ -295,8 +295,8 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   bounded by the server's page budget in **work units**, `QL_SCAN_QUOTA`
   (2,048) a leg, not entries matched: an entry or record examined, a
   group loaded, and a filter's steps among them, a unit for every
-  `QL_RESIDUAL_STEPS_PER_WORK` steps, one a step as built (ADR-0245
-  D7.1), so neither a selective filter nor a costly one can make one page
+  `QL_RESIDUAL_STEPS_PER_WORK` steps (ADR-0245 D7.1), so
+  neither a selective filter nor a costly one can make one page
   unbounded.
 - `LIMIT n` caps the **total** matched documents across pages (SQL
   semantics). The page budget is a server bound; `LIMIT` is a statement
@@ -323,14 +323,17 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   re-issued from its start; a `COUNT(*)` summed under it is discarded.
   An index cursor whose index, namespace or cell count moved answers
   `ERR stale query, re-issue the statement` instead.
-- A cell starts its `.SCAN` legs at a pace, at most 500 a second, a
-  leg's budget each. A leg can spend past its budget, by the entry-meter
+- A cell starts its `.SCAN` legs at a pace of three values, fixed in
+  this release and not configurable: at most 500 legs a second, a burst
+  of 1, and at most 64 legs waiting a cell. A leg past the pace waits for
+  its start, never refused; a page past 64 waiting is refused (below).
+  Each leg has a budget. A leg can spend past its budget, by the entry-meter
   charges of the last document it judged, counted after that document's
   filter ran, on its page and on its error alike; the cell's next `.SCAN`
   leg then starts one 2 ms interval later for each budget past the first
   (ADR-0241 A2.1). A costly filter slows its cell's scans: paced, never
   refused for it.
-- A `.SCAN` page whose owning cell already holds its most waiting scan
+- A `.SCAN` page whose owning cell already holds its 64 waiting scan
   legs answers `-TRYAGAIN scan capacity in use`: nothing was read, the
   cursor is unchanged, and the same page may be retried with it.
 

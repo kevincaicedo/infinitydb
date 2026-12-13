@@ -61,8 +61,9 @@
 #   `<cfg> binary <instrument>[/<feature>[,<feature>…]] <token> <flags…>` —
 #     the node built twice and read by an `inf-bench` instrument, for a
 #     plant whose evidence only the running node shows: its resident memory
-#     (`idle-resident`), or the command table's lane reached from the wire
-#     (`fork-cost`). The plain node builds once a lane and the planted one
+#     (`idle-resident`), the command table's lane reached from the wire
+#     (`fork-cost`), or a cell's loop iterations and scan pace under a running
+#     `.SCAN` (`scan-storm`). The plain node builds once a lane and the planted one
 #     once a cfg, each `cargo build --release -p infinityd` alone with
 #     RUSTFLAGS set (empty on the plain one), so the node is built as it
 #     ships and the plant is its cfg alone. The features after the
@@ -2643,6 +2644,9 @@ ordered_rows=(
   # scan leg and an index leg. Planted, nothing is charged and a leg reads its quota of records.
   "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_a_scan_leg a scan leg consumed past its quota"
   "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_an_index_leg an index leg consumed past its quota"
+  # At the wire (the storm's `price` leg, ADR-0241 D6 with A2.1): planted, a leg judges its
+  # cell's records uncharged in one loop iteration, and the scanned cell's p99.9 passes 2 ms.
+  "inf_canary_ql_residual_uncharged binary scan-storm scan-storm-red --leg price"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
@@ -2652,6 +2656,11 @@ ordered_rows=(
   # A scan page's stub is fetched at (b"", pk) on its owner as a point (ADR-0237 A2, D8.2's
   # Scan row). Planted, the peer refuses the row as it refused every Scan fetch before.
   "inf_canary_ql_scan_fetch_refused crate-test inf-server lib a_scan_pages_stub_is_fetched_as_a_point_on_its_owner the row is served"
+  # Consent is syntax (ADR-0238 D1): a statement with no key condition is the documented
+  # rejection, never a scan. Planted, the compiler's no-access-path arm compiles a scan with
+  # every conjunct residual: the golden's rejection line, and the wire's, answer a page.
+  "inf_canary_ql_scan_inferred crate-test inf-query test:partiql_suite partiql_suite_matches_golden golden mismatch"
+  "inf_canary_ql_scan_inferred crate-test infinityd test:ql_page ql_page_scan_consent is refused without consent"
   # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
   # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
   # compiles under no lowered cap.
@@ -3111,6 +3120,9 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib the_parked_set_refuses_past_its_cap_and_a_long_step_starts_one the 65th parked leg is refused"
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
+  # At the wire (the storm's `live` leg, ADR-0241 D6): planted, no leg parks, and 63 drains
+  # begun together meet in one loop iteration on the scanned cell, its p99.9 past 2 ms.
+  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-red --leg live --drains 63"
   # A walk's units past its quota push the next token (ADR-0241 A2.1), and a fire
   # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
   "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
@@ -3118,6 +3130,9 @@ ordered_rows=(
   # The same debit reached from a real walk's units, on one cell: planted, a leg that erred
   # past its quota pushes nothing.
   "inf_canary_scan_pace_overrun_undebited crate-test inf-server lib a_scan_legs_units_past_its_quota_push_its_cells_token a leg that erred past its quota pushes the next token"
+  # At the wire (the storm's `meter` leg, ADR-0241 A2.1): planted, a leg past its quota pushes
+  # no interval and the cell starts its `meter` legs back to back.
+  "inf_canary_scan_pace_overrun_undebited binary scan-storm scan-storm-vacuous --leg meter"
   # A parked leg waits on its cell's clock alone (ADR-0241 D6). Planted, a leg takes a
   # gate unit as it arrives: with every unit of the cell held, the first finds none and never
   # starts.
@@ -3438,11 +3453,22 @@ crate_package_ok() {
 # plant, read by the liveness leg alone: it names no features, as its
 # control is the plain node, its flags `--liveness-only`, and never
 # `--control-command`, which would send a command the plant does not
-# touch. Another instrument is no binary row's.
+# touch. A `scan-storm` row names its `--leg`, the storm's leg its plant is
+# read on, and no features: its base is the plain node, so a feature would make
+# its plant more than its cfg. Another instrument is no binary row's.
 binary_flags_ok() {
   local flag plant=0
   case "${1%%/*}" in
     idle-resident) ;;
+    scan-storm)
+      case "$1" in */*) return 1 ;; esac
+      shift
+      for flag in "$@"; do
+        case "$flag" in --leg) plant=1 ;; esac
+      done
+      [ "$plant" -eq 1 ]
+      return
+      ;;
     fork-cost)
       case "$1" in */*) return 1 ;; esac
       shift
