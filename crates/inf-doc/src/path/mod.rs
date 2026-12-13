@@ -149,28 +149,37 @@ pub fn compile(text: &[u8]) -> Result<PathProgram, PathError> {
 /// Compile with a configured text cap (clamped to the ceiling — config
 /// lowers, never raises; the ParseLimits rule).
 pub fn compile_with_max_bytes(text: &[u8], max_bytes: usize) -> Result<PathProgram, PathError> {
-    if text.len() > max_bytes.min(PATH_BYTES_CEILING) {
-        return Err(PathError { offset: 0, kind: PathErrorKind::PathTooLong });
-    }
+    admit(text, max_bytes)?;
+    let ast = parse::parse(text)?;
+    program::encode(&ast)
+}
+
+/// The one admission both compiles take: the text cap (clamped to the
+/// ceiling) and UTF-8, before any parse.
+fn admit(text: &[u8], max_bytes: usize) -> Result<(), PathError> {
+    admit_length(text, max_bytes)?;
     if !inf_simd::utf8_is_valid(text) {
         let offset = core::str::from_utf8(text).map_err(|e| e.valid_up_to()).err().unwrap_or(0);
         return Err(PathError { offset, kind: PathErrorKind::InvalidUtf8 });
     }
-    let ast = parse::parse(text)?;
-    program::encode(&ast)
+    Ok(())
+}
+
+/// The text cap, clamped to the ceiling (config lowers, never raises): the
+/// path cache reads it before its lookup, so a lower-capped namespace is
+/// never served an over-cap cached program (ADR-0239 D1).
+pub(crate) fn admit_length(text: &[u8], max_bytes: usize) -> Result<(), PathError> {
+    if text.len() > max_bytes.min(PATH_BYTES_CEILING) {
+        return Err(PathError { offset: 0, kind: PathErrorKind::PathTooLong });
+    }
+    Ok(())
 }
 
 /// Compile path text that may hold filters (ADR-0246 D1): the path cache's
 /// entry, so every `JSON.*` path. A text with no filter is `Plain`, the
 /// program `compile_with_max_bytes` makes; one with a filter is `Filtered`.
 pub fn compile_filtered(text: &[u8], max_bytes: usize) -> Result<CompiledPath, PathError> {
-    if text.len() > max_bytes.min(PATH_BYTES_CEILING) {
-        return Err(PathError { offset: 0, kind: PathErrorKind::PathTooLong });
-    }
-    if !inf_simd::utf8_is_valid(text) {
-        let offset = core::str::from_utf8(text).map_err(|e| e.valid_up_to()).err().unwrap_or(0);
-        return Err(PathError { offset, kind: PathErrorKind::InvalidUtf8 });
-    }
+    admit(text, max_bytes)?;
     // Plain segments until the first filter, then the filter form.
     let mut plain: Vec<Segment> = Vec::new();
     let mut filtered: Option<Vec<FilterSegment>> = None;

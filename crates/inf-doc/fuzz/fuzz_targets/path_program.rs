@@ -292,10 +292,16 @@ fuzz_target!(|data: &[u8]| {
             (a, b) => panic!("compile ≢ parse+encode: {:?} vs {:?}", a.err(), b.err()),
         }
     }
-    // Filter arm (the production `compile_filtered` alone reads).
-    if let Ok(CompiledPath::Filtered(filtered)) =
-        path::compile_filtered(data, path::PATH_BYTES_CEILING)
-    {
-        exercise_filtered(&filtered);
+    // Filter arm (the production `compile_filtered` alone reads), and the
+    // cache's entry against the plain compile: every `JSON.*` path goes
+    // through the first, so a filterless text compiles to one program on both.
+    let plain = path::compile_with_max_bytes(data, path::PATH_BYTES_CEILING);
+    match path::compile_filtered(data, path::PATH_BYTES_CEILING) {
+        Ok(CompiledPath::Plain(program)) => {
+            let plain = plain.expect("a text the cache's entry reads as plain compiles plain");
+            assert_eq!(program.as_bytes(), plain.as_bytes(), "one program on both entries");
+        }
+        Ok(CompiledPath::Filtered(filtered)) => exercise_filtered(&filtered),
+        Err(_) => assert!(plain.is_err(), "a text the plain compile takes, the cache's takes"),
     }
 });

@@ -31,7 +31,7 @@
     deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)
 )]
 
-use super::{CompiledPath, PATH_BYTES_CEILING, PathError, PathErrorKind, compile_filtered};
+use super::{CompiledPath, PathError, admit_length, compile_filtered};
 use crate::limits::{PROGRAM_CACHE_ENTRIES_MAX, ProgramCacheCapacity};
 use inf_foundation::KeyHasher;
 use std::collections::TryReserveError;
@@ -133,9 +133,7 @@ impl ProgramCache {
         text: &[u8],
         max_bytes: usize,
     ) -> Result<&CompiledPath, PathError> {
-        if text.len() > max_bytes.min(PATH_BYTES_CEILING) {
-            return Err(PathError { offset: 0, kind: PathErrorKind::PathTooLong });
-        }
+        admit_length(text, max_bytes)?;
         if self.capacity == 0 {
             self.misses += 1;
             let program = compile_filtered(text, max_bytes)?;
@@ -375,7 +373,7 @@ impl ProgramCache {
 
 #[cfg(test)]
 mod tests {
-    use super::super::compile_with_max_bytes;
+    use super::super::{PathErrorKind, compile_with_max_bytes};
 
     fn cache_with_capacity(entries: usize) -> ProgramCache {
         let capacity = ProgramCacheCapacity::try_from(entries).expect("test capacity");
