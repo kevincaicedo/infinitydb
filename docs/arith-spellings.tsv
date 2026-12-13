@@ -7,7 +7,7 @@ saturating	9	crates/inf-doc/src/json.rs
 wrapping	13	crates/inf-doc/src/json.rs
 saturating	4	crates/inf-doc/src/path/filter.rs
 saturating	1	crates/inf-doc/src/path/parse.rs
-saturating	3	crates/inf-doc/src/path/program.rs
+saturating	4	crates/inf-doc/src/path/program.rs
 saturating	1	crates/inf-doc/src/ser.rs
 saturating	1	crates/inf-doc/src/ser/step.rs
 saturating	1	crates/inf-doc/src/tape.rs
