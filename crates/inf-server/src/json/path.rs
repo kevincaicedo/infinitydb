@@ -120,44 +120,72 @@ impl JsonPath {
 /// Keyed by text, the cache's own key (a compiled path is a function of its
 /// text), so a cache off or an eviction between two occurrences still builds
 /// once. The map is ordered, no hashing, and holds at most an argv's paths.
+///
+/// A path with no filter pays nothing for this (ADR-0246 I2): until a filter
+/// path repeats, argument `at` is entry `at`, so a command whose filter paths
+/// do not repeat allocates only `distinct`, the one list a command's paths
+/// always took, and an empty map allocates nothing.
 pub(super) struct CommandPaths<'t> {
+    /// One entry an argument, except an argument that repeats a filter path
+    /// an earlier one built.
     distinct: Vec<JsonPath>,
-    /// Each argument's entry of `distinct`, in argument order.
-    slots: Vec<usize>,
+    /// Each argument's entry of `distinct`, made at the first repeat, which
+    /// is the first argument whose entry is not its own position.
+    slots: Option<Vec<usize>>,
     built: BTreeMap<&'t [u8], usize>,
+    arguments: usize,
 }
 
 impl<'t> CommandPaths<'t> {
     pub(super) fn with_capacity(arguments: usize) -> CommandPaths<'t> {
         CommandPaths {
             distinct: Vec::with_capacity(arguments),
-            slots: Vec::with_capacity(arguments),
+            slots: None,
             built: BTreeMap::new(),
+            arguments,
         }
     }
 
-    /// The next argument, when its text is a filter path an earlier one
-    /// built: its slot taken, `true`. Else `false`, and the caller compiles.
-    pub(super) fn repeat(&mut self, text: &[u8]) -> bool {
-        let Some(&slot) = self.built.get(text) else { return false };
-        self.slots.push(slot);
-        true
-    }
-
-    /// The next argument, compiled from `text`.
-    pub(super) fn push(&mut self, text: &'t [u8], path: JsonPath) {
-        let slot = self.distinct.len();
+    /// The next argument: a filter path text an earlier argument built reads
+    /// that build; any other text is compiled by `compile`, whose error is the
+    /// command's. Each call records exactly one argument, so every argument
+    /// keeps its own position and no caller can shift a later one.
+    pub(super) fn add<E>(
+        &mut self,
+        text: &'t [u8],
+        compile: impl FnOnce() -> Result<JsonPath, E>,
+    ) -> Result<(), E> {
+        if let Some(&entry) = self.built.get(text) {
+            let owned = self.distinct.len();
+            let arguments = self.arguments;
+            let slots = self.slots.get_or_insert_with(|| {
+                let mut slots = Vec::with_capacity(arguments);
+                slots.extend(0..owned);
+                slots
+            });
+            slots.push(entry);
+            return Ok(());
+        }
+        let path = compile()?;
+        let entry = self.distinct.len();
         if let JsonPath::Filtered(_) = path {
-            let earlier = self.built.insert(text, slot);
-            debug_assert!(earlier.is_none(), "a built text repeats through `repeat`");
+            let earlier = self.built.insert(text, entry);
+            debug_assert!(earlier.is_none(), "a built text is read, never built again");
         }
         self.distinct.push(path);
-        self.slots.push(slot);
+        if let Some(slots) = &mut self.slots {
+            slots.push(entry);
+        }
+        Ok(())
     }
 
     /// The `at`-th argument's path.
     pub(super) fn argument(&mut self, at: usize) -> &mut JsonPath {
-        &mut self.distinct[self.slots[at]]
+        let entry = match &self.slots {
+            None => at,
+            Some(slots) => slots[at],
+        };
+        &mut self.distinct[entry]
     }
 }
 

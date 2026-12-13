@@ -688,9 +688,7 @@ fn get_build<'a>(
     // path reads the VMs its first occurrence built (ADR-0246 D3).
     let mut programs = CommandPaths::with_capacity(paths.len());
     for &path in paths {
-        if !programs.repeat(path) {
-            programs.push(path, compile(store, cx, path)?);
-        }
+        programs.add(path, || compile(store, cx, path))?;
     }
     match open_stream(&args, store, argv.arg(1), cx, now) {
         Some(WholeOpen::Opened) => return Ok(()),
@@ -2572,6 +2570,60 @@ mod tests {
         assert_eq!(text.matches(r#"[{"p":5}]"#).count(), 3, "each filter argument: {text}");
         assert_eq!(text.matches("[1]").count(), 2, "each plain argument: {text}");
         assert_eq!(counts(), (hits + 1, misses + 2), "one lookup a distinct filter text");
+    }
+
+    /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
+    /// `CommandPaths` allocates one list, the one a command's paths always
+    /// took (`JSON.GET k` is the whole path's), and every argument reads its
+    /// own path. The count is this thread's, from the counting allocator the
+    /// crate's test binary installs, proven live first; a slot list made up
+    /// front counts two, red. Paths compile before the count, as `get_build`
+    /// compiles them through the cache.
+    #[test]
+    fn a_command_path_list_allocates_once_until_a_filter_repeats() {
+        let (mut keyspace, cx) = limited_stores(&[None], "{}");
+        let store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let counter = inf_alloc::CountingAllocator::new();
+        let before = counter.thread_allocations();
+        drop(std::hint::black_box(Vec::<u8>::with_capacity(1)));
+        assert_eq!(counter.thread_allocations() - before, 1, "the counter is live");
+        let filter = b"$.a[?(@.p > 1)]".as_slice();
+        let cases: [(&[&[u8]], Option<u64>); 6] = [
+            (&[WHOLE_PATH], Some(1)),
+            (&[b"$.a"], Some(1)),
+            (&[b"$.a", b"$.b", b"$.a"], Some(1)),
+            (&[filter, b"$.a"], None),
+            (&[filter, filter, b"$.a"], None),
+            (&[b"$.a", filter, b"$.b", filter, b"$.a"], None),
+        ];
+        // A plain argument's program bytes, so a slot read off by one is red.
+        let own = |path: &JsonPath| match path {
+            JsonPath::Plain(program) => Some(program.as_bytes().to_vec()),
+            JsonPath::Filtered(_) => None,
+        };
+        for (texts, allocations) in cases {
+            let compiled = |text: &&[u8]| {
+                let Ok(path) = compile(&store, &cx, text) else { panic!("{text:?} compiles") };
+                path
+            };
+            let wanted: Vec<_> = texts.iter().map(|text| own(&compiled(text))).collect();
+            let mut ready: Vec<_> = texts.iter().map(|text| Some(compiled(text))).collect();
+            let before = counter.thread_allocations();
+            let mut paths = CommandPaths::with_capacity(texts.len());
+            for (at, &text) in texts.iter().enumerate() {
+                let added = paths.add(text, || ready[at].take().ok_or(at));
+                assert_eq!(added, Ok(()), "{texts:?}: argument {at}");
+            }
+            let counted = counter.thread_allocations() - before;
+            if let Some(allocations) = allocations {
+                assert_eq!(counted, allocations, "{texts:?}: the one path list");
+            }
+            for (at, text) in texts.iter().enumerate() {
+                let path = paths.argument(at);
+                assert_eq!(matches!(path, JsonPath::Filtered(_)), *text == filter, "{texts:?}");
+                assert_eq!(own(path), wanted[at], "{texts:?}: argument {at} reads its own path");
+            }
+        }
     }
 
     /// The write the node replays after a restart (ADR-0244 F3's wire leg)
