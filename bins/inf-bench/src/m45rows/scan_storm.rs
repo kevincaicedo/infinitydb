@@ -21,9 +21,10 @@
 //! rates 10⁴ × 2ᵏ, the load-response curve, printed and deciding nothing.
 //! Every window prints the box: its load average, and its other processes'
 //! CPU (`/proc/stat` less the node's and this generator's), past 2 cores on
-//! `--reference-box` an invalid window. Each session ends with env-check's
-//! throttle counters and governors read again: one moved is invalid. Three
-//! sessions, the verdict their maximum.
+//! `--reference-box` an invalid window. Each session reads env-check's
+//! throttle counters and governors at its two ends: a probe that read
+//! nothing, a governor off `performance`, or a counter moved or read at one
+//! end alone is invalid. Three sessions, the verdict their maximum.
 //!
 //! `inf-bench scan-storm --base <plain> --candidate <planted> --leg <leg>`
 //! runs one leg at its canary size on each node, for a planted binary row:
@@ -42,7 +43,7 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::envcheck::{Reading, collect};
+use crate::envcheck::{CpufreqGovernor, Probe, ProbeResult, Reading, collect};
 use crate::gaterun::loop_scrape::LoopScraper;
 use crate::gaterun::{CLOCK_TICKS_PER_S, Measurements, ServerGuard, read_proc, spawn_serving};
 use crate::load::split::{CellSplit, Placement};
@@ -1369,7 +1370,7 @@ fn run_session(
     lines: &mut Lines,
     worst: &mut u64,
 ) -> Result<(), String> {
-    let env = env_at();
+    let env = EnvAt::read();
     let (guard, mut scraper) = node_up(infinityd, data_root, &format!("s{session}"))?;
     let node = Node::of(&guard);
     hold_mirrors(node.port)?;
@@ -1389,12 +1390,13 @@ fn run_session(
         }
     }
     spread(session, &controls, lines);
-    let moved = env_moved(&env, &env_at());
-    if moved.is_empty() {
-        lines.note(format!("scan-storm session {session}: {}", env_line(&env)));
-    }
-    for why in moved {
-        lines.fail(format!("scan-storm session {session} INVALID: at its end, {why}"));
+    match env_judged(env, EnvAt::read()) {
+        Ok(line) => lines.note(format!("scan-storm session {session}: {line}")),
+        Err(reasons) => {
+            for why in reasons {
+                lines.fail(format!("scan-storm session {session} INVALID: {why}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1500,61 +1502,102 @@ fn spread(session: usize, controls: &[LegRead], lines: &mut Lines) {
     }
 }
 
-/// env-check's two probes a scaling drift moves: the
-/// thermal-throttle counters and the governors, read at a session's start
-/// and again at its end.
+/// env-check's two probes a scaling drift moves, as one end of a session
+/// read them: the thermal-throttle counters by name and every CPU's
+/// governor. Its one constructor refuses a probe that read nothing
+/// (unavailable, or no file exposed), which would judge no drift, and a
+/// governor off env-check's own rule, `performance` (its `CpufreqGovernor`
+/// probe), so a session's two ends compare only probes that read.
 struct EnvAt {
-    throttle: Reading<Vec<(String, u64)>>,
-    governors: Reading<Vec<(String, String)>>,
+    throttle: BTreeMap<String, u64>,
+    governors: Vec<(String, String)>,
 }
 
-fn env_at() -> EnvAt {
-    EnvAt { throttle: collect::thermal_throttle_counts(), governors: collect::cpufreq_governors() }
+impl EnvAt {
+    fn read() -> Result<EnvAt, Vec<String>> {
+        EnvAt::of(collect::thermal_throttle_counts(), collect::cpufreq_governors())
+    }
+
+    /// The two readings judged: each reason an end cannot stand.
+    fn of(
+        throttle: Reading<Vec<(String, u64)>>,
+        governors: Reading<Vec<(String, String)>>,
+    ) -> Result<EnvAt, Vec<String>> {
+        let mut why = Vec::new();
+        let throttle = match throttle {
+            Reading::Value(counters) if !counters.is_empty() => counters.into_iter().collect(),
+            Reading::Value(_) => {
+                why.push("no thermal-throttle counter exposed".to_string());
+                BTreeMap::new()
+            }
+            Reading::Unavailable(reason) => {
+                why.push(format!("the thermal-throttle counters unread: {reason}"));
+                BTreeMap::new()
+            }
+        };
+        let probe = CpufreqGovernor { readings: governors };
+        let governors = match (probe.check(), probe.readings) {
+            (ProbeResult::Pass, Reading::Value(governors)) => governors,
+            (ProbeResult::Fail(reason) | ProbeResult::Skipped(reason), _)
+            | (ProbeResult::Pass, Reading::Unavailable(reason)) => {
+                why.push(format!("the governors: {reason}"));
+                Vec::new()
+            }
+        };
+        if why.is_empty() { Ok(EnvAt { throttle, governors }) } else { Err(why) }
+    }
 }
 
-/// What moved between a session's two reads: a throttle counter, a
-/// governor, or a probe read at one end alone. Each makes the session
-/// invalid.
-fn env_moved(begin: &EnvAt, end: &EnvAt) -> Vec<String> {
+/// A session's drift term over its two ends: the probes' line when both
+/// stand and nothing moved, else each reason the session is invalid: an end
+/// that cannot stand (`EnvAt::of`), a throttle counter moved or read at one
+/// end alone (the names compared both ways), or the governed CPUs changed.
+fn env_judged(
+    begin: Result<EnvAt, Vec<String>>,
+    end: Result<EnvAt, Vec<String>>,
+) -> Result<String, Vec<String>> {
+    let (begin, end) = match (begin, end) {
+        (Ok(begin), Ok(end)) => (begin, end),
+        (begin, end) => {
+            let at = |which: &'static str, read: Result<EnvAt, Vec<String>>| {
+                read.err()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |why| format!("at its {which}, {why}"))
+            };
+            return Err(at("start", begin).chain(at("end", end)).collect());
+        }
+    };
     let mut out = Vec::new();
-    match (&begin.throttle, &end.throttle) {
-        (Reading::Value(was), Reading::Value(now)) => {
-            for (name, count) in now {
-                let before = was.iter().find(|(n, _)| n == name).map(|(_, c)| *c);
-                if before != Some(*count) {
-                    let before = before.map_or_else(|| "unread".to_string(), |c| c.to_string());
-                    out.push(format!("the throttle counter {name} moved, {before} to {count}"));
-                }
+    for (name, was) in &begin.throttle {
+        match end.throttle.get(name) {
+            Some(now) if now != was => {
+                out.push(format!("at its end, the throttle counter {name} moved, {was} to {now}"));
+            }
+            Some(_) => {}
+            None => {
+                out.push(format!("at its end, the throttle counter {name} read at its start alone"))
             }
         }
-        (Reading::Unavailable(_), Reading::Unavailable(_)) => {}
-        _ => out.push("the throttle counters read at one end alone".to_string()),
     }
-    match (&begin.governors, &end.governors) {
-        (Reading::Value(was), Reading::Value(now)) if was != now => {
-            out.push(format!("a governor changed: {} cpus read, {} before", now.len(), was.len()));
-        }
-        (Reading::Value(_), Reading::Value(_)) => {}
-        (Reading::Unavailable(_), Reading::Unavailable(_)) => {}
-        _ => out.push("the governors read at one end alone".to_string()),
+    for name in end.throttle.keys().filter(|name| !begin.throttle.contains_key(*name)) {
+        out.push(format!("at its end, the throttle counter {name} read at its end alone"));
     }
-    out
-}
-
-/// The probes' line when nothing moved.
-fn env_line(env: &EnvAt) -> String {
-    let count = |read: Result<usize, &String>| {
-        read.map_or_else(|why| format!("unread ({why})"), |n| n.to_string())
-    };
-    let throttle = count(match &env.throttle {
-        Reading::Value(v) => Ok(v.len()),
-        Reading::Unavailable(why) => Err(why),
-    });
-    let governors = count(match &env.governors {
-        Reading::Value(v) => Ok(v.len()),
-        Reading::Unavailable(why) => Err(why),
-    });
-    format!("at its end, {throttle} throttle counters unmoved and {governors} governors unchanged")
+    if begin.governors != end.governors {
+        out.push(format!(
+            "at its end, the governed CPUs changed: {} read, {} at its start",
+            end.governors.len(),
+            begin.governors.len()
+        ));
+    }
+    if !out.is_empty() {
+        return Err(out);
+    }
+    Ok(format!(
+        "at its end, {} throttle counters unmoved and {} governors unchanged at performance",
+        end.throttle.len(),
+        end.governors.len()
+    ))
 }
 
 /// Session 0's load-response curve: offered rates 10⁴ × 2ᵏ, each a control
@@ -1935,24 +1978,86 @@ mod tests {
         assert!(reasons.iter().any(|r| r.starts_with("the box was not alone")), "{reasons:?}");
     }
 
-    /// env-check's drift probes at a session's two ends: a throttle
-    /// counter moved, a governor changed or a probe read at one end alone is
-    /// invalid; unchanged reads none.
+    const CORE: &str = "cpu0/core_throttle_count";
+    const PACKAGE: &str = "cpu0/package_throttle_count";
+
+    /// One end of a session as env-check's probes read it: `counters` by
+    /// name, and `cpus` CPUs each at `governor`.
+    fn env(counters: &[(&str, u64)], cpus: usize, governor: &str) -> Result<EnvAt, Vec<String>> {
+        EnvAt::of(
+            Reading::Value(counters.iter().map(|&(name, n)| (name.to_string(), n)).collect()),
+            Reading::Value((0..cpus).map(|c| (format!("cpu{c}"), governor.to_string())).collect()),
+        )
+    }
+
+    /// env-check's drift probes at a session's two ends: two that read and
+    /// agree give the one line; a throttle counter moved, or the governed
+    /// CPUs changed, is invalid.
     #[test]
     fn a_moved_throttle_counter_or_governor_is_invalid() {
-        let at = |count: u64, governor: &str| EnvAt {
-            throttle: Reading::Value(vec![("cpu0/core_throttle_count".into(), count)]),
-            governors: Reading::Value(vec![("cpu0".into(), governor.into())]),
-        };
-        assert!(env_moved(&at(3, "performance"), &at(3, "performance")).is_empty());
-        let moved = env_moved(&at(3, "performance"), &at(4, "performance"));
-        assert_eq!(moved, vec!["the throttle counter cpu0/core_throttle_count moved, 3 to 4"]);
-        assert_eq!(env_moved(&at(3, "performance"), &at(3, "powersave")).len(), 1);
-        let unread = EnvAt {
-            throttle: Reading::Unavailable("none".into()),
-            governors: Reading::Unavailable("none".into()),
-        };
-        assert_eq!(env_moved(&at(3, "performance"), &unread).len(), 2);
-        assert!(env_moved(&unread, &unread).is_empty());
+        let both = [(CORE, 3), (PACKAGE, 0)];
+        let same = env_judged(env(&both, 2, "performance"), env(&both, 2, "performance"));
+        let line =
+            "at its end, 2 throttle counters unmoved and 2 governors unchanged at performance";
+        assert_eq!(same, Ok(line.to_string()));
+        let moved = env_judged(
+            env(&both, 2, "performance"),
+            env(&[(CORE, 4), (PACKAGE, 0)], 2, "performance"),
+        );
+        let why = format!("at its end, the throttle counter {CORE} moved, 3 to 4");
+        assert_eq!(moved, Err(vec![why]));
+        let fewer = env_judged(env(&both, 2, "performance"), env(&both, 1, "performance"));
+        let why = "at its end, the governed CPUs changed: 1 read, 2 at its start";
+        assert_eq!(fewer, Err(vec![why.to_string()]));
+    }
+
+    /// A counter read at one end alone is invalid, whichever end: the two
+    /// ends' names are compared both ways.
+    #[test]
+    fn a_counter_read_at_one_end_alone_is_invalid() {
+        let both = [(CORE, 3), (PACKAGE, 0)];
+        let gone = env_judged(env(&both, 2, "performance"), env(&[(PACKAGE, 0)], 2, "performance"));
+        let why = format!("at its end, the throttle counter {CORE} read at its start alone");
+        assert_eq!(gone, Err(vec![why]));
+        let new = env_judged(env(&[(PACKAGE, 0)], 2, "performance"), env(&both, 2, "performance"));
+        let why = format!("at its end, the throttle counter {CORE} read at its end alone");
+        assert_eq!(new, Err(vec![why]));
+    }
+
+    /// A probe that read nothing, unavailable or with no file exposed, is
+    /// invalid at each end it read so, never `0 throttle counters unmoved`.
+    #[test]
+    fn a_probe_that_read_nothing_is_invalid() {
+        let unread =
+            || EnvAt::of(Reading::Unavailable("none".into()), Reading::Unavailable("none".into()));
+        let reasons = env_judged(unread(), unread()).expect_err("read nothing");
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+        assert_eq!(reasons[0], "at its start, the thermal-throttle counters unread: none");
+        assert_eq!(reasons[3], "at its end, the governors: none");
+        let empty = || env(&[], 0, "performance");
+        let reasons = env_judged(empty(), empty()).expect_err("no file exposed");
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+        assert_eq!(reasons[0], "at its start, no thermal-throttle counter exposed");
+        assert!(
+            reasons[1].starts_with("at its start, the governors: scaling_governor not exposed")
+        );
+        let reasons =
+            env_judged(env(&[(CORE, 0)], 2, "performance"), empty()).expect_err("one end");
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons.iter().all(|why| why.starts_with("at its end, ")), "{reasons:?}");
+    }
+
+    /// A governor off env-check's `performance` is invalid at each end it
+    /// reads so, unchanged or not: the value is judged, not only its change.
+    #[test]
+    fn a_governor_off_performance_is_invalid_unmoved() {
+        let both = [(CORE, 0)];
+        let off = env_judged(env(&both, 2, "powersave"), env(&both, 2, "powersave"));
+        let reasons = off.expect_err("powersave at both ends");
+        let why = "the governors: scaling_governor != performance on 2 cpus: cpu0=powersave, \
+                   cpu1=powersave";
+        assert_eq!(reasons, vec![format!("at its start, {why}"), format!("at its end, {why}")]);
+        let reset = env_judged(env(&both, 2, "performance"), env(&both, 2, "powersave"));
+        assert_eq!(reset, Err(vec![format!("at its end, {why}")]));
     }
 }
