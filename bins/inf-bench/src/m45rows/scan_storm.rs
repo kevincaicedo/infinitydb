@@ -263,7 +263,7 @@ struct CellRead {
     expired_active: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct LegRead {
     cells: Vec<CellRead>,
     /// The drains begun together, 0 without a scan: in lockstep over one
@@ -1173,24 +1173,29 @@ fn deviation_line(who: &str, read: &LegRead) -> String {
     )
 }
 
-/// `inf-bench scan-storm`: the exit code a binary canary row reads.
+/// `inf-bench scan-storm`: the exit code a binary canary row reads. Its
+/// lines go through `Lines`, printed as each is made, so an arm that fails
+/// leaves every line before it shown beside its `NO VERDICT`.
 pub(crate) fn cmd_scan_storm(args: &[String]) -> u8 {
-    let (lines, code) = canary(args).unwrap_or_else(|why| (vec![format!("NO VERDICT: {why}")], 2));
-    for line in lines {
-        println!("{line}");
-    }
-    code
+    let mut kept = Measurements::new();
+    let mut lines = Lines(&mut kept);
+    canary(args, &mut lines).unwrap_or_else(|why| {
+        lines.note(format!("NO VERDICT: {why}"));
+        2
+    })
 }
 
-fn canary(args: &[String]) -> Result<(Vec<String>, u8), String> {
+fn canary(args: &[String], lines: &mut Lines) -> Result<u8, String> {
     if !cfg!(target_os = "linux") {
-        return Ok((vec!["WITHHELD: the storm reads a Linux node".into()], 2));
+        lines.note("WITHHELD: the storm reads a Linux node".into());
+        return Ok(2);
     }
     if args.iter().any(|arg| arg == "--preflight") {
         if args.len() != 1 {
             return Err("--preflight runs alone".into());
         }
-        return Ok((vec!["scan-storm: host admitted (Linux)".into()], 0));
+        lines.note("scan-storm: host admitted (Linux)".into());
+        return Ok(0);
     }
     let known = ["base", "candidate", "leg", "drains", "data-root"];
     let flags = crate::cli::Flags::parse(args, &[], &known)?;
@@ -1203,9 +1208,32 @@ fn canary(args: &[String]) -> Result<(Vec<String>, u8), String> {
         return Err(format!("--drains is 1 to {DRAINS_MAX}"));
     }
     let root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let base = arm(flags.require("base")?, &root, Side::Base, leg, drains)?;
-    let candidate = arm(flags.require("candidate")?, &root, Side::Candidate, leg, drains)?;
-    Ok(canary_verdict(leg, &base, &candidate))
+    let (base, candidate) = (flags.require("base")?, flags.require("candidate")?);
+    let run = |side| {
+        let bin = match side {
+            Side::Base => base,
+            Side::Candidate => candidate,
+        };
+        arm(bin, &root, side, leg, drains)
+    };
+    canary_arms(leg, run, lines)
+}
+
+/// The two arms in order, each arm's lines printed as it ends, then the
+/// verdict: a candidate arm that fails (a hang, a boot) leaves the base's
+/// lines shown. A canary's lines decide nothing; its exit is the verdict.
+fn canary_arms(
+    leg: Leg,
+    mut run: impl FnMut(Side) -> Result<LegRead, String>,
+    lines: &mut Lines,
+) -> Result<u8, String> {
+    let base = run(Side::Base)?;
+    arm_lines(Side::Base, leg, &base, lines);
+    let candidate = run(Side::Candidate)?;
+    arm_lines(Side::Candidate, leg, &candidate, lines);
+    let (line, code) = canary_verdict(leg, &base, &candidate);
+    lines.note(line);
+    Ok(code)
 }
 
 /// A canary row's node: the plain build or the planted one.
@@ -1215,14 +1243,19 @@ enum Side {
     Candidate,
 }
 
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Side::Base => "base",
+            Side::Candidate => "candidate",
+        }
+    }
+}
+
 /// One node, one leg at its canary size, at the canary rate; the base's
 /// mirrors held.
 fn arm(bin: &str, root: &str, side: Side, leg: Leg, drains: usize) -> Result<LegRead, String> {
-    let tag = match side {
-        Side::Base => "base",
-        Side::Candidate => "candidate",
-    };
-    let (guard, mut scraper) = node_up(bin, root, tag)?;
+    let (guard, mut scraper) = node_up(bin, root, side.name())?;
     if side == Side::Base {
         hold_mirrors(guard.port)?;
     }
@@ -1230,23 +1263,26 @@ fn arm(bin: &str, root: &str, side: Side, leg: Leg, drains: usize) -> Result<Leg
     run_leg(Node::of(&guard), &mut scraper, leg, (RATE, drains, CANARY))
 }
 
-/// Each side's lines, then the verdict: an invalid base gives none, and a
-/// candidate's within from an invalid window is no reading either. A canary
-/// arm is a dev tier's: its box is printed, not judged.
-fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
-    let mut lines = Vec::new();
-    for (who, read) in [("base", base), ("candidate", candidate)] {
-        lines.push(leg_line(who, leg, read));
-        for why in vacuous(leg, read) {
-            lines.push(format!("scan-storm: {who} leg {} VACUOUS: {why}", leg.name()));
-        }
-        for why in leg_invalid(leg, read, Tier::Dev) {
-            lines.push(format!("scan-storm: {who} leg {} INVALID: {why}", leg.name()));
-        }
-        if leg == Leg::Meter {
-            lines.push(deviation_line(who, read));
-        }
+/// One arm's lines: its leg line, its `VACUOUS` and `INVALID` reasons, and
+/// `meter`'s print. A canary arm is a dev tier's: its box is printed, not
+/// judged.
+fn arm_lines(side: Side, leg: Leg, read: &LegRead, lines: &mut Lines) {
+    let who = side.name();
+    lines.note(leg_line(who, leg, read));
+    for why in vacuous(leg, read) {
+        lines.note(format!("scan-storm: {who} leg {} VACUOUS: {why}", leg.name()));
     }
+    for why in leg_invalid(leg, read, Tier::Dev) {
+        lines.note(format!("scan-storm: {who} leg {} INVALID: {why}", leg.name()));
+    }
+    if leg == Leg::Meter {
+        lines.note(deviation_line(who, read));
+    }
+}
+
+/// The verdict over both arms: an invalid base gives none, and a
+/// candidate's within from an invalid window is no reading either.
+fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (String, u8) {
     let (line, code) = if !leg_invalid(leg, base, Tier::Dev).is_empty() {
         (format!("NO VERDICT: the base's {} leg is invalid", leg.name()), 2)
     } else if leg == Leg::Meter {
@@ -1254,13 +1290,11 @@ fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>
     } else {
         bar_verdict(leg, base, candidate)
     };
-    let (line, code) = if code == 0 && !leg_invalid(leg, candidate, Tier::Dev).is_empty() {
+    if code == 0 && !leg_invalid(leg, candidate, Tier::Dev).is_empty() {
         (format!("NO VERDICT: the candidate's {} leg is invalid: {line}", leg.name()), 2)
     } else {
         (line, code)
-    };
-    lines.push(line);
-    (lines, code)
+    }
 }
 
 /// `meter`'s plant: cell 0's pushes 0 where the base's push once a leg, the
@@ -1683,6 +1717,18 @@ mod tests {
         LegRead { cells, drains: 8, pages, scanned, foreground: kept(), host: host(2.0, 0.25) }
     }
 
+    /// A canary over two arms already read: every line it printed, in order,
+    /// and its exit.
+    fn canary_of(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
+        let mut m = Measurements::new();
+        let run = |side| match side {
+            Side::Base => Ok(base.clone()),
+            Side::Candidate => Ok(candidate.clone()),
+        };
+        let code = canary_arms(leg, run, &mut Lines(&mut m)).expect("both arms read");
+        (m.notes, code)
+    }
+
     /// A live leg: its scanned cell's 100,000 iterations at 300 µs but `over`
     /// in the bar's bucket, [1,984, 2,016); the other cells quiet.
     fn live(over: u64) -> LegRead {
@@ -1707,19 +1753,19 @@ mod tests {
     #[test]
     fn a_gated_leg_is_caught_on_its_scanned_cell_alone() {
         let base = live(0);
-        let (lines, code) = canary_verdict(Leg::Live, &base, &live(101));
+        let (lines, code) = canary_of(Leg::Live, &base, &live(101));
         assert_eq!(code, 1, "{lines:?}");
         assert!(lines.last().is_some_and(|l| l.starts_with("scan-storm-red: leg live cell 0")));
         assert_eq!(lines.iter().filter(|l| l.starts_with("scan-storm-red:")).count(), 1);
         let disclosed = "cold legs 750 of the rank count 101";
         assert!(lines[0].contains(disclosed), "{lines:?}");
         assert!(lines.last().is_some_and(|l| l.contains(disclosed)), "{lines:?}");
-        let (lines, code) = canary_verdict(Leg::Live, &base, &live(100));
+        let (lines, code) = canary_of(Leg::Live, &base, &live(100));
         assert_eq!(code, 0, "100 of 100,000 is under the rank");
         let within =
             "100 of 100000 iterations at or over 2 ms, cold legs 750 of the rank count 101";
         assert!(lines.last().is_some_and(|l| l.contains(within)), "{lines:?}");
-        let (lines, code) = canary_verdict(Leg::Live, &live(101), &live(101));
+        let (lines, code) = canary_of(Leg::Live, &live(101), &live(101));
         assert_eq!(code, 2, "{lines:?}");
     }
 
@@ -1754,7 +1800,23 @@ mod tests {
         );
         let mut base = live(0);
         base.cells[0] = cell(&[(300, 6_000_000)], 6_000, 0);
-        assert_eq!(canary_verdict(Leg::Live, &base, &live(101)).1, 1, "a canary's base");
+        assert_eq!(canary_of(Leg::Live, &base, &live(101)).1, 1, "a canary's base");
+    }
+
+    /// An arm's lines are printed as it ends: a candidate arm that fails
+    /// (a hang, a boot) leaves the base's leg line kept before its error,
+    /// which `cmd_scan_storm` prints beside `NO VERDICT`.
+    #[test]
+    fn a_failed_candidate_arm_leaves_the_base_lines() {
+        let mut m = Measurements::new();
+        let run = |side| match side {
+            Side::Base => Ok(live(0)),
+            Side::Candidate => Err("the candidate's node hung".to_string()),
+        };
+        let failed = canary_arms(Leg::Live, run, &mut Lines(&mut m));
+        assert_eq!(failed, Err("the candidate's node hung".to_string()));
+        assert_eq!(m.notes.len(), 1, "{:?}", m.notes);
+        assert!(m.notes[0].starts_with("scan-storm: base leg live: cell 0 "), "{:?}", m.notes);
     }
 
     /// `meter`'s plant: pushes 0 where the base's push once a leg, and more
@@ -1767,17 +1829,17 @@ mod tests {
             cells.extend((1..8).map(|_| cell(&[(300, 50_000)], 0, 0)));
             read(cells, 30, 30)
         };
-        let (lines, code) = canary_verdict(Leg::Meter, &meter(7, 3_500), &meter(900, 0));
+        let (lines, code) = canary_of(Leg::Meter, &meter(7, 3_500), &meter(900, 0));
         assert_eq!(code, 1, "{lines:?}");
         assert!(lines.last().is_some_and(|l| l.starts_with("scan-storm-vacuous: leg meter")));
         assert!(lines.iter().any(|l| l.starts_with("scan-storm-deviation: base")));
-        let (_, code) = canary_verdict(Leg::Meter, &meter(7, 3_500), &meter(7, 3_500));
+        let (_, code) = canary_of(Leg::Meter, &meter(7, 3_500), &meter(7, 3_500));
         assert_eq!(code, 0);
-        let (_, code) = canary_verdict(Leg::Meter, &meter(7, 3_500), &meter(7, 0));
+        let (_, code) = canary_of(Leg::Meter, &meter(7, 3_500), &meter(7, 0));
         assert_eq!(code, 0, "pushes 0 without more legs than the base catch nothing");
-        let (_, code) = canary_verdict(Leg::Meter, &meter(7, 0), &meter(900, 0));
+        let (_, code) = canary_of(Leg::Meter, &meter(7, 0), &meter(900, 0));
         assert_eq!(code, 2, "a base that never pushes gives no verdict");
-        let (_, code) = canary_verdict(Leg::Meter, &meter(7, 3), &meter(900, 0));
+        let (_, code) = canary_of(Leg::Meter, &meter(7, 3), &meter(900, 0));
         assert_eq!(code, 2, "a base pushing under once a leg gives no verdict");
     }
 
@@ -1852,13 +1914,13 @@ mod tests {
         assert!(judge(true, &kept(), &tripped).is_empty(), "a scan leg's cell may pass it");
         let mut invalid_live = live(0);
         invalid_live.foreground = behind.clone();
-        assert_eq!(canary_verdict(Leg::Live, &invalid_live, &live(101)).1, 2, "an invalid base");
-        let (lines, code) = canary_verdict(Leg::Live, &live(0), &invalid_live);
+        assert_eq!(canary_of(Leg::Live, &invalid_live, &live(101)).1, 2, "an invalid base");
+        let (lines, code) = canary_of(Leg::Live, &live(0), &invalid_live);
         assert_eq!(code, 2, "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("scan-storm: candidate leg live INVALID")));
         let mut invalid_red = live(101);
         invalid_red.foreground = behind;
-        assert_eq!(canary_verdict(Leg::Live, &live(0), &invalid_red).1, 1, "a planted red stands");
+        assert_eq!(canary_of(Leg::Live, &live(0), &invalid_red).1, 1, "a planted red stands");
     }
 
     /// In the gate, a scanned cell's red beside an INVALID stands: both fail
