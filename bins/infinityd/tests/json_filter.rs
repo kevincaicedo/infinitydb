@@ -776,24 +776,24 @@ fn the_fuel_cap_answers_alike_on_both_surfaces() {
     client.ok(&[b"INF.NS", b"CREATE", b"arrays"]);
     let docs: Vec<&str> = rows.iter().map(String::as_str).collect();
     let docs_ns = ["at", "over"];
-    for (doc, ns) in docs.iter().zip(docs_ns) {
-        store(&mut client, ns, &[doc]);
-        let values = vec![serde_json::from_str::<Value>(doc).expect("a document")];
-        let path = path_surface(&mut client, "@.t[*] == 1", &values);
     let counters = || {
         let fuel = server.cells_summed(FUEL_REFUSED_COUNTER);
         (fuel, server.cells_summed(WALKS_REFUSED_COUNTER))
     };
-        let served = statement_surface(&mut client, ns, "t[*] = 1");
-        match ns {
-            "at" => {
+    for (doc, ns) in docs.iter().zip(docs_ns) {
+        store(&mut client, ns, &[doc]);
+        let values = vec![serde_json::from_str::<Value>(doc).expect("a document")];
         let before = counters();
-                assert_eq!(path, Ok(vec![0]), "at the cap, the path surface answers");
-                assert_eq!(served, Ok(vec![0]), "at the cap, INF.QL answers");
+        let path = path_surface(&mut client, "@.t[*] == 1", &values);
+        let served = statement_surface(&mut client, ns, "t[*] = 1");
         let (fuel, walks) = counters();
         let refused = u64::from(ns == "over");
         assert_eq!(fuel, before.0 + refused, "{ns}: the fuel refusals counted");
         assert_eq!(walks, before.1, "{ns}: the meter's refusals unmoved");
+        match ns {
+            "at" => {
+                assert_eq!(path, Ok(vec![0]), "at the cap, the path surface answers");
+                assert_eq!(served, Ok(vec![0]), "at the cap, INF.QL answers");
             }
             _ => {
                 assert_eq!(path, Err(FUEL_REFUSED.to_vec()), "past the cap, the path surface");
