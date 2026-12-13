@@ -632,47 +632,66 @@ const fn filters_max_u8() -> u8 {
 /// has no `as_bytes`, no `from_bytes` and no byte equality, so nothing can
 /// log, persist or compare it as a program; its only constructor is
 /// `compile_filtered`'s encoder, and `parent`'s cut of one.
+///
+/// One thin pointer, so a `CompiledPath` is as wide as a `PathProgram` and a
+/// path cache slot holding no filter pays nothing for the arm (L5; the
+/// const assertion beside `CompiledPath`).
 #[derive(Clone, Debug)]
 pub struct FilterPath {
-    bytes: Rc<[u8]>,
+    parts: Rc<FilterParts>,
+}
+
+#[derive(Debug)]
+struct FilterParts {
+    bytes: Box<[u8]>,
+    /// Shared with a creation's parent, which keeps every filter.
     filters: Rc<[FilterAst]>,
 }
 
 impl FilterPath {
     /// The filters, the k-th the one `0x08 k` names.
     pub fn filters(&self) -> &[FilterAst] {
-        &self.filters
+        &self.parts.filters
     }
 
     pub fn is_legacy(&self) -> bool {
-        self.bytes[1] & FLAG_LEGACY != 0
+        self.parts.bytes[1] & FLAG_LEGACY != 0
     }
 
     /// The op bytes, for the walk alone.
     pub(crate) fn op_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.parts.bytes
     }
 
-    /// The heap this path holds: its bytes, its filter list and every
-    /// filter's nodes (ADR-0239 D2's exact `bytes()`, as ADR-0246 changes it).
+    /// The heap this path holds: its parts, its bytes, its filter list and
+    /// every filter's nodes (ADR-0239 D2's exact `bytes()`, as ADR-0246
+    /// changes it).
     pub fn heap_bytes(&self) -> usize {
-        let filters = self.filters.iter().map(FilterAst::heap_bytes).fold(0, usize::saturating_add);
-        inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
-            .saturating_add(inf_foundation::rc_allocation_bytes(self.filters.as_ref()))
+        let parts = &*self.parts;
+        let filters =
+            parts.filters.iter().map(FilterAst::heap_bytes).fold(0, usize::saturating_add);
+        inf_foundation::rc_allocation_bytes(parts)
+            .saturating_add(parts.bytes.len())
+            .saturating_add(inf_foundation::rc_allocation_bytes(parts.filters.as_ref()))
             .saturating_add(filters)
+    }
+
+    fn new(bytes: Box<[u8]>, filters: Rc<[FilterAst]>) -> FilterPath {
+        FilterPath { parts: Rc::new(FilterParts { bytes, filters }) }
     }
 
     /// Decode back to an AST (tests, the printer's round trip).
     pub fn decode(&self) -> FilterPathAst {
+        let bytes = self.op_bytes();
         let mut segments = Vec::new();
         let mut at = 3; // version, flags, Root
-        while at < self.bytes.len() {
-            let (op, next) = read_op(&self.bytes, at);
+        while at < bytes.len() {
+            let (op, next) = read_op(bytes, at);
             at = next;
             let segment = match op {
                 Op::Filter(k) => FilterSegment::Filter(self.filter(k).clone()),
                 Op::Descend => {
-                    let (inner, inner_next) = read_op(&self.bytes, at);
+                    let (inner, inner_next) = read_op(bytes, at);
                     at = inner_next;
                     match inner {
                         Op::Filter(k) => FilterSegment::DescendFilter(self.filter(k).clone()),
@@ -700,17 +719,18 @@ impl FilterPath {
     }
 
     fn filter(&self, k: u8) -> &FilterAst {
-        &self.filters[usize::from(k)]
+        &self.filters()[usize::from(k)]
     }
 
     /// The canary's delta program: each `0x08 k` read as `*` (`0x03`), a
     /// program a delta could log. Never built outside the plant.
     #[cfg(inf_canary_filter_delta)]
     pub fn as_wildcard_program(&self) -> PathProgram {
-        let mut out = self.bytes[..3].to_vec();
+        let bytes = self.op_bytes();
+        let mut out = bytes[..3].to_vec();
         let mut at = 3;
-        while at < self.bytes.len() {
-            let (op, next) = read_op(&self.bytes, at);
+        while at < bytes.len() {
+            let (op, next) = read_op(bytes, at);
             match op {
                 Op::Filter(_) => out.push(OP_CHILD_ANY),
                 Op::Root
@@ -719,7 +739,7 @@ impl FilterPath {
                 | Op::Index(_)
                 | Op::Slice(_)
                 | Op::Union(_)
-                | Op::Descend => out.extend_from_slice(&self.bytes[at..next]),
+                | Op::Descend => out.extend_from_slice(&bytes[at..next]),
             }
             at = next;
         }
@@ -734,6 +754,10 @@ pub enum CompiledPath {
     Plain(PathProgram),
     Filtered(FilterPath),
 }
+
+// A path cache slot holds a `CompiledPath`: the filter arm adds no width to
+// a slot that holds none (L5, ADR-0239 D2's per-entry bytes).
+const _: () = assert!(size_of::<CompiledPath>() == size_of::<PathProgram>());
 
 impl CompiledPath {
     pub fn is_legacy(&self) -> bool {
@@ -779,11 +803,11 @@ impl CompiledPath {
                 Some((CompiledPath::Plain(PathProgram { bytes }), name))
             }
             CompiledPath::Filtered(path) => {
-                let (cut, name) = last_name(&path.bytes)?;
-                let bytes: Rc<[u8]> = Rc::from(&path.bytes[..cut]);
+                let (cut, name) = last_name(path.op_bytes())?;
+                let bytes: Box<[u8]> = Box::from(&path.op_bytes()[..cut]);
                 debug_assert!(validate(&bytes, FILTERS_MAX_U8).is_ok(), "a cut validates");
-                let filters = Rc::clone(&path.filters);
-                Some((CompiledPath::Filtered(FilterPath { bytes, filters }), name))
+                let filters = Rc::clone(&path.parts.filters);
+                Some((CompiledPath::Filtered(FilterPath::new(bytes, filters)), name))
             }
         }
     }
@@ -850,7 +874,7 @@ pub(crate) fn encode_filtered(ast: FilterPathAst) -> Result<FilterPath, PathErro
     }
     debug_assert!(!filters.is_empty(), "a filter path holds a filter");
     debug_assert!(validate(&out, FILTERS_MAX_U8).is_ok(), "encoder output validates");
-    Ok(FilterPath { bytes: Rc::from(out), filters: Rc::from(filters) })
+    Ok(FilterPath::new(out.into_boxed_slice(), Rc::from(filters)))
 }
 
 #[cfg(test)]
