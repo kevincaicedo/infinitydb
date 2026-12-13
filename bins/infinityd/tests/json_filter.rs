@@ -43,6 +43,11 @@ const CELLS: usize = 4;
 const BOUND: Duration = Duration::from_secs(60);
 const FUEL_REFUSED: &[u8] = b"-ERR predicate fuel exhausted\r\n";
 
+/// `INFO stats`' count of commands a filter test's spent fuel refused, and
+/// of those a spent meter refused, each a cell's own.
+const FUEL_REFUSED_COUNTER: &str = "json_path_filter_fuel_refused_cell:";
+const WALKS_REFUSED_COUNTER: &str = "json_path_walks_refused_cell:";
+
 // ---------------------------------------------------------------------
 // The filter model and its three readers.
 
@@ -508,6 +513,27 @@ impl Server {
         }
     }
 
+    /// The counter `name` of each cell's `INFO`, summed. The counter is the
+    /// cell's own, so one connection is read on each cell; 64 tries a cell
+    /// reach it.
+    fn cells_summed(&self, name: &str) -> u64 {
+        let mut counts = [None; CELLS];
+        for _ in 0..64 * CELLS {
+            let (bytes, reply) = self.connect().parsed(&[b"INFO"]);
+            let Resp::Bulk(Some(text)) = reply else { panic!("INFO: {}", shown(&bytes)) };
+            let text = String::from_utf8(text).expect("INFO is text");
+            let field = |name: &str| {
+                text.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+            };
+            let cell = usize::try_from(field("cell:").expect("INFO names its cell")).expect("cell");
+            counts[cell] = Some(field(name).unwrap_or_else(|| panic!("INFO has no {name}")));
+            if counts.iter().all(Option::is_some) {
+                return counts.into_iter().flatten().sum();
+            }
+        }
+        panic!("{} connections left a cell unreached: {counts:?}", 64 * CELLS);
+    }
+
     fn connect(&self) -> Client {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
         stream.set_nodelay(true).expect("nodelay");
@@ -733,7 +759,9 @@ fn tags(count: usize) -> String {
 /// on both surfaces, and one needing one more answers `predicate fuel
 /// exhausted` on both, the cap read off `QL_PREDICATE_FUEL`. The
 /// `inf_canary_filter_fuel_uncapped` plant hands the filter no cap: the path
-/// surface answers the second row, red.
+/// surface answers the second row, red. The refusal is counted once, on its
+/// own `INFO stats` line (`json_path_filter_fuel_refused_cell`), the meter's
+/// line unmoved (ADR-0246 D4).
 #[test]
 fn the_fuel_cap_answers_alike_on_both_surfaces() {
     let cap = inf_query::limits::QL_PREDICATE_FUEL;
@@ -752,11 +780,20 @@ fn the_fuel_cap_answers_alike_on_both_surfaces() {
         store(&mut client, ns, &[doc]);
         let values = vec![serde_json::from_str::<Value>(doc).expect("a document")];
         let path = path_surface(&mut client, "@.t[*] == 1", &values);
+    let counters = || {
+        let fuel = server.cells_summed(FUEL_REFUSED_COUNTER);
+        (fuel, server.cells_summed(WALKS_REFUSED_COUNTER))
+    };
         let served = statement_surface(&mut client, ns, "t[*] = 1");
         match ns {
             "at" => {
+        let before = counters();
                 assert_eq!(path, Ok(vec![0]), "at the cap, the path surface answers");
                 assert_eq!(served, Ok(vec![0]), "at the cap, INF.QL answers");
+        let (fuel, walks) = counters();
+        let refused = u64::from(ns == "over");
+        assert_eq!(fuel, before.0 + refused, "{ns}: the fuel refusals counted");
+        assert_eq!(walks, before.1, "{ns}: the meter's refusals unmoved");
             }
             _ => {
                 assert_eq!(path, Err(FUEL_REFUSED.to_vec()), "past the cap, the path surface");
