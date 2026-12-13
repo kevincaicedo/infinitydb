@@ -12,11 +12,18 @@
 //! a record of a leg's quota less 2 units), `meter` (failed hops whose
 //! meter part passes a leg: printed on a `scan-storm-deviation:` line and
 //! gated by none, ADR-0245 D7.6), `expired` (every record's deadline the
-//! drains' start, no index) and `control′`. The A/A pair's p99.9 a cell
-//! more than one bucket apart makes the instrument the finding. The
-//! foreground offered rate R is the highest of a sweep at which every
-//! cell's control p99.9 is under the 500 µs tripwire, the generator not
-//! saturated; three sessions, the verdict their maximum.
+//! drains' start, no index: printed with its reaps, gated by none, since its
+//! legs never reach p99.9's rank) and `control′`. The A/A pair's p99.9 a
+//! cell more than 32 µs apart, one bucket at the bar, makes the instrument
+//! the finding. The foreground's offered rate R is 10⁴ ops a second in every
+//! session, where each gated leg's legs on its scanned cell reach p99.9's
+//! rank count, else the leg is `VACUOUS`; session 0 first sweeps offered
+//! rates 10⁴ × 2ᵏ, the load-response curve, printed and deciding nothing.
+//! Every window prints the box: its load average, and its other processes'
+//! CPU (`/proc/stat` less the node's and this generator's), past 2 cores on
+//! `--reference-box` an invalid window. Each session ends with env-check's
+//! throttle counters and governors read again: one moved is invalid. Three
+//! sessions, the verdict their maximum.
 //!
 //! `inf-bench scan-storm --base <plain> --candidate <planted> --leg <leg>`
 //! runs one leg at its canary size on each node, for a planted binary row:
@@ -35,8 +42,9 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::envcheck::{Reading, collect};
 use crate::gaterun::loop_scrape::LoopScraper;
-use crate::gaterun::{ServerGuard, spawn_serving};
+use crate::gaterun::{CLOCK_TICKS_PER_S, Measurements, ServerGuard, read_proc, spawn_serving};
 use crate::load::split::{CellSplit, Placement};
 use crate::load::{LoadReport, LoadSpec, run_checked};
 use crate::loop_histogram::{Snapshot, TRIPWIRE_US, WindowReading, window_reading};
@@ -61,14 +69,23 @@ const SESSIONS: usize = 3;
 /// The foreground: 10⁴ keys of 1 KiB documents, 90 % reads.
 const FOREGROUND_KEYS: u64 = 10_000;
 const FOREGROUND_BYTES: usize = 1_024;
-/// The sweep: offered rates 10⁴ × 2ᵏ ops a second, each point a control
-/// leg's window, so R holds no skip over as long a window as each control
-/// at R is judged on.
+/// The sweep, session 0's alone: offered rates 10⁴ × 2ᵏ ops a second, each
+/// point a control leg's window, the load-response curve printed.
 const SWEEP_FROM: u64 = 10_000;
 const SWEEP_POINTS: u32 = 8;
 const SWEEP_WINDOW: Duration = WINDOW;
-/// A canary run's offered rate: the sweep's first point.
-const CANARY_RATE: u64 = SWEEP_FROM;
+/// The foreground's offered rate R, every session and every canary arm: the
+/// sweep's first point. p99.9 ranks a scanned cell's legs only when they
+/// reach its rank count, which grows with the loop's iterations and so with
+/// R, while the paced legs do not: the least R is the strictest reading.
+const RATE: u64 = SWEEP_FROM;
+/// The A/A budget, µs a cell between control and control′: one histogram
+/// bucket at the bar, [1,024, 2,048) µs, the least drift that moves a
+/// verdict read at 2 ms across it.
+const AA_BUDGET_US: u64 = 32;
+/// The most CPU a window admits from the box's other processes on
+/// `--reference-box`, cores: past it the window is invalid.
+const FOREIGN_CORES_MAX: f64 = 2.0;
 /// A leg's work quota and the residual's scale, as `inf_query::limits`
 /// builds them (ADR-0241 D7 with A2.2). This generator links no engine
 /// crate but `inf-foundation`, so a value it mirrors is held on the node at
@@ -92,8 +109,6 @@ const PRICE_OBJECTS: u64 = 1_022;
 /// no record is a member and every one walks its whole array, comparing each
 /// number with every member.
 const FUEL_MEMBERS: [u64; 4] = [1_001, 1_002, 1_003, 1_004];
-/// A scan leg's reap cap (`IDX_READ_REAPS_MAX`).
-const REAP_CAP: u64 = 256;
 const SECTIONS: [&[u8]; 2] = [b"stats", b"tripwires"];
 const PAGE_BYTES_MAX: usize = 1 << 16;
 
@@ -173,9 +188,11 @@ impl Leg {
         Some(count_statement(ns, &self.filter()))
     }
 
-    /// Gated by the bar: every scan leg but `meter`.
+    /// Gated by the bar: `live`, `fuel` and `price`. `meter` prints a
+    /// deviation (ADR-0245 D7.6) and `expired` its reaps: neither's legs
+    /// reach p99.9's rank, so a gate on them could not go red.
     fn gated(self) -> bool {
-        matches!(self, Leg::Live | Leg::Fuel | Leg::Price | Leg::Expired)
+        matches!(self, Leg::Live | Leg::Fuel | Leg::Price)
     }
 
     /// A record of the leg's table.
@@ -211,12 +228,21 @@ fn fuel_record(numbers: u64) -> String {
     format!(r#"{{"a":[{}]}}"#, numbers.join(","))
 }
 
-/// `meter`'s residual: h failed hops over the 2¹⁶-key object, h the most
-/// whose charges stay under the meter's B less a leg's quota at the scale.
-fn meter_filter() -> String {
-    let hops = (METER_B - QUOTA * SCALE) / METER_KEYS;
+/// `meter`'s hops: the most whose charges stay under the meter's B less a
+/// leg's quota at the scale.
+fn meter_hops() -> u64 {
+    (METER_B - QUOTA * SCALE) / METER_KEYS
+}
+
+/// `hops` failed hops over the 2¹⁶-key object, each passing every key.
+fn hop_terms(hops: u64) -> String {
     let terms: Vec<String> = (0..hops).map(|h| format!("o.z{h} = 1")).collect();
     terms.join(" OR ")
+}
+
+/// `meter`'s residual: `meter_hops` failed hops.
+fn meter_filter() -> String {
+    hop_terms(meter_hops())
 }
 
 /// One cell's reading over a leg's window: its loop window (`over` counts
@@ -242,6 +268,124 @@ struct LegRead {
     pages: u64,
     scanned: u64,
     foreground: LoadReport,
+    host: HostWindow,
+}
+
+/// The box at an instant (DRR M4.5-S14 §8 T5): `/proc/stat`'s busy ticks
+/// (user, nice, system, irq, softirq, steal) and its softirq apart, its
+/// CPUs, the node's and this generator's CPU ticks (`/proc/<pid>/stat`),
+/// the load average, the clock.
+struct HostAt {
+    busy: u64,
+    softirq: u64,
+    cpus: u64,
+    node: u64,
+    own: u64,
+    load: String,
+    at: Instant,
+}
+
+/// `/proc/stat`'s `cpu` line, busy and softirq ticks, and its CPU count.
+fn proc_stat_ticks(text: &str) -> Option<(u64, u64, u64)> {
+    let line = text.lines().find(|l| l.starts_with("cpu "))?;
+    let ticks: Vec<u64> = line.split_whitespace().skip(1).map_while(|v| v.parse().ok()).collect();
+    let busy = [0, 1, 2, 5, 6, 7].iter().map(|&i| ticks.get(i).copied()).sum::<Option<u64>>()?;
+    let is_cpu = |l: &&str| l.strip_prefix("cpu").is_some_and(|n| n.starts_with(char::is_numeric));
+    let cpus = text.lines().filter(is_cpu).count() as u64;
+    Some((busy, *ticks.get(6)?, cpus))
+}
+
+fn host_at(node_pid: u32) -> Result<HostAt, String> {
+    let stat = std::fs::read_to_string("/proc/stat").map_err(|e| format!("/proc/stat: {e}"))?;
+    let (busy, softirq, cpus) = proc_stat_ticks(&stat).ok_or("/proc/stat's cpu line")?;
+    let ticks = |pid: u32, whose: &str| {
+        read_proc(pid, None).map(|p| p.cpu_ticks()).map_err(|e| format!("{whose} /proc stat: {e}"))
+    };
+    let (node, own) = (ticks(node_pid, "the node's")?, ticks(std::process::id(), "my")?);
+    let load = std::fs::read_to_string("/proc/loadavg").map_err(|e| format!("loadavg: {e}"))?;
+    let load = load.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+    Ok(HostAt { busy, softirq, cpus, node, own, load, at: Instant::now() })
+}
+
+/// The box over a window, in cores: busy, its softirq, the node's and this
+/// generator's CPU; the load average at its two ends; the CPUs.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HostWindow {
+    seconds: f64,
+    busy: f64,
+    softirq: f64,
+    node: f64,
+    own: f64,
+    cpus: u64,
+    load_begin: String,
+    load_end: String,
+}
+
+impl HostWindow {
+    /// The box's other processes' CPU: its busy less the node's and mine.
+    /// Loopback softirq no pid owns reads here too, printed apart.
+    fn foreign(&self) -> f64 {
+        self.busy - self.node - self.own
+    }
+
+    /// Past `FOREIGN_CORES_MAX` on the reference tier: not alone.
+    fn not_alone(&self, tier: Tier) -> bool {
+        tier == Tier::Reference && self.foreign() > FOREIGN_CORES_MAX
+    }
+
+    /// Its liveness clauses that failed: the node ran, and the box's busy is
+    /// at least the node's and mine, within a tick a CPU.
+    fn vacuous(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.node <= 0.0 {
+            out.push("the node's CPU over the window 0".to_string());
+        }
+        let tick = self.cpus as f64 / CLOCK_TICKS_PER_S as f64 / self.seconds.max(f64::EPSILON);
+        if self.busy + tick < self.node + self.own {
+            out.push(format!(
+                "the box's busy {:.2} cores under the node's {:.2} and mine {:.2}",
+                self.busy, self.node, self.own
+            ));
+        }
+        out
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "box load {} -> {}, foreign {:.2} cores (softirq {:.2} apart), busy {:.2}, node {:.2}, \
+             generator {:.2}",
+            self.load_begin,
+            self.load_end,
+            self.foreign(),
+            self.softirq,
+            self.busy,
+            self.node,
+            self.own
+        )
+    }
+}
+
+fn host_window(before: &HostAt, after: &HostAt) -> HostWindow {
+    let seconds = after.at.duration_since(before.at).as_secs_f64();
+    let cores = |b: u64, a: u64| a.saturating_sub(b) as f64 / CLOCK_TICKS_PER_S as f64 / seconds;
+    HostWindow {
+        seconds,
+        busy: cores(before.busy, after.busy),
+        softirq: cores(before.softirq, after.softirq),
+        node: cores(before.node, after.node),
+        own: cores(before.own, after.own),
+        cpus: after.cpus,
+        load_begin: before.load.clone(),
+        load_end: after.load.clone(),
+    }
+}
+
+/// Where the row runs: `--reference-box` judges the box's foreign CPU; a dev
+/// tier and every canary arm print it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tier {
+    Reference,
+    Dev,
 }
 
 impl LegRead {
@@ -536,7 +680,45 @@ fn fill_table(port: u16, leg: Leg, sizes: Sizes) -> Result<(), String> {
 /// mirror without its check is a missing row.
 type Mirror = (&'static str, fn(u16) -> Result<(), String>);
 
-const MIRRORS: [Mirror; 2] = [("CAP", cap_matches), ("PRICE_OBJECTS", price_matches)];
+const MIRRORS: [Mirror; 3] =
+    [("CAP", cap_matches), ("PRICE_OBJECTS", price_matches), ("METER_B", meter_matches)];
+
+/// The cap's refusal, a statement's typed error (ADR-0241 A2.2).
+const FUEL_REFUSAL: &[u8] = b"-ERR predicate fuel exhausted\r\n";
+/// The meter's refusal, a statement's typed error (ADR-0217 D11).
+const METER_REFUSAL: &[u8] = b"-ERR path examined too many entries\r\n";
+
+/// One record under `key` of `ns`, on a connection bound to `ns`.
+fn one_record(port: u16, ns: &str, record: &str) -> Result<TcpStream, String> {
+    let mut stream = connect_bounded(port)?;
+    let set: [&[u8]; 4] = [b"JSON.SET", b"one", b"$", record.as_bytes()];
+    for argv in [&[&b"INF.NS"[..], b"USE", ns.as_bytes()][..], &set[..]] {
+        let reply = request_bounded(&mut stream, argv, PAGE_BYTES_MAX)?;
+        if reply != b"+OK\r\n" {
+            return Err(format!("{ns}'s record: {}", String::from_utf8_lossy(&reply)));
+        }
+    }
+    Ok(stream)
+}
+
+/// Drains `statement` from the null on `stream`, at most 64 pages: whether a
+/// page answered `refusal`; every other reply is a count page.
+fn drain_refused(stream: &mut TcpStream, statement: &str, refusal: &[u8]) -> Result<bool, String> {
+    let mut token: Option<Vec<u8>> = None;
+    for _ in 0..64 {
+        let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        argv.extend(token.as_deref());
+        let reply = request_bounded(stream, &argv, PAGE_BYTES_MAX)?;
+        if reply == refusal {
+            return Ok(true);
+        }
+        token = count_page(&reply)?.0;
+        if token.is_none() {
+            return Ok(false);
+        }
+    }
+    Err(format!("{statement:.60}: no end in 64 pages"))
+}
 
 /// `CAP` on the node (ADR-0241 A2.2's wire rows, no number a member): a
 /// record of ⌊cap ÷ 6⌋ numbers, `fuel`'s own, is served at a leg's start,
@@ -547,35 +729,32 @@ fn cap_matches(port: u16) -> Result<(), String> {
     create_ns(port, "cap")?;
     let statement = count_statement("cap", &Leg::Fuel.filter());
     for (numbers, served) in [(CAP / 6, true), (CAP.div_ceil(4), false)] {
-        let doc = fuel_record(numbers);
-        let mut stream = connect_bounded(port)?;
-        for argv in
-            [&[&b"INF.NS"[..], b"USE", b"cap"][..], &[b"JSON.SET", b"one", b"$", doc.as_bytes()]]
-        {
-            let reply = request_bounded(&mut stream, argv, PAGE_BYTES_MAX)?;
-            if reply != b"+OK\r\n" {
-                return Err(format!("the cap's record: {}", String::from_utf8_lossy(&reply)));
-            }
-        }
-        let mut refused = false;
-        let mut token: Option<Vec<u8>> = None;
-        for _ in 0..64 {
-            let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
-            argv.extend(token.as_deref());
-            let reply = request_bounded(&mut stream, &argv, PAGE_BYTES_MAX)?;
-            if reply == b"-ERR predicate fuel exhausted\r\n" {
-                refused = true;
-                break;
-            }
-            token = count_page(&reply)?.0;
-            if token.is_none() {
-                break;
-            }
-        }
-        if refused == served {
+        let mut stream = one_record(port, "cap", &fuel_record(numbers))?;
+        if drain_refused(&mut stream, &statement, FUEL_REFUSAL)? == served {
             return Err(format!(
                 "the node's residual cap is not this generator's {CAP} (scale {SCALE}): \
                  {numbers} numbers {}",
+                if served { "refused" } else { "served" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `METER_B` on the node (the command meter's B, ADR-0217 D6): one `meter`
+/// record answers count pages under `meter_filter`'s hops and the meter's
+/// typed error under two hops more. So the node's B lies within two hops,
+/// 2¹⁷ charges, above this generator's `meter` records, and a `meter` leg's
+/// record passes a leg's units yet is never refused.
+fn meter_matches(port: u16) -> Result<(), String> {
+    create_ns(port, "meter_b")?;
+    let mut stream = one_record(port, "meter_b", &Leg::Meter.record(0))?;
+    for (hops, served) in [(meter_hops(), true), (meter_hops() + 2, false)] {
+        let statement = count_statement("meter_b", &format!(" WHERE {}", hop_terms(hops)));
+        if drain_refused(&mut stream, &statement, METER_REFUSAL)? == served {
+            return Err(format!(
+                "the node's meter is not this generator's B {METER_B}: {hops} hops over \
+                 {METER_KEYS} keys {}",
                 if served { "refused" } else { "served" }
             ));
         }
@@ -680,7 +859,8 @@ fn foreground_spec(port: u16, rate: u64, duration: Duration) -> LoadSpec {
 /// The generator fell behind its own offered rate: under 95 % of it sent.
 /// Offered is sent plus skipped, so this is a skip fraction, and a skip may
 /// be either side's. It reads the generator on a correct build because a
-/// correct scan holds one cell of 8 for at most D6's 21.5 % of a window, so
+/// correct scan holds one cell of 8 for at most ADR-0241 D6's 21.5 % of a
+/// window, so
 /// the skips the server causes stay under about 2.7 % of all slots.
 fn fell_behind(report: &LoadReport) -> bool {
     report.sent * 20 < report.offered * 19
@@ -691,14 +871,17 @@ fn fell_behind(report: &LoadReport) -> bool {
 /// window: it offered nothing, or fell behind (`fell_behind`). The
 /// server's, in a window without a scan alone: a slot skipped (it came due
 /// while the connection's pipeline waited on replies) and a cell at or over
-/// the tripwire R is set under. In a scan window a leg holds its cell by
-/// design, so a skip there is the server's and is printed on the leg's line,
-/// not judged. Invalid is never green: an INVALID alone is repeated, and a
-/// scanned cell's red beside one stands, judged as any red.
+/// the tripwire. In a scan window a leg holds its cell by design, so a skip
+/// there is the server's and is printed on the leg's line, not judged. The
+/// box's, in every window on the reference tier: its other processes past
+/// `FOREIGN_CORES_MAX`. Invalid is never green: an INVALID alone is
+/// repeated, and a scanned cell's red beside one stands, judged as any red.
 fn invalid<'w>(
     scan: bool,
     report: &LoadReport,
     cells: impl Iterator<Item = &'w WindowReading>,
+    host: &HostWindow,
+    tier: Tier,
 ) -> Vec<String> {
     let mut out = Vec::new();
     if report.offered == 0 {
@@ -722,11 +905,15 @@ fn invalid<'w>(
             ));
         }
     }
+    if host.not_alone(tier) {
+        out.push(format!("the box was not alone, past {FOREIGN_CORES_MAX} cores: {}", host.line()));
+    }
     out
 }
 
-fn leg_invalid(leg: Leg, read: &LegRead) -> Vec<String> {
-    invalid(leg.statement().is_some(), &read.foreground, read.cells.iter().map(|c| &c.window))
+fn leg_invalid(leg: Leg, read: &LegRead, tier: Tier) -> Vec<String> {
+    let cells = read.cells.iter().map(|c| &c.window);
+    invalid(leg.statement().is_some(), &read.foreground, cells, &read.host, tier)
 }
 
 /// Every cell's loop snapshot and its counters, in cell order.
@@ -777,15 +964,29 @@ fn expire_all(port: u16, count: u64) -> Result<Instant, String> {
     Ok(due)
 }
 
-/// One leg's window: its drains begun together, the cells read before
-/// and after the foreground's window (the drains' end for `expired`), the
-/// drains stopped and every parked leg answered.
-fn run_leg(
+/// A node's port and pid: what a window reads it by.
+#[derive(Clone, Copy)]
+struct Node {
     port: u16,
+    pid: u32,
+}
+
+impl Node {
+    fn of(guard: &ServerGuard) -> Node {
+        Node { port: guard.port, pid: guard.pid() }
+    }
+}
+
+/// One leg's window: its drains begun together, the cells and the box read
+/// before and after the foreground's window (the drains' end for
+/// `expired`), the drains stopped and every parked leg answered.
+fn run_leg(
+    node: Node,
     scraper: &mut LoopScraper,
     leg: Leg,
     (rate, drains, sizes): (u64, usize, Sizes),
 ) -> Result<LegRead, String> {
+    let port = node.port;
     if leg == Leg::Expired {
         expire_all(port, sizes.expired)?;
     }
@@ -794,20 +995,22 @@ fn run_leg(
         None => None,
     };
     let before = snapshot(scraper)?;
+    let host_before = host_at(node.pid)?;
     let spec = foreground_spec(port, rate, WINDOW);
     let deadline = load_deadline(&spec);
     let load = spawn_awaited("the foreground", move || run_checked(&spec));
-    let (report, after) = if let Some(set) = set.as_ref().filter(|_| leg == Leg::Expired) {
-        let end = Instant::now() + WINDOW;
-        while !set.ended() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let after = snapshot(scraper)?;
-        (load.by(deadline)?, after)
-    } else {
-        let report = load.by(deadline)?;
-        (report, snapshot(scraper)?)
-    };
+    let (report, after, host_after) =
+        if let Some(set) = set.as_ref().filter(|_| leg == Leg::Expired) {
+            let end = Instant::now() + WINDOW;
+            while !set.ended() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (after, host_after) = (snapshot(scraper)?, host_at(node.pid)?);
+            (load.by(deadline)?, after, host_after)
+        } else {
+            let report = load.by(deadline)?;
+            (report, snapshot(scraper)?, host_at(node.pid)?)
+        };
     let begun = if set.is_some() { drains as u64 } else { 0 };
     let tally = match set {
         Some(set) => set.stop()?,
@@ -823,13 +1026,15 @@ fn run_leg(
         pages: tally.pages,
         scanned: tally.scanned,
         foreground: report,
+        host: host_window(&host_before, &host_after),
     })
 }
 
-/// The leg's liveness clauses that failed (cell 0 unless named): its
-/// `VACUOUS` reasons.
+/// The leg's liveness clauses that failed (cell 0 unless named), the box's
+/// in every window: its `VACUOUS` reasons. A gated leg's engagement is a
+/// session's (`unengaged`), not here, which a canary's base reads.
 fn vacuous(leg: Leg, read: &LegRead) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = read.host.vacuous();
     let zero = &read.cells[0];
     let mut need = |ok: bool, what: String| {
         if !ok {
@@ -860,21 +1065,32 @@ fn vacuous(leg: Leg, read: &LegRead) -> Vec<String> {
             need(zero.pushes > 0, "scan_pace_pushed_intervals 0 on cell 0".into());
         }
         Leg::Expired => {
-            let floor = REAP_CAP * zero.window.rank_count();
             need(zero.legs > 0, "scan_legs 0 on cell 0".into());
-            need(
-                zero.expired_lazy >= floor,
-                format!("expired_lazy {} under {floor}", zero.expired_lazy),
-            );
+            need(zero.expired_lazy > 0, "expired_lazy 0 on cell 0".into());
         }
         Leg::Control | Leg::ControlAgain => {}
     }
     out
 }
 
-/// The leg's line, its scanned cell's and its worst cell's readings; a
-/// gated leg's carries its cold legs beside the rank count, `expired`'s the
-/// wheel's reaps beside the drains'.
+/// A gated leg's engagement in a session (DRR M4.5-S14 §8 T3): a paced leg
+/// is one loop iteration, so p99.9 ranks a leg's hold only when the scanned
+/// cell's legs reach its rank count, ⌊n ÷ 1,000⌋ + 1; under it the leg is
+/// `VACUOUS`. Never a canary arm's: a canary's base is its plant's control.
+fn unengaged(leg: Leg, read: &LegRead) -> Option<String> {
+    if !leg.gated() {
+        return None;
+    }
+    let at = read.scanned_cell();
+    let (legs, rank) = (read.cells[at].legs, read.cells[at].window.rank_count());
+    (legs < rank).then(|| {
+        format!("cell {at} scan_legs {legs} under the rank count {rank}: p99.9 ranks no leg")
+    })
+}
+
+/// The leg's line, its scanned cell's and its worst cell's readings, and
+/// the box; a gated leg's carries its cold legs beside the rank count,
+/// `expired`'s its legs beside it and the wheel's reaps beside the drains'.
 fn leg_line(who: &str, leg: Leg, read: &LegRead) -> String {
     let at = read.scanned_cell();
     let worst = (0..read.cells.len()).max_by_key(|&c| read.cells[c].window.p999_us).unwrap_or(0);
@@ -907,8 +1123,11 @@ fn leg_line(who: &str, leg: Leg, read: &LegRead) -> String {
         let _ = write!(line, "; {}", read.cold_beside_rank(at));
     }
     if leg == Leg::Expired {
-        let _ = write!(line, "; {}", expiry_sources(&read.cells[at]));
+        let rank = s.window.rank_count();
+        let sources = expiry_sources(s);
+        let _ = write!(line, "; legs {} beside the rank count {rank}; {sources}", s.legs);
     }
+    let _ = write!(line, "; {}", read.host.line());
     line
 }
 
@@ -996,11 +1215,12 @@ fn arm(bin: &str, root: &str, side: Side, leg: Leg, drains: usize) -> Result<Leg
         hold_mirrors(guard.port)?;
     }
     fill_table(guard.port, leg, CANARY)?;
-    run_leg(guard.port, &mut scraper, leg, (CANARY_RATE, drains, CANARY))
+    run_leg(Node::of(&guard), &mut scraper, leg, (RATE, drains, CANARY))
 }
 
 /// Each side's lines, then the verdict: an invalid base gives none, and a
-/// candidate's within from an invalid window is no reading either.
+/// candidate's within from an invalid window is no reading either. A canary
+/// arm is a dev tier's: its box is printed, not judged.
 fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
     let mut lines = Vec::new();
     for (who, read) in [("base", base), ("candidate", candidate)] {
@@ -1008,21 +1228,21 @@ fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>
         for why in vacuous(leg, read) {
             lines.push(format!("scan-storm: {who} leg {} VACUOUS: {why}", leg.name()));
         }
-        for why in leg_invalid(leg, read) {
+        for why in leg_invalid(leg, read, Tier::Dev) {
             lines.push(format!("scan-storm: {who} leg {} INVALID: {why}", leg.name()));
         }
         if leg == Leg::Meter {
             lines.push(deviation_line(who, read));
         }
     }
-    let (line, code) = if !leg_invalid(leg, base).is_empty() {
+    let (line, code) = if !leg_invalid(leg, base, Tier::Dev).is_empty() {
         (format!("NO VERDICT: the base's {} leg is invalid", leg.name()), 2)
     } else if leg == Leg::Meter {
         meter_verdict(base, candidate)
     } else {
         bar_verdict(leg, base, candidate)
     };
-    let (line, code) = if code == 0 && !leg_invalid(leg, candidate).is_empty() {
+    let (line, code) = if code == 0 && !leg_invalid(leg, candidate, Tier::Dev).is_empty() {
         (format!("NO VERDICT: the candidate's {} leg is invalid: {line}", leg.name()), 2)
     } else {
         (line, code)
@@ -1080,66 +1300,122 @@ fn bar_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (String, u8) {
     }
 }
 
-/// Row 6: three sessions of the seven legs; failures name each red.
+/// The row's one way to its `Measurements`: `note` and `fail` print their
+/// line before they keep it, so a run that ends in an `Err`, whose report is
+/// never written, still shows every line before it. Every function of the
+/// row takes this handle; none takes the `Measurements`.
+pub(super) struct Lines<'m>(&'m mut Measurements);
+
+impl Lines<'_> {
+    fn note(&mut self, line: String) {
+        println!("{line}");
+        self.0.note(line);
+    }
+
+    fn fail(&mut self, line: String) {
+        println!("{line}");
+        self.0.fail(line);
+    }
+}
+
+/// Row 6: three sessions of the seven legs; failures name each red. The
+/// verdict's number, `s14_scan_storm_p999_us_max`, the most any cell read in
+/// a gated leg, is printed at each session's end and the row's.
 pub(super) fn scan_storm_row(
     infinityd: &str,
     data_root: &str,
-    m: &mut crate::gaterun::Measurements,
+    m: &mut Measurements,
+    tier: Tier,
 ) -> Result<(), String> {
     m.row_open("scan-storm");
     // Without one the report is refused before it is written, its reds too.
     m.row_write_amp("n/a (no log: every namespace in memory)");
+    let mut lines = Lines(m);
     let mut worst_us = 0u64;
     for session in 0..SESSIONS {
-        let (guard, mut scraper) = node_up(infinityd, data_root, &format!("s{session}"))?;
-        let port = guard.port;
-        hold_mirrors(port)?;
-        for leg in SESSION_LEGS {
-            fill_table(port, leg, FULL)?;
-        }
-        let rate = sweep(port, &mut scraper, m)?;
-        m.note(format!("scan-storm session {session}: R {rate} ops/s"));
-        let mut controls = Vec::new();
-        for leg in SESSION_LEGS {
-            let read = run_leg(port, &mut scraper, leg, (rate, DRAINS, FULL))?;
-            judge_leg(session, leg, &read, m, &mut worst_us);
-            if matches!(leg, Leg::Control | Leg::ControlAgain) {
-                controls.push(read);
-            }
-        }
-        spread(session, &controls, m);
+        let mut session_us = 0u64;
+        run_session(session, (infinityd, data_root), tier, &mut lines, &mut session_us)?;
+        worst_us = worst_us.max(session_us);
+        lines.note(format!(
+            "scan-storm session {session}: s14_scan_storm_p999_us_max {worst_us} us (this \
+             session's {session_us} us)"
+        ));
     }
-    m.set("s14_scan_storm_p999_us_max", worst_us as f64);
+    lines.0.set("s14_scan_storm_p999_us_max", worst_us as f64);
+    lines.note(format!(
+        "scan-storm: s14_scan_storm_p999_us_max {worst_us} us over {SESSIONS} sessions"
+    ));
+    Ok(())
+}
+
+/// One session on a fresh node: its mirrors held, its tables filled, the
+/// sweep in session 0 alone, the seven legs at R, the A/A pair, and
+/// env-check's drift probes read again at its end.
+fn run_session(
+    session: usize,
+    (infinityd, data_root): (&str, &str),
+    tier: Tier,
+    lines: &mut Lines,
+    worst: &mut u64,
+) -> Result<(), String> {
+    let env = env_at();
+    let (guard, mut scraper) = node_up(infinityd, data_root, &format!("s{session}"))?;
+    let node = Node::of(&guard);
+    hold_mirrors(node.port)?;
+    for leg in SESSION_LEGS {
+        fill_table(node.port, leg, FULL)?;
+    }
+    if session == 0 {
+        sweep(node, &mut scraper, lines, tier)?;
+    }
+    lines.note(format!("scan-storm session {session}: R {RATE} ops/s"));
+    let mut controls = Vec::new();
+    for leg in SESSION_LEGS {
+        let read = run_leg(node, &mut scraper, leg, (RATE, DRAINS, FULL))?;
+        judge_leg((session, tier), leg, &read, lines, worst);
+        if matches!(leg, Leg::Control | Leg::ControlAgain) {
+            controls.push(read);
+        }
+    }
+    spread(session, &controls, lines);
+    let moved = env_moved(&env, &env_at());
+    if moved.is_empty() {
+        lines.note(format!("scan-storm session {session}: {}", env_line(&env)));
+    }
+    for why in moved {
+        lines.fail(format!("scan-storm session {session} INVALID: at its end, {why}"));
+    }
     Ok(())
 }
 
 fn judge_leg(
-    session: usize,
+    (session, tier): (usize, Tier),
     leg: Leg,
     read: &LegRead,
-    m: &mut crate::gaterun::Measurements,
+    lines: &mut Lines,
     worst: &mut u64,
 ) {
-    let line = leg_line(&format!("session {session}"), leg, read);
-    println!("{line}");
-    m.note(line);
-    for why in vacuous(leg, read) {
-        m.fail(format!("scan-storm session {session} leg {} VACUOUS: {why}", leg.name()));
+    lines.note(leg_line(&format!("session {session}"), leg, read));
+    let unengaged = unengaged(leg, read);
+    for why in vacuous(leg, read).into_iter().chain(unengaged) {
+        lines.fail(format!("scan-storm session {session} leg {} VACUOUS: {why}", leg.name()));
     }
     // A scanned cell's red beside an INVALID stands: the INVALID says so,
     // and only an INVALID alone is repeated.
     let red_beside = leg.gated() && !over_bar(read).0.is_empty();
-    for why in leg_invalid(leg, read) {
+    for why in leg_invalid(leg, read, tier) {
         let stands = if red_beside { "; a scanned cell's red beside it stands" } else { "" };
-        m.fail(format!("scan-storm session {session} leg {} INVALID: {why}{stands}", leg.name()));
+        lines.fail(format!(
+            "scan-storm session {session} leg {} INVALID: {why}{stands}",
+            leg.name()
+        ));
     }
     if read.cells.iter().any(|c| c.refusals > 0) {
-        m.fail(format!("scan-storm session {session} leg {}: a parked leg refused", leg.name()));
+        lines
+            .fail(format!("scan-storm session {session} leg {}: a parked leg refused", leg.name()));
     }
     if leg == Leg::Meter {
-        let line = deviation_line(&format!("session {session}"), read);
-        println!("{line}");
-        m.note(line);
+        lines.note(deviation_line(&format!("session {session}"), read));
         return;
     }
     if !leg.gated() {
@@ -1147,14 +1423,14 @@ fn judge_leg(
     }
     let at = read.scanned_cell();
     if read.cold_legs(at) < read.cells[at].window.rank_count() {
-        m.note(format!(
+        lines.note(format!(
             "scan-storm session {session} leg {} cell {at}: {}: its p99.9 ranks warm legs only",
             leg.name(),
             read.cold_beside_rank(at)
         ));
     }
     for line in red_lines(session, leg, read) {
-        m.fail(line);
+        lines.fail(line);
     }
     *worst = (*worst).max(read.cells.iter().map(|c| c.window.p999_us).max().unwrap_or(0));
 }
@@ -1165,16 +1441,15 @@ fn red_lines(session: usize, leg: Leg, read: &LegRead) -> Vec<String> {
     let (red, unreached) = over_bar(read);
     let mut out = Vec::new();
     for c in red {
-        let (cell, sources) = (&read.cells[c], expiry_sources(&read.cells[c]));
+        let cell = &read.cells[c];
         out.push(format!(
             "scan-storm-red: session {session} leg {} cell {c}: p99.9 {} us, {} of {} at or over \
-             2 ms ({}){}",
+             2 ms ({})",
             leg.name(),
             cell.window.p999_us,
             cell.window.over,
             cell.window.samples,
-            read.cold_beside_rank(c),
-            if leg == Leg::Expired { format!("; {sources}") } else { String::new() }
+            read.cold_beside_rank(c)
         ));
     }
     for c in unreached {
@@ -1187,16 +1462,17 @@ fn red_lines(session: usize, leg: Leg, read: &LegRead) -> Vec<String> {
     out
 }
 
-/// The A/A pair at a cell more than one histogram bucket apart: the
-/// instrument is the finding. A bucket is 1.6 to 3.1 % of its value, so
-/// one bucket apart admits drift up to two buckets' width.
+/// The A/A pair at a cell more than `AA_BUDGET_US` apart: the instrument is
+/// the finding. The budget is additive, one bucket at the bar: the controls
+/// read in the histogram's 1 µs slots, where a relative rule fails on a
+/// drift the bar cannot see, and a scaling drift is env-check's.
 fn aa_apart(first: &WindowReading, again: &WindowReading) -> bool {
-    first.p999_bucket.abs_diff(again.p999_bucket) > 1
+    first.p999_us.abs_diff(again.p999_us) > AA_BUDGET_US
 }
 
-fn spread(session: usize, controls: &[LegRead], m: &mut crate::gaterun::Measurements) {
+fn spread(session: usize, controls: &[LegRead], lines: &mut Lines) {
     let [first, again] = controls else {
-        m.fail(format!(
+        lines.fail(format!(
             "scan-storm session {session}: {} control legs, not an A/A pair",
             controls.len()
         ));
@@ -1204,54 +1480,114 @@ fn spread(session: usize, controls: &[LegRead], m: &mut crate::gaterun::Measurem
     };
     for (c, (a, b)) in first.cells.iter().zip(&again.cells).enumerate() {
         if aa_apart(&a.window, &b.window) {
-            m.fail(format!(
+            lines.fail(format!(
                 "scan-storm session {session} cell {c}: control p99.9 {} us and control' {} us \
-                 more than one bucket apart: the instrument is the finding",
+                 more than {AA_BUDGET_US} us apart: the instrument is the finding",
                 a.window.p999_us, b.window.p999_us
             ));
         }
     }
 }
 
-/// R: the highest swept rate whose window is valid as a control's (the
-/// generator kept its rate, every cell under the tripwire); none is invalid.
+/// env-check's two probes a scaling drift moves (DRR M4.5-S14 §8 T2): the
+/// thermal-throttle counters and the governors, read at a session's start
+/// and again at its end.
+struct EnvAt {
+    throttle: Reading<Vec<(String, u64)>>,
+    governors: Reading<Vec<(String, String)>>,
+}
+
+fn env_at() -> EnvAt {
+    EnvAt { throttle: collect::thermal_throttle_counts(), governors: collect::cpufreq_governors() }
+}
+
+/// What moved between a session's two reads: a throttle counter, a
+/// governor, or a probe read at one end alone. Each makes the session
+/// invalid.
+fn env_moved(begin: &EnvAt, end: &EnvAt) -> Vec<String> {
+    let mut out = Vec::new();
+    match (&begin.throttle, &end.throttle) {
+        (Reading::Value(was), Reading::Value(now)) => {
+            for (name, count) in now {
+                let before = was.iter().find(|(n, _)| n == name).map(|(_, c)| *c);
+                if before != Some(*count) {
+                    let before = before.map_or_else(|| "unread".to_string(), |c| c.to_string());
+                    out.push(format!("the throttle counter {name} moved, {before} to {count}"));
+                }
+            }
+        }
+        (Reading::Unavailable(_), Reading::Unavailable(_)) => {}
+        _ => out.push("the throttle counters read at one end alone".to_string()),
+    }
+    match (&begin.governors, &end.governors) {
+        (Reading::Value(was), Reading::Value(now)) if was != now => {
+            out.push(format!("a governor changed: {} cpus read, {} before", now.len(), was.len()));
+        }
+        (Reading::Value(_), Reading::Value(_)) => {}
+        (Reading::Unavailable(_), Reading::Unavailable(_)) => {}
+        _ => out.push("the governors read at one end alone".to_string()),
+    }
+    out
+}
+
+/// The probes' line when nothing moved.
+fn env_line(env: &EnvAt) -> String {
+    let count = |read: Result<usize, &String>| {
+        read.map_or_else(|why| format!("unread ({why})"), |n| n.to_string())
+    };
+    let throttle = count(match &env.throttle {
+        Reading::Value(v) => Ok(v.len()),
+        Reading::Unavailable(why) => Err(why),
+    });
+    let governors = count(match &env.governors {
+        Reading::Value(v) => Ok(v.len()),
+        Reading::Unavailable(why) => Err(why),
+    });
+    format!("at its end, {throttle} throttle counters unmoved and {governors} governors unchanged")
+}
+
+/// Session 0's load-response curve: offered rates 10⁴ × 2ᵏ, each a control
+/// leg's window, printed with the box, deciding nothing. A point invalid as
+/// a control's window ends the sweep, alone.
 fn sweep(
-    port: u16,
+    node: Node,
     scraper: &mut LoopScraper,
-    m: &mut crate::gaterun::Measurements,
-) -> Result<u64, String> {
-    let mut best = None;
+    lines: &mut Lines,
+    tier: Tier,
+) -> Result<(), String> {
     for k in 0..SWEEP_POINTS {
         let rate = SWEEP_FROM << k;
         let before = scraper.fresh()?;
-        let spec = foreground_spec(port, rate, SWEEP_WINDOW);
+        let host_before = host_at(node.pid)?;
+        let spec = foreground_spec(node.port, rate, SWEEP_WINDOW);
         let deadline = load_deadline(&spec);
         let report = spawn_awaited("a sweep point", move || run_checked(&spec)).by(deadline)?;
         let after = scraper.fresh()?;
+        let host = host_window(&host_before, &host_at(node.pid)?);
         let cells = before
             .iter()
             .zip(&after)
             .map(|(b, a)| window_reading(b, a, TRIPWIRE_US))
             .collect::<Result<Vec<_>, _>>()?;
         let p999 = cells.iter().map(|w| w.p999_us).max().unwrap_or(0);
-        let line = format!(
+        lines.note(format!(
             "scan-storm-sweep: offered {rate} ops/s, achieved {:.0}, skipped {}, client p99.9 {} \
-             us, cells' loop p99.9 max {p999} us",
-            report.ops_per_sec, report.skipped_pipeline_full, report.p999_us
-        );
-        println!("{line}");
-        m.note(line);
-        let reasons = invalid(false, &report, cells.iter());
+             us, cells' loop p99.9 max {p999} us; {}",
+            report.ops_per_sec,
+            report.skipped_pipeline_full,
+            report.p999_us,
+            host.line()
+        ));
+        let reasons = invalid(false, &report, cells.iter(), &host, tier);
         if !reasons.is_empty() {
-            m.note(format!(
+            lines.note(format!(
                 "scan-storm-sweep: offered {rate} ops/s ends the sweep: {}",
                 reasons.join("; ")
             ));
             break;
         }
-        best = Some(rate);
     }
-    best.ok_or_else(|| "no offered rate holds every cell under 500 us: the run is invalid".into())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1274,8 +1610,23 @@ mod tests {
         LoadReport { offered: 1_000, sent: 1_000, ..LoadReport::default() }
     }
 
+    /// A box over a 30 s window, the node at `node` cores, this generator at
+    /// half a core, `foreign` cores of other processes.
+    fn host(node: f64, foreign: f64) -> HostWindow {
+        HostWindow {
+            seconds: 30.0,
+            busy: node + 0.5 + foreign,
+            softirq: 0.0,
+            node,
+            own: 0.5,
+            cpus: 24,
+            load_begin: "1.00 1.00 1.00".into(),
+            load_end: "1.00 1.00 1.00".into(),
+        }
+    }
+
     fn read(cells: Vec<CellRead>, pages: u64, scanned: u64) -> LegRead {
-        LegRead { cells, drains: 8, pages, scanned, foreground: kept() }
+        LegRead { cells, drains: 8, pages, scanned, foreground: kept(), host: host(2.0, 0.25) }
     }
 
     /// A live leg: its scanned cell's 100,000 iterations at 300 µs but `over`
@@ -1316,6 +1667,40 @@ mod tests {
         assert!(lines.last().is_some_and(|l| l.contains(within)), "{lines:?}");
         let (lines, code) = canary_verdict(Leg::Live, &live(101), &live(101));
         assert_eq!(code, 2, "{lines:?}");
+    }
+
+    /// The engagement is a session's (§8 T3): a gated leg whose scanned
+    /// cell's legs are one under its rank count is `VACUOUS`, at the rank
+    /// count it is judged; `RUN`'s 4 × 10⁴ `live` legs read so. A canary's
+    /// base under its rank count still gives a verdict.
+    #[test]
+    fn a_gated_leg_under_its_rank_count_is_vacuous_in_a_session() {
+        let judged = |legs: u64, samples: u64| {
+            let mut leg = live(0);
+            leg.cells[0] = cell(&[(300, samples)], legs, 0);
+            let mut m = Measurements::new();
+            judge_leg((0, Tier::Dev), Leg::Live, &leg, &mut Lines(&mut m), &mut 0);
+            m.failures().to_vec()
+        };
+        // 6,000 legs, the scan's 5,000 over the cells met: the rank count of
+        // 6,000,000 iterations is 6,001, of 5,999,000 it is 6,000.
+        let under = judged(6_000, 6_000_000);
+        assert_eq!(under.len(), 1, "{under:?}");
+        assert!(
+            under[0].ends_with(
+                "VACUOUS: cell 0 scan_legs 6000 under the rank count 6001: p99.9 ranks no leg"
+            ),
+            "{under:?}"
+        );
+        assert!(judged(6_000, 5_999_000).is_empty());
+        assert_eq!(judged(7_464, 7_991_000).len(), 1, "4 × 10⁴'s live legs under 7,992");
+        assert!(
+            unengaged(Leg::Meter, &live(0)).is_none()
+                && unengaged(Leg::Expired, &live(0)).is_none()
+        );
+        let mut base = live(0);
+        base.cells[0] = cell(&[(300, 6_000_000)], 6_000, 0);
+        assert_eq!(canary_verdict(Leg::Live, &base, &live(101)).1, 1, "a canary's base");
     }
 
     /// `meter`'s plant: pushes 0 where the base's push once a leg, and more
@@ -1361,10 +1746,21 @@ mod tests {
         (expired.cells[0].legs, expired.cells[1].legs) = (0, 9);
         expired.cells[0].expired_lazy = 1 << 20;
         assert_eq!(vacuous(Leg::Expired, &expired), vec!["scan_legs 0 on cell 0".to_string()]);
+        (expired.cells[0].legs, expired.cells[0].expired_lazy) = (9, 0);
+        assert_eq!(vacuous(Leg::Expired, &expired), vec!["expired_lazy 0 on cell 0".to_string()]);
+        expired.cells[0].expired_lazy = 1;
+        assert!(vacuous(Leg::Expired, &expired).is_empty(), "printed, never a floor");
+        let mut edge = live(0);
+        (edge.pages, edge.scanned) = (1_000, 2_000);
+        assert!(vacuous(Leg::Price, &edge).is_empty(), "two records a page");
+        edge.scanned = 2_001;
+        assert!(!vacuous(Leg::Price, &edge).is_empty(), "past two a page");
+        (edge.pages, edge.scanned) = (10, 9_999);
+        assert!(!vacuous(Leg::Live, &edge).is_empty(), "under 1,000 a page");
         let mut quiet = live(0);
         quiet.cells[3] = cell(&[(300, 99_000), (2_010, 1_000)], 0, 0);
         assert_eq!(over_bar(&quiet), (vec![], vec![3]));
-        assert_eq!((METER_B - QUOTA * SCALE) / METER_KEYS, 63, "the meter leg's hops");
+        assert_eq!(meter_hops(), 63, "the meter leg's hops");
     }
 
     /// The invalid conditions, one home for the sweep and every leg: the
@@ -1378,23 +1774,28 @@ mod tests {
         let behind = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
         let skipped = LoadReport { skipped_pipeline_full: 1, ..kept() };
         let quiet = [window(&[(300, 1_000)])];
-        assert!(invalid(true, &kept(), quiet.iter()).is_empty());
+        let alone = host(2.0, 0.25);
+        let judge = |scan, report: &LoadReport, cells: &[WindowReading]| {
+            invalid(scan, report, cells.iter(), &alone, Tier::Reference)
+        };
+        assert!(judge(true, &kept(), &quiet).is_empty());
         for report in [LoadReport::default(), behind.clone()] {
-            assert_eq!(invalid(true, &report, quiet.iter()).len(), 1, "{report:?}");
-            assert_eq!(invalid(false, &report, quiet.iter()).len(), 1, "{report:?}");
+            assert_eq!(judge(true, &report, &quiet).len(), 1, "{report:?}");
+            assert_eq!(judge(false, &report, &quiet).len(), 1, "{report:?}");
         }
-        assert!(invalid(true, &skipped, quiet.iter()).is_empty(), "a scan window's skip");
-        assert_eq!(invalid(false, &skipped, quiet.iter()).len(), 1, "a control's skip");
+        assert!(judge(true, &skipped, &quiet).is_empty(), "a scan window's skip");
+        assert_eq!(judge(false, &skipped, &quiet).len(), 1, "a control's skip");
         let mut skipping = live(0);
         skipping.foreground = skipped;
+        let line = leg_line("base", Leg::Live, &skipping);
         assert!(
-            leg_line("base", Leg::Live, &skipping)
-                .ends_with("skipped 1; cold legs 750 of the rank count 101")
+            line.contains("skipped 1; cold legs 750 of the rank count 101; box load"),
+            "{line}"
         );
         let tripped = [window(&[(300, 1_000)]), window(&[(500, 1_000)])];
-        let reasons = invalid(false, &kept(), tripped.iter());
+        let reasons = judge(false, &kept(), &tripped);
         assert!(reasons.len() == 1 && reasons[0].starts_with("cell 1 p99.9 503 us"), "{reasons:?}");
-        assert!(invalid(true, &kept(), tripped.iter()).is_empty(), "a scan leg's cell may pass it");
+        assert!(judge(true, &kept(), &tripped).is_empty(), "a scan leg's cell may pass it");
         let mut invalid_live = live(0);
         invalid_live.foreground = behind.clone();
         assert_eq!(canary_verdict(Leg::Live, &invalid_live, &live(101)).1, 2, "an invalid base");
@@ -1413,8 +1814,8 @@ mod tests {
     fn a_red_beside_an_invalid_stands() {
         let behind = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
         let judged = |read: &LegRead| {
-            let mut m = crate::gaterun::Measurements::new();
-            judge_leg(0, Leg::Live, read, &mut m, &mut 0);
+            let mut m = Measurements::new();
+            judge_leg((0, Tier::Dev), Leg::Live, read, &mut Lines(&mut m), &mut 0);
             m.failures().to_vec()
         };
         let mut red = live(101);
@@ -1448,14 +1849,99 @@ mod tests {
         assert!(numbers.iter().all(|n| !members.contains(n)), "a member in {record:.80}");
     }
 
-    /// The A/A pair reads p99.9's bucket: one bucket apart passes, two fail.
+    /// The A/A pair at the bar's bucket (§8 T2): 32 µs apart passes, 33
+    /// fails, at the controls' few µs and in the bar's octave alike.
     #[test]
-    fn the_aa_pair_fails_at_two_buckets_apart() {
-        let at = |us| window(&[(us, 1_000)]);
-        // 300 µs is in [296, 304), 305 in [304, 312), 313 in [312, 320).
-        assert!(!aa_apart(&at(300), &at(300)));
-        assert!(!aa_apart(&at(300), &at(305)), "one bucket apart passes");
-        assert!(aa_apart(&at(300), &at(313)), "two buckets apart fails");
-        assert!(aa_apart(&at(313), &at(300)));
+    fn the_aa_pair_fails_past_32_us() {
+        let at =
+            |p999_us| WindowReading { samples: 1_000, p999_us, p999_bucket: 0, over: 0, top_us: 0 };
+        assert!(!aa_apart(&at(8), &at(40)), "32 µs apart is within");
+        assert!(aa_apart(&at(8), &at(41)), "33 µs apart");
+        assert!(aa_apart(&at(41), &at(8)));
+        assert!(aa_apart(&at(1_000), &at(1_033)));
+        assert!(!aa_apart(&at(14), &at(7)), "the dev smokes' 14 and 7 µs");
+    }
+
+    /// The box (§8 T5): `/proc/stat`'s busy ticks less the node's and this
+    /// generator's; past 2 cores on the reference tier the window is invalid
+    /// (2.01 is, 2.00 is not), a dev tier prints it; a node read at 0, or a
+    /// box busy under the node and the generator, is `VACUOUS`.
+    #[test]
+    fn the_box_past_two_foreign_cores_is_invalid_on_the_reference_tier() {
+        let stat =
+            "cpu  100 5 50 9000 20 3 7 1 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 1 2 3 4 5 6 7 8 0 0\n";
+        assert_eq!(proc_stat_ticks(stat), Some((166, 7, 2)));
+        let quiet = [window(&[(300, 1_000)])];
+        let judged = |host: &HostWindow, tier| invalid(false, &kept(), quiet.iter(), host, tier);
+        let not_alone = judged(&host(2.0, 2.01), Tier::Reference);
+        assert!(
+            not_alone.len() == 1 && not_alone[0].starts_with("the box was not alone"),
+            "{not_alone:?}"
+        );
+        assert!(judged(&host(2.0, 2.0), Tier::Reference).is_empty());
+        assert!(judged(&host(2.0, 9.0), Tier::Dev).is_empty(), "a dev tier prints it");
+        assert!(host(2.0, 0.0).vacuous().is_empty());
+        assert_eq!(host(0.0, 0.25).vacuous(), vec!["the node's CPU over the window 0".to_string()]);
+        let mut short = host(2.0, 0.0);
+        short.busy = 2.0;
+        assert_eq!(short.vacuous().len(), 1, "busy under the node and the generator");
+        let mut leg = live(0);
+        leg.host = host(0.0, 0.0);
+        assert!(vacuous(Leg::Control, &leg).iter().any(|w| w.contains("the node's CPU")));
+    }
+
+    /// A child process spinning 3 cores beside the node reads foreign: past
+    /// 2 cores, invalid on the reference tier. Other load on the box only
+    /// adds to what it reads, so the test can fail only on the estimator.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_spinning_three_cores_is_foreign() {
+        struct Spinners(Vec<std::process::Child>);
+        impl Drop for Spinners {
+            fn drop(&mut self) {
+                for child in &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let spin = || {
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do :; done"])
+                .spawn()
+                .expect("sh")
+        };
+        let spinners = Spinners((0..4).map(|_| spin()).collect());
+        let node = spinners.0[0].id();
+        let before = host_at(node).expect("the box");
+        std::thread::sleep(Duration::from_secs(1));
+        let seen = host_window(&before, &host_at(node).expect("the box"));
+        drop(spinners);
+        assert!(seen.vacuous().is_empty(), "{seen:?}");
+        assert!(seen.foreign() > FOREIGN_CORES_MAX, "{seen:?}");
+        let quiet = [window(&[(300, 1_000)])];
+        let reasons = invalid(false, &kept(), quiet.iter(), &seen, Tier::Reference);
+        assert!(reasons.iter().any(|r| r.starts_with("the box was not alone")), "{reasons:?}");
+    }
+
+    /// env-check's drift probes at a session's two ends (§8 T2): a throttle
+    /// counter moved, a governor changed or a probe read at one end alone is
+    /// invalid; unchanged reads none.
+    #[test]
+    fn a_moved_throttle_counter_or_governor_is_invalid() {
+        let at = |count: u64, governor: &str| EnvAt {
+            throttle: Reading::Value(vec![("cpu0/core_throttle_count".into(), count)]),
+            governors: Reading::Value(vec![("cpu0".into(), governor.into())]),
+        };
+        assert!(env_moved(&at(3, "performance"), &at(3, "performance")).is_empty());
+        let moved = env_moved(&at(3, "performance"), &at(4, "performance"));
+        assert_eq!(moved, vec!["the throttle counter cpu0/core_throttle_count moved, 3 to 4"]);
+        assert_eq!(env_moved(&at(3, "performance"), &at(3, "powersave")).len(), 1);
+        let unread = EnvAt {
+            throttle: Reading::Unavailable("none".into()),
+            governors: Reading::Unavailable("none".into()),
+        };
+        assert_eq!(env_moved(&at(3, "performance"), &unread).len(), 2);
+        assert!(env_moved(&unread, &unread).is_empty());
     }
 }
