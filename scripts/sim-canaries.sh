@@ -2554,11 +2554,11 @@ ordered_rows=(
   # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
   # fixed secret's derivation, and the chosen statements share one chain.
   "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
-  # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   # Each base-form `INF.QL` call that reaches its handler's exit is counted in the arm that
   # answers it, a page or its line's class. Planted, a page broken after its stream opened
   # answers its line and counts nothing.
   "inf_canary_ql_count_skips_abandoned crate-test inf-server lib query_counters_partition_every_answer query_rejections_internal by its own count"
+  # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
   # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
