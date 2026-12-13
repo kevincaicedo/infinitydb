@@ -152,7 +152,10 @@ fn wait_ready(port: u16) -> Result<(), String> {
 
 /// Spawns infinityd and waits for its port to accept (the orchestration
 /// readiness most rows use; the empty-node rows time the first `+PONG`
-/// instead, through [`launch_infinityd`] and [`serving::wait_pong`]).
+/// instead, through [`launch_infinityd`] and [`serving::wait_pong`]). An
+/// accept is not serving: a row whose first command writes starts through
+/// [`spawn_serving`], or its first command rides each `-LOADING` it meets,
+/// or it waits for `loading:0`; a review rule until a lint holds it.
 pub(crate) fn spawn_infinityd(
     bin: &str,
     cells: u16,
