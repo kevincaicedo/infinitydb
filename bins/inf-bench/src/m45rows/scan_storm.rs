@@ -274,12 +274,15 @@ struct LegRead {
     host: HostWindow,
 }
 
-/// The box at an instant (DRR M4.5-S14 §8 T5): `/proc/stat`'s busy ticks
-/// (user, nice, system, irq, softirq, steal) and its softirq apart, its
-/// CPUs, the node's and this generator's CPU ticks (`/proc/<pid>/stat`),
-/// the load average, the clock.
+/// The box at an instant (DRR M4.5-S14 §8 T5): `/proc/stat`'s idle ticks
+/// (idle and iowait) and its softirq, its CPUs, the node's and this
+/// generator's CPU ticks (`/proc/<pid>/stat`), the load average, the clock.
+/// The box's busy is its CPUs over the window less that idle: a tickless
+/// kernel counts idle and iowait exactly, while its busy fields are tick
+/// samples that miss a bursty loop's short runs (a dev box read them up to
+/// 0.9 cores under the node's own exact CPU).
 struct HostAt {
-    busy: u64,
+    idle: u64,
     softirq: u64,
     cpus: u64,
     node: u64,
@@ -288,26 +291,27 @@ struct HostAt {
     at: Instant,
 }
 
-/// `/proc/stat`'s `cpu` line, busy and softirq ticks, and its CPU count.
+/// `/proc/stat`'s `cpu` line, idle and iowait ticks and softirq ticks, and
+/// its CPU count.
 fn proc_stat_ticks(text: &str) -> Option<(u64, u64, u64)> {
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
     let ticks: Vec<u64> = line.split_whitespace().skip(1).map_while(|v| v.parse().ok()).collect();
-    let busy = [0, 1, 2, 5, 6, 7].iter().map(|&i| ticks.get(i).copied()).sum::<Option<u64>>()?;
+    let idle = ticks.get(3)? + ticks.get(4)?;
     let is_cpu = |l: &&str| l.strip_prefix("cpu").is_some_and(|n| n.starts_with(char::is_numeric));
     let cpus = text.lines().filter(is_cpu).count() as u64;
-    Some((busy, *ticks.get(6)?, cpus))
+    Some((idle, *ticks.get(6)?, cpus))
 }
 
 fn host_at(node_pid: u32) -> Result<HostAt, String> {
     let stat = std::fs::read_to_string("/proc/stat").map_err(|e| format!("/proc/stat: {e}"))?;
-    let (busy, softirq, cpus) = proc_stat_ticks(&stat).ok_or("/proc/stat's cpu line")?;
+    let (idle, softirq, cpus) = proc_stat_ticks(&stat).ok_or("/proc/stat's cpu line")?;
     let ticks = |pid: u32, whose: &str| {
         read_proc(pid, None).map(|p| p.cpu_ticks()).map_err(|e| format!("{whose} /proc stat: {e}"))
     };
     let (node, own) = (ticks(node_pid, "the node's")?, ticks(std::process::id(), "my")?);
     let load = std::fs::read_to_string("/proc/loadavg").map_err(|e| format!("loadavg: {e}"))?;
     let load = load.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
-    Ok(HostAt { busy, softirq, cpus, node, own, load, at: Instant::now() })
+    Ok(HostAt { idle, softirq, cpus, node, own, load, at: Instant::now() })
 }
 
 /// The box over a window, in cores: busy, its softirq, the node's and this
@@ -373,7 +377,7 @@ fn host_window(before: &HostAt, after: &HostAt) -> HostWindow {
     let cores = |b: u64, a: u64| a.saturating_sub(b) as f64 / CLOCK_TICKS_PER_S as f64 / seconds;
     HostWindow {
         seconds,
-        busy: cores(before.busy, after.busy),
+        busy: after.cpus as f64 - cores(before.idle, after.idle),
         softirq: cores(before.softirq, after.softirq),
         node: cores(before.node, after.node),
         own: cores(before.own, after.own),
@@ -1869,7 +1873,7 @@ mod tests {
         assert!(!aa_apart(&at(14), &at(7)), "the dev smokes' 14 and 7 µs");
     }
 
-    /// The box (§8 T5): `/proc/stat`'s busy ticks less the node's and this
+    /// The box (§8 T5): its CPUs less `/proc/stat`'s idle, less the node's and this
     /// generator's; past 2 cores on the reference tier the window is invalid
     /// (2.01 is, 2.00 is not), a dev tier prints it; a node read at 0, or a
     /// box busy under the node and the generator, is `VACUOUS`.
@@ -1877,7 +1881,7 @@ mod tests {
     fn the_box_past_two_foreign_cores_is_invalid_on_the_reference_tier() {
         let stat =
             "cpu  100 5 50 9000 20 3 7 1 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 1 2 3 4 5 6 7 8 0 0\n";
-        assert_eq!(proc_stat_ticks(stat), Some((166, 7, 2)));
+        assert_eq!(proc_stat_ticks(stat), Some((9_020, 7, 2)));
         let quiet = [window(&[(300, 1_000)])];
         let judged = |host: &HostWindow, tier| invalid(false, &kept(), quiet.iter(), host, tier);
         let not_alone = judged(&host(2.0, 2.01), Tier::Reference);
