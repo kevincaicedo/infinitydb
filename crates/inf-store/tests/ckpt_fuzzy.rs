@@ -46,6 +46,7 @@ fn durable_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }],
         index: Default::default(),
         dropped: Vec::new(),

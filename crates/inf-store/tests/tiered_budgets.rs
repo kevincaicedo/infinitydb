@@ -52,6 +52,7 @@ fn tiered_spec(id: u32, name: &[u8], tier: TierSpec) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: Some(tier),
+        path_entries_max: None,
     }
 }
 
@@ -196,6 +197,7 @@ fn spec_materialization_and_hot_reload_apply_together() {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )

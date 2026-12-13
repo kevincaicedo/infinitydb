@@ -1296,7 +1296,7 @@ pub(super) enum NsApplyOutcome {
 }
 
 /// Applies the internal `INF.NSFAN` DDL fan on a peer cell:
-/// `CREATE name mode fsync policy maxmemory id tier` / `DROP name epoch id
+/// `CREATE name mode fsync policy maxmemory id tier pem` / `DROP name epoch id
 /// mode` / `SET name …`, fields as the origin serialized them (`-` =
 /// none). Returns false for non-NSFAN.
 pub(super) fn handle_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -1312,7 +1312,7 @@ pub(super) fn handle_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     }
     // Test builds only: a test holds a `CREATE` leg here, so a write the
     // origin acknowledges lands while the fan is in flight.
-    if argv.len() == 9
+    if argv.len() == CREATE_LEG_ARGS
         && argv[1].eq_ignore_ascii_case(b"CREATE")
         && inf_foundation::fault::fire(crate::fault::NS_CREATE_LEG_HELD)
     {
@@ -1322,7 +1322,7 @@ pub(super) fn handle_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     // leg — the deterministic stand-in for any refusal of the apply on
     // this cell after the catalog swap: the OS refusing the tier ring
     // reservation, or an admission bound lowered here during the wait.
-    if argv.len() == 9
+    if argv.len() == CREATE_LEG_ARGS
         && argv[1].eq_ignore_ascii_case(b"CREATE")
         && inf_foundation::fault::fire(crate::fault::NS_CREATE_FAN_REFUSED)
     {
@@ -1403,7 +1403,7 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         };
         return Ok(shared.store.borrow_mut().ns_set_memory(argv[2], policy, maxmemory)?);
     }
-    if argv.len() != 9 || !argv[1].eq_ignore_ascii_case(b"CREATE") {
+    if argv.len() != CREATE_LEG_ARGS || !argv[1].eq_ignore_ascii_case(b"CREATE") {
         return Err(malformed.into());
     }
     fn parse_str(b: &[u8]) -> Result<&str, inf_store::NsError> {
@@ -1428,6 +1428,7 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     };
     let id: u32 = parse_str(argv[7])?.parse().map_err(|_| malformed.clone())?;
     let tier = tier_from_fan(argv[8])?;
+    let path_entries_max = path_limit_from_fan(argv[9])?;
     let spec = inf_store::NsSpec {
         id: NsId(id),
         name: argv[2].to_vec(),
@@ -1436,8 +1437,40 @@ fn apply_nsfan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         policy,
         maxmemory,
         tier,
+        path_entries_max,
     };
     apply_create(shared, spec)
+}
+
+/// The words of an `INF.NSFAN CREATE` leg: `INF.NSFAN CREATE name mode
+/// fsync policy maxmemory id tier pem` (ADR-0244 D3). Every cell of a node
+/// runs one binary, so no leg of another arity meets a peer.
+pub(super) const CREATE_LEG_ARGS: usize = 10;
+
+/// A `CREATE` leg's `pem` where the namespace sets no path entry limit
+/// (ADR-0244 D3): the one spelling its writer and its reader share.
+const NO_PATH_LIMIT: &str = "-";
+
+/// A `CREATE` leg's `pem`: [`NO_PATH_LIMIT`] for none, else the namespace's
+/// path entry limit in decimal, read through the one range check (ADR-0244
+/// D3).
+pub(super) fn path_limit_to_fan(limit: Option<inf_store::PathEntriesMax>) -> Vec<u8> {
+    let word = limit.map_or_else(|| NO_PATH_LIMIT.to_string(), |limit| limit.get().to_string());
+    word.into_bytes()
+}
+
+/// Decodes [`path_limit_to_fan`]'s word; a value outside the range is a
+/// malformed leg, which the origin answers by rolling the `CREATE` back.
+fn path_limit_from_fan(
+    word: &[u8],
+) -> Result<Option<inf_store::PathEntriesMax>, inf_store::NsError> {
+    let malformed = inf_store::NsError::InvalidName; // internal vocabulary, as above
+    let text = core::str::from_utf8(word).map_err(|_| malformed.clone())?;
+    if text == NO_PATH_LIMIT {
+        return Ok(None);
+    }
+    let value = text.parse::<u64>().map_err(|_| malformed.clone())?;
+    inf_store::PathEntriesMax::new(value).map(Some).ok_or(malformed)
 }
 
 /// A peer's `INF.NSFAN DROP name epoch id mode` leg (ADR-0189 D4, D5):
@@ -2311,3 +2344,46 @@ mod write_class_tests;
 #[cfg(all(test, feature = "doc"))]
 #[path = "zero_index_tests.rs"]
 mod zero_index_tests;
+
+#[cfg(test)]
+mod path_limit_tests {
+    use inf_store::{NS_PATH_ENTRIES_MAX, NsError, PathEntriesMax};
+
+    use super::{path_limit_from_fan, path_limit_to_fan};
+
+    /// A `CREATE` leg's `pem` carries every limit a namespace can hold, its
+    /// ends included, and the unset limit as its one spelling.
+    #[test]
+    fn a_create_legs_path_limit_round_trips() {
+        let ceiling = u64::from(NS_PATH_ENTRIES_MAX);
+        for value in [1, 2, ceiling - 1, ceiling] {
+            let limit = PathEntriesMax::new(value).expect("in range");
+            let word = path_limit_to_fan(Some(limit));
+            assert_eq!(word, value.to_string().into_bytes(), "decimal");
+            assert_eq!(path_limit_from_fan(&word), Ok(Some(limit)), "{value}");
+        }
+        assert_eq!(path_limit_to_fan(None), b"-", "the unset spelling");
+        assert_eq!(path_limit_from_fan(b"-"), Ok(None), "the unset spelling");
+    }
+
+    /// A `pem` outside 1 to the ceiling, or no decimal, is a malformed leg,
+    /// which the origin rolls back: never a limit, never the unset one.
+    #[test]
+    fn a_create_legs_path_limit_out_of_range_or_malformed_is_refused() {
+        let above = (u64::from(NS_PATH_ENTRIES_MAX) + 1).to_string();
+        let words: [&[u8]; 9] = [
+            b"0",
+            above.as_bytes(),
+            b"18446744073709551616",
+            b"-1",
+            b"x",
+            b"",
+            b"--",
+            b"1.5",
+            &[0xff, 0xfe],
+        ];
+        for word in words {
+            assert_eq!(path_limit_from_fan(word), Err(NsError::InvalidName), "{word:?}");
+        }
+    }
+}

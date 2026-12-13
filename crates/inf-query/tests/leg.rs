@@ -18,8 +18,8 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_query::access::RangeEdge;
 use inf_query::leg::{
-    CountLeg, CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, Unfit, Unheld,
-    run_count_leg, run_leg,
+    CountLeg, CountLegEnd, CountRequest, LegError, LegMeter, LegRequest, LegResume, LegSink, Unfit,
+    Unheld, run_count_leg, run_leg,
 };
 use inf_query::merge::{OrderKey, seek_for};
 use inf_query::page::{PageEnd, Seek};
@@ -68,8 +68,8 @@ fn fixture(docs: &[(&[u8], i64, Option<Nanos>)]) -> Keyspace {
     let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
     let spec = IndexSpec { id: ID, generation: 1, ns: NS, name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NS, ID);
     // Aliases of one value share one entry: it is put once.
     let mut put = Vec::new();
@@ -211,8 +211,7 @@ fn leg_at(
     room: usize,
     now: Nanos,
 ) -> Result<LegPage, LegError> {
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(ks, NS);
     let read = ks.with_index(NS, BINDING, now, |view| {
         run_leg(view, request, &mut meter, Collect::with_room(room)).outcome
     });
@@ -251,8 +250,7 @@ fn a_leg_writes_its_matches_once_into_one_frame() {
         [(b"a", 1, None), (b"b", 2, None), (b"c", 3, None)];
     let mut ks = fixture(&docs);
     let (lo, hi) = (RangeEdge::Unbounded, RangeEdge::Unbounded);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&ks, NS);
     let request = request(&lo, &hi);
     let read = ks.with_index(NS, BINDING, T0, |view| {
         run_leg(view, &request, &mut meter, Collect::with_room(ROOM)).outcome
@@ -270,8 +268,7 @@ fn a_match_written_off_its_measured_length_is_the_legs_error() {
     let docs: [(&[u8], i64, Option<Nanos>); 2] = [(b"a", 1, None), (b"b", 2, None)];
     let mut ks = fixture(&docs);
     let all = RangeEdge::Unbounded;
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&ks, NS);
     let request = request(&all, &all);
     let skewed = Collect { skewed: true, ..Collect::with_room(ROOM) };
     let read =
@@ -472,8 +469,7 @@ fn count(ks: &mut Keyspace, resume: Option<(&[u8], &[u8])>, bound: u32, now: Nan
     let all = RangeEdge::Unbounded;
     let bound = core::num::NonZeroU32::new(bound).expect("a leg may examine an entry");
     let request = CountRequest { lo: &all, hi: &all, residual: None, resume, bound };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(ks, NS);
     let read = ks.with_index(NS, BINDING, now, |view| run_count_leg(view, &request, &mut meter));
     read.expect("the binding holds").expect("the store and its copy exist").expect("a count")
 }
@@ -582,8 +578,7 @@ fn scan_leg(
     let items = core::num::NonZeroU32::new(items).expect("items");
     let work = inf_store::ScanWork::new(inf_query::limits::QL_SCAN_QUOTA.get()).expect("a group");
     let request = ScanRequest { residual: None, items, work };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(ks, NS);
     ks.with_scan(NS, T0, |view| {
         let from = at.map(|(instance, home, within)| match within {
             None => ScanPos::boundary(view, instance, home),
@@ -749,8 +744,8 @@ fn residual_fixture(docs: &[Doc], strings: &[Vec<u8>]) -> Keyspace {
     let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
     let spec = IndexSpec { id: ID, generation: 1, ns: NS, name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NS, ID);
     for (key, v, _) in docs {
         let entry_ref = PkRef::from_key_hash(KeyHasher::default().hash(key));
@@ -790,8 +785,7 @@ fn scan_count(
     work: u32,
 ) -> CountOut {
     let work = inf_store::ScanWork::new(work).expect("a group's work");
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(ks, NS);
     ks.with_scan(NS, T0, |view| {
         let from = scan_from(view, at);
         let spent = inf_query::leg::run_scan_count_leg(view, from, vm, work, &mut meter);
@@ -814,8 +808,7 @@ fn scan_docs(
     let items = core::num::NonZeroU32::new(items).expect("items");
     let work = inf_store::ScanWork::new(work).expect("a group's work");
     let request = ScanRequest { residual: vm, items, work };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(ks, NS);
     ks.with_scan(NS, T0, |view| {
         let from = scan_from(view, at);
         let sink = ScanCollect { room: ROOM as u64, ..ScanCollect::default() };
@@ -837,8 +830,7 @@ fn rows(
     let mut page = request(&all, &all);
     page.residual = vm;
     page.resume = resume.as_ref().map(|(key, pk)| LegResume { seek: Seek::Within, key, pk });
-    #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(ks, NS);
     let read = ks.with_index(NS, BINDING, T0, |view| {
         run_leg(view, &page, &mut meter, Collect::with_room(ROOM))
     });

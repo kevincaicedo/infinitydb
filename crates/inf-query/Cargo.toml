@@ -17,6 +17,12 @@ inf-doc = { workspace = true }
 # through the store's index gate, which the doc engine carries.
 inf-store = { workspace = true, features = ["doc"] }
 
+[features]
+# The statement cache's key identity, for the plane's test that holds the
+# cache's key to the node's secret. Off in every shipping build: the server
+# requests it only through its own `test-support`.
+test-support = []
+
 [dev-dependencies]
 proptest = { workspace = true }
 # Differential-oracle reference only (the S08 plan AC); never a

@@ -30,6 +30,7 @@ fn ledger_spec() -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 
@@ -88,8 +89,8 @@ fn no_planning_until_the_last_cell_reports_ready() {
     // Fan: declare on every cell, then start backfill everywhere.
     for ks in &mut cells {
         ks.idx_create(idx_spec(id.0, generation, b"by-price")).expect("fan apply");
-        ks.idx_registry_mut().set_catalog_state(id, IndexState::Backfilling).expect("edge");
-        ks.idx_registry_mut().set_cell_state(id, IndexState::Backfilling).expect("edge");
+        ks.idx_set_catalog_state(id, IndexState::Backfilling).expect("edge");
+        ks.idx_set_cell_state(id, IndexState::Backfilling).expect("edge");
     }
     let board = control.index_board();
     // Cells complete their walks one at a time; before the last report
@@ -104,10 +105,7 @@ fn no_planning_until_the_last_cell_reports_ready() {
                 "planning refused while any cell is behind"
             );
         }
-        cells[usize::from(cell)]
-            .idx_registry_mut()
-            .set_cell_state(id, IndexState::Ready)
-            .expect("edge");
+        cells[usize::from(cell)].idx_set_cell_state(id, IndexState::Ready).expect("edge");
         board.publish_ready(cell, slot, generation);
     }
     assert!(board.fleet_ready(slot, generation), "all cells reported");
@@ -115,7 +113,7 @@ fn no_planning_until_the_last_cell_reports_ready() {
     assert!(!board.fleet_ready(slot, generation + 1));
     // The catalog flip fans; planning opens on every cell.
     for ks in &mut cells {
-        ks.idx_registry_mut().set_catalog_state(id, IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(id, IndexState::Ready).expect("edge");
         ks.idx_registry().validate_binding(NsId(16), id, generation).expect("plans");
     }
 }
@@ -129,15 +127,14 @@ fn drop_during_query_fails_the_binding_typed() {
     let (id, generation) = (IndexId(1), 1u64);
     for ks in &mut cells {
         ks.idx_create(idx_spec(id.0, generation, b"by-price")).expect("fan apply");
-        let reg = ks.idx_registry_mut();
-        reg.set_catalog_state(id, IndexState::Backfilling).expect("edge");
-        reg.set_catalog_state(id, IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(id, IndexState::Backfilling).expect("edge");
+        ks.idx_set_catalog_state(id, IndexState::Ready).expect("edge");
     }
     // A standing cursor binds {ns, id, generation}; the drop mirrors
     // through `dropping` first (§3.1), then cells tear down.
     cells[0].idx_registry().validate_binding(NsId(16), id, generation).expect("bound");
     for ks in &mut cells {
-        ks.idx_registry_mut().set_catalog_state(id, IndexState::Dropping).expect("edge");
+        ks.idx_set_catalog_state(id, IndexState::Dropping).expect("edge");
     }
     assert_eq!(
         cells[0].idx_registry().validate_binding(NsId(16), id, generation),
@@ -209,7 +206,7 @@ fn declarations_survive_restart_through_the_meta_swap() {
     assert_eq!(survivor.generation, ready_generation, "no boot generation bump (D4)");
     assert_eq!(reg.was_ready(ready_id), Some(true), "the S06 sidecar hint");
     // Rebuild completes → the pre-crash-ready index serves again.
-    fresh.idx_registry_mut().set_catalog_state(ready_id, IndexState::Ready).expect("edge");
+    fresh.idx_set_catalog_state(ready_id, IndexState::Ready).expect("edge");
     fresh
         .idx_registry()
         .validate_binding(NsId(16), ready_id, ready_generation)

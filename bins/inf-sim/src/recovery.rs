@@ -520,6 +520,7 @@ impl Booting {
                 policy: None,
                 maxmemory: None,
                 tier: Some(TierSpec::for_budget(4 << 20)),
+                path_entries_max: None,
             },
             &census,
         )

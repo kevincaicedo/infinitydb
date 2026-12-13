@@ -230,6 +230,7 @@ fn drive_cell(
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: vec![spec] };
     let (mut plane, serve_mark, timer_set, executor) = ServerPlane::new(

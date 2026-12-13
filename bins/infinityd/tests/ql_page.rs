@@ -1015,6 +1015,125 @@ fn ql_page_empty() {
     assert!(empty >= bound, "the quota bounds a page's work: {empty} empty pages");
 }
 
+/// Each `INF.QL` leg start's own charge over one document, pinned where the
+/// crate tier reads it.
+#[path = "../../../crates/inf-server/tests/support/path_limit_charges.rs"]
+mod path_limit_charges;
+
+use path_limit_charges::{self as charges, Leg};
+
+/// A statement's line when a leg over its namespace spent its meter.
+const SPENT: &[u8] = b"-ERR path examined too many entries\r\n";
+
+/// Namespace `ns`, created at `limit` where it is set, holding one
+/// [`charges::ql_document`] under a key of each of `cells` cells and
+/// `by_price` serving over them: the keys, in cell order.
+fn limited_ns(server: &Server, ns: &str, limit: Option<u64>, cells: usize) -> Vec<String> {
+    let mut c = Conn::open(server.port).expect("connect");
+    let limit = limit.map(|v| v.to_string());
+    let mut create = vec!["INF.NS", "CREATE", ns];
+    if let Some(v) = &limit {
+        create.extend(["PATH-ENTRIES-MAX", v.as_str()]);
+    }
+    assert_eq!(c.call(&create), b"+OK\r\n");
+    assert_eq!(c.call(&["INF.NS", "USE", ns]), b"+OK\r\n");
+    let keys: Vec<String> = (0..cells).map(|cell| key_on("q", cell, cells)).collect();
+    let document = charges::ql_document(1);
+    for key in &keys {
+        assert_eq!(c.call(&["JSON.SET", key, "$", &document]), b"+OK\r\n");
+    }
+    let index = ["INF.IDX", "CREATE", "by_price", "ON", ns, "PATH", charges::QL_INDEX_PATH];
+    assert_eq!(c.call(&[index.as_slice(), &["TYPE", "f64"]].concat()), b"+OK\r\n");
+    let ready = format!("SELECT COUNT(*) FROM {ns} WHERE price >= 0");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let reply = c.call(&["INF.QL", &ready]);
+        if reply.starts_with(b"*2\r\n") {
+            return keys;
+        }
+        assert!(Instant::now() < deadline, "{ns}'s index never served: {reply:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A page with its cursor read only as present or absent: a token names
+/// its statement over its namespace, so its bytes differ between two
+/// namespaces that answer alike.
+fn without_cursor(reply: &[u8]) -> Vec<u8> {
+    let rest = reply.strip_prefix(b"*2\r\n").expect("a page is a two-element array");
+    let at = rest.iter().position(|&b| b == b'\n').expect("the cursor's line") + 1;
+    let (marker, token_len) = match &rest[..at] {
+        b"$-1\r\n" | b"_\r\n" => (b"null".as_slice(), 0),
+        line => {
+            let digits = std::str::from_utf8(&line[1..line.len() - 2]).expect("utf8");
+            (b"cursor".as_slice(), digits.parse::<usize>().expect("len") + 2)
+        }
+    };
+    [b"*2\r\n".as_slice(), marker, b"\r\n", &rest[at + token_len..]].concat()
+}
+
+/// `statement` drained page by page, each page [`without_cursor`], or the
+/// first error line, last.
+fn drained_pages(c: &mut Conn, statement: &str) -> Vec<Vec<u8>> {
+    let mut pages = Vec::new();
+    let mut token: Option<Vec<u8>> = None;
+    for _ in 0..64 {
+        let mut argv: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        argv.extend(token.as_deref());
+        let reply = c.call_bytes(&argv);
+        if reply.starts_with(b"-") {
+            pages.push(reply);
+            return pages;
+        }
+        token = cursor_of(&reply);
+        pages.push(without_cursor(&reply));
+        if token.is_none() {
+            return pages;
+        }
+    }
+    panic!("{statement}: 64 pages and no null cursor");
+}
+
+/// ADR-0244 D1, OD-3 (a), at the binary of four cells: each `INF.QL` leg
+/// start meters at its namespace's path entry limit on its cell. Every row
+/// of the table drains its statement over a namespace with no key, one at
+/// the leg's own charge V and one at V − 1, on keys of every cell (a
+/// point on each cell's key; any other leg reads each cell's document):
+/// at V its pages are the ones with no key, byte for byte but the
+/// cursor's token, and at V − 1 it ends at the leg's spent line, which no
+/// other leg refusal answers.
+#[test]
+fn ql_page_namespace_limit() {
+    const LIMIT_CELLS: usize = 4;
+    let server = start("ns-limit", LIMIT_CELLS);
+    let keys = limited_ns(&server, "open", None, LIMIT_CELLS);
+    let mut c = Conn::open(server.port).expect("connect");
+    for (at, row) in charges::QL_CHARGES.iter().enumerate() {
+        let v = row.entries;
+        let (at_v, below) = (format!("at{at}"), format!("below{at}"));
+        limited_ns(&server, &at_v, Some(v), LIMIT_CELLS);
+        limited_ns(&server, &below, Some(v - 1), LIMIT_CELLS);
+        let points = match row.leg {
+            Leg::PointPage | Leg::PointCount => keys.clone(),
+            Leg::RangePage | Leg::RangeCount | Leg::ScanPage | Leg::ScanCount => {
+                vec![String::new()]
+            }
+        };
+        for key in &points {
+            let what = format!("{:?} on '{key}'", row.leg);
+            let open = drained_pages(&mut c, &row.leg.statement("open", key));
+            let last = open.last().expect("a page");
+            assert!(last.starts_with(b"*2\r\n"), "VACUOUS: {what} answers its pages: {last:?}");
+            let answered = drained_pages(&mut c, &row.leg.statement(&at_v, key));
+            assert_eq!(answered, open, "{what} at V answers as with no key");
+            let spent = drained_pages(&mut c, &row.leg.statement(&below, key));
+            let last = spent.last().expect("a reply");
+            let shown = String::from_utf8_lossy(last).into_owned();
+            assert_eq!(last, SPENT, "{what} at V - 1 answers the leg's spent line: {shown}");
+        }
+    }
+}
+
 /// Drains `statement` from its first page, each page's pairs read off
 /// `want`: the pairs served, or the error line a page answered instead.
 fn served_or_refused(

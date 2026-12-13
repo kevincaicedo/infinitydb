@@ -651,6 +651,7 @@ pub(crate) fn namespace_specs(namespaces: u16) -> Vec<NsSpec> {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         })
         .collect()
 }

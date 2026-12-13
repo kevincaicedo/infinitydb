@@ -357,8 +357,31 @@ impl Keyspace {
         }
     }
 
-    pub fn idx_registry_mut(&mut self) -> &mut IndexRegistry {
+    /// The registry, lent mutably inside this crate alone: a caller holding
+    /// two keyspaces' `&mut IndexRegistry` could swap them and restart the
+    /// catalog epoch unseen (ADR-0238 D5.3), so a caller outside it moves an
+    /// index through the keyspace's own transitions below.
+    pub(crate) fn idx_registry_mut(&mut self) -> &mut IndexRegistry {
         &mut self.indexes
+    }
+
+    /// One catalog-state transition of `id` on this cell, ADR-0075 D3's
+    /// edges: the MAINTAIN edge's `Ready` flip, and the walks tests make.
+    ///
+    /// # Errors
+    /// `Unknown` / the explicit `InvalidTransition`.
+    pub fn idx_set_catalog_state(&mut self, id: IndexId, to: IndexState) -> Result<(), IndexError> {
+        self.indexes.set_catalog_state(id, to)
+    }
+
+    /// Tests alone: one cell-machine transition of `id`, as this cell's
+    /// backfill makes it.
+    ///
+    /// # Errors
+    /// `Unknown` / the explicit `InvalidTransition`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn idx_set_cell_state(&mut self, id: IndexId, to: IndexState) -> Result<(), IndexError> {
+        self.indexes.set_cell_state(id, to)
     }
 
     /// Whether `ns` carries any live index declaration — the recompute
@@ -392,6 +415,17 @@ impl Keyspace {
         } else {
             self.stores.named().iter().find(|e| e.id == ns).map(crate::store::NamedStore::store)
         }
+    }
+
+    /// The entries a read over `ns`'s documents may pass on this cell: its
+    /// store's path entry limit, a numbered database's as a named
+    /// namespace's, else the ceiling where this cell holds no store of `ns`,
+    /// so the read finds no document here (ADR-0244 D1).
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn doc_max_path_entries(&self, ns: NsId) -> u64 {
+        self.existing_store(ns)
+            .map_or(inf_doc::limits::PATH_WALK_ENTRIES_MAX, CellStore::doc_max_path_entries)
     }
 
     /// Enters the cell's guard for one bracket on `ns` (ADR-0139 A1.1): the
@@ -1215,6 +1249,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 

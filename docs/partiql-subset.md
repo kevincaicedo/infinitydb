@@ -1,4 +1,4 @@
-# The InfinityDB PartiQL subset (v1 — M4.5-S09, ADR-0080)
+# The InfinityDB PartiQL subset (v1 — M4.5-S09, ADR-0238)
 
 This document is the **compat contract** for `INF.QL` statement text
 (L8): the accepted productions, their semantics, and the rejected
@@ -10,7 +10,7 @@ same discipline as a wire-format change. Library strings below are the
 stable substrate; the RESP error prefix is pinned at S10/S11 against the
 compat matrix.
 
-Authority: ADR-0080 (compilation + access-program form), ADR-0079
+Authority: ADR-0238 (compilation + access-program form), ADR-0079
 (predicate semantics), ADR-0074 (typed keys + the numeric truth table),
 ADR-0237 D2 (the planner fence, ADR-0024's Decision 2 restated).
 

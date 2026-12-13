@@ -635,8 +635,8 @@ fn shrink_past<T>(buf: &mut Vec<T>, retain: usize) {
 
 /// The attach block: this store's live indexes and their trees, the
 /// bracket scratch, and the one cached branch the zero-index write
-/// path pays (ADR-0072 D2).
-#[derive(Default)]
+/// path pays (ADR-0072 D2). No `Default`: [`CellIndexes::new`] is its one
+/// constructor, so its limits are always its store's (ADR-0244 D1).
 pub(crate) struct CellIndexes {
     /// The entries, their states and trees (`attach.rs`).
     table: AttachTable,
@@ -661,9 +661,20 @@ pub(crate) struct CellIndexes {
 }
 
 impl CellIndexes {
-    /// Empty attach block (cell-boot state: no indexes attached).
-    pub(crate) fn new() -> CellIndexes {
-        CellIndexes::default()
+    /// Empty attach block (cell-boot state: no indexes attached) of a store
+    /// built from `cfg`, its maintenance measured under the limits `cfg`
+    /// sets (ADR-0244 D1).
+    pub(crate) fn new(cfg: &crate::store::StoreConfig) -> CellIndexes {
+        CellIndexes {
+            table: AttachTable::default(),
+            active: false,
+            replay: None,
+            scratch: MaintScratch::default(),
+            store_counters: IdxCounters::default(),
+            cell: CellTrees::default(),
+            guard_entered: false,
+            limits: MaintLimits::of(cfg),
+        }
     }
 
     /// The zero-index fast path: one predictable branch.

@@ -282,6 +282,7 @@ fn tick_keyspace(docs: impl Fn(u32) -> usize, jobs: u32) -> Keyspace {
                 policy: None,
                 maxmemory: None,
                 tier: None,
+                path_entries_max: None,
             };
             ks.ns_create(spec, &census).expect("a named store");
         }

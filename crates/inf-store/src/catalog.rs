@@ -1,6 +1,7 @@
-//! Namespace-catalog encoding **v2/v3/v4** (M2-S08/ADR-0015 D3 shape;
+//! Namespace-catalog encoding **v2/v3/v4/v5** (M2-S08/ADR-0015 D3 shape;
 //! M4-S19/ADR-0062 D6 adds the tier block; M4.5-S03/ADR-0216 D11 adds the
-//! v3 index section; ADR-0100 D1 adds the v4 drop-tombstone section):
+//! v3 index section; ADR-0100 D1 adds the v4 drop-tombstone section;
+//! ADR-0244 D5 adds the v5 entry's path entry limit):
 //! the bytes that ride `inf-log`'s `META` envelope.
 //! The envelope (write/fsync/rename swap, CRC, version tag) is
 //! `inf-log`'s protocol and treats this payload as opaque; `inf-store`
@@ -9,13 +10,13 @@
 //! ## Wire format v2/v3 (all integers little-endian)
 //!
 //! ```text
-//! catalog := version: u8 (= 2 | 3 | 4)
+//! catalog := version: u8 (= 2 | 3 | 4 | 5)
 //!            next_id: u32          # node id counter; named ids start at 16;
 //!                                  # above every entry's and tombstone's id
 //!            count:   u32          # entry count
 //!            entry*count
-//!            [index_section]       # v3+ (ADR-0216 D11); always present in v4
-//!            [dropped_section]     # v4 only (ADR-0100 D1)
+//!            [index_section]       # v3+ (ADR-0216 D11); always present in v4, v5
+//!            [dropped_section]     # v4+ (ADR-0100 D1); always present in v5
 //! dropped_section := dropped_count: u32      # ≤ DROPPED_IDS_MAX
 //!                    dropped_id: u32 * dropped_count
 //!                    # strictly ascending; each ≥ 16, < next_id, and
@@ -42,6 +43,10 @@
 //!            maxmemory: u64        # u64::MAX = inherit (`None`)
 //!            tier:      u8         # 0 = absent, 1 = tier block follows
 //!            [tier_block]          # only when tier = 1 (46 bytes)
+//!            [path_limit: u8]      # v5 only: 0 = absent (the ceiling),
+//!                                  # 1 = a limit follows (ADR-0244 D5)
+//!            [path_entries_max: u32]  # only when path_limit = 1;
+//!                                  # 1 ..= NS_PATH_ENTRIES_MAX
 //!            name_len:  u16
 //!            name:      name_len bytes
 //! tier_block := mem_budget: u64 · disk_budget: u64 ·
@@ -55,13 +60,15 @@
 //! **v1, v2 and v3 decode forever** (ADR-0062 D6 / ADR-0216 D11 /
 //! ADR-0100 D1): v1 is v2 without the tier byte; v2 is v3 without the
 //! index section; v3 is v4 without the drop-tombstone section — each
-//! decodes with the later sections absent. The writer emits **v4 iff a
-//! drop tombstone is live**, else **v3 iff the index feature has been
-//! used** (any index entry, or a moved index counter — a
-//! created-then-dropped index must not reset its id space), and v2
+//! decodes with the later sections absent; v4 is v5 with every entry's
+//! path entry limit absent. The writer emits **v5 iff an entry sets its
+//! path entry limit** (ADR-0244 D5), else **v4 iff a drop tombstone is
+//! live**, else **v3 iff the index feature has been used** (any index
+//! entry, or a moved index counter — a created-then-dropped index must not
+//! reset its id space), and v2
 //! byte-identically otherwise: never-indexed, tombstone-free nodes stay
 //! downgrade-unaffected, the degenerate-case-is-absence rule at the
-//! format layer (ADR-0073 D2 precedent). Versions above 4 fail-stop.
+//! format layer (ADR-0073 D2 precedent). Versions above 5 fail-stop.
 //!
 //! The tombstone set is **owned by the catalog writer** (the control
 //! thread, ADR-0100 D2): cell exports leave `dropped` empty and the
@@ -79,7 +86,9 @@
 //! default), so decode requires durable ⇒ fsync ≠ 0 and non-durable ⇒
 //! fsync = 0; durable ⇒ policy = 0 (ADR-0015 D5); tier present ⇒ durable
 //! (ADR-0062 D1), and a decoded tier block runs the same range gauntlet
-//! the command parser does. `maxmemory = u64::MAX` is the reserved
+//! the command parser does; a v5 path entry limit is built through the
+//! one range check the command parser runs (`PathEntriesMax::new`).
+//! `maxmemory = u64::MAX` is the reserved
 //! inherit sentinel — a literal budget of `u64::MAX` is not
 //! representable (it would be meaningless).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
@@ -106,12 +115,16 @@ use crate::index_registry::{
     FIRST_INDEX_GENERATION, FIRST_INDEX_ID, INDEX_PROGRAM_MAX, INDEXES_PER_NODE_MAX, IndexId,
     IndexSpec, IndexState,
 };
+use crate::limits::{NS_PATH_ENTRIES_MAX, PathEntriesMax};
 use crate::ns::{FIRST_NAMED_NS_ID, NsMode, NsSpec, TierSpec, is_default_name, valid_ns_name};
 
 pub use index_book::{
     IndexBook, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild, Readiness, ReadinessDelta,
 };
 
+/// v5 = v4 + each entry's path entry limit (ADR-0244 D5); the index and
+/// tombstone sections are always present in v5.
+const CATALOG_VERSION_V5: u8 = 5;
 /// v4 = v3 + the drop-tombstone section (ADR-0100 D1); the index
 /// section is always present in v4.
 const CATALOG_VERSION_V4: u8 = 4;
@@ -331,6 +344,11 @@ pub enum CatalogError {
     /// entry, or a section above [`DROPPED_IDS_MAX`] (carried as
     /// `u32::MAX`).
     InvalidDroppedId(u32),
+    /// A v5 entry's path entry limit is outside 1 to
+    /// [`NS_PATH_ENTRIES_MAX`] (ADR-0244 D5).
+    InvalidPathEntriesMax { id: u32, value: u32 },
+    /// A v5 entry's path-limit presence byte is outside `0..=1`.
+    InvalidPathLimitByte(u8),
 }
 
 impl fmt::Display for CatalogError {
@@ -381,6 +399,11 @@ impl fmt::Display for CatalogError {
                     "invalid drop tombstone {id} (reserved, unordered, live, or above next_id)"
                 )
             }
+            CatalogError::InvalidPathEntriesMax { id, value } => write!(
+                f,
+                "namespace {id}: path-entries-max {value} is outside 1 to {NS_PATH_ENTRIES_MAX}"
+            ),
+            CatalogError::InvalidPathLimitByte(b) => write!(f, "invalid path-limit byte {b}"),
         }
     }
 }
@@ -400,9 +423,10 @@ impl NsCatalog {
         }
     }
 
-    /// Encodes the catalog (see module docs): v4 when a drop tombstone is
-    /// live, v3 when the index feature has been used, v2 byte-identically
-    /// otherwise (ADR-0216 D11.2, ADR-0100 D1). Durable entries always
+    /// Encodes the catalog (see module docs): v5 when an entry sets its
+    /// path entry limit, v4 when a drop tombstone is live, v3 when the index
+    /// feature has been used, v2 byte-identically otherwise (ADR-0244 D5,
+    /// ADR-0216 D11.2, ADR-0100 D1). Durable entries always
     /// encode a resolved fsync class (`None` → `everysec`).
     ///
     /// # Panics
@@ -413,7 +437,7 @@ impl NsCatalog {
         encode_parts(self.next_id, &self.entries, &self.index, &self.dropped)
     }
 
-    /// Decodes a v1, v2, v3, or v4 payload, enforcing every format and
+    /// Decodes a v1, v2, v3, v4 or v5 payload, enforcing every format and
     /// registry rule (see module docs). v1 — the v0.3.0-alpha on-disk
     /// format — is v2 without the tier byte; v2 is v3 without the index
     /// section; v3 is v4 without the tombstone section; each decodes
@@ -425,7 +449,7 @@ impl NsCatalog {
     pub fn decode(buf: &[u8]) -> Result<NsCatalog, CatalogError> {
         let mut r = Cursor { buf, at: 0 };
         let version = r.u8()?;
-        if !(CATALOG_VERSION_V1..=CATALOG_VERSION_V4).contains(&version) {
+        if !(CATALOG_VERSION_V1..=CATALOG_VERSION_V5).contains(&version) {
             return Err(CatalogError::UnknownVersion(version));
         }
         let next_id = r.u32_le()?;
@@ -461,10 +485,31 @@ const NS_SECTION_HEADER_BYTES: usize = 8;
 /// The namespace section's encoded size. Saturating: a capacity hint and a
 /// gauge, never an offset.
 fn section_bytes(entries: &[NsSpec]) -> usize {
+    let v5 = sets_path_limit(entries);
     entries.iter().fold(NS_SECTION_HEADER_BYTES, |sum, e| {
         let tier = if e.tier.is_some() { TIER_BLOCK_BYTES } else { 0 };
-        sum.saturating_add(NS_ENTRY_FIXED_BYTES).saturating_add(tier).saturating_add(e.name.len())
+        let path_limit = match (v5, e.path_entries_max) {
+            (false, _) => 0,
+            (true, None) => PATH_LIMIT_BYTE_BYTES,
+            (true, Some(_)) => PATH_LIMIT_BYTE_BYTES + PATH_LIMIT_VALUE_BYTES,
+        };
+        let fixed = NS_ENTRY_FIXED_BYTES.saturating_add(tier).saturating_add(path_limit);
+        sum.saturating_add(fixed).saturating_add(e.name.len())
     })
+}
+
+/// A v5 entry's path-limit presence byte.
+const PATH_LIMIT_BYTE_BYTES: usize = 1;
+/// A v5 entry's path entry limit, where its presence byte is 1.
+const PATH_LIMIT_VALUE_BYTES: usize = 4;
+
+/// The writer's v5 pivot (ADR-0244 D5): some entry sets its path entry
+/// limit. Absent everywhere, the payload is the one the writer before the
+/// limit emits, byte for byte.
+fn sets_path_limit(entries: &[NsSpec]) -> bool {
+    // The planted canary pivots every catalog, so a catalog with no limit
+    // is written in a format an older binary refuses.
+    cfg!(inf_canary_catalog_v5_always) || entries.iter().any(|e| e.path_entries_max.is_some())
 }
 
 /// The one encoder of a payload, from its parts ([`NsCatalog::encode`]).
@@ -477,7 +522,9 @@ fn encode_parts(
     let dropped_len = dropped.len().saturating_mul(4);
     let capacity = section_bytes(entries).saturating_add(1).saturating_add(dropped_len);
     let mut out = Vec::with_capacity(capacity);
-    let version = if !dropped.is_empty() {
+    let version = if sets_path_limit(entries) {
+        CATALOG_VERSION_V5
+    } else if !dropped.is_empty() {
         CATALOG_VERSION_V4
     } else if index.is_pristine() {
         CATALOG_VERSION
@@ -492,7 +539,7 @@ fn encode_parts(
             validate_entry_id(entry.id.0, next_id, &entries[..at]).is_ok(),
             "the writer emits each id once, below the counter that issued it"
         );
-        encode_entry(entry, &mut out);
+        encode_entry(entry, version, &mut out);
     }
     if version >= CATALOG_VERSION_V3 {
         encode_index_section(index, &mut out);
@@ -510,7 +557,7 @@ fn encode_parts(
     out
 }
 
-fn encode_entry(e: &NsSpec, out: &mut Vec<u8>) {
+fn encode_entry(e: &NsSpec, version: u8, out: &mut Vec<u8>) {
     debug_assert!(valid_ns_name(&e.name), "catalog entries carry validated names");
     out.extend_from_slice(&e.id.0.to_le_bytes());
     out.push(mode_to_byte(e.mode));
@@ -523,6 +570,15 @@ fn encode_entry(e: &NsSpec, out: &mut Vec<u8>) {
             debug_assert!(tier.validate().is_ok(), "registered tier specs are validated");
             out.push(1);
             encode_tier_block(tier, out);
+        }
+    }
+    if version >= CATALOG_VERSION_V5 {
+        match e.path_entries_max {
+            None => out.push(0),
+            Some(limit) => {
+                out.push(1);
+                out.extend_from_slice(&limit.get().to_le_bytes());
+            }
         }
     }
     out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
@@ -607,12 +663,34 @@ fn decode_entry(r: &mut Cursor<'_>, version: u8) -> Result<NsSpec, CatalogError>
         // tiered namespace's budget authority is MEM-BUDGET alone.
         return Err(CatalogError::TierOwnsBudget(id));
     }
+    let path_entries_max =
+        if version >= CATALOG_VERSION_V5 { decode_path_limit(r, id)? } else { None };
     let name_len = r.u16_le()?;
     let name = r.bytes(usize::from(name_len))?.to_vec();
     if !valid_ns_name(&name) || is_default_name(&name) {
         return Err(CatalogError::InvalidName);
     }
-    Ok(NsSpec { id: NsId(id), name, mode, fsync, policy, maxmemory, tier })
+    Ok(NsSpec { id: NsId(id), name, mode, fsync, policy, maxmemory, tier, path_entries_max })
+}
+
+/// A v5 entry's path entry limit (ADR-0244 D5): its presence byte, then
+/// the value built through the one range check the command parser runs.
+fn decode_path_limit(r: &mut Cursor<'_>, id: u32) -> Result<Option<PathEntriesMax>, CatalogError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let value = r.u32_le()?;
+            let limit = PathEntriesMax::new(u64::from(value))
+                .ok_or(CatalogError::InvalidPathEntriesMax { id, value })?;
+            // The planted canary reads the field and keeps none: a node
+            // restarted on its catalog serves the namespace at the ceiling.
+            if cfg!(inf_canary_ns_limit_decode_drops) {
+                return Ok(None);
+            }
+            Ok(Some(limit))
+        }
+        b => Err(CatalogError::InvalidPathLimitByte(b)),
+    }
 }
 
 /// A validated value as its 16-bit on-disk field. The registries admit
@@ -1007,6 +1085,7 @@ mod tests {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         }
     }
 
@@ -1037,7 +1116,7 @@ mod tests {
         out.extend_from_slice(&cat.next_id.to_le_bytes());
         out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
         for e in &cat.entries {
-            encode_entry(e, &mut out);
+            encode_entry(e, CATALOG_VERSION, &mut out);
         }
         out
     }
@@ -1178,14 +1257,14 @@ mod tests {
             dropped: Vec::new(),
         };
         let mut buf = cat.encode();
-        buf[0] = 5;
-        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::UnknownVersion(5)));
+        buf[0] = 6;
+        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::UnknownVersion(6)));
         // v3 with no index section is short, not unknown (M4.5-S03);
-        // v4 with neither section likewise (ADR-0100 D1).
-        buf[0] = 3;
-        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::Truncated));
-        buf[0] = 4;
-        assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::Truncated));
+        // v4 and v5 with neither section likewise (ADR-0100 D1, ADR-0244 D5).
+        for version in [3, 4, 5] {
+            buf[0] = version;
+            assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::Truncated), "v{version}");
+        }
     }
 
     /// M4-S19 (ADR-0062 D6): a tiered entry round-trips its whole tier
@@ -1478,7 +1557,7 @@ mod tests {
             out.extend_from_slice(&cat.next_id.to_le_bytes());
             out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
             for e in &cat.entries {
-                encode_entry(e, &mut out);
+                encode_entry(e, CATALOG_VERSION_V3, &mut out);
             }
             encode_index_section_unchecked(&cat.index, &mut out);
             out
@@ -1840,6 +1919,96 @@ mod tests {
             );
             let _ = FIRST_INDEX_ID; // floor constant referenced by the rule above
         }
+
+        /// The namespaces every pinned payload holds: a memory entry with its
+        /// pressure knobs, a durable one and a tiered one.
+        fn pinned_entries() -> Vec<NsSpec> {
+            let mut cache = entry(16, b"cache", NsMode::Memory);
+            cache.policy = Some(EvictionPolicy::AllKeysLru);
+            cache.maxmemory = Some(1 << 20);
+            let mut ledger = entry(17, b"ledger", NsMode::Durable);
+            ledger.fsync = Some(FsyncClass::Always);
+            let mut cold = entry(18, b"cold", NsMode::Durable);
+            cold.fsync = Some(FsyncClass::Everysec);
+            cold.tier = Some(TierSpec {
+                mem_budget_bytes: 96 << 20,
+                disk_budget_bytes: 5 << 30,
+                mutable_permille: 300,
+                maintain_slice_bytes: 2 << 20,
+                cold_read_qd: 128,
+                compaction_dead_ratio_pct: 60,
+                compaction_slice_bytes: 512 << 10,
+                blob_threshold_bytes: 8 << 20,
+                tier_io_mode: TierIoMode::Buffered,
+                tail_stall_timeout_ms: 2_500,
+            });
+            vec![cache, ledger, cold]
+        }
+
+        /// A v2, a v3 and a v4 catalog, each with the bytes the writer of a
+        /// catalog that sets no path entry limit emits for it, pinned.
+        fn pinned_catalogs() -> [(NsCatalog, &'static str); 3] {
+            let ready = idx(3, 17, b"by-price", IndexState::Ready, IndexKeyType::F64);
+            let used = IndexCatalog { next_id: 4, next_generation: 10, entries: vec![ready] };
+            let catalog = |index: IndexCatalog, dropped: Vec<u32>| NsCatalog {
+                next_id: 21,
+                entries: pinned_entries(),
+                index,
+                dropped,
+            };
+            [
+                (catalog(IndexCatalog::default(), Vec::new()), PINNED_V2),
+                (catalog(used.clone(), Vec::new()), PINNED_V3),
+                (catalog(used, vec![19, 20]), PINNED_V4),
+            ]
+        }
+
+        const PINNED_V2: &str = concat!(
+            "021500000003000000100000000000020000100000000000000500636163686511000000",
+            "010200ffffffffffffffff0006006c656467657212000000010100ffffffffffffffff01",
+            "000000060000000000000040010000002c01000020000000000080003c00000800000000",
+            "000000800000c40900000400636f6c64",
+        );
+        const PINNED_V3: &str = concat!(
+            "031500000003000000100000000000020000100000000000000500636163686511000000",
+            "010200ffffffffffffffff0006006c656467657212000000010100ffffffffffffffff01",
+            "000000060000000000000040010000002c01000020000000000080003c00000800000000",
+            "000000800000c40900000400636f6c64040000000a000000000000000100000003000000",
+            "090000000000000011000000020201000a0001000102057072696365080062792d707269",
+            "6365",
+        );
+        const PINNED_V4: &str = concat!(
+            "041500000003000000100000000000020000100000000000000500636163686511000000",
+            "010200ffffffffffffffff0006006c656467657212000000010100ffffffffffffffff01",
+            "000000060000000000000040010000002c01000020000000000080003c00000800000000",
+            "000000800000c40900000400636f6c64040000000a000000000000000100000003000000",
+            "090000000000000011000000020201000a0001000102057072696365080062792d707269",
+            "6365020000001300000014000000",
+        );
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        fn unhex(text: &str) -> Vec<u8> {
+            let digit = |c: u8| (c as char).to_digit(16).expect("a hex digit") as u8;
+            text.as_bytes().chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+        }
+
+        /// ADR-0244 D5: a catalog that sets no path entry limit is written
+        /// byte for byte as before the limit existed. Each pinned payload
+        /// decodes to its catalog and encodes back to its own bytes.
+        #[test]
+        fn catalogs_without_a_path_limit_keep_their_pinned_bytes() {
+            for (catalog, pinned) in pinned_catalogs() {
+                let written = hex(&catalog.encode());
+                assert_eq!(written, pinned, "the writer's bytes for {:?}", catalog.dropped);
+                let bytes = unhex(pinned);
+                let decoded = NsCatalog::decode(&bytes).expect("a pinned payload decodes");
+                assert_eq!(decoded, catalog);
+                assert_eq!(decoded.encode(), bytes, "re-encoded byte for byte");
+            }
+        }
     }
 
     #[test]
@@ -1932,5 +2101,134 @@ mod tests {
         let at = over.len() - 4;
         over[at..].copy_from_slice(&((DROPPED_IDS_MAX as u32) + 1).to_le_bytes());
         assert_eq!(NsCatalog::decode(&over), Err(CatalogError::InvalidDroppedId(u32::MAX)));
+    }
+
+    // ---- ADR-0244 D5: the v5 entry's path entry limit ----
+
+    const CEILING: u32 = NS_PATH_ENTRIES_MAX;
+
+    fn limited(id: u32, name: &[u8], value: u32) -> NsSpec {
+        let mut spec = entry(id, name, NsMode::Memory);
+        spec.path_entries_max = PathEntriesMax::new(u64::from(value));
+        assert!(spec.path_entries_max.is_some(), "{value} is in range");
+        spec
+    }
+
+    /// A catalog of one entry at `value` and one with no limit, pristine and
+    /// tombstone-free: v5 all the same, both later sections present.
+    fn v5_catalog(value: u32) -> NsCatalog {
+        NsCatalog {
+            next_id: 18,
+            entries: vec![limited(16, b"limited", value), entry(17, b"open", NsMode::Memory)],
+            index: IndexCatalog::default(),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// The bytes of `v5_catalog(CEILING)` with the limited entry's limit field
+    /// read as `presence` then `value`'s four bytes.
+    fn v5_bytes_with(presence: u8, value: u32) -> Vec<u8> {
+        let mut bytes = v5_catalog(CEILING).encode();
+        // version, next_id, count; the entry's id, three bytes, maxmemory and
+        // its tier byte: the presence byte is next.
+        let at = 1 + 4 + 4 + 4 + 3 + 8 + 1;
+        assert_eq!(bytes[at], 1, "the limited entry's presence byte");
+        bytes[at] = presence;
+        bytes[at + 1..at + 5].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    /// A limit at 1 and at the ceiling round-trips as v5, beside an entry
+    /// with none; the index and tombstone sections are written though empty,
+    /// and the section's size counts the byte and the value.
+    #[test]
+    fn a_limited_entry_round_trips_as_v5() {
+        for value in [1, 2, CEILING - 1, CEILING] {
+            let catalog = v5_catalog(value);
+            let bytes = catalog.encode();
+            assert_eq!(bytes[0], CATALOG_VERSION_V5, "a limited entry pivots the writer");
+            assert_eq!(NsCatalog::decode(&bytes), Ok(catalog.clone()), "at {value}");
+            // Two presence bytes, one value, a pristine index section and an
+            // empty tombstone section past the namespace section.
+            let sections = 4 + 8 + 4 + 4;
+            assert_eq!(bytes.len(), 1 + section_bytes(&catalog.entries) + sections);
+        }
+    }
+
+    /// A v5 payload whose every limit is absent decodes, and is written back
+    /// as the writer before the limit writes it: v4 with a live tombstone,
+    /// else v3 or v2.
+    #[test]
+    fn a_v5_payload_with_no_limit_is_written_as_before() {
+        let mut bytes = v5_bytes_with(0, 0);
+        // Drop the absent limit's value bytes: presence 0 carries none.
+        let at = 1 + 4 + 4 + 4 + 3 + 8 + 1;
+        bytes.drain(at + 1..at + 5);
+        let decoded = NsCatalog::decode(&bytes).expect("an absent limit decodes");
+        assert!(decoded.entries.iter().all(|e| e.path_entries_max.is_none()));
+        assert_eq!(decoded.encode()[0], CATALOG_VERSION, "no limit, no index, no tombstone");
+    }
+
+    /// ADR-0244 D5's refusals: a limit of 0, past the ceiling or at
+    /// `u32::MAX`, a presence byte of 2, a cut inside the field, and a
+    /// version past 5, each typed; the ceiling and 1 decode.
+    #[test]
+    fn a_v5_limit_out_of_range_is_refused_typed() {
+        for value in [0, CEILING + 1, 1 << 31, u32::MAX] {
+            assert_eq!(
+                NsCatalog::decode(&v5_bytes_with(1, value)),
+                Err(CatalogError::InvalidPathEntriesMax { id: 16, value }),
+                "a v5 limit of {value} is refused at decode"
+            );
+        }
+        for value in [1, CEILING] {
+            assert!(NsCatalog::decode(&v5_bytes_with(1, value)).is_ok(), "{value} decodes");
+        }
+        for presence in [2, 3, u8::MAX] {
+            assert_eq!(
+                NsCatalog::decode(&v5_bytes_with(presence, CEILING)),
+                Err(CatalogError::InvalidPathLimitByte(presence))
+            );
+        }
+        let whole = v5_catalog(CEILING).encode();
+        let at = 1 + 4 + 4 + 4 + 3 + 8 + 1;
+        for cut in at..at + 5 {
+            assert_eq!(NsCatalog::decode(&whole[..cut]), Err(CatalogError::Truncated), "{cut}");
+        }
+        let mut six = whole.clone();
+        six[0] = 6;
+        assert_eq!(NsCatalog::decode(&six), Err(CatalogError::UnknownVersion(6)));
+        let text = CatalogError::InvalidPathEntriesMax { id: 16, value: 0 }.to_string();
+        assert_eq!(text, "namespace 16: path-entries-max 0 is outside 1 to 4194304");
+    }
+
+    /// v1 to v4 carry no limit: every entry decodes with none.
+    #[test]
+    fn payloads_before_v5_decode_with_no_limit() {
+        let catalog = NsCatalog {
+            next_id: 18,
+            entries: vec![entry(16, b"a", NsMode::Memory), entry(17, b"b", NsMode::Durable)],
+            index: IndexCatalog::default(),
+            dropped: Vec::new(),
+        };
+        let v1 = encode_v1(&catalog);
+        for bytes in [v1, catalog.encode()] {
+            let decoded = NsCatalog::decode(&bytes).expect("decodes");
+            assert!(decoded.entries.iter().all(|e| e.path_entries_max.is_none()));
+        }
+    }
+
+    /// The one constructor's range (ADR-0244 D1): 1 to the ceiling, and
+    /// nothing else that the parse, the leg or the decode may hand it.
+    #[test]
+    fn the_limit_is_one_to_the_ceiling() {
+        let ceiling = u64::from(CEILING);
+        for value in [1, 2, ceiling - 1, ceiling] {
+            assert_eq!(PathEntriesMax::new(value).map(PathEntriesMax::get), Some(value as u32));
+        }
+        for value in [0, ceiling + 1, 1 << 32, u64::MAX] {
+            assert_eq!(PathEntriesMax::new(value), None, "{value} is out of range");
+        }
+        assert_eq!(PathEntriesMax::CEILING.get(), CEILING);
     }
 }

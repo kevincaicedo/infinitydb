@@ -17,6 +17,7 @@ fn durable_entry(id: u32, name: &[u8]) -> inf_store::NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 

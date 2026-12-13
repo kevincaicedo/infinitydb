@@ -42,6 +42,7 @@ fn namespace(id: u32) -> NsSpec {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     }
 }
 
@@ -545,7 +546,7 @@ fn cell_0_goes_quiet_after_a_rank_shift() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     cell.seed_catalog(&rig.meta(), &census).expect("the cell seeds");
     for id in [IndexId(1), IndexId(2)] {
-        cell.idx_registry_mut().set_catalog_state(id, IndexState::Ready).expect("an edge");
+        cell.idx_set_catalog_state(id, IndexState::Ready).expect("an edge");
     }
     drop(rig.control.request_drop(rig.export(), NsId(NAMED[0]), false));
     rig.model.drop_namespace(NAMED[0]);

@@ -73,6 +73,7 @@ fn booting(fs: &MemFs, budget: u64, n: u64) -> (Keyspace, Lent) {
             policy: None,
             maxmemory: None,
             tier: Some(TierSpec::for_budget(budget)),
+            path_entries_max: None,
         },
         &census,
     )

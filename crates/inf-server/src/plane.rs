@@ -171,8 +171,9 @@ pub use scatter::{
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
 use shared::{
-    ApplyGate, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
-    ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply, tier_to_fan,
+    ApplyGate, CREATE_LEG_ARGS, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome,
+    NsApplyRead, Parked, ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply,
+    path_limit_to_fan, tier_to_fan,
 };
 pub(crate) use tasks::PlaneStarted;
 use tasks::{PeerPumps, PlaneTasks};
@@ -634,10 +635,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The producer's S stream slots and its fabric-origin mark (ADR-0229 D9).
     #[cfg(feature = "doc")]
     producer: Rc<StreamMark>,
-    /// The one frame an `INF.QL` leg on this cell writes its reply into,
-    /// reused leg after leg: `QL_LEG_FRAME_BYTES_MAX`, reserved here.
+    /// The query feature's cell state: its leg frame and statement cache.
     #[cfg(feature = "query")]
-    query_leg_frame: RefCell<query::query_leg::LegFrame>,
+    query: query::QueryCell,
     /// The cell's pace of `.SCAN` legs (ADR-0241 D6), its timer's owner and
     /// its counters.
     #[cfg(feature = "query")]
@@ -1320,6 +1320,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         #[cfg(feature = "query")]
         let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)
             .map_err(PlaneBuildError::ScanWaits)?;
+        #[cfg(feature = "query")]
+        let query = query::QueryCell::try_reserved(store.hasher())
+            .map_err(PlaneBuildError::StatementCache)?;
         let plane = ServerPlane {
             shared: Rc::new(Shared {
                 cell,
@@ -1352,7 +1355,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(feature = "doc")]
                 producer,
                 #[cfg(feature = "query")]
-                query_leg_frame: RefCell::new(query::query_leg::LegFrame::reserved()),
+                query,
                 #[cfg(feature = "query")]
                 scan,
                 accept_handoff: Cell::new(false),

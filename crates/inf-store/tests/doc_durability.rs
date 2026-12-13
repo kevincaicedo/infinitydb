@@ -10,8 +10,8 @@
 use inf_doc::apply::{ApplyError, ApplyOp, Number};
 use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
-use inf_doc::path::compile;
-use inf_doc::{CanonicalDoc, HEADER_LEN, JsonParser, encode_apply_op};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
+use inf_doc::{CanonicalDoc, HEADER_LEN, JsonParser, TapeDoc, encode_apply_op};
 use inf_foundation::time::Nanos;
 use inf_log::{DOC_VERSION_MASK, DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
@@ -45,6 +45,11 @@ fn set_doc(store: &mut inf_store::StoreMut<'_>, key: &[u8], idoc: &[u8]) {
 }
 
 fn durable_keyspace() -> Keyspace {
+    durable_keyspace_at(None)
+}
+
+/// [`durable_keyspace`] whose namespace is created at `limit`.
+fn durable_keyspace_at(limit: Option<inf_store::PathEntriesMax>) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut ks = Keyspace::new(
         StoreConfig::default(),
@@ -59,6 +64,7 @@ fn durable_keyspace() -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: limit,
         },
         &census,
     )
@@ -358,6 +364,7 @@ fn replay_uses_recorded_bounds_not_lowered_boot_config() {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )
@@ -532,7 +539,12 @@ fn replay_full(post: &[u8]) -> Leg {
 
 /// A durable keyspace holding `pre` at `doc`, version 1, from a `DocFull`.
 fn keyspace_holding(pre: &[u8]) -> Keyspace {
-    let mut ks = durable_keyspace();
+    keyspace_holding_at(pre, None)
+}
+
+/// [`keyspace_holding`] whose namespace is created at `limit`.
+fn keyspace_holding_at(pre: &[u8], limit: Option<inf_store::PathEntriesMax>) -> Keyspace {
+    let mut ks = durable_keyspace_at(limit);
     let image =
         RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 1, idoc: pre };
     inf_store::drive_record(&mut ks, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX)
@@ -574,7 +586,17 @@ fn delta_wire_matching(
 /// The delta crosses the real record codec: encode, `decode_record`, then
 /// `Keyspace::apply_record`, as recovery reads it.
 fn replay_delta(pre: &[u8], program: &inf_doc::PathProgram, op: &ApplyOp<'_>, post: &[u8]) -> Leg {
-    let mut ks = keyspace_holding(pre);
+    replay_delta_at(pre, (program, op), post, None)
+}
+
+/// [`replay_delta`] into a store whose namespace is created at `limit`.
+fn replay_delta_at(
+    pre: &[u8],
+    (program, op): (&inf_doc::PathProgram, &ApplyOp<'_>),
+    post: &[u8],
+    limit: Option<inf_store::PathEntriesMax>,
+) -> Leg {
+    let mut ks = keyspace_holding_at(pre, limit);
     let post_len = u32::try_from(post.len()).expect("a document length fits u32");
     let wire = delta_wire(program, op, post_len);
     let (decoded, _) = inf_log::decode_record(&wire).map_err(|error| format!("{error:?}"))?;
@@ -602,6 +624,35 @@ fn a_delta_whose_walk_passes_the_ceiling_replays() {
     let program = compile(b"$..a..a..a..a..a..zz").expect("path");
     replay_delta(&chain(1), &program, &ApplyOp::NumIncrBy(Number::I64(1)), &chain(2))
         .expect("the delta replays");
+}
+
+/// A replayed delta reads no path entry limit (ADR-0217 D7, ADR-0244 D1): a
+/// write whose walk charged 2.4 million entries, at or under the ceiling a
+/// live command spends, replays to the same document into a store whose
+/// namespace is created at 1.
+#[test]
+fn a_delta_replays_into_a_store_below_its_walk() {
+    // Forty nested `{"a":…}`, the object at level 4 holding the `zz` the
+    // path's four `..a` reach by one route, so it matches once.
+    let chain = |zz: i64| {
+        let deep = format!("{}{{}}{}", r#"{"a":"#.repeat(35), "}".repeat(35));
+        let fourth = format!(r#"{{"zz":{zz},"a":{deep}}}"#);
+        let text = format!("{}{fourth}{}", r#"{"a":"#.repeat(4), "}".repeat(4));
+        JsonParser::new().parse(text.as_bytes()).expect("fixture")
+    };
+    let program = compile(b"$..a..a..a..a..zz").expect("path");
+    let op = ApplyOp::NumIncrBy(Number::I64(1));
+    // The walk's own charge at the ceiling: more than the store's one entry.
+    let stored = chain(1);
+    let doc = TapeDoc::from_validated_bytes(&stored);
+    let mut meter = EntryMeter::new();
+    let found = eval(&program, doc.root(), &EvalLimits { max_matches: 65_536 }, &mut meter);
+    assert!(!found.expect("within the ceiling").is_empty(), "the path finds `zz`");
+    let walked = inf_doc::limits::PATH_WALK_ENTRIES_MAX - meter.left();
+    assert!(walked > 1_000_000, "the walk passes {walked} entries");
+    let one = inf_store::PathEntriesMax::new(1);
+    let replayed = replay_delta_at(&chain(1), (&program, &op), &chain(2), one);
+    assert_eq!(replayed, Ok(()), "the delta replays into a store at v = 1");
 }
 
 /// A delta's body cap is its own output's length, so a plan that counts a

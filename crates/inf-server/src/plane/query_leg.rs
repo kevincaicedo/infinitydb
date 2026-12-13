@@ -25,7 +25,6 @@
 use core::num::NonZeroU32;
 
 use inf_doc::FreezeScratch;
-use inf_doc::path::EntryMeter;
 use inf_fabric::{
     CountEnd, CountReply, HeadOverGap, InlineRefused, LegEnd, LegPosition, LegRefusal, PageReply,
     PageReplyWriter, QueryLeg, QueryResume, QuerySeek, ScanCounts, ScanEnd, ScanItems,
@@ -34,9 +33,9 @@ use inf_fabric::{
 };
 use inf_query::access::{Access, AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
-    CountLegEnd, CountRequest, LegError, LegRequest, LegResume, LegSink, ScanLegEnd, ScanRequest,
-    ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg, run_point,
-    run_scan_count_leg, run_scan_leg, run_stub_fetch,
+    CountLegEnd, CountRequest, LegError, LegMeter, LegRequest, LegResume, LegSink, ScanLegEnd,
+    ScanRequest, ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg,
+    run_point, run_scan_count_leg, run_scan_leg, run_stub_fetch,
 };
 use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA};
 use inf_query::page::{PageEnd, Seek};
@@ -150,7 +149,7 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     scratch: &mut ReplyStream,
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let answer = match leg {
         // A scan leg meets its cell's pace (ADR-0241 D6), after the checks
         // of its row, so a leg no coordinator sends never parks.
@@ -208,7 +207,7 @@ pub(super) fn run_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     leg: QueryLeg<'_>,
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
 ) -> Option<T> {
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let answer = answer(shared, leg, &mut frame, None)?;
     match answer {
         Answer::Error(line) => Some(read(Err(line))),
@@ -251,7 +250,7 @@ pub(super) fn run_scan_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     read: impl FnOnce(Result<&[u8], &'static str>) -> T,
 ) -> (Option<T>, u64) {
     let Some(leg) = scan_checked(program, &ask) else { return (None, 0) };
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let (answer, units) = scan_answer(shared, leg, paced, &mut frame);
     let read = match answer {
         Answer::Error(line) => Some(read(Err(line))),
@@ -404,8 +403,7 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> (Answer, u64) {
     let ScanLeg { access, at, work, items } = leg;
     let residual = access.residual.as_ref().map(PredicateVm::new);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
@@ -450,7 +448,7 @@ fn scan_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     shared: &Shared<O, F>,
     (ns, at, work, now): (NsId, Option<ScanPosition>, ScanWork, Nanos),
     residual: Option<&PredicateVm>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     bytes: &mut Vec<u8>,
 ) -> (Answer, u64) {
     let mut units = 0;
@@ -525,7 +523,7 @@ pub(in crate::plane) fn walk_parked<O: PlaneObserver + 'static, F: SegmentFs + C
     let Some(leg) = scan_checked(program, &ask) else {
         return (Walked::Refused, 0);
     };
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let (answer, units) = scan_answer(shared, leg, paced, &mut frame);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), Protocol::Resp2);
@@ -591,7 +589,7 @@ pub(super) fn fetch_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     at: Option<LegPosition<'_>>,
 ) -> Option<Result<HereRead, &'static str>> {
     let access = AccessProgram::from_bytes(program).ok()?.decode();
-    let mut frame = shared.query_leg_frame.borrow_mut();
+    let mut frame = shared.query.leg_frame.borrow_mut();
     let mut bytes = shared.take_reply_buf();
     let freeze = &mut frame.freeze;
     let mut allowance = Allowance::OneLeg;
@@ -702,8 +700,7 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<Fetched> {
     let allowance = allowance.bytes();
     let residual = access.residual.as_ref().map(PredicateVm::new);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     bytes.clear();
     let now = shared.now.get();
     let (record, read) = match (&access.step, access.projection, at) {
@@ -782,7 +779,7 @@ fn point_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     (ns, key): (NsId, &[u8]),
     residual: Option<&PredicateVm>,
-    meter: &mut EntryMeter,
+    meter: &mut LegMeter,
     (bytes, freeze, allowance): (&mut Vec<u8>, &mut FreezeScratch, usize),
 ) -> Option<Result<Result<usize, HeadOverGap>, LegError>> {
     if !owns(shared, key) {
@@ -844,8 +841,7 @@ fn point_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         return None;
     }
     let residual = residual.map(PredicateVm::new);
-    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&shared.store.borrow(), ns);
     let now = shared.now.get();
     let counted = shared
         .store
@@ -893,8 +889,7 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         items,
         limit_remaining: limit,
     };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let now = shared.now.get();
@@ -967,8 +962,7 @@ fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         resume: resume.map(|at| (at.key, at.pk)),
         bound,
     };
-    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
-    let mut meter = EntryMeter::new();
+    let mut meter = LegMeter::start(&shared.store.borrow(), access.ns);
     let bytes = &mut frame.bytes;
     bytes.clear();
     let now = shared.now.get();

@@ -573,6 +573,7 @@ fn loading_answers_after_deferred() {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut node = Node::with_namespaces(1, &[namespace]);
     node.accept(0, CLIENT);

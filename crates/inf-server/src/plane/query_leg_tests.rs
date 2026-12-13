@@ -38,8 +38,8 @@ fn rig_with(docs: &[(&[u8], i64)]) -> Rig {
     let (name, key_type, state) = (b"by-v".to_vec(), IndexKeyType::I64, IndexState::Declared);
     let spec = IndexSpec { id: ID, generation: 1, ns: NsId(0), name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(ID, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(ID, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NsId(0), ID);
     let binding = IndexBinding { id: ID, generation: 1 };
     for (key, v) in docs {
@@ -224,8 +224,8 @@ fn wide_rig() -> (Rig, Vec<u8>) {
     let (key_type, state) = (IndexKeyType::Utf8, IndexState::Declared);
     let spec = IndexSpec { id: WIDE, generation: 1, ns: NsId(0), name, program, key_type, state };
     ks.idx_create(spec).expect("declare");
-    ks.idx_registry_mut().set_catalog_state(WIDE, IndexState::Backfilling).expect("edge");
-    ks.idx_registry_mut().set_catalog_state(WIDE, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(WIDE, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(WIDE, IndexState::Ready).expect("edge");
     ks.idx_set_converged(NsId(0), WIDE);
     let binding = IndexBinding { id: WIDE, generation: 1 };
     for (pk, key) in &docs {
@@ -284,7 +284,7 @@ fn the_leg_frame_retains_its_reserve_leg_after_leg() {
     let short = leg_of(&rig, &program, 1);
     assert_eq!(short, leg_of(&control, &program, 1), "the short leg's reply is a fresh frame's");
     assert_eq!(frame_gauge(&mut rig), reserve as u64, "the gauge after the legs");
-    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    let frame = rig.cells[1].plane.shared.query.leg_frame.borrow();
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "never grown");
 }
 
@@ -307,7 +307,7 @@ fn a_freeze_that_fails_partway_clears_the_frame_before_the_error_line() {
     fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
     assert_eq!(fired, 1, "the second match's freeze failed");
     assert_eq!(reply, b"-ERR document could not be read\r\n", "the error line alone");
-    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    let frame = rig.cells[1].plane.shared.query.leg_frame.borrow();
     assert!(frame.bytes.is_empty(), "the frame is cleared");
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "and kept");
 }
@@ -760,4 +760,212 @@ fn a_scan_pages_stub_the_residual_refuses_now_is_rejected() {
         let page = decode_fetch_reply(&bytes, at).expect("one record at its position");
         assert_eq!((page.end, page.items.len()), (LegEnd::Exhausted, items), "v >= {at_least}");
     }
+}
+
+use crate::json::path_limit_charges::{self as charges, Leg};
+
+/// A named namespace `id` on cell 1 of `rig`, created at `limit`, holding
+/// [`charges::ql_document`] under `key`, and a `$.price` `f64` index of its
+/// own `Ready` and converged over it: the index's id is the namespace's.
+fn limited_ns(rig: &Rig, id: u32, limit: u64, key: &[u8]) {
+    let census = inf_foundation::bounded::CapCensus::new(CellId(1)).0;
+    let now = rig.clock.now();
+    let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+    let spec = inf_store::NsSpec {
+        id: NsId(id),
+        name: format!("lim{id}").into_bytes(),
+        mode: inf_store::NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: Some(inf_store::PathEntriesMax::new(limit).expect("in range")),
+    };
+    ks.ns_create(spec, &census).expect("a namespace");
+    let doc = JsonParser::new().parse(charges::ql_document(1).as_bytes()).expect("json");
+    let doc = CanonicalDoc::validate(&doc).expect("canonical");
+    let set = ks.ns_store_mut(NsId(id)).expect("the store").json_set(
+        key,
+        &doc,
+        JsonSetOptions::default(),
+        now,
+    );
+    set.expect("set");
+    let index = IndexId(id);
+    let program = compile(charges::QL_INDEX_PATH.as_bytes()).expect("path").as_bytes().to_vec();
+    let (name, key_type, state) = (b"by-price".to_vec(), IndexKeyType::F64, IndexState::Declared);
+    let spec = IndexSpec { id: index, generation: 1, ns: NsId(id), name, program, key_type, state };
+    ks.idx_create(spec).expect("declare");
+    ks.idx_set_catalog_state(index, IndexState::Backfilling).expect("edge");
+    ks.idx_set_catalog_state(index, IndexState::Ready).expect("edge");
+    ks.idx_set_converged(NsId(id), index);
+    let binding = IndexBinding { id: index, generation: 1 };
+    let entry_ref = ks.with_index(NsId(id), binding, Nanos(0), |view| view.entry_ref_of(key));
+    let entry_ref = entry_ref.expect("serving").expect("the copy exists");
+    let mut price = IndexKeyBuf::new();
+    index_key_encode(IndexKeyType::F64, IndexScalar::F64(1.0), &mut price).expect("f64");
+    ks.idx_tree_insert(NsId(id), index, price.as_bytes(), entry_ref)
+        .expect("attached")
+        .expect("put");
+}
+
+/// `leg`'s program over namespace `id`, its residual the table's
+/// [`charges::QL_RESIDUAL`], compiled here as the statement compiles it.
+fn limited_program(leg: Leg, id: u32, key: &[u8]) -> Vec<u8> {
+    use inf_query::predicate::{CmpOp, Constant, Predicate};
+    let path = compile(b"$.a[*]").expect("path");
+    let residual = Predicate::Cmp { op: CmpOp::Eq, path, constant: Constant::I64(1) };
+    let residual = Some(inf_query::predicate::encode(&residual).expect("a residual"));
+    let projection = match leg {
+        Leg::PointPage | Leg::RangePage | Leg::ScanPage => Projection::Documents,
+        Leg::PointCount | Leg::RangeCount | Leg::ScanCount => Projection::Count,
+    };
+    let step = match leg {
+        Leg::PointPage | Leg::PointCount => AccessStep::PkGet { key: key.to_vec() },
+        Leg::RangePage | Leg::RangeCount => AccessStep::IndexRange {
+            index: IndexId(id),
+            generation: 1,
+            key_type: IndexKeyType::F64,
+            lo: RangeEdge::Unbounded,
+            hi: RangeEdge::Unbounded,
+        },
+        Leg::ScanPage | Leg::ScanCount => AccessStep::Scan,
+    };
+    let access = Access { ns: NsId(id), projection, limit: None, step, residual };
+    encode(&access).expect("a valid program").as_bytes().to_vec()
+}
+
+/// `leg` over a new namespace of cell 1 created at `limit`: its reply.
+fn leg_at(rig: &Rig, id: u32, limit: u64, leg: Leg) -> Vec<u8> {
+    use inf_fabric::QueryLeg;
+    let key = key_on(rig, "q", 1);
+    limited_ns(rig, id, limit, &key);
+    let program = limited_program(leg, id, &key);
+    let one = core::num::NonZeroU32::new(1).expect("one");
+    let ten = core::num::NonZeroU32::new(10).expect("ten");
+    let quota = inf_query::limits::QL_SCAN_QUOTA;
+    let reply = match leg {
+        Leg::PointPage => answered(rig, QueryLeg::Fetch { program: &program, at: None }),
+        Leg::PointCount => {
+            answered(rig, QueryLeg::Count { program: &program, resume: None, bound: one })
+        }
+        Leg::RangePage => {
+            let leg = QueryLeg::Range { program: &program, resume: None, items: ten, limit: None };
+            answered(rig, leg)
+        }
+        Leg::RangeCount => {
+            answered(rig, QueryLeg::Count { program: &program, resume: None, bound: quota })
+        }
+        Leg::ScanPage => {
+            past_any_push(rig);
+            scan_leg(rig, &program, None, (quota.get(), ten.get()))
+        }
+        Leg::ScanCount => {
+            past_any_push(rig);
+            scan_leg(rig, &program, None, (quota.get(), 0))
+        }
+    };
+    unstamped(leg, &reply.expect("a leg's reply"), ten)
+}
+
+/// Moves cell 1's clock past any token a scan leg before this one pushed,
+/// so this leg walks rather than parks. A leg past its quota moves the next
+/// token an interval for each quota past the first, on its error as on its
+/// answer (ADR-0241 A2.1), and it spends at most its group and slot, a
+/// record's whole cap and the meter's whole limit, each step at most a unit.
+fn past_any_push(rig: &Rig) {
+    use inf_query::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
+    let units = QL_PREDICATE_FUEL.saturating_add(inf_doc::limits::PATH_WALK_ENTRIES_MAX);
+    let intervals = units.saturating_add(2).div_ceil(u64::from(QL_SCAN_QUOTA.get()));
+    let push = crate::limits::QL_SCAN_TOKEN_INTERVAL.0.saturating_mul(intervals);
+    let shared = &rig.cells[1].plane.shared;
+    shared.now.set(shared.now.get().saturating_add(inf_foundation::time::Nanos(push)));
+}
+
+/// A leg's reply with a scan position's table stamp read as one. The stamp
+/// names the namespace's own table (ADR-0245 D5), so two namespaces whose
+/// legs answer alike differ there, and a scan leg whose record spends past
+/// its work ends at a position (ADR-0245 D7.6). Any other reply, a
+/// statement's error among them, is returned as it is. `items`: what a
+/// scan page leg was sent.
+fn unstamped(leg: Leg, reply: &[u8], items: core::num::NonZeroU32) -> Vec<u8> {
+    use inf_fabric::{ScanPosition, decode_scan_count_reply, decode_scan_reply, encode_scan_reply};
+    let one = core::num::NonZeroU64::MIN;
+    let stamped_one = |next: Option<ScanPosition>| {
+        next.map(|at| match at {
+            ScanPosition::Boundary { home, .. } => ScanPosition::Boundary { instance: one, home },
+            ScanPosition::InGroup { home, epoch, stride, slot, .. } => {
+                ScanPosition::InGroup { instance: one, home, epoch, stride, slot }
+            }
+        })
+    };
+    let quota = inf_query::limits::QL_SCAN_QUOTA;
+    let mut out = Vec::new();
+    match leg {
+        Leg::PointPage | Leg::PointCount | Leg::RangePage | Leg::RangeCount => {
+            out.extend_from_slice(reply);
+        }
+        Leg::ScanPage => match decode_scan_reply(reply, quota, items) {
+            Ok(mut page) => {
+                page.next = stamped_one(page.next);
+                encode_scan_reply(&page, &mut out);
+            }
+            Err(_) => out.extend_from_slice(reply),
+        },
+        Leg::ScanCount => match decode_scan_count_reply(reply, quota) {
+            Ok(mut count) => {
+                count.next = stamped_one(count.next);
+                encode_scan_reply(&count, &mut out);
+            }
+            Err(_) => out.extend_from_slice(reply),
+        },
+    }
+    out
+}
+
+/// ADR-0244 D1, OD-3 (a): every `INF.QL` leg start meters at its
+/// namespace's path entry limit on its cell. Each row's V is read as the
+/// least limit at which its leg answers as at the ceiling (a search over
+/// fresh namespaces), and held equal to the table's, which the binary's
+/// rows read: at V the leg answers as at the ceiling, at V − 1 the leg's
+/// spent line, which no other refusal answers.
+#[test]
+fn every_ql_leg_meters_at_its_namespaces_limit() {
+    let ceiling = inf_doc::limits::PATH_WALK_ENTRIES_MAX;
+    let spent = b"path examined too many entries";
+    let is_spent = |bytes: &[u8]| bytes.windows(spent.len()).any(|w| w == spent);
+    let legs = [Leg::PointPage, Leg::PointCount, Leg::RangePage, Leg::RangeCount];
+    let legs = [legs.as_slice(), &[Leg::ScanPage, Leg::ScanCount]].concat();
+    let rows: Vec<Leg> = charges::QL_CHARGES.iter().map(|row| row.leg).collect();
+    assert_eq!(rows, legs, "one row a leg start, in the table's order");
+    let mut measured = Vec::new();
+    for row in charges::QL_CHARGES {
+        let rig = Rig::new(2);
+        let mut id = 15;
+        let mut at = |limit: u64| {
+            id += 1;
+            leg_at(&rig, id, limit, row.leg)
+        };
+        let open = at(ceiling);
+        assert!(!is_spent(&open), "VACUOUS: {:?} answers at the ceiling", row.leg);
+        let (mut low, mut high) = (1, ceiling);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if at(mid) == open { high = mid } else { low = mid + 1 }
+        }
+        let v = low;
+        assert!(v >= 2, "{:?}: no limit binds the leg, V = {v}", row.leg);
+        let elements = u64::try_from(charges::QL_ELEMENTS).expect("few");
+        assert!(v >= elements, "VACUOUS: {:?}'s residual reads the array, V = {v}", row.leg);
+        assert_eq!(at(v), open, "{:?} at V answers as at the ceiling", row.leg);
+        let below = at(v - 1);
+        assert!(is_spent(&below), "{:?} at V - 1 answers the leg's spent line", row.leg);
+        measured.push((row.leg, v));
+    }
+    let drift: Vec<_> = measured
+        .iter()
+        .zip(charges::QL_CHARGES)
+        .filter(|((_, v), row)| *v != row.entries)
+        .collect();
+    assert!(drift.is_empty(), "the table's V drifts from the legs: {measured:?}");
 }

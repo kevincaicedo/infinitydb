@@ -3511,11 +3511,11 @@ fn tiered_blob_get_spanning_multiple_cold_windows() {
 }
 
 /// M4-S19 (ADR-0062): the tiered-namespace lifecycle over TCP — CREATE
-/// with budget keys rides the DDL program (9-arg NSFAN, AllOk fan,
+/// with budget keys rides the DDL program (the NSFAN leg, AllOk fan,
 /// catalog persist-then-ack) and materializes per-cell tables under the
 /// D4 admission bound; `INFO tiering` reports them; `SET` hot-reloads a
 /// Hot key; the catalog **v2** tier block survives restart; `USE`
-/// refuses typed (D8 — the data plane is not wired); `DROP` tears down
+/// routes to the tiered arm; `DROP` tears down
 /// to the §3.3 zero contract.
 #[test]
 fn tiered_namespace_lifecycle_survives_restart() {
@@ -11810,6 +11810,16 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
 /// Namespace ids at the node, in a file of their own.
 #[path = "node_e2e/ns_ids.rs"]
 mod ns_ids;
+
+/// Each `JSON.*` command's own charge over one document and path.
+#[cfg(feature = "doc")]
+#[path = "support/path_limit_charges.rs"]
+mod path_limit_charges;
+
+/// A namespace's path entry limit at the node, in a file of its own.
+#[cfg(feature = "doc")]
+#[path = "node_e2e/ns_path_limit.rs"]
+mod ns_path_limit;
 
 /// A `CREATE` its origin refuses after the catalog swap, in a file of its own.
 #[path = "node_e2e/ns_create_refused.rs"]

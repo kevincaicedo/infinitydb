@@ -182,6 +182,7 @@ fn refused_builds() -> [(&'static str, crate::ConfigStore, KeyspaceSeed, PlaneBu
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     let mut catalog = inf_store::NsCatalog::empty();
     catalog.entries = vec![twice(16), twice(17)];
@@ -280,6 +281,37 @@ fn the_path_cache_key_is_the_node_secret_derived() {
     assert_eq!(reactor.driver().arms, 0, "a refused peer plane must prevent accepts");
     let error = plane.take_boot_error().expect("the peer's refusal must reach boot");
     assert!(error.to_string().contains("cache or plane build"), "{error}");
+}
+
+/// The seed of the statement cache's node secret, in the source so a red
+/// replays.
+#[cfg(feature = "query")]
+const STATEMENT_SEED: u64 = 0x0238_0000_0000_00D1;
+
+/// ADR-0238 D5.1: a plane's statement cache keys under its keyspace's
+/// secret, derived under the cache's own domain: a node of a seeded secret,
+/// never the fixed test key, builds its plane, and the cell cache's key is
+/// that secret's derivation, neither the secret itself nor the path cache's.
+/// Oracle: `KeyHasher::identity`, a PRF of the key. Red when the cell's
+/// cache is built with the fixed test secret.
+#[cfg(feature = "query")]
+#[test]
+fn the_statement_cache_hashes_with_the_node_secret() {
+    use inf_foundation::KeyHasher;
+    let secret = KeyHasher::from_seed(STATEMENT_SEED);
+    let seed = KeyspaceSeed::Uncataloged {
+        cfg: StoreConfig { hasher: secret, ..StoreConfig::default() },
+        specs: Vec::new(),
+    };
+    let (node, admission) =
+        NodeInfo::try_new(crate::ConfigStore::default(), secret).expect("fixture cache allocation");
+    let (plane, ..) = peer_plane(Rc::new(node), admission, seed).expect("the plane builds");
+    let cache = plane.shared.query.statement_key_identity();
+    let derived = secret.derive(inf_query::partiql::QL_STATEMENT_CACHE_DOMAIN).identity();
+    assert_eq!(cache, derived, "the cell cache's key is not the node secret's derivation");
+    assert_ne!(cache, secret.identity(), "the cache's key is the placing key");
+    let path = secret.derive(inf_doc::DOC_PATH_CACHE_DOMAIN).identity();
+    assert_ne!(cache, path, "the cache's key is the path cache's");
 }
 
 #[cfg(feature = "doc")]

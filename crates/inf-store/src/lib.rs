@@ -132,7 +132,7 @@ pub use keyspace::{
     ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError,
     TieredUsage, TrimAllowance, drive_record,
 };
-pub use limits::REPLY_STREAM_OWNERS_MAX;
+pub use limits::{NS_PATH_ENTRIES_MAX, PathEntriesMax, REPLY_STREAM_OWNERS_MAX};
 pub use live_set::{FileLiveSet, LiveSet};
 pub use ns::{
     FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,

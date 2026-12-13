@@ -89,7 +89,7 @@ fn fixture() -> Keyspace {
     declare(&mut ks, DB1, IDX_FAR, "$.v");
     walk(&mut ks, BackfillBudget::default());
     for id in [IDX_V, IDX_W, IDX_FAR] {
-        ks.idx_registry_mut().set_catalog_state(id, IndexState::Ready).expect("walked");
+        ks.idx_set_catalog_state(id, IndexState::Ready).expect("walked");
     }
     ks
 }
@@ -135,7 +135,7 @@ fn wide_fixture() -> Keyspace {
     );
     declare(&mut ks, DB0, IDX_A, "$.a[*]");
     walk(&mut ks, BackfillBudget::default());
-    ks.idx_registry_mut().set_catalog_state(IDX_A, IndexState::Ready).expect("walked");
+    ks.idx_set_catalog_state(IDX_A, IndexState::Ready).expect("walked");
     ks
 }
 
@@ -554,7 +554,7 @@ fn a_loss_on_a_copy_converged_before_the_flip_restarts_its_own_walk() {
     let rows: Vec<(&[u8], i64)> = rows.iter().map(|(k, v)| (k.as_slice(), *v)).collect();
     assert_eq!(tree(&ks, DB0, IDX_V), expected(&rows), "the restarted walk left the model");
     // The flip reaches the cell: the next loss asks the node-wide rebuild.
-    ks.idx_registry_mut().set_catalog_state(IDX_V, IndexState::Ready).expect("walked");
+    ks.idx_set_catalog_state(IDX_V, IndexState::Ready).expect("walked");
     lose(&mut ks, r#"{"v":2000}"#);
     let asked = ks.idx_rebuild_request(DB0, IDX_V);
     assert_eq!(asked, Some(RebuildRequest::Asked), "a replica Ready asks the rebuild");
@@ -844,6 +844,7 @@ fn replayed_flood(dial: Option<MaintMode>) -> Keyspace {
         policy: None,
         maxmemory: None,
         tier: None,
+        path_entries_max: None,
     };
     ks.ns_create(spec, &census).expect("create a durable namespace");
     for (id, path) in [(IDX_V, "$.v"), (IDX_A, "$.a[*]")] {

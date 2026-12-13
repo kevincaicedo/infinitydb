@@ -1,4 +1,4 @@
-//! The PartiQL subset compiler (M4.5-S09, ADR-0080): statement text →
+//! The PartiQL subset compiler (M4.5-S09, ADR-0238): statement text →
 //! one access program, or a documented rejection. Total by
 //! construction — there is no cost model, no plan search, and the
 //! output type has exactly one access-step field (ADR-0024 D2).
@@ -14,7 +14,7 @@ mod compile;
 mod lex;
 mod parse;
 
-pub use cache::{STATEMENT_CACHE_DEFAULT_ENTRIES, StatementCache};
+pub use cache::{QL_STATEMENT_CACHE_DOMAIN, STATEMENT_CACHE_DEFAULT_ENTRIES, StatementCache};
 
 use inf_store::{IndexSpec, NsId};
 
@@ -22,11 +22,11 @@ use crate::access::{Access, AccessProgram};
 use crate::predicate::PredicateVm;
 
 /// Statement-size ceiling: DynamoDB's PartiQL statement cap, deliberate
-/// register parity (ADR-0080 D6). Config-lowerable; raising it is a
+/// register parity (ADR-0238 D6). Config-lowerable; raising it is a
 /// successor ADR.
 pub const STATEMENT_BYTES_CEILING: usize = 8192;
 
-/// The compiler's catalog input (ADR-0080 D5): planning reads **catalog**
+/// The compiler's catalog input (ADR-0238 D5): planning reads **catalog**
 /// state only (ADR-0216 D13) — per-cell machine states never influence
 /// compilation. `inf-server` implements this over the real namespace
 /// catalog + `IndexRegistry` (S10/S11); tests implement it over
@@ -41,11 +41,11 @@ pub trait CatalogView {
     fn indexes(&self, ns: NsId) -> impl Iterator<Item = &IndexSpec>;
     /// Monotone DDL epoch: changes iff a statement could now compile
     /// differently (index create/drop/state/rebuild + namespace DDL).
-    /// The statement cache guards entries with it (ADR-0080 D5).
+    /// The statement cache guards entries with it (ADR-0238 D5.3).
     fn catalog_epoch(&self) -> u64;
 }
 
-/// One compiled statement — the cache value (ADR-0080 D5): the frozen
+/// One compiled statement — the cache value (ADR-0238 D5): the frozen
 /// serialized form, its decoded fields (executors read these), and the
 /// residual's VM with pools pre-decoded (the S08 cold path lives here,
 /// not per execution).
@@ -91,14 +91,32 @@ pub fn compile_with_max_bytes<C: CatalogView>(
     catalog: &C,
     max_bytes: usize,
 ) -> Result<CompiledStatement, QlError> {
-    if text.len() > max_bytes.min(STATEMENT_BYTES_CEILING) {
-        return Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
-    }
+    statement_size_gate(text, max_bytes)?;
     if let Err(e) = core::str::from_utf8(text) {
         return Err(QlError { offset: e.valid_up_to(), kind: QlErrorKind::InvalidUtf8 });
     }
     let statement = parse::parse(text)?;
     compile::compile_statement(statement, catalog)
+}
+
+/// The size gate a statement meets first, in the compiler and in the
+/// statement cache alike (ADR-0238 D5.2): a text longer than `max_bytes`, or
+/// than the ceiling whatever `max_bytes` says, is `StatementTooLong`. Config
+/// lowers the cap, never raises it.
+///
+/// # Errors
+/// `StatementTooLong` at offset 0.
+pub(crate) fn statement_size_gate(text: &[u8], max_bytes: usize) -> Result<(), QlError> {
+    // Canary: the ceiling dropped, the caller's cap alone.
+    let cap = if cfg!(inf_canary_ql_statement_cap_unceiled) {
+        max_bytes
+    } else {
+        max_bytes.min(STATEMENT_BYTES_CEILING)
+    };
+    if text.len() > cap {
+        return Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
+    }
+    Ok(())
 }
 
 /// A documented statement rejection: byte offset + typed kind. The

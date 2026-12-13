@@ -570,7 +570,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
     // reads it; the walk still rebuilt everything this milestone).
     let ready_catalog = {
         for &(id, ..) in INDEXES {
-            ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+            ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
         }
         seeded_catalog(&ks)
     };
@@ -614,7 +614,7 @@ fn planted_backfill_trip_parks_and_rebuild_recovers() {
     assert!(ks.idx_backfill_info().parked >= 1, "the park is visible in INFO");
     // Rebuild is the recovery path: generation bump, veto cleared, the
     // fresh job walks from zero and converges.
-    ks.idx_registry_mut().set_catalog_state(victim, IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(victim, IndexState::Ready).expect("edge");
     ks.idx_rebuild(victim, 100).expect("rebuild");
     assert_eq!(ks.idx_degraded(ns, victim), Some(false));
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
@@ -681,7 +681,7 @@ fn slots_reports_and_candidates_track_the_registry() {
     // The flip (the plane's half, driven manually here) retires the
     // candidates and the published rows.
     for &(id, ..) in INDEXES {
-        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+        ks.idx_set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
     }
     ks.idx_backfill_tick(now, BackfillBudget::default());
     assert!(ks.idx_fleet_candidates(&ks.idx_slot_ranks()).is_empty());
@@ -694,7 +694,7 @@ fn slots_reports_and_candidates_track_the_registry() {
     // Dropping index 2 shifts later ranks; generation-exact matching
     // keeps stale board words harmless (ADR-0216 D17 — asserted at the
     // board level in inf-server's tests).
-    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Dropping).expect("edge");
+    ks.idx_set_catalog_state(IndexId(2), IndexState::Dropping).expect("edge");
     ks.idx_drop_finish(IndexId(2)).expect("drop");
     assert_eq!(ks.idx_slot_of(IndexId(1)), Some(0));
     assert_eq!(ks.idx_slot_of(IndexId(3)), Some(1), "rank shifted down");
@@ -777,7 +777,7 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     let (mut ks, _rng, now) = populated_fixture(ns, 200, 0x5EED_050B);
     declare_indexes(&mut ks, ns);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 50).expect("rebuild");
     assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "rebuild resets the tree");
     // Mid-rebuild, bump again (drop + re-create class): the half-walked
@@ -785,7 +785,7 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     for _ in 0..2 {
         ks.idx_backfill_tick(now, BackfillBudget { max_docs: 8, max_steps: 8 });
     }
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 51).expect("second rebuild");
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
     let spec = ks.idx_registry().get_by_id(IndexId(1)).expect("entry");

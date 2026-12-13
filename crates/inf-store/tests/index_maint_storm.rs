@@ -119,6 +119,7 @@ fn durable_fixture(ns: NsId) -> Keyspace {
             policy: None,
             maxmemory: None,
             tier: None,
+            path_entries_max: None,
         },
         &census,
     )
@@ -713,7 +714,7 @@ fn attach_blocks_sync_at_materialization_and_seed() {
     assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Converged));
     assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "the walk took the write");
     // Rebuild resets the attach tree with the bumped generation.
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 2).expect("rebuild");
     assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "rebuild resets contents");
 }
@@ -1004,7 +1005,7 @@ fn planted_apply_trip_degrades_and_never_lies() {
 
     // Rebuild is the named recovery path: the veto clears, the index walks
     // the store again from an empty tree, and maintenance resumes.
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 100).expect("rebuild");
     assert_eq!(ks.idx_degraded(ns, IndexId(1)), Some(false), "rebuild clears the veto");
     ks.idx_backfill_tick(now, BackfillBudget::default());

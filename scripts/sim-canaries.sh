@@ -1387,6 +1387,9 @@ ordered_rows=(
   # the share then admits is refused at the class instead, which never crosses on the plain build.
   "inf_canary_cap_minus_one m0-capacity cap-row-unfilled --close-leg tasks"
   "inf_canary_cap_minus_one m0-capacity cap-row-crossed --close-leg tasks"
+  # A catalog that sets no path entry limit is written as before the limit (ADR-0244 D5).
+  # Planted, the writer pivots every catalog to v5 and the pinned v2 to v4 bytes move.
+  "inf_canary_catalog_v5_always crate-test inf-store lib catalogs_without_a_path_limit_keep_their_pinned_bytes the writer's bytes for"
   # ADR-0157 D3: a cell's every failure after its transport part arrived
   # exits without a destructor. Planted, its error returns from the cell,
   # dropping the part and the plane: exit 101, not 1.
@@ -2153,6 +2156,33 @@ ordered_rows=(
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
   # A namespace DROP keeps its index records in the writer's book (ADR-0216 D2).
   "inf_canary_ns_index_record_kept crate-test inf-store test:index_book a_dropped_namespaces_records_leave_with_it writer.ns_live"
+  # A namespace's path entry limit is 1 to 2²² wherever it is set (ADR-0244 D1). Planted, the
+  # one range check passes any non-zero u32, at the parse and at the catalog's decode.
+  "inf_canary_ns_limit_above_b crate-test inf-store lib a_v5_limit_out_of_range_is_refused_typed is refused at decode"
+  "inf_canary_ns_limit_above_b crate-test inf-server lib inf_ns_create_holds_a_path_entry_limit_in_range is refused at the parse"
+  # The catalog's decode builds a v5 limit through the one range check (ADR-0244 D5). Planted,
+  # it reads the field and keeps none, and the restarted node serves the namespace at 2²².
+  "inf_canary_ns_limit_decode_drops crate-test inf-server test:node_e2e a_limit_cut_after_its_swap_is_served_on_every_cell_after_restart the restarted node serves the limit it decoded"
+  "inf_canary_ns_limit_decode_drops crate-test infinityd test:json_path_budget a_namespace_limit_and_a_write_at_it_survive_a_restart the restarted node serves the limit it decoded"
+  # Every JSON.* command meters at its namespace's path entry limit (ADR-0244 D1). Planted,
+  # execute_json starts at the ceiling, and a command at V - 1 answers.
+  "inf_canary_ns_limit_ignored crate-test inf-server lib a_namespace_limit_bounds_every_json_command_at_its_own_charge a refusal iff at V - 1"
+  "inf_canary_ns_limit_ignored crate-test infinityd test:json_path_budget a_namespace_limit_bounds_each_json_command_at_its_charge_first_rows refused iff at V - 1"
+  # The CREATE leg carries the namespace's limit to every peer (ADR-0244 D3). Planted, it
+  # sends none, and the peers build the namespace at 2²².
+  "inf_canary_ns_limit_leg_dropped crate-test inf-server test:node_e2e the_create_leg_carries_the_limit_to_every_cell the leg carried the limit to the peers"
+  "inf_canary_ns_limit_leg_dropped crate-test infinityd test:json_path_budget the_create_leg_carries_the_limit_to_every_cell the leg carried the limit to the peers"
+  # Every INF.QL leg over a namespace meters at its path entry limit (ADR-0244 D1, OD-3).
+  # Planted, the five leg starts keep the ceiling, and each leg at V - 1 answers.
+  "inf_canary_ns_limit_ql_ignored crate-test inf-server lib every_ql_leg_meters_at_its_namespaces_limit no limit binds the leg"
+  "inf_canary_ns_limit_ql_ignored crate-test infinityd test:ql_page ql_page_namespace_limit at V - 1 answers the leg's spent line"
+  # INF.NS SET refuses the path entry limit in one scan before its arms (ADR-0244 D4).
+  # Planted, the scan is skipped and each arm answers its own line.
+  "inf_canary_ns_limit_settable crate-test inf-server lib inf_ns_set_refuses_the_path_entry_limit_on_every_mode the create-only line"
+  # Maintenance measures an insert half at the namespace's limit (ADR-0244 D1, ADR-0227
+  # D15). Planted, MaintLimits::of keeps the ceiling, and a rewrite past v is admitted.
+  "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_rewrite_past_the_namespace_limit_is_refused_and_its_del_admitted a rewrite past v is refused"
+  "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_build_over_a_document_past_the_namespace_limit_parks the build converged over a document past v"
   # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
@@ -2496,6 +2526,28 @@ ordered_rows=(
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # L5: every cell domain `used_memory` sums from the node's state is a cell-sum row of the
+  # attribution domains. Planted, the statement cache's row is dropped from that list.
+  "inf_canary_ql_cache_domain_unlisted crate-test inf-server lib every_node_memory_domain_is_a_cell_sum_attribution_domain query_statement_cache_bytes: no cell-sum domain row"
+  # ADR-0238 D5.3: a compile's validity reads the keyspace's catalog epoch, namespace DDL
+  # folded in. Planted, the view's epoch is the index registry's alone, and a statement over a
+  # namespace with no index, dropped and created again, is served its stale compile.
+  "inf_canary_ql_cache_epoch_index_only crate-test inf-server lib a_namespace_recreated_without_an_index_recompiles no index: a stale compile served"
+  # ADR-0238 D5.1: a cell's statement cache keys under the node's secret. Planted, the cell
+  # builds it with the fixed test secret, and its key is not the node's derivation.
+  "inf_canary_ql_cache_fixed_hasher crate-test inf-server lib the_statement_cache_hashes_with_the_node_secret is not the node secret"
+  # ADR-0238 D5.5: MAINTAIN sets the cell's statement-cache gauge from its bytes. Planted, it
+  # leaves the gauge at 0.
+  "inf_canary_ql_cache_gauge_unset crate-test inf-server lib the_statement_cache_gauge_reads_its_bytes the gauge is not the cache"
+  # ADR-0238 I3: an entry is its text. Planted, the walk matches on the hash alone.
+  "inf_canary_ql_cache_hash_is_identity crate-test inf-query lib a_shared_hash_is_two_entries answered another program"
+  # ADR-0238 D5.2: the cap is checked before the lookup. Planted, it is left to the compile
+  # after the lookup, and a resident statement over a lowered cap is served.
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_resident_statement_over_a_lowered_cap_is_refused was served"
+  "inf_canary_ql_cache_hit_before_cap crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was looked up"
+  # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
+  # fixed secret's derivation, and the chosen statements share one chain.
+  "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
@@ -2592,6 +2644,10 @@ ordered_rows=(
   # every conjunct residual: the golden's rejection line, and the wire's, answer a page.
   "inf_canary_ql_scan_inferred crate-test inf-query test:partiql_suite partiql_suite_matches_golden golden mismatch"
   "inf_canary_ql_scan_inferred crate-test infinityd test:ql_page ql_page_scan_consent is refused without consent"
+  # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
+  # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
+  # compiles under no lowered cap.
+  "inf_canary_ql_statement_cap_unceiled crate-test inf-query lib a_text_past_the_ceiling_is_refused_before_the_lookup was admitted"
   # A record a leg cannot pay is left whole for the next leg (ADR-0245 D7.3, D7.4): a leg at
   # its start is handed the cap; an unpaid record is not consumed, not counted, and is charged
   # its hand-off and its meter. Each plant breaks one of them.
@@ -2678,6 +2734,9 @@ ordered_rows=(
   # a state admitted under a higher B discards every loaded tree.
   "inf_canary_replay_at_namespace crate-test inf-store test:index_sidecar a_tail_state_past_a_lowered_b_keeps_the_loaded_trees a loaded tree discarded by a lowered B"
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
+  # Replay reads no path entry limit (ADR-0217 D7, ADR-0244 D1). Planted, replay starts at
+  # the store's limit, and a delta whose walk passed it is refused at boot.
+  "inf_canary_replay_reads_limit crate-test inf-store test:doc_durability a_delta_replays_into_a_store_below_its_walk the delta replays into a store at v = 1"
   # A replay cannot refuse a record: its refusal stops every tree it measures (ADR-0223 D19).
   # Planted, the loaded trees stay live over the record they did not take.
   "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"

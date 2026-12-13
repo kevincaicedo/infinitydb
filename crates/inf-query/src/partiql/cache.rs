@@ -1,15 +1,20 @@
-//! Per-cell compiled-statement cache (M4.5-S09, ADR-0080 D5) — the
-//! M3-S10 `ProgramCache` shape: bounded LRU keyed by raw statement
-//! text, fixed-seed FNV-1a (deterministic under DST — ambient hashing
-//! randomness is the L7 violation the M3 cache already names), entry
-//! cap × byte budget, exact `bytes()`.
+//! Per-cell compiled-statement cache (ADR-0238 D5): a bounded LRU keyed
+//! by raw statement text, entry cap × byte budget, exact `bytes()`.
 //!
-//! Compilation reads the catalog, so residency alone cannot prove a
-//! hit is still right: every entry records the catalog epoch it
-//! compiled under, and an epoch mismatch is an `invalidations`-counted
-//! miss that recompiles — resolution stays a pure function of
-//! (statement text, catalog) instead of drifting with cache residency
-//! (L7). Rejections are not cached (client errors; the M3 rule).
+//! Keyed, so no statement set a client chooses lengthens a chain (ADR-0238
+//! D5.1): a text's bucket is SipHash-1-3 of it under a key the cache
+//! derives from the node's secret under [`QL_STATEMENT_CACHE_DOMAIN`], so
+//! its buckets share no bits with key placement or the path cache. An
+//! entry matches on its hash and then its whole text: a shared hash costs
+//! a compare, never a wrong program. Deterministic by injection (L7): the
+//! secret is the node's, a simulator's seed decides it.
+//!
+//! A lookup refuses an over-cap text before it hashes or looks (ADR-0238
+//! D5.2), so resolution is a function of (text, catalog, cap), never of
+//! residency. Compilation reads the catalog, so every entry records the
+//! catalog epoch it compiled under, and an epoch mismatch is an
+//! `invalidations`-counted miss that recompiles (L7). Rejections are not
+//! cached (client errors).
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -24,10 +29,17 @@
 use std::collections::TryReserveError;
 use std::rc::Rc;
 
+use inf_foundation::KeyHasher;
+
 pub use crate::limits::STATEMENT_CACHE_DEFAULT_ENTRIES;
 use crate::limits::{STATEMENT_CACHE_ENTRIES_MAX, StatementCacheCapacity};
 
-use super::{CatalogView, CompiledStatement, QlError, compile_with_max_bytes};
+use super::{CatalogView, CompiledStatement, QlError, compile_with_max_bytes, statement_size_gate};
+
+/// The domain the cache derives its own key under from the node's secret
+/// (ADR-0238 D5.1): its own, so the path cache's key and the placing key
+/// are never this one.
+pub const QL_STATEMENT_CACHE_DOMAIN: &[u8; 32] = b"infinitydb/ql-statement-cache/v1";
 
 const NIL: u32 = u32::MAX;
 
@@ -35,7 +47,7 @@ struct Entry {
     hash: u64,
     key: Box<[u8]>,
     compiled: Rc<CompiledStatement>,
-    /// The catalog epoch this entry compiled under (ADR-0080 D5).
+    /// The catalog epoch this entry compiled under (ADR-0238 D5.3).
     epoch: u64,
     chain: u32,
     prev: u32,
@@ -67,6 +79,9 @@ pub struct StatementCache {
     misses: u64,
     evictions: u64,
     invalidations: u64,
+    /// The cache's own key, derived from the node's secret once, at
+    /// construction; no setter (ADR-0238 D5.1). Outside `bytes()`: inline.
+    hasher: KeyHasher,
 }
 
 const _: () =
@@ -75,7 +90,13 @@ const _: () =
 impl StatementCache {
     /// Reserve all metadata before installation (ADR-0146 D2).
     /// Zero capacity allocates nothing and compiles every lookup uncached.
-    pub fn try_new(capacity: StatementCacheCapacity) -> Result<StatementCache, TryReserveError> {
+    /// `node` is the node's key hasher: the cache keys under its derivation
+    /// under [`QL_STATEMENT_CACHE_DOMAIN`], never under `node` itself
+    /// (ADR-0238 D5.1), so no caller can hand it the placing key.
+    pub fn try_new(
+        capacity: StatementCacheCapacity,
+        node: KeyHasher,
+    ) -> Result<StatementCache, TryReserveError> {
         let mut buckets = Vec::new();
         buckets.try_reserve_exact(capacity.buckets())?;
         buckets.resize(capacity.buckets(), NIL);
@@ -93,27 +114,44 @@ impl StatementCache {
             misses: 0,
             evictions: 0,
             invalidations: 0,
+            hasher: node.derive(QL_STATEMENT_CACHE_DOMAIN),
         })
     }
 
-    /// Look up `text`, compiling and inserting on miss. A resident
-    /// entry whose catalog epoch is stale is invalidated and recompiled
-    /// (which may now produce a different program *or a rejection*).
+    /// Look up `text`, compiling and inserting on miss, in ADR-0238
+    /// D5.2's order: the cap, the epoch, capacity 0, the bucket, a match,
+    /// a miss. A resident entry whose catalog epoch is stale is
+    /// invalidated and recompiled (which may now produce a different
+    /// program *or a rejection*).
     ///
     /// # Errors
-    /// The compiler's documented rejection — never cached.
+    /// The compiler's documented rejection — never cached. A text over
+    /// `max_bytes` is `StatementTooLong` before it is hashed, whatever is
+    /// resident.
     pub fn get_or_compile<C: CatalogView>(
         &mut self,
         text: &[u8],
         catalog: &C,
         max_bytes: usize,
     ) -> Result<Rc<CompiledStatement>, QlError> {
+        // The cap first, the compiler's own gate: a resident statement over a
+        // lowered cap is refused as a cold one is, and no text past the
+        // ceiling is hashed. Canary: the cap left to the compile, after the
+        // lookup.
+        if !cfg!(inf_canary_ql_cache_hit_before_cap) {
+            statement_size_gate(text, max_bytes)?;
+        }
         let epoch = catalog.catalog_epoch();
         if self.capacity == 0 {
             self.misses = self.misses.saturating_add(1);
             return Ok(Rc::new(compile_with_max_bytes(text, catalog, max_bytes)?));
         }
-        let hash = fnv1a(text);
+        // The cache's one hash site (ADR-0238 D5.1). Canary: hashed under
+        // the fixed secret's derivation, whatever key the cache was given.
+        #[cfg(not(inf_canary_ql_cache_public_hash))]
+        let hash = self.hasher.hash(text);
+        #[cfg(inf_canary_ql_cache_public_hash)]
+        let hash = KeyHasher::default().derive(QL_STATEMENT_CACHE_DOMAIN).hash(text);
         if let Some(slot) = self.find(hash, text) {
             if self.slab[slot as usize].epoch == epoch {
                 self.hits = self.hits.saturating_add(1);
@@ -166,6 +204,15 @@ impl StatementCache {
         self.invalidations
     }
 
+    /// The identity of the cache's own key (ADR-0232 D6's PRF of it), so a
+    /// test can check that the cache derived it from its keyspace's secret
+    /// without the key leaving the cache. Tests alone: no shipping path
+    /// reads it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key_identity(&self) -> inf_foundation::KeyHashId {
+        self.hasher.identity()
+    }
+
     // ---- internals (the M3-S10 slab/LRU mechanics) ----
 
     #[allow(
@@ -183,7 +230,13 @@ impl StatementCache {
         let mut slot = self.buckets[self.bucket_of(hash)];
         while slot != NIL {
             let entry = &self.slab[slot as usize];
-            if entry.hash == hash && *entry.key == *text {
+            // The text is the identity: a shared hash costs a compare, never a
+            // wrong program. Canary: the hash alone matches.
+            #[cfg(not(inf_canary_ql_cache_hash_is_identity))]
+            let matched = entry.hash == hash && *entry.key == *text;
+            #[cfg(inf_canary_ql_cache_hash_is_identity)]
+            let matched = entry.hash == hash;
+            if matched {
                 return Some(slot);
             }
             slot = entry.chain;
@@ -361,24 +414,13 @@ impl StatementCache {
     }
 }
 
-/// Fixed-seed FNV-1a (deterministic — module docs). Statements are
-/// tens of bytes; byte-at-a-time sits inside the hit path's budget.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 #[cfg(test)]
 mod tests {
     use crate::partiql::STATEMENT_BYTES_CEILING;
 
     fn cache_with_capacity(entries: usize) -> StatementCache {
-        StatementCache::try_new(StatementCacheCapacity::try_from(entries).expect("test capacity"))
-            .expect("test cache allocation")
+        let capacity = StatementCacheCapacity::try_from(entries).expect("test capacity");
+        StatementCache::try_new(capacity, KeyHasher::default()).expect("test cache allocation")
     }
     use std::cell::Cell;
 
@@ -489,7 +531,7 @@ mod tests {
         assert_eq!(cache.len(), 2, "text is the key (the M3 posture)");
     }
 
-    /// The ADR-0080 D5 point: a DDL that changes what a statement
+    /// The ADR-0238 D5 point: a DDL that changes what a statement
     /// compiles to must not be masked by residency — here the resident
     /// program becomes a rejection after the drop.
     #[test]
@@ -760,5 +802,133 @@ mod tests {
                 cache.get_or_compile(&padded(idx, pad), &catalog, CAP).expect("ok");
             }
         });
+    }
+
+    /// The longest bucket chain, by a walk of every bucket: no lookup.
+    fn longest_chain(cache: &StatementCache) -> usize {
+        let chain = |head: u32| {
+            let (mut length, mut slot) = (0usize, head);
+            while slot != NIL {
+                length += 1;
+                slot = cache.slab[slot as usize].chain;
+            }
+            length
+        };
+        cache.buckets.iter().map(|&head| chain(head)).max().unwrap_or(0)
+    }
+
+    /// The default capacity's buckets: 2 × 1,024 entries.
+    const DEFAULT_BUCKETS: u64 = 2048;
+    const CHOSEN_STATEMENTS: usize = 1024;
+    /// A drawn secret's seed, in the source so a red replays.
+    const DRAWN_SEED: u64 = 0x5011_C0DE_0238_0001;
+
+    /// ADR-0238 D5.1: 1,024 compilable statements chosen to share a
+    /// bucket under the fixed secret's derived key, about 2^11 tries a
+    /// statement. The control caches them under the key they were chosen
+    /// against, one chain of 1,024, or the test is vacuous; under a drawn
+    /// secret the longest chain is at most 10 (P ≤ 4.4 × 10^-6). Oracle: a
+    /// walk of the buckets. Red when the cache hashes under the fixed key
+    /// whatever it was given.
+    #[test]
+    fn chosen_statements_spread_under_a_drawn_secret() {
+        let public = KeyHasher::default().derive(QL_STATEMENT_CACHE_DOMAIN);
+        let (mut texts, mut tries) = (Vec::new(), 0u64);
+        while texts.len() < CHOSEN_STATEMENTS && tries < 1 << 24 {
+            let text = format!("SELECT * FROM ns WHERE v = {tries}").into_bytes();
+            if public.hash(&text) % DEFAULT_BUCKETS == 0 {
+                texts.push(text);
+            }
+            tries += 1;
+        }
+        assert_eq!(texts.len(), CHOSEN_STATEMENTS, "VACUOUS: too few found in {tries} tries");
+        let catalog = TestCatalog::new();
+        let fill = |secret: KeyHasher| {
+            let mut cache = StatementCache::try_new(StatementCacheCapacity::default(), secret)
+                .expect("test cache allocation");
+            for text in &texts {
+                cache.get_or_compile(text, &catalog, CAP).expect("compiles");
+            }
+            assert_eq!(cache.len(), CHOSEN_STATEMENTS, "every chosen statement resident");
+            assert_eq!(cache.buckets.len() as u64, DEFAULT_BUCKETS, "the default's buckets");
+            longest_chain(&cache)
+        };
+        let control = fill(KeyHasher::default());
+        let chosen = CHOSEN_STATEMENTS;
+        assert_eq!(control, chosen, "VACUOUS: the control's deepest bucket holds {control}");
+        let drawn = fill(KeyHasher::from_seed(DRAWN_SEED));
+        assert!(drawn <= 10, "longest chain {drawn} under a drawn secret, past 10");
+    }
+
+    /// ADR-0238 D5.2: a 100-byte statement cached under the ceiling and
+    /// looked up under a cap of 50 is refused `StatementTooLong`, as the
+    /// capacity-0 path refuses the same call, and before the lookup: no hit
+    /// and no miss counted. Oracle: that path's answer and the counters.
+    /// Red when the cap is checked after the lookup, and the resident
+    /// statement is served.
+    #[test]
+    fn a_resident_statement_over_a_lowered_cap_is_refused() {
+        let catalog = TestCatalog::new();
+        let text = padded(1, 100);
+        let mut cache = cache_with_capacity(8);
+        cache.get_or_compile(&text, &catalog, CAP).expect("compiles under the ceiling");
+        assert_eq!(cache.len(), 1, "resident");
+        let uncached = cache_with_capacity(0).get_or_compile(&text, &catalog, 50).map(|_| ());
+        let expected = Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
+        assert_eq!(uncached, expected, "the capacity-0 path refuses it");
+        let misses = cache.misses();
+        let cached = cache.get_or_compile(&text, &catalog, 50).map(|_| ());
+        assert_eq!(cached, expected, "a resident statement over the cap was served");
+        assert_eq!(cache.hits(), 0, "the refusal took no hit");
+        assert_eq!(cache.misses(), misses, "the refusal was looked up");
+    }
+
+    /// ADR-0238 D5.2's ceiling, under no lowered cap (`max_bytes` at its
+    /// maximum): a text of 8,192 B is looked up and compiles, one miss; one
+    /// of 8,193 B is refused `StatementTooLong` before the lookup, no miss
+    /// counted. Oracle: the answers and the counters. Red when the ceiling
+    /// is dropped (the text compiles) or the cap is left to the compile
+    /// after the lookup (a miss).
+    #[test]
+    fn a_text_past_the_ceiling_is_refused_before_the_lookup() {
+        let catalog = TestCatalog::new();
+        let mut cache = cache_with_capacity(8);
+        let ceiling = padded(1, STATEMENT_BYTES_CEILING);
+        cache.get_or_compile(&ceiling, &catalog, usize::MAX).expect("the ceiling is admitted");
+        assert_eq!(cache.misses(), 1, "the ceiling's text was looked up and compiled");
+        let past = padded(2, STATEMENT_BYTES_CEILING + 1);
+        let refused = cache.get_or_compile(&past, &catalog, usize::MAX).map(|_| ());
+        let expected = Err(QlError { offset: 0, kind: QlErrorKind::StatementTooLong });
+        assert_eq!(refused, expected, "a text past the ceiling was admitted");
+        assert_eq!(cache.misses(), 1, "a text past the ceiling was looked up");
+    }
+
+    /// ADR-0238 I3: two texts under one 64-bit hash are two entries,
+    /// each answering its own compiled value. A shared hash is chance under
+    /// the secret, so the test forces one through the module's own insert;
+    /// a third text goes in last, so neither is the most recent. Oracle: a
+    /// fresh compile of each text. Red when the walk matches on the hash
+    /// alone.
+    #[test]
+    fn a_shared_hash_is_two_entries() {
+        let catalog = TestCatalog::new();
+        let mut cache = cache_with_capacity(8);
+        let shared = 0x5EED_u64;
+        let texts: [&[u8]; 2] = [b"SELECT * FROM ns WHERE v = 1", b"SELECT * FROM ns WHERE v = 2"];
+        for text in texts {
+            let compiled = compile_with_max_bytes(text, &catalog, CAP).expect("compiles");
+            let charge = heap_bytes_of(text, &compiled);
+            cache.insert(shared, text, Rc::new(compiled), catalog.catalog_epoch(), charge);
+        }
+        cache.get_or_compile(b"SELECT * FROM ns WHERE v = 3", &catalog, CAP).expect("compiles");
+        assert_eq!(cache.len(), 3, "three entries resident");
+        for text in texts {
+            let slot = cache.find(shared, text).expect("resident");
+            let fresh = compile_with_max_bytes(text, &catalog, CAP).expect("compiles");
+            let answered = cache.slab[slot as usize].compiled.program.as_bytes();
+            let name = String::from_utf8_lossy(text);
+            assert_eq!(answered, fresh.program.as_bytes(), "{name} answered another program");
+        }
+        check_invariants(&cache);
     }
 }

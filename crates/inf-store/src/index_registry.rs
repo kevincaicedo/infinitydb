@@ -546,21 +546,29 @@ struct RegEntry {
 /// in the stores' attach blocks (ADR-0139 D1). Linear scans
 /// everywhere — the entry count is ≤ [`INDEXES_PER_NODE_MAX`] and no
 /// lookup is on the data plane.
-#[derive(Default)]
 pub struct IndexRegistry {
     entries: Vec<RegEntry>,
     /// Namespaces with ≥ 1 live entry, recomputed at DDL transitions —
     /// the source the store-side cached flags (S04) refresh from.
     ns_flagged: Vec<NsId>,
-    /// Monotone catalog epoch (ADR-0080 D5): bumps on every mutation
+    /// Monotone catalog epoch (ADR-0238 D5.3): bumps on every mutation
     /// that can change what a statement compiles to — create, remove,
     /// catalog-state flip, rebuild. Cell-machine state changes do not
     /// bump it (planning reads catalog state only, ADR-0216 D13). The
-    /// S09 statement cache guards entries with it.
+    /// statement cache guards entries with the keyspace's sum of it and
+    /// the namespace epoch.
     epoch: u64,
 }
 
 impl IndexRegistry {
+    /// An empty registry, its epoch 0. Built only inside this crate
+    /// (ADR-0238 D5.3): a registry put in a keyspace's place restarts the
+    /// epoch, so only the keyspace's own seed does it, moving the
+    /// namespace half past every value the sum held.
+    pub(crate) fn empty() -> IndexRegistry {
+        IndexRegistry { entries: Vec::new(), ns_flagged: Vec::new(), epoch: 0 }
+    }
+
     /// Registers a declaration and creates its empty tree. `was_ready`
     /// marks a boot-seeded entry whose pre-crash state was `ready`
     /// (ADR-0216 D8); live DDL passes `false`.
@@ -789,9 +797,9 @@ impl IndexRegistry {
         self.entries.iter().find(|e| e.spec.id == id).and_then(|e| e.sidecar_boot)
     }
 
-    /// Monotone catalog epoch (ADR-0080 D5) — changes iff a statement
-    /// could now compile differently. The S09 statement cache compares
-    /// it on every hit; server-side catalog views fold namespace DDL in.
+    /// Monotone catalog epoch (ADR-0238 D5.3) — changes iff an index fact
+    /// a statement compiles from changes. The statement cache reads it
+    /// folded with namespace DDL, as `Keyspace::catalog_epoch`.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -922,12 +930,12 @@ mod tests {
         vec![1, 0, 1] // version, flags, Root — opaque without `doc`.
     }
 
-    /// The catalog epoch (ADR-0080 D5) moves on exactly the mutations
+    /// The catalog epoch (ADR-0238 D5.3) moves on exactly the mutations
     /// that can change what a statement compiles to — and not on
     /// cell-machine progress, which planning never reads (ADR-0216 D13).
     #[test]
     fn epoch_moves_on_catalog_mutations_only() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         assert_eq!(reg.epoch(), 0);
         reg.create(spec(1, 16, b"by-price", IndexState::Declared), false).expect("create");
         assert_eq!(reg.epoch(), 1);
@@ -964,7 +972,7 @@ mod tests {
         ];
         for from in all {
             for to in all {
-                let mut reg = IndexRegistry::default();
+                let mut reg = IndexRegistry::empty();
                 reg.create(spec(1, 16, b"by-price", from), false).expect("create");
                 let expect_ok = legal.contains(&(from, to));
                 let catalog = reg.set_catalog_state(IndexId(1), to);
@@ -982,7 +990,7 @@ mod tests {
 
     #[test]
     fn create_validations_refuse_typed() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         reg.create(spec(1, 16, b"by-price", IndexState::Declared), false).expect("create");
         // Duplicate (ns, name); the same name on another ns is fine.
         assert_eq!(
@@ -1005,7 +1013,7 @@ mod tests {
 
     #[test]
     fn the_node_cap_is_a_typed_refusal() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         for i in 0..INDEXES_PER_NODE_MAX as u32 {
             let name = format!("idx-{i}");
             reg.create(spec(i + 1, 16, name.as_bytes(), IndexState::Declared), false)
@@ -1022,7 +1030,7 @@ mod tests {
     /// drop-during-query and rebuild-during-query verdicts at the seam.
     #[test]
     fn binding_gate_answers_typed() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         reg.create(spec(1, 16, b"by-price", IndexState::Declared), false).expect("create");
         assert_eq!(
             reg.validate_binding(NsId(16), IndexId(1), 1),
@@ -1058,7 +1066,7 @@ mod tests {
     /// is covered by the keyspace rebuild test.)
     #[test]
     fn rebuild_bumps_generation_and_state() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         reg.create(spec(1, 16, b"by-price", IndexState::Ready), false).expect("create");
         reg.rebuild(IndexId(1), 9).expect("rebuild from ready");
         let spec_after = reg.get_by_id(IndexId(1)).expect("entry");
@@ -1078,7 +1086,7 @@ mod tests {
 
     #[test]
     fn ns_flags_track_ddl_transitions() {
-        let mut reg = IndexRegistry::default();
+        let mut reg = IndexRegistry::empty();
         assert!(!reg.has_indexes(NsId(16)));
         reg.create(spec(1, 16, b"a", IndexState::Declared), false).expect("create");
         reg.create(spec(2, 16, b"b", IndexState::Declared), false).expect("create");

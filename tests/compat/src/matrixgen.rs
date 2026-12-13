@@ -424,8 +424,11 @@ pub static DECLARED: &[Declared] = &[
         "namespace registry (M2 durability seam; M4-S19 adds SET and the tiering keys \
          `MEM-BUDGET`, `DISK-BUDGET`, `MUTABLE-FRACTION`, `MAINTAIN-SLICE`, `COLD-READ-QD`, \
          `COMPACTION-DEAD-RATIO`, `COMPACTION-SLICE`, `BLOB-THRESHOLD`, `TIER-IO-MODE` and \
-         `TAIL-STALL-TIMEOUT` (ADR-0062); M4-S26 lifts the refusal of `USE` on a tiered \
-         namespace — the string family, `SCAN`, and `DBSIZE` serve \
+         `TAIL-STALL-TIMEOUT` (ADR-0062); `CREATE … PATH-ENTRIES-MAX n` (1 to 4194304) lowers \
+         the entries one `JSON.*` command or `INF.QL` leg may pass on a cell, for the \
+         namespace's life: `SET` refuses the key (ADR-0244). A binary older than the key \
+         refuses to boot a data directory whose catalog holds one. M4-S26 lifts the refusal of \
+         `USE` on a tiered namespace — the string family, `SCAN`, and `DBSIZE` serve \
          tiered namespaces; two extension error classes are live on their writes: `DISKFULL …` \
          (ADR-0063 — disk budget or device full; new-tier-byte placements only) and \
          `STALLED tiered write timed out waiting for flush progress (TAIL-STALL-TIMEOUT)` \
@@ -935,7 +938,8 @@ fn json_family_deviations(refusal: &str) -> [String; 3] {
     [
         format!(
             "**The entry limit, permanent.** A command may pass 4,194,304 (2²²) document entries \
-             on a cell, each loop over document data charged by the entries it passes \
+             on a cell (a namespace created with `PATH-ENTRIES-MAX n` lowers it to n), each \
+             loop over document data charged by the entries it passes \
              ([jsonpath-subset.md](jsonpath-subset.md), *The entry limit*). Past them it answers \
              `{refusal}` and changes nothing; RedisJSON answers any path, however long it runs. \
              Refused: six nested `..name` over a 40-deep object; six nested 16-member unions over \

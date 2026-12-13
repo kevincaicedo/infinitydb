@@ -26,6 +26,7 @@ use crate::doc::{self, DocStore};
 use crate::evict::{self, EvictState, EvictStats, EvictionPolicy, Tracking};
 use crate::index::{ChainPos, Index, WalkCursor};
 use crate::instance::InstanceIssuer;
+use crate::limits::PathEntriesMax;
 use crate::record::{
     HEADER_LEN, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN, MAX_VAL_LEN, RecordKind, RecordSpec,
     RecordView, TypeTag, flags_ref_decrement, flags_ref_saturate, flags_ref_write,
@@ -104,6 +105,10 @@ pub struct StoreConfig {
     /// key ADR-0217 D6 names): a declared product limit — the
     /// pathological `$..*` mutation otherwise plans unboundedly.
     pub doc_max_path_matches: u32,
+    /// The entries one `JSON.*` command or `INF.QL` leg may pass on this
+    /// store (ADR-0244 D1): its namespace's `PATH-ENTRIES-MAX`, copied from
+    /// the spec at the store's one build, else the ceiling.
+    pub doc_max_path_entries: PathEntriesMax,
     /// Maximum RESP bytes of one `JSON.*` command's whole reply, framing
     /// included (ADR-0099 A1): a reply is not bounded by `doc_max_bytes` —
     /// path repetition, duplicate union members, `$..*` amplification and
@@ -133,6 +138,7 @@ impl Default for StoreConfig {
             doc_max_bytes: DOC_MAX_BYTES_DEFAULT,
             doc_max_path_bytes: DOC_MAX_PATH_BYTES_DEFAULT,
             doc_max_path_matches: DOC_MAX_PATH_MATCHES_DEFAULT,
+            doc_max_path_entries: PathEntriesMax::CEILING,
             doc_max_reply_bytes: DOC_MAX_REPLY_BYTES_DEFAULT,
             wheel_nodes_max: WheelNodesMax::MAX,
         }
