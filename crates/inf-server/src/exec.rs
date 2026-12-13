@@ -138,7 +138,7 @@ pub struct ScanGauges {
 
 /// Why a base-form `INF.QL` call answered a line and no page: its failure's
 /// variant decides it, never the line's text. Each class is a named
-/// counter of [`Rejections`], reached by one `match` that names every
+/// counter of `Rejections`, reached by one `match` that names every
 /// class, so a new class does not build without its counter. `ALL` is the
 /// order `INFO`'s `query_rejections_<class>` lines render in, a list Rust
 /// cannot derive from the enum: `reject_class_all_is_every_class_once`
@@ -241,7 +241,7 @@ pub struct QueryCounters {
 
 impl QueryCounters {
     /// Base-form calls answered with a line of `class`, read through
-    /// [`Rejections::counter`] on a copy, so one `match` maps a class.
+    /// `Rejections::counter` on a copy, so one `match` maps a class.
     pub fn rejections(&self, class: RejectClass) -> u64 {
         let mut rejections = self.rejections;
         *rejections.counter(class)
