@@ -32,8 +32,8 @@ pub(super) enum Piece {
 }
 
 /// Parse `text` (already length-capped and UTF-8-validated by
-/// `compile`) into an AST. Mode detection per grammar §1. A filter is
-/// refused, `FilterNotAllowed`: `PathAst` has no filter variant.
+/// `compile`) into an AST. Mode detection per grammar §1.
+/// A filter is refused, `FilterNotAllowed`: `PathAst` has no filter variant.
 pub(crate) fn parse(text: &[u8]) -> Result<PathAst, PathError> {
     let mut segments = Vec::new();
     let legacy = parse_pieces(text, false, |at, piece| match piece {

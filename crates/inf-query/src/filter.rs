@@ -32,7 +32,7 @@ pub enum FilterBuildError {
 }
 
 impl FilterBuildError {
-    /// The reply line, partiql-subset §7's phrasing for the same bounds.
+    /// The reply line, in the words `INF.QL` refuses the same bounds with.
     pub fn line(self) -> &'static str {
         match self {
             FilterBuildError::TooManyOps => "ERR the filter exceeds 256 operations",

@@ -626,7 +626,7 @@ fn print_literal(out: &mut String, literal: &FilterLiteral) {
     }
 }
 
-/// The canonical text of a filter-bearing path (grammar §5).
+/// The canonical text of a filter-bearing path: `parse(print(ast)) == ast`.
 pub fn print_filtered(ast: &FilterPathAst) -> String {
     let mut out = String::new();
     if !ast.legacy {
