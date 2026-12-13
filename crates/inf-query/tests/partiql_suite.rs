@@ -439,6 +439,12 @@ const CASES: &[(&str, &str)] = &[
     ("pk-limit-with-residual", "SELECT * FROM orders WHERE $key = 'u' AND price > 1 LIMIT 10"),
     ("scan-not-filter", "SELECT * FROM orders.SCAN WHERE NOT exists(a)"),
     ("i64-f64-between-vacuous", "SELECT * FROM orders WHERE price BETWEEN -1e20 AND 1e20"),
+
+    // --- S. a sub-row's name is no statement (ADR-0143 A2.5): `INF.QL EXPLAIN`
+    // with no statement is its arity error, so the word reaches the compiler
+    // only as a statement of its own, and is refused ---
+    ("subrow-name-explain", "EXPLAIN"),
+    ("subrow-name-explain-lower", "explain"),
 ];
 
 // ---------------------------------------------------------------------

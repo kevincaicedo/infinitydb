@@ -1,7 +1,9 @@
 //! `resolve` on arbitrary argv, against the literal model its own product
 //! test judges by: total, and each answer (the form whole, or the whole
 //! reply) is the model's (ADR-0143 A2.5). The name index is judged on the
-//! same bytes by the standard library's case-insensitive equality.
+//! same bytes by the standard library's case-insensitive equality: the
+//! fixture's against its model, the shipped table's against the rows the
+//! table lists, so a row the table gains or loses moves the expected answer.
 //! `command_surface` drives `execute_slices`, which never reaches either.
 #![no_main]
 
@@ -9,7 +11,7 @@ use inf_wire::table_model::{Row, Shape, Want, answer};
 use inf_wire::{
     CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, Origin, Protocol, ReplyStream,
     ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId, WhenUnavailable, lookup,
-    resolve, resolve_name,
+    resolve, resolve_name, rows,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -133,7 +135,11 @@ fuzz_target!(|data: &[u8]| {
 
     let named = MODEL.iter().find(|row| row.name.as_bytes().eq_ignore_ascii_case(&word));
     assert_eq!(INDEX.find(&word).map(|row| row.name), named.map(|row| row.name));
-    assert!(named.is_none() || lookup(&word).is_none(), "a name resolves in one table");
-    // command-predicate-allow: the name index is fuzzed beside the empty table
-    assert!(resolve_name(&TABLE, &word).is_none(), "the table has no row yet");
+    let listed = rows().find(|row| row.name.as_bytes().eq_ignore_ascii_case(&word));
+    // command-predicate-allow: the name index is fuzzed against the shipped rows
+    let shipped = resolve_name(&TABLE, &word);
+    assert_eq!(shipped.map(|row| row.name), listed.map(|row| row.name), "the shipped index");
+    let legacy = lookup(&word).is_some();
+    assert!(named.is_none() || !legacy, "a fixture name resolves in one table");
+    assert!(shipped.is_none() || !legacy, "a shipped name resolves in one table");
 });

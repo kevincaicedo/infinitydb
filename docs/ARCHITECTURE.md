@@ -71,8 +71,8 @@ written in Rust, built around key/value storage:
 - **JSON documents as first-class values.** A compact binary document format
   and a RedisJSON-compatible `JSON.*` command family.
 - **Secondary indexes and a small query language.** Typed indexes over
-  document fields and a planner-free PartiQL subset. The engine is built;
-  its commands are not exposed yet.
+  document fields, declared with `INF.IDX`, and a planner-free PartiQL
+  subset that `INF.QL` runs in pages and explains.
 - **Ahead:** streams and queues, vector search, replication, and
   in-database compute ([roadmap](roadmap.md)).
 
@@ -1336,9 +1336,9 @@ compatibility oracle.
 
 ## Secondary indexes and queries
 
-The index and query engine is **built and tested as a library but not yet
-reachable from the wire**: there is no index DDL or query command in the
-command table yet, and the server does not link the query crate. What exists:
+The index and query engine is reachable from the wire: index DDL and the
+query command are rows of the command table, and the server links the query
+crate. What exists:
 
 - **Ordered maps.** Each secondary index is a per-cell B+-tree of
   (typed key, document reference) pairs in `memcmp` order: 8-byte numeric
@@ -1364,7 +1364,10 @@ command table yet, and the server does not link the query crate. What exists:
   compiler turns a statement into exactly one access step (a
   primary-key get, one index range, or a scan), an optional filter, and a page
   bound. There is no cost model and no plan search; the type has room for
-  only one access step. The grammar and every rejection message are in
+  only one access step. `INF.IDX` creates, drops, lists and rebuilds
+  indexes; `INF.QL` runs a statement as pages resumed by cursor, and
+  `INF.QL EXPLAIN` answers the compiled program's text and runs nothing.
+  The grammar and every rejection message are in
   [partiql-subset.md](partiql-subset.md).
 
 ## Commands that span cells
@@ -1678,7 +1681,7 @@ load generators. See [validation.md](validation.md).
 | `inf-log` | log records, frames, staging, group commit, segments, checkpoints, MANIFEST, tier files, blobs | sockets, RESP, keyspace semantics |
 | `inf-store` | records, index, TTL wheel, eviction, namespaces, tiering, ordered maps, index maintenance | sockets, RESP, files |
 | `inf-doc` | the document format, parser, paths, mutations | RESP, records, logs, sockets |
-| `inf-query` | predicate VM and PartiQL subset compiler (not linked by the server yet) | RESP, sockets, logs |
+| `inf-query` | predicate VM and PartiQL subset compiler | RESP, sockets, logs |
 | `inf-server` | the cell plane: dispatch, pumps, cross-cell programs, pub/sub, durability and tier plumbing, INFO/CONFIG | |
 | `inf-probe` | the boot-time device probe | |
 | `infinityd` | the node binary | |
@@ -1692,8 +1695,8 @@ load generators. See [validation.md](validation.md).
 These parts are designed or planned but do not exist in the code today. The
 order and grouping are in [roadmap.md](roadmap.md).
 
-- **Index and query commands.** Index DDL, the query command, `EXPLAIN`, and
-  JSONPath filter expressions (`?(...)`). The engine underneath is built.
+- **JSONPath filter expressions.** A path holding `?(...)` is refused with a
+  typed error.
 - **Tiered namespaces beyond strings.** Expiry, JSON documents and secondary
   indexes on tiered namespaces.
 - **Data types.** Hashes, lists, sets, sorted sets, bitmaps, HyperLogLog.

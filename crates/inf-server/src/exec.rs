@@ -136,6 +136,123 @@ pub struct ScanGauges {
     pub restarts_stride: u64,
 }
 
+/// Why a base-form `INF.QL` call answered a line and no page: its failure's
+/// variant decides it, never the line's text. Each class is a named
+/// counter of `Rejections`, reached by one `match` that names every
+/// class, so a new class does not build without its counter. `ALL` is the
+/// order `INFO`'s `query_rejections_<class>` lines render in, a list Rust
+/// cannot derive from the enum: `reject_class_all_is_every_class_once`
+/// holds it to every class, once each, in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectClass {
+    /// The statement's text: its size, syntax, a production outside the
+    /// subset, a word past the cursor.
+    Text,
+    /// No key condition an index or the primary key serves.
+    NoAccessPath,
+    /// The namespace or index the statement names, and how it binds.
+    Resolution,
+    /// A cursor not this statement's, a moved binding, a restarted scan.
+    Cursor,
+    /// An index or a scan pace without room: the `TRYAGAIN` and limit lines.
+    Capacity,
+    /// A leg's own error, relayed; its cause is counted on the leg's cell.
+    Leg,
+    /// A broken invariant of a leg's reply or of the page, or a send's
+    /// refusal.
+    Internal,
+}
+
+impl RejectClass {
+    /// Every class once, in `INFO`'s order.
+    pub const ALL: [RejectClass; 7] = [
+        RejectClass::Text,
+        RejectClass::NoAccessPath,
+        RejectClass::Resolution,
+        RejectClass::Cursor,
+        RejectClass::Capacity,
+        RejectClass::Leg,
+        RejectClass::Internal,
+    ];
+
+    /// The class's name in its `INFO` line.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RejectClass::Text => "text",
+            RejectClass::NoAccessPath => "no_access_path",
+            RejectClass::Resolution => "resolution",
+            RejectClass::Cursor => "cursor",
+            RejectClass::Capacity => "capacity",
+            RejectClass::Leg => "leg",
+            RejectClass::Internal => "internal",
+        }
+    }
+}
+
+/// A cell's `INF.QL` lines by class, cell scope: one named counter a class,
+/// never an index into a list, so no class can fall outside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Rejections {
+    text: u64,
+    no_access_path: u64,
+    resolution: u64,
+    cursor: u64,
+    capacity: u64,
+    leg: u64,
+    internal: u64,
+}
+
+impl Rejections {
+    /// `class`'s counter: the one `match` from a class to its field, naming
+    /// every class.
+    fn counter(&mut self, class: RejectClass) -> &mut u64 {
+        match class {
+            RejectClass::Text => &mut self.text,
+            RejectClass::NoAccessPath => &mut self.no_access_path,
+            RejectClass::Resolution => &mut self.resolution,
+            RejectClass::Cursor => &mut self.cursor,
+            RejectClass::Capacity => &mut self.capacity,
+            RejectClass::Leg => &mut self.leg,
+            RejectClass::Internal => &mut self.internal,
+        }
+    }
+}
+
+/// A cell's `INF.QL` counters, cell scope, each moved by one an event at
+/// one synchronous site of the cell and never down: as a coordinator, its
+/// base-form calls with no cursor, its pages and its lines by class; its
+/// statement cache's lookups, as the cache counts them; its legs whose
+/// residual ran out of fuel. MAINTAIN publishes them at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryCounters {
+    /// Base-form calls with no cursor that reached the handler's exit,
+    /// whatever they answered.
+    pub statements: u64,
+    /// Base-form calls answered with a page, first or resumed.
+    pub pages: u64,
+    rejections: Rejections,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub cache_invalidations: u64,
+    /// Legs on this cell whose residual ran out of fuel (ADR-0079 D6).
+    pub fuel_exhaustions: u64,
+}
+
+impl QueryCounters {
+    /// Base-form calls answered with a line of `class`, read through
+    /// `Rejections::counter` on a copy, so one `match` maps a class.
+    pub fn rejections(&self, class: RejectClass) -> u64 {
+        let mut rejections = self.rejections;
+        *rejections.counter(class)
+    }
+
+    /// One base-form call answered with a line of `class`.
+    pub fn note_rejection(&mut self, class: RejectClass) {
+        *self.rejections.counter(class) += 1;
+    }
+}
+
 /// Default-initializable state surfaced through the command layer (M0-S19 + M1-S03):
 /// the frozen tripwire snapshot, the memory-attribution domains the store
 /// can't see, and the M1 cell-local registries (clients, config), the
@@ -199,6 +316,8 @@ pub struct NodeState {
     pub query_gather_held_bytes_max: Cell<u64>,
     /// The cell's `.SCAN` counters, flushed by MAINTAIN.
     pub scan: Cell<ScanGauges>,
+    /// The cell's `INF.QL` counters, flushed by MAINTAIN.
+    pub query: Cell<QueryCounters>,
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
@@ -2499,6 +2618,39 @@ mod tests {
             let population = row.map(|(_, population)| *population);
             assert_eq!(population, Some(Population::CellSum), "{name}: no cell-sum domain row");
         }
+    }
+
+    /// `RejectClass::ALL` is every class once, in `INFO`'s order. Each class
+    /// is noted its position in `ALL` plus one times, and the counters must
+    /// read as the literal below, which names every field: a class missing
+    /// from `ALL` leaves its field 0, one listed twice sums both its places,
+    /// and two out of order swap their counts. A new class builds only once
+    /// `Rejections::counter` names its field, and this test only once the
+    /// literal does.
+    #[test]
+    fn reject_class_all_is_every_class_once() {
+        let mut counts = QueryCounters::default();
+        for (times, class) in (1_u64..).zip(RejectClass::ALL) {
+            for _ in 0..times {
+                counts.note_rejection(class);
+            }
+        }
+        let want = Rejections {
+            text: 1,
+            no_access_path: 2,
+            resolution: 3,
+            cursor: 4,
+            capacity: 5,
+            leg: 6,
+            internal: 7,
+        };
+        assert_eq!(counts.rejections, want, "ALL against the named counters");
+        for (times, class) in (1_u64..).zip(RejectClass::ALL) {
+            assert_eq!(counts.rejections(class), times, "{} read back", class.name());
+        }
+        let names: std::collections::BTreeSet<&str> =
+            RejectClass::ALL.iter().map(|class| class.name()).collect();
+        assert_eq!(names.len(), RejectClass::ALL.len(), "one INFO line a class: {names:?}");
     }
 
     /// M4-S21 (ADR-0063 D1): the `DISKFULL` extension error's wire

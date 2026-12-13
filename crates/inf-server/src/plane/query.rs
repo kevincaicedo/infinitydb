@@ -32,7 +32,7 @@ use inf_fabric::{
     CountEnd, LegEnd, LegPosition, LegRefusal, QueryLeg, QueryResume, QuerySeek,
     decode_count_reply, decode_fetch_reply,
 };
-use inf_query::access::{AccessStep, Projection};
+use inf_query::access::{Access, AccessStep, Projection};
 use inf_query::cursor::{self, Cursor, CursorRefusal, CursorResume, CursorScope, Token};
 use inf_query::limits::StatementCacheCapacity;
 use inf_query::limits::{QL_PAGE_BYTES_MAX, QL_PAGE_ITEMS, QL_SCAN_QUOTA};
@@ -41,7 +41,7 @@ use inf_query::merge::{
 };
 use inf_query::page::Seek;
 use inf_query::partiql::{
-    CatalogView, CompiledStatement, QlError, STATEMENT_BYTES_CEILING, StatementCache,
+    CatalogView, CompiledStatement, QlError, QlErrorClass, STATEMENT_BYTES_CEILING, StatementCache,
 };
 use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
 use inf_wire::{Domain, Refusal};
@@ -53,6 +53,7 @@ use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
 use super::stream_consumer::{FetchStream, Opened, RelayHead, give_back_entry, take_entry};
 use super::stream_producer::WithinReplyLimit;
 use super::*;
+use crate::exec::{QueryCounters, RejectClass};
 use crate::limits::{
     QL_COUNT_LEG_REPLY_BYTES_MAX, QL_COUNT_PAGE_BYTES_MAX, QL_PAGE_FRAME_BYTES_MAX,
     QL_POINT_COUNT_BOUND, QlPageReceivers, decimal_digits, ql_page_receivers,
@@ -90,7 +91,9 @@ pub(super) enum QlReply {
 }
 
 /// `INF.QL`'s handler: the page, or the one line of its failure. `conn` is
-/// the connection whose stream entry a remote fetch takes.
+/// the connection whose stream entry a remote fetch takes. Its one exit
+/// counts each call as it answers it, in the same arm: a page, or its
+/// line's class, and a statement when the call carried no cursor.
 pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -98,15 +101,26 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     proto: Protocol,
     argv: &[&[u8]],
 ) -> QlReply {
+    let first = matches!(argv, [_, _]);
     let page = match statement(shared, units, conn, proto, argv).await {
-        Ok(page) => page,
+        Ok(page) => {
+            shared.query.note_answer(first, Answered::Page);
+            page
+        }
         // A stream opened for a page that then broke is cancelled at the
-        // connection's head, and the page's line answers after it.
+        // connection's head, and the page's line answers after it. The
+        // plant: it answers and counts nothing.
         Err(Broken::Abandoned(stream, failure)) => {
+            if !cfg!(inf_canary_ql_count_skips_abandoned) {
+                shared.query.note_answer(first, Answered::Line(failure.class()));
+            }
             let line = failure.into_reply(shared, proto);
             return QlReply::Streamed(Box::new(stream.relay(RelayHead::Cancel(line), proto)));
         }
-        Err(Broken::Failed(failure)) => return QlReply::Whole(failure.into_reply(shared, proto)),
+        Err(Broken::Failed(failure)) => {
+            shared.query.note_answer(first, Answered::Line(failure.class()));
+            return QlReply::Whole(failure.into_reply(shared, proto));
+        }
     };
     // The lint's plants (clippy.toml's `await-holding-invalid-types`): a page,
     // its body, a merge's close and a fetch's answer each held across an
@@ -121,6 +135,51 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
             QlReply::Streamed(Box::new(stream.relay(RelayHead::Page(reply.finish()), proto)))
         }
     }
+}
+
+/// `INF.QL EXPLAIN '<statement>'` (ADR-0143 A2.4): the statement compiled
+/// through the cell's cache, the base form's one lookup, and the compiled
+/// program's text answered as one bulk, the same bytes in RESP2 and RESP3;
+/// a refused statement answers the base form's line. Synchronous: it reads
+/// no cursor, sends no leg and holds nothing across a suspension. It counts
+/// no statement, page or line: the cache counts its lookup.
+pub(super) fn explain<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    proto: Protocol,
+    argv: &[&[u8]],
+) -> OwnedReply {
+    // The row's arity is 3: `INF.QL EXPLAIN <statement>`.
+    let [_, _, text] = argv else {
+        debug_assert!(false, "a resolved EXPLAIN holds its statement alone");
+        return QlFailure::Syntax.into_reply(shared, proto);
+    };
+    let compiled = shared.query.compile(text, &shared.store.borrow());
+    let compiled = match compiled {
+        Ok(compiled) => compiled,
+        Err(error) => return QlFailure::Statement(error).into_reply(shared, proto),
+    };
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    RespWriter::new(reply.reply(), proto).bulk(explained(&compiled).as_bytes());
+    reply.finish()
+}
+
+/// The text of the program a leg of this statement carries: its bytes'
+/// rendering, never a second derivation (ADR-0238 D2). The plant
+/// re-derives it, the decoded access re-encoded with its residual dropped.
+fn explained(compiled: &CompiledStatement) -> String {
+    if cfg!(inf_canary_explain_from_ast) {
+        let access = Access { residual: None, ..compiled.access.clone() };
+        if let Ok(program) = inf_query::access::encode(&access) {
+            return program.explain();
+        }
+    }
+    compiled.program.explain()
+}
+
+/// How a base-form call answered at `ql`'s exit.
+enum Answered {
+    Page,
+    Line(RejectClass),
 }
 
 /// Whether a statement's page ends it: the null, or the token the
@@ -397,6 +456,25 @@ impl QlFailure {
         reply.finish()
     }
 
+    /// The failure's class, a total function of its variant (no wildcard
+    /// arm): a line's text never decides it, so `invalid cursor` is a
+    /// cursor's from the token and a leg's from a leg's resume key.
+    fn class(&self) -> RejectClass {
+        match self {
+            QlFailure::Syntax => RejectClass::Text,
+            QlFailure::Statement(error) => match error.kind.class() {
+                QlErrorClass::Text => RejectClass::Text,
+                QlErrorClass::NoAccessPath => RejectClass::NoAccessPath,
+                QlErrorClass::Resolution => RejectClass::Resolution,
+            },
+            QlFailure::Cursor(_) | QlFailure::Refused(LegRefusal::Unbound) => RejectClass::Cursor,
+            QlFailure::Refused(LegRefusal::CapacityBusy | LegRefusal::LimitReached)
+            | QlFailure::ScanBusy => RejectClass::Capacity,
+            QlFailure::Leg(_) => RejectClass::Leg,
+            QlFailure::LegInternal | QlFailure::Stuck | QlFailure::Send(_) => RejectClass::Internal,
+        }
+    }
+
     /// A first round's refusals fold to one reply: a leg's error or
     /// a broken leg first, then a moved binding, then `LimitReached` when
     /// any leg was, else `CapacityBusy`.
@@ -462,6 +540,12 @@ pub(super) struct QueryCell {
     /// derivation of the node's secret; borrowed for one synchronous lookup
     /// at a time, never across a suspension (ADR-0238 I7).
     statements: RefCell<StatementCache>,
+    /// The handler's and the legs' counts; the cache's are the cache's own.
+    counts: Cell<QueryCounters>,
+    /// Each leg's program bytes as this cell's peer arm received it: the
+    /// test's tap on what executes.
+    #[cfg(test)]
+    pub(in crate::plane) legs_run: RefCell<Vec<Vec<u8>>>,
 }
 
 impl QueryCell {
@@ -485,7 +569,58 @@ impl QueryCell {
         Ok(QueryCell {
             leg_frame: RefCell::new(query_leg::LegFrame::reserved()),
             statements: RefCell::new(statements),
+            counts: Cell::new(QueryCounters::default()),
+            #[cfg(test)]
+            legs_run: RefCell::new(Vec::new()),
         })
+    }
+
+    /// One base-form call at `ql`'s exit: a statement when it carried no
+    /// cursor, and its page or its line's class.
+    fn note_answer(&self, first: bool, answered: Answered) {
+        let mut counts = self.counts.get();
+        if first {
+            counts.statements += 1;
+        }
+        match answered {
+            Answered::Page => counts.pages += 1,
+            Answered::Line(class) => counts.note_rejection(class),
+        }
+        self.counts.set(counts);
+    }
+
+    /// One leg on this cell whose residual ran out of fuel.
+    pub(in crate::plane) fn note_fuel_exhausted(&self) {
+        let mut counts = self.counts.get();
+        counts.fuel_exhaustions += 1;
+        self.counts.set(counts);
+    }
+
+    /// The cell's counters as MAINTAIN publishes them: the handler's and the
+    /// legs', and the statement cache's four as the cache counts them. The
+    /// plant leaves the cache's out: MAINTAIN copies its gauge alone.
+    pub(in crate::plane) fn counters(&self) -> QueryCounters {
+        let mut counters = self.counts.get();
+        if !cfg!(inf_canary_ql_cache_counts_unpublished) {
+            let statements = self.statements.borrow();
+            counters.cache_hits = statements.hits();
+            counters.cache_misses = statements.misses();
+            counters.cache_evictions = statements.evictions();
+            counters.cache_invalidations = statements.invalidations();
+        }
+        counters
+    }
+
+    /// The test's tap at the peer's leg arm: the program bytes it carries.
+    #[cfg(test)]
+    pub(in crate::plane) fn tap_leg(&self, leg: &QueryLeg<'_>) {
+        let program = match leg {
+            QueryLeg::Range { program, .. }
+            | QueryLeg::Count { program, .. }
+            | QueryLeg::Fetch { program, .. }
+            | QueryLeg::Scan { program, .. } => program,
+        };
+        self.legs_run.borrow_mut().push(program.to_vec());
     }
 
     /// `text` compiled against this cell's catalog through its cache: one

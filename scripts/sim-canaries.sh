@@ -1769,6 +1769,10 @@ ordered_rows=(
   # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
   # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
   "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
+  # `INF.QL EXPLAIN` renders the program bytes a leg of the statement carries, never a second
+  # derivation (ADR-0238 D2), read at a peer's leg arm. Planted, it renders the decoded access
+  # re-encoded with its residual dropped.
+  "inf_canary_explain_from_ast crate-test inf-server lib explain_is_what_a_leg_runs range: EXPLAIN is not the program a leg ran"
   # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
   # or item is at another position than the record it named. Planted, such a page passes.
   "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
@@ -2525,6 +2529,9 @@ ordered_rows=(
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::Page"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::WholeRead"
   "inf_canary_ql_await_holding_listed clippy inf-server inf_server::plane::query::query_leg::HereRead"
+  # MAINTAIN publishes the statement cache's hits, misses, evictions and invalidations with the
+  # cell's other `query_*` counters. Planted, it copies the cache's gauge and not its counts.
+  "inf_canary_ql_cache_counts_unpublished crate-test infinityd test:ql_page ql_counters query_cache_misses moves by its own count"
   # L5: every cell domain `used_memory` sums from the node's state is a cell-sum row of the
   # attribution domains. Planted, the statement cache's row is dropped from that list.
   "inf_canary_ql_cache_domain_unlisted crate-test inf-server lib every_node_memory_domain_is_a_cell_sum_attribution_domain query_statement_cache_bytes: no cell-sum domain row"
@@ -2547,6 +2554,10 @@ ordered_rows=(
   # ADR-0238 D5.1: the statement cache hashes under its own key. Planted, it hashes under the
   # fixed secret's derivation, and the chosen statements share one chain.
   "inf_canary_ql_cache_public_hash crate-test inf-query lib chosen_statements_spread_under_a_drawn_secret longest chain"
+  # Each base-form `INF.QL` call that reaches its handler's exit is counted in the arm that
+  # answers it, a page or its line's class. Planted, a page broken after its stream opened
+  # answers its line and counts nothing.
+  "inf_canary_ql_count_skips_abandoned crate-test inf-server lib query_counters_partition_every_answer query_rejections_internal by its own count"
   # A count page's body is `[count, scanned]`. Planted, the two are swapped.
   "inf_canary_ql_count_swapped crate-test inf-server lib a_count_page_is_the_cursor_then_its_count_then_what_it_scanned assertion"
   "inf_canary_ql_count_swapped crate-test infinityd test:ql_page ql_page_count page 0"
@@ -2600,6 +2611,9 @@ ordered_rows=(
   # One document's fuel is capped at (QL_SCAN_QUOTA − 2) × the scale (ADR-0245 D7.4), the
   # wire's reading of the cap. Planted, the cap is the value before a residual was charged.
   "inf_canary_ql_fuel_cap_built crate-test infinityd test:ql_page ql_page_fuel a residual past the cap is served"
+  # A leg whose residual runs out of fuel is counted on its cell where its error's line is
+  # chosen. Planted, the line is answered and nothing counted.
+  "inf_canary_ql_fuel_uncounted crate-test infinityd test:ql_page ql_counters query_fuel_exhaustions moves by its own count"
   # The coordinator places a leg's position in T by its pk: a pk of another
   # cell is the leg's internal error, never a pair (ADR-0141 D2).
   "inf_canary_ql_gather_foreign_pk crate-test inf-server lib a_pk_of_another_cell_is_the_legs_internal_error a foreign pk was taken"
@@ -2615,6 +2629,9 @@ ordered_rows=(
   "inf_canary_ql_kept_reply_pasted crate-test inf-server lib a_peer_legs_error_reaches_the_pump_as_an_error the relayed line is an error"
   # A resumed leg refused stale under a live binding: a line where none is allowed.
   "inf_canary_ql_live_binding_refused m45-ql-storm ql-line:"
+  # A statement rejection's class is its kind's: the missing index is its own class, apart
+  # from the catalog's. Planted, it is counted as a resolution.
+  "inf_canary_ql_no_access_path_as_resolution crate-test inf-server lib query_counters_partition_every_answer query_rejections_no_access_path by its own count"
   # A statement's last page carries the null cursor, never SCAN's "0".
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_rows a page is a two-element array"
   "inf_canary_ql_page_end_zero crate-test infinityd test:ql_page ql_page_none assertion"

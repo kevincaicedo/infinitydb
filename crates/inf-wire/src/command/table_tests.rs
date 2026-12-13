@@ -391,29 +391,57 @@ fn resolve_answers_as_the_model_over_every_shape_origin_argc_and_word() {
     }
 }
 
-/// The index finds a row by exactly its name in some letter case: its
-/// case spellings, every byte at every position, one byte short and long,
-/// and every legacy name, against the standard library's equality. No
-/// fixture name is a legacy `lookup`'s, so a name resolves in one table.
+/// The shipped `INF.QL` row as literals (ADR-0143 A2.5's P1 over a real
+/// row): written here, never read from the table.
+static SHIPPED_QL: Row<SubId> = Row {
+    name: "INF.QL",
+    internal: false,
+    shape: Shape::SubsOrOther,
+    own: Some((-2, SubId::Ql)),
+    subs: &[("EXPLAIN", 3, SubId::QlExplain)],
+};
+
+/// `resolve` answers the shipped `INF.QL` row as its literal over P1's axes:
+/// `EXPLAIN` in any letter case its sub-row at argc 3 and its arity error at
+/// any other argc, every other `argv[1]` the base form's statement.
+#[test]
+fn resolve_answers_the_shipped_query_row_as_its_literal() {
+    let row = TABLE.find(SHIPPED_QL.name.as_bytes()).expect("INF.QL is a shipped row");
+    let judged = judge_row(row, &SHIPPED_QL, &words_at_every_argc(), &words_at_argc_2_and_3());
+    assert!(judged.differs.is_empty(), "P1 differs on INF.QL: {:#?}", judged.differs);
+    assert_engaged(&SHIPPED_QL, &judged);
+}
+
+/// Both name indexes, the fixture's and the shipped table's, find a row by
+/// exactly its name in some letter case: each name and its case spellings,
+/// every byte at every position, one byte short and long, and every legacy
+/// name, against the standard library's equality over the fixture rows and
+/// over the rows the table lists, whatever rows a build holds. No fixture or
+/// shipped name is a legacy `lookup`'s, so a name resolves in one table, and
+/// every shipped row is found.
 #[test]
 fn the_index_agrees_with_case_insensitive_equality() {
     let mut spellings: Vec<Vec<u8>> = vec![Vec::new(), vec![b'T'; MAX_NAME_LEN + 1]];
     spellings.extend(COMMANDS.iter().map(|meta| meta.name.as_bytes().to_vec()));
-    for row in &FIXTURES {
-        let name = row.name.as_bytes();
-        assert!(crate::lookup(name).is_none(), "{} is in both tables", row.name);
-        assert_eq!(INDEX.find(name).map(|row| row.name), Some(row.name));
-        spellings.extend([name.to_ascii_lowercase(), mixed_case(name)]);
+    for name in FIXTURES.iter().map(|row| row.name).chain(rows().map(|row| row.name)) {
+        assert!(crate::lookup(name.as_bytes()).is_none(), "{name} is in both tables");
+        let name = name.as_bytes();
+        spellings.extend([name.to_vec(), name.to_ascii_lowercase(), mixed_case(name)]);
         spellings.push(name[..name.len() - 1].to_vec());
         spellings.extend([b"\0", b" ", b"X"].map(|more| [name, more].concat()));
         spellings.extend(substitutions(name));
     }
+    let mut found = BTreeSet::new();
     for spelling in spellings {
         let want = FIXTURES.iter().find(|row| row.name.as_bytes().eq_ignore_ascii_case(&spelling));
         let got = INDEX.find(&spelling);
         assert_eq!(got.map(|row| row.name), want.map(|row| row.name), "{spelling:?}");
-        // command-predicate-allow: the name index is judged on its own, beside the empty table
+        let listed = rows().find(|row| row.name.as_bytes().eq_ignore_ascii_case(&spelling));
+        // command-predicate-allow: the name index is judged against the shipped rows
         let shipped = resolve_name(&TABLE, &spelling);
-        assert!(shipped.is_none(), "the table has no row yet: {spelling:?}");
+        assert_eq!(shipped.map(|row| row.name), listed.map(|row| row.name), "{spelling:?}");
+        found.extend(shipped.map(|row| row.name));
     }
+    let every: BTreeSet<&str> = rows().map(|row| row.name).collect();
+    assert_eq!(found, every, "VACUOUS: a shipped row no spelling found");
 }

@@ -902,6 +902,14 @@ pub static MATRIX: &[Case] = &[
          full `TRYAGAIN scan capacity in use`; a refused statement is `ERR` and its \
          `docs/partiql-subset.md` §7 text",
     ),
+    skip(
+        &["INF.QL", "EXPLAIN", "SELECT * FROM docs WHERE price >= 0"],
+        "InfinityDB extension (M4.5-S12, ADR-0143 A2): `INF.QL EXPLAIN '<statement>'` compiles \
+         the statement as `INF.QL` would and runs nothing: one bulk string, the same bytes in \
+         RESP2 and RESP3, of newline-ended lines (namespace id, projection, limit, the access \
+         step with its index and bounds, the residual). A refused statement answers its line; a \
+         word after it, the arity error",
+    ),
     // --- INF.NS tiering keys (M4-S19, ADR-0062 — extension) ---
     skip(
         &["INF.NS", "CREATE", "hot", "MODE", "durable", "MEM-BUDGET", "64mb"],

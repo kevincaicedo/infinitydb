@@ -66,9 +66,10 @@ ENTRY_POINTS = (
     (TABLE_DIR + "table_tests.rs", "Case::judge", "S6", "resolve",
      "P1 judges resolve against its literal model"),
     (TABLE_DIR + "table_tests.rs", "the_index_agrees_with_case_insensitive_equality", "S6",
-     "resolve_name", "the name index judged beside the empty table"),
+     "resolve_name", "the name index judged against the shipped rows"),
     (FUZZ_TARGET, "<module>", "S6", "resolve", "the fuzz target drives resolve against its model"),
-    (FUZZ_TARGET, "<module>", "S6", "resolve_name", "the name index fuzzed beside the empty table"),
+    (FUZZ_TARGET, "<module>", "S6", "resolve_name",
+     "the name index fuzzed against the shipped rows"),
     (PLANE + "guard_parity_tests.rs", "halves", "S6", "resolve",
      "P2 resolves a program's argv as its owner would"),
     (PLANE + "guard_parity_tests.rs", "the_guard_halves_answer_as_the_old_lanes", "S5", None,
@@ -125,6 +126,7 @@ TABLE_DATA = {
     ("crates/inf-wire/src/command/table_tests.rs", "static FIXTURES"): 9,
     ("crates/inf-wire/src/command/table_tests.rs", "static FULL"): 16,
     ("crates/inf-wire/src/command/table_tests.rs", "static QUERY"): 2,
+    ("crates/inf-wire/src/command/table_tests.rs", "static SHIPPED_QL"): 2,
 }
 # The one function that reads a form's slot (`SubId::slot`, private to the table's module):
 # check_rows's mark. A read anywhere else is a number a list can be keyed by.

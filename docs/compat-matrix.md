@@ -20,7 +20,7 @@ both, plus a namespace-bound fan-out/tier lane
 (`tests/compat/tests/node_diff.rs`); node-topology deviations are pinned
 byte-exact there, never silently excused.
 
-**Corpus:** 698 compared executions · 90 documented deviations · 0 tolerated failures.
+**Corpus:** 698 compared executions · 91 documented deviations · 0 tolerated failures.
 **Surface:** 93 commands — 41 full · 45 partial · 0 stub · 4 extension · 3 internal.
 
 Status vocabulary: `full` = behavior-contract equivalent (recorded deviations
@@ -296,6 +296,7 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 - InfinityDB extension (M4.5-S11): a `SELECT COUNT(*)` page is the cursor, then this page's count and what it examined (index entries; a point's one record; `.SCAN`'s records), two integers; a client sums the pages
 - InfinityDB extension (M4.5-S11, ADR-0172 D1): a cursor that does not decode or is another statement's is `ERR invalid cursor`, as `SCAN` answers; an index cursor whose index, namespace or cell count moved is `ERR stale query, re-issue the statement`; a `.SCAN` cursor whose run, namespace or table changed is `ERR scan restarted, re-issue the statement`, and a `COUNT(*)` summed before it is void
 - InfinityDB extension (M4.5-S11, ADR-0172 D1): an index that cannot serve answers `TRYAGAIN index capacity in use` or `ERR index limit reached`, a scan pace that is full `TRYAGAIN scan capacity in use`; a refused statement is `ERR` and its `docs/partiql-subset.md` §7 text
+- InfinityDB extension (M4.5-S12, ADR-0143 A2): `INF.QL EXPLAIN '<statement>'` compiles the statement as `INF.QL` would and runs nothing: one bulk string, the same bytes in RESP2 and RESP3, of newline-ended lines (namespace id, projection, limit, the access step with its index and bounds, the residual). A refused statement answers its line; a word after it, the arity error
 
 ### The `JSON.*` family
 

@@ -66,6 +66,8 @@ pub enum SubId {
     IdxRebuild,
     /// `INF.QL <statement>`
     Ql,
+    /// `INF.QL EXPLAIN <statement>`
+    QlExplain,
     #[cfg(test)]
     Test0,
     #[cfg(test)]
@@ -104,28 +106,29 @@ impl SubId {
             SubId::IdxList => 2,
             SubId::IdxRebuild => 3,
             SubId::Ql => 4,
+            SubId::QlExplain => 5,
             #[cfg(test)]
-            SubId::Test0 => 5,
+            SubId::Test0 => 6,
             #[cfg(test)]
-            SubId::Test1 => 6,
+            SubId::Test1 => 7,
             #[cfg(test)]
-            SubId::Test2 => 7,
+            SubId::Test2 => 8,
             #[cfg(test)]
-            SubId::Test3 => 8,
+            SubId::Test3 => 9,
             #[cfg(test)]
-            SubId::Test4 => 9,
+            SubId::Test4 => 10,
             #[cfg(test)]
-            SubId::Test5 => 10,
+            SubId::Test5 => 11,
             #[cfg(test)]
-            SubId::Test6 => 11,
+            SubId::Test6 => 12,
             #[cfg(test)]
-            SubId::Test7 => 12,
+            SubId::Test7 => 13,
             #[cfg(test)]
-            SubId::Test8 => 13,
+            SubId::Test8 => 14,
             #[cfg(test)]
-            SubId::Test9 => 14,
+            SubId::Test9 => 15,
             #[cfg(test)]
-            SubId::Test10 => 15,
+            SubId::Test10 => 16,
         }
     }
 }
@@ -522,23 +525,43 @@ pub fn rows() -> ListedRows {
     ROWS.iter().map(listed)
 }
 
+/// `INF.QL EXPLAIN '<statement>'` (ADR-0143 A2.4): the statement compiled as
+/// the base form compiles it, and its program's text answered; nothing runs,
+/// so it fans nothing. Any other `argv[1]` is the base form's statement, so a
+/// misspelt `EXPLAIN` reaches the compiler and is its typed refusal.
+const QL_SUBS: [SubRow; 1] = [SubRow {
+    name: "EXPLAIN",
+    form: Form {
+        sub: SubId::QlExplain,
+        arity: 3,
+        flags: CmdFlags::NONE,
+        unavailable: WhenUnavailable::Refused,
+        subscriber: InSubscriberMode::Refused,
+        fan: Fan::Local,
+    },
+}];
+
 /// `INF.QL '<statement>' [cursor]` (ADR-0143 A2): one statement of the
 /// PartiQL subset, answered as one page, run on the connection's cell, the
 /// statement's coordinator. The namespace read is the statement's `FROM`;
 /// a connection whose own namespace is unavailable, or in RESP2's
-/// subscriber mode, takes the guard's line.
+/// subscriber mode, takes the guard's line. The base form of a row whose
+/// one sub-row is `EXPLAIN`.
 const INF_QL: CommandRow = CommandRow {
     id: TableId::InfQl,
     name: "INF.QL",
     row_flags: CmdFlags::NONE,
-    forms: Forms::Plain(Form {
-        sub: SubId::Ql,
-        arity: -2,
-        flags: CmdFlags::NONE,
-        unavailable: WhenUnavailable::Refused,
-        subscriber: InSubscriberMode::Refused,
-        fan: Fan::ByStatement,
-    }),
+    forms: Forms::SubsOrOther {
+        base: Form {
+            sub: SubId::Ql,
+            arity: -2,
+            flags: CmdFlags::NONE,
+            unavailable: WhenUnavailable::Refused,
+            subscriber: InSubscriberMode::Refused,
+            fan: Fan::ByStatement,
+        },
+        subs: &QL_SUBS,
+    },
 };
 
 /// The table. A bench's liveness leg sends `INF.QL`, the one row every

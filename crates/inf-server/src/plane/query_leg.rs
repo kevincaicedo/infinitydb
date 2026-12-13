@@ -149,6 +149,8 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     scratch: &mut ReplyStream,
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
+    #[cfg(test)]
+    shared.query.tap_leg(&leg);
     let mut frame = shared.query.leg_frame.borrow_mut();
     let answer = match leg {
         // A scan leg meets its cell's pace (ADR-0241 D6), after the checks
@@ -438,7 +440,7 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             debug_assert!(false, "a scan leg's head fits its gap");
             dropped(bytes, ERR_LEG_INTERNAL)
         }
-        Some(Ok(Err(error))) => dropped(bytes, error_text(error)),
+        Some(Ok(Err(error))) => dropped(bytes, leg_error_line(&shared.query, error)),
     };
     (answer, units)
 }
@@ -467,7 +469,9 @@ fn scan_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             shared.scan.note_restart(cause);
             scan_whole(ScanEnd::Restart, ScanCounts::default())
         }
-        Some(Ok(Err(error))) => return (dropped(bytes, error_text(error)), units),
+        Some(Ok(Err(error))) => {
+            return (dropped(bytes, leg_error_line(&shared.query, error)), units);
+        }
         Some(Ok(Ok((matched, examined, next)))) => {
             shared.scan.note_leg(matches!(next, Some(ScanPosition::InGroup { .. })));
             let end = if next.is_some() { ScanEnd::Budget } else { ScanEnd::Exhausted };
@@ -768,7 +772,7 @@ fn fetch_read<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Fetched::Line(ERR_LEG_INTERNAL)
         }
         Err(LegError::Unfit) => Fetched::Unfit(record.to_vec()),
-        Err(error) => Fetched::Line(error_text(error)),
+        Err(error) => Fetched::Line(leg_error_line(&shared.query, error)),
     })
 }
 
@@ -851,7 +855,7 @@ fn point_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     bytes.clear();
     let (matched, examined) = match counted {
         Ok(counts) => counts,
-        Err(error) => return Some(dropped(bytes, error_text(error))),
+        Err(error) => return Some(dropped(bytes, leg_error_line(&shared.query, error))),
     };
     let position = (examined > 0).then_some(LegPosition { key: b"", pk: key });
     let reply = CountReply { end: CountEnd::Exhausted, position, matched, examined };
@@ -914,7 +918,7 @@ fn range_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             debug_assert!(false, "a leg's head fits its bound");
             dropped(bytes, ERR_LEG_INTERNAL)
         }
-        Ok(Some(Err(error))) => dropped(bytes, error_text(error)),
+        Ok(Some(Err(error))) => dropped(bytes, leg_error_line(&shared.query, error)),
         Err(refusal) => match leg_refusal(refusal) {
             Ok(refusal) => whole(bytes, LegEnd::Refused(refusal)),
             Err(line) => dropped(bytes, line),
@@ -984,7 +988,7 @@ fn count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             encode_count_reply(&reply, bytes);
             return Some(Answer::Frame(0));
         }
-        Ok(Some(Err(error))) => return Some(dropped(bytes, error_text(error))),
+        Ok(Some(Err(error))) => return Some(dropped(bytes, leg_error_line(&shared.query, error))),
         Err(refusal) => match leg_refusal(refusal) {
             Ok(refusal) => CountReply { end: CountEnd::Refused(refusal), ..none },
             Err(line) => return Some(dropped(bytes, line)),
@@ -1044,12 +1048,20 @@ fn leg_refusal(refusal: IndexReadRefusal) -> Result<LegRefusal, &'static str> {
 
 pub(super) const ERR_LEG_INTERNAL: &str = "ERR internal: query leg";
 
-/// The statement's error line for a leg's error.
-fn error_text(error: LegError) -> &'static str {
+/// The statement's error line for a leg's error, the one map from a
+/// [`LegError`] to its line, counted on the cell that ran the leg: it takes
+/// the cell's counters, so no caller reaches a line without them. The plant
+/// answers the fuel line and counts nothing.
+fn leg_error_line(query: &super::QueryCell, error: LegError) -> &'static str {
     use inf_query::predicate::PredicateEvalError;
     match error {
         LegError::BadResumeKey => "ERR invalid cursor",
-        LegError::Predicate(PredicateEvalError::FuelExhausted) => "ERR predicate fuel exhausted",
+        LegError::Predicate(PredicateEvalError::FuelExhausted) => {
+            if !cfg!(inf_canary_ql_fuel_uncounted) {
+                query.note_fuel_exhausted();
+            }
+            "ERR predicate fuel exhausted"
+        }
         LegError::Predicate(PredicateEvalError::TooManyEntries) => {
             "ERR path examined too many entries"
         }
