@@ -914,8 +914,10 @@ fn document(client: &mut Client, key: &str) -> Value {
 /// read back as written after the node is killed and restarted; a creation
 /// whose filter is the last segment answers the missing-path reply, and the
 /// node serves on. The `inf_canary_filter_delta` plant logs the filter
-/// write as a delta of its path with each filter read as `*`, which replays
-/// onto every element: the restarted document differs, red.
+/// write as a delta of its path with each filter read as `*`: its replay
+/// meets every element, and the boot fail-stops on the replayed delta
+/// (`replay apply failed`), or the restarted node reads another document,
+/// red.
 #[test]
 fn filter_writes_read_back_as_written_after_a_restart() {
     let dir = dir("restart");
