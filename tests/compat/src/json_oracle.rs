@@ -298,6 +298,15 @@ pub static JSON_CASES: &[JsonCase] = &[
     c("filter-get-exists", &["JSON.GET", "f", "$.items[?(@.price)].n"], true, "ADR-0246"),
     c("filter-get-float", &["JSON.GET", "f", "$.items[?(@.price == 10.0)].n"], true, "ADR-0246"),
     c("filter-get-dquote", &["JSON.GET", "f", r#"$.items[?(@.n == "c")].price"#], true, "ADR-0246"),
+    // The guide's other values under a filter: an object's members, booleans
+    // in order (`false < true`), a bare `@` over scalars, an explicit `null`
+    // and a container each under a comparison with a number.
+    c("filter-values-set", &["JSON.SET", "fv", "$", FILTER_VALUES], false, "ADR-0246"),
+    c("filter-get-members", &["JSON.GET", "fv", "$.o[?(@.tag)]"], true, "ADR-0246"),
+    c("filter-get-bool-order", &["JSON.GET", "fv", "$.flags[?(@ < true)]"], true, "ADR-0246"),
+    c("filter-get-bare", &["JSON.GET", "fv", "$.nums[?(@ > 1)]"], true, "ADR-0246"),
+    c("filter-get-null-value", &["JSON.GET", "fv", "$.items[?(@.p < 10)]"], true, "ADR-0246"),
+    c("filter-get-container", &["JSON.GET", "fv", "$.items[?(@.p == 5)]"], true, "ADR-0246"),
     c("filter-get-string-lt", &["JSON.GET", "f", "$.items[?(@.n > 'a')].n"], true, "ADR-0246"),
     c("filter-get-index", &["JSON.GET", "f", "$.items[?(@.t[0] == 'z')].n"], true, "ADR-0246"),
     c("filter-get-descend", &["JSON.GET", "f", "$..[?(@.n == 'b')].price"], true, "ADR-0246"),
@@ -373,6 +382,13 @@ pub static JSON_CASES: &[JsonCase] = &[
 const FILTER_DOCUMENT: &str = concat!(
     r#"{"items":[{"price":5,"n":"a","t":["x","y"]},"#,
     r#"{"price":12,"n":"b","t":["z"]},{"price":10,"n":"c","t":[]}]}"#,
+);
+
+/// The document the value cases read: members, booleans, scalars, and a
+/// `null`, a number, an array and an object under one name.
+const FILTER_VALUES: &str = concat!(
+    r#"{"o":{"a":{"tag":1},"b":{"x":2}},"flags":[false,true],"nums":[1,2,3],"#,
+    r#""items":[{"p":null},{"p":5},{"p":[5]},{"p":{"q":5}}]}"#,
 );
 
 /// The placeholder `filter-fuel-setup` writes for its generated document.
