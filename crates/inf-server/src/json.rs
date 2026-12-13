@@ -45,7 +45,7 @@ use inf_store::{
     SetExpire, StoreMut,
 };
 use inf_wire::{CommandId, Domain, Protocol, Refusal, RespWriter};
-use path::{EditLog, JsonPath};
+use path::{CommandPaths, EditLog, JsonPath};
 
 use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
 use crate::limits::FixedShape;
@@ -288,8 +288,9 @@ fn answer<'w, 'b>(
 /// Compile through the per-cell cache (S10), cloning the path out of the
 /// cache borrow. A program owns cell-local `Rc` bytes, so a cache hit clone
 /// is allocation-free without holding the `RefCell` guard across later
-/// command work (ADR-0043 D1); a filter path's VMs are built here, once a
-/// path a command, before any read (ADR-0246 D3).
+/// command work (ADR-0043 D1); a filter path's VMs are built here, before
+/// any read, once a distinct filter path a command (`CommandPaths`,
+/// ADR-0246 D3).
 fn compile(store: &CellStore, cx: &ConnCx, text: &[u8]) -> Result<JsonPath, ReplyError<'static>> {
     let mut cache = cx.node.path_cache.borrow_mut();
     match cache.get_or_compile(text, store.doc_max_path_bytes()) {
@@ -683,10 +684,13 @@ fn get_build<'a>(
         GetForm::Paths(paths) => paths,
     };
     // Compile every path before touching the store (cheap misses beat a
-    // half-evaluated command), collecting owned programs.
-    let mut programs = Vec::with_capacity(paths.len());
-    for path in paths {
-        programs.push(compile(store, cx, path)?);
+    // half-evaluated command), collecting owned programs; a repeated filter
+    // path reads the VMs its first occurrence built (ADR-0246 D3).
+    let mut programs = CommandPaths::with_capacity(paths.len());
+    for &path in paths {
+        if !programs.repeat(path) {
+            programs.push(path, compile(store, cx, path)?);
+        }
     }
     match open_stream(&args, store, argv.arg(1), cx, now) {
         Some(WholeOpen::Opened) => return Ok(()),
@@ -699,8 +703,9 @@ fn get_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(programs.len());
-    for (program, path) in programs.iter_mut().zip(paths) {
+    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(paths.len());
+    for (at, path) in paths.iter().enumerate() {
+        let program = programs.argument(at);
         let evaluation = program.eval(read.root, &limits, reply.meter())?;
         let Some(tree) = path_reply(program, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
@@ -2470,7 +2475,7 @@ mod tests {
         }
     }
 
-    /// ADR-0246 D4, OD-5 (b): a test past `QL_PREDICATE_FUEL` refuses the
+    /// ADR-0246 D4: a test past `QL_PREDICATE_FUEL` refuses the
     /// command with INF.QL's text and its own counter, the meter's unmoved;
     /// `JSON.MGET` refuses whole, no element. The `inf_canary_filter_fuel_uncapped`
     /// plant answers it, red.
@@ -2500,6 +2505,31 @@ mod tests {
         }
         let read: [&[u8]; 3] = [b"JSON.GET", b"s", path];
         assert_eq!(run(&read, &mut store, &cx, now), b"$13\r\n[{\"t\":[0,1]}]\r\n");
+    }
+
+    /// ADR-0246 D3: a `JSON.GET` builds a filter path's VMs once a distinct
+    /// text. A repeated filter argument reads its first occurrence's build and
+    /// never reaches the path cache, where a repeated plain path is a cache hit
+    /// an argument; every argument answers. Building per argument (each its
+    /// own lookup and VMs) counts three more hits, red.
+    #[test]
+    fn a_repeated_filter_path_builds_once_a_command() {
+        let (mut keyspace, cx) = limited_stores(&[None], r#"{"a":[{"p":1},{"p":5}]}"#);
+        let now = Nanos::from_millis(3);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let filter = b"$.a[?(@.p > 1)]".as_slice();
+        let plain = b"$.a[0].p".as_slice();
+        let argv: [&[u8]; 7] = [b"JSON.GET", b"d", filter, plain, filter, filter, plain];
+        let counts = || {
+            let cache = cx.node.path_cache.borrow();
+            (cache.hits(), cache.misses())
+        };
+        let (hits, misses) = counts();
+        let reply = run(&argv, &mut store, &cx, now);
+        let text = String::from_utf8_lossy(&reply);
+        assert_eq!(text.matches(r#"[{"p":5}]"#).count(), 3, "each filter argument: {text}");
+        assert_eq!(text.matches("[1]").count(), 2, "each plain argument: {text}");
+        assert_eq!(counts(), (hits + 1, misses + 2), "one lookup a distinct filter text");
     }
 
     /// The write the node replays after a restart (ADR-0244 F3's wire leg)

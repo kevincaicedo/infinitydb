@@ -12,6 +12,7 @@ use inf_doc::path::{
 };
 
 use super::reply::ReplyError;
+use std::collections::BTreeMap;
 
 pub(super) enum JsonPath {
     Plain(PathProgram),
@@ -29,7 +30,8 @@ pub(super) enum EditLog<'p> {
 
 impl JsonPath {
     /// The cached compile's arm, a filter path's VMs built here, before any
-    /// read (the record's OD-3: once a filter path a command).
+    /// read; a command with more than one path builds through
+    /// [`CommandPaths`], once a distinct filter path (ADR-0246 D3).
     pub(super) fn new(compiled: &CompiledPath) -> Result<JsonPath, ReplyError<'static>> {
         match compiled {
             CompiledPath::Plain(program) => Ok(JsonPath::Plain(program.clone())),
@@ -109,6 +111,53 @@ impl JsonPath {
             }
             JsonPath::Filtered(path) => path.into_parent(),
         }
+    }
+}
+
+/// A command's path arguments, compiled before any read (ADR-0246 D3): one
+/// `JsonPath` a distinct filter path text, so an argument that repeats one
+/// reads the VMs its first occurrence built and pays no build of its own.
+/// Keyed by text, the cache's own key (a compiled path is a function of its
+/// text), so a cache off or an eviction between two occurrences still builds
+/// once. The map is ordered, no hashing, and holds at most an argv's paths.
+pub(super) struct CommandPaths<'t> {
+    distinct: Vec<JsonPath>,
+    /// Each argument's entry of `distinct`, in argument order.
+    slots: Vec<usize>,
+    built: BTreeMap<&'t [u8], usize>,
+}
+
+impl<'t> CommandPaths<'t> {
+    pub(super) fn with_capacity(arguments: usize) -> CommandPaths<'t> {
+        CommandPaths {
+            distinct: Vec::with_capacity(arguments),
+            slots: Vec::with_capacity(arguments),
+            built: BTreeMap::new(),
+        }
+    }
+
+    /// The next argument, when its text is a filter path an earlier one
+    /// built: its slot taken, `true`. Else `false`, and the caller compiles.
+    pub(super) fn repeat(&mut self, text: &[u8]) -> bool {
+        let Some(&slot) = self.built.get(text) else { return false };
+        self.slots.push(slot);
+        true
+    }
+
+    /// The next argument, compiled from `text`.
+    pub(super) fn push(&mut self, text: &'t [u8], path: JsonPath) {
+        let slot = self.distinct.len();
+        if let JsonPath::Filtered(_) = path {
+            let earlier = self.built.insert(text, slot);
+            debug_assert!(earlier.is_none(), "a built text repeats through `repeat`");
+        }
+        self.distinct.push(path);
+        self.slots.push(slot);
+    }
+
+    /// The `at`-th argument's path.
+    pub(super) fn argument(&mut self, at: usize) -> &mut JsonPath {
+        &mut self.distinct[self.slots[at]]
     }
 }
 
