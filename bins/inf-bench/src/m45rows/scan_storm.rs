@@ -204,11 +204,7 @@ impl Leg {
                     (0..PRICE_OBJECTS).map(|n| format!(r#"{{"b":{n}}}"#)).collect();
                 format!(r#"{{"a":[{}]}}"#, objects.join(","))
             }
-            Leg::Meter => {
-                let keys: Vec<String> =
-                    (0..METER_KEYS).map(|k| format!(r#""k{k:05}":0"#)).collect();
-                format!(r#"{{"o":{{{}}}}}"#, keys.join(","))
-            }
+            Leg::Meter => meter_record(METER_KEYS),
             Leg::Control | Leg::ControlAgain | Leg::Live | Leg::Expired => {
                 format!(r#"{{"v":{i},"pad":"{}"}}"#, "x".repeat(104))
             }
@@ -243,6 +239,13 @@ fn hop_terms(hops: u64) -> String {
 /// `meter`'s residual: `meter_hops` failed hops.
 fn meter_filter() -> String {
     hop_terms(meter_hops())
+}
+
+/// A record of `meter`'s shape: one object of `keys` keys, `k00000` on,
+/// each of which a failed hop passes.
+fn meter_record(keys: u64) -> String {
+    let keys: Vec<String> = (0..keys).map(|k| format!(r#""k{k:05}":0"#)).collect();
+    format!(r#"{{"o":{{{}}}}}"#, keys.join(","))
 }
 
 /// One cell's reading over a leg's window: its loop window (`over` counts
@@ -741,20 +744,24 @@ fn cap_matches(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// `METER_B` on the node (the command meter's B, ADR-0217 D6): one `meter`
-/// record answers count pages under `meter_filter`'s hops and the meter's
-/// typed error under two hops more. So the node's B lies within two hops,
-/// 2¹⁷ charges, above this generator's `meter` records, and a `meter` leg's
-/// record passes a leg's units yet is never refused.
+/// `METER_B` on the node (the command meter's B, ADR-0217 D6): under
+/// `meter`'s own statement, a `meter` record is answered count pages, and a
+/// record wider by two hops' charges spread over its hops is answered the
+/// meter's typed error. So the node's B lies within two hops, 2¹⁷ charges,
+/// above this generator's `meter` records, and a `meter` leg's record passes
+/// a leg's units yet is never refused. The hops stay one statement's, under
+/// its 64 distinct paths.
 fn meter_matches(port: u16) -> Result<(), String> {
     create_ns(port, "meter_b")?;
-    let mut stream = one_record(port, "meter_b", &Leg::Meter.record(0))?;
-    for (hops, served) in [(meter_hops(), true), (meter_hops() + 2, false)] {
-        let statement = count_statement("meter_b", &format!(" WHERE {}", hop_terms(hops)));
+    let statement = count_statement("meter_b", &Leg::Meter.filter());
+    let wider = METER_KEYS + (2 * METER_KEYS).div_ceil(meter_hops());
+    for (keys, served) in [(METER_KEYS, true), (wider, false)] {
+        let mut stream = one_record(port, "meter_b", &meter_record(keys))?;
         if drain_refused(&mut stream, &statement, METER_REFUSAL)? == served {
             return Err(format!(
-                "the node's meter is not this generator's B {METER_B}: {hops} hops over \
-                 {METER_KEYS} keys {}",
+                "the node's meter is not this generator's B {METER_B}: {} hops over {keys} keys \
+                 {}",
+                meter_hops(),
                 if served { "refused" } else { "served" }
             ));
         }
