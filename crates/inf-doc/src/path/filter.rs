@@ -191,7 +191,7 @@ fn err<T>(offset: usize, kind: PathErrorKind) -> Result<T, PathError> {
 }
 
 /// One operand before or after a comparison.
-enum Operand {
+enum Term {
     Path(PathProgram),
     Literal(FilterLiteral),
 }
@@ -364,21 +364,19 @@ fn parse_test(text: &[u8], at: usize) -> Result<(Built, usize), PathError> {
     };
     let Some((op, width)) = cmp else {
         return match left {
-            Operand::Path(path) => Ok((leaf(FilterNode::Exists(path)), next)),
-            Operand::Literal(_) => err(at, PathErrorKind::FilterOperand),
+            Term::Path(path) => Ok((leaf(FilterNode::Exists(path)), next)),
+            Term::Literal(_) => err(at, PathErrorKind::FilterOperand),
         };
     };
     let right_at = skip_ws(text, cmp_at + width);
     let (right, end) = parse_operand(text, right_at)?;
     let node = match (left, right) {
-        (Operand::Path(path), Operand::Literal(literal)) => {
-            FilterNode::Compare { path, op, literal }
-        }
-        (Operand::Literal(literal), Operand::Path(path)) => {
+        (Term::Path(path), Term::Literal(literal)) => FilterNode::Compare { path, op, literal },
+        (Term::Literal(literal), Term::Path(path)) => {
             FilterNode::Compare { path, op: op.mirrored(), literal }
         }
-        (Operand::Path(_), Operand::Path(_)) => return err(right_at, PathErrorKind::FilterOperand),
-        (Operand::Literal(_), Operand::Literal(_)) => {
+        (Term::Path(_), Term::Path(_)) => return err(right_at, PathErrorKind::FilterOperand),
+        (Term::Literal(_), Term::Literal(_)) => {
             return err(right_at, PathErrorKind::FilterOperand);
         }
     };
@@ -395,28 +393,28 @@ fn leaf(node: FilterNode) -> Built {
     clippy::arithmetic_side_effects,
     reason = "bound: the keyword's length is added only after text[at..] starts with it"
 )]
-fn parse_operand(text: &[u8], at: usize) -> Result<(Operand, usize), PathError> {
+fn parse_operand(text: &[u8], at: usize) -> Result<(Term, usize), PathError> {
     match text.get(at) {
         Some(b'@') => {
             let (path, next) = parse_rel_path(text, at)?;
-            Ok((Operand::Path(path), next))
+            Ok((Term::Path(path), next))
         }
         Some(b'\'') | Some(b'"') => {
             let (bytes, next) = parse_quoted(text, at)?;
             let Ok(string) = String::from_utf8(bytes) else {
                 return err(at, PathErrorKind::InvalidUtf8);
             };
-            Ok((Operand::Literal(FilterLiteral::Str(string)), next))
+            Ok((Term::Literal(FilterLiteral::Str(string)), next))
         }
         Some(b'-') | Some(b'0'..=b'9') => {
             let (literal, next) = parse_number(text, at)?;
-            Ok((Operand::Literal(literal), next))
+            Ok((Term::Literal(literal), next))
         }
         Some(&b) if starts_shorthand(b) => {
             let (word, next) = take_shorthand(text, at);
             match word.as_slice() {
-                b"true" => Ok((Operand::Literal(FilterLiteral::Bool(true)), next)),
-                b"false" => Ok((Operand::Literal(FilterLiteral::Bool(false)), next)),
+                b"true" => Ok((Term::Literal(FilterLiteral::Bool(true)), next)),
+                b"false" => Ok((Term::Literal(FilterLiteral::Bool(false)), next)),
                 // `null`, and a function's name before its `(`.
                 _ => err(at, PathErrorKind::FilterOperand),
             }
