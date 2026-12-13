@@ -32,10 +32,11 @@ pub const QL_SCAN_QUOTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(2_048 - 1);
 /// 4 by the probe's rule: the greatest scale whose unit, at the worst
 /// probed record, costs at most a unit's 167 ns allowance under the loop's
 /// share (ADR-0241 D6). Each shape is read at a record of many steps and at
-/// its least record, whose fixed cost its fewest units carry once the scale
-/// rounds its few steps up (an empty array under an `IN`, three steps, is
-/// past the allowance as one unit at 4 and reads 2). Owner: an `INF.QL` leg.
-/// Crossing: none; a term.
+/// its least record, the fewest units of any record its filter judges, of
+/// its members or without its path, whose fixed cost those units carry once
+/// the scale rounds its few steps up. The subset document's §6 states the
+/// value and the cap as built, held to these consts by a test. Owner: an
+/// `INF.QL` leg. Crossing: none; a term.
 pub const QL_RESIDUAL_STEPS_PER_WORK: NonZeroU64 = NonZeroU64::MIN.saturating_add(1);
 const _: () = assert!(QL_RESIDUAL_STEPS_PER_WORK.get() <= 4, "the scale's band is 1 to 4");
 
@@ -211,5 +212,42 @@ impl StatementCacheCapacity {
 impl Default for StatementCacheCapacity {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QL_PREDICATE_FUEL, QL_RESIDUAL_STEPS_PER_WORK};
+
+    /// `4092` as `4,092`: the subset document's numerals.
+    fn thousands(value: u64) -> String {
+        let digits = value.to_string();
+        let mut out = String::new();
+        for (index, digit) in digits.chars().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(digit);
+        }
+        out
+    }
+
+    /// The subset document's §6 states the cap a client reads and its scale
+    /// as built (ADR-0241 A2.2's L8 line): a copy of two consts, held here.
+    /// Red on either line missing from §6 or reading another value.
+    #[test]
+    fn the_subset_documents_cap_is_the_built_one() {
+        let doc = include_str!("../../../docs/partiql-subset.md");
+        let section = doc.split("\n## ").find(|s| s.starts_with("6. ")).expect("§6");
+        let text = section.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cap =
+            format!("capped at `QL_PREDICATE_FUEL`, {} as built", thousands(QL_PREDICATE_FUEL));
+        assert!(text.contains(&cap), "§6 lacks \"{cap}\"");
+        let scale = format!("`QL_RESIDUAL_STEPS_PER_WORK`, {QL_RESIDUAL_STEPS_PER_WORK} as built");
+        assert!(text.contains(&scale), "§6 lacks \"{scale}\"");
+        assert_eq!(thousands(4_092), "4,092");
+        assert_eq!(thousands(2_046), "2,046");
+        assert_eq!(thousands(1_048_576), "1,048,576");
+        assert_eq!(thousands(2), "2");
     }
 }
