@@ -3,7 +3,10 @@
 //! trip, `parent()` against the retired parse-pop-encode route, the
 //! persisted `0x08` refusal, and the walk's charge of a test's fuel. The
 //! predicate VM judges filters behind the seam; here a test filter stands
-//! in, so these rows pin the walk and the grammar, not a verdict.
+//! in, so these rows pin the walk and the grammar, not a verdict. Last, the
+//! retired rejection: no line of the path module, `docs/` or `website/src/`
+//! keeps its kind or text, or a sentence that filters are refused or not
+//! built.
 
 #![allow(
     clippy::disallowed_methods,
@@ -327,4 +330,66 @@ fn apply_filtered_edits_the_selected_children() {
     assert_eq!(outcome.applied, 2);
     let (got, want) = (outcome.document.expect("edited"), plain.document.expect("edited"));
     assert_eq!(got.as_bytes(), want.as_bytes());
+}
+
+/// Every file under `dir`, recursively, in name order.
+fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            files_under(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// ADR-0246 D7 and F4: the M3 rejection leaves the tree in the change that
+/// builds filters. Its kind and text are gone from the path module, and no
+/// published line, read with the line after it (a sentence may wrap), says
+/// that filter expressions are refused, unsupported, planned or still to
+/// come.
+#[test]
+fn the_retired_rejection_is_nowhere_in_the_tree() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in ["src/path", "../../docs", "../../website/src"] {
+        files_under(&root.join(dir), &mut files);
+    }
+    let code = ["FilterUnsupported", "filter expressions are not supported", "planned for M4.5"];
+    let said = [
+        "not supported",
+        "not in this grammar",
+        "refused today",
+        "is refused with",
+        "not built",
+        "come next",
+        "comes next",
+        "moved to m4",
+        "planned",
+        "still to be",
+        "adr-0024",
+    ];
+    let mut read = 0;
+    let mut found = Vec::new();
+    for file in &files {
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        read += 1;
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let window = format!("{line} {}", lines.get(at + 1).unwrap_or(&"")).to_lowercase();
+            let names_rejection = code.iter().any(|needle| line.contains(needle));
+            let says_refused = line.to_lowercase().contains("filter expression")
+                && said.iter().any(|word| window.contains(word));
+            if names_rejection || says_refused {
+                found.push(format!("{}:{}: {line}", file.display(), at + 1));
+            }
+        }
+    }
+    assert!(read >= 40, "{read} files read under the path module, docs/ and website/src/");
+    assert!(found.is_empty(), "the retired rejection is still said:\n{}", found.join("\n"));
 }

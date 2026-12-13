@@ -362,9 +362,12 @@ rows=(
   "inf_canary_fetch_uncharged crate-test inf-store lib an_excluded_record_is_a_charged_fetch"
   "inf_canary_fetch_uncharged crate-test inf-store test:index_alias a_write_set_of_aliases_is_charged_per_record_fetch"
   "inf_canary_filter_delta crate-test inf-server lib a_filter_write_logs_its_full_image"
+  "inf_canary_filter_delta crate-test infinityd test:json_filter filter_writes_read_back_as_written_after_a_restart"
   "inf_canary_filter_fuel_uncapped crate-test inf-server lib a_test_past_the_fuel_cap_refuses_the_command"
+  "inf_canary_filter_fuel_uncapped crate-test infinityd test:json_filter the_fuel_cap_answers_alike_on_both_surfaces"
   "inf_canary_filter_op_persisted crate-test inf-doc test:path_filter a_persisted_filter_op_is_refused"
-  "inf_canary_filter_second_evaluator crate-test inf-server test:json_commands filter_paths_select_by_the_predicate_vm"
+  "inf_canary_filter_op_persisted crate-test inf-store test:doc_durability replay_refuses_a_delta_whose_program_holds_a_filter"
+  "inf_canary_filter_second_evaluator crate-test infinityd test:json_filter filter_verdicts_agree_on_three_surfaces"
   "inf_canary_filter_uncharged crate-test inf-server lib a_filter_row_answers_at_its_own_charge"
   # D10: the death side shrinks without clearing (a no-op past the length).
   "inf_canary_death_scratch_kept crate-test inf-store lib death_scratch_is_released_after_a_large_death_and_a_large_backfill"

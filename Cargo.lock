@@ -548,6 +548,7 @@ name = "infinityd"
 version = "0.0.0"
 dependencies = [
  "inf-alloc",
+ "inf-doc",
  "inf-fabric",
  "inf-foundation",
  "inf-log",
@@ -557,6 +558,7 @@ dependencies = [
  "inf-server",
  "inf-store",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

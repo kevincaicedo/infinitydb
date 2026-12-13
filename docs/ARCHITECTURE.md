@@ -1303,6 +1303,15 @@ with no intermediate tree.
 program, cached per cell in a bounded LRU. The compiled bytes are the
 program, so the same bytes can be cached and written to the log.
 
+**Filters.** A path may hold filter expressions (`[?(@.price < 10)]`). A
+filter's predicate is judged by the predicate VM that `INF.QL` statements
+run, reached through one seam the walk calls for each child it tests, so a
+filter and the same `WHERE` clause give one verdict. A path that holds a
+filter is cached in memory only and never written to the log: a write
+through one logs the document's full image, and an index path refuses it.
+Each test runs under the VM's per-evaluation step cap, and its steps are
+charged to the command's entry meter.
+
 **Cost.** A path can be short and still select its way through a document
 many times, so a command carries one entry meter on each cell it runs on:
 each loop over document data, its path walks, its reads of the matched
@@ -1695,8 +1704,6 @@ load generators. See [validation.md](validation.md).
 These parts are designed or planned but do not exist in the code today. The
 order and grouping are in [roadmap.md](roadmap.md).
 
-- **JSONPath filter expressions.** A path holding `?(...)` is refused with a
-  typed error.
 - **Tiered namespaces beyond strings.** Expiry, JSON documents and secondary
   indexes on tiered namespaces.
 - **Data types.** Hashes, lists, sets, sorted sets, bitmaps, HyperLogLog.

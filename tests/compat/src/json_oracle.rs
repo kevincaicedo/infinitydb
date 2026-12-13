@@ -271,7 +271,122 @@ pub static JSON_CASES: &[JsonCase] = &[
         ..c("meter-set-over", &["JSON.SET", "meter", "$", METER_ARRAY], false, "ADR-0217")
     },
     c(METER_REFUSED_CASE, &["JSON.GET", "meter", "$[-1]"], true, "ADR-0217"),
+    // JSONPath filters, judged by the predicate VM (ADR-0246): where its
+    // verdict is RedisJSON's, and each place the allowlist says they differ.
+    c("filter-set", &["JSON.SET", "f", "$", FILTER_DOCUMENT], false, "ADR-0246"),
+    c("filter-get-gt", &["JSON.GET", "f", "$.items[?(@.price > 10)].n"], true, "ADR-0246"),
+    c("filter-get-lt-equal", &["JSON.GET", "f", "$.items[?(@.price < 10)].n"], true, "ADR-0246"),
+    c("filter-get-mirror", &["JSON.GET", "f", "$.items[?(10 < @.price)].n"], true, "ADR-0246"),
+    c(
+        "filter-get-or",
+        &["JSON.GET", "f", "$.items[?(@.n == 'c' || @.price < 6)].price"],
+        true,
+        "ADR-0246",
+    ),
+    c(
+        "filter-get-and-ne",
+        &["JSON.GET", "f", "$.items[?(@.price >= 10 && @.n != 'b')].n"],
+        true,
+        "ADR-0246",
+    ),
+    c(
+        "filter-get-grouped",
+        &["JSON.GET", "f", "$.items[?(@.price == 12 && (@.n == 'b' || @.n == 'q'))].n"],
+        true,
+        "ADR-0246",
+    ),
+    c("filter-get-exists", &["JSON.GET", "f", "$.items[?(@.price)].n"], true, "ADR-0246"),
+    c("filter-get-float", &["JSON.GET", "f", "$.items[?(@.price == 10.0)].n"], true, "ADR-0246"),
+    c("filter-get-dquote", &["JSON.GET", "f", r#"$.items[?(@.n == "c")].price"#], true, "ADR-0246"),
+    c("filter-get-string-lt", &["JSON.GET", "f", "$.items[?(@.n > 'a')].n"], true, "ADR-0246"),
+    c("filter-get-index", &["JSON.GET", "f", "$.items[?(@.t[0] == 'z')].n"], true, "ADR-0246"),
+    c("filter-get-descend", &["JSON.GET", "f", "$..[?(@.n == 'b')].price"], true, "ADR-0246"),
+    c("filter-get-legacy", &["JSON.GET", "f", ".items[?(@.price>6)].n"], true, "ADR-0246"),
+    c("filter-get-multi", &["JSON.GET", "f", "$.items[?(@.t[*] == 'x')].n"], true, "ADR-0246"),
+    c("filter-get-ne-multi", &["JSON.GET", "f", "$.items[?(@.t[*] != 'x')].n"], true, "ADR-0246"),
+    c("filter-get-ne-missing", &["JSON.GET", "f", "$.items[?(@.no != 1)].n"], true, "ADR-0246"),
+    c("filter-get-ne-type", &["JSON.GET", "f", "$.items[?(@.n != 1)].n"], true, "ADR-0246"),
+    c("filter-get-object-star", &["JSON.GET", "f", "$.items[?(@.* == 5)].n"], true, "ADR-0246"),
+    c("filter-get-not", &["JSON.GET", "f", "$.items[?(!(@.price > 6))].n"], true, "ADR-0246"),
+    c("filter-get-exponent", &["JSON.GET", "f", "$.items[?(@.price == 1e1)].n"], true, "ADR-0246"),
+    c("filter-get-null", &["JSON.GET", "f", "$.items[?(@.price == null)].n"], true, "ADR-0246"),
+    c("filter-get-descend-path", &["JSON.GET", "f", "$.items[?(@..n)].n"], true, "ADR-0246"),
+    c(
+        "filter-get-path-path",
+        &["JSON.GET", "f", "$.items[?(@.price == @.price)].n"],
+        true,
+        "ADR-0246",
+    ),
+    c("filter-get-literals", &["JSON.GET", "f", "$.items[?(1 == 1)].n"], true, "ADR-0246"),
+    c("filter-get-regex", &["JSON.GET", "f", "$.items[?(@.n =~ 'a')].n"], true, "ADR-0246"),
+    c(
+        "filter-get-past-i64",
+        &["JSON.GET", "f", "$.items[?(@.price < 9223372036854775808)].n"],
+        true,
+        "ADR-0246",
+    ),
+    c("filter-mget", &["JSON.MGET", "f", "nope", "$.items[?(@.price > 1)].n"], true, "ADR-0246"),
+    c("filter-type", &["JSON.TYPE", "f", "$.items[?(@.price > 11)]"], false, "ADR-0246"),
+    c(
+        "filter-numincrby",
+        &["JSON.NUMINCRBY", "f", "$.items[?(@.price > 9)].price", "1"],
+        true,
+        "ADR-0246",
+    ),
+    c(
+        "filter-set-edit",
+        &["JSON.SET", "f", "$.items[?(@.price > 12)].n", r#""B""#],
+        false,
+        "ADR-0246",
+    ),
+    c(
+        "filter-merge-match",
+        &["JSON.MERGE", "f", "$.items[?(@.price < 9)]", r#"{"x":1}"#],
+        false,
+        "ADR-0246",
+    ),
+    c("filter-del", &["JSON.DEL", "f", "$.items[?(@.n == 'c')]"], false, "ADR-0246"),
+    c("filter-get-written", &["JSON.GET", "f"], true, "ADR-0246"),
+    c("filter-create-setup", &["JSON.SET", "fc", "$", FILTER_DOCUMENT], false, "ADR-0246"),
+    c(
+        "filter-set-create",
+        &["JSON.SET", "fc", "$.items[?(@.price > 9)].tag", "1"],
+        false,
+        "ADR-0246",
+    ),
+    c(
+        "filter-merge-create",
+        &["JSON.MERGE", "fc", "$.items[?(@.price < 9)].m", r#"{"x":1}"#],
+        false,
+        "ADR-0246",
+    ),
+    c("filter-last-setup", &["JSON.SET", "fl", "$", "[1]"], false, "ADR-0246"),
+    c("filter-set-last-segment", &["JSON.SET", "fl", "$[?(@>9)]", "1"], false, "ADR-0246"),
+    JsonCase {
+        generated: Some(GeneratedArg { index: 3, text: tags_past_the_fuel_cap }),
+        ..c("filter-fuel-setup", &["JSON.SET", "fuel", "$", FUEL_DOCUMENT], false, "ADR-0246")
+    },
+    c(FILTER_FUEL_CASE, &["JSON.GET", "fuel", "$[?(@.t[*] == 1)]"], true, "ADR-0246"),
 ];
+
+/// The document the filter cases read and write.
+const FILTER_DOCUMENT: &str = concat!(
+    r#"{"items":[{"price":5,"n":"a","t":["x","y"]},"#,
+    r#"{"price":12,"n":"b","t":["z"]},{"price":10,"n":"c","t":[]}]}"#,
+);
+
+/// The placeholder `filter-fuel-setup` writes for its generated document.
+const FUEL_DOCUMENT: &str = "<one object whose t holds 5,000 zeros, in an array>";
+
+/// The case whose one test passes the per-test step cap: RedisJSON answers
+/// it.
+pub const FILTER_FUEL_CASE: &str = "filter-fuel-get";
+
+/// `[{"t":[0, …]}]` of 5,000 zeros: `@.t[*] == 1` visits every one, past
+/// the 4,092 steps one test may run.
+fn tags_past_the_fuel_cap() -> String {
+    format!(r#"[{{"t":{}}}]"#, zeros(5_000))
+}
 
 /// The placeholder `mget-big-document` writes for its generated document.
 const BIG_DOCUMENT: &str = "<a JSON string of 16,000,000 x>";
@@ -329,6 +444,52 @@ const fn d(
 const METER_REFUSED: &str = "a path that passes more than 4,194,304 document entries: \
      InfinityDB answers `ERR path examined too many entries`; RedisJSON answers any path, \
      however long it runs — a permanent limit (ADR-0217 D13)";
+
+/// A filter's verdict is the predicate VM's (ADR-0246 D3), which reads a path
+/// of several values existentially.
+const FILTER_ANY_VALUE: &str = "a filter whose `@` path selects several values: InfinityDB \
+     holds a comparison when any of them compares true (the predicate VM's verdict, one with \
+     INF.QL's); RedisJSON compares such a path as false — a permanent product boundary \
+     (ADR-0246 D3, ADR-0079 D4)";
+
+const FILTER_NOT_EQUAL: &str = "`!=` in a filter: InfinityDB holds it when a selected value of \
+     the literal's type differs, so a missing path or a value of another type is false; \
+     RedisJSON holds the negation of `==`, true on a missing path or another type — a \
+     permanent product boundary, the predicate VM's verdict (ADR-0246 D3, ADR-0079 D4)";
+
+const FILTER_OBJECT_STAR: &str = "`@.*` in a filter over an object: InfinityDB selects its \
+     member values, as `*` does anywhere in a path; RedisJSON's filter wildcard selects nothing \
+     on an object — a permanent product boundary (ADR-0246 D2)";
+
+const FILTER_PERMISSIVE: &str = "a filter RedisJSON's grammar refuses at its parse (`!`, a \
+     number with an exponent): InfinityDB judges it — a permissive difference, a permanent \
+     product boundary (ADR-0246 D2)";
+
+const FILTER_OPERAND: &str = "a filter operand outside the predicate VM (`null`, path against \
+     path, literal against literal, `=~`): InfinityDB answers `ERR unsupported filter operand \
+     at offset n` before any read; RedisJSON judges it — a permanent product boundary \
+     (ADR-0246 D2, ADR-0079 D8)";
+
+const FILTER_PATH_SHAPE: &str = "an `@` path with `..`, a slice or a union: InfinityDB answers \
+     `ERR filter path takes only names, indexes and * at offset n`; RedisJSON walks it — a \
+     permanent product boundary (ADR-0246 D2)";
+
+const FILTER_PAST_I64: &str = "an integer literal past i64 in a filter: InfinityDB answers \
+     `ERR invalid number in path`; RedisJSON reads it as a float — a permanent product \
+     boundary (ADR-0246 D2)";
+
+const FILTER_CREATE: &str = "a write that creates a member through a filter: InfinityDB \
+     creates it in each matched element and logs the document's full image; RedisJSON answers \
+     `Err wrong static path` — a permanent product boundary (ADR-0246 D1, ADR-0239 D6)";
+
+const FILTER_LAST_SEGMENT: &str = "a write whose path ends in a filter and matches nothing: \
+     InfinityDB answers the missing-path error, as for any path with no parent to create in; \
+     RedisJSON answers `Err wrong static path` — a permanent product boundary (ADR-0246 D1)";
+
+const FILTER_FUEL: &str = "a filter test past 4,092 steps (`@.t[*] == 1` over 5,000 values): \
+     InfinityDB answers `ERR predicate fuel exhausted` and changes nothing; RedisJSON bounds no \
+     test — until 2027-05-31, owner the successor of the predicate fuel rule (ADR-0079 D6, \
+     ADR-0246 D5)";
 
 /// The only accepted RedisJSON byte deviations. Entries are populated from
 /// observed, understood differences; the runtime test rejects stale entries.
@@ -589,6 +750,40 @@ pub static DEVIATIONS: &[Deviation] = &[
              document nesting too deep`, RedisJSON its recursion-limit parse error — a permanent \
              product boundary (ADR-0042 A1)",
     ),
+    d("filter-get-multi", Protocol::Resp2, "JSON.GET", FILTER_ANY_VALUE),
+    d("filter-get-multi", Protocol::Resp3, "JSON.GET", FILTER_ANY_VALUE),
+    d("filter-get-ne-multi", Protocol::Resp2, "JSON.GET", FILTER_NOT_EQUAL),
+    d("filter-get-ne-multi", Protocol::Resp3, "JSON.GET", FILTER_NOT_EQUAL),
+    d("filter-get-ne-missing", Protocol::Resp2, "JSON.GET", FILTER_NOT_EQUAL),
+    d("filter-get-ne-missing", Protocol::Resp3, "JSON.GET", FILTER_NOT_EQUAL),
+    d("filter-get-ne-type", Protocol::Resp2, "JSON.GET", FILTER_NOT_EQUAL),
+    d("filter-get-ne-type", Protocol::Resp3, "JSON.GET", FILTER_NOT_EQUAL),
+    d("filter-get-object-star", Protocol::Resp2, "JSON.GET", FILTER_OBJECT_STAR),
+    d("filter-get-object-star", Protocol::Resp3, "JSON.GET", FILTER_OBJECT_STAR),
+    d("filter-get-not", Protocol::Resp2, "JSON.GET", FILTER_PERMISSIVE),
+    d("filter-get-not", Protocol::Resp3, "JSON.GET", FILTER_PERMISSIVE),
+    d("filter-get-exponent", Protocol::Resp2, "JSON.GET", FILTER_PERMISSIVE),
+    d("filter-get-exponent", Protocol::Resp3, "JSON.GET", FILTER_PERMISSIVE),
+    d("filter-get-null", Protocol::Resp2, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-null", Protocol::Resp3, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-descend-path", Protocol::Resp2, "JSON.GET", FILTER_PATH_SHAPE),
+    d("filter-get-descend-path", Protocol::Resp3, "JSON.GET", FILTER_PATH_SHAPE),
+    d("filter-get-path-path", Protocol::Resp2, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-path-path", Protocol::Resp3, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-literals", Protocol::Resp2, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-literals", Protocol::Resp3, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-regex", Protocol::Resp2, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-regex", Protocol::Resp3, "JSON.GET", FILTER_OPERAND),
+    d("filter-get-past-i64", Protocol::Resp2, "JSON.GET", FILTER_PAST_I64),
+    d("filter-get-past-i64", Protocol::Resp3, "JSON.GET", FILTER_PAST_I64),
+    d("filter-set-create", Protocol::Resp2, "JSON.SET", FILTER_CREATE),
+    d("filter-set-create", Protocol::Resp3, "JSON.SET", FILTER_CREATE),
+    d("filter-merge-create", Protocol::Resp2, "JSON.MERGE", FILTER_CREATE),
+    d("filter-merge-create", Protocol::Resp3, "JSON.MERGE", FILTER_CREATE),
+    d("filter-set-last-segment", Protocol::Resp2, "JSON.SET", FILTER_LAST_SEGMENT),
+    d("filter-set-last-segment", Protocol::Resp3, "JSON.SET", FILTER_LAST_SEGMENT),
+    d(FILTER_FUEL_CASE, Protocol::Resp2, "JSON.GET", FILTER_FUEL),
+    d(FILTER_FUEL_CASE, Protocol::Resp3, "JSON.GET", FILTER_FUEL),
 ];
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
