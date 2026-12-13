@@ -427,6 +427,13 @@ an event and never down, published once a maintenance pass:
 | `query_cache_hits`, `_misses`, `_evictions`, `_invalidations` | the cell's statement cache, `INF.QL` and `INF.QL EXPLAIN` lookups alike |
 | `query_fuel_exhaustions` | legs on this cell whose residual ran out of fuel |
 
+§7's classes map onto these: its two `resolution` rows that begin "no
+key condition" are `no_access_path`, its other `resolution` rows are
+`resolution`, and each of its other classes is `text`. A call the row
+refuses before its handler runs, by arity or by a guard (a connection
+whose namespace is unavailable, or one in RESP2's subscriber mode), moves
+no `query_*` line.
+
 The statement, page and rejection lines are the coordinator's, the cell
 the client's connection is on; `INF.QL EXPLAIN` moves only the cache's.
 A `.SCAN` page is also a `scan_consent_uses`.
