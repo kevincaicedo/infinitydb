@@ -164,7 +164,7 @@ pub(super) fn explain<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
 }
 
 /// The text of the program a leg of this statement carries: its bytes'
-/// rendering, never a second derivation (ADR-0080 D2). The plant
+/// rendering, never a second derivation (ADR-0238 D2). The plant
 /// re-derives it, the decoded access re-encoded with its residual dropped.
 fn explained(compiled: &CompiledStatement) -> String {
     if cfg!(inf_canary_explain_from_ast) {

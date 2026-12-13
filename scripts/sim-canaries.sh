@@ -1770,7 +1770,7 @@ ordered_rows=(
   # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
   "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
   # `INF.QL EXPLAIN` renders the program bytes a leg of the statement carries, never a second
-  # derivation (ADR-0080 D2), read at a peer's leg arm. Planted, it renders the decoded access
+  # derivation (ADR-0238 D2), read at a peer's leg arm. Planted, it renders the decoded access
   # re-encoded with its residual dropped.
   "inf_canary_explain_from_ast crate-test inf-server lib explain_is_what_a_leg_runs range: EXPLAIN is not the program a leg ran"
   # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
