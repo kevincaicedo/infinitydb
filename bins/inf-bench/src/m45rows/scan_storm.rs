@@ -872,8 +872,8 @@ fn foreground_spec(port: u16, rate: u64, duration: Duration) -> LoadSpec {
 /// Offered is sent plus skipped, so this is a skip fraction, and a skip may
 /// be either side's. It reads the generator on a correct build because a
 /// correct scan holds one cell of 8 for at most ADR-0241 D6's 21.5 % of a
-/// window, so
-/// the skips the server causes stay under about 2.7 % of all slots.
+/// window, so the skips the server causes stay under about 2.7 % of all
+/// slots.
 fn fell_behind(report: &LoadReport) -> bool {
     report.sent * 20 < report.offered * 19
 }
@@ -1771,8 +1771,8 @@ mod tests {
 
     /// The engagement is a session's: a gated leg whose scanned
     /// cell's legs are one under its rank count is `VACUOUS`, at the rank
-    /// count it is judged; `RUN`'s 4 × 10⁴ `live` legs read so. A canary's
-    /// base under its rank count still gives a verdict.
+    /// count it is judged; 7,464 legs under a rank count of 7,992 are
+    /// `VACUOUS`. A canary's base under its rank count still gives a verdict.
     #[test]
     fn a_gated_leg_under_its_rank_count_is_vacuous_in_a_session() {
         let judged = |legs: u64, samples: u64| {
@@ -1793,7 +1793,7 @@ mod tests {
             "{under:?}"
         );
         assert!(judged(6_000, 5_999_000).is_empty());
-        assert_eq!(judged(7_464, 7_991_000).len(), 1, "4 × 10⁴'s live legs under 7,992");
+        assert_eq!(judged(7_464, 7_991_000).len(), 1, "7,464 legs under 7,992");
         assert!(
             unengaged(Leg::Meter, &live(0)).is_none()
                 && unengaged(Leg::Expired, &live(0)).is_none()
@@ -1975,7 +1975,7 @@ mod tests {
         assert!(aa_apart(&at(8), &at(41)), "33 µs apart");
         assert!(aa_apart(&at(41), &at(8)));
         assert!(aa_apart(&at(1_000), &at(1_033)));
-        assert!(!aa_apart(&at(14), &at(7)), "the dev smokes' 14 and 7 µs");
+        assert!(!aa_apart(&at(14), &at(7)), "7 µs apart");
     }
 
     /// The box: its CPUs less `/proc/stat`'s idle, less the node's and this
