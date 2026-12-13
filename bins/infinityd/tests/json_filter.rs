@@ -27,6 +27,8 @@
     reason = "test target: the node's stderr file, not cell code (ADR-0144 D5)"
 )]
 
+#[path = "support/info_cells.rs"]
+mod info_cells;
 #[path = "support/node.rs"]
 mod node;
 
@@ -513,25 +515,15 @@ impl Server {
         }
     }
 
-    /// The counter `name` of each cell's `INFO`, summed. The counter is the
-    /// cell's own, so one connection is read on each cell; 64 tries a cell
-    /// reach it.
+    /// The counter `name` of each cell's `INFO`, summed.
     fn cells_summed(&self, name: &str) -> u64 {
-        let mut counts = [None; CELLS];
-        for _ in 0..64 * CELLS {
+        let info = || {
             let (bytes, reply) = self.connect().parsed(&[b"INFO"]);
             let Resp::Bulk(Some(text)) = reply else { panic!("INFO: {}", shown(&bytes)) };
-            let text = String::from_utf8(text).expect("INFO is text");
-            let field = |name: &str| {
-                text.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
-            };
-            let cell = usize::try_from(field("cell:").expect("INFO names its cell")).expect("cell");
-            counts[cell] = Some(field(name).unwrap_or_else(|| panic!("INFO has no {name}")));
-            if counts.iter().all(Option::is_some) {
-                return counts.into_iter().flatten().sum();
-            }
-        }
-        panic!("{} connections left a cell unreached: {counts:?}", 64 * CELLS);
+            String::from_utf8(text).expect("INFO is text")
+        };
+        let summed = info_cells::cells_summed::<CELLS>(name, info);
+        summed.unwrap_or_else(|| panic!("a cell's INFO has no {name}"))
     }
 
     fn connect(&self) -> Client {
@@ -827,7 +819,6 @@ fn grouped(count: u64) -> String {
 /// change to a constant reds each text that states it, the generated matrix
 /// and the generator's strings it is rendered from alike.
 #[test]
-    let nesting = inf_doc::limits::FILTER_NESTING_MAX;
 fn the_published_filter_figures_are_the_constants() {
     let fuel = grouped(inf_query::limits::QL_PREDICATE_FUEL);
     let most = inf_doc::limits::PATH_FILTERS_MAX;
@@ -836,7 +827,16 @@ fn the_published_filter_figures_are_the_constants() {
         4 => ("four", "fifth"),
         other => panic!("{other}: name the count and its successor in words, then every row"),
     };
+    let nesting = inf_doc::limits::FILTER_NESTING_MAX;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rows: [(&str, String); 16] = [
+        ("docs/jsonpath-subset.md", format!("most {fuel} steps")),
+        ("docs/compat-matrix.md", format!("runs at most {fuel} steps")),
+        ("docs/compat-matrix.md", format!("a filter test past {fuel} steps")),
+        ("tests/compat/src/matrixgen.rs", format!("runs at most {fuel} steps")),
+        ("tests/compat/src/json_oracle.rs", format!("the {fuel} steps one test may run")),
+        ("tests/compat/src/json_oracle.rs", format!("a filter test past {fuel} steps")),
+        ("website/src/docs/json.html", format!("filter expressions, up to {filters} of them")),
         ("docs/interfaces-m4.5.md", format!("most `PATH_FILTERS_MAX` ({most}) a path")),
         ("docs/jsonpath-subset.md", format!("A path holds at most {most} filters")),
         ("docs/jsonpath-subset.md", format!("| a {refused} filter in one path |")),
@@ -846,14 +846,6 @@ fn the_published_filter_figures_are_the_constants() {
         ("docs/jsonpath-subset.md", format!("| a filter nesting past {nesting} levels |")),
         ("docs/compat-matrix.md", format!("a filter nesting past {nesting} levels")),
         ("tests/compat/src/matrixgen.rs", format!("a filter nesting past {nesting} levels")),
-    let rows: [(&str, String); 16] = [
-        ("docs/jsonpath-subset.md", format!("most {fuel} steps")),
-        ("docs/compat-matrix.md", format!("runs at most {fuel} steps")),
-        ("docs/compat-matrix.md", format!("a filter test past {fuel} steps")),
-        ("tests/compat/src/matrixgen.rs", format!("runs at most {fuel} steps")),
-        ("tests/compat/src/json_oracle.rs", format!("the {fuel} steps one test may run")),
-        ("tests/compat/src/json_oracle.rs", format!("a filter test past {fuel} steps")),
-        ("website/src/docs/json.html", format!("filter expressions, up to {filters} of them")),
     ];
     for (file, phrase) in &rows {
         let text = std::fs::read_to_string(root.join(file)).expect("a published file");
