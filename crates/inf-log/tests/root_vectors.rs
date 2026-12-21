@@ -76,7 +76,7 @@ const WHOLE: &[Vector] = &[
         ),
     ),
     (
-        "release",
+        "lease-release",
         4096,
         concat!(
             "495246311d000000b291314a07000000001000000000000001000000070800000009000000000000",
@@ -84,7 +84,7 @@ const WHOLE: &[Vector] = &[
         ),
     ),
     (
-        "expire",
+        "lease-expire",
         4096,
         concat!(
             "495246311d000000508d725b07000000001000000000000001000000080800000009000000000000",
@@ -306,8 +306,8 @@ fn stated(name: &str) -> Vec<RootEdit<'static>> {
             cut: position(3, 0x10),
             sections: SectionList::new(LEASE_SECTIONS).unwrap(),
         }],
-        "release" => vec![RootEdit::Release { id: 9 }],
-        "expire" => vec![RootEdit::Expire { id: 9 }],
+        "lease-release" => vec![RootEdit::Release { id: 9 }],
+        "lease-expire" => vec![RootEdit::Expire { id: 9 }],
         "drop" => vec![RootEdit::Drop {
             section: SectionId(5),
             end: position(3, 0x20),
