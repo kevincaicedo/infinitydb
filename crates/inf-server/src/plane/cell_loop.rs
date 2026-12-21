@@ -525,17 +525,19 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 fed.end = FeedEnd::Stopped;
                 break;
             }
-            let Some(next) = iter.next() else { break };
-            match next {
-                Parsed::Command(argv) | Parsed::Inline(argv) => {
+            // Matched where it is returned: a binding first moves each frame's argument views
+            // once more.
+            match iter.next() {
+                None => break,
+                Some(Parsed::Command(argv) | Parsed::Inline(argv)) => {
                     fed.commands += 1;
                     if self.run_parsed(&argv, conn_cx, into, origin, staging) == Flow::Quit {
                         fed.end = FeedEnd::Marked;
                         break;
                     }
                 }
-                Parsed::Incomplete => {}
-                Parsed::ProtocolError(e) => {
+                Some(Parsed::Incomplete) => {}
+                Some(Parsed::ProtocolError(e)) => {
                     // Display, not Debug: the Redis phrasing the compat
                     // harness diffs.
                     let error = format!("ERR Protocol error: {e}");

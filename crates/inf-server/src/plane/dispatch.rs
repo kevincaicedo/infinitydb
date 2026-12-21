@@ -985,8 +985,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             }
             entry_out = entry_taken(&shared, key, pending.back());
             // Executed, or its last op staged: its bytes leave the queue's
-            // account (ADR-0212 D7) at the next pop, before any await, and a
-            // receive at both low waters re-arms. Its flat buffer then
+            // account (ADR-0229 D7) at the next pop, before any await, and a
+            // stopped reader at both low waters resumes. Its flat buffer then
             // recycles (waiters own their inputs via `ApplyArgs`/reply
             // slots — nothing borrows `cmd` past this point).
             kept = Some(cmd);

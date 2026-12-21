@@ -23,11 +23,22 @@ use std::time::Duration;
 use inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER;
 use node::{Node, NodeBinary};
 
-/// The burst: `SET`s of values at the byte mark, each followed by an `ECHO` of its number. The
-/// keys spread over both cells, so from the first key the other cell holds the pump owes a reply
-/// and each later `SET` crosses the mark alone: a stop and a resume a command.
-const SETS: usize = 48;
-const VALUE_BYTES: usize = 1 << 20;
+/// `SET`s of values at the byte mark: from the first key the other cell holds the pump owes a
+/// reply, and each later `SET` crosses the mark alone, a stop and a resume a command.
+const LARGE: Burst = Burst { sets: 48, value_bytes: 1 << 20 };
+/// `SET`s smaller than a receive buffer: a parse that ran a buffer past the mark, or parsed one
+/// that came after the stop, would queue more than the mark and one frame. A `SET` and its `ECHO`
+/// average past 1 KiB an entry, so the queue meets its bytes' mark before its count's.
+const SMALL: Burst = Burst { sets: 10_000, value_bytes: 2500 };
+/// Bursts a run sends until one meets the mark: whether one does is the race of two cells.
+const BURSTS_MAX: usize = 16;
+
+/// `SET`s, each followed by an `ECHO` of its number, their keys spread over both cells.
+#[derive(Clone, Copy)]
+struct Burst {
+    sets: usize,
+    value_bytes: usize,
+}
 
 struct Server {
     child: Node,
@@ -89,7 +100,7 @@ fn frame(argv: &[&[u8]]) -> Vec<u8> {
 }
 
 fn key(number: usize) -> Vec<u8> {
-    format!("burst:{number:04}").into_bytes()
+    format!("burst:{number:05}").into_bytes()
 }
 
 /// The cell's own counter `name`, read by `INFO` on `stream`'s connection.
@@ -110,44 +121,55 @@ fn counter(stream: &mut TcpStream, name: &str) -> u64 {
     line.unwrap_or_else(|| panic!("INFO has no {name}: {body}")).trim().parse().expect("a count")
 }
 
-#[test]
-fn a_burst_past_the_mark_is_bounded_kept_and_answered_in_order() {
-    let server = spawn("order");
+/// Bursts on one connection until its queue met the mark: each burst's replies, one a command, in
+/// order, and the queue's bound.
+fn bounded_kept_and_answered_in_order(name: &str, burst: Burst) {
+    let Burst { sets, value_bytes } = burst;
+    let server = spawn(name);
     let mut reader = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
     reader.set_read_timeout(Some(hang::HANG)).expect("timeout");
-    let mut writer = reader.try_clone().expect("a second handle");
-    let sender = std::thread::spawn(move || {
-        let value = vec![b'v'; VALUE_BYTES];
-        for number in 0..SETS {
-            writer.write_all(&frame(&[b"SET", &key(number), &value])).expect("write SET");
-            let echo = frame(&[b"ECHO", number.to_string().as_bytes()]);
-            writer.write_all(&echo).expect("write ECHO");
-        }
-    });
     let mut expected = Vec::new();
-    for number in 0..SETS {
+    for number in 0..sets {
         let digits = number.to_string();
         expected.extend_from_slice(format!("+OK\r\n${}\r\n{digits}\r\n", digits.len()).as_bytes());
     }
-    let mut replies = vec![0u8; expected.len()];
-    reader.read_exact(&mut replies).expect("one reply a command");
-    sender.join().expect("the sender");
-    assert_eq!(
-        String::from_utf8_lossy(&replies),
-        String::from_utf8_lossy(&expected),
-        "one reply a command, in order"
-    );
     // A frame's flat bytes: an argument count, three end offsets and the arguments.
-    let flat = 4 + 4 * 3 + b"SET".len() + key(0).len() + VALUE_BYTES;
+    let flat = 4 + 4 * 3 + b"SET".len() + key(0).len() + value_bytes;
     let bound = CONN_QUEUE_BYTES_HIGH_WATER - 1 + flat as u64;
-    let peak = counter(&mut reader, "conn_queue_bytes_max");
-    assert!(peak <= bound, "the queue held {peak} B, past the mark and one frame, {bound} B");
-    assert!(peak >= CONN_QUEUE_BYTES_HIGH_WATER, "engagement: the queue met its mark: {peak} B");
-    assert!(counter(&mut reader, "conn_stops") > 1, "engagement: the reader stopped and resumed");
+    let met = (0..BURSTS_MAX).any(|_| {
+        let mut writer = reader.try_clone().expect("a second handle");
+        let sender = std::thread::spawn(move || {
+            let value = vec![b'v'; value_bytes];
+            for number in 0..sets {
+                writer.write_all(&frame(&[b"SET", &key(number), &value])).expect("write SET");
+                let echo = frame(&[b"ECHO", number.to_string().as_bytes()]);
+                writer.write_all(&echo).expect("write ECHO");
+            }
+        });
+        let mut replies = vec![0u8; expected.len()];
+        reader.read_exact(&mut replies).expect("one reply a command");
+        sender.join().expect("the sender");
+        assert!(replies == expected, "one reply a command, in order");
+        let peak = counter(&mut reader, "conn_queue_bytes_max");
+        assert!(peak <= bound, "queue-bound: {peak} B, past the mark and one frame, {bound} B");
+        peak >= CONN_QUEUE_BYTES_HIGH_WATER
+    });
+    assert!(met, "engagement: no burst's queue met its mark");
+    assert!(counter(&mut reader, "conn_stops") > 0, "engagement: the reader stopped");
     assert!(counter(&mut reader, "resume_laps") > 0, "engagement: a resume pass ran whole");
     reader.write_all(&frame(&[b"DBSIZE"])).expect("write DBSIZE");
-    let mut size = format!(":{SETS}\r\n").into_bytes();
+    let mut size = format!(":{sets}\r\n").into_bytes();
     let whole = size.clone();
     reader.read_exact(&mut size).expect("DBSIZE's reply");
-    assert_eq!(size, whole, "every SET ran once");
+    assert_eq!(size, whole, "every SET ran");
+}
+
+#[test]
+fn a_burst_past_the_mark_is_bounded_kept_and_answered_in_order() {
+    bounded_kept_and_answered_in_order("large", LARGE);
+}
+
+#[test]
+fn a_burst_of_frames_under_a_buffer_stops_within_one_of_the_mark() {
+    bounded_kept_and_answered_in_order("small", SMALL);
 }

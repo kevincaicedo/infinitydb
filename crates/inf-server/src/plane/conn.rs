@@ -180,7 +180,7 @@ pub(super) struct Link {
     pub(super) fd: RawFd,
     /// Staged reply bytes awaiting RESPOND, one reply opened at a time.
     /// Private to this file, so the writers are [`Conn::emit`],
-    /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
+    /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_target`] lends PARSE, and a
     /// test's [`Link::test_reply`] (ADR-0218 D1).
     out: ReplyStream,
     /// The bytes of `out` still to leave before a stream's copied chunk
