@@ -1608,7 +1608,7 @@ count the arrivals that found it full.
   > plus one unit and the frame or section it entered and parked in. A
   > unit is one record with its settle reads, one checkpoint entry, one
   > frame's or one section's read and audit, an index-sidecar section's
-  > load, one demote step's flush, one seal or reseal with its barrier, or
+  > load, one demote step's flush, one seal with its barrier, or
   > one priced read, RAM or file operation. Once its charge reaches the
   > budget it yields at the next unit, inside a frame or a section. The
   > log half of a start step, an audit or probe step, and the finish
@@ -1864,16 +1864,20 @@ count the arrivals that found it full.
   canonical: namespaces and file ids/bases strictly ascending,
   `durable_len ≥ 1`, ranges non-overlapping and tiling inside
   `[0, flushed)` (ring-top gaps and a trailing gap legal). The manifest
-  names **logical durable ranges**, not physical files: a sealed file's
-  physical excess (the capacity-seal edge) is inert; recovery truncates
-  only unsealed files. `flushed` is the next boot life's origin;
+  names **sealed files, each whole** (ADR-0247 D3): an open reads a
+  file's range from its own header and footer and truncates nothing.
+  `flushed` is the pipeline's watermark, which no open reads: the next
+  life's origin is the named files' greatest end (ADR-0247 D4.4);
   `ckpt_id` doubles as S15's deletion-stamp sequence. Recovery:
-  `inf_store::recover_tiered_ns` (probe sealed fast-path via
-  `probe_tier_file` — two block reads, frames verify lazily on read;
-  unsealed → `recover_seal_existing` at the manifested length; un-named
-  cold files deleted) + `apply_ref_section` (walk-watermark ≤ manifested
-  flushed cross-check). Writer input: `TieredTable::tier_manifest`
-  (catalog clamped to `flushed`; zero-confirmed files not named).
+  `inf_store::recover_tiered_ns` (each named file probed by
+  `probe_tier_file` — two block reads, frames verify lazily on read; its
+  range is its own header's base and footer's length, and the origin is
+  the named ends' greatest; a named file with no valid footer refuses the
+  open; un-named cold files deleted, sealed or not: ADR-0247 D4) +
+  `apply_ref_section` (each ref below the origin). Writer input:
+  `TieredTable::tier_manifest` after the commit's seals
+  (`request_commit_seal`, ADR-0247 D3: each sealed file with a base below
+  the walk's watermark, named whole; no unsealed file is named).
   `TierFlush::with_catalog` seeds a recovered pipeline. Fuzz:
   `manifest_decode` extended over epoch 2 with the tiling invariants.
 - **Every tiered namespace in the catalog recovers through a manifest
@@ -1900,7 +1904,7 @@ count the arrivals that found it full.
   active file and the plane receives a pipeline under the live claim
   rule with a handle for every sealed file, so a boot-demoted key is
   readable by the first command. A boot that fits every window writes
-  only the `Recovered` reseal and leaves the zero set at zero.
+  no tier byte and leaves the zero set at zero.
   Boot-written files stay unmanifested until the next checkpoint
   publishes, and a crash leaves them for the next boot to remove. A
   live-set entry naming a file this boot created restores nothing.

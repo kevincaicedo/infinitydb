@@ -512,8 +512,8 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         entry: UnitEntry::None,
         budgeted: true,
         unit: "one listing's open or batch, one listed name handled or removed, one manifested \
-               file's probe or held handle, a reseal's open, frame reads or seal, a swept \
-               directory's sync, or one namespace's build",
+               file's probe or held handle, a swept directory's sync, or one namespace's \
+               build",
     },
     RecoveryUnit {
         phase: UnitPhase::Ick,
