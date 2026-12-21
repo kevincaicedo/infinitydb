@@ -95,6 +95,8 @@ enum Reply {
     Int(i64),
     Bulk(Option<Vec<u8>>),
     Array(Vec<Reply>),
+    /// RESP3's map, its names and values in turn.
+    Map(Vec<Reply>),
 }
 
 struct Conn(BufReader<TcpStream>);
@@ -138,6 +140,10 @@ impl Conn {
             "*" => {
                 let n: usize = rest.parse().expect("count");
                 Reply::Array((0..n).map(|_| self.read()).collect())
+            }
+            "%" => {
+                let pairs: usize = rest.parse().expect("count");
+                Reply::Map((0..2 * pairs).map(|_| self.read()).collect())
             }
             other => panic!("unexpected reply tag {other}: {line}"),
         }
@@ -263,6 +269,62 @@ fn create_reaches_ready_on_every_cell_and_list_folds_them() {
     let facts = first_row_facts(&c.call(&["INF.IDX", "LIST"]));
     let served = "served=1 kept=1 parked=- parked_by=-1 mark=0 waiting_log=0";
     assert_eq!(facts, vec![served.to_string(); CELLS], "LIST's stop-mark cells");
+}
+
+/// The shapes `docs/compat-matrix.md` declares for `INF.IDX`: `LIST`'s row is
+/// its 14 names in their order, each before a bulk string or an integer, and
+/// every form's reply is the same in RESP3, where no array becomes a map.
+#[test]
+fn every_forms_reply_has_its_declared_shape_in_resp2_and_resp3() {
+    const BULKS: [&str; 4] = ["name", "state", "cell_state", "parked"];
+    const NAMES: [&str; 14] = [
+        "name",
+        "ns",
+        "id",
+        "generation",
+        "state",
+        "cell_state",
+        "entries",
+        "bytes",
+        "served",
+        "kept",
+        "parked",
+        "parked_by",
+        "mark",
+        "waiting_log",
+    ];
+    let create = ["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"];
+    let dir = data_root("shapes");
+    let server = start(&dir);
+    let mut c = Conn::open(server.port).expect("connect");
+    ok(&c.call(&["INF.NS", "CREATE", "docs"]));
+    ok(&c.call(&create));
+    until(server.port, "the index on every cell", |cells| {
+        cells.iter().all(|(_, rows, _)| rows[0].1 == "ready" && rows[0].2 == "ready")
+    });
+    let resp2 = c.call(&["INF.IDX", "LIST"]);
+    assert_eq!(cells(&resp2).len(), CELLS, "an element a cell");
+    let Reply::Array(folded) = &resp2 else { panic!("LIST is an array: {resp2:?}") };
+    for cell in folded {
+        let Reply::Array(parts) = cell else { panic!("a cell's element: {cell:?}") };
+        let Reply::Array(rows) = &parts[1] else { panic!("rows: {parts:?}") };
+        let Reply::Array(fields) = &rows[0] else { panic!("a row: {rows:?}") };
+        let bulk = |name: &str| Reply::Bulk(Some(name.as_bytes().to_vec()));
+        let names: Vec<_> = fields.iter().step_by(2).cloned().collect();
+        assert_eq!(names, NAMES.map(bulk), "a row's names, in their order");
+        for (name, value) in NAMES.iter().zip(fields.iter().skip(1).step_by(2)) {
+            let text = matches!(value, Reply::Bulk(Some(_)));
+            let integer = matches!(value, Reply::Int(_));
+            assert_eq!((text, integer), (BULKS.contains(name), !BULKS.contains(name)), "{name}");
+        }
+    }
+    let hello = c.call(&["HELLO", "3"]);
+    assert!(matches!(hello, Reply::Map(_)), "engagement: RESP3 is on: {hello:?}");
+    assert_eq!(c.call(&["INF.IDX", "LIST"]), resp2, "LIST in RESP3");
+    ok(&c.call(&["INF.IDX", "REBUILD", "by_price", "ON", "docs"]));
+    ok(&c.call(&["INF.IDX", "DROP", "by_price", "ON", "docs"]));
+    err(&c.call(&["INF.IDX", "DROP", "by_price", "ON", "docs"]), "ERR unknown index");
+    ok(&c.call(&create));
 }
 
 /// The refusals of `CREATE`, each before any effect: its exact line, and

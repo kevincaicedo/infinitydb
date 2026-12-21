@@ -1759,8 +1759,8 @@ count the arrivals that found it full.
   > restates ADR-0158 whole and is the META envelope contract once
   > accepted: the bound and its band are unchanged. A META above 64 MiB is
   > refused by binaries built before ADR-0158, a recorded deviation (expiry
-  > 2026-12-31, or the first public tag if that comes earlier), after which
-  > it is a documented format boundary. Not built.
+  > the first public tag, ADR-0215 D3), after which it is a documented format
+  > boundary. Not built.
 
   Payload: magic `INFMAN1\0`, `epoch: u32 = 3` (ADR-0232 D6, the one the writer emits),
   `ckpt_id: u64`, packed `begin: u64`, `key_hash_id: u64`, count + u32
