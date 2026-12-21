@@ -2159,6 +2159,9 @@ ordered_rows=(
   # its own walk; the schedule's judge sees the build converge where its count was owed.
   "inf_canary_move_unmeasured crate-test inf-store test:index_maint_meter a_move_under_a_build_keeps_the_served_index parked a served index"
   "inf_canary_move_unmeasured crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged a builder converged over a moved document it was not counted for"
+  # The multishot accept starts at 6.8 (ADR-0179 A1.1): four earlier stable lines lose the socket
+  # of an accept that ends at a full completion queue. Planted, it starts at 5.19.
+  "inf_canary_multishot_accept_early crate-test inf-runtime/uring lib the_multishot_accept_starts_at_six_eight multishot accept below 6.8"
   # A named reservation dropped unpublished advances its slot's generation (ADR-0194 D1 with
   # A2), so the handle it named names no later occupant. Planted, the drop keeps the
   # generation, and the next named reservation of the slot names the same handle.

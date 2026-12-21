@@ -18,9 +18,10 @@
 
 ## Requirements
 
-- **Linux** with `io_uring` support — **kernel 5.15+** (6.1 or newer
+- **Linux** with `io_uring` support — **kernel 5.15+** (6.8 or newer
   recommended). InfinityDB probes the kernel at boot and uses the best
-  available `io_uring` features (multishot accept/recv, provided buffers).
+  available `io_uring` features (multishot receive and provided buffers from
+  6.0, multishot accept from 6.8).
 - For Docker: a runtime that lets you set a seccomp profile (Docker, Podman,
   containerd) — see [below](#the-io_uring--seccomp-requirement).
 - macOS builds for development and correctness testing (via `kqueue`) but is

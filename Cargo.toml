@@ -396,6 +396,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_move_skip_spends)',
     'cfg(inf_canary_move_skip_strikes)',
     'cfg(inf_canary_move_unmeasured)',
+    'cfg(inf_canary_multishot_accept_early)',
     'cfg(inf_canary_named_drop_keeps_generation)',
     'cfg(inf_canary_net_data_after_eof)',
     'cfg(inf_canary_note_forgotten)',

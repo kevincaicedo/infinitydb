@@ -488,9 +488,10 @@ a readiness-based backend. Only `inf-runtime` names io_uring or kqueue.
 
 **io_uring (Linux, the production backend).** The ring is created with
 `SINGLE_ISSUER` and `DEFER_TASKRUN`, falling back one flag at a time on
-kernels that reject them. On kernels that support them (6.0 and later) it
-uses multishot accept and multishot receive over a kernel-provided buffer
-group. On older 5.15-class kernels it runs a degraded mode with one-shot
+kernels that reject them. On kernels that support it (6.0 and later) the ring uses multishot
+receive over a kernel-provided buffer group. It uses multishot accept from 6.8:
+some earlier kernels lose the socket a multishot accept took when the completion
+queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
 buffer pool is handed to the kernel for receives, so the send path can always
 get a buffer. No operation uses registered (fixed) buffers: at boot the

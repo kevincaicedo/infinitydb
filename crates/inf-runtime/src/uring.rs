@@ -4,8 +4,8 @@
 //! kernel-side provided buffers where the kernel offers them.
 //!
 //! ## Modes (boot-time probe → [`Capabilities`], logged at startup)
-//! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot accept,
-//!   multishot recv over a provided-buffer group.
+//! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot recv over
+//!   a provided-buffer group; multishot accept from 6.8.
 //! - **Degraded** (5.15-class kernels, or [`RingMode::Degraded`]): oneshot
 //!   accept/recv re-armed internally with explicit driver-leased buffers.
 //!   Identical observable contract — the kernel-matrix CI job asserts the
@@ -445,10 +445,10 @@ impl UringDriver {
         ring.submitter().register_probe(&mut probe)?;
         let provide_supported = probe.is_supported(opcode::ProvideBuffers::CODE);
         let (kmajor, kminor) = kernel_version();
-        // Multishot accept: 5.19+. Multishot recv (provided buffers): 6.0+.
-        // Flags aren't probeable (same opcodes); version-gate, then the
-        // runtime EINVAL fallback in `dispatch_cqe` catches liars.
-        let multishot_accept = !force_degraded && (kmajor, kminor) >= (5, 19);
+        // Multishot recv (provided buffers): 6.0+. Flags aren't probeable
+        // (same opcodes); version-gate, then the runtime EINVAL fallback in
+        // `dispatch_cqe` catches liars.
+        let multishot_accept = !force_degraded && multishot_accept_from((kmajor, kminor));
         let multishot_recv = !force_degraded && provide_supported && (kmajor, kminor) >= (6, 0);
 
         Ok(UringDriver {
@@ -1636,6 +1636,18 @@ fn set_nodelay(fd: RawFd) {
     }
 }
 
+/// Whether the driver arms the multishot accept on a kernel: from 6.8 (ADR-0179 A1.1).
+/// The kernel has had it since 5.19, but a full completion queue ends such an accept, and
+/// 6.1.54–78, 6.5.3–13, 6.6.0–17 and 6.7.0–5 then lose the accepted socket and answer
+/// another number in its place, a descriptor the process may have open for something else.
+/// A release string does not tell a repaired point release from another. Below 6.8 the
+/// accept is one-shot, a connection a listener a turn.
+fn multishot_accept_from(kernel: (u32, u32)) -> bool {
+    // Canary: the multishot accept starts where the kernel first had it.
+    let first = if cfg!(inf_canary_multishot_accept_early) { (5, 19) } else { (6, 8) };
+    kernel >= first
+}
+
 /// `uname -r` major.minor for feature gates the probe can't express.
 fn kernel_version() -> (u32, u32) {
     // SAFETY: utsname is plain-old-data; uname fills it or fails.
@@ -1667,7 +1679,7 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    use super::{RingMode, SetupFlags, SubmitPolicy, UringConfig};
+    use super::{RingMode, SetupFlags, SubmitPolicy, UringConfig, multishot_accept_from};
 
     const DEGRADED: &str = "INF_URING_FORCE_DEGRADED";
     const NO_DEFER: &str = "INF_URING_NO_DEFER_TASKRUN";
@@ -1678,6 +1690,16 @@ mod tests {
 
     fn config(mode: RingMode, setup: SetupFlags, submit: SubmitPolicy) -> UringConfig {
         UringConfig { mode, setup, submit }
+    }
+
+    #[test]
+    fn the_multishot_accept_starts_at_six_eight() {
+        for kernel in [(5, 15), (5, 19), (6, 1), (6, 5), (6, 6), (6, 7)] {
+            assert!(!multishot_accept_from(kernel), "multishot accept below 6.8: {kernel:?}");
+        }
+        for kernel in [(6, 8), (6, 12), (7, 0)] {
+            assert!(multishot_accept_from(kernel), "one-shot accept on {kernel:?}");
+        }
     }
 
     /// The decoder over `vars`, and how many times it asked for each name.
