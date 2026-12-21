@@ -212,15 +212,10 @@ impl Server {
     /// every cell reachable through the accept hand-off.
     fn spawn(dir: DataDir) -> Server {
         let stderr = dir.0.join("stderr");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", &CELLS.to_string()])
+            .on_free_port()
+            .args(["--cells", &CELLS.to_string()])
             .args(["--accept-handoff", "on", "--device-probe", "off"])
             .args(["--barrier-class", "fua", "--fill-window-us", &FILL_WINDOW_US.to_string()])
             .arg("--data-dir")

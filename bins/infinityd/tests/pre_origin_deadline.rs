@@ -100,20 +100,17 @@ fn read_replies(
 
 /// Boots a volatile node and connects the moment its listener accepts.
 fn boot_and_connect() -> (Booted, TcpStream) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("probe address")
-        .port();
     // `INF_PRE_ORIGIN_BIN` points the test at another build, to show it red
     // against a binary that clamps onto the origin.
     let child = NodeBinary::built_or("INF_PRE_ORIGIN_BIN")
         .command()
-        .args(["--port", &port.to_string(), "--cells", CELLS])
+        .on_free_port()
+        .args(["--cells", CELLS])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn infinityd");
+    let port = child.port();
     let mut node = Booted { child };
     let deadline = hang::Deadline::hang("the node's boot");
     loop {

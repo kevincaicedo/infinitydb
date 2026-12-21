@@ -48,6 +48,15 @@
 //! test's wait ends (ADR-0240 D2). The hang bound's helper sits beside this
 //! module in each target that includes it: `mod hang;` by `#[path]`.
 //!
+//! A node's port is the start's to pick ([`NodeCommand::on_free_port`]), once
+//! the start holds the lock: a port probed before the lock's wait is anybody's
+//! by its end, and the listeners share one (`SO_REUSEPORT`), so two nodes that
+//! boot on it at once split its connections. A third file of the directory,
+//! `ports`, holds the last port picked, and each start takes the next one
+//! nothing answers on, under that file's lock: two starts of the user, in any
+//! process, get two ports, and none comes back before the range has gone
+//! round. A command that states a `--port` of its own other than 0 is refused.
+//!
 //! # The ways out the types refuse
 //!
 //! Each block below writes one way the binary's path, a command or a node's
@@ -391,7 +400,8 @@ use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::marker::PhantomData;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -416,6 +426,15 @@ const POLL: Duration = Duration::from_millis(10);
 const LEAF: &str = "infinity-locked-memory";
 const TURNSTILE: &str = "turnstile";
 const NODES: &str = "nodes";
+/// The port cursor's file: the last port a start picked, five digits.
+const PORT_CURSOR: &str = "ports";
+/// The ports a start picks from: below the kernel's ephemeral floor (32768 on
+/// Linux), so no `bind(0)` probe and no outgoing connection takes one, and
+/// below compat's oracle ports.
+const PORTS: std::ops::Range<u16> = 10_000..20_000;
+/// How long a picked port may leave a probe unanswered before it is passed over.
+// nextest-clock: a probe's bound; past it the pick tries the next port
+const PORT_PROBE: Duration = Duration::from_millis(250);
 
 /// The `infinityd` a test runs. No path escapes it, its `Debug` included,
 /// so the binary enters a command only through [`NodeBinary::command`].
@@ -479,7 +498,10 @@ impl NodeBinary {
 pub trait Scope: sealed::Sealed {}
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Whether the scope's program is a node, which takes a node's flags.
+        const NODE: bool;
+    }
 }
 
 /// The box's node lock: only the node binary runs under it.
@@ -489,8 +511,12 @@ pub enum BoxWide {}
 #[derive(Debug)]
 pub enum Private {}
 
-impl sealed::Sealed for BoxWide {}
-impl sealed::Sealed for Private {}
+impl sealed::Sealed for BoxWide {
+    const NODE: bool = true;
+}
+impl sealed::Sealed for Private {
+    const NODE: bool = false;
+}
 impl Scope for BoxWide {}
 impl Scope for Private {}
 
@@ -757,6 +783,18 @@ pub struct NodeCommand<S: Scope> {
     stderr: Option<Stdio>,
     ulimit: Option<Ulimit>,
     stop: StopDeadline,
+    port: Port,
+}
+
+/// The `--port` a start states for its command.
+#[derive(Clone, Copy)]
+enum Port {
+    /// None: the command says `--port 0` itself, or takes no port.
+    Unstated,
+    /// The one the start picks once it holds the lock.
+    Picked,
+    /// The one the test names: a port it knows is taken.
+    Taken(u16),
 }
 
 /// The `--shutdown-timeout-ms` a start adds when its command states none.
@@ -769,6 +807,7 @@ enum StopDeadline {
 }
 
 const STOP_FLAG: &str = "--shutdown-timeout-ms";
+const PORT_FLAG: &str = "--port";
 
 /// The program a command runs: the node binary's path or `sleep`. Only the
 /// module builds one, so no code outside it can call `NodeCommand::under_lock`.
@@ -799,6 +838,7 @@ impl<S: Scope> NodeCommand<S> {
             stderr: None,
             ulimit: None,
             stop: StopDeadline::Unstated,
+            port: Port::Unstated,
         }
     }
 
@@ -828,6 +868,21 @@ impl<S: Scope> NodeCommand<S> {
 
     pub fn stderr(mut self, stderr: impl Into<Stdio>) -> Self {
         self.stderr = Some(stderr.into());
+        self
+    }
+
+    /// The node listens on a port the start picks once it holds the lock, one
+    /// port for every cell; [`Node::port`] says which. (`--port 0` gives each
+    /// cell a port of its own, and the node says cell 0's alone.)
+    pub fn on_free_port(mut self) -> Self {
+        self.port = Port::Picked;
+        self
+    }
+
+    /// The node is told to listen on `port`, which another process listens
+    /// on: for a test of the refusal, or of a harness paired with the other.
+    pub fn on_taken_port(mut self, port: u16) -> Self {
+        self.port = Port::Taken(port);
         self
     }
 
@@ -868,14 +923,14 @@ impl<S: Scope> NodeCommand<S> {
 
     fn started(self) -> Result<Node, NodeError> {
         let spawned = self.spawned();
-        let (counted, mut command) = self.shared()?;
+        let (counted, mut command, port) = self.shared()?;
         let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         // This process's copy of the description closes here: the child's
         // fd 0 is its only holder.
         drop(command);
         let stderr = child.stderr.take().map(StderrDrain::start);
         let said = stderr_file(&child);
-        Ok(Node { child, counted, stderr, said })
+        Ok(Node { child, counted, stderr, said, port })
     }
 
     /// As [`NodeCommand::spawn`], for a child that exits by itself: waits
@@ -885,7 +940,7 @@ impl<S: Scope> NodeCommand<S> {
         self.stdout.get_or_insert_with(Stdio::piped);
         self.stderr.get_or_insert_with(Stdio::piped);
         let spawned = self.spawned();
-        let (counted, mut command) = self.shared()?;
+        let (counted, mut command, _) = self.shared()?;
         let child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         drop(command);
         let output =
@@ -900,19 +955,19 @@ impl<S: Scope> NodeCommand<S> {
     pub fn spawn_under(self, lease: &ExclusiveLease<S>) -> Result<LeasedNode<'_>, NodeError> {
         assert_eq!(lease.flag.0.id, self.lock.state.id, "a lease starts its own lock's commands");
         let spawned = self.spawned();
-        let Unlocked(mut command) = self.stated_stop().into_command();
+        let (Unlocked(mut command), port) = self.stated_stop().into_command()?;
         command.stdin(Stdio::null());
         let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         let stderr = child.stderr.take().map(StderrDrain::start);
         let said = stderr_file(&child);
-        Ok(LeasedNode { child, stderr, said, lease: PhantomData })
+        Ok(LeasedNode { child, stderr, said, port, lease: PhantomData })
     }
 
     /// The shared hold: counted, then the flag read (a leased process
     /// refuses), then `turnstile` unless this thread holds a live node, then
     /// `nodes`, each a polled try under one deadline; `turnstile` released.
     /// Every `Err` arm drops what it took and the counts fall back.
-    fn shared(self) -> Result<(Counted, Command), NodeError> {
+    fn shared(self) -> Result<(Counted, Command, Option<u16>), NodeError> {
         let state = Arc::clone(&self.lock.state);
         let nested = thread_nodes(state.id) > 0;
         let counted = Counted::new(&state);
@@ -933,9 +988,9 @@ impl<S: Scope> NodeCommand<S> {
         let nodes = open_lock(&dir, NODES)?;
         poll_lock(&nodes, Mode::Shared, &dir.join(NODES), began, wait)?;
         drop(turnstile);
-        let Unlocked(mut command) = self.into_command();
+        let (Unlocked(mut command), port) = self.into_command()?;
         command.stdin(Stdio::from(nodes));
-        Ok((counted, command))
+        Ok((counted, command, port))
     }
 
     /// The program a start spawns, as its failure names it: the shell that
@@ -947,7 +1002,19 @@ impl<S: Scope> NodeCommand<S> {
         }
     }
 
-    fn into_command(self) -> Unlocked {
+    /// The raw command and the port it states. Its caller holds the lock, shared
+    /// or by its lease: the port is picked here and nowhere before.
+    fn into_command(mut self) -> Result<(Unlocked, Option<u16>), NodeError> {
+        let own = self.args.windows(2).any(|pair| pair[0] == PORT_FLAG && pair[1] != "0");
+        assert!(!own, "a command states no port of its own: the start picks it (`on_free_port`)");
+        let port = match self.port {
+            Port::Unstated => None,
+            Port::Picked => Some(pick_port(&self.lock.dir, self.lock.waits.own().shared)?),
+            Port::Taken(port) => Some(port),
+        };
+        if let Some(port) = port.filter(|_| S::NODE) {
+            self = self.arg(PORT_FLAG).arg(port.to_string());
+        }
         let mut command = match self.ulimit {
             None => Command::new(&self.program),
             Some(limit) => {
@@ -975,7 +1042,7 @@ impl<S: Scope> NodeCommand<S> {
         if let Some(stderr) = self.stderr {
             command.stderr(stderr);
         }
-        Unlocked(command)
+        Ok((Unlocked(command), port))
     }
 }
 
@@ -983,6 +1050,12 @@ macro_rules! child_methods {
     () => {
         pub fn id(&self) -> u32 {
             self.child.id()
+        }
+
+        /// The port the start stated for the node.
+        #[track_caller]
+        pub fn port(&self) -> u16 {
+            self.port.expect("a node started with `on_free_port` or `on_taken_port`")
         }
 
         pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -1024,6 +1097,7 @@ pub struct Node {
     counted: Counted,
     stderr: Option<StderrDrain>,
     said: Option<PathBuf>,
+    port: Option<u16>,
 }
 
 impl Node {
@@ -1048,6 +1122,7 @@ pub struct LeasedNode<'lease> {
     child: Child,
     stderr: Option<StderrDrain>,
     said: Option<PathBuf>,
+    port: Option<u16>,
     lease: PhantomData<&'lease ()>,
 }
 
@@ -1217,6 +1292,37 @@ fn open_lock(dir: &Path, name: &str) -> Result<File, NodeError> {
         .mode(0o600)
         .open(&path)
         .map_err(|error| NodeError::Dir(DirRefusal { path, reason: DirReason::Io(error) }))
+}
+
+/// The next port of the box's round that nothing answers on. The cursor's
+/// lock is held for the pick alone and its holder waits for nothing else, so a
+/// start waits here for other picks, never for a node or a writer.
+fn pick_port(dir: &Path, wait: Duration) -> Result<u16, NodeError> {
+    let path = dir.join(PORT_CURSOR);
+    let refuse =
+        |error| NodeError::Dir(DirRefusal { path: path.clone(), reason: DirReason::Io(error) });
+    let cursor = open_lock(dir, PORT_CURSOR)?;
+    poll_lock(&cursor, Mode::Exclusive, &path, now(), wait)?;
+    let mut digits = [0u8; 5];
+    let read = cursor.read_at(&mut digits, 0).map_err(refuse)?;
+    // A new cursor, or one that holds no port of the range, starts the round.
+    let last = std::str::from_utf8(&digits[..read])
+        .ok()
+        .and_then(|digits| digits.parse::<u16>().ok())
+        .filter(|port| PORTS.contains(port))
+        .unwrap_or(PORTS.end - 1);
+    let free = (last + 1..PORTS.end).chain(PORTS.start..=last).find(|port| {
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
+        TcpStream::connect_timeout(&at, PORT_PROBE)
+            .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+    });
+    let none = || refuse(io::Error::other(format!("something answers on every port of {PORTS:?}")));
+    let port = free.ok_or_else(none)?;
+    // Planted, the pick is not kept: the next start picks the same port.
+    if !cfg!(inf_canary_port_pick_not_kept) {
+        cursor.write_all_at(port.to_string().as_bytes(), 0).map_err(refuse)?;
+    }
+    Ok(port)
 }
 
 /// A failed uid probe: the probe file's path, the error's kind and text.

@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -129,6 +130,14 @@ impl ProcessGuard {
         self.process.id()
     }
 
+    /// The port the node was started on, which its start picked or its test named.
+    fn node_port(&self) -> u16 {
+        match &self.process {
+            Spawned::Node(node) => node.port(),
+            Spawned::Oracle(_) => panic!("an oracle's port is its caller's"),
+        }
+    }
+
     /// Waits up to the hang bound for the process to exit on its own; `None`
     /// when it is still running (a refusal a test asserts on must exit).
     pub fn wait_exit(&mut self) -> Option<ExitStatus> {
@@ -153,7 +162,8 @@ impl ProcessGuard {
     }
 }
 
-/// A port for one spawned server, never repeated within this process
+/// A port for one spawned oracle, never repeated within this process (a
+/// node's port is its start's to pick: [`node::NodeCommand::on_free_port`])
 /// (batch 59). The old `bind(0)`-then-drop probe released the port before
 /// the node bound it, and the kernel's ephemeral pick repeats within a few
 /// hundred draws — in the full lane two spawning tests took one port and
@@ -375,7 +385,7 @@ fn redis_version(stream: &mut TcpStream) -> Option<String> {
 /// asked-for candidate must not silently skip (the F-L19-11 principle).
 pub fn infinityd(cells: u16, scratch_base: &Path) -> Option<(ProcessGuard, TcpStream)> {
     let bin = candidate_binary()?;
-    match infinityd_at(&bin, cells, reserve_port(), scratch_base) {
+    match infinityd_at(&bin, cells, None, scratch_base) {
         Ok(ready) => Some(ready),
         Err(refused) => panic!("{refused}"),
     }
@@ -386,7 +396,8 @@ pub fn candidate() -> Option<NodeBinary> {
     candidate_binary()
 }
 
-/// Spawns `bin` on an explicit `port` and waits for readiness. `Err`
+/// Spawns `bin` on a port its start picks, or on the taken port a test
+/// names, and waits for readiness. `Err`
 /// carries the story when the process exits before answering `PING`
 /// (its status and log tail); a process that neither answers nor exits
 /// within the hang bound panics with the log tail. A `PONG` is only readiness when
@@ -403,10 +414,11 @@ pub fn candidate() -> Option<NodeBinary> {
 pub fn infinityd_at(
     bin: &NodeBinary,
     cells: u16,
-    port: u16,
+    taken: Option<u16>,
     scratch_base: &Path,
 ) -> Result<(ProcessGuard, TcpStream), String> {
-    let mut guard = spawn_infinityd_at(bin, cells, port, scratch_base);
+    let mut guard = spawn_infinityd_at(bin, cells, taken, scratch_base);
+    let port = guard.node_port();
     let dir = guard.scratch.clone().expect("spawned node has a scratch dir");
     let deadline = hang::Deadline::hang("the node's boot");
     let stream = loop {
@@ -494,31 +506,38 @@ fn cmdline_of(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-/// Starts `bin` on `port` with a fresh scratch dir and its stderr in
-/// `infinityd.log` there — no readiness wait. The start takes the box's
+/// Starts `bin` with a fresh scratch dir and its stderr in `infinityd.log`
+/// there, no readiness wait: on a port the start picks once it holds the
+/// node lock, or on `taken`, one another process listens on, for a test of
+/// what the node or this harness then does. The start takes the box's
 /// node lock shared, which the node holds until it exits (ADR-0203 D1); a
 /// start the lock refuses past its deadline panics, naming the lock.
 pub fn spawn_infinityd_at(
     bin: &NodeBinary,
     cells: u16,
-    port: u16,
+    taken: Option<u16>,
     scratch_base: &Path,
 ) -> ProcessGuard {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = scratch_base.join(format!(
-        "inf-compat-node-{}-{port}",
+        "inf-compat-node-{}-{}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("create node scratch dir");
     let log_path = dir.join("infinityd.log");
     let log = std::fs::File::create(&log_path).expect("create node log");
-    let node = bin
-        .command()
+    let command = bin.command();
+    let command = match taken {
+        None => command.on_free_port(),
+        Some(port) => command.on_taken_port(port),
+    };
+    let node = command
         .args([
-            "--port",
-            &port.to_string(),
             "--cells",
             &cells.to_string(),
             "--data-dir",

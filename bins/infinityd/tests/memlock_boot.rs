@@ -81,6 +81,13 @@ impl Started<'_> {
         };
         status.expect("try_wait").is_some()
     }
+
+    fn port(&self) -> u16 {
+        match self {
+            Started::Shared(node) => node.port(),
+            Started::Leased(node) => node.port(),
+        }
+    }
 }
 
 /// How one boot ended, with everything the node wrote to stderr.
@@ -95,11 +102,6 @@ enum Boot {
 /// done. A line is out some time after it is said, so a node that served is
 /// killed once its boot's lines are out.
 fn boot(cells: &str, memlock_kib: Option<u32>, lease: Option<&ExclusiveLease<BoxWide>>) -> Boot {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("probe address")
-        .port();
     // One file for every boot of this process: they run one at a time. Each
     // removes it once its text is read.
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/e2e-memlock-boot");
@@ -117,13 +119,15 @@ fn boot(cells: &str, memlock_kib: Option<u32>, lease: Option<&ExclusiveLease<Box
         None => command,
     };
     let command = command
-        .args(["--port", &port.to_string(), "--cells", cells])
+        .on_free_port()
+        .args(["--cells", cells])
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&said).expect("the boot's stderr file")));
     let mut node = match lease {
         None => Started::Shared(command.spawn().expect("spawn infinityd under the node lock")),
         Some(lease) => Started::Leased(command.spawn_under(lease).expect("spawn infinityd")),
     };
+    let port = node.port();
     let deadline = hang::Deadline::hang("the node's boot");
     let served = loop {
         if node.try_exited() {

@@ -2485,6 +2485,9 @@ ordered_rows=(
   "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
   "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
   "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
+  # A start keeps the port it picks, so the next one picks another (`support/node.rs`). Planted, the
+  # cursor stays and two starts one lease releases pick one port.
+  "inf_canary_port_pick_not_kept crate-test infinityd test:node_lock two_starts_one_lease_releases_pick_two_ports ONE_PORT_TWICE:"
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.

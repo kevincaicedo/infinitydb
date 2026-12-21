@@ -99,13 +99,7 @@ impl Server {
     /// The node's command, its standard error the caller's to set.
     fn command(dir: &Path, cells: &str, extra: &[&str], durable: bool) -> NodeCommand<BoxWide> {
         std::fs::create_dir_all(dir).expect("data dir");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
-        let mut command = NodeBinary::built().command().args(["--port", &port, "--cells", cells]);
+        let mut command = NodeBinary::built().command().on_free_port().args(["--cells", cells]);
         if durable {
             command = command.arg("--data-dir").arg(dir).args(["--device-probe", "off"]);
         }

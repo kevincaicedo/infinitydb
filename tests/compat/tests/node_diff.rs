@@ -796,7 +796,7 @@ fn a_second_node_on_an_owned_port_refuses_to_start() {
     let mut fb = Vec::new();
     assert_eq!(cmd(&mut first, &mut fb, &["PING"]), b"+PONG\r\n");
     let port = first.peer_addr().expect("peer addr").port();
-    let mut second = spawn_infinityd_at(&bin, 4, port, scratch_base());
+    let mut second = spawn_infinityd_at(&bin, 4, Some(port), scratch_base());
     // A refusal exits; a joiner serves — its log then says "listening".
     let status = second.wait_exit().unwrap_or_else(|| {
         panic!("a second node stayed up on the owned port {port}; its log:\n{}", second.log_text())
@@ -828,7 +828,7 @@ fn readiness_refuses_a_port_another_node_answers() {
     assert_eq!(cmd(&mut foreign, &mut fb, &["PING"]), b"+PONG\r\n");
     let port = foreign.peer_addr().expect("peer addr").port();
     let foreign_pid = foreign_guard.pid();
-    let paired = infinityd_at(&bin, 1, port, scratch_base());
+    let paired = infinityd_at(&bin, 1, Some(port), scratch_base());
     let err = match paired {
         Ok((_guard, _stream)) => {
             panic!("readiness paired the test with a node it did not spawn (pid {foreign_pid})")
@@ -858,19 +858,8 @@ fn a_failing_test_keeps_the_node_log() {
     };
     let mut nb = Vec::new();
     assert_eq!(cmd(&mut node, &mut nb, &["PING"]), b"+PONG\r\n");
-    // The scratch dir is named by the node's port — recoverable without
-    // the guard, exactly as a reader of a real failure would find it.
-    let port = node.peer_addr().expect("peer addr").port();
-    let dir = std::fs::read_dir(scratch_base())
-        .expect("scratch base")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("inf-compat-node-") && n.ends_with(&format!("-{port}"))
-            })
-        })
-        .expect("the node's scratch dir exists while it runs");
+    // The directory the guard's red names (`kept …`), read before it is lost.
+    let dir = guard.scratch_dir().expect("a node has a scratch dir").to_path_buf();
     let log = dir.join("infinityd.log");
     assert!(log.is_file(), "{} missing while the node runs", log.display());
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
