@@ -2283,6 +2283,9 @@ ordered_rows=(
   # A whole frame above a root's failed frame whose `durable` is past it states it durable:
   # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
   "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
+  # An open restores one image, and a fold whose live sections name two refuses it
+  # (ADR-0225 D5). Planted, the newest of the two is restored.
+  "inf_canary_open_takes_newest_image crate-test inf-log test:root_fold a_fold_of_two_images_refuses_the_open_s_restore THE NEWEST OF TWO IMAGES WAS RESTORED"
   # A bracket's per-index loops walk the set's ordinals alone, so one indexed write costs the
   # indexes it names. Planted, the walk visits every slot up to the set's highest ordinal.
   "inf_canary_ordinals_every_slot crate-test inf-store lib the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order visits exactly the ordinals of its set"
