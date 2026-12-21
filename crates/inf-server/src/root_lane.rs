@@ -98,15 +98,17 @@ use crate::limits::{ROOT_BUILD_BYTES_SLICE, ROOT_EDITS_IN_FLIGHT, ROOT_LANE_OPS_
 /// The cell's side of a fix: the edits a descriptor commands, built when
 /// the frame's content is fixed and never held commanded.
 pub(crate) trait RootFix<D> {
-    /// Hands the batch `descriptor` commands to `take`, once. `cursor` is
-    /// where the frame being built stands in the batch: the start when the
-    /// frame's content is fixed, where the batch is read for its count and
-    /// its bytes, and at its first slice; then where the slice before
-    /// ended, so a fix reads no list below it again. From a descriptor's
-    /// first call to its [`joined`](Self::joined) every call gives the same
-    /// batch, its edits and its lists' counts and items: the frame's count
-    /// and length were stated from the first. A batch read at a fix and
-    /// left for the next frame is asked again from the start.
+    /// Hands the batch `descriptor` commands to `take`, once. A batch is
+    /// one value from the step that fixes its frame's content to its
+    /// [`joined`](Self::joined): its fields and its lists are stated at
+    /// that step, the one stamp point, and every later call hands that
+    /// same value, never one read again at a build slice. `cursor` is
+    /// where the frame being built stands in it: the start when the content
+    /// is fixed and at the first slice, then where the slice before ended.
+    /// Another value handed at a slice stops the node
+    /// ([`RootStop::Unbuilt`]) where the encoder can see it: in the batch's
+    /// count, its bytes, or the tag or a list's count of the edit the build
+    /// stands in. A batch left for the next frame is stated again there.
     fn batch<R>(
         &mut self,
         descriptor: &D,
@@ -125,7 +127,10 @@ pub(crate) trait RootHands {
     fn push(&mut self, op: IoOp);
     /// A frame is sealed and not pushed: the fold reads it whole as an open
     /// would, each edit at its place behind every frame that landed
-    /// (`RootFold::judge`), and changes nothing.
+    /// (`RootFold::judge`), and changes nothing. It is the living fold's
+    /// read and holds no more than that fold does: a dropped name whose
+    /// file was seen deleted is forgotten there, so an edit that adds it
+    /// again passes here.
     ///
     /// # Errors
     /// The refusal a later open would meet at this frame.
