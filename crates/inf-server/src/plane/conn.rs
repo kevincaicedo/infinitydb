@@ -208,7 +208,7 @@ pub(super) struct Link {
     /// send issued and each send completed. One store per buffer and per
     /// send, never per command; [`Link::new`] seeds it at admission and
     /// [`Link::touch`] is its one writer after admission.
-    last_active_ms: u64,
+    pub(super) last_active_ms: u64,
     /// The publisher's own frames a tagged fan leg delivered, keyed by
     /// sequence; the pump emits each right after that publish's count
     /// reply (ADR-0101 D3/D4). Bounded by the in-flight window and empty
@@ -625,12 +625,12 @@ impl Conn {
 
     pub(super) fn state_bytes(&self) -> usize {
         let slot = match self.slot() {
-            ConnSlot::Active { link, reader } => link.bytes() + reader.buffered(),
+            ConnSlot::Active { link, reader } => link.bytes() + reader.state_bytes(),
             ConnSlot::Flushing { link, stream: PeerStream::Ended { by } } => {
-                link.bytes() + by.buffered()
+                link.bytes() + by.state_bytes()
             }
             ConnSlot::Flushing { link, stream: PeerStream::Open } => link.bytes(),
-            ConnSlot::Closing { by } | ConnSlot::Draining { by } => by.buffered(),
+            ConnSlot::Closing { by } | ConnSlot::Draining { by } => by.state_bytes(),
         };
         size_of::<Conn>()
             + slot

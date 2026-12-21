@@ -38,13 +38,7 @@ struct ParseInto<'a> {
     sink: Sink<'a>,
     pump_busy: bool,
     queue: &'a mut ConnQueue,
-    /// Canary: the feed runs no admit test.
-    #[cfg(any(
-        inf_canary_stopped_reader_parses,
-        inf_canary_closing_parse_unadmitted,
-        inf_canary_active_parse_unadmitted,
-        inf_canary_resume_carry_untested
-    ))]
+    /// Canary: the feed runs no admit test ([`untested`], `false` in a plain build).
     untested: bool,
 }
 
@@ -59,13 +53,7 @@ impl ParseInto<'_> {
     /// The reader's admit test, before each frame (ADR-0229 D7): a frame
     /// that would defer behind a queue at a high water is not read.
     fn stops(&mut self) -> bool {
-        #[cfg(any(
-            inf_canary_stopped_reader_parses,
-            inf_canary_closing_parse_unadmitted,
-            inf_canary_active_parse_unadmitted,
-            inf_canary_resume_carry_untested
-        ))]
-        if self.untested {
+        if NO_TEST_PLANTED && self.untested {
             return false;
         }
         self.defers() && self.queue.at_high_water()
@@ -93,6 +81,38 @@ impl ParseInto<'_> {
         };
         (route, self.queue)
     }
+}
+
+/// Whether the build plants a feed with no admit test.
+const NO_TEST_PLANTED: bool = cfg!(any(
+    inf_canary_stopped_reader_parses,
+    inf_canary_closing_parse_unadmitted,
+    inf_canary_active_parse_unadmitted,
+    inf_canary_resume_carry_untested
+));
+
+/// Canaries: the feeds with no admit test, a stopped reader's buffer, a reader's whose stream
+/// ended, an active slot's buffer, and the pass's first, its carry.
+fn untested(stopped: bool, ended: bool, pass: bool) -> bool {
+    (cfg!(inf_canary_stopped_reader_parses) && stopped)
+        || (cfg!(inf_canary_closing_parse_unadmitted) && ended)
+        || (cfg!(inf_canary_active_parse_unadmitted) && !ended && !pass)
+        || (cfg!(inf_canary_resume_carry_untested) && pass)
+}
+
+/// The bytes a reader that is not open kept of a buffer.
+fn note_kept(node: &NodeInfo, stash_bytes: usize, moved_bytes: u64) {
+    node.conn_stash_bytes_max.set(node.conn_stash_bytes_max.get().max(stash_bytes as u64));
+    node.conn_stash_bytes_moved.set(node.conn_stash_bytes_moved.get() + moved_bytes);
+}
+
+/// A buffer a stash refused, so its connection closes.
+fn note_refused(node: &NodeInfo, refusal: StashRefusal) {
+    let count = match refusal {
+        StashRefusal::PastBound => &node.conn_stash_closes,
+        StashRefusal::Allocator => &node.conn_stash_alloc_refused,
+    };
+    count.set(count.get() + 1);
 }
 
 /// What one feed did: its commands, and where it ended.
@@ -280,7 +300,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let mut conns = self.shared.conns.borrow_mut();
             let Some(conn) = conns.get_mut(key) else { return 0 };
             conn.touch_link(cx.now);
-            #[cfg(any(inf_canary_closing_parse_unadmitted, inf_canary_active_parse_unadmitted))]
             let ended = !matches!(conn.slot(), ConnSlot::Active { .. });
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
             let Some(target) = conn.parse_target(&mut dropped_out, make_sink) else {
@@ -288,47 +307,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             };
             let ParseTarget { reader, cx: conn_cx, queue, sink, pump_busy, draining } = target;
             let data = &cx.pool.bytes(buf)[..len as usize];
-            // Canaries: a stopped reader's feed, an ended one's, an active slot's.
-            #[cfg(inf_canary_stopped_reader_parses)]
-            let untested = !reader.is_open();
-            #[cfg(inf_canary_closing_parse_unadmitted)]
-            let untested = ended;
-            #[cfg(inf_canary_active_parse_unadmitted)]
-            let untested = !ended;
-            #[cfg(inf_canary_resume_carry_untested)]
-            let untested = false;
+            let untested = untested(!reader.is_open(), ended, false);
             let stash_bound = cx.pool.capacity() * cx.pool.buf_size();
             let commands = match reader.take(data, stash_bound) {
                 Received::Parse(parser) => {
-                    let mut into = ParseInto {
-                        sink,
-                        pump_busy,
-                        queue,
-                        #[cfg(any(
-                            inf_canary_stopped_reader_parses,
-                            inf_canary_closing_parse_unadmitted,
-                            inf_canary_active_parse_unadmitted,
-                            inf_canary_resume_carry_untested
-                        ))]
-                        untested,
-                    };
+                    let mut into = ParseInto { sink, pump_busy, queue, untested };
                     let fed = self.feed_parser(key, parser, conn_cx, &mut into, data, staging);
                     wake_pump = self.settle_feeds(cx, key, conn, fed.end);
                     fed.commands
                 }
                 Received::Kept { moved_bytes } => {
-                    let kept = reader.stash_bytes() as u64;
-                    node.conn_stash_bytes_max.set(node.conn_stash_bytes_max.get().max(kept));
-                    let moved = node.conn_stash_bytes_moved.get() + moved_bytes;
-                    node.conn_stash_bytes_moved.set(moved);
+                    note_kept(node, reader.stash_bytes(), moved_bytes);
                     0
                 }
                 Received::Refused(refusal) => {
-                    let count = match refusal {
-                        StashRefusal::PastBound => &node.conn_stash_closes,
-                        StashRefusal::Allocator => &node.conn_stash_alloc_refused,
-                    };
-                    count.set(count.get() + 1);
+                    note_refused(node, refusal);
                     refused = true;
                     0
                 }
@@ -436,32 +429,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             if !conn.is_resuming() {
                 return Visit::Done;
             }
-            #[cfg(any(
-                inf_canary_stopped_reader_parses,
-                inf_canary_closing_parse_unadmitted,
-                inf_canary_active_parse_unadmitted,
-                inf_canary_resume_carry_untested
-            ))]
             let ended = !matches!(conn.slot(), ConnSlot::Active { .. });
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
             let Some(target) = conn.parse_target(&mut dropped_out, make_sink) else {
                 return Visit::Done;
             };
             let ParseTarget { reader, cx: conn_cx, queue, sink, pump_busy, draining: _ } = target;
-            let mut into = ParseInto {
-                sink,
-                pump_busy,
-                queue,
-                // Canaries: the pass at an ended reader; its first feed, a carry's.
-                #[cfg(any(
-                    inf_canary_stopped_reader_parses,
-                    inf_canary_closing_parse_unadmitted,
-                    inf_canary_active_parse_unadmitted,
-                    inf_canary_resume_carry_untested
-                ))]
-                untested: cfg!(inf_canary_resume_carry_untested)
-                    || (cfg!(inf_canary_closing_parse_unadmitted) && ended),
-            };
+            let mut into =
+                ParseInto { sink, pump_busy, queue, untested: untested(false, ended, true) };
             let mut at = ResumeAt::Carry;
             let (visit, end) = loop {
                 match reader.next_feed(&mut at, spend, cx.pool.buf_size()) {

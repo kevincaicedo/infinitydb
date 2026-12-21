@@ -199,6 +199,16 @@ impl Reader {
         self.parser.buffered() + stash
     }
 
+    /// The heap bytes the reader holds: the carry, and the stash's vector whole, since its read
+    /// bytes stay until the reader opens.
+    pub(super) fn state_bytes(&self) -> usize {
+        let stash = match &self.input {
+            Input::Open => 0,
+            Input::Stopped(stash) | Input::Resuming(stash) => stash.0.bytes.capacity(),
+        };
+        self.parser.buffered() + stash
+    }
+
     pub(in crate::plane) fn set_limits(&mut self, limits: ParserLimits) {
         self.parser.set_limits(limits);
     }
@@ -357,5 +367,29 @@ mod tests {
         let refused = stash.append(&[7], 5 * BUFFER);
         assert_eq!(refused, Err(StashRefusal::PastBound), "stash-bound: a byte past it is kept");
         assert_eq!(stash.len(), 5 * BUFFER);
+    }
+    /// The allocator's refusal of a stash's growth is an answer, and changes nothing it keeps; what
+    /// a resumed reader's stash read already stays in its bytes held.
+    #[test]
+    fn a_refused_growth_keeps_what_the_stash_holds() {
+        const BUFFER: usize = 4096;
+        let mut reader = Reader::new(ConnParser::new(ParserLimits::default()));
+        assert!(reader.stop());
+        for _ in 0..2 {
+            assert!(matches!(reader.take(&[b'x'; BUFFER], 1 << 20), Received::Kept { .. }));
+        }
+        inf_foundation::fault::arm(
+            crate::fault::CONN_STASH_RESERVE_FAIL,
+            inf_foundation::fault::FaultSpec::Always,
+        );
+        let refused = reader.take(&[b'x'; BUFFER], 1 << 20);
+        assert!(matches!(refused, Received::Refused(StashRefusal::Allocator)));
+        inf_foundation::fault::disarm(crate::fault::CONN_STASH_RESERVE_FAIL);
+        assert_eq!((reader.buffered(), reader.state_bytes()), (2 * BUFFER, 2 * BUFFER));
+        assert!(reader.resume());
+        let (mut at, mut spend) = (ResumeAt::Stash, ResumeSpend::default());
+        assert!(matches!(reader.next_feed(&mut at, &mut spend, BUFFER), ResumeFeed::Feed(..)));
+        assert_eq!(reader.buffered(), BUFFER, "a slice left the unread bytes");
+        assert_eq!(reader.state_bytes(), 2 * BUFFER, "state-bytes: its room is held still");
     }
 }

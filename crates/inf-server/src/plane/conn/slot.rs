@@ -60,9 +60,9 @@ impl ClosedBy {
         }
     }
 
-    pub(super) fn buffered(&self) -> usize {
+    pub(super) fn state_bytes(&self) -> usize {
         match self {
-            ClosedBy::Peer { reader, .. } => reader.buffered(),
+            ClosedBy::Peer { reader, .. } => reader.state_bytes(),
             ClosedBy::Plane => 0,
         }
     }

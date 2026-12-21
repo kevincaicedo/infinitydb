@@ -2377,7 +2377,7 @@ ordered_rows=(
   # ADR-0229 D7: a cell does not park over an owed resume pass. Planted, a loop that never spins does.
   "inf_canary_park_veto_dropped m0-capacity resume-owed-park --close-leg queue-flood-spin0"
   # ADR-0229 D7: a stalled cell parks, the pass owed. Planted, the veto spins it for the sleep.
-  "inf_canary_park_veto_while_stalled m0-capacity stall-spun --close-leg queue-stall"
+  "inf_canary_park_veto_while_stalled crate-test inf-server lib a_pass_owed_under_a_stall_runs_at_its_end stall-spun"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.

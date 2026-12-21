@@ -482,6 +482,25 @@ fn cpu_section(text: &mut String, node: &NodeInfo) {
     text.push_str("\r\n");
 }
 
+/// The connections' readers under ADR-0229 D7 (cell scope, `# Tripwires`).
+fn push_readers(text: &mut String, node: &NodeInfo) {
+    // Receives disarmed at a queue's high water, the readers' stops, the
+    // most bytes a stopped one kept, the bytes its stash's growth moved, the
+    // most a parser carried, and the passes that resume them
+    // (ADR-0229 D7; cell scope).
+    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
+    push(text, &format!("conn_stops:{}", node.conn_stops.get()));
+    push(text, &format!("conn_stash_bytes_max:{}", node.conn_stash_bytes_max.get()));
+    push(text, &format!("conn_stash_bytes_moved:{}", node.conn_stash_bytes_moved.get()));
+    push(text, &format!("conn_stash_closes:{}", node.conn_stash_closes.get()));
+    push(text, &format!("conn_stash_alloc_refused:{}", node.conn_stash_alloc_refused.get()));
+    push(text, &format!("conn_carry_bytes_max:{}", node.conn_carry_bytes_max.get()));
+    push(text, &format!("resume_passes:{}", node.resume_passes.get()));
+    push(text, &format!("resume_laps:{}", node.resume_laps.get()));
+    push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
+    push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
+}
+
 /// `INFO` — the tripwires lines.
 fn tripwires_section(
     text: &mut String,
@@ -553,21 +572,7 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
-    // Receives disarmed at a queue's high water, the readers' stops, the
-    // most bytes a stopped one kept, the bytes its stash's growth moved, the
-    // most a parser carried, and the passes that resume them
-    // (ADR-0229 D7; cell scope).
-    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
-    push(text, &format!("conn_stops:{}", node.conn_stops.get()));
-    push(text, &format!("conn_stash_bytes_max:{}", node.conn_stash_bytes_max.get()));
-    push(text, &format!("conn_stash_bytes_moved:{}", node.conn_stash_bytes_moved.get()));
-    push(text, &format!("conn_stash_closes:{}", node.conn_stash_closes.get()));
-    push(text, &format!("conn_stash_alloc_refused:{}", node.conn_stash_alloc_refused.get()));
-    push(text, &format!("conn_carry_bytes_max:{}", node.conn_carry_bytes_max.get()));
-    push(text, &format!("resume_passes:{}", node.resume_passes.get()));
-    push(text, &format!("resume_laps:{}", node.resume_laps.get()));
-    push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
-    push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
+    push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));

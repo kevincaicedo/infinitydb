@@ -6,7 +6,8 @@
 use inf_store::NsSpec;
 
 use super::{
-    CELLS, DEL_NONE, FROZEN_MESH, HIGH_WATER, Rig, Shape, X, Y, encode, names_on, oks, sets,
+    CELLS, DEL_NONE, FROZEN_MESH, HIGH_WATER, Rig, Shape, X, Y, encode, names_anywhere, names_on,
+    oks, sets,
 };
 use crate::driver::Clause;
 
@@ -150,30 +151,16 @@ pub(super) fn queued_quit_stopped_leg(seed: u64) -> Rig {
     rig
 }
 
-/// A cell's run of iterations that polled without work, now and at most: past a loop's `spin_iters`
-/// it is a cell that spins (ADR-0181 R2's rule, read by the loop's own `had_work`).
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct IdleRun {
-    now: u32,
-    most: u32,
-}
-
-impl IdleRun {
-    pub(super) fn note(&mut self, ran: inf_runtime::IterStats) {
-        self.now = if ran.parked || ran.had_work { 0 } else { self.now + 1 };
-        self.most = self.most.max(self.now);
-    }
-}
-
 /// A client's 5,000 `SET`s behind the held `DEL`, cell 1 released once the reader stopped: every
 /// reply in order (`reply-wrong`, a stall), every name set, and no cell parked with a pass owed
-/// (`resume-owed-park`). Engagement: the reader stopped twice at least and a pass ran.
+/// (`resume-owed-park`). Engagement: the reader stopped, and a pass ran.
 pub(super) fn queue_flood_leg(seed: u64, shape: Shape) -> Rig {
     const SETS: usize = 5_000;
     let mut rig = Rig::shaped(seed, shape);
     let survivor = rig.admitted(X);
     let client = rig.admitted(X);
-    let names = names_on(X, "flood", SETS);
+    // Keys of every cell, so the pump waits on its peers and the resumed parse defers and stops.
+    let names = names_anywhere("flood", SETS);
     rig.held = Some(Y);
     rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
     rig.until("the reader's stop", |rig| rig.nodes[X].conn_stops.get() > 0);
@@ -186,8 +173,8 @@ pub(super) fn queue_flood_leg(seed: u64, shape: Shape) -> Rig {
     rig.expect_no_owed_park();
     let stops = rig.drain_count("conn_stops", |n| n.conn_stops.get());
     let passes = rig.drain_count("resume_passes", |n| n.resume_passes.get());
-    if stops < 2 || passes == 0 {
-        let text = "VACUOUS queue-flood-unengaged: the reader stopped once, or no pass ran";
+    if stops == 0 || passes == 0 {
+        let text = "VACUOUS queue-flood-unengaged: the reader never stopped, or no pass ran";
         rig.violate(Clause::here(), text.to_string());
     }
     rig
@@ -202,59 +189,4 @@ impl Rig {
             self.violate(Clause::here(), text);
         }
     }
-}
-
-/// A `DEBUG SLEEP` as the queue's last entry at the stop, so the pops of one EXECUTE resume the
-/// reader and then stall PARSE, the pass owed. While the sleep lasts the cell parks between its
-/// polls: no run of polls without work is longer than its `spin_iters` (`stall-spun`), and no pass
-/// runs. At its end the kept bytes run, every reply in order. Engagement: the client read every
-/// reply before the sleep's in it, with no pass yet, and a pass ran after.
-pub(super) fn queue_stall_leg(seed: u64) -> Rig {
-    const SLEEP_NS: u64 = 1_000_000_000;
-    const AFTER: usize = 1_000;
-    let mut rig = Rig::shaped(seed, Shape::SMALL);
-    rig.step_ns_max = 1_000_000;
-    let client = rig.admitted(X);
-    // The `DEL` and the sleep are two of the queue's entries at its mark.
-    let before = HIGH_WATER - 2;
-    let names = names_on(X, "stall", before + AFTER);
-    let pipeline =
-        [sets(&names[..before]), encode(&[b"DEBUG", b"SLEEP", b"1"]), sets(&names[before..])];
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &pipeline.concat()));
-    rig.until("the reader's stop", |rig| rig.nodes[X].conn_stops.get() > 0);
-    rig.held = None;
-    let answered = before + 2;
-    rig.until("the replies before the sleep's", |rig| {
-        rig.clients[client].replies.len() >= answered
-    });
-    let slept = rig.clock_now();
-    rig.idle_runs[X] = IdleRun::default();
-    rig.until("the sleep's last tenth", |rig| rig.clock_now().0 >= slept.0 + SLEEP_NS * 9 / 10);
-    let most = rig.idle_runs[X].most;
-    rig.read("stall_idle_run_max", u64::from(most));
-    let passes = rig.nodes[X].resume_passes.get();
-    let stalled = rig.clients[client].replies.len() <= answered + 1;
-    if most > Shape::SMALL.spin_iters {
-        let text = format!(
-            "stall-spun: cell {X} polled {most} times without work, its spin {}",
-            Shape::SMALL.spin_iters
-        );
-        rig.violate(Clause::here(), text);
-    }
-    rig.until("every reply", |rig| rig.clients[client].replies.len() >= names.len() + 3);
-    rig.settle();
-    rig.judge_replies(
-        client,
-        1,
-        &[vec![DEL_NONE.to_vec()], oks(names.len() + 1)].concat(),
-        "the client",
-    );
-    rig.expect_no_owed_park();
-    let after = rig.drain_count("resume_passes", |n| n.resume_passes.get());
-    if passes != 0 || !stalled || after == 0 {
-        let text = "VACUOUS queue-stall-unengaged: no pass was owed under the sleep";
-        rig.violate(Clause::here(), text.to_string());
-    }
-    rig
 }

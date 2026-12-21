@@ -5,6 +5,7 @@
 
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
+use inf_runtime::LoopConfig;
 
 use super::wire_rig::{Rig, frame};
 use super::*;
@@ -141,6 +142,7 @@ fn a_pipeline_past_the_byte_mark_is_bounded_by_the_mark_and_one_frame() {
     drained(&mut rig, CLIENT, arms, &b"+OK\r\n".repeat(SETS));
     let peak = node(&rig).conn_queue_bytes_max.get();
     assert!(peak <= bound, "queue-bytes: {peak} B after the resumes, past {bound} B");
+    assert_eq!(node(&rig).conn_recv_disarms.get(), 1, "a resumed reader's stop disarms nothing");
     assert!(node(&rig).conn_stops.get() > 1, "engagement: a resumed parse stopped again");
     assert_eq!(queue_row(&rig).1, 0, "a stop on the bytes crosses no cap");
 }
@@ -186,6 +188,17 @@ fn a_pass_owed_under_a_stall_runs_at_its_end() {
     let passes = shared.node.resume_passes.get();
     rig.rounds(8);
     assert_eq!(node(&rig).resume_passes.get(), passes, "PARSE is held, and the pass with it");
+    // The cell parks between its polls: the veto does not spin it for the stall.
+    let spin = LoopConfig::default().spin_iters;
+    let cell = &mut rig.cells[0];
+    let (mut polls, mut most) = (0, 0);
+    for _ in 0..4 * spin {
+        let ran = cell.reactor.run_iteration(&mut cell.plane).expect("the script never fails");
+        polls = if ran.parked || ran.had_work { 0 } else { polls + 1 };
+        most = most.max(polls);
+    }
+    assert!(cell.plane.shared.resume_owed.get(), "engagement: the pass is owed still");
+    assert!(most <= spin, "stall-spun: {most} polls without work, a spin of {spin}");
     rig.clock.advance(Nanos::from_secs(2));
     let mut expected = numbered_replies(0..last);
     expected.extend_from_slice(b"+OK\r\n");
@@ -224,6 +237,13 @@ fn a_pass_stops_at_its_budget_and_goes_on_there() {
     assert!(kept > CONN_RESUME_PASS_BYTES, "engagement: a stash past the budget: {kept}");
     rig.freeze(1, false);
     let expected = [b"$-1\r\n".to_vec(), b"+OK\r\n".repeat(sets)].concat();
+    let last = rig.cells[0].plane.shared.conns.borrow().indices() - 1;
+    let mut reached = false;
+    for _ in 0..ROUNDS_MAX {
+        reached |= rig.cells[0].plane.shared.resume_cursor.get() == last;
+        rig.rounds(1);
+    }
+    assert!(reached, "resume-cursor: the pass goes on at the last reader it cut");
     for (fd, arms) in clients.into_iter().zip(arms) {
         drained(&mut rig, fd, arms, &expected);
     }
@@ -527,4 +547,81 @@ fn a_slot_reused_after_a_cut_is_read_afresh() {
     drained(&mut rig, survivor, 1, &expected);
     assert_eq!(rig.written(0, NEXT), b"+PONG\r\n", "reader-order: the new occupant");
     assert_eq!(rig.recv_arms(0, NEXT), 1, "slot-reuse: the new occupant is armed once");
+}
+
+/// A pass that queues a command for a pump parked on its empty queue wakes it: the kept bytes hold
+/// a second remote command, and the pump drained the first window's queue before the pass ran.
+#[test]
+fn a_pass_wakes_the_parked_pump_it_queues_for() {
+    let mut rig = Rig::new(2);
+    let head = rig.key_on(1, "wake");
+    rig.accept(0, CLIENT);
+    let arms = rig.recv_arms(0, CLIENT);
+    rig.send(0, CLIENT, &numbered(&head, 0..BEHIND_HEAD));
+    rig.send(0, CLIENT, &numbered(&head, 0..1));
+    let expected = [numbered_replies(0..BEHIND_HEAD), numbered_replies(0..1)].concat();
+    drained(&mut rig, CLIENT, arms, &expected);
+    assert!(node(&rig).conn_stash_bytes_max.get() > 0, "engagement: the tail was kept");
+}
+
+/// A protocol error among the kept bytes marks the slot from the pass, its reader Resuming: the
+/// commands before it are answered, then the error, nothing after it runs, and the disarmed
+/// receive is armed once for the client's end of stream (ADR-0196 A1.3).
+#[test]
+fn a_protocol_error_among_kept_bytes_marks_the_slot_and_arms_it_once() {
+    let mut rig = Rig::new(2);
+    let names = rig.keys_on(0, "error", PAST_TWO_STOPS);
+    let (before, after) = names.split_at(CONN_QUEUE_ENTRIES_HIGH_WATER + 600);
+    let pipeline = [sets(before), b"*1\r\n$x\r\n".to_vec(), sets(after)].concat();
+    stopped(&mut rig, &pipeline);
+    let arms = rig.recv_arms(0, CLIENT);
+    rig.freeze(1, false);
+    vacated(&mut rig);
+    assert_eq!(rig.recv_arms(0, CLIENT), arms + 1, "arms: the mark owes the receive one");
+    let written = rig.written(0, CLIENT);
+    assert!(written.ends_with(b"-ERR Protocol error: invalid bulk length\r\n"), "reader-order");
+    assert_eq!(existing(&mut rig, after), 0, "post-error-ran");
+    assert_eq!(existing(&mut rig, before), before.len(), "pre-error-unrun");
+}
+
+/// A buffer a stopped reader keeps stores `timeout`'s clock, as a parsed one does (ADR-0193 D2).
+#[test]
+fn a_kept_buffer_is_the_clients_activity() {
+    let mut rig = Rig::new(2);
+    let names = rig.keys_on(0, "clock", PAST_TWO_STOPS);
+    stopped(&mut rig, &sets(&names));
+    let active = |rig: &Rig| {
+        let mut read = None;
+        rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+            read = conn.link_mut().map(|link| link.last_active_ms);
+        });
+        read.expect("an active slot")
+    };
+    let before = active(&rig);
+    rig.clock.advance(Nanos::from_secs(5));
+    rig.send(0, CLIENT, b"x");
+    rig.rounds(1);
+    assert!(!reader(&rig).1, "engagement: the reader is stopped still");
+    assert_eq!(active(&rig), before + 5_000, "kept-clock: a kept buffer is no activity");
+}
+
+/// A pass that feeds bytes and completes no command, a large frame's middle cut by the budget, is
+/// work to the loop: it reaps nothing and pushes nothing, and the cell still spins for the rest.
+#[test]
+fn a_pass_that_completes_no_command_is_work() {
+    let mut rig = Rig::with_binary_pool(2);
+    let behind = CONN_QUEUE_ENTRIES_HIGH_WATER - 1;
+    let budget = usize::try_from(CONN_RESUME_PASS_BYTES).expect("fits");
+    let partial = [b"*2\r\n$4\r\nECHO\r\n$8000000\r\n".to_vec(), vec![b'x'; 3 * budget]].concat();
+    stopped(&mut rig, &[frame(&[b"ECHO", b"x"]).repeat(behind), partial].concat());
+    rig.freeze(1, false);
+    resuming(&mut rig);
+    // The iteration of the resume's EXECUTE sent the replies; the next has their completions.
+    rig.rounds(2);
+    let cell = &mut rig.cells[0];
+    let ran = cell.reactor.run_iteration(&mut cell.plane).expect("the script never fails");
+    let counters = &cell.plane.shared.node;
+    let cuts = counters.resume_passes.get() - counters.resume_laps.get();
+    assert_eq!((cuts, ran.commands, ran.reaped), (3, 0, 0), "engagement: a cut pass alone");
+    assert!(ran.had_work, "feed-is-work: the loop saw none");
 }
