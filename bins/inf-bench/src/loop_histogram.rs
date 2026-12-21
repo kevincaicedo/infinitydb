@@ -399,9 +399,6 @@ mod tests {
         assert_eq!(read(&[(0, 1_000), (3, 1)]).p999_us, 0, "rank 1,000 of 1,001 at 1,000");
     }
 
-    /// The bar's bucket, [1,984, 2,016), is counted over a 2 ms bar and the
-    /// bucket below it is not; p99.9 reads over exactly when the count over
-    /// reaches ⌊n ÷ 1,000⌋ + 1.
     /// 1,000 iterations of which one is slow: p99.9 is the quick one's bucket, and p100 the slow's.
     #[test]
     fn a_quantile_reads_its_ranks_bucket_and_its_width() {
@@ -415,6 +412,9 @@ mod tests {
         assert!(window_quantile(&after, &after, 999).is_err(), "an empty window");
     }
 
+    /// The bar's bucket, [1,984, 2,016), is counted over a 2 ms bar and the
+    /// bucket below it is not; p99.9 reads over exactly when the count over
+    /// reaches ⌊n ÷ 1,000⌋ + 1.
     #[test]
     fn the_bars_bucket_is_counted_over_and_engages_at_the_rank() {
         let before = snapshot(0, 1, &[]);

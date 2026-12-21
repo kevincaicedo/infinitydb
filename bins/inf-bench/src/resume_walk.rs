@@ -7,19 +7,23 @@
 //! each is a stop, a resume and a pass, whose lap visits every slot. Beside it on that cell sit
 //! 2,500 idle connections, or none. Estimator and scope: that cell's iteration p99.9, in µs, from
 //! its `INFO loophist`, two snapshots subtracted around the window; one cell, one population.
-//! Resolution: one bucket of the cell's histogram. Legs: the candidate beside the idle connections
-//! (`walk`), the candidate beside none (`bare`) and the base beside them (`base`), each round in
-//! another order, one node at a time, every sample kept; an arm's legs are its same-binary control,
-//! whose p99.9 lie within 5 % of their median, else the run is invalid. Verdict: fired when the
-//! walk's median passes the bare's by more than the largest arm's spread and one bucket; the base's
-//! reading is printed beside it and decides nothing. Liveness, checked before the verdict: the
-//! candidate's whole laps in the window, the base's queue at its mark, every idle connection's
-//! `PING` answered after it, and the generator under 70 % of a CPU.
+//! Resolution: one bucket of the cell's histogram. Legs: each build beside the idle connections
+//! (`walk`, `base`) and beside none (`bare`, `base-bare`), each round in another order, one node at
+//! a time, every sample kept; an arm's legs, four at least, are its same-binary control, whose
+//! p99.9 lie within 5 % of their median, else the run is invalid. The idle connections cost both
+//! builds what RESPOND and the connection sweep walk in every iteration, many times a lap, so the
+//! candidate's rise is read less the base's. Verdict: fired when that passes the largest arm's
+//! spread and one bucket, for each of the two rises. Liveness, checked before the verdict: the
+//! candidate's whole laps in the window, more than one an iteration in a thousand, which is the
+//! p99.9's rank; the base's queue at its mark; every idle connection's `PING` answered after it;
+//! and the generator under 70 % of a CPU.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use inf_foundation::crc16;
 
 use crate::cli::Flags;
 use crate::gaterun::loop_scrape::LoopScraper;
@@ -31,6 +35,8 @@ const CELLS: u16 = 2;
 const IDLE: usize = 2_500;
 /// Whole laps a candidate's window holds at least, else its passes were no population.
 const LAPS_MIN: u64 = 1_000;
+/// The legs an arm holds at least, its same-binary control.
+const LEGS_MIN: usize = 4;
 /// The queue's byte mark, which the base's queue meets though it counts no lap.
 const MARK_BYTES: u64 = 1 << 20;
 /// The most an arm's p99.9 may spread, a fraction of its median, and the most of one CPU the
@@ -43,9 +49,10 @@ enum Arm {
     Walk,
     Bare,
     Base,
+    BaseBare,
 }
 
-const ARMS: [Arm; 3] = [Arm::Walk, Arm::Bare, Arm::Base];
+const ARMS: [Arm; 4] = [Arm::Walk, Arm::Bare, Arm::Base, Arm::BaseBare];
 
 impl Arm {
     fn name(self) -> &'static str {
@@ -53,13 +60,14 @@ impl Arm {
             Arm::Walk => "walk",
             Arm::Bare => "bare",
             Arm::Base => "base",
+            Arm::BaseBare => "base-bare",
         }
     }
 
     fn idle(self) -> usize {
         match self {
             Arm::Walk | Arm::Base => IDLE,
-            Arm::Bare => 0,
+            Arm::Bare | Arm::BaseBare => 0,
         }
     }
 }
@@ -167,12 +175,13 @@ fn verdict(legs: &[Leg]) -> (String, u8) {
     for leg in legs {
         let name = leg.arm.name();
         let engaged = match leg.arm {
-            Arm::Walk | Arm::Bare => leg.laps >= LAPS_MIN,
-            Arm::Base => leg.queue_bytes_max >= MARK_BYTES,
+            Arm::Walk | Arm::Bare => leg.laps >= LAPS_MIN.max(leg.samples / 1_000 + 1),
+            Arm::Base | Arm::BaseBare => leg.queue_bytes_max >= MARK_BYTES,
         };
         if !engaged {
-            let (laps, bytes) = (leg.laps, leg.queue_bytes_max);
-            let read = format!("{laps} whole laps, a queue of {bytes} B at most");
+            let (laps, samples, bytes) = (leg.laps, leg.samples, leg.queue_bytes_max);
+            let read =
+                format!("{laps} whole laps in {samples} iterations, a queue of {bytes} B at most");
             return (format!("VACUOUS resume-walk-unengaged: a {name} leg read {read}"), 2);
         }
         if leg.generator >= GENERATOR_MAX {
@@ -180,14 +189,20 @@ fn verdict(legs: &[Leg]) -> (String, u8) {
             return (format!("INVALID generator: {share:.0} % of a CPU on a {name} leg"), 2);
         }
     }
-    let mut medians = [0.0; 3];
+    let mut medians = [0.0; ARMS.len()];
     let mut spread_max = 0.0f64;
     for (arm, middle) in ARMS.into_iter().zip(&mut medians) {
         let mut read: Vec<f64> =
             legs.iter().filter(|leg| leg.arm == arm).map(|leg| leg.p999_us as f64).collect();
         read.sort_by(f64::total_cmp);
-        let (Some(least), Some(most)) = (read.first().copied(), read.last().copied()) else {
-            return (format!("INVALID legs: no {} leg", arm.name()), 2);
+        let (Some(least), Some(most), true) =
+            (read.first().copied(), read.last().copied(), read.len() >= LEGS_MIN)
+        else {
+            let (name, legs) = (arm.name(), read.len());
+            return (
+                format!("INVALID legs: {legs} of the {name} arm, a control has {LEGS_MIN}"),
+                2,
+            );
         };
         *middle = median(&mut read);
         let spread = most - least;
@@ -198,13 +213,14 @@ fn verdict(legs: &[Leg]) -> (String, u8) {
         spread_max = spread_max.max(spread);
     }
     let bucket = legs.iter().map(|leg| leg.bucket_us).max().unwrap_or(0) as f64;
-    let [walk, bare, base] = medians;
-    let over = walk - bare;
+    let [walk, bare, base, base_bare] = medians;
+    let over = (walk - bare) - (base - base_bare);
     let figures = format!(
-        "p99.9 {walk} us beside {IDLE} idle connections, {bare} us beside none, over by {over} us \
-         against a spread of {spread_max} and a bucket of {bucket}; the base {base} us"
+        "p99.9 {walk} us beside {IDLE} idle connections, {bare} us beside none; the base \
+         {base} and {base_bare} us; its rise the larger by {over} us, against twice a spread \
+         of {spread_max} and a bucket of {bucket}"
     );
-    if over > spread_max + bucket {
+    if over > 2.0 * (spread_max + bucket) {
         (format!("RESUME-WALK-FIRED: {figures}"), 1)
     } else {
         (format!("RESUME-WALK-UNDER: {figures}"), 0)
@@ -239,15 +255,6 @@ fn answers(stream: &mut TcpStream) -> Result<(), String> {
     }
 }
 
-/// `key`'s slot, as Redis names it: CRC-16/XMODEM of the key, over 16,384 slots.
-fn slot_of(key: &[u8]) -> u16 {
-    let step = |crc: u16| if crc & 0x8000 == 0 { crc << 1 } else { (crc << 1) ^ 0x1021 };
-    let crc = key
-        .iter()
-        .fold(0u16, |crc, &byte| (0..8).fold(crc ^ (u16::from(byte) << 8), |crc, _| step(crc)));
-    crc % 16_384
-}
-
 /// A round of `SET`s whose keys `cell` does not own: a node of two cells splits the slots in half.
 fn round_of_sets(cell: u16, options: &Options) -> Vec<u8> {
     let value = vec![b'v'; options.value_bytes];
@@ -255,7 +262,8 @@ fn round_of_sets(cell: u16, options: &Options) -> Vec<u8> {
     while sets < options.in_flight {
         let key = format!("walk:{number}");
         number += 1;
-        if u32::from(slot_of(key.as_bytes())) * u32::from(CELLS) / 16_384 != u32::from(cell) {
+        if u32::from(crc16(key.as_bytes()) % 16_384) * u32::from(CELLS) / 16_384 != u32::from(cell)
+        {
             round.extend(encode_command(&[b"SET", key.as_bytes(), &value]));
             sets += 1;
         }
@@ -295,7 +303,7 @@ fn snapshot(scraper: &mut LoopScraper) -> Result<Snapshot, String> {
 fn leg(options: &Options, arm: Arm) -> Result<Leg, String> {
     let bin = match arm {
         Arm::Walk | Arm::Bare => &options.candidate,
-        Arm::Base => &options.base,
+        Arm::Base | Arm::BaseBare => &options.base,
     };
     let extra: Vec<&str> = options.pin_start.iter().flat_map(|at| ["--pin-start", at]).collect();
     let guard = spawn_infinityd(bin, CELLS, &extra)?;
@@ -349,8 +357,8 @@ fn leg(options: &Options, arm: Arm) -> Result<Leg, String> {
 mod tests {
     use super::*;
 
-    /// Four rounds of legs whose p99.9 are `walk`, `bare` and `base`, a bucket of 8 µs.
-    fn legs(walk: [u64; 4], bare: [u64; 4], base: [u64; 4]) -> Vec<Leg> {
+    /// Four rounds of each arm, in `ARMS`' order, whose p99.9 are `p999`, a bucket of 8 µs.
+    fn legs(p999: [[u64; 4]; 4]) -> Vec<Leg> {
         let read = |arm, p999_us| Leg {
             arm,
             samples: 1_000_000,
@@ -363,46 +371,50 @@ mod tests {
             queue_bytes_max: MARK_BYTES + 100,
             generator: 0.3,
         };
-        let arms = [(Arm::Walk, walk), (Arm::Bare, bare), (Arm::Base, base)];
-        arms.into_iter().flat_map(|(arm, p)| p.map(|p999| read(arm, p999))).collect()
+        let arms = ARMS.into_iter().zip(p999);
+        arms.flat_map(|(arm, p)| p.map(|p999| read(arm, p999))).collect()
     }
 
     const EVEN: [u64; 4] = [300, 304, 300, 304];
 
-    /// CRC-16/XMODEM's check value.
+    /// A rise past the base's by twice the spread and a bucket is under; a microsecond more fires.
+    /// The base's own rise, what an iteration walks without a pass, is no part of it.
     #[test]
-    fn a_keys_slot_is_its_crc() {
-        assert_eq!(slot_of(b"123456789"), 0x31C3);
-    }
-
-    /// Past the bare's median by the spread and a bucket is under; a microsecond more fires.
-    #[test]
-    fn the_verdict_turns_at_the_spread_and_a_bucket() {
-        let (line, code) = verdict(&legs([312, 316, 312, 316], EVEN, [900; 4]));
-        assert_eq!(code, 0, "over by the 4 of spread and the 8 of a bucket: {line}");
-        let (line, code) = verdict(&legs([313, 317, 313, 317], EVEN, [900; 4]));
+    fn the_verdict_turns_at_two_spreads_and_buckets_past_the_bases_rise() {
+        let both = [380, 384, 380, 384];
+        let (line, code) = verdict(&legs([[404, 408, 404, 408], EVEN, both, EVEN]));
+        assert_eq!(code, 0, "over by two spreads of 4 and buckets of 8: {line}");
+        let (line, code) = verdict(&legs([[405, 409, 405, 409], EVEN, both, EVEN]));
         assert!(code == 1 && line.starts_with("RESUME-WALK-FIRED:"), "{line}");
-        let (line, code) = verdict(&legs([200; 4], EVEN, EVEN));
-        assert!(code == 0 && line.starts_with("RESUME-WALK-UNDER:"), "a faster walk: {line}");
+        let (line, code) = verdict(&legs([both, EVEN, both, EVEN]));
+        assert!(code == 0 && line.starts_with("RESUME-WALK-UNDER:"), "both rise alike: {line}");
     }
 
-    /// A noisy arm, a hot generator, a missing arm and a population that never met the mark are no
-    /// verdict, each named, however far the walk reads.
+    /// A noisy arm, a hot generator, an arm short of its control and a population the p99.9 does
+    /// not rank are no verdict, each named, however far the walk reads.
     #[test]
     fn a_run_that_proves_nothing_is_no_verdict() {
-        let fired = || legs([600; 4], EVEN, EVEN);
-        let mut cases =
-            vec![(legs([600; 4], [300, 300, 300, 317], EVEN), "INVALID spread: the bare")];
+        let fired = || legs([[600; 4], EVEN, EVEN, EVEN]);
+        assert_eq!(verdict(&fired()).1, 1, "engagement: whole, the run fires");
+        let noisy = legs([[600; 4], [300, 300, 300, 317], EVEN, EVEN]);
+        let mut cases = vec![(noisy, "INVALID spread: the bare")];
         let mut hot = fired();
         hot[5].generator = GENERATOR_MAX;
         cases.push((hot, "INVALID generator"));
-        cases.push((fired().split_off(4), "INVALID legs: no walk"));
-        let mut still = fired();
-        still[2].laps = LAPS_MIN - 1;
-        cases.push((still, "VACUOUS resume-walk-unengaged: a walk"));
-        let mut unmarked = fired();
-        unmarked[9].queue_bytes_max = MARK_BYTES - 1;
-        cases.push((unmarked, "VACUOUS resume-walk-unengaged: a base"));
+        cases.push((fired().split_off(1), "INVALID legs: 3 of the walk arm"));
+        for laps in [LAPS_MIN - 1, 1_000] {
+            let mut still = fired();
+            still[2].laps = laps;
+            cases.push((still, "VACUOUS resume-walk-unengaged: a walk"));
+        }
+        for (at, named) in [
+            (9, "VACUOUS resume-walk-unengaged: a base leg"),
+            (13, "VACUOUS resume-walk-unengaged: a base-bare leg"),
+        ] {
+            let mut unmarked = fired();
+            unmarked[at].queue_bytes_max = MARK_BYTES - 1;
+            cases.push((unmarked, named));
+        }
         for (legs, named) in cases {
             let (line, code) = verdict(&legs);
             assert!(code == 2 && line.starts_with(named), "{named}: {line}");

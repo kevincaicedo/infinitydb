@@ -146,8 +146,8 @@ USAGE:
                    [--duration-s 30] [--warmup-s 5] [--value-bytes 1048576]
                    [--in-flight 64] [--allow-dirty] [--unsafe-env]
                    (a resume pass's walk of 2,500 idle connections, by the cell's
-                    iteration p99.9 beside them against beside none, the base's
-                    beside them reported: three arms a round in rotated order, each
+                    iteration p99.9 beside them less beside none, the candidate's
+                    rise less the base's: four arms a round in rotated order, each
                     arm's legs within 5 % of their median. Exit 0 under, 1 fired,
                     2 no verdict. Run under `taskset -c <loadgen cpus>`)
     inf-bench zipfian [--keyspace N] [--ops N] [--warmup N] [--theta F] [--seed N]
