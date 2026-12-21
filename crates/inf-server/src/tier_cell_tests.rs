@@ -2446,3 +2446,143 @@ fn sixty_four_draining_positions_drain_at_eight_offers_a_turn() {
     assert_eq!(cell.draining().0, 0, "every Draining position drained in {TURNS_MAX} turns");
     assert!(paths.iter().flatten().all(|path| !on_disk(&cell, path)), "every file is gone");
 }
+
+/// One pass of the seal's drive at pass `index` past the fill's clock, the
+/// op at `fail` failed: the writes, their device bytes and the barriers
+/// handed to the disk.
+fn seal_pass(
+    cell: &mut TierCell<SimDisk>,
+    ks: &mut Keyspace,
+    admission: &mut Recording<BudgetAdmission>,
+    index: u64,
+    fail: Option<usize>,
+) -> (u64, u64, u64) {
+    const AFTER_FILL_NS: u64 = 1 << 40;
+    let now = AFTER_FILL_NS + index * 10_000_000;
+    admission.inner.0.refill(Nanos(now));
+    let ops = pass(cell, ks, now / 1_000, admission);
+    let barriers = ops.iter().filter(|op| matches!(op, IoOp::Fdatasync { .. })).count() as u64;
+    let writes = ops.len() as u64 - barriers;
+    (writes, complete_ops_failing(cell, ops, fail), barriers)
+}
+
+/// Inserts 200 B values under `prefix`'s keys into `table` until it has
+/// sealed `seal_steps` more times, about a page a step.
+fn fill_more(table: &mut inf_store::TieredTable, prefix: &str, seal_steps: u32) {
+    let hasher = KeyHasher::default();
+    let mut sealed = 0;
+    for index in 0u32.. {
+        if sealed == seal_steps {
+            break;
+        }
+        let key = format!("{prefix}:{index:06}").into_bytes();
+        table.insert(&key, &[0x5A; 200], hasher.hash(&key)).expect("fits the window");
+        if table.demote_due() && table.seal_slice() > 0 {
+            sealed += 1;
+        }
+    }
+}
+
+/// A cell whose one namespace holds an active tier file with a partial last
+/// frame, and the watermark a walk latched above that file's base.
+fn active_file_under_a_walk() -> (Standalone<SimDisk>, Keyspace, Recording<BudgetAdmission>, u64) {
+    let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
+    cell.create_ns(NsId(16), &spec());
+    let mut ks = sealed_backlog(3);
+    let mut admission = Recording { inner: plane_budget(reference_model(), 2), offers: Vec::new() };
+    // Two rounds: the claim rule confirms the first one's end once the
+    // second's full frames cover it, so the walk's watermark is inside the file.
+    flush_to_idle(&mut cell, &mut ks, &mut admission, 10_000_000, 1_000);
+    fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "second", 4);
+    flush_to_idle(&mut cell, &mut ks, &mut admission, 10_000_000, 1_000);
+    let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
+    let watermark = table.begin_ckpt_walk(1).to_raw();
+    table.end_ckpt_walk();
+    let (_, base, data_len, ..) = cell.nth(0).flush.active().expect("engagement: an active file");
+    assert!(base.to_raw() < watermark, "engagement: the file holds an address below the watermark");
+    assert!(
+        !data_len.is_multiple_of(inf_log::TIER_FRAME_DATA as u64),
+        "engagement: the file ends in a partial frame, which only a seal claims"
+    );
+    (cell, ks, admission, watermark)
+}
+
+/// A commit over an active file names it sealed and whole (ADR-0247 D3):
+/// the request marks the file, the namespace's next round writes its
+/// partial last frame and its footer under one barrier, and only then does
+/// the unit name it, at the length its own footer states. The seal's cost
+/// is measured here against its bound: two blocks and one barrier a
+/// namespace a commit, and one more file. The file takes no append after
+/// the mark: the next flush opens a file at or above the watermark, which
+/// this commit leaves to the next.
+#[test]
+fn a_commit_over_an_active_file_names_it_sealed_and_whole() {
+    let (mut cell, mut ks, mut admission, watermark) = active_file_under_a_walk();
+    let (active_id, ..) = cell.nth(0).flush.active().expect("the active file");
+    let flushed_before = ks.tiered_store(NsId(16)).expect("materialized").space().flushed();
+    assert_eq!(cell.commit_seals_owed(), 0, "nothing is owed before a commit asks");
+    assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
+    assert_eq!(cell.request_commit_seal(&ks, 1), 1, "asked again, it is the same seal");
+    let (mut writes, mut bytes, mut barriers) = (0u64, 0u64, 0u64);
+    for index in 0..8 {
+        if cell.commit_seals_owed() == 0 {
+            break;
+        }
+        let (w, b, s) = seal_pass(&mut cell, &mut ks, &mut admission, index, None);
+        (writes, bytes, barriers) = (writes + w, bytes + b, barriers + s);
+    }
+    assert_eq!(cell.commit_seals_owed(), 0, "the seal's round completed");
+    assert_eq!((writes, bytes, barriers), (2, 2 * TIER_FRAME_BYTES as u64, 1), "the seal's cost");
+
+    let t = cell.nth(0);
+    let table = ks.tiered_store(NsId(16)).expect("materialized");
+    assert!(t.flush.active().is_none(), "a marked file is sealed, and nothing is active");
+    let section = table.tier_manifest(16, &t.flush);
+    let named = *section.files.last().expect("the unit names the file");
+    assert_eq!(named.id, active_id, "the unit names the file the commit sealed");
+    let meta = t.flush.sealed().last().expect("the sealed file's entry");
+    let (header, footer) = inf_log::tier::probe_tier_file(&cell.fs, &meta.path).expect("probe");
+    let footer = footer.expect("a named file has a footer");
+    assert_eq!(footer.reason, inf_log::tier::SealReason::Commit);
+    assert_eq!((header.identity.base.to_raw(), footer.data_len), (named.base, named.durable_len));
+    assert!(named.end() >= watermark, "every address below the watermark is in a named file");
+    assert!(table.space().flushed() > flushed_before, "the seal claims the partial last frame");
+    assert_eq!(named.end(), table.space().flushed().to_raw(), "the file is named whole");
+
+    fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "third", 2);
+    flush_to_idle(&mut cell, &mut ks, &mut admission, 10_000_000, 1_000);
+    let t = cell.nth(0);
+    let (next_id, next_base, ..) = t.flush.active().expect("the next flush opens a file");
+    assert_ne!(next_id, active_id);
+    assert!(next_base.to_raw() >= watermark, "a file made after the mark is above the watermark");
+    assert_eq!(cell.commit_seals_owed(), 0, "and is not this commit's to seal");
+    let table = ks.tiered_store(NsId(16)).expect("materialized");
+    assert_eq!(table.tier_manifest(16, &t.flush).files, section.files, "the commit leaves it");
+}
+
+/// A seal whose write fails keeps its commit waiting and lands by the
+/// round's retry, as any tier write does: nothing is named meanwhile, and
+/// the unit names the file once the retried round's barrier is done.
+#[test]
+fn a_failed_seal_write_holds_the_commit_until_its_retry_lands() {
+    let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
+    assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
+    let retries_before = cell.flush_stats.write_retries;
+    seal_pass(&mut cell, &mut ks, &mut admission, 0, Some(0));
+    for index in 1..4 {
+        assert_eq!(cell.commit_seals_owed(), 1, "pass {index}: the seal is owed until its barrier");
+        seal_pass(&mut cell, &mut ks, &mut admission, index, None);
+    }
+    for index in 4..12 {
+        if cell.commit_seals_owed() == 0 {
+            break;
+        }
+        seal_pass(&mut cell, &mut ks, &mut admission, index, None);
+    }
+    assert_eq!(cell.flush_stats.write_retries, retries_before + 1, "engagement: one retry");
+    assert_eq!(cell.commit_seals_owed(), 0, "the retried seal landed");
+    let t = cell.nth(0);
+    let table = ks.tiered_store(NsId(16)).expect("materialized");
+    let section = table.tier_manifest(16, &t.flush);
+    assert_eq!(section.files.len(), t.flush.sealed().len(), "every sealed file is named whole");
+}

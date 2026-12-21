@@ -339,12 +339,22 @@ impl TieredTable {
         &mut self,
         flush: &mut TierFlush<F>,
     ) -> Result<(), TierFlushError> {
-        // The stall seal writes the footer + barrier — the same device
+        self.seam_seal(flush, TierFlush::seal_stall)
+    }
+
+    /// A seam-drive seal of the active file and its confirm: the stall
+    /// seal's and the commit seal's one body.
+    fn seam_seal<F: SegmentFs>(
+        &mut self,
+        flush: &mut TierFlush<F>,
+        seal: impl FnOnce(&mut TierFlush<F>) -> Result<(), TierFlushError>,
+    ) -> Result<(), TierFlushError> {
+        // The seal writes the footer + barrier — the same device
         // surface as a slice, so the M4-S21 latch rides it identically.
         // (With no active writer the seal is a no-op: no probe ran, so
         // the latch must not clear on that Ok.)
         let probed = flush.active().is_some();
-        match flush.seal_stall() {
+        match seal(flush) {
             Ok(()) if probed => self.disk_admit.device_full = false,
             Ok(()) => {}
             Err(e) => {
@@ -488,12 +498,15 @@ impl TieredTable {
     }
 
     /// True exactly when the next [`stage_flush_round`](Self::stage_flush_round)
-    /// would take a chunk (records or a gap) and so open a round. The cell's
-    /// plan stages a round only when this holds (ADR-0178 D3): nothing at the
-    /// cursor means no plan and no offer.
+    /// would take a chunk (records or a gap) or seal a file a commit marked,
+    /// and so open a round. The cell's plan stages a round only when this
+    /// holds (ADR-0178 D3): nothing at the cursor and no mark means no plan
+    /// and no offer.
     #[must_use]
     pub fn flush_pending<F: SegmentFs>(&self, flush: &TierFlush<F>) -> bool {
-        self.space.flush_work_at(self.flush_start_cursor(flush))
+        // A file a commit marked is a round with nothing at the cursor: its
+        // seal alone (ADR-0247 D3).
+        flush.commit_seal_marked() || self.space.flush_work_at(self.flush_start_cursor(flush))
     }
 
     /// Applies a completed round's deferred effects **in stage order**
@@ -561,7 +574,7 @@ impl TieredTable {
     /// reference into an emptied file (M4-S15, ADR-0059 D3).
     pub fn begin_ckpt_walk(&mut self, ckpt_id: u64) -> LogicalAddr {
         self.live.note_ckpt_begun(ckpt_id);
-        self.walk_ckpt_id = Some(ckpt_id);
+        self.walk_begun = Some((ckpt_id, self.space.flushed()));
         let flushed = self.space.flushed().to_raw();
         // Emptied here as well as at the walk's end: the latch is searched
         // in order, so it holds this walk's winners and nothing else.
@@ -593,7 +606,53 @@ impl TieredTable {
     /// leaked pin — the F-L03-04 witness (ADR-0057 A3).
     #[must_use]
     pub fn walk_ckpt_id(&self) -> Option<u64> {
-        self.walk_ckpt_id
+        self.walk_begun.map(|(id, _)| id)
+    }
+
+    /// A commit asks this namespace's pipeline for its seals (ADR-0247
+    /// D3): each file that holds an address below the watermark the walk
+    /// of checkpoint `ckpt_id` latched here is sealed before the commit
+    /// names it. Answers the seals the commit waits for
+    /// ([`TierFlush::commit_seals_owed`] from then on). A namespace that
+    /// walk did not cover is asked nothing: no ref of the image names it.
+    pub fn request_commit_seal<F: SegmentFs>(
+        &self,
+        flush: &mut TierFlush<F>,
+        ckpt_id: u64,
+    ) -> u32 {
+        match self.walk_begun {
+            Some((id, watermark)) if id == ckpt_id => flush.request_commit_seal(watermark),
+            Some(_) | None => 0,
+        }
+    }
+
+    /// A commit's seal on the seam drive (the simulator's and the tests'
+    /// checkpoints; the reactor drive seals by its next round): the
+    /// latest walk's request, the marked file sealed, and `flushed`
+    /// confirmed to the sealed end, as [`flush_barrier`](Self::flush_barrier)
+    /// does. After it [`tier_manifest`](Self::tier_manifest) names every
+    /// file that walk's refs may name, whole.
+    ///
+    /// # Errors
+    /// As [`flush_slice`](Self::flush_slice).
+    pub fn flush_commit_seal<F: SegmentFs>(
+        &mut self,
+        flush: &mut TierFlush<F>,
+    ) -> Result<(), TierFlushError> {
+        let Some((id, _)) = self.walk_begun else { return Ok(()) };
+        if self.request_commit_seal(flush, id) > 0 {
+            self.seam_seal(flush, TierFlush::seal_commit)?;
+        }
+        // The kill between a commit's last seal and its unit (ADR-0247
+        // D7), on the seam drive: the seals are done and nothing names them.
+        let point = inf_log::fault::CKPT_COMMIT_SEAL_CUT;
+        if inf_foundation::fault::fire(point) {
+            return Err(TierFlushError::Io {
+                path: std::path::PathBuf::from("cold"),
+                source: std::io::Error::other(format!("injected fault: {point}")),
+            });
+        }
+        Ok(())
     }
 
     /// Releases the walk pin and empties the latch; the held-back

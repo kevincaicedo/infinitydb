@@ -378,6 +378,12 @@ pub struct TierFlush<F: SegmentFs> {
     /// A failed create's owner (ADR-0156 D1): at most one a pipeline, so
     /// failed creates need no allocation of their own.
     residue: ResidueSlot,
+    /// The watermark of the last commit that asked this pipeline to seal
+    /// (ADR-0247 D3), 0 before the first: a file whose base is below it
+    /// holds an address a checkpoint's refs may name, so the active file
+    /// below it takes no append and is sealed by the next round, and the
+    /// commit waits for every such file's seal. It only rises.
+    commit_watermark: u64,
 }
 
 /// A seal staged but not yet completion-committed (ADR-0084 D2).
@@ -480,6 +486,7 @@ impl<F: SegmentFs> TierFlush<F> {
             pending_seals: holders.pending_seals,
             claim: ClaimRule::FullFrames,
             residue: ResidueSlot::Empty,
+            commit_watermark: 0,
         }
     }
 
@@ -967,11 +974,14 @@ impl<F: SegmentFs> TierFlush<F> {
             );
         }
         let capacity = self.config.file_capacity;
-        if let Some(writer) = self
-            .writer
-            .take_if(|w| w.data_len() > 0 && w.data_len() + bytes.len() as u64 > capacity)
-        {
-            self.seal_writer(writer, SealReason::Capacity)?;
+        // A file a commit marked takes no append (ADR-0247 D3): the range
+        // opens the next file, whose base is at or above the watermark.
+        let marked = self.commit_seal_marked();
+        if let Some(writer) = self.writer.take_if(|w| {
+            marked || (w.data_len() > 0 && w.data_len() + bytes.len() as u64 > capacity)
+        }) {
+            let reason = if marked { SealReason::Commit } else { SealReason::Capacity };
+            self.seal_writer(writer, reason)?;
         }
         if self.writer.is_none() {
             self.create_file(addr)?;
@@ -1038,6 +1048,63 @@ impl<F: SegmentFs> TierFlush<F> {
         assert!(!self.round.is_staged(), "seam seal while a reactor round is in flight");
         if let Some(writer) = self.writer.take() {
             self.seal_writer(writer, SealReason::Stall)?;
+        }
+        Ok(())
+    }
+
+    /// A commit asks for its seals (ADR-0247 D3): every file of this
+    /// pipeline whose base is below `watermark`, the commit's walk's, is
+    /// sealed before the commit names it. The active file below it is
+    /// marked by the watermark alone: it takes no append from here, and the
+    /// reactor drive's next round seals it (the seam drive calls
+    /// [`seal_commit`](Self::seal_commit)). Answers the seals the commit
+    /// waits for, as [`commit_seals_owed`](Self::commit_seals_owed) counts
+    /// them from now on.
+    pub fn request_commit_seal(&mut self, watermark: LogicalAddr) -> u32 {
+        self.commit_watermark = self.commit_watermark.max(watermark.to_raw());
+        self.commit_seals_owed()
+    }
+
+    /// The watermark of the last commit's request, 0 before the first.
+    #[must_use]
+    pub fn commit_watermark(&self) -> u64 {
+        self.commit_watermark
+    }
+
+    /// The seals a commit still waits for: the files below its watermark
+    /// that are not sealed, which are the active file and a round's staged
+    /// seals (at most three). Zero once each one's barrier is done and its
+    /// file is in the catalog.
+    #[must_use]
+    pub fn commit_seals_owed(&self) -> u32 {
+        let below = |base: LogicalAddr| base.to_raw() < self.commit_watermark;
+        let staged = self.pending_seals.iter().filter(|seal| below(seal.base)).count();
+        let owed = staged + usize::from(self.commit_seal_marked());
+        u32::try_from(owed).expect("a pipeline's unsealed files are at most three")
+    }
+
+    /// Whether the active file is one a commit asked sealed: it holds an
+    /// address below the commit's watermark.
+    #[must_use]
+    pub fn commit_seal_marked(&self) -> bool {
+        // The planted canary marks nothing: the commit names what is sealed
+        // already, and a ref of its image resolves into no named file.
+        !cfg!(inf_canary_commit_no_seal)
+            && self.writer.as_ref().is_some_and(|w| w.base().to_raw() < self.commit_watermark)
+    }
+
+    /// The seam drive's commit seal (the sim's and the tests' checkpoints;
+    /// the reactor drive seals by its next round): the active file a
+    /// commit marked is sealed here. No marked file is a no-op.
+    ///
+    /// # Errors
+    /// [`TierFlushError`] as for any seal.
+    pub fn seal_commit(&mut self) -> Result<(), TierFlushError> {
+        assert!(!self.round.is_staged(), "seam seal while a reactor round is in flight");
+        if self.commit_seal_marked()
+            && let Some(writer) = self.writer.take()
+        {
+            self.seal_writer(writer, SealReason::Commit)?;
         }
         Ok(())
     }

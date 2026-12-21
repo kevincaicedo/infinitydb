@@ -1,6 +1,7 @@
 //! The tier round's plan (ADR-0155 D1–D3, ADR-0167 A1): one selected span
-//! of whole records, at most one capacity rotation before it and at most
-//! one trailing gap after it, or a gap alone. Every write position of the
+//! of whole records, at most one rotation before it (at capacity, or of a
+//! file a commit marked) and at most one trailing gap after it, or a gap
+//! alone, or a commit's seal alone (ADR-0247 D3). Every write position of the
 //! round is parsed into a [`FileOffset`] here, the windows the round takes
 //! are reserved here, and the next file is created here — the parse and
 //! the creation are the round plan's two fallible steps, in that order, both
@@ -36,12 +37,14 @@ pub enum Selection {
 }
 
 /// The shape of a round (ADR-0155 D1): a nonempty span with at most one
-/// rotation before it and one gap after it, or a gap alone. An empty
-/// plan, or a rotation with no span, is not representable.
+/// rotation before it and one gap after it, or a gap alone, or the seal of
+/// the active file a commit marked with nothing at the cursor (ADR-0247
+/// D3). An empty plan is not representable.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PlanShape {
     Span { rotate: bool, addr: LogicalAddr, len: NonZeroU64, gap_end: Option<u64> },
     Gap { end: u64 },
+    Seal,
 }
 
 /// A file the plan created for its span: the id it consumed, the file and
@@ -99,7 +102,7 @@ impl<F: SegmentFs> RoundPlan<F> {
     pub fn span(&self) -> Option<(LogicalAddr, NonZeroU64)> {
         match self.shape {
             PlanShape::Span { addr, len, .. } => Some((addr, len)),
-            PlanShape::Gap { .. } => None,
+            PlanShape::Gap { .. } | PlanShape::Seal => None,
         }
     }
 
@@ -171,8 +174,10 @@ impl Layout {
 impl<F: SegmentFs> TierFlush<F> {
     /// Plans one reactor-drive round for what the store selected at its
     /// flush cursor (ADR-0155 D1–D3): `None` is `Planned::Nothing`, and
-    /// nothing changes. A selection plans at most one capacity rotation,
-    /// the span in one file, at most one trailing gap. Parses every write
+    /// nothing changes, unless a commit marked the active file: then the
+    /// round is that file's seal alone (ADR-0247 D3), which creates no file
+    /// and takes two windows at most. A selection plans at most one
+    /// rotation, the span in one file, at most one trailing gap. Parses every write
     /// position (ADR-0167 A1), reserves the windows the round takes, then
     /// creates the next file if the span needs one, its id checked first;
     /// any refusal releases what the plan took and changes nothing else.
@@ -196,8 +201,11 @@ impl<F: SegmentFs> TierFlush<F> {
     ) -> Planned<F> {
         assert_eq!(self.drive, TierDrive::Reactor, "a tier round planned on the seam drive");
         assert!(!self.round.is_staged(), "a tier round planned over a staged round");
-        let Some(selection) = selection else { return Planned::Nothing };
-        let shape = self.shape_of(selection);
+        let shape = match selection {
+            Some(selection) => self.shape_of(selection),
+            None if self.commit_seal_marked() => PlanShape::Seal,
+            None => return Planned::Nothing,
+        };
         let layout = self.layout_of(shape);
         if layout.writes > layout.positions.len() {
             return Planned::Refused(self.span_over_pool(shape));
@@ -234,7 +242,7 @@ impl<F: SegmentFs> TierFlush<F> {
                     }
                 }
             }
-            PlanShape::Span { .. } | PlanShape::Gap { .. } => None,
+            PlanShape::Span { .. } | PlanShape::Gap { .. } | PlanShape::Seal => None,
         };
         Planned::Round(RoundPlan { shape, created, writes })
     }
@@ -250,7 +258,8 @@ impl<F: SegmentFs> TierFlush<F> {
 
     /// The round plan's shape: a span rotates the active file when it holds data
     /// and the span would take it past the file target (ADR-0056 D2's
-    /// early seal, one check per span: the span stays in one file).
+    /// early seal, one check per span: the span stays in one file), or
+    /// when a commit marked it (ADR-0247 D3: it takes no append).
     /// Whether it rotates or not, a span continues the active file's
     /// logical stream: it starts at that writer's cursor, which a rotation
     /// makes the new file's base.
@@ -258,9 +267,10 @@ impl<F: SegmentFs> TierFlush<F> {
         match selection {
             Selection::Span { addr, len, gap_end } => {
                 let capacity = self.config.file_capacity;
-                let rotate = self.writer.as_ref().is_some_and(|w| {
-                    w.data_len() > 0 && w.data_len().saturating_add(len.get()) > capacity
-                });
+                let rotate = self.commit_seal_marked()
+                    || self.writer.as_ref().is_some_and(|w| {
+                        w.data_len() > 0 && w.data_len().saturating_add(len.get()) > capacity
+                    });
                 if let Some(w) = self.writer.as_ref() {
                     let cursor = w.base().to_raw() + w.data_len();
                     assert_eq!(addr.to_raw(), cursor, "a tier span starts at the write cursor");
@@ -279,7 +289,7 @@ impl<F: SegmentFs> TierFlush<F> {
         let mut layout = Layout::new();
         let held = self.writer.as_ref().map(TierWriter::data_len);
         match shape {
-            PlanShape::Gap { .. } => {
+            PlanShape::Gap { .. } | PlanShape::Seal => {
                 if let Some(data_len) = held {
                     layout.seal(data_len);
                 }
@@ -370,10 +380,20 @@ impl<F: SegmentFs> TierFlush<F> {
                 }
                 self.round.push_effect(RoundEffect::GapCross { to: end });
             }
+            PlanShape::Seal => {
+                let writer = self.writer.take().expect("a seal's plan found a marked file");
+                self.seal_writer_queued(writer, SealReason::Commit, &mut writes);
+            }
             PlanShape::Span { rotate, addr, len, gap_end } => {
                 assert_eq!(bytes.len() as u64, len.get(), "the stage copies the planned span");
+                // Read before the writer is taken: the mark is the writer's.
+                let reason = if self.commit_seal_marked() {
+                    SealReason::Commit
+                } else {
+                    SealReason::Capacity
+                };
                 if rotate && let Some(writer) = self.writer.take() {
-                    self.seal_writer_queued(writer, SealReason::Capacity, &mut writes);
+                    self.seal_writer_queued(writer, reason, &mut writes);
                 }
                 if let Some(created) = created {
                     self.open_planned(created, addr, &mut writes);
@@ -470,7 +490,7 @@ fn w_sync<F: SegmentFs>(flush: &mut TierFlush<F>, writes: &mut PlannedWrites) {
 fn shape_span_bytes(shape: PlanShape) -> u64 {
     match shape {
         PlanShape::Span { len, .. } => len.get(),
-        PlanShape::Gap { .. } => 0,
+        PlanShape::Gap { .. } | PlanShape::Seal => 0,
     }
 }
 

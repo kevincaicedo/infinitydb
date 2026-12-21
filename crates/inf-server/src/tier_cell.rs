@@ -845,6 +845,30 @@ impl<F: SegmentFs> TierCell<F> {
         self.live.len()
     }
 
+    /// The commit of checkpoint `ckpt_id` asks its seals (ADR-0247 D3):
+    /// in each Live namespace its walk covered, every tier file that holds
+    /// an address below the walk's watermark is sealed before the unit
+    /// names it. The active file is marked and takes no append; its
+    /// namespace's next round seals it, admitted as every tier round is
+    /// (ADR-0155 D4). Answers the seals asked. At most 64 namespaces.
+    pub fn request_commit_seal(&mut self, ks: &Keyspace, ckpt_id: u64) -> u32 {
+        let mut asked = 0u32;
+        for at in 0..self.live.len() {
+            let Some(&pos) = self.live.get(at) else { continue };
+            let Some(t) = live_at_mut(&mut self.positions, pos) else { continue };
+            let Some(table) = ks.tiered_store(t.ns) else { continue };
+            asked += table.request_commit_seal(&mut t.flush, ckpt_id);
+        }
+        asked
+    }
+
+    /// The seals the last commit's request still waits for, over the Live
+    /// namespaces: zero once each one's barrier is done. The swap's gate
+    /// reads it; a namespace dropped since took its seals with it.
+    pub fn commit_seals_owed(&self) -> u32 {
+        self.live().map(|t| t.flush.commit_seals_owed()).sum()
+    }
+
     /// Every owner the cell holds, Live and Draining.
     fn owners(&self) -> impl Iterator<Item = &TierNs<F>> {
         self.positions.iter().filter_map(|position| match position {

@@ -731,6 +731,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ring_slot_after_release)',
     'cfg(inf_canary_ring_unpinned)',
     'cfg(inf_canary_open_scan_begun_only)',
+    'cfg(inf_canary_commit_no_seal)',
     'cfg(inf_canary_root_build_sum_restarts)',
     'cfg(inf_canary_root_fold_drops_by_section)',
     'cfg(inf_canary_root_fold_lands_out_of_place)',

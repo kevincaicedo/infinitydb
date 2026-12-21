@@ -898,6 +898,9 @@ pub(crate) struct ManifestCell<F: SegmentFs> {
     /// by `manifest_slice` to publish the control board slot.
     just_published: Option<(u64, u64)>,
     pub phase: SwapPhase<F::File>,
+    /// The `ckpt_commit_seal_cut` point fired at the gate: the driver
+    /// stops the cell at its next read.
+    seal_cut: bool,
     sync_seq: u64,
     /// Stale-file unlink queue (filled once per publish from one dir
     /// listing; drained ≤ [`MAX_UNLINKS_PER_SLICE`] per slice).
@@ -932,6 +935,7 @@ impl<F: SegmentFs> ManifestCell<F> {
             pending_epoch: 0,
             just_published: None,
             phase: SwapPhase::Idle,
+            seal_cut: false,
             sync_seq: 0,
             gc_queue: Vec::new(),
             stats: ManifestStats::default(),
@@ -967,6 +971,12 @@ impl<F: SegmentFs> ManifestCell<F> {
         assert!(self.idle(), "one recovery-unit transition in flight");
         self.pending_epoch = epoch;
         self.phase = SwapPhase::IckDirOwed { image, slices: 0 };
+    }
+
+    /// Whether the kill between a commit's seals and its unit fired
+    /// (ADR-0247 D7): the driver fail-stops on it.
+    pub fn seal_cut(&self) -> bool {
+        self.seal_cut
     }
 
     /// The owning cell (the control-board slot index — M2-S20).
@@ -1108,6 +1118,24 @@ impl<F: SegmentFs> ManifestCell<F> {
             SwapPhase::IckDirOwed { image, slices: 0 } => self.sync_ick_dir(cx, image),
             SwapPhase::IckDirOwed { image, slices } => {
                 self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
+                0
+            }
+            // A unit names no unsealed tier file (ADR-0247 D3): the gate
+            // waits for the seals this commit asked, whose rounds the tier
+            // turn admits and whose failed barrier stops the cell.
+            SwapPhase::Named { image, since }
+                if tier.as_deref().is_some_and(|tc| tc.commit_seals_owed() > 0) =>
+            {
+                self.phase = SwapPhase::Named { image, since };
+                0
+            }
+            // The kill between a commit's last seal and its unit (ADR-0247
+            // D7): the sealed files stay un-named, and the driver stops.
+            SwapPhase::Named { image, since }
+                if inf_foundation::fault::fire(inf_log::fault::CKPT_COMMIT_SEAL_CUT) =>
+            {
+                self.seal_cut = true;
+                self.phase = SwapPhase::Named { image, since };
                 0
             }
             SwapPhase::Named { image, since } => match image.cover(durable) {

@@ -568,6 +568,11 @@ impl<F: SegmentFs> DurableCell<F> {
                     .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < image.id()))
                     .count() as u64;
                 self.ckpt.note_walks_behind(behind);
+                // The commit's seals run beside the name barrier (ADR-0247
+                // D3): asked here, waited for at the swap's gate.
+                if let Some(tier) = tier {
+                    tier.request_commit_seal(ks, image.id());
+                }
                 self.manifest.note_published_ick(image, self.ckpt.epoch_in_flight);
             }
             return 1;
@@ -896,6 +901,10 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.end_sync.observed(durable, cx.now);
         let before = self.manifest.stats();
         let mut units = self.manifest.swap_slice(cx, durable, ks, tier);
+        if self.manifest.seal_cut() {
+            let point = inf_log::fault::CKPT_COMMIT_SEAL_CUT;
+            self.fail_stop("checkpoint commit", &format!("injected fault: {point}"));
+        }
         #[cfg(inf_canary_ckpt_open_abandons)]
         if let Some(image) = self.manifest.open_abandoned.take() {
             self.ckpt.hand_back(Some(image.begin()));

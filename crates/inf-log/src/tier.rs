@@ -90,6 +90,10 @@ pub enum SealReason {
     /// dry, and only the partial-frame holdback remains — sealing makes
     /// it claimable and keeps the wake chain live.
     Stall = 5,
+    /// A checkpoint's commit (ADR-0247 D2, D3): the commit seals the file
+    /// that holds an address below its walk's watermark, so the unit names
+    /// it whole.
+    Commit = 6,
 }
 
 impl SealReason {
@@ -100,6 +104,7 @@ impl SealReason {
             3 => Some(SealReason::Shutdown),
             4 => Some(SealReason::Recovered),
             5 => Some(SealReason::Stall),
+            6 => Some(SealReason::Commit),
             _ => None,
         }
     }
