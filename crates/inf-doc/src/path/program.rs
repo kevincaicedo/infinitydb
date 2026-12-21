@@ -225,8 +225,10 @@ impl<'a> SimpleSteps<'a> {
     #[inline]
     fn read(bytes: &'a [u8], at: usize) -> Option<(SimpleStep<'a>, usize)> {
         // The plant: a wildcard is classed as one value and read as `[0]`.
-        if cfg!(inf_canary_single_takes_any) && bytes[at] == OP_CHILD_ANY {
-            return Some((SimpleStep::Index(0), at.saturating_add(1)));
+        if cfg!(inf_canary_single_takes_any)
+            && let (Op::ChildAny, next) = read_op(bytes, at)
+        {
+            return Some((SimpleStep::Index(0), next));
         }
         read_simple(bytes, at)
     }
