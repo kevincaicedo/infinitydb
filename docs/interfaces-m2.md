@@ -815,8 +815,8 @@ discipline:
   PreallocBarrier}`): driver-ridden fdatasyncs on dir handles (held by the
   ledger until `Synced`) and the active segment fd. Boot barriers enter at
   the head of the ledger: the directories', then the two oldest segments
-  no stamp attests, then the active segment's, which alone covers the log's
-  end, each ahead of it nothing (ADR-0243 D2); prealloc barriers
+  no stamp attests, then the active segment's, which alone covers the
+  replay's end, each ahead of it nothing (ADR-0243 D2); prealloc barriers
   enter **coverage-neutral** at the tail. The done-prefix rule fences
   every durable ack (and manifest publication) behind them, so these
   barriers do not hold boot-ready; the checkpoint probe does:

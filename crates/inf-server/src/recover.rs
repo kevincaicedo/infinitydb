@@ -2236,7 +2236,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         // The rotor's active segment is the one the log resumes in: the run
         // is what lies ahead of it with data no applied stamp covers.
         let ends = self.ends.iter().map(|(end, _)| *end);
-        let unattested = unattested::of_replay(&self.segments, ends, self.attested_end, &rotor)?;
+        let replayed_end = Lsn::new(self.segments[last_data], self.ends[last_data].0);
+        let unattested =
+            unattested::of_replay(&self.segments, ends, self.attested_end, replayed_end, &rotor)?;
         self.finished = Some(Finished { rotor, unattested, seed });
         self.phase = Phase::Complete;
         let phases = &mut self.stats.phases;

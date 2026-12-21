@@ -53,7 +53,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// (ADR-0022 D7). A failure is an fsync-error CQE, so a fail-stop.
     ///
     /// The watermark moves at each entry's fold and a frame's stamp is the
-    /// watermark at its seal, so the last entry alone covers the log's end;
+    /// watermark at its seal, so the last entry alone covers the replay's end;
     /// each ahead of it covers nothing. A stamp of that end ahead of the last
     /// fold would attest a segment whose sync has not returned, and a later
     /// boot would trust it.
@@ -63,7 +63,13 @@ impl<F: SegmentFs> DurableCell<F> {
         dirs: Option<BootDirs<F::File>>,
         unattested: Unattested<F::File>,
     ) {
-        let end = self.rotor.append_cursor();
+        // Canary: the append cursor, past the last byte read where the log
+        // resumes in an empty segment.
+        let end = if cfg!(inf_canary_boot_floor_at_cursor) {
+            self.rotor.append_cursor()
+        } else {
+            unattested.replayed_end()
+        };
         // Canary: every entry covers the end, the first fold a stamp of it.
         let nothing = Lsn::new(SegmentId(0), 0);
         let ahead = if cfg!(inf_canary_boot_floor_at_first_fold) { end } else { nothing };

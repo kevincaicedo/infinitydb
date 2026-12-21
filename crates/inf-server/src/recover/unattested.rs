@@ -77,10 +77,11 @@ impl SegmentRun {
 }
 
 /// The run as the finish hands it out: its two oldest segments open, the rest
-/// as two ids. It is made once and spent by the boot's barriers
+/// as two ids, and the end of what the replay applied. It is made once and spent by the boot's barriers
 /// (`DurableCell::arm_boot_barriers` takes it by value).
 #[derive(Debug)]
 pub struct Unattested<File> {
+    replayed_end: Lsn,
     oldest: [Option<File>; LEDGER_BOOT_RUN_ENTRIES as usize],
     rest: Option<SegmentRun>,
 }
@@ -88,7 +89,16 @@ pub struct Unattested<File> {
 impl<File> Unattested<File> {
     /// A log with nothing to attest: a fresh cell's.
     pub(super) fn none() -> Unattested<File> {
-        Unattested { oldest: [None, None], rest: None }
+        Unattested { replayed_end: Lsn::new(SegmentId(0), 0), oldest: [None, None], rest: None }
+    }
+
+    /// The exclusive end of what the replay applied, which the boot's last
+    /// barrier covers. Not the append cursor: at the start of an empty
+    /// segment the cursor is past the last byte read, and a stamp of it would
+    /// attest what is not there, so a cut of this life's first frame would
+    /// read as a loss of covered bytes.
+    pub(crate) fn replayed_end(&self) -> Lsn {
+        self.replayed_end
     }
 
     /// The run's oldest segments, open, and the segments behind them.
@@ -116,6 +126,7 @@ pub(super) fn of_replay<F: SegmentFs>(
     segments: &[SegmentId],
     ends: impl Iterator<Item = u32>,
     attested: AttestedEnd,
+    replayed_end: Lsn,
     rotor: &SegmentRotor<F>,
 ) -> io::Result<Unattested<F::File>> {
     let mut rest = SegmentRun::of(segments, ends, attested, rotor.active_segment());
@@ -129,7 +140,7 @@ pub(super) fn of_replay<F: SegmentFs>(
             )
         })?);
     }
-    Ok(Unattested { oldest, rest })
+    Ok(Unattested { replayed_end, oldest, rest })
 }
 
 /// The synchronous tier's sync of the whole run, as it syncs its directories:
@@ -140,7 +151,7 @@ pub(super) fn sync_inline<F: SegmentFs>(
     rotor: &SegmentRotor<F>,
 ) -> io::Result<()> {
     use inf_log::fs::SegmentFile as _;
-    let Unattested { oldest, mut rest } = run;
+    let Unattested { replayed_end: _, oldest, mut rest } = run;
     for mut file in oldest.into_iter().flatten() {
         file.sync_data()?;
     }
