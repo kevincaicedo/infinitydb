@@ -1517,7 +1517,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
-| Queue per connection | 1,024 entries, 32 KiB reserved at the accept; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
+| Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
 | Bytes kept for a stopped connection | the cell's receive pool, 16 MiB by default | the connection closes, counted in `conn_stash_closes`; never expected |
 | Remote ops / pending replies per connection, tested before each command | 32 / 256 | the pump dispatches no further command until replies arrive; one command then adds one op per remote key (at most 1,023 under the 1,024-argument cap) or one per other cell it reaches, so at most 31 plus one command's ops are in flight: 1,054 on a node of up to 1,024 cells |
 | Fabric credits per destination | 1,024 (1,023 for general traffic, one kept for the publish fan) | sender waits for a credit |

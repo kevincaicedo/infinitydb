@@ -167,6 +167,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_commit_uncounts_building)',
     'cfg(inf_canary_compact_take_before_permit)',
     'cfg(inf_canary_conn_owner_lost)',
+    'cfg(inf_canary_conn_reserve_kept)',
     'cfg(inf_canary_conn_slot_frees_at_closed)',
     'cfg(inf_canary_conn_slots_doubled)',
     'cfg(inf_canary_conn_waker_kept)',

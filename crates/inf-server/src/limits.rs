@@ -781,6 +781,16 @@ pub const CONN_QUEUE_ENTRIES_HIGH_WATER: usize = 1024;
 pub const CONN_QUEUE: Cap =
     Cap::entries::<{ CONN_QUEUE_ENTRIES_HIGH_WATER as u32 }>("conn-queue", CapFill::Serving);
 
+/// Slots a connection's queue reserves at its admission, more than its cap. musl, the released
+/// binaries' libc, writes a word where a request ends and one where the slot it gave ends. At the
+/// cap's 1,024 slots of 32 B those lie 4,668 B apart, on two pages an idle connection keeps
+/// resident; at 1,169 the request fills the slot, and both lie beside the next slot's header, on
+/// one. Unit: slots per connection. Owner: the connection's queue, whose const assertion ties the
+/// count to a slot's bytes. Crossing: none; [`CONN_QUEUE_ENTRIES_HIGH_WATER`] stops the reader
+/// first, and the slots past it are never filled at once. The figure is musl's alone: a release
+/// of another libc or allocator reads it again, or takes the cap's count.
+pub const CONN_QUEUE_BACKING_ENTRIES: usize = 1169;
+
 /// The queued entries at or under which a stopped reader resumes, the bytes
 /// being at or under [`CONN_QUEUE_BYTES_LOW_WATER`] too. Unit, owner and
 /// crossing: as [`CONN_QUEUE_ENTRIES_HIGH_WATER`].

@@ -1514,6 +1514,9 @@ ordered_rows=(
   # its first reply returns and vacates its slot, the socket left open, and the admitted reader
   # outnumbers its cell's slots.
   "inf_canary_conn_owner_lost m0-capacity conn-under-clients --close-leg close"
+  # ADR-0229 D7: an accept gives back the whole pages of its queue's reserve, which an idle
+  # connection never writes. Planted, it keeps those a freed buffer wrote.
+  "inf_canary_conn_reserve_kept crate-test inf-server test:idle_connection_pages an_idle_connection_holds_a_page_of_its_reserve reserve-resident:"
   # A slot stays occupied until its pump returns, so the conn tasks alive equal the occupied
   # slots at every step (O1). Planted, the slot is vacated at Closed, before its pump returns,
   # and O1 reads fewer slots than tasks.
