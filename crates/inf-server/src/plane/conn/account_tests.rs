@@ -28,17 +28,19 @@ fn send_all(account: &mut ConnReplyBytes) -> bool {
     left
 }
 
-/// A block half sent is held whole, so it is charged whole: a client that read half of each
-/// block leaves no room its unsent bytes alone would show.
+/// A block half sent is held whole, so it is charged whole: a full account whose client read all
+/// but a byte of its oldest block has no room, though its unsent bytes alone would leave a chunk.
 #[test]
 fn a_half_sent_block_is_charged_whole() {
     let mut account = ConnReplyBytes::new(4);
-    for _ in 0..4 {
+    for length_bytes in [CHUNK, CHUNK, CHUNK, 40_000] {
         let grant = granted(&mut account, 1);
-        account.settle(grant, &reply(CHUNK));
+        account.settle(grant, &reply(length_bytes));
     }
+    assert_eq!(account.charged(), 4 * CHUNK, "engagement: the account is full");
     let _ = account.sent(CHUNK - 1);
     assert_eq!(account.unsent().len(), 1);
+    assert!(account.unsent_bytes() <= 3 * CHUNK, "engagement: the unsent bytes leave a chunk");
     let wants = Wants::ONE;
     let refused = account.reserve(wants);
     assert_eq!(refused.err(), Some(wants), "a half-sent block's room was given twice");
@@ -83,8 +85,9 @@ fn a_frame_that_waits_is_charged() {
     account.stash_self_push(7, vec![b's'; 5_000]);
     let own = reply(3_000);
     let frames = account.hold_frames(&own);
-    let (charged, walked) = (account.charged(), account.walked_bytes() + own.capacity());
-    assert!(charged >= walked, "a frame that waits is uncharged: {charged} of {walked}");
+    // The stream's receiver is charged beside the buffers.
+    let (charged, held) = (account.charged(), CHUNK + account.walked_bytes() + own.capacity());
+    assert_eq!(charged, held, "a frame that waits is uncharged: {charged} of {held}");
     assert!(send_all(&mut account));
     account.copy_last_chunk(stream, PROTO, None, b"efghi\r\n");
     assert!(account.unsent().starts_with(b"efghi\r\npppp"), "the push follows its frame");

@@ -138,12 +138,13 @@ fn a_held_command_beside_a_full_window_stops_no_emit() {
     let (get_far, get_near) = (frame(&[b"GET", &far]), frame(&[b"GET", &near]));
     rig.send(0, CLIENT, &[&get_far[..], &get_near.repeat(40), &get_far.repeat(40)].concat());
     (0..16).for_each(|_| round_within(&mut rig, 2));
-    let waits = head(&rig, id);
-    assert_eq!(waits, Some(HeadWait::Server), "head-wait: the front's owner has not answered");
+    let waited = head(&rig, id);
     rig.freeze(1, false);
     let want = [far_reply.clone(), near_reply.repeat(40), far_reply.repeat(40)].concat();
     read_within(&mut rig, 2, before, &want);
     assert!(node(&rig).conn_reply_holds.get() > 0, "VACUOUS: no command was held");
+    // Judged last, so a pump that never emits again reads as the stall it is.
+    assert_eq!(waited, Some(HeadWait::Server), "head-wait: the front's owner had not answered");
 }
 
 /// A close wakes a pump that holds a command: its queue runs to its end, each reply dropped, and
