@@ -155,6 +155,44 @@ fn failed_write_cancels_the_linked_sync() {
     );
 }
 
+/// A write that lands at its own drawn time and fails there ends as an
+/// undeferred one does: its own token first, then its linked sync's
+/// `ECANCELED` (ADR-0013). A chain's reader takes the write's errno for the
+/// chain's, so the sync's token ahead of it would class the failure by
+/// `ECANCELED`.
+#[test]
+fn a_deferred_failed_write_ends_ahead_of_its_linked_sync() {
+    let stall = StallConfig { write_base_ns: 8_000, ..StallConfig::instant() };
+    let disk = SimDisk::with_stall(SimDiskConfig::default(), stall, 1);
+    let (_handles, fd, _dir_fd) = segment_on(&disk);
+    let clock = Rc::new(VirtualClock::new(Nanos(1_000)));
+    let net = CellNet::new(0, 7, Plant::None);
+    let mut driver = SimDriver::with_disk_stall(net, disk.clone(), Rc::clone(&clock));
+    let mut pool = BufferPool::new(8, 512);
+    let (write, sync) = (token(TokenClass::LogWrite, 1), token(TokenClass::Fsync, 2));
+    driver.push(IoOp::LogWrite {
+        fd,
+        offset: FileOffset::from_u32_bytes(0),
+        data: stable(b"never-lands"),
+        token: write,
+        barrier: WriteBarrier::LinkedFsync { fsync_token: sync },
+    });
+    assert!(reap(&mut driver, &mut pool).is_empty(), "the write waits for its drawn time");
+    disk.cut_after_ops(0); // dead: the write fails where it lands
+    clock.set(Nanos(1_000_000_000));
+    let done = reap(&mut driver, &mut pool);
+    let tokens: Vec<_> = done.iter().map(|done| done.token).collect();
+    assert_eq!(tokens, [write, sync], "THE SYNC TOKEN ENDED AHEAD OF ITS FAILED WRITE");
+    assert!(
+        matches!(done[0].result, CompletionResult::Error { errno, .. } if errno == libc::EIO),
+        "the failed write is EIO"
+    );
+    assert!(
+        matches!(done[1].result, CompletionResult::Error { errno, .. } if errno == libc::ECANCELED),
+        "its linked sync is ECANCELED"
+    );
+}
+
 /// F-L04-06, the model: a plain write followed by an independently issued
 /// fdatasync. On the instant device the write is always covered — the
 /// window is closed; on `StallConfig::write_reorder()` the sync completes
