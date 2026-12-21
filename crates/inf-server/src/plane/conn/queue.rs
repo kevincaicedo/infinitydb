@@ -100,7 +100,8 @@ impl ConnQueue {
 
     /// Queues `entry`, a command charged its flat bytes. The reader's test
     /// ran before the one frame that made it, or found the queue empty, so
-    /// there is room for it.
+    /// there is room for it. Inlined: a call moves the entry once more.
+    #[inline]
     pub(in crate::plane) fn push(&mut self, entry: Queued) {
         let bytes = match &entry {
             Queued::Command(cmd) => cmd.len_bytes(),

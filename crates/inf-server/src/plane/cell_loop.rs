@@ -405,8 +405,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.resume_passes.set(node.resume_passes.get() + 1);
         node.resume_laps.set(node.resume_laps.get() + u64::from(!cut));
         node.resume_pass_bytes_max.set(node.resume_pass_bytes_max.get().max(spend.fed_bytes()));
-        #[cfg(inf_canary_stash_drain_per_slice)]
-        node.conn_stash_bytes_moved.set(node.conn_stash_bytes_moved.get() + spend.moved_bytes);
     }
 
     /// The pass at one slot: its reader, if it is resuming, parses its carry

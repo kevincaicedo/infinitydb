@@ -362,10 +362,9 @@ mod tests {
     }
 
     /// A slab entry's bytes: what every admitted connection costs its cell (L5),
-    /// its queue's byte account among them (ADR-0212 D7), and a stream's two
-    /// words, the link's chunk mark and the context's owner mark (ADR-0229 D5, D8), the word of a
-    /// reader that is open and the three words of its queue's cap: its level, its high water and
-    /// its census row (ADR-0229 D7).
+    /// its queue, capped, with its byte account among them (ADR-0229 D7), and a stream's two
+    /// words, the link's chunk mark and the context's owner mark (ADR-0229 D5, D8), and the word
+    /// of a reader that is open (ADR-0229 D7).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {

@@ -70,10 +70,9 @@ impl Stash {
 
     /// Canary: the read bytes leave the front at once, so every byte behind them moves.
     #[cfg(inf_canary_stash_drain_per_slice)]
-    fn drain_front(&mut self) -> u64 {
+    fn drain_front(&mut self) {
         let Kept { bytes, head } = &mut *self.0;
         bytes.drain(..core::mem::take(head));
-        bytes.len() as u64
     }
 
     /// The oldest `length` bytes, which leave the stash as they are lent.
@@ -131,9 +130,6 @@ pub(in crate::plane) enum ResumeFeed<'r> {
 pub(in crate::plane) struct ResumeSpend {
     fed_bytes: u64,
     sliced: bool,
-    /// Canary: the bytes its slices moved.
-    #[cfg(inf_canary_stash_drain_per_slice)]
-    pub(in crate::plane) moved_bytes: u64,
 }
 
 impl ResumeSpend {
@@ -272,9 +268,7 @@ impl Reader {
             return ResumeFeed::Cut;
         }
         #[cfg(inf_canary_stash_drain_per_slice)]
-        {
-            spend.moved_bytes += stash.drain_front();
-        }
+        stash.drain_front();
         ResumeFeed::Feed(parser, stash.slice(slice))
     }
 
@@ -352,6 +346,25 @@ mod tests {
         let cut = matches!(reader.next_feed(&mut at, &mut spend, buffer_bytes), ResumeFeed::Cut);
         assert!(cut, "the second slice waits for the next pass");
         assert_eq!(reader.stash_bytes(), buffer_bytes, "its bytes kept");
+    }
+    /// A slice is lent where its bytes were kept: the second lies a buffer past the first, so none
+    /// behind the first moved to the front.
+    #[test]
+    fn a_slice_moves_no_byte_behind_it() {
+        const BUFFER: usize = 4096;
+        let mut reader = Reader::new(ConnParser::new(ParserLimits::default()));
+        assert!(reader.stop());
+        for _ in 0..3 {
+            assert!(matches!(reader.take(&[b'x'; BUFFER], 1 << 20), Received::Kept { .. }));
+        }
+        assert!(reader.resume());
+        let (mut at, mut spend) = (ResumeAt::Stash, ResumeSpend::default());
+        let mut lent = || match reader.next_feed(&mut at, &mut spend, BUFFER) {
+            ResumeFeed::Feed(_, slice) => slice.as_ptr().addr(),
+            ResumeFeed::Cut | ResumeFeed::RanOut => panic!("engagement: a slice inside the budget"),
+        };
+        let (first, second) = (lent(), lent());
+        assert_eq!(second, first + BUFFER, "stash-work: the bytes behind a slice moved");
     }
     /// A stash keeps its bound exactly and not a byte more, its growth clamped there.
     #[test]
