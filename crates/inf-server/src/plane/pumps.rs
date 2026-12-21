@@ -330,12 +330,12 @@ pub(super) async fn shadow_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone
 fn chain_enqueue(
     cold: &inf_runtime::ColdReads,
     fd: inf_runtime::RawFd,
-    file: inf_runtime::TierFileId,
+    key: inf_runtime::PinKey,
     offset: u64,
     len: usize,
     now_us: u64,
 ) -> Result<inf_runtime::ColdWait, inf_runtime::ColdRefused> {
-    let asked = cold.enqueue(fd, file, offset, len, inf_runtime::ReadClass::Maintain, now_us);
+    let asked = cold.enqueue(fd, key, offset, len, inf_runtime::ReadClass::Maintain, now_us);
     if let Err(inf_runtime::ColdRefused::Unrepresentable(read)) = &asked {
         debug_assert!(false, "compaction planned an unaddressable read at {offset}: {read:?}");
     }
@@ -368,14 +368,14 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
                 let want = if need > 0 { need - chunk.len() } else { 1 };
                 let Some(addr) = inf_store::LogicalAddr::from_raw(at) else { break 'chain };
                 // A retired-file miss re-resolves next round, never errors.
-                let Some((fd, file, offset, frames, skip)) = t.plan_cold_read(addr, want) else {
+                let Some((fd, key, offset, frames, skip)) = t.plan_cold_read(addr, want) else {
                     break 'chain;
                 };
                 let len = frames as usize * inf_log::TIER_FRAME_BYTES;
                 // Same-clock stamp as `on_completion` (the
                 // `cold_read_p99_us` pair).
                 let now_us = shared.now.get().as_micros();
-                let Ok(wait) = chain_enqueue(&cold, fd, file, offset, len, now_us) else {
+                let Ok(wait) = chain_enqueue(&cold, fd, key, offset, len, now_us) else {
                     break 'chain;
                 };
                 (wait, frames, skip)

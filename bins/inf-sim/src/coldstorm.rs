@@ -51,8 +51,8 @@ use inf_log::{
 };
 use inf_runtime::limits::COLD_DELIVERIES_PER_TURN;
 use inf_runtime::{
-    BackendDriver, ColdReads, ColdReceipt, ColdTurn, Completion, CompletionResult, RawFd,
-    TierFileId, TokenClass, Wait,
+    BackendDriver, ColdReads, ColdReceipt, ColdTurn, Completion, CompletionResult, LifetimeId,
+    PinKey, RawFd, TierFileId, TokenClass, Wait,
 };
 use inf_store::{
     AddressSpaceConfig, DemotionConfig, KeyHasher, Keyspace, LogicalAddr, NsId, StoreConfig,
@@ -319,7 +319,7 @@ impl KeyHistory {
 
 /// One sealed tier file (a per-round flush unit) and its live set.
 struct FleetFile {
-    file: TierFileId,
+    file: PinKey,
     base: u64,
     len: u64,
     frames: u64,
@@ -929,7 +929,7 @@ fn flush_all_sealed(world: &mut World) {
 fn seal_file(world: &mut World, writer: Option<(TierWriter<SimDisk>, Vec<Vec<u8>>)>) {
     let Some((mut w, live)) = writer else { return };
     w.sync().expect("sim fdatasync before the watermark advances");
-    let id = TierFileId::new(world.next_file_id - 1);
+    let id = PinKey::new(LifetimeId::new(NS.0), TierFileId::new(world.next_file_id - 1));
     world.files.push(FleetFile {
         file: id,
         base: w.base().to_raw(),

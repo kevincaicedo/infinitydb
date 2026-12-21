@@ -318,12 +318,12 @@ pub(in crate::plane) async fn read_cold_record<
                 return Err(ERR_COLD_IO);
             };
             let Some(at) = LogicalAddr::from_raw(at) else { return Err(ERR_COLD_IO) };
-            let Some((fd, file, offset, frames, skip)) = t.plan_cold_read(at, want) else {
+            let Some((fd, key, offset, frames, skip)) = t.plan_cold_read(at, want) else {
                 return Err(ERR_COLD_IO); // outside every catalogued file
             };
             let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
             let now_us = shared.now.get().as_micros();
-            match cold.enqueue(fd, file, offset, bytes, class, now_us) {
+            match cold.enqueue(fd, key, offset, bytes, class, now_us) {
                 Ok(wait) => (wait, frames, skip),
                 Err(ColdRefused::QueueFull) => return Err(ERR_COLD_BUSY),
                 // Permanent (ADR-0167 D3); a 48-bit address cannot reach it.

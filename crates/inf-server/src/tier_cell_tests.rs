@@ -1895,16 +1895,16 @@ fn a_cold_read_queued_before_a_drop_reads_its_own_file() {
     let (mut cell, ks, addrs) = flushed_namespace();
     let table = ks.tiered_store(NsId(16)).expect("materialized");
     let t = cell.nth(0);
-    let (fd, file, offset, frames, _) = addrs
+    let (fd, key, offset, frames, _) = addrs
         .iter()
         .find_map(|&addr| t.plan_cold_read(addr, table.record(addr).encoded_len))
         .expect("a record below the active file's readable length");
     let cold = cell.cold.clone().expect("the cell's cold engine");
     let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
     let wait = cold
-        .enqueue(fd, file, offset, bytes, inf_runtime::ReadClass::Foreground, 0)
+        .enqueue(fd, key, offset, bytes, inf_runtime::ReadClass::Foreground, 0)
         .expect("the read is queued");
-    assert_eq!(cold.inflight_on(file), 1, "engagement: the queued read pins its file");
+    assert_eq!(cold.inflight_on(key), 1, "engagement: the queued read pins its file");
     cell.drop_ns(NsId(16));
     cell.retire_walk(Nanos(0), |_| true, |_| true);
     assert_eq!(cell.live_count(), 0, "engagement: dropped with the read queued");
@@ -2074,8 +2074,8 @@ fn a_turn_charges_its_retirement_visits_and_makes_at_most_sixty_four() {
     let class = inf_runtime::ReadClass::Foreground;
     let waits: Vec<_> = (1..=PINNED)
         .map(|id| {
-            let file = TierFileId::new(id);
-            cold.enqueue(-1, file, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
+            let key = pin_key(NsId(16), id);
+            cold.enqueue(-1, key, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
         })
         .collect();
     let begun = cell.retire_walk(Nanos(0), |_| true, |_| true);
@@ -2213,9 +2213,6 @@ fn same_numbered_retired_files(id: u32) -> (Standalone<SimDisk>, Keyspace, [Path
 /// own file 3, as it does with no read queued anywhere (the control), while
 /// one MAINTAIN of namespace 16 keeps 16's file 3 for the read.
 #[test]
-#[ignore = "cold-read pins are keyed by the file number alone, which every tiered namespace \
-            numbers from 0, so a read of one namespace's file defers another namespace's file of \
-            the same number; red until a pin names the namespace's lifetime with its file"]
 fn a_cold_read_defers_only_its_own_namespaces_file() {
     const FILE: u32 = 3;
     const TURNS: u64 = 4;
@@ -2231,8 +2228,8 @@ fn a_cold_read_defers_only_its_own_namespaces_file() {
     let (mut cell, _ks, paths) = same_numbered_retired_files(FILE);
     let cold = cell.cold.clone().expect("the cell's cold engine");
     let class = inf_runtime::ReadClass::Foreground;
-    let file = TierFileId::new(FILE);
-    let wait = cold.enqueue(-1, file, 0, TIER_FRAME_BYTES, class, 0).expect("the read queued");
+    let key = pin_key(NsId(16), FILE);
+    let wait = cold.enqueue(-1, key, 0, TIER_FRAME_BYTES, class, 0).expect("the read queued");
     walk(&mut cell);
     let own_kept = cell.retiring_at(0);
     let other_kept = cell.retiring_at(1);
@@ -2247,6 +2244,33 @@ fn a_cold_read_defers_only_its_own_namespaces_file() {
         paths[1].display(),
         on_disk(&cell, &paths[1])
     );
+}
+
+/// The other direction of the same number: a read's end releases its own
+/// namespace's file alone. A read is queued on each namespace's file 3 and
+/// 16's is cancelled; 17's is then in flight, so 17's file 3 stays on the
+/// disk while 16's, which no read holds, is retired.
+#[test]
+fn a_cold_reads_end_releases_only_its_own_namespaces_file() {
+    const FILE: u32 = 3;
+    let (mut cell, _ks, paths) = same_numbered_retired_files(FILE);
+    let cold = cell.cold.clone().expect("the cell's cold engine");
+    let class = inf_runtime::ReadClass::Foreground;
+    let [ended, held] = [NsId(16), NsId(17)].map(|ns| {
+        cold.enqueue(-1, pin_key(ns, FILE), 0, TIER_FRAME_BYTES, class, 0).expect("queued")
+    });
+    drop(ended);
+    let mut ops = Vec::new();
+    cold.drain(|op| ops.push(op));
+    assert_eq!(ops.len(), 1, "engagement: 16's read left the queue, 17's is in flight");
+    for turn in 0..4 {
+        cell.retire_walk(Nanos(turn), |_| true, |_| true);
+        cell.step_worker();
+    }
+    let kept = [0, 1].map(|index| on_disk(&cell, &paths[index]));
+    drop(held);
+    assert!(kept[1], "17's file 3 was deleted with a read in flight on it");
+    assert!(!kept[0], "17's read deferred 16's retired file 3, which no read holds");
 }
 
 /// The receipt waits for every job's result (ADR-0156 D3): with the worker
@@ -2403,8 +2427,8 @@ fn a_pending_position_behind_sixty_four_pinned_owners_is_offered_by_the_second_t
     let class = inf_runtime::ReadClass::Foreground;
     let waits: Vec<_> = (0..PINNED)
         .map(|id| {
-            let file = TierFileId::new(id);
-            cold.enqueue(-1, file, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
+            let key = pin_key(NsId(16), id);
+            cold.enqueue(-1, key, 0, inf_log::TIER_FRAME_BYTES, class, 0).expect("queued")
         })
         .collect();
     cell.retire_walk(Nanos(0), |_| true, |_| true);

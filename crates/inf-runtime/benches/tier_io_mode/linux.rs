@@ -41,7 +41,8 @@ use inf_log::{
 };
 use inf_runtime::{
     BackendDriver, ColdReadConfig, ColdReads, ColdReceipt, ColdTurn, ColdWait, Completion,
-    CompletionResult, RawFd, ReadClass, RingEntries, TierFileId, TokenClass, UringDriver, Wait,
+    CompletionResult, LifetimeId, PinKey, RawFd, ReadClass, RingEntries, TierFileId, TokenClass,
+    UringDriver, Wait,
 };
 use inf_store::NsId;
 
@@ -214,7 +215,7 @@ fn run_leg(
         ColdReadConfig { qd_cap: QD, merge: false, ..ColdReadConfig::default() },
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
-    let file = TierFileId::new(0);
+    let file = PinKey::new(LifetimeId::new(NS.0), TierFileId::new(0));
     let mut rng = SplitMix64(seed);
     let mut latencies_ns: Vec<u64> = Vec::with_capacity(reads as usize);
     let mut outstanding: Vec<(ColdWait, Instant, u64, usize)> = Vec::new();

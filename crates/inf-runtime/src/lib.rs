@@ -69,8 +69,8 @@ pub use budget::{
 pub use cold::{
     ColdDeliveryBudget, ColdDeliveryProgress, ColdDeliveryState, ColdDone, ColdLeak,
     ColdPreparationBudget, ColdReadConfig, ColdReadCounters, ColdReadiness, ColdReads, ColdReceipt,
-    ColdRefused, ColdTurn, ColdWait, DeviceId, LogicalId, PairIssuer, ReadClass, TierFileId,
-    UnrepresentableRead,
+    ColdRefused, ColdTurn, ColdWait, DeviceId, LifetimeId, LogicalId, PairIssuer, PinKey,
+    ReadClass, TierFileId, UnrepresentableRead,
 };
 pub use driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,

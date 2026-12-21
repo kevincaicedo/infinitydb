@@ -35,7 +35,8 @@ use inf_log::fs::StdSegmentFs;
 use inf_log::{TIER_FRAME_BYTES, TierIoMode, TierWriter, tier_frame_offset, tier_frame_span};
 use inf_runtime::{
     BackendDriver, ColdReadConfig, ColdReads, ColdReceipt, ColdTurn, ColdWait, Completion,
-    CompletionResult, RawFd, ReadClass, RingEntries, TierFileId, TokenClass, UringDriver, Wait,
+    CompletionResult, LifetimeId, PinKey, RawFd, ReadClass, RingEntries, TierFileId, TokenClass,
+    UringDriver, Wait,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -168,7 +169,7 @@ fn coalesce_leg(
         ColdReadConfig { qd_cap: QD_CAP, merge, ..ColdReadConfig::default() },
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
-    let file = TierFileId::new(0);
+    let file = PinKey::new(LifetimeId::new(NS.0), TierFileId::new(0));
     let zipf = Zipf::new(records, 0.99);
     let mut rng = SplitMix64(seed);
     let mut recv_pool = BufferPool::new(2, 4096);
@@ -384,7 +385,7 @@ pub fn run() {
                 ColdReadConfig { qd_cap: QD_CAP, ..ColdReadConfig::default() },
                 &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
             );
-            let file = TierFileId::new(0);
+            let file = PinKey::new(LifetimeId::new(NS.0), TierFileId::new(0));
             let mut flood_rng = SplitMix64(0x5EED_3000 + rep);
             let mut recv_pool = BufferPool::new(2, 4096);
             let mut out = Vec::new();
