@@ -34,8 +34,8 @@ use inf_fabric::{
 use inf_query::access::{Access, AccessProgram, AccessStep, Projection};
 use inf_query::leg::{
     CountLegEnd, CountRequest, LegError, LegMeter, LegRequest, LegResume, LegSink, ScanLegEnd,
-    ScanRequest, ScanSink, StubRequest, Unfit, Unheld, count_point, run_count_leg, run_leg,
-    run_point, run_scan_count_leg, run_scan_leg, run_stub_fetch,
+    ScanRequest, ScanSink, StubRequest, Unfit, Unheld, count_point, reading_of, run_count_leg,
+    run_leg, run_point, run_scan_count_leg, run_scan_leg, run_stub_fetch,
 };
 use inf_query::limits::{QL_PAGE_ITEMS_MAX, QL_SCAN_QUOTA};
 use inf_query::page::{PageEnd, Seek};
@@ -392,8 +392,9 @@ fn scan_checked(program: &[u8], ask: &ScanAsk, _paced: &Paced<'_>) -> Option<Sca
 /// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
 /// cell's table of the program's namespace, inside its pace's walk; with
 /// the units the leg spent, on its answer and on its error alike, which the
-/// pace debits. A restart or a missing store walks nothing, and `None` is a
-/// leg off its rows.
+/// pace debits. A restart or a missing store walks nothing and spends the
+/// leg's reading of its program alone (ADR-0245 A1.2); `None` is a leg off
+/// its rows, which spends nothing: only a broken cell sends one.
 fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     (program, ask): (&[u8], ScanAsk),
@@ -413,7 +414,7 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return (Some(answer), units);
     };
     let request = ScanRequest { residual: residual.as_ref(), items, work };
-    let mut units = 0;
+    let mut units = reading_of(residual.as_ref());
     let read = shared.store.borrow_mut().with_scan(access.ns, now, |view| {
         let from = live_position(view, at)?;
         let writer = ScanReplyWriter::begin(bytes, QL_LEG_BYTES_MAX);
@@ -444,7 +445,8 @@ fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     (Some(answer), units)
 }
 
-/// A scan `COUNT(*)` leg's reply into `bytes`, with the units it spent.
+/// A scan `COUNT(*)` leg's reply into `bytes`, with the units it spent, its
+/// reading alone where it walked nothing.
 fn scan_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     (ns, at, work, now): (NsId, Option<ScanPosition>, ScanWork, Nanos),
@@ -452,7 +454,7 @@ fn scan_count_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     meter: &mut LegMeter,
     bytes: &mut Vec<u8>,
 ) -> (Answer, u64) {
-    let mut units = 0;
+    let mut units = reading_of(residual);
     let counted = shared.store.borrow_mut().with_scan(ns, now, |view| {
         let from = live_position(view, at)?;
         let spent = run_scan_count_leg(view, from, residual, work, meter);
