@@ -114,6 +114,26 @@ impl OwnedCmd {
 
 // ---- connection entry --------------------------------------------------------
 
+/// What a connection's head waits for: its oldest dispatched command not
+/// fully emitted, else its next queued one (ADR-0229 D10). `timeout` reads it
+/// in [`Conn::idleness`]. The pump writes `None` and `Destination` as it
+/// sleeps on them, and the take that wakes it writes `Server`, so a running
+/// pump and each of its other waits read `Server` with no write of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HeadWait {
+    /// Nothing: the pump read the queue empty with nothing pending and
+    /// parked. Whoever queues a command for it, or moves its slot, wakes it
+    /// by id.
+    None,
+    /// The server: the pump runs and owns the connection's execution order,
+    /// or waits on anything but its client.
+    Server,
+    /// The client's read: the head stream's chunk is in `out`, and its next
+    /// step waits for those bytes to leave. RESPOND's take wakes the pump
+    /// once they did, or `Closed`'s.
+    Destination,
+}
+
 /// A connection's slab entry: its context, its queue and its pump, which
 /// every occupied state holds, and its state (ADR-0123 A2, ADR-0196 A1).
 pub(super) struct Conn {
@@ -125,10 +145,8 @@ pub(super) struct Conn {
     /// The connection's pump (ADR-0177 D2), made at its admission; it
     /// lives until the connection's slot retires.
     pub(super) pump: TaskId,
-    /// The pump read the queue empty with nothing pending and parked:
-    /// whoever queues a command for it, or moves its slot, wakes it by id.
-    /// While clear, the pump owns the connection's execution order.
-    pub(super) pump_parked: bool,
+    /// What the connection's head waits for, which `timeout` judges by.
+    pub(super) head: HeadWait,
     /// Remote-publish sequence (ADR-0101 D1): a subscribed connection's
     /// forwarded `PUBLISH` carries `(key, seq)` so the owner's fan leg
     /// back to this cell can pair the publisher's own frames with its
@@ -551,7 +569,9 @@ impl Conn {
             cx,
             queue,
             pump,
-            pump_parked: false,
+            // Its pump has not run: the server owes the connection its
+            // first read of the queue.
+            head: HeadWait::Server,
             publish_seq: 0,
             streams: ConsumerStreams::new(),
             reserving: None,
@@ -692,11 +712,14 @@ impl Conn {
     }
 
     /// Whether the copied chunk's bytes left `out`, or the slot stopped
-    /// sending: the receiver is then free and the stream Idle.
+    /// sending: the receiver is then free and the stream Idle. While they
+    /// have not, the head waits on the client's read.
     pub(super) fn stream_sent(&mut self) -> bool {
         if self.slot.parts().link().is_some_and(|link| link.chunk_left.is_some()) {
+            self.head = HeadWait::Destination;
             return false;
         }
+        debug_assert_eq!(self.head, HeadWait::Server, "the take that woke the pump wrote it");
         self.streams.sent();
         true
     }
@@ -774,9 +797,9 @@ impl Conn {
         if let ConnSlot::Draining { .. } = self.slot() {
             return None;
         }
-        // While the pump is not parked it owns the connection's order:
-        // every command defers behind what it holds.
-        let pump_busy = !self.pump_parked;
+        // A pump that is not parked idle owns the connection's order: every
+        // command defers behind what it holds.
+        let pump_busy = self.head != HeadWait::None;
         let (reader, sink, draining) = match self.slot.parts() {
             SlotMut::Active { link, reader }
             | SlotMut::Ended { link, by: ClosedBy::Peer { reader, taken_at: _ } } => {
@@ -828,7 +851,7 @@ impl Conn {
             SlotMut::Active { link, .. } => {
                 // Canary: the push waits behind the replies the pump owes.
                 #[cfg(inf_canary_push_hold_behind_pending)]
-                if !self.pump_parked {
+                if self.head != HeadWait::None {
                     let mut held = OpenReply::new(Vec::new());
                     write(MessageFrame { out: held.reply(), proto });
                     link.held_push.push(held.finish());
@@ -950,16 +973,28 @@ impl Conn {
         }
     }
 
-    /// The pump to wake, clearing its park flag in the same step.
+    /// The idle-parked pump to wake, its head the server's from this step.
+    /// `None` for a pump that runs or waits on anything else: what it waits
+    /// on wakes it, and it reads its queue then.
     pub(super) fn take_parked_pump(&mut self) -> Option<TaskId> {
-        core::mem::replace(&mut self.pump_parked, false).then_some(self.pump)
+        match self.head {
+            HeadWait::None => Some(self.take_pump()),
+            HeadWait::Server | HeadWait::Destination => None,
+        }
     }
 
     /// The pump `Closed` wakes: a parked one, or one whose stream entry is
     /// out, which waits on its stream and owes its Cancel (ADR-0229 D5).
     pub(super) fn take_close_wake(&mut self) -> Option<TaskId> {
         let parked = self.take_parked_pump();
-        parked.or_else(|| self.streams.out().then_some(self.pump))
+        parked.or_else(|| self.streams.out().then(|| self.take_pump()))
+    }
+
+    /// The pump, taken to be woken in this step: its head is the server's
+    /// until it sleeps again.
+    pub(super) fn take_pump(&mut self) -> TaskId {
+        self.head = HeadWait::Server;
+        self.pump
     }
 
     /// The peer's end of stream (ADR-0196 A1.1): an active slot becomes
@@ -1057,7 +1092,8 @@ impl Conn {
             },
             ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => return None,
         };
-        let due = no_parser && link.out_is_empty() && !link.send_inflight && self.pump_parked;
+        let idle = self.head == HeadWait::None;
+        let due = no_parser && link.out_is_empty() && !link.send_inflight && idle;
         due.then_some(link.fd)
     }
 
@@ -1144,23 +1180,22 @@ impl Conn {
     }
 
     /// Whether the server owes this connection anything: `timeout`'s one
-    /// answer (ADR-0193 D1). It destructures the entry, its context, both
-    /// states it judges and their link whole, so a field that can hold work
-    /// does not compile without its term here. Bytes behind a send in flight are no
-    /// term: they wait on the client's read, and a client that does not read
-    /// its reply is closed, as Redis closes it.
+    /// answer (ADR-0193 D1, ADR-0229 D10). It destructures the entry, its
+    /// context, both states it judges and their link whole, and names every
+    /// [`HeadWait`], so a field that can hold work, or a wait of the head,
+    /// does not compile without its term here. Bytes behind a send in flight
+    /// are no term: they wait on the client's read, and a client that does
+    /// not read its reply is closed, as Redis closes it.
     pub(super) fn idleness(&self, clock: &SweepClock) -> Idleness {
         let Conn {
             cx,
             queue,
             pump: _,
-            pump_parked,
+            head,
             publish_seq: _,
-            // Out only while its pump runs the stream, which `pump_parked`
-            // reads.
+            // Out only while its pump runs the stream, which `head` reads.
             streams: _,
-            // Open only while its pump runs the command, which `pump_parked`
-            // reads.
+            // Open only while its pump runs the command, which `head` reads.
             reserving: _,
             slot,
             #[cfg(inf_canary_closing_slot_sends)]
@@ -1173,10 +1208,12 @@ impl Conn {
                 owner_lost: _,
         } = self;
         // A partial frame in an open reader waits on the client's bytes; a
-        // reader that is not open holds bytes the server owes a parse.
-        let (link, unparsed) = match slot.read() {
-            ConnSlot::Active { link, reader } => (link, !reader.is_open()),
-            ConnSlot::Flushing { link, stream } => (link, stream_unparsed(stream, clock)),
+        // reader that is not open holds bytes the server owes a parse. Those
+        // of an active slot wait behind its head as its queue does; a
+        // flushing one is judged only once it holds none.
+        let (link, unparsed, flushing) = match slot.read() {
+            ConnSlot::Active { link, reader } => (link, !reader.is_open(), false),
+            ConnSlot::Flushing { link, stream } => (link, stream_unparsed(stream, clock), true),
             ConnSlot::Closing { by: _ } | ConnSlot::Draining { by: _ } => {
                 return Idleness::Closing;
             }
@@ -1199,10 +1236,11 @@ impl Conn {
             return Idleness::Subscribed;
         }
         // The self-push stash holds frames only while the pump holds that
-        // publish's reply (ADR-0101 D4), which `pump_parked` reads.
+        // publish's reply (ADR-0101 D4), which `head` reads.
         let Link {
             fd: _,
             out,
+            // A stream's bytes still in `out`, which `head` reads.
             chunk_left: _,
             behind_frame: _,
             send_inflight,
@@ -1216,8 +1254,19 @@ impl Conn {
                 planted_send: _,
         } = link;
         let stalled = clock.now < clock.stall_end;
-        let unoffered = !out.is_empty() && !*send_inflight;
-        if stalled || !*pump_parked || !queue.is_empty() || unoffered || unparsed {
+        // What the server owes, by what the head waits for (ADR-0229 D10).
+        let owed = match head {
+            HeadWait::None => {
+                let unoffered = !out.is_empty() && !*send_inflight;
+                !queue.is_empty() || unoffered || unparsed
+            }
+            HeadWait::Server => true,
+            // The offer is owed while no send is in flight; with one, the
+            // bytes wait on the client's read, and so does whatever is queued
+            // behind them.
+            HeadWait::Destination => !*send_inflight || (flushing && unparsed),
+        };
+        if stalled || owed {
             return Idleness::Serving { since_ms: *last_active_ms };
         }
         // Canary: idle since the clock alone, the stall's end ignored.
