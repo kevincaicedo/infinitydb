@@ -198,13 +198,13 @@ impl Rig {
         assert_eq!(self.reply(argv), "+OK\r\n", "the setup's write");
     }
 
-    /// The slots of `key`'s hash, RAM and cold: the records of its pair.
-    fn records_of_the_pair(&self, key: &[u8]) -> usize {
+    /// The slots of the pair's hashes, RAM and cold: its records.
+    fn records_of(&self, pair: &Pair) -> usize {
         self.table(|table| {
-            let hash = table.hash_key(key);
+            let hashes = [table.hash_key(&pair.front), table.hash_key(&pair.behind)];
             let mut slots = Vec::new();
-            let _ = table.scan_slots(0, usize::MAX, |h, addr| {
-                if h == hash {
+            let _ = table.scan_slots(0, usize::MAX, |hash, addr| {
+                if hashes.contains(&hash) {
                     slots.push(addr);
                 }
             });
@@ -222,17 +222,37 @@ fn seen(reply: &str) -> String {
     format!("{:?} ({} bytes)", reply.chars().take(40).collect::<String>(), reply.len())
 }
 
-/// Two keys of one hash: `front` is written first, so its slot is probed
-/// first, and every later write of a key keeps its slot.
+/// Two keys the index offers one slot for: `front` is written first, so its
+/// slot is probed first, and every later write of a key keeps its slot.
 struct Pair {
-    front: [u8; 48],
-    behind: [u8; 48],
+    front: Vec<u8>,
+    behind: Vec<u8>,
 }
 
-fn pair(rig: &Rig) -> Pair {
-    let (front, behind) = inf_store::forced_collision_pair(7);
+/// What a pair's two keys share.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Shares {
+    /// The whole hash: a pair no client makes.
+    Hash,
+    /// The index's filter and the home group: one pair of keys in 2²² there.
+    Filter,
+}
+
+const KINDS: [Shares; 2] = [Shares::Hash, Shares::Filter];
+
+fn pair(rig: &Rig, kind: Shares) -> Pair {
+    let (front, behind) = match kind {
+        Shares::Hash => {
+            let (front, behind) = inf_store::forced_collision_pair(7);
+            (front.to_vec(), behind.to_vec())
+        }
+        Shares::Filter => {
+            inf_store::filter_collision_pairs(&rig.plane.shared.hasher, 7, 1).remove(0)
+        }
+    };
     rig.table(|table| {
-        assert_eq!(table.hash_key(&front), table.hash_key(&behind), "VACUOUS: no collision");
+        let same = table.hash_key(&front) == table.hash_key(&behind);
+        assert_eq!(same, kind == Shares::Hash, "VACUOUS: not a pair of its kind");
     });
     Pair { front, behind }
 }
@@ -250,10 +270,11 @@ struct AtRest<'a> {
 /// Runs each row on the key in front of its neighbour and on the key behind.
 fn at_rest(rows: &[AtRest<'_>]) {
     let mut failed = Vec::new();
+    let sides = [false, true].into_iter().flat_map(|behind| KINDS.map(|kind| (behind, kind)));
     for row in rows {
-        for behind in [false, true] {
+        for (behind, kind) in sides.clone() {
             let rig = Rig::new(BLOB_THRESHOLD);
-            let pair = pair(&rig);
+            let pair = pair(&rig, kind);
             rig.ok(&[b"SET", &pair.front, row.value]);
             rig.ok(&[b"SET", &pair.behind, row.value]);
             let end = rig.tail();
@@ -263,7 +284,8 @@ fn at_rest(rows: &[AtRest<'_>]) {
                 if behind { (&pair.behind, &pair.front) } else { (&pair.front, &pair.behind) };
             let mut argv: Vec<&[u8]> = vec![row.words[0], key];
             argv.extend(&row.words[1..]);
-            let what = format!("{}, behind its neighbour: {behind}", row.what);
+            assert!(neighbour_first(&rig, &pair), "VACUOUS: the two keys have two slots");
+            let what = format!("{}, behind its neighbour: {behind}, one {kind:?}", row.what);
             let (reply, after) = (rig.reply(&argv), rig.reply(&[b"GET", key]));
             if (&reply, &after) != (&row.want, &row.after) {
                 failed.push(format!("{what}: {}, then GET {}", seen(&reply), seen(&after)));
@@ -338,8 +360,8 @@ fn a_cold_blob_behind_its_neighbour_is_rewritten() {
 
 /// A cold key and its neighbour in RAM, whose slot is probed first. Returns
 /// the pair and the tail below which the neighbour lies too.
-fn cold_key_warm_neighbour(rig: &Rig, value: &[u8]) -> (Pair, LogicalAddr) {
-    let pair = pair(rig);
+fn cold_key_warm_neighbour(rig: &Rig, kind: Shares, value: &[u8]) -> (Pair, LogicalAddr) {
+    let pair = pair(rig, kind);
     rig.ok(&[b"SET", &pair.front, b"n"]);
     rig.ok(&[b"SET", &pair.behind, value]);
     let key_end = rig.tail();
@@ -384,9 +406,11 @@ fn a_neighbour_that_goes_cold_inside_the_read_hides_no_key() {
         ("APPEND", small, &[b"APPEND", b"K", b"!"], ":6\r\n".into(), bulk(b"small!"), 2),
     ];
     let mut failed = Vec::new();
-    for (what, value, words, want, after, records) in rows {
+    let rows = rows.iter().flat_map(|row| KINDS.map(|kind| (row, kind)));
+    for ((what, value, words, want, after, records), kind) in rows {
+        let what = format!("{what}, one {kind:?}");
         let rig = Rig::new(BLOB_THRESHOLD);
-        let (pair, neighbour_end) = cold_key_warm_neighbour(&rig, value);
+        let (pair, neighbour_end) = cold_key_warm_neighbour(&rig, kind, value);
         assert!(!neighbour_first(&rig, &pair), "VACUOUS: {what}: the neighbour is cold already");
         let argv: Vec<&[u8]> =
             words.iter().map(|&word| if word == b"K" { &pair.behind[..] } else { word }).collect();
@@ -398,9 +422,8 @@ fn a_neighbour_that_goes_cold_inside_the_read_hides_no_key() {
             }
         });
         assert!(hidden, "VACUOUS: {what}: no cold neighbour stands first inside the read");
-        let (value, held) =
-            (rig.reply(&[b"GET", &pair.behind]), rig.records_of_the_pair(&pair.behind));
-        if (&reply, &value, held) != (&want, &after, records) {
+        let (value, held) = (rig.reply(&[b"GET", &pair.behind]), rig.records_of(&pair));
+        if (&reply, &value, &held) != (want, after, records) {
             failed.push(format!(
                 "{what}: {}, then GET {}, {held} records of the pair",
                 seen(&reply),
@@ -417,19 +440,21 @@ fn a_neighbour_that_goes_cold_inside_the_read_hides_no_key() {
 #[test]
 fn a_long_record_is_read_once_when_a_neighbour_goes_cold_between_its_windows() {
     let long = vec![b'l'; LONG_BYTES];
-    let rig = Rig::new(LONG_THRESHOLD);
-    let (pair, neighbour_end) = cold_key_warm_neighbour(&rig, &long);
-    let (mut reads, mut hidden) = (0, false);
-    let reply = rig.run(&[b"GET", &pair.behind], |read| {
-        reads = read + 1;
-        if read == 1 {
-            rig.demote_below(neighbour_end);
-            hidden = neighbour_first(&rig, &pair);
-        }
-    });
-    assert!(hidden, "VACUOUS: no cold neighbour stands first between the windows");
-    assert_eq!(reply, bulk(&long));
-    assert_eq!(reads, 2, "two windows hold the record");
+    for kind in KINDS {
+        let rig = Rig::new(LONG_THRESHOLD);
+        let (pair, neighbour_end) = cold_key_warm_neighbour(&rig, kind, &long);
+        let (mut reads, mut hidden) = (0, false);
+        let reply = rig.run(&[b"GET", &pair.behind], |read| {
+            reads = read + 1;
+            if read == 1 {
+                rig.demote_below(neighbour_end);
+                hidden = neighbour_first(&rig, &pair);
+            }
+        });
+        assert!(hidden, "VACUOUS: no cold neighbour stands first between the windows");
+        assert_eq!(reply, bulk(&long), "one {kind:?}");
+        assert_eq!(reads, 2, "two windows hold the record, one {kind:?}");
+    }
 }
 
 /// `key` holds `2222` in RAM over its cold record, a twin no one has read.
