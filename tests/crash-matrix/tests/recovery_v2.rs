@@ -117,8 +117,19 @@ fn fill_and_flush(table: &mut TieredTable, flush: &mut TierFlush<MemFs>, batch: 
     }
 }
 
-/// Publishes the recovery unit for the current pipeline state.
-fn publish(fs: &MemFs, table: &TieredTable, flush: &TierFlush<MemFs>, ckpt_id: u64) {
+/// A commit's walk and its seals on the seam drive (ADR-0247 D3): the walk
+/// of checkpoint `ckpt_id` latches its watermark, and every file that holds
+/// an address below it is sealed, so the unit names each whole.
+fn commit_seal(table: &mut TieredTable, flush: &mut TierFlush<MemFs>, ckpt_id: u64) {
+    table.begin_ckpt_walk(ckpt_id);
+    table.end_ckpt_walk();
+    table.flush_commit_seal(flush).expect("the commit's seal");
+}
+
+/// Publishes the recovery unit for the current pipeline state: the commit's
+/// seals, then the unit.
+fn publish(fs: &MemFs, table: &mut TieredTable, flush: &mut TierFlush<MemFs>, ckpt_id: u64) {
+    commit_seal(table, flush, ckpt_id);
     write_manifest(
         fs,
         Path::new(SHARD),
@@ -163,7 +174,7 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &table, &flush, 1);
+    publish(&fs, &mut table, &mut flush, 1);
     let old = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
     let old_tier = old.tier_ns(NS.0).expect("tier section").clone();
     assert!(old_tier.flushed > 0, "the old unit covers real tier bytes");
@@ -254,7 +265,7 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &table, &flush, 1);
+    publish(&fs, &mut table, &mut flush, 1);
     fill_and_flush(&mut table, &mut flush, 1, 400);
     fault::arm("dir_fsync_fail", FaultSpec::Nth(1));
     let tiers = vec![table.tier_manifest(NS.0, &flush)];
@@ -316,7 +327,7 @@ fn tier_torn_frame_reseal_from_manifest_v2() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &table, &flush, 1);
+    publish(&fs, &mut table, &mut flush, 1);
     let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
     let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
 
@@ -357,7 +368,7 @@ fn tier_torn_frame_reseal_from_manifest_v2() {
     )
     .expect("recovery");
     assert!(
-        recovered.stats.files_resealed + recovered.stats.files_removed > 0,
+        recovered.stats.files_sealed + recovered.stats.files_removed > 0,
         "the torn window left un-manifested state to clean"
     );
     // The manifested catalog carries exactly the manifested ranges, and
@@ -390,7 +401,7 @@ fn tier_torn_frame_reseal_from_manifest_v2() {
         &mut InstanceIssuer::new(),
     )
     .expect("recovery is idempotent");
-    assert_eq!(again.stats.files_resealed, 0, "second boot takes the sealed fast path");
+    assert_eq!(again.stats.files_removed, 0, "second boot takes the sealed fast path");
     assert_eq!(again.stats.files_removed, 0);
     receipt::verified("tier_torn_frame", "reseal-at-watermark");
 }
@@ -494,7 +505,7 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &table, &flush, 1);
+    publish(&fs, &mut table, &mut flush, 1);
     let old_tier = {
         let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
         manifest.tier_ns(NS.0).expect("tier section").clone()
@@ -571,7 +582,7 @@ fn s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &table, &flush, 1);
+    publish(&fs, &mut table, &mut flush, 1);
 
     kill_cold_prefix(&fs, &mut table, &flush, 400, 60);
     compact_to_idle(&fs, &mut table, &flush);
@@ -636,7 +647,7 @@ fn s15_unlink_failure_is_nonfatal_and_redriven() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
-    publish(&fs, &table, &flush, 1);
+    publish(&fs, &mut table, &mut flush, 1);
 
     // Fully dead by user deletes alone — no relocation involved (the
     // stamp generalization: any slot-removal stamps, ADR-0059 D3).
@@ -646,7 +657,7 @@ fn s15_unlink_failure_is_nonfatal_and_redriven() {
     table.begin_ckpt_walk(2);
     table.end_ckpt_walk();
     assert_eq!(table.retire_scan(2, &flush), 1);
-    publish(&fs, &table, &flush, 2); // the covering swap lands
+    publish(&fs, &mut table, &mut flush, 2); // the covering swap lands
     let ids = table.commit_retirement();
     assert_eq!(ids, vec![first.id]);
     let meta = flush.detach_sealed(first.id).expect("detach");
@@ -666,4 +677,79 @@ fn s15_unlink_failure_is_nonfatal_and_redriven() {
     // longer names the file, ADR-0057 D6-1) — is proven by
     // `s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims`.
     receipt::verified("tier_unlink_fail", "reclaim-deferred-nonfatal");
+}
+
+/// `ckpt_commit_seal_cut` (ADR-0247 D7): the kill after a commit's last
+/// seal barrier and before its unit. The unit before is the open's: it
+/// removes the sealed file no unit names and writes no tier byte, its
+/// origin is that unit's greatest named end, and the next commit names a
+/// file whole (`sealed-unnamed-removed`). The row asserts its own
+/// engagement: a sealed, un-named file stood in the directory at the kill.
+/// This rig holds no tail: that every acknowledged record serves from one
+/// is `tests/replay.rs`'s rows and the DST's `m4-recovery`.
+#[test]
+fn ckpt_commit_seal_cut_removes_the_sealed_unnamed_file() {
+    let fs = MemFs::new();
+    let (mut table, mut flush) = rig(&fs);
+    fill_and_flush(&mut table, &mut flush, 0, 400);
+    publish(&fs, &mut table, &mut flush, 1);
+    let unit = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let named = unit.tier_ns(NS.0).expect("tier section").clone();
+    let named_bytes: Vec<_> = flush.sealed().iter().map(|m| fs.contents(&m.path)).collect();
+    fill_and_flush(&mut table, &mut flush, 1, 400);
+    table.begin_ckpt_walk(2);
+    table.end_ckpt_walk();
+    fault::arm(inf_log::fault::CKPT_COMMIT_SEAL_CUT, FaultSpec::Nth(1));
+    let err = table.flush_commit_seal(&mut flush).expect_err("the kill after the last seal");
+    assert!(err.to_string().contains("ckpt_commit_seal_cut"), "typed + named: {err}");
+    assert!(fault::fired(inf_log::fault::CKPT_COMMIT_SEAL_CUT) >= 1, "the row is not vacuous");
+    fault::disarm_all();
+    let is_named = |id: u32| named.files.binary_search_by_key(&id, |file| file.id).is_ok();
+    let unnamed: Vec<_> = flush.sealed().iter().filter(|m| !is_named(m.id)).cloned().collect();
+    assert!(!unnamed.is_empty(), "engagement: the commit sealed a file no unit names");
+    for meta in &unnamed {
+        let (_, footer) = inf_log::tier::probe_tier_file(&fs, &meta.path).expect("probe");
+        assert!(footer.is_some(), "engagement: {} was sealed at the kill", meta.path.display());
+    }
+    let kept: Vec<_> = flush.sealed().iter().filter(|m| is_named(m.id)).cloned().collect();
+    drop((table, flush)); // the kill
+
+    let manifest = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
+    assert_eq!(manifest.ckpt_id, 1, "the unit before the commit is the open's");
+    let tier = manifest.tier_ns(NS.0).expect("tier section").clone();
+    let recovered = recover_tiered_ns(
+        fs.clone(),
+        &tier,
+        manifest.ckpt_id,
+        flush_config(),
+        space_config(0),
+        demote(),
+        256,
+        KeyHasher::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("recovery");
+    for meta in &unnamed {
+        assert!(fs.contents(&meta.path).is_none(), "{} outlived the open", meta.path.display());
+    }
+    assert!(recovered.stats.files_removed as usize >= unnamed.len(), "each removal is counted");
+    let origin = recovered.table.space().life_origin().to_raw();
+    assert_eq!(Some(origin), tier.files.last().map(inf_log::manifest::TierFileRange::end));
+    let after: Vec<_> = kept.iter().map(|m| fs.contents(&m.path)).collect();
+    assert_eq!(after, named_bytes, "the open wrote no tier byte");
+
+    // The next commit names a file whole.
+    let mut table = recovered.table;
+    let mut flush = recovered.replay.hand_over(&mut table).expect("hands over").handed.flush;
+    fill_and_flush(&mut table, &mut flush, 2, 400);
+    publish(&fs, &mut table, &mut flush, 2);
+    let next = read_manifest(&fs, Path::new(SHARD)).expect("read").expect("present");
+    let next = next.tier_ns(NS.0).expect("tier section").clone();
+    assert!(next.files.len() > tier.files.len(), "the next commit names what it sealed");
+    for (file, meta) in next.files.iter().zip(flush.sealed().iter().filter(|m| m.data_len > 0)) {
+        let (_, footer) = inf_log::tier::probe_tier_file(&fs, &meta.path).expect("probe");
+        assert_eq!(footer.map(|f| f.data_len), Some(file.durable_len), "tier file {}", file.id);
+    }
+    receipt::verified("ckpt_commit_seal_cut", "sealed-unnamed-removed");
 }

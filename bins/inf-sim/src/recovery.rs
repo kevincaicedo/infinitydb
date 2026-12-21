@@ -563,7 +563,7 @@ impl Booting {
     /// The checkpoint (ADR-0057 D6 step 3): images through the dispatcher,
     /// the ref, live-set and blob-reference sections onto the table, then
     /// the end of the checkpoint (ADR-0174 R9).
-    fn load_checkpoint(&mut self, disk: &SimDisk, ick: &Path, flushed: u64) -> Result<(), String> {
+    fn load_checkpoint(&mut self, disk: &SimDisk, ick: &Path) -> Result<(), String> {
         let node = std::cell::RefCell::new(&mut *self);
         read_ick_hybrid(
             disk,
@@ -1467,7 +1467,7 @@ impl Run {
         .map_err(|e| format!("tier recovery: {e}"))?;
         let mut node = Booting::new(recovered.table, recovered.replay, hasher, &self.spec);
         let ick = self.shard.join(ick_file_name(manifest.ckpt_id));
-        node.load_checkpoint(&self.disk, &ick, tier.flushed)?;
+        node.load_checkpoint(&self.disk, &ick)?;
         node.table_mut().set_shadow_enabled(true);
         let pair = |table: &TieredTable, &(_, hash, addr): &(Vec<u8>, u64, u64)| {
             table.contains_pair(hash, LogicalAddr::from_raw(addr).expect("48-bit"))
@@ -1952,13 +1952,14 @@ fn check_live_set(
     let mut live_bytes: BTreeMap<u32, u64> = BTreeMap::new();
     let w = table.begin_ckpt_walk(walk_id).to_raw();
     let boot_files = catalogue.iter().any(|f| tier.files.iter().all(|m| m.id != f.id));
-    if (!boot_files && w != tier.flushed) || w < tier.flushed {
+    // The origin is the named files' greatest end (ADR-0247 D4.4).
+    let origin = tier.files.last().map_or(0, inf_log::manifest::TierFileRange::end);
+    if (!boot_files && w != origin) || w < origin {
         report.violations.push(
             Clause::here(),
             format!(
-                "life {life_index}: new life walks from {w}, the manifested watermark is {} (boot \
-             files: {boot_files})",
-                tier.flushed
+                "life {life_index}: new life walks from {w}, the named files end at {origin} \
+                 (boot files: {boot_files})"
             ),
         );
     }
@@ -2402,7 +2403,11 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         writer.finish().expect("finish ick");
         life.table.end_ckpt_walk();
 
-        if !cut_before_publish {
+        // The commit's seals (ADR-0247 D3), on the seam drive: every file
+        // below the walk's watermark is sealed before the unit names it. A
+        // seal that fails publishes nothing: the unit before stands.
+        let sealed = cut_before_publish || life.table.flush_commit_seal(&mut life.flush).is_ok();
+        if !cut_before_publish && sealed {
             ckpt_id += 1;
             // Retirement (M4-S15, ADR-0059 D3): mark before the section
             // builds — the manifest under construction excludes retiring
@@ -2538,7 +2543,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         let replay_unit = run.replay_unit_bytes();
         let mut node = Booting::new(recovered.table, recovered.replay, hasher, &spec);
         let replayed = node
-            .load_checkpoint(&disk, &shard.join(ick_file_name(manifest.ckpt_id)), tier.flushed)
+            .load_checkpoint(&disk, &shard.join(ick_file_name(manifest.ckpt_id)))
             .and_then(|()| {
                 run.report.state.number(b"checkpoint-loaded", life_index);
                 run.report.state.digest(node.table().simulation_digest());

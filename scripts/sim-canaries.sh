@@ -3151,6 +3151,14 @@ ordered_rows=(
   # A whole frame above a root's failed frame whose `durable` is past it states it durable:
   # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
   "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
+  # ADR-0247 D3: a commit seals each file below its walk's watermark before its unit names
+  # it. Planted (the model's `CommitNoSeal`), no file is marked: the request asks nothing.
+  "inf_canary_commit_no_seal crate-test inf-server lib a_commit_over_an_active_file_names_it_sealed_and_whole the commit asks one seal"
+  # ADR-0247 D4.2: nothing is recovered unsealed. Planted (`RecoverUnsealed`), a named file
+  # with no footer is taken at the section's length.
+  "inf_canary_recover_unsealed crate-test inf-store lib a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing NO REFUSAL"
+  # ADR-0247 D4.4: each ref lies below the origin. Planted, a ref is replayed unchecked.
+  "inf_canary_ref_past_origin crate-test inf-store lib a_ref_at_or_above_the_origin_refuses_the_boot DANGLING REF"
   # A root begins with its `own` (ADR-0225 D2). Planted, the fold takes a frame of epoch 0
   # while it has no owner.
   "inf_canary_root_fold_ownerless crate-test inf-log test:root_fold each_refusal_of_the_fold_is_reached_and_changes_nothing A FRAME AHEAD OF ANY OWN WAS TAKEN"

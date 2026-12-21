@@ -290,7 +290,7 @@ fn judge_boot_file(
                 census.shutdown_seals += 1;
                 next.map(|_| format!("boot file {id} sealed at the hand-over, below another"))
             }
-            reason @ (SealReason::Recovered | SealReason::Stall) => {
+            reason @ (SealReason::Recovered | SealReason::Stall | SealReason::Commit) => {
                 report.violations.push(Clause::here(), format!(
                 "life {life_index}: SEAL-REASON VIOLATION: boot file {id} sealed {reason:?}; a \
                  boot seals only at the capacity target, before a gap and at the hand-over"

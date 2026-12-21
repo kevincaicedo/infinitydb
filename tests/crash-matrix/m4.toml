@@ -17,6 +17,12 @@
 #                         manifested watermark, verifies every retained
 #                         frame, and seals `Recovered`; bytes beyond the
 #                         watermark are gone (torn or clean alike)
+#   sealed-unnamed-removed — the kill between a commit's last seal and its
+#                         unit (ADR-0247 D7): the unit before is the
+#                         open's, which removes the sealed file no unit
+#                         names and writes no tier byte; its origin is
+#                         that unit's greatest named end, and the next
+#                         commit names a file whole
 #   fail-stop           — a failed fdatasync surfaces as the fatal typed
 #                         class; the flushed watermark freezes exactly at
 #                         the last good barrier
@@ -155,6 +161,12 @@ test = "crash-matrix::tier_direct::blob_short_write_injects_on_a_direct_extent"
 expect = "blob-write-fails-typed"
 
 # ---- M4-S12 recovery-unit windows (ADR-0057 D8) ----
+
+[[row]]
+point = "ckpt_commit_seal_cut"
+tier = "node"
+test = "crash-matrix::recovery_v2::ckpt_commit_seal_cut_removes_the_sealed_unnamed_file"
+expect = "sealed-unnamed-removed"
 
 [[row]]
 point = "manifest_rename_fail"

@@ -668,7 +668,7 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
         .expect("recovery");
         assert_eq!(recovered.stats.files_removed, 1, "seed {seed}: the sweep removed the file");
         assert!(disk.open_read(&residue).is_err(), "seed {seed}: no file of the failed create");
-        assert_eq!(recovered.stats.files_resealed, 1, "A recovers at its manifested length");
+        assert_eq!(recovered.stats.files_sealed, 1, "A recovers at its manifested length");
         assert_eq!(recovered.replay.sealed()[0].data_len, manifested);
         fault::disarm_all();
     }
@@ -746,7 +746,7 @@ fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
         .expect("recovery");
         assert_eq!(recovered.stats.files_removed, 1, "seed {seed}: the sweep removed the file");
         assert!(disk.open_read(&retired).is_err(), "seed {seed}: the retired file is gone");
-        assert_eq!(recovered.stats.files_resealed, 1, "A recovers at its manifested length");
+        assert_eq!(recovered.stats.files_sealed, 1, "A recovers at its manifested length");
         fault::disarm_all();
     }
     receipt::verified("tier_close_fail", "handle-released-file-swept-at-boot");
