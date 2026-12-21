@@ -92,6 +92,8 @@ rows=(
   "m0-capacity --close-leg deferred-quit --verify-determinism"
   "m0-capacity --close-leg protocol-order --verify-determinism"
   "m0-capacity --close-leg small-credit --verify-determinism"
+  # An odd seed writes by direct I/O, whose ring is the smaller one.
+  "m0-capacity --close-leg small-credit --seed 0x1 --verify-determinism"
   "m0-capacity --close-leg gated-hold --verify-determinism"
   "m0-capacity --close-leg gated-cold --verify-determinism"
   "m0-capacity --close-leg gated-error --verify-determinism"
