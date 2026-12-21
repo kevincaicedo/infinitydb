@@ -165,6 +165,7 @@ impl Client {
         Client(c)
     }
 
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         let deadline = hang::Deadline::hang("the node's loading");
         loop {
@@ -178,11 +179,12 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn read_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             line.push(byte[0]);
             if line.ends_with(b"\r\n") {
                 return line;
@@ -190,6 +192,7 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn read_reply(&mut self) -> Vec<u8> {
         let mut reply = self.read_line();
         if reply[0] == b'$' && !reply.starts_with(b"$-1") {
@@ -198,17 +201,19 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("payload");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
+    #[track_caller]
     fn info_field(&mut self, section: &[u8], field: &str) -> String {
         let text = self.call(&[b"INFO", section]);
         let text = String::from_utf8_lossy(&text).into_owned();
@@ -580,6 +585,39 @@ impl Watchdog {
 impl Drop for Watchdog {
     fn drop(&mut self) {
         drop(self.disarm.take());
+    }
+}
+
+/// A quiet node stopped at the shipped `--shutdown-timeout-ms` exits 0: the
+/// binary's own half of ADR-0240 A1.5, from the signal's wake to the cells'
+/// join, where the simulator plays the assembly itself. A device stalled past
+/// the default ends a try with exit 1 and the timeout's line, so tries repeat
+/// until one exits 0: load delays that and never fails it, and a stop with
+/// 10 s of waits of its own never reaches it. Any other end is red at once.
+#[test]
+fn a_quiet_stop_at_the_shipped_default_exits_zero() {
+    let _one_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = hang::Deadline::hang("a quiet stop that exits 0 at the shipped default");
+    for tries in 1.. {
+        let dir = data_root("quiet-default");
+        let mut server = Server::spawn_at_default_stop(&dir, "2", &[]);
+        let mut c = Client::connect(server.port);
+        c.ok(&[b"INF.NS", b"CREATE", b"quiet", b"MODE", b"durable", b"FSYNC", b"everysec"]);
+        c.ok(&[b"INF.NS", b"USE", b"quiet"]);
+        c.ok(&[b"SET", b"k", b"v"]);
+        drop(c);
+        let status = server.sigterm_and_wait();
+        let text = server.text();
+        let status = status.unwrap_or_else(|| panic!("still running after SIGTERM: {text}"));
+        if status.code() == Some(0) {
+            assert!(text.contains("infinityd: clean stop"), "no clean-stop line: {text}");
+            return;
+        }
+        assert!(
+            status.code() == Some(1) && text.contains("stop drain timed out after 10000 ms"),
+            "neither a clean stop nor its deadline: {status}: {text}"
+        );
+        deadline.check(|| format!("QUIET_STOP: none of {tries} stops exited 0: {text}"));
     }
 }
 

@@ -183,18 +183,19 @@ fn read_to_end(stream: &mut TcpStream, what: &str) -> (Vec<u8>, End) {
 }
 
 /// One reply line, then a bulk's payload when the line opens one.
+#[track_caller]
 fn reply(stream: &mut TcpStream) -> Vec<u8> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while !line.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte).expect("read");
+        hang::read_reply(stream, &mut byte);
         line.push(byte[0]);
     }
     if line[0] == b'$' && !line.starts_with(b"$-1") {
         let len: usize =
             std::str::from_utf8(&line[1..line.len() - 2]).expect("utf8").parse().expect("len");
         let mut payload = vec![0u8; len + 2];
-        stream.read_exact(&mut payload).expect("payload");
+        hang::read_reply(stream, &mut payload);
         line.extend_from_slice(&payload);
     }
     line

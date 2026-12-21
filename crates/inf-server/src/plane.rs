@@ -1137,6 +1137,8 @@ struct StopDrive {
     /// The wait the last step returned from; `None` before the first step
     /// and once `Drained`.
     hold: Option<StopHold>,
+    #[cfg(inf_canary_quiet_drain_slow)]
+    asked: Nanos,
 }
 
 /// A stop's checkpoint (ADR-0159 D3): the cell's final credit until the
@@ -2399,6 +2401,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 checkpoint,
                 final_sync_requested: false,
                 hold: None,
+                #[cfg(inf_canary_quiet_drain_slow)]
+                asked: self.shared.now.get(),
             });
         }
     }
@@ -2445,6 +2449,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         let drained = Self::drain_step(stop, &self.shared, self.stop_checkpoint)
             .and_then(|()| Self::transport_step(&self.shared, &mut self.held_part, now));
+        // Planted: a quiet drain takes 11 s, past the shipped stop deadline.
+        #[cfg(inf_canary_quiet_drain_slow)]
+        let drained = match now.0.saturating_sub(stop.asked.0) < 11_000_000_000 {
+            true => Err(StopHold::NodeQuiet),
+            false => drained,
+        };
+        // Planted: cell 0 never reaches `Drained`.
+        #[cfg(inf_canary_stop_never_drains)]
+        let drained = match self.shared.cell.0 {
+            0 => Err(StopHold::NodeQuiet),
+            _ => drained,
+        };
         match drained {
             Ok(()) => {
                 stop.phase = StopPhase::Drained;

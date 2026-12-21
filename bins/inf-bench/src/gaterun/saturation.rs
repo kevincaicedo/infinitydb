@@ -69,6 +69,10 @@ fn classify(baseline: &LoadReport, probe: &LoadReport) -> Result<(Disposition, f
         Disposition::GeneratorLimited
     } else if delta <= -SENSITIVITY_PERCENT {
         Disposition::Inconclusive
+    } else if cfg!(inf_canary_probe_label_wrong) {
+        Disposition::GeneratorLimited
+    } else if cfg!(inf_canary_probe_never_plateau) {
+        return Err("planted: a change under the sensitivity is not measured".into());
     } else {
         Disposition::Plateau
     };
@@ -142,7 +146,8 @@ impl Measurements {
                 probe.disposition.label(),
                 probe.detail
             ));
-            if probe.disposition != Disposition::Plateau {
+            let ignored = cfg!(inf_canary_probe_exit_ignored);
+            if probe.disposition != Disposition::Plateau && !ignored {
                 failures.push(format!(
                     "{}: {} ({})",
                     probe.name,

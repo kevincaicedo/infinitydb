@@ -23,7 +23,7 @@ mod hang;
 mod node;
 
 use node::{Node, NodeBinary};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -156,9 +156,10 @@ impl Conn {
     }
 
     /// One RESP value's bytes, appended to `out`.
+    #[track_caller]
     fn read(&mut self, out: &mut Vec<u8>) {
         let mut line = Vec::new();
-        self.0.read_until(b'\n', &mut line).expect("read");
+        hang::reply(None, || self.0.read_until(b'\n', &mut line));
         out.extend_from_slice(&line);
         let text = String::from_utf8_lossy(&line[1..line.len() - 2]).into_owned();
         match line[0] {
@@ -167,7 +168,7 @@ impl Conn {
                 let len: i64 = text.parse().expect("len");
                 if len >= 0 {
                     let mut payload = vec![0u8; usize::try_from(len).expect("len") + 2];
-                    self.0.read_exact(&mut payload).expect("bulk");
+                    hang::read_reply(&mut self.0, &mut payload);
                     out.extend_from_slice(&payload);
                 }
             }
