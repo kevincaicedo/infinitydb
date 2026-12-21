@@ -168,17 +168,22 @@ impl LiveSet {
         self.ckpt_begun = boot_ckpt_id;
     }
 
-    /// Restores one serialized byte-counter entry (ADR-0058 D5; ADR-0174
-    /// R11). The entry applies only to a **recovered** file — an id this
-    /// boot's own flush created (a demotion during image load reusing a
-    /// dead-life id the manifest did not name) restores nothing: a file
-    /// this boot wrote is byte-exact and no checkpoint entry writes its
-    /// counters — and only when its `data_len` equals the manifested
-    /// length — a mismatch means part of the serialized aggregate covers
-    /// bytes recovery re-appended, and keeping any of it could over-count
-    /// dead inside the durable range (the one forbidden direction). An
-    /// entry naming no catalog file is legal (a filed-but-unconfirmed
-    /// file the manifest did not name) and restores nothing.
+    /// Restores one serialized byte-counter entry (ADR-0058 D5 as ADR-0247
+    /// A1 has it; ADR-0174 R11). The entry applies only to a **recovered**
+    /// file: an id this boot's own flush created (a demotion during image
+    /// load reusing a dead-life id the unit did not name) restores nothing,
+    /// since a file this boot wrote is byte-exact and no checkpoint entry
+    /// writes its counters.
+    ///
+    /// The file may be longer than its entry: a walk writes the entry of a
+    /// file still active, the pipeline files on, and the commit seals it
+    /// whole. Every byte past the entry was filed after the walk's begin,
+    /// so it lies at or above the walk's watermark: no ref of the image
+    /// names it, replay appends its record again elsewhere, and it is dead
+    /// from this life on. The entry's own deaths stand, so the sum is a
+    /// lower bound and never an over-count. An entry longer than its file
+    /// is no entry of this file and restores nothing, as does one naming no
+    /// catalog file (a file the unit did not name).
     pub fn restore_entry(&mut self, entry: &LiveSetFileEntry) {
         // The planted canary breaks ADR-0174 R11: the `recovered` test
         // skipped, so an entry naming a boot file overwrites its counters.
@@ -188,12 +193,12 @@ impl LiveSet {
         else {
             return;
         };
-        if entry.data_len != file.data_len {
+        let Some(past_entry) = file.data_len.checked_sub(entry.data_len) else {
             return;
-        }
+        };
         debug_assert!(entry.dead_bytes <= entry.data_len, "decoder audits dead ≤ len");
-        file.dead_bytes = entry.dead_bytes;
-        file.byte_exact = entry.byte_exact && entry.dead_bytes == file.data_len;
+        file.dead_bytes = entry.dead_bytes + past_entry;
+        file.byte_exact = entry.byte_exact && file.dead_bytes == file.data_len;
     }
 
     /// Charges one filed chunk to its file (the `flush_slice` Records
@@ -536,8 +541,8 @@ mod tests {
     fn recovered_files_count_slots_and_clamp_restores() {
         let mut live = LiveSet::new(10_000);
         live.seed_recovered(&[meta(0, 0, 4096), meta(1, 4096, 2048)], 10_000, 7);
-        // Restore: file 0 matches its manifested length; file 1 was
-        // serialized longer than manifested (filed-ahead) → floor.
+        // Restore: file 0 matches its own length; file 1's entry is
+        // longer than the file, so it is no entry of it → floor.
         live.restore_entry(&LiveSetFileEntry {
             file_id: 0,
             data_len: 4096,
@@ -559,7 +564,7 @@ mod tests {
         });
         assert_eq!(live.files()[0].dead_bytes, 1000);
         assert!(!live.files()[0].byte_exact, "partially-dead restores inexact");
-        assert_eq!(live.files()[1].dead_bytes, 0, "length mismatch restores the floor");
+        assert_eq!(live.files()[1].dead_bytes, 0, "an entry longer than its file is the floor");
         // Counts: three refs into file 0, one into file 1.
         live.note_ref(0);
         live.note_ref(512);
@@ -650,5 +655,33 @@ mod tests {
         let file = &live.files()[0];
         assert!(file.byte_exact && file.is_dead());
         assert_eq!(file.live_bytes(), Some(0));
+    }
+
+    /// ADR-0247 A1: a file sealed longer than its entry restores the
+    /// entry's deaths and every byte past the entry, and is byte-exact
+    /// only where the entry was fully dead.
+    #[test]
+    fn a_file_longer_than_its_entry_restores_the_entry_and_the_bytes_past_it() {
+        let mut live = LiveSet::new(1 << 20);
+        live.seed_recovered(&[meta(0, 0, 4096), meta(1, 4096, 2048)], 1 << 20, 7);
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 0,
+            data_len: 3000,
+            dead_bytes: 1000,
+            byte_exact: true,
+        });
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 1,
+            data_len: 512,
+            dead_bytes: 512,
+            byte_exact: true,
+        });
+        live.note_ref(64);
+        let partly = &live.files()[0];
+        assert_eq!(partly.dead_bytes, 1000 + (4096 - 3000));
+        assert!(!partly.byte_exact && !partly.is_dead(), "a lower bound: its slot decides");
+        let wholly = &live.files()[1];
+        assert_eq!(wholly.dead_bytes, 2048);
+        assert!(wholly.byte_exact && wholly.is_dead(), "nothing live below the entry's end");
     }
 }
