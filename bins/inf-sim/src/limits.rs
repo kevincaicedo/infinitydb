@@ -89,3 +89,38 @@ pub const ROOT_TRACE_STEPS_MAX: usize = 4_096;
 /// `rest` line, and no other until a step that is not quiet; a run with no
 /// such stretch has no `rest` line and no verdict at a rest.
 pub const ROOT_TRACE_QUIET_STEPS: u32 = 64;
+
+/// Bytes of one root frame, its header among them, as the root judge's own
+/// reader and encoder hold it: the format's row for a frame's bytes
+/// (ADR-0225 D2), written here a second time on purpose, since the judge
+/// shares no constant with the codec it is held equal to. Owner: the root
+/// judge's reader (`root_judge::reader`). Crossing: at the reader a frame
+/// whose `len` states more is a failed frame, the cut's to judge; the
+/// judge's encoder builds no such frame and answers a typed refusal.
+pub const ROOT_JUDGE_FRAME_BYTES_MAX: u32 = 4_194_304;
+
+/// Edits of one root frame (ADR-0225 D2's bound). Owner: the root judge's
+/// reader. Crossing: a whole frame whose `count` is above it refuses the
+/// read, typed (`PastBound`); the judge's encoder answers a typed refusal.
+pub const ROOT_JUDGE_FRAME_EDITS_MAX: u32 = 4_096;
+
+/// Items of one list of a root edit: the most a `drop` alone in a frame of
+/// [`ROOT_JUDGE_FRAME_BYTES_MAX`] holds, behind a frame's header of 28
+/// bytes, an edit's of 5 and a `drop`'s 20 with no item, at 9 bytes an
+/// object. Owner: the root judge's reader. Crossing: a list whose count is
+/// above it refuses the read, typed (`PastBound`), before an item is read;
+/// the judge's encoder answers a typed refusal.
+pub const ROOT_JUDGE_LIST_ITEMS_MAX: u32 = (ROOT_JUDGE_FRAME_BYTES_MAX - 53) / 9;
+
+/// Places behind a failed root frame that the judge's reader reads as a
+/// frame, each a pass of CRC32C over what its `len` states. A root an
+/// encoder wrote holds none: a frame begun behind a failed one states its
+/// own offset durable and ends the scan unread. Owner: the root judge's
+/// reader. Crossing: the read is refused, typed (`BehindPastBound`), with
+/// no verdict on the failed frame and never a cut.
+pub const ROOT_JUDGE_BEHIND_READS_MAX: u32 = 64;
+
+// A frame's row of edits, each of the largest fixed kind (37 bytes), fits a
+// frame's bytes; so does a list's row in a `drop` alone.
+const _: () = assert!(28 + ROOT_JUDGE_FRAME_EDITS_MAX * 37 <= ROOT_JUDGE_FRAME_BYTES_MAX);
+const _: () = assert!(53 + ROOT_JUDGE_LIST_ITEMS_MAX * 9 <= ROOT_JUDGE_FRAME_BYTES_MAX);
