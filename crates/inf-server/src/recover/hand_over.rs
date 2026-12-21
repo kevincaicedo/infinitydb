@@ -14,8 +14,8 @@
 //! drain's seal and barrier — at its boot I/O. A step yields once its
 //! charge reaches the budget, at the next unit, and the next step resumes
 //! at the stage's cursor: an index into a list nothing appends to once its
-//! stage began (the boot listings and the revive list), the table's own
-//! stamp cursor over its parked deaths, or the rebuild's own cursor. The
+//! stage began (the boot listings and the revive list), the oldest parked
+//! death the table still holds, or the rebuild's own cursor. The
 //! units run in the order a whole hand-over runs them, so the reclaim queue
 //! takes its candidates in one order at every budget.
 
@@ -33,8 +33,8 @@ use crate::limits::BOOT_FILE_OP_CHARGE_BYTES;
 
 /// Where the hand-over of the next machine stands.
 pub(super) enum HandOverStage {
-    /// The table's parked replay deaths stamped durable, from the table's
-    /// own stamp cursor.
+    /// The table's parked replay deaths stamped durable, the oldest left
+    /// first.
     Stamp,
     /// The listed extent ids seeded, from `at` in the machine's listing.
     SeedListed { at: usize },

@@ -19,6 +19,7 @@
 //! logged; ADR-0061 D5), then on the plane's in-flight read pins.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use crate::tiered_recover::IdChunks;
 
@@ -130,6 +131,15 @@ struct ReclaimKey {
     seq: u64,
 }
 
+/// Where a refcount-zero extent waits for its disposal: one place an id.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Waiting {
+    /// No staged record covers its death yet: its arrival in `parked`.
+    Parked(u64),
+    /// Stamped, or seeded by the boot sweep: its key in `reclaimable`.
+    Queued(ReclaimKey),
+}
+
 /// Observable blob-extent state (`INFO tiering` + the §3.3 zero-assert
 /// lists — memory-mode namespaces have no table, hence all-zero).
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
@@ -179,24 +189,20 @@ pub struct ExtentRefs {
     /// Refcount-zero extents whose killing record has not staged yet —
     /// stamped with the WAL epoch at the next successful `stage_wal`
     /// (exact when the death's own effect stages next; conservative —
-    /// deferral, never early release — under any other order). Carries
+    /// deferral, never early release — under any other order). Keyed by
+    /// arrival, so deaths stamp in the order they died; carries
     /// `(extent id, value len)` — the len rides the whole queue for the
     /// D5 disk accounting.
-    parked: Vec<(u64, u64)>,
-    /// The boot sweep seed's stamp cursor: the prefix of `parked` already
-    /// queued ([`stamp_parked`](Self::stamp_parked)). Nonzero only between
-    /// the seed's stamp steps, after replay ended, when nothing parks or
-    /// registers; every count reads `parked` past it, so a death is counted
-    /// once, parked or queued, at every step.
-    stamped: usize,
+    parked: BTreeMap<u64, (u64, u64)>,
     /// Stamped candidates in hand-out order; `reclaim_work` pops at most
     /// `max` from the front under the plane's durable epoch.
     reclaimable: BTreeMap<ReclaimKey, Reclaimable>,
-    /// extent id → its queue key: the boot sweep's candidacy test and a
-    /// replay revival's retraction in O(log n), never a queue walk.
-    queued: BTreeMap<u64, ReclaimKey>,
-    /// Arrival counter for [`ReclaimKey::seq`].
-    reclaim_seq: u64,
+    /// extent id → where it waits, over `parked` and `reclaimable` both:
+    /// the boot sweep's candidacy test and a replay revival's retraction
+    /// in O(log n), never a walk of either.
+    waiting: BTreeMap<u64, Waiting>,
+    /// Arrival counter for `parked`'s keys and [`ReclaimKey::seq`].
+    arrivals: u64,
     /// Candidates handed out and not yet confirmed or deferred, as
     /// `(extent id, value len, origin)`.
     in_reclaim: Vec<(u64, u64, ReclaimOrigin)>,
@@ -204,8 +210,9 @@ pub struct ExtentRefs {
     /// durable artifact can name the id.
     next_extent_id: u64,
     stats: ExtentStats,
-    /// Candidates a reclaim slice or a sweep candidacy test examined —
-    /// the F-L04-11 cost witness (test-only; shipped code pays nothing).
+    /// Candidates a reclaim slice, a sweep candidacy test or a
+    /// registration's retraction examined — the cost witness (test-only;
+    /// shipped code pays nothing).
     #[cfg(test)]
     scan_steps: u64,
 }
@@ -246,9 +253,7 @@ impl ExtentRefs {
         // re-registration or the boot sweep reclaims a live extent — the
         // same at-least-once physics that makes `replay_ref` idempotent
         // (D4 rule 3), applied to the reclaim queue.
-        debug_assert_eq!(self.stamped, 0, "no record registers inside the boot seed's stamp stage");
-        self.parked.retain(|&(id, _)| id != extent_id);
-        self.dequeue(extent_id);
+        self.withdraw(extent_id);
         // Release-checked (F-L04-12): a candidate the plane holds is
         // being disposed of on this very slice — a revival here would
         // leave a live reference to an unlinked file.
@@ -294,15 +299,20 @@ impl ExtentRefs {
     /// the extent id that hit zero, if any (tests assert on it).
     pub fn note_death(&mut self, addr: u64) -> Option<u64> {
         let (extent_id, len) = self.refs.remove(&addr)?;
-        let entry = self.extents.get_mut(&extent_id).expect("a mapped reference has an extent");
+        let Entry::Occupied(mut extent) = self.extents.entry(extent_id) else {
+            unreachable!("a mapped reference has an extent")
+        };
         // Release-checked (the F-L04-12 class): a wrapped count is an
         // extent that never reclaims.
-        entry.refs = entry.refs.checked_sub(1).expect("refcount underflow");
-        if entry.refs > 0 {
+        let refs = extent.get().refs.checked_sub(1).expect("refcount underflow");
+        if refs > 0 {
+            extent.get_mut().refs = refs;
             return None;
         }
-        self.extents.remove(&extent_id);
-        self.parked.push((extent_id, len));
+        extent.remove();
+        let arrival = self.next_arrival();
+        self.place(extent_id, Waiting::Parked(arrival));
+        self.parked.insert(arrival, (extent_id, len));
         Some(extent_id)
     }
 
@@ -311,33 +321,69 @@ impl ExtentRefs {
     /// at or before this epoch, so `epoch ≤ durable` implies the death
     /// is durable; ADR-0061 D5).
     pub fn stamp(&mut self, wal_epoch: u64) {
-        debug_assert_eq!(
-            self.stamped, 0,
-            "the boot seed's stamp stage ends before the cell serves"
-        );
-        let parked = std::mem::take(&mut self.parked);
-        for &(extent_id, len) in &parked {
-            self.enqueue(extent_id, len, wal_epoch, ReclaimOrigin::Death);
+        // Every staged write comes here, nearly always with nothing parked,
+        // so the test reads one field. Bound: the parked deaths, four
+        // ordered-map operations each.
+        while !self.parked.is_empty() {
+            self.stamp_oldest(wal_epoch);
         }
-        // Keep the drained Vec's capacity (no allocation per stamp).
-        self.parked = parked;
-        self.parked.clear();
+    }
+
+    /// Queues the oldest parked death at the back of `stamp`'s arrival
+    /// order; false when none is parked.
+    fn stamp_oldest(&mut self, stamp: u64) -> bool {
+        let Some((_, (extent_id, len))) = self.parked.pop_first() else { return false };
+        self.waiting.remove(&extent_id);
+        self.enqueue(extent_id, len, stamp, ReclaimOrigin::Death);
+        true
+    }
+
+    /// The next place in arrival order.
+    fn next_arrival(&mut self) -> u64 {
+        let arrival = self.arrivals;
+        self.arrivals += 1;
+        arrival
+    }
+
+    /// Records where `extent_id` waits: the one insert into `waiting`.
+    fn place(&mut self, extent_id: u64, place: Waiting) {
+        // Release-checked: a twice-queued id is a double disposal.
+        let prev = self.waiting.insert(extent_id, place);
+        assert!(prev.is_none(), "an extent queued for reclaim twice");
     }
 
     /// Queues one candidate at the back of its stamp's arrival order.
     fn enqueue(&mut self, extent_id: u64, len: u64, stamp: u64, origin: ReclaimOrigin) {
-        let key = ReclaimKey { stamp, seq: self.reclaim_seq };
-        self.reclaim_seq += 1;
-        // Release-checked: a twice-queued id is a double disposal.
-        assert!(self.queued.insert(extent_id, key).is_none(), "an extent queued for reclaim twice");
+        let key = ReclaimKey { stamp, seq: self.next_arrival() };
+        self.place(extent_id, Waiting::Queued(key));
         self.reclaimable.insert(key, Reclaimable { extent_id, len, origin });
     }
 
-    /// Retracts a queued candidate (a replay revival); no-op when the id
-    /// is not queued.
-    fn dequeue(&mut self, extent_id: u64) {
-        if let Some(key) = self.queued.remove(&extent_id) {
-            self.reclaimable.remove(&key);
+    /// Retracts a parked death or a queued candidate (a replay revival);
+    /// no-op when the id waits nowhere.
+    fn withdraw(&mut self, extent_id: u64) {
+        // Canary: the id's parked death is found by a walk of them all.
+        if cfg!(inf_canary_extent_park_walk) {
+            self.parked.retain(|_, &mut (id, _)| {
+                #[cfg(test)]
+                {
+                    self.scan_steps += 1;
+                }
+                id != extent_id
+            });
+        }
+        #[cfg(test)]
+        {
+            self.scan_steps += 1;
+        }
+        match self.waiting.remove(&extent_id) {
+            Some(Waiting::Parked(arrival)) => {
+                self.parked.remove(&arrival);
+            }
+            Some(Waiting::Queued(key)) => {
+                self.reclaimable.remove(&key);
+            }
+            None => {}
         }
     }
 
@@ -360,26 +406,16 @@ impl ExtentRefs {
     }
 
     /// The boot sweep seed's first stage, a batch (ADR-0061 D5, D6): stamps
-    /// at most `max` parked replay deaths at 0, in park order, from where
-    /// the last call stopped — this table's own cursor, so the list is never
-    /// shortened under a later call and each parked death is queued once —
-    /// and answers how many. Once every one is queued the list is cleared,
-    /// its capacity kept. Called after replay ends, before anything parks
-    /// again: the ticket rebuild's deaths park after the stage, and the next
-    /// `stage_wal` stamps them.
+    /// at most `max` parked replay deaths at 0, in park order, and answers
+    /// how many. Each leaves the parked deaths as it is queued, so the next
+    /// call resumes at the oldest left. Called after replay ends, before
+    /// anything parks again: the ticket rebuild's deaths park after the
+    /// stage, and the next `stage_wal` stamps them.
     pub fn stamp_parked(&mut self, max: usize) -> usize {
         let mut count = 0usize;
-        // Bound: `max` parked deaths, each two ordered-map inserts.
-        while count < max
-            && let Some(&(extent_id, len)) = self.parked.get(self.stamped)
-        {
-            self.enqueue(extent_id, len, 0, ReclaimOrigin::Death);
-            self.stamped += 1;
+        // Bound: `max` parked deaths, four ordered-map operations each.
+        while count < max && self.stamp_oldest(0) {
             count += 1;
-        }
-        if self.stamped == self.parked.len() {
-            self.parked.clear();
-            self.stamped = 0;
         }
         count
     }
@@ -387,12 +423,7 @@ impl ExtentRefs {
     /// Parked deaths the boot seed has not stamped yet.
     #[must_use]
     pub fn parked_unstamped(&self) -> usize {
-        self.unstamped().len()
-    }
-
-    /// The parked deaths past the boot seed's stamp cursor.
-    fn unstamped(&self) -> &[(u64, u64)] {
-        self.parked.get(self.stamped..).unwrap_or_default()
+        self.parked.len()
     }
 
     /// The boot sweep seed's second stage, over `listed` (a batch of the
@@ -442,7 +473,7 @@ impl ExtentRefs {
             self.scan_steps += 1;
         }
         let live = self.extents.contains_key(&extent_id);
-        let queued = self.queued.contains_key(&extent_id)
+        let queued = self.waiting.contains_key(&extent_id)
             || self.in_reclaim.iter().any(|&(id, _, _)| id == extent_id);
         !live && !queued
     }
@@ -480,7 +511,7 @@ impl ExtentRefs {
                 break;
             }
             let candidate = front.remove();
-            self.queued.remove(&candidate.extent_id);
+            self.waiting.remove(&candidate.extent_id);
             out.push(ReclaimCandidate { extent_id: candidate.extent_id, origin: candidate.origin });
             self.in_reclaim.push((candidate.extent_id, candidate.len, candidate.origin));
         }
@@ -573,14 +604,14 @@ impl ExtentRefs {
         stats.live = self.extents.len() as u64;
         stats.live_bytes = self.extents.values().map(|e| e.len).fold(0, u64::saturating_add);
         stats.reclaimable =
-            (self.unstamped().len() + self.reclaimable.len() + self.in_reclaim.len()) as u64;
+            (self.parked.len() + self.reclaimable.len() + self.in_reclaim.len()) as u64;
         // This accounting feeds admission: overflow must report a full
         // device, never wrap small and manufacture budget headroom.
         stats.disk_bytes = self
             .extents
             .values()
             .map(|e| e.len)
-            .chain(self.unstamped().iter().map(|&(_, len)| len))
+            .chain(self.parked.values().map(|&(_, len)| len))
             .chain(self.reclaimable.values().map(|r| r.len))
             .chain(self.in_reclaim.iter().map(|&(_, len, _)| len))
             .map(extent_device_bytes)
@@ -598,6 +629,9 @@ impl ExtentRefs {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use proptest::test_runner::{TestCaseError, TestRunner};
+
     use super::*;
 
     #[test]
@@ -955,5 +989,222 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "seed + drain of {n} orphans took {elapsed:?} (F-L04-11)"
         );
+    }
+
+    /// A blob overwritten in the tail registers its new extent beside every death replay parked:
+    /// each call looks at one place at most, so `k` overwrites cost `k` looks (a walk of the
+    /// parked deaths is `k²/2`: 49,995,000 here).
+    #[test]
+    fn a_revival_finds_its_parked_death_without_a_walk() {
+        const OVERWRITES: u64 = 10_000;
+        let mut x = ExtentRefs::new();
+        x.register(1, 1, 4096);
+        for id in 2..=OVERWRITES + 1 {
+            x.register(id, id, 4096);
+            assert_eq!(x.note_death(id - 1), Some(id - 1));
+        }
+        assert_eq!(x.parked_unstamped() as u64, OVERWRITES, "every death parked");
+        let (calls, steps) = (OVERWRITES + 1, x.scan_steps());
+        assert!(steps <= calls, "a revival walked the parked deaths: {steps} in {calls} calls");
+        // The extent in the middle of the parked deaths lives again.
+        let revived = OVERWRITES / 2;
+        x.register(OVERWRITES + 2, revived, 4096);
+        let steps = x.scan_steps() - steps;
+        assert!(steps <= 1, "a revival walked the parked deaths: {steps} in one call");
+        assert_eq!(x.parked_unstamped() as u64, OVERWRITES - 1, "its death alone withdrawn");
+        assert_eq!(x.refcount(revived), 1);
+    }
+
+    /// The table's rules over plain lists: a revival scans both for its id, a slice sorts by
+    /// stamp and keeps the arrivals' order within one.
+    #[derive(Default)]
+    struct ListModel {
+        /// (address, extent id), a live record each.
+        live: Vec<(u64, u64)>,
+        parked: Vec<u64>,
+        /// (stamp, extent id), in arrival order.
+        queued: Vec<(u64, u64)>,
+        handed_out: Vec<u64>,
+    }
+
+    impl ListModel {
+        fn register(&mut self, addr: u64, extent_id: u64) {
+            self.parked.retain(|&id| id != extent_id);
+            self.queued.retain(|&(_, id)| id != extent_id);
+            self.live.push((addr, extent_id));
+        }
+
+        fn die(&mut self, at: usize) -> (u64, Option<u64>) {
+            let (addr, extent_id) = self.live.remove(at);
+            let last = self.live.iter().all(|&(_, id)| id != extent_id);
+            if last {
+                self.parked.push(extent_id);
+            }
+            (addr, last.then_some(extent_id))
+        }
+
+        fn stamp(&mut self, stamp: u64) {
+            self.queued.extend(self.parked.drain(..).map(|id| (stamp, id)));
+        }
+
+        fn slice(&mut self, durable: u64, max: usize) -> Vec<u64> {
+            self.queued.sort_by_key(|&(stamp, _)| stamp);
+            let eligible = self.queued.iter().filter(|&&(stamp, _)| stamp <= durable).count();
+            let handed = self.queued.drain(..eligible.min(max)).map(|(_, id)| id).collect();
+            self.handed_out.clone_from(&handed);
+            handed
+        }
+
+        /// Ids that wait: their count, and the device bytes of every id the table still holds.
+        fn observables(&self) -> (u64, u64) {
+            let queued = self.queued.iter().map(|&(_, id)| id);
+            let waiting: Vec<u64> =
+                self.parked.iter().copied().chain(queued).chain(self.handed_out.clone()).collect();
+            let mut held: Vec<u64> = self.live.iter().map(|&(_, id)| id).collect();
+            held.extend(&waiting);
+            held.sort_unstable();
+            held.dedup();
+            let bytes = |id| inf_log::blob::extent_device_bytes(length_of(id));
+            (waiting.len() as u64, held.into_iter().map(bytes).sum())
+        }
+    }
+
+    /// An extent's one declared length: ids differ in device bytes, so a count of the wrong one
+    /// shows in the sum.
+    fn length_of(extent_id: u64) -> u64 {
+        extent_id * 5_000
+    }
+
+    #[derive(Clone, Debug)]
+    enum TableStep {
+        Birth,
+        /// A second record names a live extent.
+        Share(usize),
+        Death(usize),
+        /// A parked or queued extent lives again.
+        Revive(usize),
+        Stamp,
+        /// The boot seed's stamp stage, whole, in batches of this many.
+        StampDurable(usize),
+        /// A reclaim slice this many epochs behind the last, its candidates each confirmed or,
+        /// one in four, deferred.
+        Slice {
+            behind: u64,
+            max: usize,
+        },
+    }
+
+    fn table_step() -> impl Strategy<Value = TableStep> {
+        prop_oneof![
+            8 => Just(TableStep::Birth),
+            1 => any::<usize>().prop_map(TableStep::Share),
+            6 => any::<usize>().prop_map(TableStep::Death),
+            4 => any::<usize>().prop_map(TableStep::Revive),
+            3 => Just(TableStep::Stamp),
+            1 => (1usize..5).prop_map(TableStep::StampDurable),
+            3 => (0u64..3, 1usize..9).prop_map(|(behind, max)| TableStep::Slice { behind, max }),
+        ]
+    }
+
+    /// What the cases reached: (parked ids revived, queued ids revived, candidates deferred).
+    type Reached = (u32, u32, u32);
+
+    fn table_beside_its_model(steps: Vec<TableStep>) -> Result<Reached, TestCaseError> {
+        let (mut x, mut model) = (ExtentRefs::new(), ListModel::default());
+        let (mut addr, mut epoch) = (0u64, 1u64);
+        let mut reached = (0, 0, 0);
+        for step in steps {
+            addr += 1;
+            match step {
+                TableStep::Birth => {
+                    let id = x.allocate_id();
+                    x.register(addr, id, length_of(id));
+                    model.register(addr, id);
+                }
+                TableStep::Share(pick) if !model.live.is_empty() => {
+                    let (_, id) = model.live[pick % model.live.len()];
+                    x.register(addr, id, length_of(id));
+                    model.register(addr, id);
+                }
+                TableStep::Death(pick) if !model.live.is_empty() => {
+                    let (died_at, zeroed) = model.die(pick % model.live.len());
+                    prop_assert_eq!(x.note_death(died_at), zeroed);
+                }
+                TableStep::Revive(pick)
+                    if !(model.parked.is_empty() && model.queued.is_empty()) =>
+                {
+                    let at = pick % (model.parked.len() + model.queued.len());
+                    let id = match model.parked.get(at) {
+                        Some(&id) => {
+                            reached.0 += 1;
+                            id
+                        }
+                        None => {
+                            reached.1 += 1;
+                            model.queued[at - model.parked.len()].1
+                        }
+                    };
+                    x.register(addr, id, length_of(id));
+                    model.register(addr, id);
+                }
+                TableStep::Stamp => {
+                    epoch += 1;
+                    x.stamp(epoch);
+                    model.stamp(epoch);
+                }
+                TableStep::StampDurable(batch) => {
+                    while x.stamp_parked(batch) > 0 {}
+                    model.stamp(0);
+                }
+                TableStep::Slice { behind, max } => {
+                    let durable = epoch.saturating_sub(behind);
+                    let work = x.reclaim_work(durable, max);
+                    let handed: Vec<u64> = work.iter().map(|c| c.extent_id).collect();
+                    prop_assert_eq!(&handed, &model.slice(durable, max), "the hand-out order");
+                    prop_assert_eq!(x.stats().reclaimable, model.observables().0, "handed out");
+                    model.handed_out.clear();
+                    for id in handed {
+                        if (id + addr).is_multiple_of(4) {
+                            x.reclaim_deferred(id);
+                            model.queued.push((0, id));
+                            reached.2 += 1;
+                        } else {
+                            x.reclaim_done(id);
+                        }
+                    }
+                }
+                TableStep::Share(_) | TableStep::Death(_) | TableStep::Revive(_) => {}
+            }
+            let stats = x.stats();
+            prop_assert_eq!((stats.reclaimable, stats.disk_bytes), model.observables());
+            prop_assert_eq!(x.parked_unstamped(), model.parked.len());
+        }
+        Ok(reached)
+    }
+
+    /// Births, deaths, revivals, stamps, slices and deferrals in any order: the table hands out
+    /// what its model hands out, in its order, and counts what waits and its bytes alike after
+    /// every step.
+    #[test]
+    fn the_queues_hand_out_as_their_model() {
+        let [runs, parked, queued, deferred] = [0u32; 4].map(core::cell::Cell::new);
+        let mut runner = TestRunner::new(ProptestConfig::with_source_file(file!()));
+        let run = runner.run(&prop::collection::vec(table_step(), 1..300), |steps| {
+            let reached = table_beside_its_model(steps)?;
+            runs.set(runs.get() + 1);
+            parked.set(parked.get() + reached.0);
+            queued.set(queued.get() + reached.1);
+            deferred.set(deferred.get() + reached.2);
+            Ok(())
+        });
+        if let Err(failed) = run {
+            panic!("{failed}");
+        }
+        for (what, count) in
+            [("parked revivals", &parked), ("queued revivals", &queued), ("deferrals", &deferred)]
+        {
+            let (count, runs) = (count.get(), runs.get());
+            assert!(count > runs, "VACUOUS: {count} {what} in {runs} runs");
+        }
     }
 }
