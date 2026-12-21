@@ -421,6 +421,15 @@ pub enum DeviceFault {
     SyncEio,
 }
 
+/// The bytes of a file a harness reads back ([`SimDisk::read_back`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// What a live reader is served.
+    Written,
+    /// What the file's barriers and its write-throughs made durable.
+    Durable,
+}
+
 /// `EIO` as the kernel returns it (`raw_os_error() == Some(5)`).
 fn eio() -> io::Error {
     io::Error::from_raw_os_error(libc::EIO)
@@ -569,6 +578,14 @@ impl Inode {
             self.write_faults_left -= 1;
         }
         fire
+    }
+
+    /// The file's bytes in `layer`; a reader with none reads the OS view.
+    fn layer(&self, layer: Option<Layer>) -> &[u8] {
+        match layer {
+            None | Some(Layer::Written) => &self.os,
+            Some(Layer::Durable) => &self.durable,
+        }
     }
 
     fn take_sync_fault(&mut self) -> bool {
@@ -877,6 +894,9 @@ struct DiskState {
     listing_repeats_served: u64,
     /// The call log an oracle reads (`calls.rs`).
     calls: CallLog,
+    /// The layer the harness reads ([`SimDisk::read_back`]); `None` while
+    /// the code under test reads.
+    reading_back: Option<Layer>,
 }
 
 impl DiskState {
@@ -1550,6 +1570,24 @@ impl SimDisk {
         acc
     }
 
+    /// Runs `read` as the harness's own look at `layer` of the disk, for a
+    /// trace that reads back what a logged call wrote: a disk the dead
+    /// switch stopped serves it, and no armed read fault is spent on it, so
+    /// the run it observes is the run it would have been. `read` changes no
+    /// file.
+    pub fn read_back<T>(&self, layer: Layer, read: impl FnOnce(&SimDisk) -> T) -> T {
+        let ops_until_cut = {
+            let mut state = self.state.borrow_mut();
+            state.reading_back = Some(layer);
+            state.ops_until_cut.take()
+        };
+        let out = read(self);
+        let mut state = self.state.borrow_mut();
+        state.reading_back = None;
+        state.ops_until_cut = ops_until_cut;
+        out
+    }
+
     /// OS-view contents of a file (test assertions).
     #[must_use]
     pub fn contents(&self, path: &Path) -> Option<Vec<u8>> {
@@ -1914,12 +1952,13 @@ impl SegmentFile for SimFile {
         state.dead_check()?;
         match &self.target {
             Target::File { ino, .. } => {
-                if state.inodes.get_mut(ino).expect("open handle pins its inode").take_read_fault()
-                {
+                let layer = state.reading_back;
+                let inode = state.inodes.get_mut(ino).expect("open handle pins its inode");
+                if layer.is_none() && inode.take_read_fault() {
                     state.faults_fired += 1;
                     return Err(eio());
                 }
-                let bytes = &state.inodes[ino].os;
+                let bytes = state.inodes[ino].layer(layer);
                 let offset = usize::try_from(offset).expect("offset fits usize");
                 if offset >= bytes.len() {
                     return Ok(0);
@@ -1936,7 +1975,9 @@ impl SegmentFile for SimFile {
         let state = self.state.borrow();
         state.dead_check()?;
         match &self.target {
-            Target::File { ino, .. } => Ok(state.inodes[ino].os.len() as u64),
+            Target::File { ino, .. } => {
+                Ok(state.inodes[ino].layer(state.reading_back).len() as u64)
+            }
             Target::Dir(..) => Ok(0),
         }
     }
