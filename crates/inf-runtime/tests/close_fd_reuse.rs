@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use inf_alloc::{BufferPool, LeaseKind};
 use inf_runtime::{
-    BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, SetupFlags, TokenClass,
-    UringDriver, Wait,
+    BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, RingEntries, SetupFlags,
+    TokenClass, UringDriver, Wait,
 };
 
 #[path = "support/uring_env.rs"]
@@ -176,7 +176,7 @@ fn a_reused_fd_number_keeps_both_closes_and_never_carries_the_predecessors_bytes
     // The no-DEFER_TASKRUN tier by the config's override; the mode is still
     // the environment's, so the degraded CI leg runs this test degraded.
     let config = uring_env::config().with_setup(SetupFlags::NoDeferTaskrun);
-    let mut driver = UringDriver::new(256, config).expect("io_uring");
+    let mut driver = UringDriver::new(RingEntries::of::<256>(), config).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     assert!(!driver.capabilities().defer_taskrun, "the no-DEFER_TASKRUN tier");
     let mut pool = BufferPool::new(64, BUF);

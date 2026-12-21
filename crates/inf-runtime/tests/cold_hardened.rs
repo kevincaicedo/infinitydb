@@ -42,7 +42,7 @@ use inf_log::{
 };
 use inf_runtime::{
     BackendDriver, ColdReads, ColdReceipt, ColdTurn, ColdWait, Completion, CompletionResult,
-    PollImmediate, RawFd, ReadClass, TierFileId, TokenClass, UringDriver, Wait,
+    PollImmediate, RawFd, ReadClass, RingEntries, TierFileId, TokenClass, UringDriver, Wait,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -58,7 +58,7 @@ use tasks::TestExecutor;
 mod uring_env;
 
 /// The file's one ring: the test environment's selections, checked engaged.
-fn make_ring(entries: u32) -> UringDriver {
+fn make_ring(entries: RingEntries) -> UringDriver {
     let driver = UringDriver::new(entries, uring_env::config()).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
@@ -331,7 +331,7 @@ fn build_demoted_corpus(
     table.space_mut().advance_flushed(tail);
     table.space_mut().advance_head(tail);
 
-    let mut driver = make_ring(64);
+    let mut driver = make_ring(RingEntries::of::<64>());
     // The registered pool (M4-S08): fixed-buffer registration; reads on
     // pool buffers upgrade to the fixed opcode transparently.
     let mut pool = AlignedPool::new(POOL_BUFFERS, POOL_BUF);

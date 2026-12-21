@@ -41,13 +41,20 @@ mod uring_env;
 
 #[cfg(all(target_os = "linux", feature = "uring"))]
 fn make_driver() -> impl BackendDriver {
-    make_ring(uring_env::config())
+    make_ring(SMALL_RING, uring_env::config())
 }
+
+/// The ring of the tests no shape decides.
+#[cfg(all(target_os = "linux", feature = "uring"))]
+const SMALL_RING: inf_runtime::RingEntries = inf_runtime::RingEntries::of::<256>();
 
 /// The file's one ring constructor: `config`'s selections, checked engaged.
 #[cfg(all(target_os = "linux", feature = "uring"))]
-fn make_ring(config: inf_runtime::UringConfig) -> inf_runtime::UringDriver {
-    let driver = inf_runtime::UringDriver::new(256, config).expect("io_uring");
+fn make_ring(
+    entries: inf_runtime::RingEntries,
+    config: inf_runtime::UringConfig,
+) -> inf_runtime::UringDriver {
+    let driver = inf_runtime::UringDriver::new(entries, config).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
 }
@@ -103,7 +110,7 @@ impl Rig {
     /// A rig over a ring built from `config` by the file's `make_ring`.
     #[cfg(all(target_os = "linux", feature = "uring"))]
     fn with_ring(pool_buffers: usize, config: inf_runtime::UringConfig) -> Rig {
-        Rig::over(Box::new(make_ring(config)), pool_buffers)
+        Rig::over(Box::new(make_ring(SMALL_RING, config)), pool_buffers)
     }
 
     fn over(driver: Box<dyn DriverObj>, pool_buffers: usize) -> Rig {
@@ -587,8 +594,7 @@ fn events_of(
 /// reads the same order there; a probed ring the kernel gave no multishot
 /// receive cannot be judged, and a skip that exits 0 is no instrument.
 #[cfg(all(target_os = "linux", feature = "uring"))]
-fn multishot_receive(rig: &Rig) -> bool {
-    let caps = rig.driver.caps();
+fn multishot_receive(caps: inf_runtime::Capabilities) -> bool {
     if caps.multishot_recv {
         return true;
     }
@@ -615,7 +621,7 @@ fn multishot_recv_posts_data_before_eof() {
     let mut rig = Rig::new(8);
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    let multishot = multishot_receive(&rig);
+    let multishot = multishot_receive(rig.driver.caps());
     let recv = recv_token(3);
     let close = CompletionToken::new(TokenClass::Close, 3, 0);
     rig.driver.push(IoOp::RecvArm { fd: conn, token: recv });
@@ -726,7 +732,7 @@ fn close_posts_no_recv_after_closed() {
     assert!(!rig.driver.caps().defer_taskrun, "the no-DEFER_TASKRUN tier");
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    multishot_receive(&rig);
+    multishot_receive(rig.driver.caps());
     let recv = recv_token(4);
     let close = CompletionToken::new(TokenClass::Close, 4, 0);
     rig.driver.push(IoOp::RecvArm { fd: conn, token: recv });
@@ -755,7 +761,7 @@ fn close_with_receive_posts_no_recv_after_closed() {
     let mut rig = Rig::new(8);
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    multishot_receive(&rig);
+    multishot_receive(rig.driver.caps());
     let recv = recv_token(5);
     let close = CompletionToken::new(TokenClass::Close, 5, 0);
     client.write_all(&[0x5A; 64]).expect("client write");
@@ -900,7 +906,7 @@ mod submit_policy {
         LoopConfig, LoopCx, SubmitPolicy, SubmitStats, TimerSet, TokenClass, Wait,
     };
 
-    use super::{make_ring, uring_env};
+    use super::{SMALL_RING, make_ring, uring_env};
 
     const CLOSES: u32 = 16;
     const OWNERS: Cap = Cap::entries::<1>("submit-policy-owners", CapFill::Serving);
@@ -920,7 +926,7 @@ mod submit_policy {
     /// The driver leg: the stats of the call that carries the closes, after
     /// a warm-up call (`submit_and_reap` resets them at each call).
     fn measured_call(policy: SubmitPolicy) -> SubmitStats {
-        let mut driver = make_ring(uring_env::config().with_submit(policy));
+        let mut driver = make_ring(SMALL_RING, uring_env::config().with_submit(policy));
         let mut pool = BufferPool::new(16, 4096);
         let mut out = Vec::new();
         driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("warm-up");
@@ -973,7 +979,7 @@ mod submit_policy {
     fn sqes_per_submit(policy: SubmitPolicy) -> u64 {
         let (census, serve_mark) = CapCensus::new(CellId(0));
         let timers = TimerSet::build(OWNERS, &census).expect("the leg's timer set");
-        let driver = make_ring(uring_env::config().with_submit(policy));
+        let driver = make_ring(SMALL_RING, uring_env::config().with_submit(policy));
         let pool = BufferPool::new(16, 4096);
         let config = LoopConfig::default();
         let executor = inf_runtime::ExecutorLayout::new(&census).build().expect("no class");
@@ -1003,5 +1009,104 @@ mod submit_policy {
     fn the_tripwire_trips_on_a_per_sqe_loop() {
         let ratio = sqes_per_submit(SubmitPolicy::PerSqe);
         assert!(ratio < 1_000, "sqes_per_submit x1000 = {ratio}: the canary did not trip");
+    }
+}
+
+/// The product's ring over a cell's first turn, and a turn that fills it (ADR-0179 A1.1): the
+/// flush reaps before each enter, and no turn parks over a completion it holds.
+#[cfg(all(target_os = "linux", feature = "uring"))]
+mod full_submission_queue {
+    use std::net::UdpSocket;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    use inf_alloc::BufferPool;
+    use inf_runtime::{
+        BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, RingEntries,
+        SubmitPolicy, SubmitStats, TokenClass, Wait,
+    };
+
+    use super::{hang, make_ring, multishot_receive, recv_token, uring_env};
+
+    /// `infinityd`'s.
+    const RING: RingEntries = RingEntries::of::<512>();
+    /// `infinityd`'s default pool, half of it staged for receives in the first turn: 2,048
+    /// `ProvideBuffers`, one completion each, and the wake descriptor's watch.
+    const BUFFERS: usize = 4_096;
+    const FIRST_TURN_SQES: u64 = 2_049;
+
+    /// The first turn of a cell under `policy`: its stats and the enters that left completions
+    /// on the kernel's list. None on a degraded leg, whose ring provides no buffer.
+    fn first_turn(policy: SubmitPolicy) -> Option<(SubmitStats, u64)> {
+        let mut driver = make_ring(RING, uring_env::config().with_submit(policy));
+        if !multishot_receive(driver.capabilities()) {
+            return None;
+        }
+        let (watch, _waker) = inf_runtime::net::wake_pair().expect("an eventfd");
+        driver.adopt_wake_fd(watch);
+        let mut pool = BufferPool::new(BUFFERS, 64);
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("the first turn");
+        assert_eq!(pool.staged(), BUFFERS / 2, "the turn stages the receive half of the pool");
+        Some((driver.submit_stats(), driver.uring_cq_overflowed()))
+    }
+
+    #[test]
+    fn a_cells_first_turn_leaves_no_completion_on_the_kernels_list() {
+        let Some((stats, overflowed)) = first_turn(SubmitPolicy::Batched) else { return };
+        assert_eq!(stats.sqes, FIRST_TURN_SQES, "{stats:?}");
+        // One enter for each full submission queue, and the turn's own.
+        assert_eq!(stats.syscalls, 4 + 1, "{stats:?}");
+        assert_eq!(overflowed, 0, "enters that left completions on the kernel's list: {stats:?}");
+    }
+
+    #[test]
+    fn a_per_sqe_first_turn_leaves_no_completion_on_the_kernels_list() {
+        let Some((stats, overflowed)) = first_turn(SubmitPolicy::PerSqe) else { return };
+        assert_eq!((stats.sqes, stats.syscalls), (FIRST_TURN_SQES, FIRST_TURN_SQES + 1));
+        assert_eq!(overflowed, 0, "enters that left completions on the kernel's list: {stats:?}");
+    }
+
+    /// A turn that closes as many sockets as fill the submission queue, then arms a receive on a
+    /// peer that never writes, and parks with no timeout: what each completion of it reports.
+    fn turn_over_a_silent_peer() -> Vec<Completion> {
+        let mut driver = make_ring(RING, uring_env::config());
+        let mut pool = BufferPool::new(16, 4_096);
+        let mut out = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("warm-up");
+        out.clear();
+        for slot in 0..RING.submissions() {
+            let fd = UdpSocket::bind("127.0.0.1:0").expect("socket").into_raw_fd();
+            driver
+                .push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::Close, slot, 0) });
+        }
+        let (silent, _peer) = UnixStream::pair().expect("a pair");
+        driver.push(IoOp::RecvArm { fd: silent.into_raw_fd(), token: recv_token(0) });
+        driver
+            .submit_and_reap(&mut pool, Wait::Park { timeout: None }, &mut out)
+            .expect("the turn");
+        assert_eq!(driver.submit_stats().syscalls, 2, "the closes filled the submission queue");
+        out
+    }
+
+    /// The closes complete in the flush's enter and nothing completes after it, so a turn that
+    /// waited for one more completion would wait for ever: the call is on a thread of its own,
+    /// and its hang is this test's red.
+    #[test]
+    fn a_turn_never_parks_over_a_completion_its_flush_reaped() {
+        let deadline = hang::Deadline::hang("the turn");
+        let (done, turned) = mpsc::channel();
+        std::thread::spawn(move || done.send(turn_over_a_silent_peer()));
+        let out = turned.recv_timeout(deadline.left()).unwrap_or_else(|end| {
+            panic!("the turn parked over completions its flush had reaped ({end})")
+        });
+        let mut closed: Vec<u32> = out
+            .iter()
+            .filter(|c| matches!(c.result, CompletionResult::Closed))
+            .map(|c| c.token.slot())
+            .collect();
+        closed.sort_unstable();
+        assert_eq!(closed, (0..RING.submissions()).collect::<Vec<_>>(), "each close once: {out:?}");
     }
 }

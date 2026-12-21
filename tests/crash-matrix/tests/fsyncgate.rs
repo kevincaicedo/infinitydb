@@ -48,7 +48,7 @@ use inf_foundation::CellId;
 use inf_foundation::fault::FaultSpec;
 use inf_foundation::time::{Clock, StdClock};
 use inf_runtime::net::{bound_port, listen_reuseport};
-use inf_runtime::{CellLoop, LoopConfig, UringDriver};
+use inf_runtime::{CellLoop, LoopConfig, RingEntries, UringDriver};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane};
 use inf_store::{KeyspaceSeed, StoreConfig};
 
@@ -99,7 +99,8 @@ fn start_node(
         }
         let pool = BufferPool::new(256, 4096);
         let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
-        let driver = UringDriver::pinned(256, selections, hold).expect("uring");
+        let driver =
+            UringDriver::pinned(RingEntries::of::<256>(), selections, hold).expect("uring");
         // The node's keyspace is cataloged, as `infinityd`'s (ADR-0189 D4).
         let seed = KeyspaceSeed::Cataloged {
             cfg: StoreConfig::default(),

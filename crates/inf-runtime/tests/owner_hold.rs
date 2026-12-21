@@ -28,8 +28,9 @@ use inf_foundation::time::{Clock, Nanos, StdClock};
 use inf_foundation::{CellId, FileOffset};
 use inf_runtime::{
     BackendDriver, CellLoop, CellPlane, Completion, CompletionToken, EndsOnPanic, ExecutorLayout,
-    FileSystem, IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, StableBytes, StableBytesMut,
-    TimerSet, TokenClass, UringDriver, Wait, WriteBarrier, file_system_of, open_directory,
+    FileSystem, IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, RingEntries, StableBytes,
+    StableBytesMut, TimerSet, TokenClass, UringDriver, Wait, WriteBarrier, file_system_of,
+    open_directory,
 };
 
 #[path = "support/uring_env.rs"]
@@ -65,13 +66,13 @@ fn is_free(dir: &Path) -> bool {
 
 /// This file's two ring constructors: each ring they build is engaged.
 fn try_pinned(hold: OwnerHold) -> std::io::Result<UringDriver> {
-    let driver = UringDriver::pinned(64, config(), hold)?;
+    let driver = UringDriver::pinned(RingEntries::of::<64>(), config(), hold)?;
     uring_env::assert_engaged(&driver.capabilities());
     Ok(driver)
 }
 
 fn unpinned() -> UringDriver {
-    let driver = UringDriver::new(64, config()).expect("a ring");
+    let driver = UringDriver::new(RingEntries::of::<64>(), config()).expect("a ring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
 }

@@ -574,7 +574,7 @@ mod tests {
         use inf_foundation::CellId;
         use inf_foundation::bounded::{Cap, CapCensus, CapFill};
         use inf_runtime::{
-            CellLoop, ExecutorLayout, LoopConfig, TimerSet, UringConfig, UringDriver,
+            CellLoop, ExecutorLayout, LoopConfig, RingEntries, TimerSet, UringConfig, UringDriver,
         };
         const OWNERS: Cap = Cap::entries::<1>("data-dir-lock-owners", CapFill::Serving);
         let (dir, other) = (fresh_dir("held-ring"), fresh_dir("other-ring"));
@@ -582,7 +582,8 @@ mod tests {
         drop(DataDirLock::acquire(&other).expect("another"));
         let Ok(TryHold::Owned(hold)) = lock.try_hold() else { panic!("a free directory") };
         let driver =
-            UringDriver::pinned(8, UringConfig::from_lookup(|_| None), hold).expect("ring");
+            UringDriver::pinned(RingEntries::of::<8>(), UringConfig::from_lookup(|_| None), hold)
+                .expect("ring");
         let (census, serve_mark) = CapCensus::new(CellId(0));
         let timers = TimerSet::build(OWNERS, &census).expect("the timer set");
         let executor = ExecutorLayout::new(&census).build().expect("no class");

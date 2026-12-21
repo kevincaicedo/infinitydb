@@ -48,6 +48,7 @@ pub mod lines;
 #[allow(unsafe_code)]
 pub mod net;
 mod reactor;
+mod ring;
 mod sched;
 pub mod signal;
 mod timer;
@@ -91,6 +92,7 @@ pub use hold::{
 pub use reactor::{
     CellLoop, CellPlane, IterStats, LoopConfig, LoopCx, LoopSeal, ParkCeiling, ParkCeilingTooLong,
 };
+pub use ring::RingEntries;
 pub use sched::{GroupClass, GroupScheduler};
 pub use timer::{
     ArmError, Cancelled, Closed, Consumed, OwnerPhase, Reserved, Successor, TIMER_RESOLUTION,

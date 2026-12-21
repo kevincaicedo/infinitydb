@@ -1013,9 +1013,10 @@ impl Node {
                 // 8 MiB RLIMIT_MEMLOCK, so a sibling test node's ring
                 // creation fails with ENOMEM. The rings alone fit.
                 let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+                let entries = inf_runtime::RingEntries::of::<256>();
                 let driver = match hold {
-                    Some(hold) => UringDriver::pinned(256, selections, hold),
-                    None => UringDriver::new(256, selections),
+                    Some(hold) => UringDriver::pinned(entries, selections, hold),
+                    None => UringDriver::new(entries, selections),
                 }
                 .expect("uring");
                 let mut config = inf_server::ConfigStore::default();

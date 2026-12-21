@@ -443,6 +443,9 @@ I	1	crates/inf-runtime/src/sched.rs	assert	zero quantum	the only production cons
 I	1	crates/inf-runtime/src/heap.rs	assert	a directory is one 64 KiB allocation	const assertion — evaluated at compile time, never at run time; a fixed array's directory of 4,096 chunk pointers is one backing allocation (ADR-0154 D1)
 I	1	crates/inf-runtime/src/heap.rs	assert	the top directory is one 64 KiB allocation	const assertion — evaluated at compile time, never at run time; a fixed array's top directory of 2,730 directory headers is one backing allocation (ADR-0154 D1)
 I	1	crates/inf-runtime/src/limits.rs	panic	the cold gate's cap is clamped to 1..=its ceiling	`cold_gate_holders` clamps the product to `1..=COLD_GATE_HOLDERS_MAX`, the ceiling `Cap::derived` checks against, just above
+I	1	crates/inf-runtime/src/ring.rs	assert	a ring's entries: a power of two	compile-time const block — never executes
+I	1	crates/inf-runtime/src/ring.rs	assert	the rings' block: 32 KiB at most	compile-time const block — never executes
+I	1	crates/inf-runtime/src/ring.rs	assert	the submission entries' block: 32 KiB at most	compile-time const block — never executes
 I	1	crates/inf-runtime/src/timer.rs	assert	an owner's occupant is 24 B	const assertion — evaluated at compile time, never at run time; the timer set's per-position bill (ADR-0154 D1): the 24 B occupant, which the store lays out in a 32 B slot with its generation
 I	1	crates/inf-runtime/src/timer.rs	assert	a heap entry is 16 B	const assertion — evaluated at compile time, never at run time; the heap entry `{deadline_ms, position}` of the per-position bill (ADR-0154 D1, D3)
 I	1	crates/inf-runtime/src/timer.rs	assert	a position's handle is 16 B	const assertion — evaluated at compile time, never at run time; `None` takes the slab identity's niche, so the handle array costs one `SlotId<u64>` a position (ADR-0194 D1)

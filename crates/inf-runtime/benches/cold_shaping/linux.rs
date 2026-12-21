@@ -35,7 +35,7 @@ use inf_log::fs::StdSegmentFs;
 use inf_log::{TIER_FRAME_BYTES, TierIoMode, TierWriter, tier_frame_offset, tier_frame_span};
 use inf_runtime::{
     BackendDriver, ColdReadConfig, ColdReads, ColdReceipt, ColdTurn, ColdWait, Completion,
-    CompletionResult, RawFd, ReadClass, TierFileId, TokenClass, UringDriver, Wait,
+    CompletionResult, RawFd, ReadClass, RingEntries, TierFileId, TokenClass, UringDriver, Wait,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -156,8 +156,11 @@ fn coalesce_leg(
     seed: u64,
 ) -> (u64, u64, u64) {
     drop_page_cache(path);
-    let mut driver = UringDriver::new(128, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-        .expect("io_uring");
+    let mut driver = UringDriver::new(
+        RingEntries::of::<128>(),
+        inf_runtime::UringConfig::from_lookup(std::env::var_os),
+    )
+    .expect("io_uring");
     let mut pool = AlignedPool::new(POOL_BUFFERS, WINDOW_FRAMES * TIER_FRAME_BYTES);
     driver.register_tier_pool(&mut pool).expect("registration");
     let cold = ColdReads::with_config(
@@ -369,9 +372,11 @@ pub fn run() {
             // Loaded leg: uniform cold flood held at the cap, RAM hits
             // interleaved between pumps (one cell, one thread — L1).
             drop_page_cache(writer.path());
-            let mut driver =
-                UringDriver::new(128, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-                    .expect("io_uring");
+            let mut driver = UringDriver::new(
+                RingEntries::of::<128>(),
+                inf_runtime::UringConfig::from_lookup(std::env::var_os),
+            )
+            .expect("io_uring");
             let mut pool = AlignedPool::new(POOL_BUFFERS, WINDOW_FRAMES * TIER_FRAME_BYTES);
             driver.register_tier_pool(&mut pool).expect("registration");
             let cold = ColdReads::with_config(

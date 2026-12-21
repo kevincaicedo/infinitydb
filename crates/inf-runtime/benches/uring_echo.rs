@@ -38,7 +38,8 @@ mod imp {
 
     use inf_alloc::BufferPool;
     use inf_runtime::{
-        BackendDriver, CompletionResult, CompletionToken, IoOp, TokenClass, UringDriver, Wait,
+        BackendDriver, CompletionResult, CompletionToken, IoOp, RingEntries, TokenClass,
+        UringDriver, Wait,
     };
 
     const FRAME: u64 = 64;
@@ -47,6 +48,8 @@ mod imp {
     /// the server's CQ always has a batch waiting (the AC's "pipelined load").
     const WINDOW: usize = 64 * 1024;
     const SERVER_CORE: usize = 4;
+    /// The product's ring.
+    const RING: RingEntries = RingEntries::of::<512>();
     /// The gate's bars: SQEs a submit, and 64 B frames a second on one core.
     const SQES_PER_SUBMIT_MIN: f64 = 16.0;
     const FRAMES_PER_SEC_MIN: f64 = 1_000_000.0;
@@ -113,7 +116,7 @@ mod imp {
 
         pin_to(SERVER_CORE);
         let mut driver =
-            UringDriver::new(1024, inf_runtime::UringConfig::from_lookup(std::env::var_os))
+            UringDriver::new(RING, inf_runtime::UringConfig::from_lookup(std::env::var_os))
                 .expect("uring");
         let mut pool = BufferPool::new(512, BUF_SIZE);
         driver.register_pool(&mut pool).expect("register");
@@ -133,6 +136,7 @@ mod imp {
         let (mut bytes, mut syscalls, mut sqes, mut cqes, mut iters) =
             (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut drops, mut errs) = (0u64, 0u64);
+        let mut overflowed_before = 0;
         let mut out = Vec::with_capacity(1024);
         let mut wait = Wait::Poll;
 
@@ -142,6 +146,7 @@ mod imp {
                 measuring = true;
                 window_start = now;
                 (bytes, syscalls, sqes, cqes, iters, drops, errs) = (0, 0, 0, 0, 0, 0, 0);
+                overflowed_before = driver.uring_cq_overflowed();
             }
             if measuring && now.duration_since(window_start) >= measure {
                 break;
@@ -223,6 +228,7 @@ mod imp {
         println!("sqes            {sqes}");
         println!("sqes_per_submit {sqes_per_submit:.1}");
         println!("cqes_per_reap   {cqes_per_reap:.1}");
+        println!("cq_overflowed   {}", driver.uring_cq_overflowed() - overflowed_before);
         println!("recv_dropped    {drops}");
         println!("errors          {errs}");
 

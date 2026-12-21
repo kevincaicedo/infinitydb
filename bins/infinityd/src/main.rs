@@ -1419,9 +1419,10 @@ fn cell_main(
         make_driver(args, hold)
             .map_err(|e| std::io::Error::new(e.kind(), format!("driver setup (ring create): {e}")))
     );
-    // io_uring charges a ring and its registered buffers to the user's one
-    // RLIMIT_MEMLOCK budget. The registration probe degrades on refusal, but
-    // a refused probe first charges up to the limit, and a sibling creating
+    // io_uring charges registered buffers to the user's one RLIMIT_MEMLOCK
+    // budget and, on the kernels this is for, a ring too: from 6.14 until 7.3
+    // or its backport (6.18.68 has it). The registration probe degrades on
+    // refusal, but a refused probe first charges up to the limit, and a sibling creating
     // its ring inside that window fails with ENOMEM and stops the node. So
     // the mandatory charge goes first: every ring exists before any cell
     // registers. A cell that fails before the barrier exits the process.
@@ -1745,15 +1746,22 @@ fn with_uring_selections(args: Args) -> Args {
     args
 }
 
+/// A cell's ring (ADR-0179 A1.1): 512 submissions, 1,024 completions.
+#[cfg(target_os = "linux")]
+const RING: inf_runtime::RingEntries = inf_runtime::RingEntries::of::<512>();
+
+/// A cell's driver over that ring. A refusal names the shape asked for, so its line says what the
+/// kernel had no room for.
 #[cfg(target_os = "linux")]
 fn make_driver(
     args: &Args,
     hold: Option<inf_runtime::OwnerHold>,
 ) -> std::io::Result<inf_runtime::UringDriver> {
-    match hold {
-        Some(hold) => inf_runtime::UringDriver::pinned(4096, args.uring, hold),
-        None => inf_runtime::UringDriver::new(4096, args.uring),
-    }
+    let made = match hold {
+        Some(hold) => inf_runtime::UringDriver::pinned(RING, args.uring, hold),
+        None => inf_runtime::UringDriver::new(RING, args.uring),
+    };
+    made.map_err(|e| std::io::Error::new(e.kind(), format!("{e} ({RING})")))
 }
 
 #[cfg(target_os = "macos")]

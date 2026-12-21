@@ -3141,6 +3141,14 @@ ordered_rows=(
   "inf_canary_ring_release_relaxed loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
   # The slot write after the release, on the same model as the header read above.
   "inf_canary_ring_slot_after_release loom inf-fabric loom_retained_retirement_before_the_thread_join Causality"
+  # The flush reaps the completion queue before each enter (ADR-0179 A1.1). Planted, it enters
+  # over what it never reaped, and a cell's first turn leaves completions on the kernel's list.
+  "inf_canary_ring_enters_unreaped crate-test inf-runtime/uring test:driver_conformance a_cells_first_turn_leaves_no_completion_on_the_kernels_list enters that left completions on the kernel's list"
+  # A turn that holds a completion its flush reaped waits for nothing. Planted, it parks over it.
+  "inf_canary_ring_parks_over_reaped crate-test inf-runtime/uring test:driver_conformance a_turn_never_parks_over_a_completion_its_flush_reaped parked over completions its flush had reaped"
+  # A ring the kernel refuses ends the boot by name and is asked for once (ADR-0235 D4). Planted,
+  # the node's second ring is refused: the red is the test's own reading of the whole line.
+  "inf_canary_ring_refused crate-test infinityd test:boot_refusal a_refused_ring_ends_the_boot_by_name RING_REFUSED_BY_NAME:"
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
