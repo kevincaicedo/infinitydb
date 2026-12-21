@@ -583,6 +583,39 @@ impl Drop for Watchdog {
     }
 }
 
+/// A quiet node stopped at the shipped `--shutdown-timeout-ms` exits 0: the
+/// binary's own half of ADR-0240 A1.5, from the signal's wake to the cells'
+/// join, where the simulator plays the assembly itself. A device stalled past
+/// the default ends a try with exit 1 and the timeout's line, so tries repeat
+/// until one exits 0: load delays that and never fails it, and a stop with
+/// 10 s of waits of its own never reaches it. Any other end is red at once.
+#[test]
+fn a_quiet_stop_at_the_shipped_default_exits_zero() {
+    let _one_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = hang::Deadline::hang("a quiet stop that exits 0 at the shipped default");
+    for tries in 1.. {
+        let dir = data_root("quiet-default");
+        let mut server = Server::spawn_at_default_stop(&dir, "2", &[]);
+        let mut c = Client::connect(server.port);
+        c.ok(&[b"INF.NS", b"CREATE", b"quiet", b"MODE", b"durable", b"FSYNC", b"everysec"]);
+        c.ok(&[b"INF.NS", b"USE", b"quiet"]);
+        c.ok(&[b"SET", b"k", b"v"]);
+        drop(c);
+        let status = server.sigterm_and_wait();
+        let text = server.text();
+        let status = status.unwrap_or_else(|| panic!("still running after SIGTERM: {text}"));
+        if status.code() == Some(0) {
+            assert!(text.contains("infinityd: clean stop"), "no clean-stop line: {text}");
+            return;
+        }
+        assert!(
+            status.code() == Some(1) && text.contains("stop drain timed out after 10000 ms"),
+            "neither a clean stop nor its deadline: {status}: {text}"
+        );
+        deadline.check(|| format!("QUIET_STOP: none of {tries} stops exited 0: {text}"));
+    }
+}
+
 /// A durable node whose `inf-control` thread is stopped alone, stopped at the
 /// shipped `--shutdown-timeout-ms`: its stop reaches the transport's rows,
 /// each cell's lane is never released by the held worker, so no cell reaches

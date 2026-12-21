@@ -2473,6 +2473,12 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # A gate run's exit and its label follow its generator probe (ADR-0240 A1). Planted, a probe
+  # that is no plateau does not fail the run, a change under 5 % reads GENERATOR-LIMITED, or
+  # no run ever reads PLATEAU, which is red at the test's hang bound.
+  "inf_canary_probe_exit_ignored crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_EXIT:"
+  "inf_canary_probe_label_wrong crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_LABEL:"
+  "inf_canary_probe_never_plateau crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions runs read PLATEAU:"
   # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
   # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
   "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"
@@ -2699,8 +2705,10 @@ ordered_rows=(
   # A queued index is in no plan: a write measures the holders and the one building index
   # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
   "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
-  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline,
-  # on injected time. Planted, 11 s of injected wait join the drain.
+  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline, on injected time
+  # and at the binary. Planted, a cell drains 11 s after its stop is asked for.
+  "inf_canary_quiet_drain_slow crate-test inf-sim/dst test:tier_turn a_quiet_drain_ends_within_the_shipped_stop_deadline STOP-DEFAULT"
+  "inf_canary_quiet_drain_slow crate-test infinityd test:graceful_stop a_quiet_stop_at_the_shipped_default_exits_zero QUIET_STOP:"
   "inf_canary_quiet_drain_slow m2-clean-stop STOP-DEFAULT"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
@@ -3241,6 +3249,9 @@ ordered_rows=(
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
+  # A drain that never ends is ended by the node itself, at its stated deadline and naming the
+  # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
+  "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"
   # The stop's mark ends every parser (ADR-0196 A1.1). Planted, it reaches active slots alone,
   # and a SET held past the stop runs.
   "inf_canary_stop_skips_peer_reader crate-test inf-server lib stop_ends_every_reader set-after-stop"
