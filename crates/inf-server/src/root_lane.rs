@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | `Idle` | step; a batch waits; its turn | `Building`, stepped in the same slice |
 //! | `Idle` | step; a name barrier waits; its turn | `NameSent`: pushed, charged 1 op |
-//! | `Building` | step | `Building`; `FrameSent` once whole, its chain pushed |
+//! | `Building` | step | `Building`; `FrameSent` once whole and judged, its chain pushed |
 //! | `FrameSent` | the write token ends | `FrameSent`: an errno is counted and kept |
 //! | `FrameSent` | `Synced`, no errno kept | `Idle`: the landing |
 //! | `FrameSent` | the chain ends in the space class | `FrameOwed { 64 }`: the hold |
@@ -29,7 +29,11 @@
 //! slice at a time by the builder's cursor: a build encodes at most
 //! `ROOT_BUILD_BYTES_SLICE` a slice, an edit's list cut between two items.
 //! A batch that is not the one the content was fixed with stops the node,
-//! with no byte of its frame written. A chain is charged its bytes and 2
+//! with no byte of its frame written. A whole frame is sealed and then
+//! judged by the fold it lands on, ahead of its push: one frame is in
+//! flight, so that fold stands until the landing, and a frame it refuses
+//! would refuse every later open. Its refusal is a release assert, with no
+//! byte of the frame written. A chain is charged its bytes and 2
 //! ops at each push, a probe again. The chain's errno is the write
 //! token's when the write failed, else the sync token's, and the write
 //! token ends first: the driver's order for a linked pair. A landing folds
@@ -45,6 +49,8 @@
 //!   opens a frame, and `FrameOwed` owns its lease and builds no other.
 //! - A batch is in one frame, and a frame of several batches holds at most
 //!   the row: the content rule, with a release assert at the seal.
+//! - No frame is pushed that the fold refuses: `send` alone pushes a
+//!   frame's first chain, behind the judge's answer, a release assert.
 //! - Every op is charged to `Checkpoint` and none is offered: `RootCharge`
 //!   has one method, called by the constructor that pushes.
 //! - A landing is known only from the sync token's `Synced`:
@@ -70,8 +76,8 @@ use inf_foundation::FileOffset;
 use inf_foundation::bounded::{CapCensus, CapError};
 use inf_foundation::time::Nanos;
 use inf_log::root::{
-    PastFrame, RootBatch, RootBufferRefused, RootBuild, RootContent, RootCursor, RootEpoch,
-    RootFrame, RootFrameBuffer, RootFrameBuilder, RootFrameWhole,
+    PastFrame, RootBatch, RootBufferRefused, RootBuild, RootContent, RootCursor, RootDecodeError,
+    RootEpoch, RootFrame, RootFrameBuffer, RootFrameBuilder, RootFrameWhole,
 };
 use inf_runtime::{
     Completion, CompletionResult, CompletionToken, DeviceBudget, IoClass, IoOp, TokenClass,
@@ -117,6 +123,13 @@ pub(crate) trait RootFix<D> {
 pub(crate) trait RootHands {
     /// Queues one driver op.
     fn push(&mut self, op: IoOp);
+    /// A frame is sealed and not pushed: the fold reads it whole as an open
+    /// would, each edit at its place behind every frame that landed
+    /// (`RootFold::judge`), and changes nothing.
+    ///
+    /// # Errors
+    /// The refusal a later open would meet at this frame.
+    fn judge(&mut self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError>;
     /// A frame landed: the fold takes the frame the encoder took, before
     /// its lease is freed.
     fn landed(&mut self, frame: &RootFrame<'_>);
@@ -790,6 +803,17 @@ impl<D> LaneCore<D> {
             batches == 1 || lease.count() <= ROOT_EDITS_IN_FLIGHT,
             "a root frame of several batches holds more edits than its row"
         );
+        // Nothing lands between this read and the frame's own landing, so
+        // the fold that judges is the one the frame lands on (ADR-0225 D2).
+        // The plant pushes the sealed frame and asks nothing.
+        let judged = if cfg!(inf_canary_root_lane_pushes_unjudged) {
+            Ok(())
+        } else {
+            slice.hands.judge(&lease.frame())
+        };
+        if let Err(refused) = judged {
+            panic!("a root frame its fold refuses was sealed at {}: {refused:?}", lease.at());
+        }
         let tokens = self.chain_tokens(slice.hands);
         self.last = Sent::Frame;
         let frame = SealedFrame::new(lease, batches, through);

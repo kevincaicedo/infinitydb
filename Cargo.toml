@@ -730,6 +730,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_root_fold_drops_by_section)',
     'cfg(inf_canary_root_frame_len)',
     'cfg(inf_canary_root_lane_coalesce_past)',
+    'cfg(inf_canary_root_lane_pushes_unjudged)',
     'cfg(inf_canary_root_list_descending)',
     'cfg(inf_canary_root_stop_class_resent)',
     'cfg(inf_canary_scan_boundary_instance_ignored)',

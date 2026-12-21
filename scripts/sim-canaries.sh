@@ -3141,6 +3141,9 @@ ordered_rows=(
   # lane's content rule has no row: 65 single edits commanded together are one frame, and
   # the seal's release assert, which reads the row itself, refuses it.
   "inf_canary_root_lane_coalesce_past crate-test inf-server lib a_frame_of_several_batches_holds_at_most_the_row a root frame of several batches holds more edits than its row"
+  # No frame is pushed that the fold refuses (ADR-0225 D2, D5). Planted, the lane pushes
+  # its sealed frame and asks no judge: an edit commanded out of its place is written.
+  "inf_canary_root_lane_pushes_unjudged crate-test inf-server lib the_lanes_table_row_by_row a whole frame its fold refuses"
   # A list's items ascend strictly, so a batch has one encoding (ADR-0225 D2). Planted, the
   # reader accepts a list in any order: the seed kept for it reads whole, and no sender's
   # edits encode to it.

@@ -11,7 +11,7 @@ use inf_foundation::{CellId, KeyHashId};
 use inf_log::Lsn;
 use inf_log::limits::ROOT_FRAME_BYTES_MAX;
 use inf_log::root::{
-    ObjectKind, ObjectList, ObjectName, ObjectRef, ROOT_FORMAT_EPOCH, RootEdit, SectionId,
+    ObjectKind, ObjectList, ObjectName, ObjectRef, ROOT_FORMAT_EPOCH, RootEdit, RootFold, SectionId,
 };
 use inf_runtime::{ClassSlice, DeviceModel};
 
@@ -84,7 +84,7 @@ impl RootFix<Plain> for PlainFix {
             Plain::Segments(_) | Plain::Own => Vec::new(),
         };
         let edits: Vec<RootEdit<'_>> = match *descriptor {
-            Plain::Segments(count) => (0..count)
+            Plain::Segments(count) => (1..=count)
                 .map(|upto| RootEdit::Segment { upto: Lsn::from_u64(u64::from(upto)) })
                 .collect(),
             Plain::Own => vec![RootEdit::Own {
@@ -119,6 +119,11 @@ struct Hands {
     ops: Vec<Op>,
     /// Each landed frame: the offset it states, its edits, its bytes.
     folded: Vec<(u64, u32, u32)>,
+    /// Each sealed frame handed to the judge: the offset it states, and the
+    /// ops pushed by then.
+    judged: Vec<(u64, usize)>,
+    /// The fold a row judges by and lands on; without one every frame passes.
+    fold: Option<RootFold>,
 }
 
 impl RootHands for Hands {
@@ -136,8 +141,16 @@ impl RootHands for Hands {
         });
     }
 
+    fn judge(&mut self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError> {
+        self.judged.push((frame.durable(), self.ops.len()));
+        self.fold.as_ref().map_or(Ok(()), |fold| fold.judge(frame))
+    }
+
     fn landed(&mut self, frame: &RootFrame<'_>) {
         self.folded.push((frame.durable(), frame.count(), frame.length_bytes()));
+        if let Some(fold) = &mut self.fold {
+            fold.apply(frame).expect("a frame the fold judged lands");
+        }
     }
 
     fn stop(&mut self, stop: &RootStop) -> ! {
@@ -254,6 +267,14 @@ impl Rig {
         }
     }
 
+    /// A step the lane asserts on: the assertion's text.
+    fn step_asserts(&mut self) -> String {
+        match catch_unwind(AssertUnwindSafe(|| self.step())) {
+            Ok(()) => format!("no assertion: {:?}", self.lane.kind()),
+            Err(payload) => payload.downcast::<String>().map_or("no text".to_owned(), |text| *text),
+        }
+    }
+
     /// A reap the lane asserts on: the assertion's text.
     fn reap_asserts(&mut self, token: CompletionToken, result: CompletionResult) -> String {
         match catch_unwind(AssertUnwindSafe(|| self.reap(token, result))) {
@@ -321,6 +342,31 @@ impl Rig {
             self.step();
         }
     }
+}
+
+/// A fold whose owner is of the epoch before `epoch`: an `own` of `epoch`
+/// is the next frame it takes.
+fn fold_before(epoch: RootEpoch) -> RootFold {
+    let mut fold = RootFold::new();
+    let mut buffer = RootFrameBuffer::reserve().expect("a buffer");
+    for life in 1..epoch.0 {
+        let own = [RootEdit::Own {
+            epoch: RootEpoch(life),
+            nonce: [9; 16],
+            format: ROOT_FORMAT_EPOCH,
+            key_hash: KeyHashId::from_u64(3),
+        }];
+        let batch = RootBatch::new(&own).expect("an own is a batch");
+        let builder = buffer.begin(0, RootEpoch(life), &RootContent::of(&batch));
+        let Ok(RootBuild::Whole { frame, .. }) = builder.append(&batch, ROOT_FRAME_BYTES_MAX)
+        else {
+            panic!("an own is its frame")
+        };
+        let lease = frame.seal();
+        fold.apply(&lease.frame()).expect("each own is one above the last");
+        buffer = lease.release();
+    }
+    fold
 }
 
 fn same<T: PartialEq + std::fmt::Debug>(what: &str, got: T, want: T) -> Result<(), String> {
@@ -461,6 +507,26 @@ const TABLE: &[Row] = &[
             same("pushed by the second", rig.hands.ops.len(), 1)?;
         }
         Ok(())
+    }),
+    ("Building, a whole frame its fold refuses: the assert, and no byte of it written", || {
+        let mut rig = Rig::new();
+        rig.hands.fold = Some(fold_before(EPOCH));
+        // The control: an `own`, then two segments above it, each judged
+        // ahead of its push and landed.
+        for plain in [Plain::Own, Plain::Segments(2)] {
+            rig.command(plain).map_err(|refused| format!("{refused:?}"))?;
+            rig.step();
+            rig.land();
+        }
+        same("judged ahead of the push", rig.hands.judged.clone(), vec![(0, 0), (65, 1)])?;
+        same("both landed", rig.hands.folded.len(), 2)?;
+        // A segment at the first one named again: no open would fold it.
+        rig.command(Plain::Segments(1)).map_err(|refused| format!("{refused:?}"))?;
+        let text = rig.step_asserts();
+        same("the assert", text.contains("a root frame its fold refuses was sealed at 119"), true)?;
+        same("it names the refusal", text.contains("SegmentNamed"), true)?;
+        same("no byte of the frame is written", rig.hands.ops.len(), 2)?;
+        same("the lane", rig.lane.kind(), Kind::Stopped)
     }),
     ("FrameSent, LogWritten: nothing", || {
         let mut rig = Rig::new();
