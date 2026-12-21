@@ -7472,6 +7472,69 @@ for output in .artifacts/gate.log artifacts/claim.json tests/fuzz/artifacts/cras
 done
 }
 
+# ---------------------------------------------------------------- the website
+# The recipe's `python3 -I website/build.py --check`: the committed site is
+# byte-equal to a fresh render of its sources and the compatibility matrix,
+# and a red names each file and the command that clears it. The copy under test
+# is rendered here first, so a stale committed site is the recipe line's red
+# alone, and the control draws its render and its check from two processes.
+group_site() {
+site_root() { # <name>: a rendered copy of the site, its sources and the matrix
+    root="$work/site-$1"
+    fx_copy "$work/site" "$root"
+}
+site_check() { # <root>: the recipe's line there, its output on one line
+    local out status=0
+    out=$(cd "$1" && python3 -I website/build.py --check 2>&1) || status=$?
+    printf '%s\n' "$out" | tr '\n' '|'
+    return "$status"
+}
+site_fix() { # <root>: runs the command the red names, then checks again
+    local cmd
+    cmd=$(site_check "$1" | sed -n 's/.*; run \(python3 [a-z./]*\) and commit the result.*/\1/p')
+    [ -n "$cmd" ] || { echo "the red names no command"; return 1; }
+    # shellcheck disable=SC2086 # the command's words
+    (cd "$1" && $cmd) && site_check "$1"
+}
+site_red() { # <label> <file>: red naming that file alone, and the command
+    expect_red_because "site: $1 is red" \
+        "^$2|error: website/site is out of date; run python3 website/build.py and commit the result|$" \
+        site_check "$root"
+}
+site_render() { # <root>
+    (cd "$1" && python3 website/build.py)
+}
+mkdir -p "$work/site/docs"
+tree_copy website "$work/site/website"
+cp docs/compat-matrix.md "$work/site/docs/compat-matrix.md"
+expect green "site: the render writes the copy" site_render "$work/site"
+expect green "site: a fresh render checks green in a second process" site_check "$work/site"
+site_root matrix
+awk '!done && /^\| `/ { sub(/`/, "`PLANTED"); done = 1 } { print }' \
+    docs/compat-matrix.md >"$root/docs/compat-matrix.md"
+site_red "a matrix row changed and the site not rendered" "stale: site/docs/compat.html"
+expect green "site: the command the red names clears it" site_fix "$root"
+site_root byte
+printf ' ' >>"$root/website/site/index.html"
+site_red "a byte appended to a page" "stale: site/index.html"
+site_root missing
+mv "$root/website/site/docs/quickstart.html" "$work/site-missing.html"
+site_red "a page missing" "stale: site/docs/quickstart.html"
+site_root extra
+printf 'x' >"$root/website/site/.DS_Store"
+site_red "a file the render does not make" "extra: site/.DS_Store"
+expect green "site: the command the red names takes an extra file away" site_fix "$root"
+# Read as text, a CRLF page equals the LF page the render made, and the deploy
+# ships bytes no render makes.
+site_root crlf
+awk '{ printf "%s\r\n", $0 }' "$work/site/website/site/docs/compat.html" \
+    >"$root/website/site/docs/compat.html"
+site_red "a page made all CRLF" "stale: site/docs/compat.html"
+expect green "site: the command the red names clears a CRLF page" site_fix "$root"
+expect green "site: the cleared page is the render's, byte for byte" \
+    cmp "$work/site/website/site/docs/compat.html" "$root/website/site/docs/compat.html"
+}
+
 # ------------------------------------------------------------- lint-scopes
 # ADR-0144 D1/D2: the crate-root wildcard deny, the structural suppression
 # audit (one planted case per spelling that compiles clean under the deny)

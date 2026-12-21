@@ -16,6 +16,10 @@ check:
     # .config/nextest.toml requires; a missing or older one is red here, in
     # about a second, not after the gates.
     cargo nextest show-config version
+    # The committed website is byte-equal to a fresh render of its sources and
+    # docs/compat-matrix.md. It takes a tenth of a second, so it runs before the
+    # stage, whose gates compile; a red names the command that clears it.
+    python3 -I website/build.py --check
     # One stage (scripts/check-stage.sh) runs the gates it names at once, under one
     # job pool of CARGO_BUILD_JOBS, and prints each one's output whole under its
     # own header; INF_CHECK_STAGE=serial runs them one at a time. The comments
