@@ -5,6 +5,17 @@ use super::commit::CommitOracle;
 use super::*;
 use crate::driver::{Clause, Violations};
 
+/// The node's identity in one boot, every cell's the same (ADR-0124 D5). A
+/// `.SCAN` token holds its first word alone and is void in every boot but its
+/// own (ADR-0231 D5), so that word is the hash of the seed and the boot's
+/// instant: a life takes steps, so two of its boots never share the pair.
+pub(super) fn run_id_of_boot(seed: u64, booted: Nanos) -> [u64; 3] {
+    let [a, b] = [seed, booted.0].map(u64::to_le_bytes);
+    let first = inf_foundation::hash64(&[a, b].concat(), 0);
+    let mut rest = SplitMix64::new(first);
+    [first, rest.next_u64(), rest.next_u64()]
+}
+
 // ---- the run ---------------------------------------------------------------
 
 /// Moves into the report the checkpoint staging creates and the renames
