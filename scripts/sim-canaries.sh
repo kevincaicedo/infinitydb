@@ -2280,6 +2280,9 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # A whole frame above a root's failed frame whose `durable` is past it states it durable:
+  # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
+  "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
   # A bracket's per-index loops walk the set's ordinals alone, so one indexed write costs the
   # indexes it names. Planted, the walk visits every slot up to the set's highest ordinal.
   "inf_canary_ordinals_every_slot crate-test inf-store lib the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order visits exactly the ordinals of its set"
@@ -3150,9 +3153,6 @@ ordered_rows=(
   # An edit that cannot stand at its place refuses its frame (ADR-0225 D2). Planted, the
   # fold has no place test: such an edit lands, or changes nothing.
   "inf_canary_root_fold_lands_out_of_place crate-test inf-log test:root_fold an_edit_out_of_its_place_refuses_its_frame AN EDIT OUT OF ITS PLACE STOOD"
-  # A whole frame above a root's failed frame whose `durable` is past it states it durable:
-  # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
-  "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
   # A root begins with its `own` (ADR-0225 D2). Planted, the fold takes a frame of epoch 0
   # while it has no owner.
   "inf_canary_root_fold_ownerless crate-test inf-log test:root_fold each_refusal_of_the_fold_is_reached_and_changes_nothing A FRAME AHEAD OF ANY OWN WAS TAKEN"
