@@ -507,6 +507,11 @@ pub struct Waits {
 }
 
 impl Waits {
+    /// The waits a lock was given. Planted, each lock takes the box-wide one's.
+    fn own(self) -> Waits {
+        if cfg!(inf_canary_lock_waits_ignored) { Waits::BOX_WIDE } else { self }
+    }
+
     /// The box-wide lock's: [`SHARED_WAIT_S`], [`EXCLUSIVE_WAIT_S`], [`SETTLE_S`].
     pub const BOX_WIDE: Waits = Waits {
         shared: Duration::from_secs(SHARED_WAIT_S),
@@ -697,10 +702,16 @@ impl<S: Scope> NodeLock<S> {
             Mode::Exclusive,
             &self.dir.join(TURNSTILE),
             began,
-            self.waits.exclusive,
+            self.waits.own().exclusive,
         )?;
         let nodes = open_lock(&self.dir, NODES)?;
-        poll_lock(&nodes, Mode::Exclusive, &self.dir.join(NODES), began, self.waits.exclusive)?;
+        poll_lock(
+            &nodes,
+            Mode::Exclusive,
+            &self.dir.join(NODES),
+            began,
+            self.waits.own().exclusive,
+        )?;
         settle(self.waits.settle);
         Ok(ExclusiveLease { nodes, turnstile, flag, scope: PhantomData })
     }
@@ -909,7 +920,7 @@ impl<S: Scope> NodeCommand<S> {
             return Err(NodeError::LeasedHere);
         }
         let dir = self.lock.dir.clone();
-        let wait = self.lock.waits.shared;
+        let wait = self.lock.waits.own().shared;
         ensure_dir(&dir)?;
         let began = now();
         let turnstile = if nested {

@@ -1451,6 +1451,10 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             if !table.flush_pending(&t.flush) {
                 continue;
             }
+            // A planted canary: the cell's flush wedges after its first round.
+            if cfg!(inf_canary_tier_flush_wedges) && stats.rounds_planned >= 1 {
+                continue;
+            }
             // A planted canary: every idle namespace with work plans in
             // this same turn — the one-plan rule the permit carries
             // (the eight-namespace leg's per-iteration count must read
