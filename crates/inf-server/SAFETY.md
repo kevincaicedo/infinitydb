@@ -111,3 +111,12 @@ Verified by: the segment-lifecycle direct-mode tests (tempdir, real
 `O_DIRECT`), the `m2-durable` DST scenarios with `Direct` segments on
 the sim disk (zero-fill slices, barrier, power cuts in between), and the
 crash-matrix `fua_in_flight` rows.
+
+## `src/log_bytes.rs` — `landing::land_read` (`#[cfg(test)]`)
+
+- **What:** a test rig that stands in for the driver copies the disk's bytes
+  into a `TierRead`'s buffer.
+- **Why it is sound:** the buffer is leased to the op from its issue until
+  the rig records its completion (`ColdReads::record_completion`), so nothing
+  else reads or writes it meanwhile; the copy is asserted to fit the window.
+- **Reach:** no shipping build compiles it.

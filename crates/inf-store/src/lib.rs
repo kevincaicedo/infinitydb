@@ -175,10 +175,10 @@ pub use tiered::shadow::{
     ShadowVerdict,
 };
 #[cfg(feature = "collision-oracle")]
-pub use tiered::shadow::{forced_collision_pair, forced_collision_triple};
+pub use tiered::shadow::{filter_collision_pairs, forced_collision_pair, forced_collision_triple};
 pub use tiered::{
-    LengthBound, LengthRefusal, RELOC_ORIGIN_CAP, RecordParts, SealedFiles, TieredLookup,
-    TieredTable,
+    ColdCandidate, KeySearch, LengthBound, LengthRefusal, Probed, RELOC_ORIGIN_CAP, RecordParts,
+    SealedFiles, Standing, TieredLookup, TieredTable,
 };
 pub use tiered_recover::{
     IdChunks, MapEnded, MapStep, MapWork, NsTierMap, RecoveredTier, TierRecoverStats,

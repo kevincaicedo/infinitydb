@@ -1382,6 +1382,11 @@ ordered_rows=(
   # The building index's stop at step 1 is its own: noted, and parked where a key changed
   # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
   "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"
+  # A cold candidate shares the key's 22-bit filter and seldom its hash, so whether it still
+  # stands is asked by its slot. Planted, it is asked by the key's hash: a neighbour of the filter
+  # reads as gone for ever, and the key behind it answers `BUSY`.
+  "inf_canary_candidate_by_key_hash m4-tiered NEIGHBOUR"
+  "inf_canary_candidate_by_key_hash crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
@@ -1523,11 +1528,11 @@ ordered_rows=(
   "inf_canary_conn_slot_frees_at_closed m0-capacity drain-refusal-unengaged --close-leg tasks"
   # The `conn` class's slots are the cell's share (ADR-0177 D2), resident whole from its build
   # and billed by the idle row. Planted, it is built over (1 + k) C slots, k from its stride:
-  # the idle node's resident memory a cell rises by k x C x s_conn, 2,500 x 3,104 B at 4 cells
+  # the idle node's resident memory a cell rises by k x C x s_conn, 2,500 x 2,960 B at 4 cells
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7760000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7400000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -1870,6 +1875,9 @@ ordered_rows=(
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
   "inf_canary_gated_pump_extra m0-smoke gated-tasks-full-at-assembly"
+  # GETDEL answers the value its delete ends. Planted, it answers the one its resolve copied,
+  # which a write in place has replaced during the read of a shadow twin.
+  "inf_canary_getdel_value_kept crate-test inf-server lib getdel_answers_the_value_its_delete_ends an acknowledged value was deleted unread"
   # A lost index bracket closes its indexes at its guard's exit, before any other begin (ADR-0139
   # A1.1). Planted, the exit does not look, and the loss waits for the store's next begin.
   "inf_canary_guard_exit_misses crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed"
@@ -2794,6 +2802,11 @@ ordered_rows=(
   # the dropped namespace's tier files are still on the disk.
   "inf_canary_receipt_jobs_out_ignored crate-test inf-server lib a_drained_namespaces_receipt_waits_for_its_jobs_out RECEIPT_WITH_JOBS_OUT:"
   "inf_canary_receipt_jobs_out_ignored m4-ns-lifetimes HELD-WORKER"
+  # A write and a delete ask, after a wait, whether the record they chose still stands. Planted,
+  # the recheck takes the first cold slot of the key's fingerprint for it: a key behind a
+  # neighbour of its hash is never deleted, only answered `BUSY`.
+  "inf_canary_recheck_first_candidate m4-tiered NEIGHBOUR"
+  "inf_canary_recheck_first_candidate crate-test inf-server lib a_cold_key_behind_its_neighbour_is_deleted a cold key took its neighbour for itself"
   # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
   # so no room waits on it and no refusal fires: the model sees the record's key absent.
   "inf_canary_recover_skip_unapplied crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE at"
@@ -3174,6 +3187,11 @@ ordered_rows=(
   # ADR-0156 D4: a worker pass runs at most 8 jobs. Planted, it ignores them,
   # and the full pass's step unlinks 16 tier files.
   "inf_canary_retire_worker_unpaced m4-ns-lifetimes RETIRE-STEP"
+  # A cold record is passed over only once its bytes named another key. Planted, one that no
+  # longer stands first is passed over unread: a neighbour that goes cold during the read hides
+  # the key.
+  "inf_canary_retry_excludes_unread m4-tiered NEIGHBOUR"
+  "inf_canary_retry_excludes_unread crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
   # ADR-0157 D3: a backing owner dropped before its retirement leaks
   # silently instead of failing stop.
   "inf_canary_ring_drop_live_silent crate-test inf-fabric lib a_backing_dropped_before_its_retirement_fails_stop FAIL_STOP_MISSING:"

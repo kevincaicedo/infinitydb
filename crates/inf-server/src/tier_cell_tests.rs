@@ -144,6 +144,13 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         self.live().position(|t| t.ns == ns)
     }
 
+    /// Takes `lender`'s directory and transport part, or gives them back: a
+    /// plane's cell with no catalog writer installs its owners under a
+    /// standalone cell's grants.
+    pub(crate) fn swap_grants(&mut self, lender: &mut TierCell<F>) {
+        std::mem::swap(&mut self.grants, &mut lender.grants);
+    }
+
     /// [`try_create_ns`](Self::try_create_ns) where a position is free.
     pub(crate) fn create_ns(&mut self, ns: NsId, spec: &TierSpec) -> usize {
         self.try_create_ns(ns, spec).expect("a Vacant grant position")
@@ -522,6 +529,21 @@ fn complete_ops_failing(cell: &mut TierCell<SimDisk>, ops: Vec<IoOp>, fail: Opti
 
 fn complete_ops(cell: &mut TierCell<SimDisk>, ops: Vec<IoOp>) -> u64 {
     complete_ops_failing(cell, ops, None)
+}
+
+impl TierCell<SimDisk> {
+    /// Flushes everything sealed, completing each pass's ops on the disk.
+    pub(crate) fn flush_sealed(&mut self, ks: &mut Keyspace) {
+        for _ in 0..64 {
+            let ops = pass(self, ks, 0, &mut NoBudget);
+            let idle = ops.is_empty() && self.live().all(|t| t.round.is_none());
+            complete_ops(self, ops);
+            if idle {
+                return;
+            }
+        }
+        panic!("the flush did not settle in 64 passes");
+    }
 }
 
 /// The round op index an op's token carries.

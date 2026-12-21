@@ -84,6 +84,7 @@ use crate::net::Plant;
 use crate::resp::reply_len;
 
 mod late;
+mod neighbours;
 mod support;
 
 use support::{
@@ -568,6 +569,9 @@ pub struct TieredNodeReport {
     /// record — the pairs whose second read re-resolved onto the promoted
     /// extent reference.
     pub promoted_extent_pairs: u64,
+    /// Phase 7f's commands on a cold key beside a cold neighbour of its hash,
+    /// each judged and none vacuous.
+    pub neighbour_rows: u64,
     /// Phase 7e: the rounds its burst was delivered in, 1 for the burst's
     /// own reads and one more for each round of re-reads.
     pub burst_rounds: u32,

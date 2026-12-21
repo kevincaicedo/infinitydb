@@ -110,6 +110,39 @@ pub fn forced_collision_pair(tag: u64) -> ([u8; 48], [u8; 48]) {
     (first, second)
 }
 
+/// `count` pairs of keys the index cannot tell apart and their hashes can:
+/// each shares its 22-bit filter and the low 10 bits, one home group in a
+/// table of up to 1,024, and no more. The pair a client meets by chance,
+/// where [`forced_collision_pair`]'s needs the oracle's hash mode: ordinary
+/// keys, hashed whole, found by a birthday search over `hasher` (some 10⁵
+/// keys for one pair). They carry the forced pairs' hashtag, so one cell
+/// owns both kinds.
+#[cfg(feature = "collision-oracle")]
+#[must_use]
+pub fn filter_collision_pairs(
+    hasher: &inf_foundation::KeyHasher,
+    tag: u64,
+    count: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let key = |i: u64| {
+        let mut out = COLLISION_KEY_PREFIX.to_vec();
+        out.extend_from_slice(format!("filter:{tag:x}:{i}").as_bytes());
+        out
+    };
+    let mut seen = std::collections::BTreeMap::new();
+    let mut pairs = Vec::with_capacity(count);
+    let mut i = 0u64;
+    while pairs.len() < count {
+        let hash = hasher.hash(&key(i));
+        if let Some(first) = seen.insert((hash >> 42, hash & 0x3FF), i) {
+            debug_assert_ne!(hasher.hash(&key(first)), hash, "a filter's pair, not a hash's");
+            pairs.push((key(first), key(i)));
+        }
+        i += 1;
+    }
+    pairs
+}
+
 /// One open shadow: the key's hash, the unverified-or-verified cold
 /// slot, and the RAM-resident winner.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

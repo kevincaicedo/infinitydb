@@ -471,12 +471,13 @@ mod tests {
             + REMAINDER_BYTES_NODE) as f64;
         let cell = tasks + gate + holds + streams_bytes;
         let bill = (fixed + (u64::from(CELLS) * cell) as f64) / MIB;
-        let threshold = (bill * 100.0).round() / 100.0;
+        // To 0.001 MiB, a quarter of the page VmRSS moves by.
+        let threshold = (bill * 1_000.0).round() / 1_000.0;
         println!(
             "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B, \
              hold table {holds} B, producer slots {producer} B ({} B a slot), step routes \
              {steps} B ({routes} x {leaf} + {branch} B) a cell, bill {bill:.3} MiB, \
-             threshold {threshold:.2}",
+             threshold {threshold:.3}",
             super::super::stream_producer::PRODUCER_SLOT_BYTES,
         );
         let gates = include_str!("../../../../docs/milestones/m1-gates.toml");
