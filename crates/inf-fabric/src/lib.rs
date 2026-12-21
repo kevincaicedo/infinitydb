@@ -5,8 +5,9 @@
 //! Layering: this crate sits directly on `inf-foundation` (the dependency
 //! DAG forbids anything else). Reply *routing to futures* lives above — the
 //! cell drains `Op::Reply` frames here and completes its
-//! `inf_runtime::FabricGate`; this crate's job is moving frames with bounded
-//! memory and returning credits.
+//! `inf_runtime::FabricGate`; this crate's job is moving frames under credit
+//! flow control (a bounded count of frames in flight, not of bytes) and
+//! returning credits.
 //!
 //! `unsafe` is confined to the [`ring`] module (milestone §3.3) and
 //! inventoried in `SAFETY.md`; the rest of the crate is `#![deny(unsafe_code)]`.
