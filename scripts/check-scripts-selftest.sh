@@ -3153,9 +3153,9 @@ pub struct MatchStr"
 expect_red_because "raw-tier: a view that hashes" "\`MatchStr\` derives Hash" raw_run "$root"
 
 root=$(raw_fixture rawallow)
-raw_replace "$root" crates/inf-doc/src/path/eval.rs "fn advance<'a, J: Judge>(" \
+raw_replace "$root" crates/inf-doc/src/path/eval.rs "fn advance<'a>(" \
     '#[allow(clippy::disallowed_methods, reason = "raw: one more")]
-fn advance<'"'"'a, J: Judge>('
+fn advance<'"'"'a>('
 expect_red_because "raw-tier: an allow at a place the table does not name" \
     "a \`raw:\` allow at path/eval.rs::advance" raw_run "$root"
 root=$(raw_fixture rawmod)
@@ -4998,8 +4998,33 @@ expect red "canaries: the node stub cargo refuses a node build with a feature" e
 dir=$(binary_fixture binary-featured idle-resident bench-diagnostics "$bin_flags")
 expect green "canaries: a binary row's features reach its planted node, its instrument named bare" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect red "canaries: the featured row's stub refuses a planted build without its features" env RUSTFLAGS="--cfg inf_canary_fixture" "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-inf_canary_fixture"
+# A scan-storm row prints its two arms' lines, each leg line with its box, whole and before
+# its verdict, and an arm's VACUOUS reason beside them; a run that shows one arm, an arm
+# without its box, or an arm's line twice catches nothing.
+storm_arm() { printf 'echo "scan-storm: %s leg live: cell 0 n 4500000 p99.9 %s us, legs 7464; %s"\n' "$1" "$2" "$3"; }
+storm_box='box load 1.00 1.00 1.00 -> 1.10 1.00 1.00, foreign 0.40 cores (softirq 0.05 apart), busy 3.40, node 2.50, generator 0.50'
+storm_red='echo "T-OVER: leg live cell 0: p99.9 13311 us"; exit 1'
 dir=$(binary_fixture binary-scan-storm scan-storm "" "--leg live")
+{
+    storm_arm base 383 "$storm_box"
+    storm_arm candidate 13311 "$storm_box"
+    printf '%s\n' 'echo "scan-storm: candidate leg live VACUOUS: the box read over 9.90 s, under 10 s"' "$storm_red"
+} >"$dir/on-run"
 expect green "canaries: a scan-storm row naming its leg is a catch" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+cp "$work/log" "$dir/run.log"
+expect green "canaries: a scan-storm row prints each arm's leg line whole, its box at its end, then the verdict" test "$(sed -n 's/^   scan-storm: \([a-z]* leg live\): .*; box load .*, generator 0.50$/\1/p; s/^   scan-storm: \([a-z]* leg live VACUOUS\): .*/\1/p; s/^   \(caught\): .*/\1/p' "$dir/run.log")" = "$(printf '%s\n' 'base leg live' 'candidate leg live' 'candidate leg live VACUOUS' 'caught')"
+for arms in one-arm no-box twice; do
+    dir=$(binary_fixture "binary-scan-storm-$arms" scan-storm "" "--leg live")
+    {
+        storm_arm base 383 "$storm_box"
+        case "$arms" in
+            no-box) storm_arm candidate 13311 "skipped 0" ;;
+            twice) storm_arm base 383 "$storm_box"; storm_arm candidate 13311 "$storm_box" ;;
+        esac
+        printf '%s\n' "$storm_red"
+    } >"$dir/on-run"
+    expect_red_because "canaries: a scan-storm row's token line is no catch, its arms' lines: $arms" "red for another reason (not one leg line with its box for each arm): T-OVER: leg live" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+done
 dir=$(binary_fixture binary-scan-storm-no-leg scan-storm "" "--drains 63")
 expect red "canaries: a scan-storm row without --leg is a scope error" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(binary_fixture binary-scan-storm-featured scan-storm bench-diagnostics "--leg live")

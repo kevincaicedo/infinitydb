@@ -271,14 +271,68 @@ impl PredicateProgram {
 // Encode (the only writer — canonical by construction)
 // ---------------------------------------------------------------------
 
-/// Interning pools, keyed by canonical encoded bytes: every encoding
-/// here is bijective (minimal varints, canonical f64 bits, validated
-/// path programs), so byte equality is semantic equality — the same
-/// argument the validator's duplicate rule stands on.
+/// Entries up to which a pool's lookup is a scan. At this size and under it a
+/// search costs a build more than the scan does (`encode` alone, one pinned
+/// core), and a predicate past it is rare.
+const POOL_SCAN_MAX: usize = 48;
+
+/// One interning pool of at most `CAP` entries, in first-occurrence order:
+/// an entry's index is the id the program carries. Entries are canonical
+/// encoded bytes, and every encoding here is bijective (minimal varints,
+/// canonical f64 bits, validated path programs), so byte equality is
+/// semantic equality — the same argument the validator's duplicate rule
+/// stands on.
+#[derive(Default)]
+struct Pool<const CAP: usize> {
+    entries: Vec<Vec<u8>>,
+    /// Empty until a lookup past `POOL_SCAN_MAX` entries; from then every
+    /// entry's id, by the entries' byte order, for a binary search. A scan
+    /// costs a predicate of n distinct entries n²/2 compares, and a command
+    /// builds a predicate for each filter of each of its paths.
+    ids_by_bytes: Vec<u16>,
+}
+
+impl<const CAP: usize> Pool<CAP> {
+    /// The id of `bytes`, entered if new; `None` when a new entry finds the
+    /// pool full.
+    fn intern(&mut self, bytes: impl AsRef<[u8]> + Into<Vec<u8>>) -> Option<u64> {
+        if self.entries.len() <= POOL_SCAN_MAX {
+            return match self.entries.iter().position(|entry| entry == bytes.as_ref()) {
+                Some(id) => Some(id as u64),
+                None => self.enter(bytes.into()).map(u64::from),
+            };
+        }
+        let entries = &self.entries;
+        if self.ids_by_bytes.is_empty() {
+            self.ids_by_bytes = (0..).take(entries.len()).collect();
+            self.ids_by_bytes.sort_unstable_by_key(|&id| &entries[usize::from(id)]);
+        }
+        let found = self
+            .ids_by_bytes
+            .binary_search_by(|&id| entries[usize::from(id)].as_slice().cmp(bytes.as_ref()));
+        match found {
+            Ok(rank) => Some(u64::from(self.ids_by_bytes[rank])),
+            Err(rank) => {
+                let id = self.enter(bytes.into())?;
+                self.ids_by_bytes.insert(rank, id);
+                Some(u64::from(id))
+            }
+        }
+    }
+
+    /// The id of a new entry, or `None` at the cap.
+    fn enter(&mut self, bytes: Vec<u8>) -> Option<u16> {
+        let count = self.entries.len();
+        let id = u16::try_from(count).ok().filter(|_| count < CAP)?;
+        self.entries.push(bytes);
+        Some(id)
+    }
+}
+
 #[derive(Default)]
 struct Pools {
-    paths: Vec<Vec<u8>>,
-    constants: Vec<Vec<u8>>,
+    paths: Pool<PATHS_MAX>,
+    constants: Pool<CONSTANTS_MAX>,
 }
 
 impl Pools {
@@ -286,28 +340,11 @@ impl Pools {
         if path.is_legacy() {
             return Err(PredicateBuildError::LegacyPath);
         }
-        let bytes = path.as_bytes();
-        if let Some(i) = self.paths.iter().position(|p| p == bytes) {
-            return Ok(i as u64);
-        }
-        if self.paths.len() == PATHS_MAX {
-            return Err(PredicateBuildError::TooManyPaths);
-        }
-        let id = self.paths.len() as u64;
-        self.paths.push(bytes.to_vec());
-        Ok(id)
+        self.paths.intern(path.as_bytes()).ok_or(PredicateBuildError::TooManyPaths)
     }
 
     fn constant_id(&mut self, encoded: Vec<u8>) -> Result<u64, PredicateBuildError> {
-        if let Some(i) = self.constants.iter().position(|c| *c == encoded) {
-            return Ok(i as u64);
-        }
-        if self.constants.len() == CONSTANTS_MAX {
-            return Err(PredicateBuildError::TooManyConstants);
-        }
-        let id = self.constants.len() as u64;
-        self.constants.push(encoded);
-        Ok(id)
+        self.constants.intern(encoded).ok_or(PredicateBuildError::TooManyConstants)
     }
 }
 
@@ -457,13 +494,13 @@ fn assemble(pools: &Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBui
     let mut out = Vec::with_capacity(expr.len().saturating_add(64));
     out.push(PROGRAM_VERSION);
     out.push(0); // flags: must-be-zero in v1
-    varint::encode_u64(pools.paths.len() as u64, &mut out);
-    for path in &pools.paths {
+    varint::encode_u64(pools.paths.entries.len() as u64, &mut out);
+    for path in &pools.paths.entries {
         varint::encode_u64(path.len() as u64, &mut out);
         out.extend_from_slice(path);
     }
-    varint::encode_u64(pools.constants.len() as u64, &mut out);
-    for constant in &pools.constants {
+    varint::encode_u64(pools.constants.entries.len() as u64, &mut out);
+    for constant in &pools.constants.entries {
         out.extend_from_slice(constant);
     }
     out.extend_from_slice(expr);
@@ -1186,6 +1223,7 @@ mod tests {
     use inf_doc::path;
     use proptest::prelude::*;
 
+    use super::super::and_of;
     use super::*;
 
     /// Compile a non-legacy path for fixtures; panics only on a broken
@@ -1692,6 +1730,274 @@ mod tests {
             members: (0..IN_MEMBERS_MAX).map(|i| Constant::Utf8(format!("{i:0>700}"))).collect(),
         };
         assert_eq!(encode(&big), Err(PredicateBuildError::ProgramTooLong));
+    }
+
+    // -- The pools against a linear reference --------------------------
+
+    /// The encoding by its definition: a recursive prefix walk whose ids are
+    /// found by scanning the entries so far. It shares the wire format and
+    /// the caps with `encode`, not its walk or its pools.
+    #[derive(Default)]
+    struct Reference {
+        paths: Vec<Vec<u8>>,
+        constants: Vec<Vec<u8>>,
+        expr: Vec<u8>,
+        ops: usize,
+    }
+
+    impl Reference {
+        fn encode(root: &Predicate) -> Result<Vec<u8>, PredicateBuildError> {
+            let mut reference = Reference::default();
+            reference.node(root, 1)?;
+            let paths: Vec<&[u8]> = reference.paths.iter().map(Vec::as_slice).collect();
+            let bytes = raw(&paths, &reference.constants, &reference.expr);
+            if bytes.len() >= PROGRAM_BYTES_CEILING {
+                return Err(PredicateBuildError::ProgramTooLong);
+            }
+            Ok(bytes)
+        }
+
+        fn node(&mut self, node: &Predicate, depth: usize) -> Result<(), PredicateBuildError> {
+            if depth > NESTING_DEPTH_MAX {
+                return Err(PredicateBuildError::TooDeep);
+            }
+            self.ops += 1;
+            if self.ops > OPS_MAX {
+                return Err(PredicateBuildError::TooManyOps);
+            }
+            match node {
+                Predicate::And(children) => self.connective(OP_AND, children, depth),
+                Predicate::Or(children) => self.connective(OP_OR, children, depth),
+                Predicate::Not(inner) => {
+                    self.expr.push(OP_NOT);
+                    self.node(inner, depth + 1)
+                }
+                Predicate::Cmp { op, path, constant } => {
+                    self.leaf(op.opcode(), path, None, std::slice::from_ref(constant))
+                }
+                Predicate::Between { path, lo, hi } => {
+                    if lo.family() != hi.family() {
+                        return Err(PredicateBuildError::MixedBetweenFamilies);
+                    }
+                    self.leaf(OP_BETWEEN, path, None, &[lo.clone(), hi.clone()])
+                }
+                Predicate::BeginsWith { path, prefix } => {
+                    self.leaf(OP_BEGINS_WITH, path, None, &[Constant::Utf8(prefix.clone())])
+                }
+                Predicate::In { path, members } => {
+                    if members.is_empty() || members.len() > IN_MEMBERS_MAX {
+                        return Err(PredicateBuildError::BadInCount);
+                    }
+                    if members.windows(2).any(|pair| pair[0].family() != pair[1].family()) {
+                        return Err(PredicateBuildError::MixedInFamilies);
+                    }
+                    self.leaf(OP_IN, path, Some(members.len() as u8), members)
+                }
+                Predicate::Exists { path } => self.leaf(OP_EXISTS, path, None, &[]),
+            }
+        }
+
+        fn connective(
+            &mut self,
+            opcode: u8,
+            children: &[Predicate],
+            depth: usize,
+        ) -> Result<(), PredicateBuildError> {
+            if children.len() < 2 || children.len() > BOOL_ARITY_MAX {
+                return Err(PredicateBuildError::BadArity);
+            }
+            self.expr.extend([opcode, children.len() as u8]);
+            children.iter().try_for_each(|child| self.node(child, depth + 1))
+        }
+
+        fn leaf(
+            &mut self,
+            opcode: u8,
+            path: &PathProgram,
+            count: Option<u8>,
+            constants: &[Constant],
+        ) -> Result<(), PredicateBuildError> {
+            if path.is_legacy() {
+                return Err(PredicateBuildError::LegacyPath);
+            }
+            self.expr.push(opcode);
+            let id = scanned_id(&mut self.paths, path.as_bytes().to_vec(), PATHS_MAX)
+                .ok_or(PredicateBuildError::TooManyPaths)?;
+            varint::encode_u64(id, &mut self.expr);
+            self.expr.extend(count);
+            for constant in constants {
+                let id = scanned_id(&mut self.constants, constant_bytes(constant)?, CONSTANTS_MAX)
+                    .ok_or(PredicateBuildError::TooManyConstants)?;
+                varint::encode_u64(id, &mut self.expr);
+            }
+            Ok(())
+        }
+    }
+
+    fn scanned_id(entries: &mut Vec<Vec<u8>>, bytes: Vec<u8>, cap: usize) -> Option<u64> {
+        if let Some(id) = entries.iter().position(|entry| *entry == bytes) {
+            return Some(id as u64);
+        }
+        if entries.len() == cap {
+            return None;
+        }
+        entries.push(bytes);
+        Some(entries.len() as u64 - 1)
+    }
+
+    fn encoded_bytes(predicate: &Predicate) -> Result<Vec<u8>, PredicateBuildError> {
+        encode(predicate).map(|program| program.as_bytes().to_vec())
+    }
+
+    /// Each pool about its scan's bound and about its cap, its entries new in
+    /// ascending, descending and scrambled order, then every entry again: a
+    /// pool finds what it holds, and refuses only a new entry past its cap.
+    #[test]
+    fn a_pool_finds_its_entries_and_refuses_only_a_new_one_past_its_cap() {
+        let counts = |cap: usize| {
+            [POOL_SCAN_MAX, POOL_SCAN_MAX + 1, POOL_SCAN_MAX + 2, cap - 1, cap, cap + 1]
+        };
+        // Each step is prime to 521, itself past both caps: i ↦ i·step mod
+        // 521 never repeats.
+        for step in [1, 520, 191] {
+            for count in counts(PATHS_MAX) {
+                let leaves: Vec<Predicate> =
+                    (1..=count).map(|i| exists(&format!("$.k{:03}", i * step % 521))).collect();
+                let twice = and_of([leaves.clone(), leaves].concat());
+                let bytes = encoded_bytes(&twice);
+                assert_eq!(bytes, Reference::encode(&twice), "{count} paths, step {step}");
+                let refused = bytes == Err(PredicateBuildError::TooManyPaths);
+                assert_eq!(refused, count > PATHS_MAX, "{count} paths, step {step}: {bytes:?}");
+            }
+            for count in counts(CONSTANTS_MAX) {
+                let constants: Vec<Constant> =
+                    (1..=count).map(|i| Constant::I64((i * step % 521) as i64)).collect();
+                let lists: Vec<Predicate> = constants
+                    .chunks(IN_MEMBERS_MAX)
+                    .map(|members| Predicate::In { path: p("$.a"), members: members.to_vec() })
+                    .collect();
+                let twice = and_of([lists.clone(), lists].concat());
+                let bytes = encoded_bytes(&twice);
+                assert_eq!(bytes, Reference::encode(&twice), "{count} constants, step {step}");
+                let refused = bytes == Err(PredicateBuildError::TooManyConstants);
+                assert_eq!(refused, count > CONSTANTS_MAX, "{count} constants, step {step}");
+            }
+        }
+    }
+
+    /// Constants drawn from `0..domain`: a small domain repeats them, a large
+    /// one runs past the pool's cap.
+    fn arb_pooled_numeric(domain: i64) -> impl Strategy<Value = Constant> {
+        prop_oneof![
+            6 => (0..domain).prop_map(move |n| Constant::I64(n - domain / 2)),
+            2 => (0..domain).prop_map(|n| Constant::F64(n as f64 / 2.0)),
+            1 => Just(Constant::F64(-0.0)),
+        ]
+    }
+
+    /// Strings of `0..domain` zero-padded to `width`, so they differ in their
+    /// last bytes; a wide one runs a program past its byte ceiling.
+    fn arb_pooled_string(domain: i64, width: usize) -> impl Strategy<Value = String> {
+        (0..domain).prop_map(move |n| format!("{n:0>width$}"))
+    }
+
+    fn arb_pooled_leaf(
+        paths: usize,
+        domain: i64,
+        width: usize,
+    ) -> impl Strategy<Value = Predicate> {
+        let numeric = move || arb_pooled_numeric(domain);
+        let string = move || arb_pooled_string(domain, width);
+        let path = move || (0..paths).prop_map(|i| p(&format!("$.k{i}")));
+        let list = 1..=IN_MEMBERS_MAX;
+        prop_oneof![
+            8 => (arb_cmp_op(), path(), numeric())
+                .prop_map(|(op, path, constant)| Predicate::Cmp { op, path, constant }),
+            4 => (arb_cmp_op(), path(), string()).prop_map(|(op, path, text)| Predicate::Cmp {
+                op,
+                path,
+                constant: Constant::Utf8(text),
+            }),
+            1 => (path(), any::<bool>()).prop_map(|(path, value)| Predicate::Cmp {
+                op: CmpOp::Eq,
+                path,
+                constant: Constant::Bool(value),
+            }),
+            2 => (path(), numeric(), numeric())
+                .prop_map(|(path, lo, hi)| Predicate::Between { path, lo, hi }),
+            2 => (path(), string())
+                .prop_map(|(path, prefix)| Predicate::BeginsWith { path, prefix }),
+            4 => path().prop_map(|path| Predicate::Exists { path }),
+            1 => (path(), proptest::collection::vec(numeric(), list))
+                .prop_map(|(path, members)| Predicate::In { path, members }),
+        ]
+    }
+
+    /// One leaf `encode` refuses on its own, for a place among the others:
+    /// the error returned must be the first in the walk's order.
+    fn arb_refused_leaf() -> impl Strategy<Value = Predicate> {
+        let members = |members| Predicate::In { path: p("$.k0"), members };
+        prop_oneof![
+            Just(Predicate::Exists { path: path::compile(b".a").expect("a legacy path") }),
+            Just(Predicate::Cmp {
+                op: CmpOp::Eq,
+                path: p("$.new"),
+                constant: Constant::F64(f64::INFINITY),
+            }),
+            Just(Predicate::Between {
+                path: p("$.k0"),
+                lo: Constant::I64(0),
+                hi: Constant::Bool(true),
+            }),
+            Just(members(vec![])),
+            Just(members(vec![Constant::I64(0); IN_MEMBERS_MAX + 1])),
+            Just(members(vec![Constant::I64(0), Constant::Bool(true)])),
+        ]
+    }
+
+    /// Trees of 1 to 300 leaves (`OPS_MAX` is 256), `fan` wide (past the
+    /// arity cap at 65) and under `nots` more levels (past the depth cap).
+    fn arb_pooled_predicate() -> impl Strategy<Value = Predicate> {
+        let domains = (
+            1..=PATHS_MAX + 16,
+            prop_oneof![Just(8i64), Just(200), Just(4000)],
+            prop_oneof![4 => Just(0usize), 4 => Just(4), 1 => Just(4000)],
+        );
+        let leaves = domains.prop_flat_map(|(paths, domain, width)| {
+            proptest::collection::vec(arb_pooled_leaf(paths, domain, width), 1..=300)
+        });
+        let refused =
+            proptest::option::weighted(0.2, (any::<proptest::sample::Index>(), arb_refused_leaf()));
+        let nots = prop_oneof![4 => Just(0), 1 => 0..=NESTING_DEPTH_MAX];
+        (leaves, refused, 2..=BOOL_ARITY_MAX + 1, nots).prop_map(|(leaves, refused, fan, nots)| {
+            let mut level = leaves;
+            if let Some((index, leaf)) = refused {
+                level.insert(index.index(level.len() + 1), leaf);
+            }
+            let mut and = true;
+            while level.len() > 1 {
+                level = level
+                    .chunks(fan)
+                    .map(|children| match children {
+                        [only] => only.clone(),
+                        many if and => Predicate::And(many.to_vec()),
+                        many => Predicate::Or(many.to_vec()),
+                    })
+                    .collect();
+                and = !and;
+            }
+            let root = level.pop().expect("at least one leaf");
+            (0..nots).fold(root, |inner, _| Predicate::Not(Box::new(inner)))
+        })
+    }
+
+    proptest! {
+        /// The pools' lookup is not observable: `encode` returns the linear
+        /// reference's bytes, or its error, for any predicate.
+        #[test]
+        fn encode_answers_as_the_linear_reference(predicate in arb_pooled_predicate()) {
+            prop_assert_eq!(encoded_bytes(&predicate), Reference::encode(&predicate));
+        }
     }
 
     // -- Generative round-trip + mutation totality ---------------------
