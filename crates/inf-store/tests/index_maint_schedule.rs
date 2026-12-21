@@ -157,7 +157,7 @@ const STR_LEN_MAX: u8 = 64;
 const KEY_SUM_CHARGES: u16 = 1_020;
 const LIVE_MAX: usize = 3;
 const MOVES_MAX: usize = 200;
-/// The CI count: every index state judged over 18,000 schedules, about 190 s
+/// The CI count: every index state judged over 18,000 schedules, about 100 s
 /// in a debug build.
 const CASES: u32 = 18_000;
 /// One group a tick: a tick slices once, so at most one walk begins in it.
@@ -2444,7 +2444,7 @@ fn unmoved(before: &Phases, after: &Phases) -> bool {
     })
 }
 
-// nextest-long: 200 s
+// nextest-long: 100 s
 #[test]
 fn a_schedule_keeps_every_index_state_judged() {
     let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };

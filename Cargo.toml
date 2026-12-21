@@ -904,10 +904,22 @@ todo = "deny"
 # `cargo build` stay one build that shares every unit above inf-doc, and a
 # path into target/debug names it (ADR-0204 D3). Debug assertions and overflow
 # checks keep their `dev` values: inf-doc's `build_profile` tests fail in any
-# build of the crate without them. A package given an opt-level here carries
-# the same two tests; review holds that, no gate reads this table.
+# build of the crate without them. A package of ours given an opt-level here
+# carries the same two tests; review holds that, no gate reads this table.
 [profile.dev.package.inf-doc]
 opt-level = 1
+
+# The property tests' generator, in no product build: unoptimized it took two
+# thirds of inf-store's index schedule, 200 s, and 101 with these, a check's
+# longest test three times over. An opt-level moves no assertion of theirs.
+[profile.dev.package.proptest]
+opt-level = 3
+[profile.dev.package.rand]
+opt-level = 3
+[profile.dev.package.rand_chacha]
+opt-level = 3
+[profile.dev.package.rand_core]
+opt-level = 3
 
 # Test and dev builds carry line tables, not full debug info: a backtrace and a
 # panic keep file and line, a debugger loses the locals
