@@ -52,9 +52,10 @@ use inf_store::{
     ParkedBy, RebuildRequest, SlotRouter, StopCause,
 };
 
-use crate::backfill::{BackfillScenario, base, cell_tree, cell_truth};
+use crate::backfill::{BackfillScenario, base};
 use crate::driver::{Clause, Violations};
 use crate::durable::{MiniClient, Node, TraceObserver, boot, build_disk};
+use crate::index_truth::{difference, tree_rows, truth_rows};
 
 const DIR: &str = "node";
 /// Steps a wait may take: a hang bound, never a verdict.
@@ -68,7 +69,7 @@ const BUSY: &[u8] = b"-TRYAGAIN index capacity in use\r\n";
 /// The path every index of both scenarios declares: a string in every
 /// document (the corpus's `price` is a number, which a `string` index never
 /// holds), so each tree holds an entry a document.
-const PATH: &[u8] = b"$.tag";
+const PATH: &str = "$.tag";
 
 #[derive(Debug)]
 pub struct DdlScenario {
@@ -369,7 +370,6 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &'static str) {
 /// every copy again). A copy whose documents derive nothing compares empty
 /// sets: the row's `VACUOUS`, never its green.
 fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
-    let program = compile(PATH).expect("a path");
     let now = run.clock.now();
     for (name, expect) in &run.model.live {
         let label = String::from_utf8_lossy(name);
@@ -382,7 +382,8 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
                 continue;
             }
             let ks = node.plane(usize::from(cell)).keyspace();
-            let truth = cell_truth(&ks, expect.ns, &program, IndexKeyType::Utf8, now);
+            let truth = truth_rows(&ks, expect.ns, PATH, IndexKeyType::Utf8, now);
+            let tree = tree_rows(&ks, expect.ns, expect.id, IndexKeyType::Utf8);
             run.report.trees_compared += 1;
             if truth.is_empty() {
                 run.report.violations.push(
@@ -391,10 +392,13 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &'static str) {
                         "tree-truth VACUOUS: {row}: cell {cell}'s {label} has no entry to compare"
                     ),
                 );
-            } else if cell_tree(&ks, expect.ns, expect.id) != truth {
+            } else if tree != truth {
                 run.report.violations.push(
                     Clause::here(),
-                    format!("tree-truth: {row}: cell {cell}'s {label} is not its documents'"),
+                    format!(
+                        "tree-truth: {row}: cell {cell}'s {label} is not its documents': {}",
+                        difference(&truth, &tree)
+                    ),
                 );
             }
         }
@@ -508,8 +512,8 @@ fn compare_cell(model: &Model, node: &Node, cell: u16, found: &mut Vec<String>) 
     }
 }
 
-fn create_argv<'a>(name: &'a [u8], ns: &'a [u8], path: &'a [u8]) -> [&'a [u8]; 9] {
-    [b"INF.IDX", b"CREATE", name, b"ON", ns, b"PATH", path, b"TYPE", b"string"]
+fn create_argv<'a>(name: &'a [u8], ns: &'a [u8], path: &'a str) -> [&'a [u8]; 9] {
+    [b"INF.IDX", b"CREATE", name, b"ON", ns, b"PATH", path.as_bytes(), b"TYPE", b"string"]
 }
 
 /// Creates a namespace and its corpus through cell 0's client.
@@ -1445,7 +1449,7 @@ fn delay_bounds(
 /// holds no copy; cell 0's copy, installed after, is parked by cell 1's mark
 /// at its next read, never walked. The test host applies on each cell alone.
 fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
-    let program = compile(PATH).expect("a path").as_bytes().to_vec();
+    let program = compile(PATH.as_bytes()).expect("a path").as_bytes().to_vec();
     let generation = run.model.next_generation + 1_000;
     let spec = IndexSpec {
         id: HOST_INDEX,

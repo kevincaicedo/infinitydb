@@ -42,10 +42,11 @@ use inf_store::{
     IndexId, IndexKeyType, IndexSpec, IndexState, NsId, SidecarBootDecision, SidecarRebuildReason,
 };
 
-use crate::backfill::{cell_tree, cell_truth, walk_tree};
+use crate::backfill::walk_tree;
 use crate::durable::{
     DurableScenario, DurableWorkload, MiniClient, Node, TraceObserver, WakeLeg, boot, build_disk,
 };
+use crate::index_truth::{difference, tree_rows, truth_rows};
 use crate::net::Plant;
 
 /// The declarations under test — one per key scheme, so both sidecar
@@ -238,20 +239,17 @@ fn check_serving_contract(
                 report.refused_bindings += 1;
                 continue;
             }
-            let program = compile(path.as_bytes()).expect("valid index path");
             let ks = node.plane(cell).keyspace();
-            let truth = cell_truth(&ks, ns, &program, key_type, now);
-            let tree = cell_tree(&ks, ns, idx);
+            let truth = truth_rows(&ks, ns, path, key_type, now);
+            let tree = tree_rows(&ks, ns, idx, key_type);
             report.ready_checks += 1;
             report.tree_walks += walk_tree(&ks, cell, ns, idx, context, &mut report.violations);
             if tree != truth {
                 report.violations.push_named(
                     context,
                     format!(
-                        "cell {cell} index {id} tree ≠ digest-walk truth \
-                     ({} tree entries vs {} derived)",
-                        tree.len(),
-                        truth.len()
+                        "cell {cell} index {id} tree ≠ digest-walk truth ({})",
+                        difference(&truth, &tree)
                     ),
                 );
             }
@@ -715,8 +713,8 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
-        for &(id, ..) in INDEXES {
-            let entries = cell_tree(&ks, ns, IndexId(id)).len() as u64;
+        for &(id, _, key_type) in INDEXES {
+            let entries = tree_rows(&ks, ns, IndexId(id), key_type).len() as u64;
             trace.extend_from_slice(&entries.to_le_bytes());
         }
     }

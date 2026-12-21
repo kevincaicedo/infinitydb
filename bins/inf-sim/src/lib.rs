@@ -68,6 +68,7 @@ pub mod durable;
 pub mod extent_window;
 pub mod harness;
 pub mod index_ddl;
+mod index_truth;
 // The catalog writer's swap cuts: they arm fault points, so they need the
 // registry `dst` compiles in.
 #[cfg(all(test, feature = "dst"))]
