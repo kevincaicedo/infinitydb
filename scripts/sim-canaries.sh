@@ -1784,6 +1784,9 @@ ordered_rows=(
   # derivation (ADR-0238 D2), read at a peer's leg arm. Planted, it renders the decoded access
   # re-encoded with its residual dropped.
   "inf_canary_explain_from_ast crate-test inf-server lib explain_is_what_a_leg_runs range: EXPLAIN is not the program a leg ran"
+  # A replayed reference finds its extent's parked death by id (ADR-0220 D20: registering takes
+  # the id off the queues). Planted, it walks every parked death, k²/2 looks for k overwrites.
+  "inf_canary_extent_park_walk crate-test inf-store lib a_revival_finds_its_parked_death_without_a_walk a revival walked the parked deaths"
   # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
   # or item is at another position than the record it named. Planted, such a page passes.
   "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"

@@ -324,9 +324,9 @@ impl TieredTable {
 
     /// The sweep seed's first stage, a batch (ADR-0174 A1.3: the seed runs
     /// under the step budget): stamps at most `max` parked replay deaths
-    /// durable, in park order, from the table's own stamp cursor; answers
-    /// how many. [`extent_sweep_seed`](Self::extent_sweep_seed) is the three
-    /// stages whole.
+    /// durable, in park order, from the oldest left; answers how many.
+    /// [`extent_sweep_seed`](Self::extent_sweep_seed) is the three stages
+    /// whole.
     pub fn extent_stamp_parked(&mut self, max: usize) -> usize {
         self.extents.stamp_parked(max)
     }
