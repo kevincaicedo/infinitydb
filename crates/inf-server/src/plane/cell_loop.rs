@@ -2077,7 +2077,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // continues between deliveries (M1-S11): a stalled client
             // over the soft limit dies on schedule even when nothing
             // more is written to it.
-            let subscribed = !conn.cx.sub_channels.is_empty() || !conn.cx.sub_patterns.is_empty();
+            let subscribed = !conn.cx.subscriptions.is_empty();
             let caps = if subscribed { knobs.cob_pubsub } else { knobs.cob_normal };
             let id = conn.cx.id;
             // The output cap reads the two states that hold the descriptor

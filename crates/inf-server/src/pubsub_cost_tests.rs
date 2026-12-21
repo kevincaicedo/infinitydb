@@ -1,0 +1,518 @@
+//! What a connection's subscriptions cost (ADR-0248 D8, D12): the work of a name does not grow with
+//! the names held, MAINTAIN reads none, and one connection makes a node hold a bounded number of
+//! bytes. Work is counted, never timed (ADR-0240): the sets and the routing index meter what is
+//! read of them. The frames' oracle is a model of one Redis client, written here.
+
+use super::push_order_tests::{Client, bulk, exchange, settle};
+use super::wire_rig::Rig;
+use super::*;
+use crate::pubsub::{SetReads, charge_for_test, lower_bound_for_test};
+use inf_alloc::CountingAllocator;
+use std::collections::BTreeSet;
+
+/// Requested bytes this thread's allocations hold.
+fn live_bytes() -> i64 {
+    let allocator = CountingAllocator::new();
+    allocator.thread_bytes() as i64 - allocator.thread_freed_bytes() as i64
+}
+
+/// What an allocation takes past its request: a chunk header, then 16-byte granules.
+fn chunk_slack(length: usize) -> i64 {
+    ((length + 8).next_multiple_of(16).max(32) - length) as i64
+}
+
+/// The bytes a node of `cells` holds for one connection's `names`: its own set's, its cell's
+/// lists', and the routing index's, with what each kept gauge says of them.
+struct Held {
+    own: i64,
+    lists: i64,
+    index: i64,
+    own_gauge: usize,
+    lists_gauge: usize,
+    index_gauge: usize,
+}
+
+fn hold(kind: SubKind, names: &[Vec<u8>], cells: u16) -> Held {
+    let slack = names.iter().map(|name| chunk_slack(name.len())).sum::<i64>();
+    let mut subscriptions = Subscriptions::default();
+    let mut near: PubSubCell<u64> = PubSubCell::new(cells);
+    // A channel is at one owner; a pattern is on every cell, each copy as this one.
+    let mut owner: PubSubCell<u64> = PubSubCell::new(cells);
+    let start = live_bytes();
+    for command in names.chunks(1_000) {
+        let argv: Vec<&[u8]> = command.iter().map(Vec::as_slice).collect();
+        let admitted = subscriptions.admits(kind, &argv, cells).expect("within the bound");
+        subscriptions.gain(admitted, Standing::Confirmed, |_, _, _| {});
+    }
+    let own = live_bytes();
+    for command in names.chunks(1_000) {
+        let reservation = near.reserve(kind, command.to_vec(), 7);
+        near.commit(reservation, &conn::Confirming::over_no_window(Side::Counted));
+    }
+    let lists = live_bytes();
+    for name in names {
+        owner.apply_delta(kind, name, 0, 1);
+    }
+    let index = live_bytes();
+    Held {
+        own: own - start + slack,
+        lists: lists - own + slack + names.len() as i64 * chunk_slack(4 * size_of::<u64>()),
+        index: index - lists + slack + names.len() as i64 * chunk_slack(4 * usize::from(cells)),
+        own_gauge: subscriptions.own_bytes(),
+        lists_gauge: near.state_bytes(),
+        index_gauge: owner.state_bytes(),
+    }
+}
+
+/// `count` names of `length` bytes, ascending; shuffled by a multiplier coprime to a power of ten.
+fn names(count: usize, length: usize, shuffled: bool) -> Vec<Vec<u8>> {
+    let place = |at: usize| if shuffled { at * 7_919 % count } else { at };
+    (0..count).map(|at| format!("{:0length$}", place(at)).into_bytes()).collect()
+}
+
+/// The charge covers what the allocator reads of a connection's names and passes it by a quarter at
+/// most, in either order, and each kept gauge is within a tenth of what it stands for.
+#[test]
+fn the_charge_covers_what_a_node_holds() {
+    const CELLS: u16 = 4;
+    for (kind, count, length) in [
+        (SubKind::Channel, 100_000, 16),
+        (SubKind::Channel, 100_000, 40),
+        (SubKind::Pattern, 10_000, 16),
+    ] {
+        for shuffled in [false, true] {
+            let held = hold(kind, &names(count, length, shuffled), CELLS);
+            let copies = match kind {
+                SubKind::Channel => 1,
+                SubKind::Pattern => i64::from(CELLS),
+            };
+            let read = held.own + held.lists + copies * held.index;
+            let charge = count as i64 * charge_for_test(kind, length as u64, CELLS) as i64;
+            let leg =
+                format!("{kind:?} of {length}, shuffled: {shuffled}, read {read} of {charge}");
+            assert!(charge >= read, "subs-charge-under: {leg}");
+            assert!(4 * charge <= 5 * read, "subs-charge-over: {leg}");
+            // The estimates are read at names of 16 bytes, whose chunks round the same each time.
+            let gauges = [
+                ("own", held.own, held.own_gauge),
+                ("lists", held.lists, held.lists_gauge),
+                ("index", held.index, held.index_gauge),
+            ];
+            for (gauge, read, kept) in gauges.into_iter().filter(|_| length == 16) {
+                let off = (kept as i64 - read).abs();
+                assert!(10 * off <= read, "subs-gauge-off: {gauge}: {kept} for {read}: {leg}");
+            }
+        }
+    }
+}
+
+/// Connections of one channel: each pays its own set's first node and a slot of the list, less than
+/// it is charged.
+#[test]
+fn connections_of_one_channel_are_charged_past_what_they_hold() {
+    const CONNS: u64 = 10_000;
+    let argv: [&[u8]; 1] = [b"one:channel:0001"];
+    let start = live_bytes();
+    let mut near: PubSubCell<u64> = PubSubCell::new(4);
+    let mut held = Vec::with_capacity(CONNS as usize);
+    let vector = live_bytes();
+    for conn in 0..CONNS {
+        let mut subscriptions = Subscriptions::default();
+        let admitted = subscriptions.admits(SubKind::Channel, &argv, 4).expect("within the bound");
+        subscriptions.gain(admitted, Standing::Confirmed, |_, _, _| {});
+        held.push(subscriptions);
+        let reservation = near.reserve(SubKind::Channel, vec![argv[0].to_vec()], conn);
+        near.commit(reservation, &conn::Confirming::over_no_window(Side::Counted));
+    }
+    let read = (live_bytes() - vector) / CONNS as i64 + chunk_slack(16);
+    let charge = charge_for_test(SubKind::Channel, 16, 4) as i64;
+    assert!(vector >= start && read > 0, "engagement");
+    assert!((200..=charge).contains(&read), "subs-one-channel: {read} a connection of {charge}");
+}
+
+// ---- the work of a name ----------------------------------------------------------------------
+
+const NEAR: usize = 0;
+/// The names of a command, under the parser's 1,023.
+const COMMAND_NAMES: usize = 1_000;
+
+/// What `client` reads next, `length` bytes of it.
+fn read_whole(rig: &mut Rig, client: &mut Client, length: usize) -> String {
+    let mut read = String::new();
+    for _ in 0..4_096 {
+        if read.len() >= length {
+            break;
+        }
+        rig.rounds(1);
+        read += &client.taken(rig);
+    }
+    read
+}
+
+/// Runs `verb` over `names` in commands of 1,000, checking each confirmation; `held` is the count
+/// before the first.
+fn run(rig: &mut Rig, client: &mut Client, verb: &str, names: &[Vec<u8>], held: usize) {
+    let gains = verb == "SUBSCRIBE";
+    let mut count = held;
+    for command in names.chunks(COMMAND_NAMES) {
+        let mut argv: Vec<&[u8]> = vec![verb.as_bytes()];
+        argv.extend(command.iter().map(Vec::as_slice));
+        let mut want = String::new();
+        for name in command {
+            count = if gains { count + 1 } else { count - 1 };
+            want += &client.confirmed(&verb.to_ascii_lowercase(), name, count);
+        }
+        client.send(rig, &[&argv]);
+        assert!(read_whole(rig, client, want.len()) == want, "{verb}: its confirmations");
+    }
+}
+
+/// A bare `UNSUBSCRIBE` of `names`, in the order of their bytes.
+fn run_bare(rig: &mut Rig, client: &mut Client, names: &[Vec<u8>]) {
+    let mut sorted: Vec<&Vec<u8>> = names.iter().collect();
+    sorted.sort();
+    let left = (0..sorted.len()).rev();
+    let want: String = sorted
+        .iter()
+        .zip(left)
+        .map(|(name, left)| client.confirmed("unsubscribe", name, left))
+        .collect();
+    client.send(rig, &[&[b"UNSUBSCRIBE"]]);
+    assert!(read_whole(rig, client, want.len()) == want, "a bare form ends in name order");
+}
+
+/// Subscribed, ended by name, subscribed and ended by one bare form, from the wire: each count at
+/// 2n is exactly twice the one at n, so no name costs the names already held.
+#[test]
+fn a_names_work_does_not_grow_with_the_names_held() {
+    let reads = |count: usize| {
+        let mut rig = Rig::new(2);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let names = names(count, 8, false);
+        let _ = SetReads::take();
+        run(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
+        run(&mut rig, &mut client, "UNSUBSCRIBE", &names, count);
+        run(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
+        run_bare(&mut rig, &mut client, &names);
+        SetReads::take()
+    };
+    let (one, two) = (reads(8_192), reads(16_384));
+    assert!(one.lookups >= 3 * 8_192, "engagement: {one:?}");
+    assert!(one.entries >= 8_192, "engagement: the bare form read its names: {one:?}");
+    let doubled = SetReads { lookups: 2 * one.lookups, entries: 2 * one.entries };
+    assert_eq!(two, doubled, "subs-work-superlinear: {one:?} at n");
+}
+
+/// The routing index's entries a walk read, over every cell.
+fn index_reads(rig: &Rig) -> usize {
+    rig.cells.iter().map(|cell| cell.plane.shared.pubsub.borrow().index_reads_for_test()).sum()
+}
+
+/// MAINTAIN reads kept numbers, and a command that runs under the connection's context borrows its
+/// set: neither reads a name, at n and at 2n held.
+#[test]
+fn an_iteration_and_a_mirror_read_no_name() {
+    for count in [8_192, 16_384] {
+        let mut rig = Rig::new(2);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let names = names(count, 8, false);
+        run(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
+        settle(&mut rig);
+        let _ = SetReads::take();
+        let index = index_reads(&rig);
+        rig.rounds(64);
+        assert_eq!(SetReads::take().entries, 0, "subs-sweep-reads: {count} names held");
+        assert_eq!(index_reads(&rig), index, "subs-gauge-reads: {count} names held");
+        let node = &rig.cells[NEAR].plane.shared.node;
+        assert!(node.conn_state_bytes.get() > 8 * count as u64, "engagement: the sweep ran");
+        let owned = rig.cells.iter().map(|cell| cell.plane.shared.node.pubsub_channels.get());
+        assert_eq!(owned.sum::<u64>(), count as u64, "engagement: the gauges ran");
+        let select: &[&[u8]] = &[b"SELECT", b"0"];
+        client.send(&rig, &[select; 64]);
+        assert_eq!(read_whole(&mut rig, &mut client, 64 * 5), "+OK\r\n".repeat(64));
+        assert_eq!(SetReads::take().entries, 0, "subs-mirror-reads: {count} names held");
+        // The set was put back whole.
+        run(&mut rig, &mut client, "UNSUBSCRIBE", &names[..1], count);
+    }
+}
+
+// ---- the frames ------------------------------------------------------------------------------
+
+type Matches = fn(usize) -> bool;
+
+/// The patterns of the script, each with what it matches of the channels `n0` to `n19`.
+const PATTERNS: [(&[u8], Matches); 5] = [
+    (b"*", |_| true),
+    (b"n1*", |n| n == 1 || (10..20).contains(&n)),
+    (b"n?", |n| n < 10),
+    (b"n[34]", |n| n == 3 || n == 4),
+    (b"x*", |_| false),
+];
+
+/// One client of a Redis server, whose bare forms end in name order: the names it holds, and what
+/// each of the six commands answers it in RESP3.
+#[derive(Default)]
+struct Model {
+    channels: BTreeSet<Vec<u8>>,
+    patterns: BTreeSet<Vec<u8>>,
+}
+
+impl Model {
+    fn held(&mut self, verb: &[u8]) -> &mut BTreeSet<Vec<u8>> {
+        if verb.ends_with(b"PSUBSCRIBE") || verb.ends_with(b"PUNSUBSCRIBE") {
+            &mut self.patterns
+        } else {
+            &mut self.channels
+        }
+    }
+
+    fn confirmed(&self, verb: &[u8], name: Option<&[u8]>) -> String {
+        let name = name.map_or("_\r\n".to_string(), bulk);
+        let count = self.channels.len() + self.patterns.len();
+        format!(">3\r\n{}{name}:{count}\r\n", bulk(&verb.to_ascii_lowercase()))
+    }
+
+    fn subscribe(&mut self, verb: &[u8], names: &[&[u8]]) -> String {
+        let confirm = |name: &&[u8]| {
+            self.held(verb).insert(name.to_vec());
+            self.confirmed(verb, Some(name))
+        };
+        names.iter().map(confirm).collect()
+    }
+
+    fn unsubscribe(&mut self, verb: &[u8], names: &[&[u8]]) -> String {
+        let bare = names.is_empty();
+        let all: Vec<Vec<u8>> = self.held(verb).iter().cloned().collect();
+        if bare && all.is_empty() {
+            return self.confirmed(verb, None);
+        }
+        let named = names.iter().map(|name| name.to_vec()).collect();
+        let end = |name: Vec<u8>| {
+            self.held(verb).remove(&name);
+            self.confirmed(verb, Some(&name))
+        };
+        (if bare { all } else { named }).into_iter().map(end).collect()
+    }
+
+    fn publish(&self, channel: usize, payload: &[u8]) -> String {
+        let name = format!("n{channel}").into_bytes();
+        let mut frames = Vec::new();
+        if self.channels.contains(&name) {
+            frames.push(format!(">3\r\n{}{}{}", bulk(b"message"), bulk(&name), bulk(payload)));
+        }
+        let matches = |pattern: &Vec<u8>| {
+            PATTERNS.iter().any(|(held, matches)| held == pattern && matches(channel))
+        };
+        for pattern in self.patterns.iter().filter(|pattern| matches(pattern)) {
+            let head = format!(">4\r\n{}{}", bulk(b"pmessage"), bulk(pattern));
+            frames.push(format!("{head}{}{}", bulk(&name), bulk(payload)));
+        }
+        format!(":{}\r\n{}", frames.len(), frames.concat())
+    }
+
+    /// One of the three questions and its answer, `CHANNELS` of one name: a list has no order a
+    /// client can rely on.
+    fn pubsub(&self, name: &[u8], question: usize) -> (Vec<Vec<u8>>, String) {
+        let held = u32::from(self.channels.contains(name));
+        let (word, asked, answer): (&[u8], _, _) = match question {
+            0 => {
+                let listed = if held == 1 { bulk(name) } else { String::new() };
+                (b"CHANNELS", Some(name), format!("*{held}\r\n{listed}"))
+            }
+            1 => (b"NUMSUB", Some(name), format!("*2\r\n{}:{held}\r\n", bulk(name))),
+            _ => (b"NUMPAT", None, format!(":{}\r\n", self.patterns.len())),
+        };
+        let argv = [Some(&b"PUBSUB"[..]), Some(word), asked].into_iter().flatten();
+        (argv.map(<[u8]>::to_vec).collect(), answer)
+    }
+}
+
+/// A script of the six commands, 10,000 steps in pipelines of 40, each reply byte for byte the
+/// model's, over channels both cells own.
+#[test]
+fn a_script_answers_as_the_model() {
+    let mut state = 0x5eed_u64;
+    let mut below = move |limit: usize| {
+        state =
+            state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % limit
+    };
+    let mut rig = Rig::new(2);
+    let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+    let mut model = Model::default();
+    let mut most = 0;
+    for pipeline in 0..250 {
+        let (mut sent, mut want) = (Vec::new(), String::new());
+        for _ in 0..40 {
+            let step = below(6);
+            let mut argv: Vec<Vec<u8>> = Vec::new();
+            let mut names = |patterns: bool, count: usize| -> Vec<Vec<u8>> {
+                let mut name = |_| match patterns {
+                    true => PATTERNS[below(PATTERNS.len())].0.to_vec(),
+                    false => format!("n{}", below(20)).into_bytes(),
+                };
+                (0..count).map(&mut name).collect()
+            };
+            let (verb, names): (&[u8], _) = match step {
+                0 => (b"SUBSCRIBE", names(false, 3)),
+                1 => (b"PSUBSCRIBE", names(true, 2)),
+                2 => (b"UNSUBSCRIBE", names(false, 2)),
+                3 => (b"PUNSUBSCRIBE", names(true, 1)),
+                _ => (b"PUBLISH", names(false, 1)),
+            };
+            let bare = verb.ends_with(b"UNSUBSCRIBE") && below(8) == 0;
+            let names: Vec<&[u8]> = names.iter().filter(|_| !bare).map(Vec::as_slice).collect();
+            argv.push(verb.to_vec());
+            argv.extend(names.iter().map(|name| name.to_vec()));
+            if verb == b"PUBLISH" {
+                if below(2) == 0 {
+                    let channel = std::str::from_utf8(&names[0][1..]).expect("a digit");
+                    want += &model.publish(channel.parse().expect("a channel"), b"m");
+                    argv.push(b"m".to_vec());
+                } else {
+                    let (asked, reply) = model.pubsub(names[0], below(3));
+                    argv = asked;
+                    want += &reply;
+                }
+            } else if verb.ends_with(b"UNSUBSCRIBE") {
+                want += &model.unsubscribe(verb, &names);
+            } else {
+                want += &model.subscribe(verb, &names);
+            }
+            most = most.max(model.channels.len());
+            sent.push(argv);
+        }
+        let argv: Vec<Vec<&[u8]>> =
+            sent.iter().map(|argv| argv.iter().map(Vec::as_slice).collect()).collect();
+        let commands: Vec<&[&[u8]]> = argv.iter().map(Vec::as_slice).collect();
+        client.send(&rig, &commands);
+        let read = read_whole(&mut rig, &mut client, want.len());
+        let same = read.bytes().zip(want.bytes()).take_while(|(read, want)| read == want).count();
+        let (read, want) = (&read[same.saturating_sub(60)..], &want[same.saturating_sub(60)..]);
+        assert!(
+            read == want,
+            "subs-model: pipeline {pipeline}, byte {same}: {:.160?} for {:.160?}",
+            read,
+            want
+        );
+    }
+    assert!(most > 8, "engagement: {most} channels held at most");
+}
+
+// ---- the bound -------------------------------------------------------------------------------
+
+/// Lowers this thread's bound to `names` of `length` bytes, and puts it back at its drop.
+struct Lowered;
+
+impl Lowered {
+    fn to(kind: SubKind, names: u64, length: u64, cells: u16) -> Lowered {
+        lower_bound_for_test(Some(names * charge_for_test(kind, length, cells)));
+        Lowered
+    }
+}
+
+impl Drop for Lowered {
+    fn drop(&mut self) {
+        lower_bound_for_test(None);
+    }
+}
+
+const REFUSED: &str = "-ERR subscription limit reached\r\n";
+
+/// The bound's last name is admitted and the next one refused; a command that crosses it at its
+/// middle name is refused whole, counted for none; one of held names is served there.
+#[test]
+fn a_command_past_the_bound_is_refused_whole() {
+    const CELLS: u16 = 2;
+    for (kind, verb) in [(SubKind::Channel, "SUBSCRIBE"), (SubKind::Pattern, "PSUBSCRIBE")] {
+        let _lowered = Lowered::to(kind, 10, 8, CELLS);
+        let mut rig = Rig::new(CELLS);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut asker = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+        let names = names(16, 8, false);
+        let ask = |names: &[Vec<u8>]| -> Vec<Vec<u8>> {
+            [verb.as_bytes().to_vec()].into_iter().chain(names.iter().cloned()).collect()
+        };
+        let sent = |rig: &mut Rig, client: &mut Client, argv: Vec<Vec<u8>>| {
+            let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+            exchange(rig, client, &[&argv])
+        };
+        let confirmed = |client: &Client, names: &[Vec<u8>], first: usize, step: usize| -> String {
+            let word = verb.to_ascii_lowercase();
+            let count = |at: usize| first + at * step;
+            names
+                .iter()
+                .enumerate()
+                .map(|(at, name)| client.confirmed(&word, name, count(at)))
+                .collect()
+        };
+        let read = sent(&mut rig, &mut client, ask(&names[..10]));
+        assert_eq!(read, confirmed(&client, &names[..10], 1, 1), "{verb}: the bound's last name");
+        let read = sent(&mut rig, &mut client, ask(&names[10..11]));
+        assert_eq!(read, REFUSED, "subs-bound: {verb}: one name past it");
+        let read = sent(&mut rig, &mut client, ask(&names[..10]));
+        assert_eq!(
+            read,
+            confirmed(&client, &names[..10], 10, 0),
+            "{verb}: held names charge nothing"
+        );
+        let ends: &[u8] = if kind == SubKind::Channel { b"UNSUBSCRIBE" } else { b"PUNSUBSCRIBE" };
+        exchange(&mut rig, &mut client, &[&[ends, &names[8], &names[9]]]);
+        // Eight held: the third of these four crosses.
+        let read = sent(&mut rig, &mut client, ask(&names[10..14]));
+        for name in &names[10..14] {
+            let counted = match kind {
+                SubKind::Channel => {
+                    exchange(&mut rig, &mut asker, &[&[b"PUBSUB", b"NUMSUB", name]])
+                        .ends_with(":1\r\n")
+                }
+                SubKind::Pattern => {
+                    exchange(&mut rig, &mut asker, &[&[b"PUBLISH", name, b"m"]]) == ":1\r\n"
+                }
+            };
+            assert!(!counted, "subs-refusal-partial: {verb}: a name of a refused command counted");
+        }
+        assert_eq!(read, REFUSED, "{verb}: no frame of a refused command");
+        // A name repeated is charged at each repeat, so this one is refused early, by its repeats.
+        let thrice = vec![names[10].clone(); 3];
+        assert_eq!(sent(&mut rig, &mut client, ask(&thrice)), REFUSED, "{verb}: its repeats");
+        let read = sent(&mut rig, &mut client, ask(&names[10..12]));
+        assert_eq!(read, confirmed(&client, &names[10..12], 9, 1), "{verb}: the connection stands");
+    }
+}
+
+/// A command run with no plane is refused by the same bound, at one cell's charge.
+#[test]
+fn the_bound_holds_without_a_plane() {
+    let _lowered = Lowered::to(SubKind::Channel, 1, 1, 1);
+    let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+    let mut sent = |argv: &[&[u8]]| {
+        let mut store = Keyspace::new(
+            inf_store::StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(CellId(0)).0,
+        );
+        let mut out = ReplyStream::new(Vec::new());
+        execute_slices(argv, &mut store, &mut cx, Nanos::ZERO, out.open());
+        String::from_utf8(out.as_bytes().to_vec()).expect("a text wire")
+    };
+    assert_eq!(
+        sent(&[b"SUBSCRIBE", b"a"]),
+        format!("*3\r\n{}{}:1\r\n", bulk(b"subscribe"), bulk(b"a"))
+    );
+    assert_eq!(sent(&[b"SUBSCRIBE", b"b"]), REFUSED);
+}
+
+/// Names at the edges of their length, at the shipped bound: the empty one, and one of 16 MiB,
+/// charged three times its bytes as a channel and served, and once a cell as a pattern.
+#[test]
+fn names_of_any_length_are_charged_by_their_bytes() {
+    let whole = vec![b'x'; 16 << 20];
+    let argv: [&[u8]; 2] = [b"", &whole];
+    let subscriptions = Subscriptions::default();
+    assert!(subscriptions.admits(SubKind::Channel, &argv, 64).is_ok(), "three copies of 16 MiB");
+    assert!(subscriptions.admits(SubKind::Pattern, &argv, 1).is_ok(), "one cell: three copies");
+    assert!(
+        subscriptions.admits(SubKind::Pattern, &argv, 2).is_err(),
+        "two cells: 64 MiB and more"
+    );
+}

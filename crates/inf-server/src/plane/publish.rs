@@ -3,6 +3,8 @@
 
 use core::convert::Infallible;
 
+use inf_wire::Refusal;
+
 use super::conn::Delivery;
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
@@ -14,8 +16,7 @@ use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES};
 /// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0218
 /// D1). At dispatch the context gains the names and the cell reserves them,
 /// a delivery target of none; the 0→1 deltas are acknowledged; then one step
-/// makes them delivery targets and writes the confirmations. Returns `false`
-/// when the connection is gone.
+/// makes them delivery targets and writes the confirmations.
 pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -23,15 +24,20 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     kind: SubKind,
     names: &[&[u8]],
     drained: Drained<'_>,
-) -> bool {
+) -> Subscribed {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) =
-        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, frames.reply()))
-    else {
-        return false;
-    };
+    let cells = shared.cells;
+    let gained =
+        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, cells, frames.reply()));
     let frames = frames.finish();
-    let added = changes.into_iter().filter(|(_, added)| *added).map(|(name, _)| name).collect();
+    let added = match gained {
+        Some(Ok(added)) => added,
+        Some(Err(refusal)) => {
+            shared.recycle_reply_buf(frames.into_bytes());
+            return Subscribed::Refused(refusal);
+        }
+        None => return Subscribed::Vacant,
+    };
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     // Canary: an ack awaited that no delta asked for.
     #[cfg(inf_canary_push_await_without_delta)]
@@ -49,9 +55,22 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     shared.recycle_reply_buf(frames.into_bytes());
     if emitted == Emitted::Vacant {
         flush_sub_deltas(shared, units, notes).await;
-        return false;
+        return Subscribed::Vacant;
     }
-    true
+    Subscribed::Confirmed
+}
+
+/// How a subscription left its connection.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Subscribed {
+    /// Every name confirmed, its confirmations written.
+    Confirmed,
+    /// The connection's bound refused the command whole (ADR-0248 D8): no
+    /// name, no reservation, no delta. Its one reply is the caller's, once
+    /// the barrier's receipt is spent.
+    Refused(Refusal),
+    /// The connection is gone.
+    Vacant,
 }
 
 /// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0218
@@ -145,8 +164,7 @@ pub(super) async fn dispatch_pubsub<
                 // nothing and keep the three-arg form.
                 let seq = shared
                     .with_conn(key, |conn| {
-                        let subscribed =
-                            !conn.cx.sub_channels.is_empty() || !conn.cx.sub_patterns.is_empty();
+                        let subscribed = !conn.cx.subscriptions.is_empty();
                         subscribed.then(|| {
                             conn.publish_seq += 1;
                             conn.publish_seq
@@ -269,7 +287,7 @@ pub(super) async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + 
 
 /// Removes a draining connection from the local registries once its queue
 /// is empty, returning the cell-level transitions to notify. The names
-/// move out of the context's two lists, the ones that went 1→0 into the
+/// move out of the context's two sets, the ones that went 1→0 into the
 /// notes, so nothing is copied.
 pub(super) fn unsubscribe_closed_conn<
     O: PlaneObserver + 'static,
@@ -281,18 +299,16 @@ pub(super) fn unsubscribe_closed_conn<
 ) -> SubNotes {
     let mut notes = Vec::new();
     let side = conn.side();
-    let cx = &mut conn.cx;
+    let subscriptions = &mut conn.cx.subscriptions;
     let mut ps = shared.pubsub.borrow_mut();
-    for channel in cx.sub_channels.drain(..) {
-        if ps.release(SubKind::Channel, &channel, key, side) {
-            notes.push((SubKind::Channel, channel, -1));
+    for kind in [SubKind::Channel, SubKind::Pattern] {
+        while let Some(name) = subscriptions.end_first(kind) {
+            if ps.release(kind, &name, key, side) {
+                notes.push((kind, name, -1));
+            }
         }
     }
-    for pattern in cx.sub_patterns.drain(..) {
-        if ps.release(SubKind::Pattern, &pattern, key, side) {
-            notes.push((SubKind::Pattern, pattern, -1));
-        }
-    }
+    subscriptions.assert_account();
     notes
 }
 

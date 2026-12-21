@@ -602,7 +602,7 @@ fn client_state(
     // Engagement: every connection holds the state asked for, or none does.
     let mut held = 0usize;
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        let subscribed = !conn.cx.sub_channels.is_empty();
+        let subscribed = !conn.cx.subscriptions.is_empty();
         let ns = match conn.cx.ns {
             ConnNamespace::Default => Ns::Default,
             ConnNamespace::Named(_) => Ns::Named,

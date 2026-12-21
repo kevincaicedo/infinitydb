@@ -4,6 +4,8 @@
 
 use core::num::NonZeroU64;
 
+use inf_wire::Refusal;
+
 use super::*;
 
 mod queue;
@@ -158,11 +160,6 @@ pub(super) struct Conn {
     /// The connection's one stream entry and its receiver (ADR-0229 D5),
     /// made with its task and freed with it: FABRIC-IN reaches it by key.
     pub(super) streams: ConsumerStreams,
-    /// Its open reservation's names: the kind, and how many of its context's
-    /// names of that kind are theirs, the last ones. Set in the borrow that
-    /// adds them and cleared by [`Conn::confirm`], so the step that ends its
-    /// count passes them over.
-    reserving: Option<(SubKind, u32)>,
     /// Private to this file: it moves by [`Conn::step`] alone, whose fall no
     /// caller can drop.
     slot: Slot,
@@ -577,7 +574,6 @@ impl Conn {
             head: HeadWait::Server,
             publish_seq: 0,
             streams: ConsumerStreams::new(),
-            reserving: None,
             slot: Slot::admitted(link, parser),
             #[cfg(inf_canary_closing_slot_sends)]
             closing_fd: None,
@@ -609,21 +605,17 @@ impl Conn {
         self.side() == Side::Uncounted && self.slot().delivery(true).counted()
     }
 
-    /// A subscription's dispatch (ADR-0218 D1): the context gains the names,
-    /// the last of its kind, which the reservation its caller makes holds.
+    /// A subscription's dispatch (ADR-0248 D1): the context gains the names
+    /// `Reserved`, which the reservation its caller makes holds until
+    /// [`Conn::confirm`]. Refused, it gains none.
     pub(super) fn subscribe_names(
         &mut self,
         names: &[&[u8]],
         kind: SubKind,
+        cells: u16,
         out: &mut ReplyBuf,
-    ) -> Vec<pubsub::SubChange> {
-        let changes = pubsub::apply_subscribe(names, kind, &mut self.cx, out);
-        // Canary's: its names stand in the lists from their dispatch.
-        if !cfg!(inf_canary_push_confirm_queued) {
-            let added = changes.iter().map(|(_, added)| u32::from(*added)).sum();
-            self.reserving = Some((kind, added));
-        }
-        changes
+    ) -> Result<Vec<Vec<u8>>, Refusal> {
+        pubsub::apply_subscribe(names, kind, HeldOn::Node { cells }, &mut self.cx, out)
     }
 
     /// The names of the connection that stand where its context says none:
@@ -635,13 +627,16 @@ impl Conn {
     ) -> (usize, usize, usize) {
         let (mut drifted, mut received, mut reserved) = (0, 0, 0);
         for kind in [SubKind::Channel, SubKind::Pattern] {
-            let (confirmed, reserving) = self.split_reserved(kind);
-            let misplaced = |names: &[Vec<u8>], want| {
-                names.iter().filter(|name| registry.holds(kind, name, key) != want).count()
-            };
-            drifted += misplaced(confirmed, (true, false)) + misplaced(reserving, (false, true));
-            received += confirmed.len();
-            reserved += reserving.len();
+            let names = self.cx.subscriptions.names(kind);
+            for (name, standing) in names.first(names.len()) {
+                let stands = match standing {
+                    Standing::Confirmed => (true, false),
+                    Standing::Reserved => (false, true),
+                };
+                drifted += usize::from(registry.holds(kind, name, key) != stands);
+                received += usize::from(stands.0);
+                reserved += usize::from(stands.1);
+            }
         }
         (drifted, received, reserved)
     }
@@ -661,8 +656,7 @@ impl Conn {
             + slot
             + self.streams.bytes()
             + self.queue.iter().map(Queued::mem).sum::<usize>()
-            + self.cx.sub_channels.iter().map(|c| c.len() + 24).sum::<usize>()
-            + self.cx.sub_patterns.iter().map(|p| p.len() + 24).sum::<usize>()
+            + self.cx.subscriptions.own_bytes()
     }
 
     /// The descriptor and staged output of a slot that can still send.
@@ -756,8 +750,14 @@ impl Conn {
     ) -> (Emitted, SubNotes) {
         match step {
             ConfirmStep::Subscribe { reservation, frames } => {
+                // Canary's: its names were confirmed at their dispatch.
+                if !cfg!(inf_canary_push_confirm_queued) {
+                    let kind = reservation.kind();
+                    for name in reservation.names() {
+                        self.cx.subscriptions.confirm(kind, name);
+                    }
+                }
                 registry.commit(reservation, permit);
-                self.reserving = None;
                 match self.slot.confirm_link() {
                     Some(_) => (self.emit(frames), SubNotes::new()),
                     None => (Emitted::Dropped, SubNotes::new()),
@@ -770,8 +770,8 @@ impl Conn {
                     None => (dropped.reply(), Emitted::Dropped),
                 };
                 let mut notes = SubNotes::new();
-                for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
-                    if removed && registry.leave(kind, &name, key, permit) {
+                for name in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
+                    if registry.leave(kind, &name, key, permit) {
                         notes.push((kind, name, -1));
                     }
                 }
@@ -1214,8 +1214,6 @@ impl Conn {
             publish_seq: _,
             // Out only while its pump runs the stream, which `head` reads.
             streams: _,
-            // Open only while its pump runs the command, which `head` reads.
-            reserving: _,
             slot,
             #[cfg(inf_canary_closing_slot_sends)]
                 closing_fd: _,
@@ -1302,14 +1300,13 @@ fn subscribed(cx: &ConnCx) -> bool {
         id: _,
         db: _,
         ns: _,
-        sub_channels,
-        sub_patterns,
+        subscriptions,
         node: _,
         close_requested: _,
         program: _,
         stream: _,
     } = cx;
-    !sub_channels.is_empty() || !sub_patterns.is_empty()
+    !subscriptions.is_empty()
 }
 
 /// Whether a flushing slot's stream may hold bytes reaped before the end of

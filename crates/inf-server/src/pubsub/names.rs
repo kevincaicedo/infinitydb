@@ -1,0 +1,370 @@
+//! A connection's subscriptions (ADR-0248 D8): its channels and its patterns, each an ordered set
+//! of names with their standing, under one byte account. The maps are private to this file, so a
+//! name is found, gained and ended in O(log S), the one walk of a set is metered under test, and
+//! nothing outside copies one.
+
+use std::collections::BTreeMap;
+
+use inf_wire::{Domain, Refusal};
+
+use super::SubKind;
+use crate::limits::CONN_SUBSCRIPTION_BYTES_MAX;
+
+// The bytes below are `pubsub_cost_tests::the_charge_covers_what_a_node_holds`' readings of a
+// counting allocator: names subscribed in ascending order, which leaves a tree's nodes half full,
+// and in shuffled order, which leaves them two-thirds full.
+
+/// Heap bytes of a name in its connection's set beside its text, within 10 % in either order.
+const HELD_NAME_OVERHEAD: usize = 46;
+/// What the charge takes for a name's two copies on its subscriber's cell, the connection's and the
+/// cell's list's, beside their text: the higher reading, rounded up.
+const NEAR_COPIES_OVERHEAD: u64 = 232;
+/// The same for one cell's entry of the routing index, beside its text and its count a cell.
+const INDEX_ENTRY_OVERHEAD: u64 = 132;
+
+/// Where a name of a connection stands: the lists hold its confirmed names, the reserved sets the
+/// others (ADR-0248 D1).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Standing {
+    /// Between its subscription's dispatch and its confirm step.
+    Reserved,
+    Confirmed,
+}
+
+/// One kind's names of a connection, ordered by their bytes.
+#[derive(Debug, Default)]
+pub(crate) struct NameSet {
+    names: BTreeMap<Box<[u8]>, Standing>,
+}
+
+impl NameSet {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Whether `name` is held, reserved or confirmed.
+    pub(crate) fn holds(&self, name: &[u8]) -> bool {
+        self.look_up(name);
+        self.names.contains_key(name)
+    }
+
+    /// The first `count` names in order, each with its standing: the set's one walk.
+    pub(crate) fn first(&self, count: usize) -> impl Iterator<Item = (&[u8], Standing)> {
+        self.names.iter().take(count).map(|(name, standing)| {
+            meter::entry();
+            (&name[..], *standing)
+        })
+    }
+
+    /// Whether `name` was gained: `false` where it was held, its standing unmoved.
+    fn gain(&mut self, name: &[u8], standing: Standing) -> bool {
+        self.look_up(name);
+        let before = self.names.len();
+        self.names.entry(Box::from(name)).or_insert(standing);
+        self.names.len() > before
+    }
+
+    fn end(&mut self, name: &[u8]) -> Option<Box<[u8]>> {
+        self.look_up(name);
+        self.names.remove_entry(name).map(|(name, _)| name)
+    }
+
+    fn end_first(&mut self) -> Option<Box<[u8]>> {
+        let (name, _) = self.names.pop_first()?;
+        meter::entry();
+        Some(name)
+    }
+
+    /// One descent of the map, which its caller makes.
+    fn look_up(&self, name: &[u8]) {
+        meter::lookup();
+        // Canary: a lookup walks to its name.
+        if cfg!(inf_canary_subs_scan) {
+            core::hint::black_box(self.first(self.len()).find(|(held, _)| *held >= name));
+        }
+    }
+
+    /// The bytes of the names, read off them: a debug build's check, which no meter counts.
+    #[cfg(debug_assertions)]
+    fn recounted_bytes(&self) -> usize {
+        self.names.keys().map(|name| name.len()).sum()
+    }
+}
+
+/// A connection's subscriptions: its two sets, and the bytes of each one's names, kept. No `Clone`:
+/// a command that runs under the connection's context borrows the set whole.
+#[derive(Debug, Default)]
+pub struct Subscriptions {
+    channels: NameSet,
+    patterns: NameSet,
+    // Beside each other, so the two sets keep the size of the two vectors they replaced and the
+    // reservation's count (L5).
+    channel_bytes: u32,
+    pattern_bytes: u32,
+}
+
+/// A command's names, their charge within the bound (ADR-0248 D8): the one way to gain one.
+#[derive(Debug)]
+#[must_use = "an admitted command's names are gained"]
+pub(crate) struct Admitted<'n> {
+    kind: SubKind,
+    names: &'n [&'n [u8]],
+}
+
+impl Subscriptions {
+    /// The names held, of both kinds: what a confirmation counts.
+    pub(crate) fn len(&self) -> usize {
+        self.channels.len() + self.patterns.len()
+    }
+
+    /// Whether the connection subscribes to nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.patterns.is_empty()
+    }
+
+    pub(crate) fn names(&self, kind: SubKind) -> &NameSet {
+        match kind {
+            SubKind::Channel => &self.channels,
+            SubKind::Pattern => &self.patterns,
+        }
+    }
+
+    fn parts(&mut self, kind: SubKind) -> (&mut NameSet, &mut u32) {
+        match kind {
+            SubKind::Channel => (&mut self.channels, &mut self.channel_bytes),
+            SubKind::Pattern => (&mut self.patterns, &mut self.pattern_bytes),
+        }
+    }
+
+    /// The sets' heap bytes, an estimate over kept numbers: MAINTAIN reads it of every connection
+    /// each iteration, so it reads no name.
+    pub(crate) fn own_bytes(&self) -> usize {
+        // Canary: the names are summed.
+        if cfg!(inf_canary_subs_sweep_sums) {
+            for set in [&self.channels, &self.patterns] {
+                core::hint::black_box(
+                    set.first(set.len()).map(|(name, _)| name.len()).sum::<usize>(),
+                );
+            }
+        }
+        self.channel_bytes as usize + self.pattern_bytes as usize + self.len() * HELD_NAME_OVERHEAD
+    }
+
+    /// What the held names are charged for on a node of `cells`.
+    fn account(&self, cells: u16) -> u64 {
+        let kept = [
+            (SubKind::Channel, self.channels.len(), self.channel_bytes),
+            (SubKind::Pattern, self.patterns.len(), self.pattern_bytes),
+        ];
+        let charged = |(kind, count, bytes)| charge(kind, count as u64, u64::from(bytes), cells);
+        kept.into_iter().map(charged).sum()
+    }
+
+    /// Whether the connection may gain a command's `names` within `CONN_SUBSCRIPTION_BYTES_MAX`, on
+    /// a node of `cells`: all of them or, refused, none. The names held already are looked up, and
+    /// left out of the charge, only where the whole command's would pass the bound; one repeated in
+    /// the command is charged at each repeat, so a refusal can come early by them, never late.
+    pub(crate) fn admits<'n>(
+        &self,
+        kind: SubKind,
+        names: &'n [&'n [u8]],
+        cells: u16,
+    ) -> Result<Admitted<'n>, Refusal> {
+        let room = bound().saturating_sub(self.account(cells));
+        let fits = |(count, bytes)| charge(kind, count, bytes, cells) <= room;
+        let held = self.names(kind);
+        if fits(tally(names.iter().copied()))
+            || fits(tally(names.iter().copied().filter(|name| !held.holds(name))))
+            // Canary: no bound.
+            || cfg!(inf_canary_subs_unbounded)
+        {
+            return Ok(Admitted { kind, names });
+        }
+        Err(Refusal::LimitReached(Domain::Subscription))
+    }
+
+    /// Gains the admitted names in the command's order. `each` reads a name, whether it is new, and
+    /// the names then held.
+    pub(crate) fn gain(
+        &mut self,
+        admitted: Admitted<'_>,
+        standing: Standing,
+        mut each: impl FnMut(&[u8], bool, usize),
+    ) {
+        let Admitted { kind, names } = admitted;
+        for &name in names {
+            let (set, bytes) = self.parts(kind);
+            let gained = set.gain(name, standing);
+            if gained {
+                // Admitted: the sum stays below the bound, a `u32` that charges each byte thrice.
+                *bytes += name.len() as u32;
+            }
+            each(name, gained, self.len());
+        }
+        self.assert_account();
+    }
+
+    /// The confirm step of a reserved name.
+    pub(crate) fn confirm(&mut self, kind: SubKind, name: &[u8]) {
+        let (set, _) = self.parts(kind);
+        set.look_up(name);
+        let standing = set.names.get_mut(name);
+        debug_assert_eq!(standing.as_deref(), Some(&Standing::Reserved), "a name confirms once");
+        if let Some(standing) = standing {
+            *standing = Standing::Confirmed;
+        }
+    }
+
+    /// Ends one subscription: the name, `None` where it is not held.
+    pub(crate) fn end(&mut self, kind: SubKind, name: &[u8]) -> Option<Vec<u8>> {
+        let (set, bytes) = self.parts(kind);
+        let name = set.end(name)?;
+        Some(ended(name, bytes))
+    }
+
+    /// Ends the first subscription of `kind` in name order.
+    pub(crate) fn end_first(&mut self, kind: SubKind) -> Option<Vec<u8>> {
+        let (set, bytes) = self.parts(kind);
+        let name = set.end_first()?;
+        Some(ended(name, bytes))
+    }
+
+    /// The kept bytes are the names', read at the end of each command that moves them.
+    pub(crate) fn assert_account(&self) {
+        #[cfg(debug_assertions)]
+        for (set, bytes) in
+            [(&self.channels, self.channel_bytes), (&self.patterns, self.pattern_bytes)]
+        {
+            debug_assert_eq!(
+                set.recounted_bytes(),
+                bytes as usize,
+                "the kept bytes are the names'"
+            );
+        }
+    }
+
+    /// Holds `name` confirmed, as a command does.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&mut self, kind: SubKind, name: &[u8]) {
+        let (set, bytes) = self.parts(kind);
+        if set.gain(name, Standing::Confirmed) {
+            *bytes += name.len() as u32;
+        }
+    }
+
+    /// Canary: the set copied, name by name.
+    #[cfg(inf_canary_subs_mirror_copies)]
+    pub(crate) fn copied(&self) -> Subscriptions {
+        let copied = |set: &NameSet| NameSet {
+            names: set
+                .first(set.len())
+                .map(|(name, standing)| (Box::from(name), standing))
+                .collect(),
+        };
+        Subscriptions {
+            channels: copied(&self.channels),
+            patterns: copied(&self.patterns),
+            channel_bytes: self.channel_bytes,
+            pattern_bytes: self.pattern_bytes,
+        }
+    }
+}
+
+/// An ended name, its bytes out of its set's sum.
+fn ended(name: Box<[u8]>, bytes: &mut u32) -> Vec<u8> {
+    debug_assert!(name.len() <= *bytes as usize, "a held name's bytes are in the sum");
+    *bytes = bytes.saturating_sub(name.len() as u32);
+    name.into_vec()
+}
+
+/// How many `names` there are, and their bytes together.
+fn tally<'n>(names: impl Iterator<Item = &'n [u8]>) -> (u64, u64) {
+    names.fold((0, 0), |(count, bytes), name| (count + 1, bytes + name.len() as u64))
+}
+
+/// The bytes a node of `cells` holds for `count` names of one connection, `bytes` long together
+/// (ADR-0248 D8): the connection's copy and its cell's list's, then the routing index's, a
+/// channel's at its owner and a pattern's on every cell. A name others hold too is charged whole
+/// to each. A command's bytes are below 2^40 and the cells below 2^16, so no product wraps.
+fn charge(kind: SubKind, count: u64, bytes: u64, cells: u16) -> u64 {
+    let cells = u64::from(cells);
+    let near = 2 * bytes + count * NEAR_COPIES_OVERHEAD;
+    let entry = bytes + count * (INDEX_ENTRY_OVERHEAD + 4 * cells);
+    match kind {
+        SubKind::Channel => near + entry,
+        SubKind::Pattern => near + cells * entry,
+    }
+}
+
+/// `CONN_SUBSCRIPTION_BYTES_MAX`, or what a test on this thread lowered it to.
+fn bound() -> u64 {
+    #[cfg(test)]
+    if let Some(lowered) = meter::LOWERED.get() {
+        return lowered;
+    }
+    u64::from(CONN_SUBSCRIPTION_BYTES_MAX)
+}
+
+/// A test's meter of what the sets of its thread's connections were read for, and its lowered
+/// bound: nothing in any other build. Beside the sets and not in them, so a connection keeps its
+/// size and the reads outlive it.
+mod meter {
+    #[cfg(test)]
+    use core::cell::Cell;
+
+    #[cfg(test)]
+    thread_local! {
+        static READS: Cell<super::SetReads> =
+            const { Cell::new(super::SetReads { lookups: 0, entries: 0 }) };
+        pub(super) static LOWERED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// One name looked up.
+    pub(super) fn lookup() {
+        #[cfg(test)]
+        READS.set(super::SetReads { lookups: READS.get().lookups + 1, ..READS.get() });
+    }
+
+    /// One entry a walk yielded.
+    pub(super) fn entry() {
+        #[cfg(test)]
+        READS.set(super::SetReads { entries: READS.get().entries + 1, ..READS.get() });
+    }
+
+    #[cfg(test)]
+    pub(super) fn take() -> super::SetReads {
+        READS.take()
+    }
+}
+
+/// What a test's meter read of the sets: names looked up, and entries walked.
+#[cfg(test)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct SetReads {
+    pub(crate) lookups: usize,
+    pub(crate) entries: usize,
+}
+
+#[cfg(test)]
+impl SetReads {
+    /// This thread's reads since the last call.
+    pub(crate) fn take() -> SetReads {
+        meter::take()
+    }
+}
+
+/// Lowers this thread's bound to `bytes`; `None` puts the shipped one back.
+#[cfg(test)]
+pub(crate) fn lower_bound_for_test(bytes: Option<u64>) {
+    meter::LOWERED.set(bytes);
+}
+
+/// The charge of one name `length` bytes long.
+#[cfg(test)]
+pub(crate) fn charge_for_test(kind: SubKind, length: u64, cells: u16) -> u64 {
+    charge(kind, 1, length, cells)
+}

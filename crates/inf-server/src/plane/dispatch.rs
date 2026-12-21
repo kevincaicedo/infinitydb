@@ -1317,7 +1317,15 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     }
                     #[cfg(not(inf_canary_push_confirm_before_ack))]
                     SubVerb::Subscribe => {
-                        subscribe(shared, units, key, kind, &argv[1..], drained).await
+                        match subscribe(shared, units, key, kind, &argv[1..], drained).await {
+                            Subscribed::Confirmed => true,
+                            Subscribed::Vacant => false,
+                            Subscribed::Refused(refusal) => {
+                                let reply = error_reply(shared, proto, refusal.render());
+                                pending.push_back(PendingReply::Done(reply));
+                                true
+                            }
+                        }
                     }
                     // Canary: out of the lists at its dispatch, confirmed
                     // behind its deltas' acks.
@@ -1732,8 +1740,12 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // Cold path: HELLO/SELECT execute under the live
             // subscription view (the RESP2 subscriber restriction
             // applies to HELLO exactly as in Redis).
-            sub_channels: c.cx.sub_channels.clone(),
-            sub_patterns: c.cx.sub_patterns.clone(),
+            // Lent, and put back below: this step runs to its end.
+            #[cfg(not(inf_canary_subs_mirror_copies))]
+            subscriptions: core::mem::take(&mut c.cx.subscriptions),
+            // Canary: the set copied.
+            #[cfg(inf_canary_subs_mirror_copies)]
+            subscriptions: c.cx.subscriptions.copied(),
             node: Rc::clone(&shared.node),
             close_requested: Cell::new(false),
             program: false,
@@ -1758,6 +1770,7 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             c.cx.proto = live.proto;
             c.cx.db = live.db;
             c.cx.ns = live.ns;
+            c.cx.subscriptions = live.subscriptions;
         });
     } else {
         let close =

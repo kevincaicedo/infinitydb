@@ -755,6 +755,16 @@ pub(crate) const fn step_routes(
     }
 }
 
+/// The most one connection's subscriptions make its node hold (ADR-0248 D8):
+/// a channel's copies on its connection, in its cell's list and at its owner,
+/// a pattern's first two and one on every cell, each with its overhead. Unit:
+/// bytes a connection, by the charge of `pubsub::Subscriptions`; the node's
+/// sum over its connections has no bound. Owner: the connection's
+/// `Subscriptions`. Crossing: refuse. A `SUBSCRIBE` or `PSUBSCRIBE` that
+/// would pass it answers `-ERR subscription limit reached` whole, before any
+/// name changes; one of names held already is served.
+pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
+
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
 /// commands PARSE queued and of the one its pump holds until it executes or

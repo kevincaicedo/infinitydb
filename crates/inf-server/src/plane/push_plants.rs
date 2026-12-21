@@ -23,7 +23,11 @@ pub(super) async fn effective_at_dispatch<
         let (side, cx) = (conn.side(), &mut conn.cx);
         let unsubscribed = (!names.is_empty()).then_some(names);
         let changes = match verb {
-            SubVerb::Subscribe => pubsub::apply_subscribe(names, kind, cx, frames.reply()),
+            SubVerb::Subscribe => {
+                let out = frames.reply();
+                pubsub::apply_subscribe(names, kind, HeldOn::ContextAlone, cx, out)
+                    .unwrap_or_default()
+            }
             SubVerb::Unsubscribe => {
                 pubsub::apply_unsubscribe(unsubscribed, kind, cx, frames.reply())
             }
@@ -33,7 +37,7 @@ pub(super) async fn effective_at_dispatch<
         return false;
     };
     let mut notes = SubNotes::new();
-    for (name, _) in changes.into_iter().filter(|(_, changed)| *changed) {
+    for name in changes {
         let mut registry = shared.pubsub.borrow_mut();
         match verb {
             SubVerb::Subscribe => {
@@ -68,13 +72,13 @@ pub(super) async fn confirm_before_ack<
     drained: Drained<'_>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) =
-        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, frames.reply()))
+    let cells = shared.cells;
+    let Some(Ok(added)) =
+        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, cells, frames.reply()))
     else {
         return false;
     };
     let frames = frames.finish();
-    let added = changes.into_iter().filter(|(_, added)| *added).map(|(name, _)| name).collect();
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     let notes = reservation.transitions().map(|name| (kind, name.to_vec(), 1)).collect();
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
@@ -106,9 +110,9 @@ pub(super) async fn unsub_at_dispatch<
         return false;
     };
     let mut notes = SubNotes::new();
-    for (name, removed) in changes {
+    for name in changes {
         let permit = Confirming::over_no_window(side);
-        if removed && shared.pubsub.borrow_mut().leave(kind, &name, key, &permit) {
+        if shared.pubsub.borrow_mut().leave(kind, &name, key, &permit) {
             notes.push((kind, name, -1));
         }
     }

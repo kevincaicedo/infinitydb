@@ -157,8 +157,8 @@ use ns_ddl::{
     send_apply_ns, send_fan_leg, try_send_apply,
 };
 use publish::{
-    SubNotes, dispatch_pubsub, enforce_output_cap, flush_sub_deltas, handle_pubsub_apply,
-    owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
+    SubNotes, Subscribed, dispatch_pubsub, enforce_output_cap, flush_sub_deltas,
+    handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
 use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
 use scatter::{
@@ -208,7 +208,10 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
-use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
+use crate::pubsub::{
+    self, HeldOn, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind, SubVerb,
+    Subscriptions,
+};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -2100,8 +2103,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 program: false,
                 stream: crate::exec::StreamOrigin::default(),
                 ns,
-                sub_channels: Vec::new(),
-                sub_patterns: Vec::new(),
+                subscriptions: Subscriptions::default(),
                 node,
                 close_requested: Cell::new(false),
             };
@@ -2853,6 +2855,10 @@ mod push_order_tests;
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(test)]
+#[path = "pubsub_cost_tests.rs"]
+mod pubsub_cost_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]

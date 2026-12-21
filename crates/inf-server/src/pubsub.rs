@@ -13,9 +13,10 @@
 //!
 //! Two layers:
 //! - **Connection-state ops + frames**: SUBSCRIBE/UNSUBSCRIBE mutate the
-//!   [`ConnCx`] subscription vectors and write Redis-exact confirmation
-//!   frames. Outside a plane (compat candidate, embedded), PUBLISH/PUBSUB
-//!   degenerate to the single-connection view — self-delivery and
+//!   [`ConnCx`]'s [`Subscriptions`], one bounded set ordered by name
+//!   (ADR-0248 D8), and write Redis-exact confirmation frames. Outside a
+//!   plane (compat candidate, embedded), PUBLISH/PUBSUB degenerate to the
+//!   single-connection view — self-delivery and
 //!   own-subscription introspection — which is exactly the observable Redis
 //!   behavior for one client on one server, so the oracle diff stays
 //!   byte-exact through `execute` alone.
@@ -36,11 +37,18 @@
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
-use inf_wire::{CommandId, Protocol, ReplyBuf, RespWriter};
+use inf_wire::{CommandId, Protocol, Refusal, ReplyBuf, RespWriter};
 
 use crate::exec::ConnCx;
 use crate::glob::glob_match;
 use crate::plane::{Confirming, MessageFrame};
+
+mod names;
+
+pub(crate) use names::Standing;
+pub use names::Subscriptions;
+#[cfg(test)]
+pub(crate) use names::{SetReads, charge_for_test, lower_bound_for_test};
 
 // ---- subscription kinds --------------------------------------------------------
 
@@ -124,7 +132,7 @@ pub(crate) fn is_plane_pubsub(id: CommandId) -> bool {
 /// In RESP2, a subscribed connection may only run the subscribe family,
 /// PING, QUIT, and RESET (Redis `processCommand`). RESP3 lifts this.
 pub(crate) fn subscriber_restricted(cx: &ConnCx) -> bool {
-    cx.proto == Protocol::Resp2 && !(cx.sub_channels.is_empty() && cx.sub_patterns.is_empty())
+    cx.proto == Protocol::Resp2 && !cx.subscriptions.is_empty()
 }
 
 /// RESET is not in the InfinityDB surface yet (it resolves as an unknown
@@ -183,93 +191,125 @@ pub(crate) fn subscriber_ping(arg: Option<&[u8]>, proto: Protocol, out: &mut Rep
 
 // ---- connection-state ops + confirmation frames ---------------------------------
 
-/// One subscription mutation: `(name, state_changed)`. `state_changed` is
-/// false for re-subscribes and not-subscribed unsubscribes (Redis still
-/// emits the confirmation frame; only real transitions touch registries).
-pub(crate) type SubChange = (Vec<u8>, bool);
+/// Where a connection's subscriptions are held beside its context: what a
+/// name is charged for, and how it stands from its command's dispatch.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum HeldOn {
+    /// No plane: the context alone, which confirms a name as it gains it.
+    ContextAlone,
+    /// A node of so many cells: a gained name is reserved until its
+    /// command's confirm step (ADR-0248 D1).
+    Node { cells: u16 },
+}
+
+impl HeldOn {
+    fn cells(self) -> u16 {
+        match self {
+            HeldOn::ContextAlone => 1,
+            HeldOn::Node { cells } => cells,
+        }
+    }
+
+    fn gained_as(self) -> Standing {
+        match self {
+            HeldOn::ContextAlone => Standing::Confirmed,
+            // Canary: its names stand in the lists from their dispatch.
+            HeldOn::Node { .. } if cfg!(inf_canary_push_confirm_queued) => Standing::Confirmed,
+            HeldOn::Node { .. } => Standing::Reserved,
+        }
+    }
+}
+
+/// One confirmation frame, `[verb, name, count]`, `count` the channels and
+/// patterns held after the op; `[verb, nil, count]` where a bare form had
+/// nothing to end.
+fn confirmation(
+    out: &mut ReplyBuf,
+    proto: Protocol,
+    verb: &[u8],
+    name: Option<&[u8]>,
+    count: usize,
+) {
+    let mut w = RespWriter::new(out, proto);
+    w.push_header(3);
+    w.bulk(verb);
+    match name {
+        Some(name) => w.bulk(name),
+        None => w.null(),
+    }
+    w.int(count as i64);
+}
 
 /// Applies SUBSCRIBE/PSUBSCRIBE to the connection state and writes one
-/// confirmation frame per name (Redis shape: `[verb, name, count]` where
-/// count is channels + patterns after the op).
+/// confirmation frame per name: the names new to the connection, a held one
+/// confirmed again and moving nothing. A command past the connection's bound
+/// is refused whole, before any name changes (ADR-0248 D8).
 pub(crate) fn apply_subscribe(
     names: &[&[u8]],
     kind: SubKind,
+    held_on: HeldOn,
     cx: &mut ConnCx,
     out: &mut ReplyBuf,
-) -> Vec<SubChange> {
-    let mut changes = Vec::with_capacity(names.len());
-    for &name in names {
-        let list = match kind {
-            SubKind::Channel => &mut cx.sub_channels,
-            SubKind::Pattern => &mut cx.sub_patterns,
+) -> Result<Vec<Vec<u8>>, Refusal> {
+    // Canary: the check is made name by name, so a refused command's first names stand.
+    #[cfg(inf_canary_subs_refusal_partial)]
+    let names = {
+        let fits = |count: &usize| {
+            cx.subscriptions.admits(kind, &names[..*count], held_on.cells()).is_ok()
         };
-        let added = if list.iter().any(|n| n == name) {
-            false
-        } else {
-            list.push(name.to_vec());
-            true
-        };
-        let count = (cx.sub_channels.len() + cx.sub_patterns.len()) as i64;
-        let mut w = RespWriter::new(out, cx.proto);
-        w.push_header(3);
-        w.bulk(kind.confirm_verb());
-        w.bulk(name);
-        w.int(count);
-        changes.push((name.to_vec(), added));
-    }
+        let admitted = (1..=names.len()).take_while(fits).count();
+        if admitted == 0 { names } else { &names[..admitted] }
+    };
+    let admitted = cx.subscriptions.admits(kind, names, held_on.cells())?;
+    let mut added = Vec::with_capacity(names.len());
+    let proto = cx.proto;
+    cx.subscriptions.gain(admitted, held_on.gained_as(), |name, new, count| {
+        confirmation(out, proto, kind.confirm_verb(), Some(name), count);
+        if new {
+            added.push(name.to_vec());
+        }
+    });
     cx.publish_client_state();
-    changes
+    Ok(added)
 }
 
-/// Applies UNSUBSCRIBE/PUNSUBSCRIBE. `names = None` is the bare form: every
-/// current subscription of that kind, in subscription order (deterministic
-/// — Redis iterates a dict here; recorded deviation when orders differ).
-/// With nothing to drop, Redis emits a single `[verb, nil, count]` frame.
+/// Applies UNSUBSCRIBE/PUNSUBSCRIBE: the names it ended. `names = None` is
+/// the bare form: every current subscription of that kind, in the order of
+/// the names' bytes (ADR-0248 D10; Redis iterates a dict here, whose order
+/// differs between two servers). With nothing to drop, Redis emits a single
+/// `[verb, nil, count]` frame.
 pub(crate) fn apply_unsubscribe(
     names: Option<&[&[u8]]>,
     kind: SubKind,
     cx: &mut ConnCx,
     out: &mut ReplyBuf,
-) -> Vec<SubChange> {
-    let targets: Vec<Vec<u8>> = match names {
-        Some(names) => names.iter().map(|n| n.to_vec()).collect(),
-        None => match kind {
-            SubKind::Channel => cx.sub_channels.clone(),
-            SubKind::Pattern => cx.sub_patterns.clone(),
-        },
-    };
-    if targets.is_empty() {
-        let count = (cx.sub_channels.len() + cx.sub_patterns.len()) as i64;
-        let mut w = RespWriter::new(out, cx.proto);
-        w.push_header(3);
-        w.bulk(kind.unconfirm_verb());
-        w.null();
-        w.int(count);
-        return Vec::new();
-    }
-    let mut changes = Vec::with_capacity(targets.len());
-    for name in targets {
-        let list = match kind {
-            SubKind::Channel => &mut cx.sub_channels,
-            SubKind::Pattern => &mut cx.sub_patterns,
-        };
-        let removed = match list.iter().position(|n| *n == name) {
-            Some(at) => {
-                list.remove(at);
-                true
+) -> Vec<Vec<u8>> {
+    let (proto, verb) = (cx.proto, kind.unconfirm_verb());
+    let subscriptions = &mut cx.subscriptions;
+    let mut ended = Vec::with_capacity(match names {
+        Some(names) => names.len(),
+        None => subscriptions.names(kind).len(),
+    });
+    match names {
+        Some(names) => {
+            for &name in names {
+                ended.extend(subscriptions.end(kind, name));
+                confirmation(out, proto, verb, Some(name), subscriptions.len());
             }
-            None => false,
-        };
-        let count = (cx.sub_channels.len() + cx.sub_patterns.len()) as i64;
-        let mut w = RespWriter::new(out, cx.proto);
-        w.push_header(3);
-        w.bulk(kind.unconfirm_verb());
-        w.bulk(&name);
-        w.int(count);
-        changes.push((name, removed));
+        }
+        None => {
+            while let Some(name) = subscriptions.end_first(kind) {
+                confirmation(out, proto, verb, Some(&name), subscriptions.len());
+                ended.push(name);
+            }
+            if ended.is_empty() {
+                confirmation(out, proto, verb, None, subscriptions.len());
+            }
+        }
     }
+    subscriptions.assert_account();
     cx.publish_client_state();
-    changes
+    ended
 }
 
 // ---- message frames --------------------------------------------------------------
@@ -311,6 +351,12 @@ fn message(mut w: RespWriter<'_>, matched: Matched<'_>, channel: &[u8], payload:
 
 // ---- exec-layer fallbacks (no plane: compat candidate, embedded) -----------------
 
+/// The connection's names of `kind`, in order.
+fn held(cx: &ConnCx, kind: SubKind) -> impl Iterator<Item = &[u8]> {
+    let names = cx.subscriptions.names(kind);
+    names.first(names.len()).map(|(name, _)| name)
+}
+
 /// PUBLISH without a plane: the only reachable subscriber is the publishing
 /// connection itself (RESP3 — RESP2 subscribers cannot PUBLISH). The
 /// receiver-count reply precedes the push frames, and channel delivery
@@ -322,9 +368,9 @@ pub(crate) fn publish_fallback(
     cx: &mut ConnCx,
     out: &mut ReplyBuf,
 ) {
-    let on_channel = cx.sub_channels.iter().any(|c| c == channel);
-    let patterns: Vec<&Vec<u8>> =
-        cx.sub_patterns.iter().filter(|p| glob_match(p, channel, false)).collect();
+    let on_channel = cx.subscriptions.names(SubKind::Channel).holds(channel);
+    let patterns: Vec<&[u8]> =
+        held(cx, SubKind::Pattern).filter(|pattern| glob_match(pattern, channel, false)).collect();
     let receivers = i64::from(on_channel) + patterns.len() as i64;
     RespWriter::new(out, cx.proto).int(receivers);
     if on_channel {
@@ -347,9 +393,7 @@ pub(crate) fn pubsub_fallback(args: &[&[u8]], cx: &mut ConnCx, out: &mut ReplyBu
     };
     if sub.eq_ignore_ascii_case(b"CHANNELS") && args.len() <= 2 {
         let pattern = args.get(1).copied();
-        let hits: Vec<&Vec<u8>> = cx
-            .sub_channels
-            .iter()
+        let hits: Vec<&[u8]> = held(cx, SubKind::Channel)
             .filter(|c| pattern.is_none_or(|p| glob_match(p, c, false)))
             .collect();
         w.array_header(hits.len());
@@ -360,10 +404,10 @@ pub(crate) fn pubsub_fallback(args: &[&[u8]], cx: &mut ConnCx, out: &mut ReplyBu
         w.array_header((args.len() - 1) * 2);
         for name in &args[1..] {
             w.bulk(name);
-            w.int(i64::from(cx.sub_channels.iter().any(|c| c == name)));
+            w.int(i64::from(cx.subscriptions.names(SubKind::Channel).holds(name)));
         }
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && args.len() == 1 {
-        w.int(cx.sub_patterns.len() as i64);
+        w.int(cx.subscriptions.names(SubKind::Pattern).len() as i64);
     } else {
         pubsub_subcommand_error(sub, &mut w);
     }
@@ -379,16 +423,17 @@ pub(crate) fn pubsub_subcommand_error(sub: &[u8], w: &mut RespWriter<'_>) {
 
 // ---- per-cell registries (plane state) --------------------------------------------
 
-/// Estimated heap cost of one registry entry beyond its key bytes (BTree
-/// node share + Vec header). The pub/sub attribution is an *estimate* —
-/// maintained incrementally at mutation sites, never recomputed by walking
-/// the maps on the hot MAINTAIN path.
-const ENTRY_OVERHEAD: usize = 64;
-/// The same for a delivery list's entry, which carries its number, and for a
-/// reserved set's, which becomes one.
-const LIST_ENTRY_OVERHEAD: usize = ENTRY_OVERHEAD + 8;
-/// Per-subscriber / per-cell-counter slot cost inside an entry's vectors.
-const SLOT_OVERHEAD: usize = 8;
+/// Estimated heap cost of one routing-index entry beyond its key bytes and
+/// its count a cell. The pub/sub attribution is an *estimate*, maintained
+/// incrementally at mutation sites and never recomputed by walking the maps
+/// on the MAINTAIN path; its constants are a counting allocator's readings,
+/// within 10 % (ADR-0248 D12).
+const ENTRY_OVERHEAD: usize = 112;
+/// The same for a delivery list's entry, which carries its number and its
+/// first connections' slots, and for a reserved set's, which becomes one.
+const LIST_ENTRY_OVERHEAD: usize = 144;
+/// Per-connection slot cost inside an entry's list, its spare room with it.
+const SLOT_OVERHEAD: usize = 12;
 
 /// A subscription between its dispatch and its confirm step (ADR-0218 D1):
 /// its connection is in the reserved set of every name it adds and a
@@ -418,6 +463,11 @@ impl<K: Copy> Reservation<K> {
     /// writes to.
     pub(crate) fn conn(&self) -> K {
         self.conn
+    }
+
+    /// The names reserved, each once.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.names.iter().map(|reserved| &reserved.name[..])
     }
 
     /// The names this reservation took 0→1 on its cell, whose deltas are
@@ -473,6 +523,9 @@ struct ListMeter {
     lookups: core::cell::Cell<usize>,
     #[cfg(test)]
     members: core::cell::Cell<usize>,
+    /// Entries of the routing index a gauge or a listing walked.
+    #[cfg(test)]
+    index_entries: core::cell::Cell<usize>,
     /// What the count under way began at, and the most any count read.
     #[cfg(test)]
     began: core::cell::Cell<(usize, usize)>,
@@ -503,6 +556,12 @@ impl ListMeter {
         self.members.set(self.members.get() + passed);
         #[cfg(not(test))]
         let _ = passed;
+    }
+
+    /// One entry of the routing index read by a walk of it.
+    fn index_entry(&self) {
+        #[cfg(test)]
+        self.index_entries.set(self.index_entries.get() + 1);
     }
 
     /// `walk`'s answer, what it reads left out of the meter.
@@ -774,7 +833,12 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// The step that ends `conn`'s count as a receiver: one more uncounted
     /// member in the list of each of `names`, its confirmed subscriptions of
     /// `kind`.
-    pub(crate) fn uncount(&mut self, kind: SubKind, names: &[Vec<u8>], conn: K) {
+    pub(crate) fn uncount<'n>(
+        &mut self,
+        kind: SubKind,
+        names: impl Iterator<Item = &'n [u8]>,
+        conn: K,
+    ) {
         let local = match kind {
             SubKind::Channel => &mut self.channel_names,
             SubKind::Pattern => &mut self.pattern_names,
@@ -992,6 +1056,12 @@ impl<K: Copy + Eq> PubSubCell<K> {
         (self.meter.lookups.get(), self.meter.members.get())
     }
 
+    /// The entries of the routing index walks have read.
+    #[cfg(test)]
+    pub(crate) fn index_reads_for_test(&self) -> usize {
+        self.meter.index_entries.get()
+    }
+
     /// The most any count has read of the delivery lists.
     #[cfg(test)]
     pub(crate) fn most_read_for_test(&self) -> CountReads {
@@ -1025,6 +1095,7 @@ impl<K: Copy + Eq> PubSubCell<K> {
     pub(crate) fn live_owned_channels(&self, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
         self.owned
             .iter()
+            .inspect(|_| self.meter.index_entry())
             .filter(|(name, counts)| {
                 counts.iter().any(|&c| c > 0) && pattern.is_none_or(|p| glob_match(p, name, false))
             })
@@ -1032,16 +1103,31 @@ impl<K: Copy + Eq> PubSubCell<K> {
             .collect()
     }
 
-    /// Distinct live patterns node-wide (PUBSUB NUMPAT — the index is
-    /// replicated, so every cell answers locally).
+    /// The patterns some cell bears (PUBSUB NUMPAT, INFO `pubsub_patterns`):
+    /// the index is replicated, so every cell answers locally.
     pub(crate) fn live_pattern_count(&self) -> u64 {
-        self.patterns.values().filter(|counts| counts.iter().any(|&c| c > 0)).count() as u64
+        self.borne(&self.patterns)
     }
 
-    /// Channels this cell owns with ≥ 1 subscriber (INFO `pubsub_channels`,
-    /// per-cell scope like every INFO gauge).
+    /// The channels this cell owns that some cell bears (INFO
+    /// `pubsub_channels`, per-cell scope like every INFO gauge).
     pub(crate) fn live_owned_channel_count(&self) -> u64 {
-        self.owned.values().filter(|counts| counts.iter().any(|&c| c > 0)).count() as u64
+        self.borne(&self.owned)
+    }
+
+    /// The entries of one map of the index: [`apply_delta`](Self::apply_delta)
+    /// keeps one only while a cell bears its name, so MAINTAIN reads the
+    /// map's length and walks no name (ADR-0248 D12).
+    fn borne(&self, index: &BTreeMap<Vec<u8>, Vec<u32>>) -> u64 {
+        // Canary: the gauge walks the index.
+        if cfg!(inf_canary_subs_gauges_walk) {
+            let borne = |counts: &&Vec<u32>| {
+                self.meter.index_entry();
+                counts.iter().any(|&count| count > 0)
+            };
+            return index.values().filter(borne).count() as u64;
+        }
+        index.len() as u64
     }
 
     /// Estimated registry bytes (L5 attribution — see the constants note).
@@ -1055,28 +1141,39 @@ mod tests {
     use super::*;
     use inf_wire::ReplyStream;
 
+    const FITS: &str = "within the bound";
+
     fn cx(proto: Protocol) -> ConnCx {
         ConnCx { proto, ..ConnCx::try_default().expect("fixture cache allocation") }
+    }
+
+    fn subscribe_in(
+        names: &[&[u8]],
+        kind: SubKind,
+        cx: &mut ConnCx,
+        out: &mut ReplyStream,
+    ) -> Result<Vec<Vec<u8>>, Refusal> {
+        apply_subscribe(names, kind, HeldOn::ContextAlone, cx, out.open())
     }
 
     #[test]
     fn subscribe_frames_and_counts_are_redis_shaped() {
         let mut cx = cx(Protocol::Resp2);
         let mut out = ReplyStream::new(Vec::new());
-        let changes = apply_subscribe(&[b"a", b"b"], SubKind::Channel, &mut cx, out.open());
+        let changes = subscribe_in(&[b"a", b"b"], SubKind::Channel, &mut cx, &mut out);
         assert_eq!(
             out.as_bytes(),
             b"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n"
         );
-        assert_eq!(changes, vec![(b"a".to_vec(), true), (b"b".to_vec(), true)]);
+        assert_eq!(changes, Ok(vec![b"a".to_vec(), b"b".to_vec()]));
         // Re-subscribe: frame still emitted, no state change.
         let mut out = ReplyStream::new(Vec::new());
-        let changes = apply_subscribe(&[b"a"], SubKind::Channel, &mut cx, out.open());
+        let changes = subscribe_in(&[b"a"], SubKind::Channel, &mut cx, &mut out);
         assert_eq!(out.as_bytes(), b"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:2\r\n");
-        assert_eq!(changes, vec![(b"a".to_vec(), false)]);
+        assert_eq!(changes, Ok(Vec::new()));
         // Patterns join the same count.
         let mut out = ReplyStream::new(Vec::new());
-        apply_subscribe(&[b"n.*"], SubKind::Pattern, &mut cx, out.open());
+        subscribe_in(&[b"n.*"], SubKind::Pattern, &mut cx, &mut out).expect(FITS);
         assert_eq!(out.as_bytes(), b"*3\r\n$10\r\npsubscribe\r\n$3\r\nn.*\r\n:3\r\n");
     }
 
@@ -1084,7 +1181,7 @@ mod tests {
     fn resp3_confirmations_are_push_frames() {
         let mut cx = cx(Protocol::Resp3);
         let mut out = ReplyStream::new(Vec::new());
-        apply_subscribe(&[b"a"], SubKind::Channel, &mut cx, out.open());
+        subscribe_in(&[b"a"], SubKind::Channel, &mut cx, &mut out).expect(FITS);
         assert_eq!(out.as_bytes(), b">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n");
     }
 
@@ -1098,22 +1195,22 @@ mod tests {
     }
 
     #[test]
-    fn unsubscribe_bare_drops_in_subscription_order() {
+    fn unsubscribe_bare_drops_in_name_order() {
         let mut cx = cx(Protocol::Resp2);
         let mut out = ReplyStream::new(Vec::new());
-        apply_subscribe(&[b"z", b"a"], SubKind::Channel, &mut cx, out.open());
+        subscribe_in(&[b"z", b"a"], SubKind::Channel, &mut cx, &mut out).expect(FITS);
         let mut out = ReplyStream::new(Vec::new());
         let changes = apply_unsubscribe(None, SubKind::Channel, &mut cx, out.open());
-        assert_eq!(changes, vec![(b"z".to_vec(), true), (b"a".to_vec(), true)]);
-        assert!(cx.sub_channels.is_empty());
+        assert_eq!(changes, [b"a".to_vec(), b"z".to_vec()]);
+        assert!(cx.subscriptions.is_empty());
     }
 
     #[test]
     fn publish_fallback_replies_then_self_delivers_channel_before_pattern() {
         let mut cx = cx(Protocol::Resp3);
         let mut out = ReplyStream::new(Vec::new());
-        apply_subscribe(&[b"news.tech"], SubKind::Channel, &mut cx, out.open());
-        apply_subscribe(&[b"news.*"], SubKind::Pattern, &mut cx, out.open());
+        subscribe_in(&[b"news.tech"], SubKind::Channel, &mut cx, &mut out).expect(FITS);
+        subscribe_in(&[b"news.*"], SubKind::Pattern, &mut cx, &mut out).expect(FITS);
         let mut out = ReplyStream::new(Vec::new());
         publish_fallback(b"news.tech", b"hi", &mut cx, out.open());
         // Oracle-pinned order: the receiver count precedes the push frames.
@@ -1249,7 +1346,7 @@ mod tests {
         // Pattern-bearing cells join the target set for matching channels.
         ps.apply_delta(SubKind::Pattern, b"c*", 2, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1, 2]);
-        assert_eq!(ps.fan_targets(b"other", 3), vec![]);
+        assert!(ps.fan_targets(b"other", 3).is_empty());
         assert_eq!(ps.live_pattern_count(), 1);
         // Deltas unwind exactly.
         ps.apply_delta(SubKind::Channel, b"ch", 1, -1);
