@@ -45,6 +45,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "root_decode"
+path = "fuzz_targets/root_decode.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 
 [[bin]]

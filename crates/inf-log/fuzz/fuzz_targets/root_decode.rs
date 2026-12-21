@@ -1,0 +1,122 @@
+//! Root frame fuzz target (ADR-0225 D2): the root is boot-path input, so
+//! the one reader of its frames and the fold behind it take arbitrary bytes
+//! without panic. The input is a file's bytes from a frame's place on; each
+//! whole frame's place is followed by the next. Oracles:
+//!
+//! 1. Every place answers a frame, a failed frame or a named error.
+//! 2. Canonicality: a frame that reads whole re-encodes to its own bytes,
+//!    and the batch it holds is one the encoder's constructor takes.
+//! 3. An encoded batch decodes to itself.
+//! 4. `durable` is at most the frame's own offset: one byte earlier the same
+//!    bytes are refused, `DurableAhead`.
+//! 5. The fold takes each whole frame or refuses it with nothing changed,
+//!    and what it derives agrees with what it holds: the lowest live start,
+//!    each named object, one `counted` row an end.
+//!
+//! It shares the codec, so it is the codec's consistency; the evidence of
+//! the bytes is the hand-written vectors of `tests/root_vectors.rs`, which
+//! are this target's seeds.
+#![no_main]
+
+use std::cell::Cell;
+
+use inf_log::root::{
+    FrameRead, ListRefused, ObjectList, ObjectRef, RootBatch, RootDecodeError, RootEdit, RootFold,
+    RootFrame, RootFrameBuffer, SectionId, SectionList, read_frame,
+};
+use libfuzzer_sys::fuzz_target;
+
+/// Frames one input is walked through: a bound on the work an input buys.
+const FRAMES_MAX: usize = 16;
+
+thread_local! {
+    /// One buffer a fuzzing thread, as a cell has one.
+    static BUFFER: Cell<Option<RootFrameBuffer>> = const { Cell::new(None) };
+}
+
+/// An edit's lists as a sender holds them: items, not a frame's bytes.
+type Items = (Vec<ObjectRef>, Vec<ObjectRef>, Vec<SectionId>);
+
+fn items(edit: &RootEdit<'_>) -> Items {
+    match edit {
+        RootEdit::Ckpt { adds, drops, .. } => {
+            (adds.iter().collect(), drops.iter().collect(), vec![])
+        }
+        RootEdit::Drop { drops, .. } => (vec![], drops.iter().collect(), vec![]),
+        RootEdit::Lease { sections, .. } => (vec![], vec![], sections.iter().collect()),
+        _ => (vec![], vec![], vec![]),
+    }
+}
+
+/// The edit a sender states from those items: each list through its
+/// constructor, so an order the reader let through is refused here.
+fn restated<'a>(edit: RootEdit<'a>, items: &'a Items) -> Result<RootEdit<'a>, ListRefused> {
+    Ok(match edit {
+        RootEdit::Ckpt { section, start, floor_unix_ms, .. } => RootEdit::Ckpt {
+            section,
+            start,
+            floor_unix_ms,
+            adds: ObjectList::new(&items.0)?,
+            drops: ObjectList::new(&items.1)?,
+        },
+        RootEdit::Drop { section, end, .. } => {
+            RootEdit::Drop { section, end, drops: ObjectList::new(&items.1)? }
+        }
+        RootEdit::Lease { id, class, cut, .. } => {
+            RootEdit::Lease { id, class, cut, sections: SectionList::new(&items.2)? }
+        }
+        listless => listless,
+    })
+}
+
+fn round_trip(frame: &RootFrame<'_>, bytes: &[u8]) {
+    assert_eq!(frame.edits().count(), frame.count() as usize, "a whole frame holds its count");
+    let held: Vec<Items> = frame.edits().map(|edit| items(&edit)).collect();
+    let edits: Result<Vec<RootEdit<'_>>, ListRefused> =
+        frame.edits().zip(&held).map(|(edit, items)| restated(edit, items)).collect();
+    let edits = edits.expect("a whole frame's lists are lists a sender states");
+    let batch = RootBatch::new(&edits).expect("a whole frame's edits are a batch");
+    let buffer = BUFFER.take().unwrap_or_else(|| RootFrameBuffer::reserve().expect("one buffer"));
+    let mut builder = buffer.begin(frame.durable(), frame.epoch());
+    builder.append(&batch).expect("a batch alone fits its frame");
+    let lease = builder.seal().expect("a frame of one batch seals");
+    assert_eq!(lease.bytes(), bytes, "canonical: decode, then encode, is identity");
+    assert_eq!(lease.frame(), *frame, "an encoded batch decodes to itself");
+    BUFFER.set(Some(lease.release()));
+}
+
+fn derived_agree(fold: &RootFold) {
+    let lowest = fold.sections().map(|(_, section)| section.start()).min();
+    assert_eq!(fold.lowest_start(), lowest, "the lowest live start");
+    for (_, section) in fold.sections() {
+        assert!(section.objects().all(|object| fold.names(object)), "a named object is named");
+    }
+    let rows = fold.counted();
+    assert!(rows.windows(2).all(|pair| pair[0].end != pair[1].end), "one row an end");
+}
+
+fuzz_target!(|data: &[u8]| {
+    let mut fold = RootFold::new();
+    let mut rest = data;
+    for _ in 0..FRAMES_MAX {
+        // The greatest offset: no `durable` is ahead of it, so every later
+        // row is reached.
+        let frame = match read_frame(rest, u64::MAX) {
+            FrameRead::Whole(frame) => frame,
+            FrameRead::Failed(_) | FrameRead::Err(_) => return,
+        };
+        let (bytes, behind) = rest.split_at(frame.length_bytes() as usize);
+        round_trip(&frame, bytes);
+        if let Some(before) = frame.durable().checked_sub(1) {
+            let ahead = RootDecodeError::DurableAhead { at: before, durable: frame.durable() };
+            assert_eq!(read_frame(rest, before), FrameRead::Err(ahead));
+        }
+        assert_eq!(read_frame(rest, frame.durable()), FrameRead::Whole(frame));
+        let before = fold.clone();
+        match fold.apply(&frame) {
+            Ok(()) => derived_agree(&fold),
+            Err(_) => assert_eq!(fold, before, "a refused frame changes nothing"),
+        }
+        rest = behind;
+    }
+});

@@ -2,6 +2,7 @@
 
 use inf_foundation::bounded::{Cap, CapFill};
 
+use crate::root::{ROOT_EDIT_HEADER_BYTES, ROOT_FRAME_HEADER_BYTES};
 use crate::staging::MAX_FRAMES_IN_FLIGHT;
 use crate::tier::{ROUND_OPS_MAX, TIER_BATCH_FRAMES, TIER_BATCH_PAYLOAD_BYTES, TIER_FRAME_BYTES};
 
@@ -242,3 +243,37 @@ const _: () = assert!(LISTING_BATCH_BYTES <= u16::MAX as usize, "a name end fits
 /// (`SimDisk::calls_unlogged`), not kept, so an oracle reading the log finds
 /// it incomplete and refuses to judge it.
 pub const SIM_DISK_CALLS_LOGGED_MAX: usize = 1 << 16;
+
+/// A root frame's bytes, header in: 4 MiB (ADR-0225 D2). A format bound: a
+/// build that reads a smaller one fails a larger frame as torn, so it moves
+/// only with the format epoch. Owner: the root's codec; the encoder and the
+/// reader import it. Crossing: at the encoder a typed refusal,
+/// `PastFrame::Bytes`: no batch past it exists, and what its commander then
+/// does is that commander's. At the reader a failed frame, `FailedFrame::Len`.
+pub const ROOT_FRAME_BYTES_MAX: u32 = 4 << 20;
+
+/// The edits one root frame holds (ADR-0225 D2). Owner: the root's codec.
+/// Crossing: at the encoder a typed refusal, `PastFrame::Edits`; at the
+/// reader a typed refusal of the open, `PastBound` on the edits' row.
+pub const ROOT_FRAME_EDITS_MAX: u32 = 4_096;
+
+/// A `drop` edit with no object: its header and its body's fixed part.
+const ROOT_DROP_EDIT_BYTES: u32 = ROOT_EDIT_HEADER_BYTES + 20;
+
+/// The items one list of a root edit holds: the most a `drop` alone in a
+/// frame holds, nine bytes an object. Owner: the root's codec. Crossing: at
+/// the encoder a typed refusal, `ListRefused::PastBound`, so a `drop` lists
+/// no more; at the reader a typed refusal of the open, `PastBound` on the
+/// list's row.
+pub const ROOT_LIST_ITEMS_MAX: u32 =
+    (ROOT_FRAME_BYTES_MAX - ROOT_FRAME_HEADER_BYTES - ROOT_DROP_EDIT_BYTES) / 9;
+
+const _: () = assert!(ROOT_LIST_ITEMS_MAX == 466_027, "the list row is the drop's own");
+const _: () = assert!(
+    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * 37 <= ROOT_FRAME_BYTES_MAX,
+    "a frame of the largest fixed edit at every place is inside the byte row"
+);
+const _: () = assert!(
+    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * 55 <= ROOT_FRAME_BYTES_MAX,
+    "a commit that names an image in and out at every section is inside the byte row"
+);
