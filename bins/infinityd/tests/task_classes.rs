@@ -22,6 +22,8 @@
     reason = "test target: the node's stderr file and the signal commands, not cell code"
 )]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -30,17 +32,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: u16 = 2;
-
-/// A reply read's hang bound.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long the node may take to retire the slots of closed subscribers and
-/// admit clients again: a few iterations, so the bound is slack by orders of
-/// magnitude. A hang bound, never the verdict.
-const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Redis's reply past `maxclients` (networking.c), then a close.
 const MAXCLIENTS_REFUSAL: &[u8] = b"-ERR max number of clients reached\r\n";
@@ -88,7 +82,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -104,7 +98,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -115,7 +109,7 @@ impl Server {
 
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         stream.set_nodelay(true).expect("nodelay");
         stream
     }
@@ -335,14 +329,14 @@ impl Churn<'_> {
     /// full, or one whose closed subscribers' slots are not yet vacated)
     /// leaves the client closed, and the next one tries again.
     fn fill(&mut self, what: &str) {
-        let deadline = Instant::now() + SETTLE_DEADLINE;
+        let deadline = hang::Deadline::hang("the cells' refill to their share");
         while !self.full() {
             let mut stream = self.server.connect();
             stream.write_all(&wire(&[b"CLIENT", b"ID"])).expect("write");
             if let Admission::Admitted { cell } = admission(&mut stream) {
                 self.keep(cell, stream);
             }
-            assert!(Instant::now() < deadline, "{what}: the cells never refilled to their share");
+            deadline.check(|| format!("{what}: the cells never refilled to their share"));
         }
     }
 
@@ -413,7 +407,7 @@ fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
         closed += held.subscribers.len();
         held.subscribers.clear();
     }
-    let deadline = Instant::now() + SETTLE_DEADLINE;
+    let deadline = hang::Deadline::hang("the closed subscribers' patterns");
     for (cell, held) in churn.cells.iter_mut().enumerate() {
         let held = held.as_mut().expect("a probe on every cell");
         loop {
@@ -421,11 +415,12 @@ fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
             if patterns == 0 {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "cell {cell}: {patterns} patterns still counted {SETTLE_DEADLINE:?} after every \
+            deadline.check(|| {
+                format!(
+                    "cell {cell}: {patterns} patterns still counted after every \
                  subscriber closed"
-            );
+                )
+            });
             std::thread::sleep(Duration::from_millis(20));
         }
     }

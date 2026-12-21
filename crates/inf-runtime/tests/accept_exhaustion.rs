@@ -10,6 +10,9 @@
 
 #![cfg(any(target_os = "macos", all(target_os = "linux", feature = "uring")))]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::IntoRawFd;
 use std::time::{Duration, Instant};
@@ -37,6 +40,7 @@ fn make_driver() -> impl BackendDriver {
 }
 
 const ACCEPT_TOKEN: u32 = 1;
+// nextest-clock: a poll's interval; pump_until's loop has a Deadline
 const PARK: Duration = Duration::from_millis(20);
 
 fn pump(
@@ -55,7 +59,7 @@ fn pump_until(
     out: &mut Vec<Completion>,
     pred: impl Fn(&Completion) -> bool,
 ) -> Vec<Completion> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("a completion");
     let mut seen = Vec::new();
     loop {
         let mut got = pump(driver, pool, out);
@@ -64,7 +68,7 @@ fn pump_until(
         if hit {
             return seen;
         }
-        assert!(Instant::now() < deadline, "timed out; saw: {seen:?}");
+        deadline.check(|| format!("timed out; saw: {seen:?}"));
     }
 }
 
@@ -231,6 +235,7 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
     assert!(errors.is_empty(), "parked: no re-arm into the same failure, got {errors:?}");
     assert!(idle_pumps >= 24, "parked pumps deliver nothing: {idle_pumps} of 25 were idle");
     assert!(
+        // nextest-clock: a lower bound on an elapsed time: load only lengthens it
         held >= PARK * 20,
         "a parked arm parks the driver for its timeout; 25 pumps took {held:?}"
     );

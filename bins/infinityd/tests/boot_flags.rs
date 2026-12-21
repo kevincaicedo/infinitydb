@@ -22,6 +22,8 @@
 //! the box down. The cases must exit at the parser, before any cell or
 //! mesh allocation, so the cap is invisible to a correct binary.
 #![cfg(target_os = "linux")]
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 

@@ -1412,7 +1412,8 @@ fn run_durable(
                  sidecars {}; torn plants {}), arms [ckpt_downgrades {} bound_splits {} waits_fill \
                  {} waits_group {} plant_fired {}], log oracles [idle_tick_violations {} \
                  frames_awaiting_max {} fsync_entries_max {} write_through_entries_max {} \
-                 hold_episode_violations {}], clean stop [steps {} replay_records {}], trace {} \
+                 hold_episode_violations {}], \
+                 clean stop [steps {} drain_ms {} replay_records {}], trace {} \
                  bytes, hash {:#018x}",
                 report.commands_done,
                 report.scheduler_steps,
@@ -1443,6 +1444,7 @@ fn run_durable(
                 report.write_through_entries_max,
                 report.hold_episode_violations,
                 report.clean_stop_steps,
+                report.clean_stop_drain_ms,
                 report.clean_stop_replay_records,
                 report.trace.len(),
                 report.trace_hash

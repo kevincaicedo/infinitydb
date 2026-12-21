@@ -130,7 +130,10 @@ fn the_harness_copies_are_infinityds_defaults() {
     shipped(format!("buf_size: {RECEIVE_BUFFER_BYTES},"));
     shipped(format!("if args.cells.get() > 1 {{ {DEFAULT_PARK_US} }}"));
     // The stop deadline is the server's drain default plus 5 s.
-    shipped("shutdown_timeout_ms: 10_000,".into());
+    shipped("shutdown_timeout_ms: inf_server::limits::SHUTDOWN_TIMEOUT_MS_DEFAULT,".into());
+    let limits = include_str!("../../../../../crates/inf-server/src/limits.rs");
+    let drain = "pub const SHUTDOWN_TIMEOUT_MS_DEFAULT: u64 = 10_000;";
+    assert!(limits.contains(drain), "the drain's default moved from 10 s: re-derive the bills");
     assert_eq!(GRACEFUL_STOP_DEADLINE_S, 10 + 5);
 }
 

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::net::TcpStream;
-use std::time::Duration;
 
 use crate::loop_histogram::{REPLY_BYTES_MAX, Snapshot};
 use crate::resp::{connect, parse_info, request_bounded};
@@ -19,8 +18,6 @@ impl LoopScraper {
         let mut streams = BTreeMap::new();
         for _ in 0..512 {
             let mut stream = connect("127.0.0.1", port)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
-            stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
             let info =
                 parse_info(&request_bounded(&mut stream, &[b"INFO", b"server"], REPLY_BYTES_MAX)?);
             let cell = info

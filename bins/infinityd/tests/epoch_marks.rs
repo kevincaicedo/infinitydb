@@ -16,6 +16,8 @@
 // put a few KiB of record legs in a tiered window of at least its 3 MiB
 // MEM-BUDGET; no write parks (ADR-0053 D4), so the stall bound is never read.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -25,7 +27,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: u16 = 2;
 const KEYS: usize = 64;
@@ -61,7 +63,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -77,7 +79,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -92,7 +94,7 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
@@ -151,12 +153,12 @@ fn field(info: &str, name: &str) -> u64 {
 /// One connection per cell, keyed by the cell it landed on.
 fn connection_per_cell(port: u16) -> BTreeMap<u64, Client> {
     let mut cells = BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection on each cell");
     while cells.len() < usize::from(CELLS) {
         let mut client = Client::connect(port);
         let cell = field(&client.info("server"), "cell");
         cells.entry(cell).or_insert(client);
-        assert!(Instant::now() < deadline, "only cells {:?} answered", cells.keys());
+        deadline.check(|| format!("only cells {:?} answered", cells.keys()));
     }
     cells
 }
@@ -224,7 +226,7 @@ fn a_burst_in_one_everysec_period_holds_few_marks_and_reclaims_every_death() {
         held = held.max(high_water);
     }
     assert!(held >= 2, "VACUOUS: the owning cell's marks never held two");
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = hang::Deadline::hang("the extents' reclaim");
     loop {
         let reclaimed: u64 = cells
             .values_mut()
@@ -234,7 +236,7 @@ fn a_burst_in_one_everysec_period_holds_few_marks_and_reclaims_every_death() {
             break;
         }
         assert!(reclaimed < KEYS as u64, "{reclaimed} extents reclaimed for {KEYS} deaths");
-        assert!(Instant::now() < deadline, "{reclaimed} of {KEYS} extents reclaimed after 20 s");
+        deadline.check(|| format!("{reclaimed} of {KEYS} extents reclaimed"));
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(server);

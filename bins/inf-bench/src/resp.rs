@@ -143,11 +143,19 @@ pub fn parse_info(reply: &[u8]) -> BTreeMap<String, String> {
     map
 }
 
+/// How long a client's read or write may block: a hang bound, the tests' own
+/// value, since a test target compiles this client.
+// nextest-clock: a client's hang bound, past which it returns a typed error
+const IO_HANG: Duration = Duration::from_secs(300);
+
 /// Connects with timeouts + NODELAY.
 pub fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
     let stream = TcpStream::connect((host, port)).map_err(|e| format!("connect: {e}"))?;
     stream.set_nodelay(true).map_err(|e| format!("nodelay: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| format!("timeout: {e}"))?;
+    // nextest-clock: the client's hang bound, past which it returns a typed error
+    stream.set_read_timeout(Some(IO_HANG)).map_err(|e| format!("timeout: {e}"))?;
+    // nextest-clock: the client's hang bound, past which it returns a typed error
+    stream.set_write_timeout(Some(IO_HANG)).map_err(|e| format!("timeout: {e}"))?;
     Ok(stream)
 }
 

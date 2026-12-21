@@ -11,6 +11,9 @@
 //! iteration histogram. Uses a null in-memory driver — backend behavior has
 //! its own conformance suite.
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
@@ -304,10 +307,10 @@ fn armed_timer_fires_through_the_loop() {
     let (mut lp, owners) = test_loop_owning(config, 1);
     let owner = owners.into_iter().next().expect("an owner");
     let mut plane = TimerPlane { owner, fired: Vec::new(), armed: false };
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("the timer");
     while plane.fired.is_empty() {
         lp.run_iteration(&mut plane).expect("iteration");
-        assert!(std::time::Instant::now() < deadline, "timer never fired");
+        deadline.check(|| "timer never fired".to_owned());
     }
     assert_eq!(plane.fired, vec![0], "the owner's route");
     assert_eq!(lp.armed_timers(), 0, "a completed arm leaves its owner idle");
@@ -328,6 +331,7 @@ fn tripwires_report_the_frozen_names() {
             "cqes_per_reap",
             "cmds_per_iter",
             "fabric_msgs_per_batch",
+            // nextest-clock: a name in a list, no time read
             "loop_iter_p999_us"
         ]
     );

@@ -15,6 +15,8 @@
 //! nothing (ADR-0200 D7).
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -24,7 +26,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: usize = 4;
 
@@ -65,7 +67,7 @@ fn start(dir: &Path) -> Server {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         let text = std::fs::read_to_string(&stderr).unwrap_or_default();
         if let Some(status) = child.try_wait().expect("try_wait") {
@@ -80,7 +82,7 @@ fn start(dir: &Path) -> Server {
         {
             return Server { child, port };
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -100,7 +102,7 @@ struct Conn(BufReader<TcpStream>);
 impl Conn {
     fn open(port: u16) -> Option<Conn> {
         let s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+        s.set_read_timeout(Some(hang::HANG)).ok()?;
         Some(Conn(BufReader::new(s)))
     }
 
@@ -236,7 +238,7 @@ fn create_reaches_ready_on_every_cell_and_list_folds_them() {
         ok(&c.call(&["JSON.SET", &key, "$", &format!("{{\"price\":{i}}}")]));
     }
     ok(&c.call(&["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"]));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index on every cell");
     loop {
         // A fresh connection each poll: the listener spreads them across
         // the cells, and each answers the node's fold.
@@ -252,7 +254,7 @@ fn create_reaches_ready_on_every_cell_and_list_folds_them() {
         if folded.iter().all(|(_, r)| r[0].1 == "ready" && r[0].2 == "ready") {
             break;
         }
-        assert!(Instant::now() < deadline, "not ready on every cell: {folded:?}");
+        deadline.check(|| format!("not ready on every cell: {folded:?}"));
         std::thread::sleep(Duration::from_millis(20));
     }
     // A served copy on every cell: its bit set, kept, parked by nothing, no
@@ -296,7 +298,7 @@ fn create_refusals_answer_their_lines_and_change_nothing() {
 
 /// Polls `LIST` on fresh connections until `done` holds of its fold.
 fn until(port: u16, what: &str, done: impl Fn(&[(i64, Vec<Row>, (i64, i64))]) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's state on every cell");
     loop {
         let mut poll = Conn::open(port).expect("connect");
         let folded = cells(&poll.call(&["INF.IDX", "LIST"]));
@@ -304,7 +306,7 @@ fn until(port: u16, what: &str, done: impl Fn(&[(i64, Vec<Row>, (i64, i64))]) ->
         if done(&folded) {
             return;
         }
-        assert!(Instant::now() < deadline, "{what}: {folded:?}");
+        deadline.check(|| format!("{what}: {folded:?}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -386,7 +388,7 @@ fn the_lifecycle_returns_memory_to_its_baseline() {
     assert!(folded.iter().all(|(_, r, _)| r.is_empty()), "no cell holds it: {folded:?}");
     // `INFO` first, then the fold: the queues only drain after the `DROP`, so
     // chunks still queued at the fold were queued at the `INFO` read too.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("a reclaim queue");
     loop {
         let bytes = idx_tree_bytes(&mut c);
         let folded = cells(&poll.call(&["INF.IDX", "LIST"]));
@@ -394,12 +396,12 @@ fn the_lifecycle_returns_memory_to_its_baseline() {
             break;
         }
         assert!(bytes > baseline, "a reclaiming tree's bytes left the attribution: {folded:?}");
-        assert!(Instant::now() < deadline, "a reclaim queue never emptied");
+        deadline.check(|| "a reclaim queue never emptied".to_owned());
         std::thread::sleep(Duration::from_millis(5));
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the trees' reclaim");
     while idx_tree_bytes(&mut c) != baseline {
-        assert!(Instant::now() < deadline, "the trees' bytes never came back to the baseline");
+        deadline.check(|| "the trees' bytes never came back to the baseline".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     }
     err(&c.call(&["INF.IDX", "DROP", "by_price", "ON", "docs"]), "ERR unknown index");

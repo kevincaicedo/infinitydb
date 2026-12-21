@@ -17,6 +17,8 @@
 //! namespace's cold gate.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -27,7 +29,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: u16 = 2;
 /// Keys each connection writes: enough that both cells own some.
@@ -89,7 +91,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, _dir: dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -105,7 +107,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -120,7 +122,7 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
@@ -179,12 +181,12 @@ fn field(info: &str, name: &str) -> u64 {
 /// One connection per cell, keyed by the cell it landed on.
 fn connection_per_cell(port: u16) -> BTreeMap<u64, Client> {
     let mut cells = BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection on each cell");
     while cells.len() < usize::from(CELLS) {
         let mut client = Client::connect(port);
         let cell = field(&client.info("server"), "cell");
         cells.entry(cell).or_insert(client);
-        assert!(Instant::now() < deadline, "only cells {:?} answered", cells.keys());
+        deadline.check(|| format!("only cells {:?} answered", cells.keys()));
     }
     cells
 }
