@@ -149,17 +149,23 @@ fn read_whole(rig: &mut Rig, client: &mut Client, length: usize) -> String {
     read
 }
 
-/// Runs `verb` over `names` in commands of 1,000, checking each confirmation; `held` is the count
+/// `SUBSCRIBE` or `UNSUBSCRIBE` of `names` in commands of 1,000, checking each confirmation; `held` is the count
 /// before the first.
-fn run(rig: &mut Rig, client: &mut Client, verb: &str, names: &[Vec<u8>], held: usize) {
-    let gains = verb == "SUBSCRIBE";
+fn run(rig: &mut Rig, client: &mut Client, does: SubVerb, names: &[Vec<u8>], held: usize) {
+    let verb = match does {
+        SubVerb::Subscribe => "SUBSCRIBE",
+        SubVerb::Unsubscribe => "UNSUBSCRIBE",
+    };
     let mut count = held;
     for command in names.chunks(COMMAND_NAMES) {
         let mut argv: Vec<&[u8]> = vec![verb.as_bytes()];
         argv.extend(command.iter().map(Vec::as_slice));
         let mut want = String::new();
         for name in command {
-            count = if gains { count + 1 } else { count - 1 };
+            count = match does {
+                SubVerb::Subscribe => count + 1,
+                SubVerb::Unsubscribe => count - 1,
+            };
             want += &client.confirmed(&verb.to_ascii_lowercase(), name, count);
         }
         client.send(rig, &[&argv]);
@@ -190,9 +196,9 @@ fn a_names_work_does_not_grow_with_the_names_held() {
         let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
         let names = names(count, 8, false);
         let _ = SetReads::take();
-        run(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
-        run(&mut rig, &mut client, "UNSUBSCRIBE", &names, count);
-        run(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names, 0);
+        run(&mut rig, &mut client, SubVerb::Unsubscribe, &names, count);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names, 0);
         run_bare(&mut rig, &mut client, &names);
         SetReads::take()
     };
@@ -216,7 +222,7 @@ fn an_iteration_and_a_mirror_read_no_name() {
         let mut rig = Rig::new(2);
         let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
         let names = names(count, 8, false);
-        run(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names, 0);
         settle(&mut rig);
         let _ = SetReads::take();
         let index = index_reads(&rig);
@@ -232,7 +238,7 @@ fn an_iteration_and_a_mirror_read_no_name() {
         assert_eq!(read_whole(&mut rig, &mut client, 64 * 5), "+OK\r\n".repeat(64));
         assert_eq!(SetReads::take().entries, 0, "subs-mirror-reads: {count} names held");
         // The set was put back whole.
-        run(&mut rig, &mut client, "UNSUBSCRIBE", &names[..1], count);
+        run(&mut rig, &mut client, SubVerb::Unsubscribe, &names[..1], count);
     }
 }
 
@@ -360,11 +366,11 @@ fn a_script_answers_as_the_model() {
                 3 => (b"PUNSUBSCRIBE", names(true, 1)),
                 _ => (b"PUBLISH", names(false, 1)),
             };
-            let bare = verb.ends_with(b"UNSUBSCRIBE") && below(8) == 0;
+            let bare = matches!(step, 2 | 3) && below(8) == 0;
             let names: Vec<&[u8]> = names.iter().filter(|_| !bare).map(Vec::as_slice).collect();
             argv.push(verb.to_vec());
             argv.extend(names.iter().map(|name| name.to_vec()));
-            if verb == b"PUBLISH" {
+            if step > 3 {
                 if below(2) == 0 {
                     let channel = std::str::from_utf8(&names[0][1..]).expect("a digit");
                     want += &model.publish(channel.parse().expect("a channel"), b"m");
@@ -374,7 +380,7 @@ fn a_script_answers_as_the_model() {
                     argv = asked;
                     want += &reply;
                 }
-            } else if verb.ends_with(b"UNSUBSCRIBE") {
+            } else if step > 1 {
                 want += &model.unsubscribe(verb, &names);
             } else {
                 want += &model.subscribe(verb, &names);
