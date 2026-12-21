@@ -42,6 +42,7 @@ pub mod heap;
 #[allow(unsafe_code)]
 mod hold;
 pub mod limits;
+pub mod lines;
 #[allow(unsafe_code)]
 pub mod net;
 mod reactor;
