@@ -3316,6 +3316,11 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
+  # A tier flush that wedges ends the R3-exit legs (CR-A240-01): at the first -STALLED where every
+  # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
+  # round and no other.
+  "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write TIER_FILL_WEDGED:"
+  "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write TIER_FILL_STALLED:"
   # The sweep counts each visit that keeps a connection the server owes past its clock
   # (`idle_sweep_deferrals_cell`, ADR-0193 D4), the instrument's liveness. Planted, the visit
   # is kept and not counted, and the held client's test reads no deferral.

@@ -5988,8 +5988,16 @@ struct TierFill {
 /// selected a tiered namespace, `pause` between writes, then reads each key's
 /// presence back: a write acknowledged `+OK` is there, one answered the typed
 /// `-STALLED` mutated nothing and is absent (ADR-0053 D4). Any other reply
-/// fails the test.
-fn fill_tier_namespace(c: &mut TcpStream, prefix: &str, count: usize, pause: Duration) -> TierFill {
+/// fails the test. So does a flush that wedged: the first `-STALLED` where
+/// `stalls` bounds every round, and one past the leg's `deadline` where it
+/// bounds none, as each stall costs its whole `TAIL-STALL-TIMEOUT`.
+fn fill_tier_namespace(
+    c: &mut TcpStream,
+    prefix: &str,
+    (count, pause): (usize, Duration),
+    stalls: RoundsUnderTheCeiling,
+    deadline: &hang::Deadline,
+) -> TierFill {
     let value = vec![b'x'; 64 << 10];
     let mut fill = TierFill::default();
     for key in keys_on_cell(2, 0, prefix, count) {
@@ -6001,6 +6009,12 @@ fn fill_tier_namespace(c: &mut TcpStream, prefix: &str, count: usize, pause: Dur
             fill.acked.push(key);
         } else if reply.starts_with(b"-STALLED ") {
             fill.stalled.push(key);
+            let (acked, stalled) = (fill.acked.len(), fill.stalled.len());
+            let state = || format!("{prefix}: {acked} acked, {stalled} stalled");
+            if stalls == RoundsUnderTheCeiling::Bounded {
+                panic!("TIER_FILL_STALLED: {}{}", state(), stalled_diagnosis(c));
+            }
+            deadline.check(|| format!("TIER_FILL_WEDGED: {}{}", state(), stalled_diagnosis(c)));
         } else {
             panic!("{prefix}: a write answered {:?}", String::from_utf8_lossy(&reply));
         }
@@ -6057,12 +6071,15 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
     // thread, each writer owns its own stream.
     let mut heavy_conn = conn_on_cell_use(&node, 0, b"t8");
     let mut light_conn = conn_on_cell_use(&node, 0, b"t1");
+    let deadline = &hang::Deadline::hang("both namespaces' fills");
     let (heavy, light) = std::thread::scope(|scope| {
         let heavy = scope.spawn(|| {
-            fill_tier_namespace(&mut heavy_conn, "exit8", leg.heavy_writes, Duration::ZERO)
+            let shape = (leg.heavy_writes, Duration::ZERO);
+            fill_tier_namespace(&mut heavy_conn, "exit8", shape, leg.stalls, deadline)
         });
         let light = scope.spawn(|| {
-            fill_tier_namespace(&mut light_conn, "exit1", leg.light_writes, leg.light_pause)
+            let shape = (leg.light_writes, leg.light_pause);
+            fill_tier_namespace(&mut light_conn, "exit1", shape, leg.stalls, deadline)
         });
         (heavy.join().expect("thread"), light.join().expect("thread"))
     });
@@ -6103,9 +6120,8 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
         let (acked, stalled) = (fill.acked.len(), fill.stalled.len());
         let longest_wait_ms = fill.longest_wait_ms;
         println!("{name}: {acked} acked, {stalled} stalled, longest wait {longest_wait_ms} ms");
-        if leg.stalls == RoundsUnderTheCeiling::Bounded {
-            assert_eq!(stalled, 0, "{}: every write of {name} is acknowledged", leg.tag);
-        }
+        // 64 values fill `MEM-BUDGET` (4 MiB): one past it was acknowledged.
+        assert!(acked > 64, "TIER_FILL_PAST_BUDGET: {}: {name}: {acked} acked", leg.tag);
     }
     let unattainable = info_field(&persistence, "io_budget_unattainable_tier_flush");
     let contended = info_field(&tiering, "tier_turn_contended");
@@ -6155,7 +6171,7 @@ fn a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write()
 /// `1mb` namespace's round outlasted every interval, so the `8mb` one
 /// waited for the other's whole backlog and timed out.
 #[test]
-fn two_backlogged_tiered_namespaces_at_the_256_cell_share_acknowledge_every_write() {
+fn two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
         tag: "tier-exit-256-share",
         model: reference_share_at_256_cells(),
