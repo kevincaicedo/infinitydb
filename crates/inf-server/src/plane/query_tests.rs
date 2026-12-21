@@ -1399,7 +1399,8 @@ fn a_page_holds_its_stream_entry_from_its_first_leg_to_its_end() {
     let page = rig.written(0, CONN)[before..].to_vec();
     assert!(page.starts_with(b"*2\r\n"), "the page's rows");
     assert!(!entry_out(&rig), "entry-kept: a page of rows kept its entry");
-    let _ = wire_call(&mut rig, CONN, &[b"INF.QL", b"SELECT"], b"\r\n");
+    let refused = wire_call(&mut rig, CONN, &[b"INF.QL", b"SELECT *"], b"\r\n");
+    assert!(refused.starts_with(b"-"), "engagement: the statement is refused");
     assert!(!entry_out(&rig), "entry-kept: a refused statement kept its entry");
 }
 
