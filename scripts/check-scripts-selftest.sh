@@ -46,8 +46,9 @@ unset CARGO_TARGET_DIR
 early_reader_forms() {
     awk '
         BEGIN {
-            quiet = "[|][ \t]*grep([ \t]+-[A-Za-z]+)*[ \t]+(-[A-Za-z]*q|--quiet|--silent)"
-            first = "[|][ \t]*head([ \t)]|$)"
+            pipe = "(^|[^|])[|]&?[ \t]*([A-Z_]+=[^ \t]*[ \t]+|command[ \t]+)?"
+            quiet = pipe "[ef]?grep[ \t]([^|;)]*[ \t])?(-[A-Za-z]*(q[A-Za-z]*|m[ \t]*[0-9]+)|--quiet|--silent|--max-count=?[0-9]*)([ \t;)]|$)"
+            first = pipe "head([ \t;)]|$)"
         }
         /^[ \t]*#/ { next }
         $0 ~ quiet || ($0 ~ first && $0 !~ /[|][|] true/) { found++; print FILENAME ":" FNR ": " $0 }
@@ -278,14 +279,15 @@ q=q
 hd=head
 er_n=0
 for er_line in "if printf '%s' \"\$tree\" | grep -$q '^inf-store v'; then" "a | grep -${q}E x" "a | grep -F${q}x x" \
-    "a |grep -i -$q x" "a | grep --${q}uiet x" "cite=\$(printf '%s' \"\$row\" | grep -o x | $hd -1)" "a | $hd"; do
+    "a |grep -i -$q x" "a | grep --${q}uiet x" \
+    "a | LC_ALL=C grep -$q x" "a | grep -e x -$q" "a |& grep -$q x" "a | grep -m""1 x" "cite=\$(printf '%s' \"\$row\" | grep -o x | $hd -1)" "a | $hd"; do
     er_n=$((er_n + 1))
     printf '%s\n' "$er_line" >"$work/early-reader-$er_n.sh"
     expect_red_because "early-readers: '$er_line' is refused (canary)" \
         "early-reader-$er_n.sh:1: " early_reader_forms "$work/early-reader-$er_n.sh"
 done
 printf '%s\n' "# a | grep -$q x" "grep -$q x file" "a | grep -E x >/dev/null" "a | $hd -5 || true" \
-    "a | grep x-$q" >"$work/early-reader-ok.sh"
+    "a | grep x-$q" "a || grep -$q x file" "a || $hd -1 file" >"$work/early-reader-ok.sh"
 expect green "early-readers: a comment, a file's own reader, a whole read and an unread status pass" \
     early_reader_forms "$work/early-reader-ok.sh"
 # The race itself: a writer past a pipe's size, its match on the first line.
@@ -12835,7 +12837,8 @@ expect_output "target-dirs: the OK line counts the files read, the lines and the
     "target-dirs census OK: [0-9][0-9]* files git lists read .*; [0-9][0-9]* lines naming cargo's output layout in [0-9][0-9]* rows and 0 cargo config files below the checkout, each a row: export [0-9]" \
     td .
 # A row of this tree's table removed: the tree is red on that row's lines.
-td_row=$(grep -v '^#' scripts/target-dirs.tsv | grep -m1 $'\troot\t')
+td_row=$(grep -v '^#' scripts/target-dirs.tsv | grep $'\troot\t')
+td_row=${td_row%%$'\n'*}
 td_file=${td_row%%$'\t'*}
 grep -vxF -- "$td_row" scripts/target-dirs.tsv >"$TDW/short.tsv"
 expect_red_because "target-dirs: this tree with a root row removed is red on its line" \
