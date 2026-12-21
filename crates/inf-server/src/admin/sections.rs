@@ -1478,7 +1478,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
 
 /// `INFO tiering` — this cell's slice of the M4 tiered-storage surface.
 ///
-/// Two shapes, deliberately: cell-aggregate `tiering_*` fields (the §3.3
+/// Two shapes, deliberately: cell-aggregate `tiering_*` fields (the
 /// degenerate-case contract: the `inf-bench` m4 rows assert, as a release
 /// blocker, that the fields their list names read zero on a node with no
 /// durable-tiered namespace), and one `tiering_ns<id>:` line per tiered

@@ -6265,7 +6265,10 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
         }
     };
     assert!(info_u64(&info, "manifests_published") >= 1, "manifest published: {info}");
-    assert!(info_u64(&info, "segments_truncated") >= 2, "both sealed segments truncated from the manifest: {info}");
+    assert!(
+        info_u64(&info, "segments_truncated") >= 2,
+        "both sealed segments truncated from the manifest: {info}"
+    );
 
     // Writes stopped: let the in-flight (paced — ADR-0221 D11) cycle drain,
     // then every sample must hold the steady-state bound — interval
