@@ -1456,6 +1456,10 @@ ordered_rows=(
   # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_interval_is_due_still RefusedRename seed 0: the ended attempt was not counted"
+  # A `ckpt` states the greater of its image's begin and its section's own start: a section
+  # created inside the walk keeps its `create`'s (ADR-0225 D5). Planted, every `ckpt` of a
+  # commit states the begin.
+  "inf_canary_ckpt_start_by_begin crate-test inf-server lib each_descriptor_states_its_batch A CKPT STATED A START BELOW ITS SECTION'S OWN"
   # A checkpoint asks for the log's sync once, at its footer's push (ADR-0221 D2).
   # Planted, every walk slice asks.
   "inf_canary_ckpt_sync_each_slice crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick the checkpoint asked for"
@@ -3150,6 +3154,9 @@ ordered_rows=(
   # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
   # each slice starts its sum over: a frame built in two slices seals another checksum.
   "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
+  # A batch is stated once, when its frame's content is fixed (ADR-0225 D2). Planted, the
+  # cell's fix states it again at each slice of the frame's build.
+  "inf_canary_root_fix_states_again crate-test inf-server lib a_fact_moved_between_two_slices_leaves_the_frame_s_bytes A FACT MOVED BETWEEN TWO SLICES MOVED THE FRAME"
   # A name is held dropped only once no live section names it (ADR-0220 D5). Planted, the
   # fold drops by the edit's own section: an image a second section names is a reclaimer's.
   "inf_canary_root_fold_drops_by_section crate-test inf-log test:root_fold a_name_is_held_dropped_only_once_no_live_section_names_it a live section names the image"

@@ -104,3 +104,14 @@ pub(crate) fn root_frame(lease: &RootFrameLease) -> StableBytes {
     // the lane has no path that frees the lease.
     unsafe { StableBytes::new(lease.bytes()) }
 }
+
+/// A test driver's read of a pushed op's bytes: what the kernel would write.
+/// Called inside the push of the op that carries `data`, where its lease is
+/// held (`root_frame`'s argument), and copied out before that push returns.
+#[cfg(test)]
+pub(crate) fn pushed(data: &StableBytes) -> Vec<u8> {
+    // SAFETY: the caller is the push of the op that carries `data`: the
+    // lane holds the frame's lease across it, so the bytes are live, at
+    // this address and unmodified for this read, which ends in the copy.
+    unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len() as usize) }.to_vec()
+}

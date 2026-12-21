@@ -148,3 +148,9 @@ Verified by: the lane's table test and its property test against a
 plain reference (`root_lane::tests`), which push every frame through
 this construction and read the op's length; no kernel reads the bytes
 until a plane starts a lane.
+
+`pushed`, a test's alone (`cfg(test)`), is the sixth block: a test
+driver's read of an op's bytes, as a kernel's write reads them. It is
+called inside the push of the op that carries them, where point 3 holds
+the lease, and copies them out before that push returns; the cell's root
+tests write a simulated file with it (`root_cell::tests`).
