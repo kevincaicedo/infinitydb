@@ -431,8 +431,9 @@ Status column tracks arrival.
   resume-key length gate, the seek (`Seek::After`, `Seek::Within` or
   `Seek::At` a `(key, ref)` pair, clamped to the lower edge;
   `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
-  the scan quota in work units (an entry **examined**, and the units of
-  the residual that the leg's `judge` debits from the same counter, not
+  the scan quota in work units (the leg's reading of its program, which
+  the counter opens with, an entry **examined**, and the units of the
+  residual that the leg's `judge` debits from the same counter, not
   matches), then `peek` of a candidate. `consume(peeked)` is the only
   call that moves the frontier `F`, so a match the caller could not take
   is met again by the next page.
@@ -454,8 +455,11 @@ Status column tracks arrival.
   the group to the next leg's `Within`. At most `QL_SCAN_QUOTA` work units
   a leg, an entry one and a record's residual one for every
   `QL_RESIDUAL_STEPS_PER_WORK` steps (`inf_query::limits`, its one
-  home), rounded up, but for its last
-  record's meter part (ADR-0245 D7.1, D7.6). A peer answers a
+  home), rounded up, and its program's reading (`reading_units`: with a
+  residual one, one a path, one a constant and one for every
+  `QL_READING_BYTES_PER_WORK` bytes); a leg whose first record costs the
+  cap spends the quota and its reading; each but for its last
+  record's meter part (ADR-0245 D7.1, D7.6, A1). A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
 - **A count leg (ADR-0237 D7):** `inf_query::leg::run_count_leg` walks
