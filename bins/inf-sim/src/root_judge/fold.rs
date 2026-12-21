@@ -803,20 +803,21 @@ mod tests {
     }
 
     /// The rows the fold keeps: the last whose end is below every live
-    /// section's start and those after it, one row an end.
+    /// section's start and those after it, one row an end. A row whose end
+    /// is a start is not below it.
     #[test]
     fn the_fold_keeps_the_counted_rows_a_window_still_needs() {
         let mut fold = RootFold::default();
         fold.land(&frame(1, vec![own(1)])).expect("a birth");
         let create = Edit::Create { section: 0, start: 5, namespace: 16, partition: 0 };
         let counted = |epoch, end| Edit::Counted { epoch, end };
-        let batch = vec![create, counted(0, 2), counted(1, 4), counted(2, 7), counted(3, 7)];
-        let lines = fold.land(&frame(1, batch)).expect("a batch");
-        let wanted = "create:s=0:start=5 counted:e=0:end=2 counted:e=1:end=4 counted:e=2:end=7 \
-                      counted:e=3:end=7";
+        let rows = [counted(0, 2), counted(1, 4), counted(2, 5), counted(3, 7), counted(4, 7)];
+        let lines = fold.land(&frame(1, [&[create][..], &rows].concat())).expect("a batch");
+        let wanted = "create:s=0:start=5 counted:e=0:end=2 counted:e=1:end=4 counted:e=2:end=5 \
+                      counted:e=3:end=7 counted:e=4:end=7";
         assert_eq!(words(&lines), wanted);
         let rows: Vec<(u32, u64)> = fold.counted.iter().map(|row| (row.epoch, row.end)).collect();
-        assert_eq!(rows, [(1, 4), (3, 7)]);
+        assert_eq!(rows, [(1, 4), (2, 5), (4, 7)]);
     }
 
     /// A file of two lives, read whole; cut at a torn frame; and the frame

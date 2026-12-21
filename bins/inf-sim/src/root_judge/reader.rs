@@ -851,6 +851,8 @@ mod tests {
         let frame = one(2, &[7; 12]);
         assert_eq!(failed(&frame[..27]), FailedFrame::ShortHeader);
         assert_eq!(failed(&[]), FailedFrame::ShortHeader);
+        assert_eq!(failed(&[0xAB; 27]), FailedFrame::ShortHeader, "short, ahead of no magic");
+        assert_eq!(failed(&[0xAB; 28]), FailedFrame::NoMagic);
         let snapshot = [&b"IRS1"[..], &frame[4..]].concat();
         assert_eq!(failed(&snapshot), FailedFrame::NoMagic);
         let fields = [

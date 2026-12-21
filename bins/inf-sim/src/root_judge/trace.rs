@@ -1928,6 +1928,38 @@ mod tests {
         assert_eq!(body(&mut writer), wanted);
     }
 
+    /// A write no barrier covered is owed no line past the next boot: the
+    /// next life's barrier lands nothing of it and counts nothing unread.
+    /// A swap that held begins another file: a frame at an offset the old
+    /// file's line printed is landed again.
+    #[test]
+    fn a_boot_and_a_swap_each_begin_the_roots_lines_again() {
+        let (disk, mut writer, mut root) = rooted();
+        let shard = Path::new("node/shard-0");
+        root.write_at(0, b"no frame").expect("a write of no frame");
+        writer.node_gone();
+        writer.boot(&disk, Path::new("node"), 1);
+        root.sync_data().expect("the next life's barrier");
+        writer.tick(0);
+        assert_eq!(writer.counts().frames_unread, 0);
+        send(&mut root, 0, 1, &[own(1)]);
+        root.sync_data().expect("the birth's barrier");
+        writer.tick(0);
+        let mut staged = disk.create_meta(&shard.join("ROOT.new")).expect("a second file");
+        send(&mut staged, 0, 1, &[own(1)]);
+        disk.rename(&shard.join("ROOT.new"), &shard.join("ROOT")).expect("the swap");
+        writer.tick(0);
+        send(&mut staged, 0, 1, &[own(1)]);
+        staged.sync_data().expect("the new file's barrier");
+        let wanted = "1 boot 0; 2 root-write 0 8 ok; 3 kill 0; 4 boot 0; 5 kept 0 0 -; \
+                      6 root-sync ok; 7 tick 0; 8 root-write 0 65 ok own:e=1; 9 root-sync ok; \
+                      10 landed 0 sync own:e=1; 11 tick 0; 12 snap-write 0 65 ok; \
+                      13 root-swap ok; 14 tick 0; 15 root-write 0 65 ok own:e=1; \
+                      16 root-sync ok; 17 landed 0 sync own:e=1; \
+                      end 17 unlogged=0 root-swap=1 root-sync=3 root-write=3 snap-write=1";
+        assert_eq!(body(&mut writer), wanted);
+    }
+
     /// The tail a boot finds: three frames placed, the second lost. The
     /// end is the third's place, a record behind the lost block; the hole
     /// is named; the listing is the directory's. With the third lost too,
