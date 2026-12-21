@@ -58,6 +58,7 @@ use inf_foundation::issue::{
 use inf_foundation::{CellCount, CellId};
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
 use inf_log::meta::read_meta;
+use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::ddl::{
     self, AnswerSlot, CatalogEpochs, CatalogWord, CreatePersisted, DdlRefusal, DdlVerdict,
     DropPersisted, Requested, SetPersisted, TieredHeld, TombstoneHeld,
@@ -2952,13 +2953,16 @@ where
 fn swap_or_stop(swapped: std::io::Result<()>) {
     if let Err(err) = swapped {
         // A failed swap is a fail-stop: a DDL may be acknowledged
-        // against it. `process::exit`, never `panic!`: this thread
+        // against it. An exit, never `panic!`: this thread
         // is detached (its JoinHandle is dropped), so an unwind
         // would end the control plane alone and leave cells serving
         // with catalog persistence, checkpoint epochs and delegated
         // unlinks silently dead, a swallowed death (ADR-0026 D2).
-        eprintln!("FATAL: catalog META swap failed (fail-stop): {err}");
-        std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
+        lines::end(
+            crate::EXIT_DURABLE_FAILSTOP,
+            format!("FATAL: catalog META swap failed (fail-stop): {err}"),
+            LINE_LATE,
+        );
     }
 }
 
@@ -2985,7 +2989,7 @@ fn handle_msg(
             if let Err(err) = std::fs::remove_file(&path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("control: unlink {} failed: {err}", path.display());
+                say(format!("control: unlink {} failed: {err}", path.display()));
             }
         }
         #[cfg(inf_canary_retire_bell_in_channel)]
