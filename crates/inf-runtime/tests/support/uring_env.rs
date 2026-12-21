@@ -18,7 +18,7 @@ use inf_runtime::{Capabilities, UringConfig};
 
 /// The kernel release from which the driver gives multishot accept to a
 /// probed ring (its version gate).
-const MULTISHOT_ACCEPT_FROM: (u32, u32) = (6, 8);
+const MULTISHOT_ACCEPT_FROM: (u32, u32) = (6, 15);
 
 /// The selections a test ring is built with: the decoder over the test's
 /// environment, read once, where the ring is built.
@@ -36,7 +36,7 @@ pub fn degraded_selected() -> bool {
 
 /// Checks that `caps`, a test ring's, engaged the mode the environment
 /// selects. With `INF_URING_FORCE_DEGRADED` present the ring is degraded:
-/// no multishot accept, no multishot recv. Absent, a kernel at 6.8 or later
+/// no multishot accept, no multishot recv. Absent, a kernel at 6.15 or later
 /// gives multishot accept, and one below it none.
 pub fn assert_engaged(caps: &Capabilities) {
     if degraded_selected() {

@@ -18,10 +18,10 @@
 
 ## Requirements
 
-- **Linux** with `io_uring` support — **kernel 5.15+** (6.8 or newer
+- **Linux** with `io_uring` support — **kernel 5.15+** (6.15 or newer
   recommended). InfinityDB probes the kernel at boot and uses the best
   available `io_uring` features (multishot receive and provided buffers from
-  6.0, multishot accept from 6.8).
+  6.0, multishot accept from 6.15).
 - At boot each cell asks the kernel for two blocks of 32 KiB, each in one piece.
   A node that ends with `driver setup (ring create): Cannot allocate memory` was
   refused one: free some memory on the host and start the node again. Kernels

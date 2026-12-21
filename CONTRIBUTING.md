@@ -102,7 +102,7 @@ against them. Read in this order before your first substantive PR:
 Requirements:
 
 - **Rust 1.95** (the toolchain is pinned in `rust-toolchain.toml`).
-- **Linux with `io_uring`** to run the server (kernel 5.15+, 6.1+ recommended).
+- **Linux with `io_uring`** to run the server (kernel 5.15+, 6.15+ recommended).
   macOS builds and tests via `kqueue` for development/correctness, but is not
   a performance target.
 - **`/dev/shm` on a tmpfs that takes `O_DIRECT`** (Linux 6.6 or newer) for

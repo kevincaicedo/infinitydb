@@ -313,12 +313,6 @@ fn a_node_boots_under_the_default_memlock_limit() {
             "under {MEMLOCK_KIB_BELOW_ONE_RING} KiB a node fails for another reason: {stderr}"
         ),
     }
-    // The page allocator refuses a ring with the same line. A refusal is a
-    // charge only if the same boot serves at the limit this process inherited
-    // (no limit above it: a hard limit is not the test's to raise).
-    if let Boot::Exited(stderr) = boot("1", None, None) {
-        panic!("a one-cell node fails at the inherited limit, so no charge was read: {stderr}");
-    }
     // From here no node another test starts holds the budget: they wait.
     let lock = NodeLock::box_wide();
     let lease = lock.exclusive().unwrap_or_else(|error| {
@@ -335,6 +329,20 @@ fn a_node_boots_under_the_default_memlock_limit() {
     // or by a node that just ended, whose rings and registered buffers the
     // kernel uncharges only after the process is gone. Wait until it boots.
     let deadline = hang::Deadline::hang("the user's pinned-memory budget");
+    // The page allocator refuses a ring with the same line. A refusal is a
+    // charge only if the same boot serves at the limit this process inherited
+    // (no limit above it: a hard limit is not the test's to raise), which the
+    // same holders can refuse.
+    while let Boot::Exited(stderr) = boot("1", None, Some(&lease)) {
+        deadline.check(|| {
+            format!(
+                "a one-cell node fails at the inherited limit, so no charge was read: {}; the \
+                 budget's holders: {}",
+                reason(&stderr),
+                holders(&lock)
+            )
+        });
+    }
     while let Boot::Exited(stderr) = boot("1", Some(MEMLOCK_KIB), Some(&lease)) {
         deadline.check(|| {
             format!(

@@ -495,7 +495,7 @@ refused ring ends the boot. `RingEntries` holds the bound, and a
 larger shape does not compile. A turn that queues more submissions enters the
 kernel once for each 512 of them, and reaps the completion queue before each
 enter. On kernels that support it (6.0 and later) the ring uses multishot
-receive over a kernel-provided buffer group. It uses multishot accept from 6.8:
+receive over a kernel-provided buffer group. It uses multishot accept from 6.15:
 some earlier kernels lose the socket a multishot accept took when the completion
 queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
