@@ -97,6 +97,11 @@ formats. The flag outlives every reader (`'static`). The test raises the
 signal at the test process once; the reset disposition then makes a
 second delivery default, which no test performs.
 
+`end_process` is one `_exit` with a status passed by value: it dereferences
+nothing, runs no handler and no destructor, and does not return, so no
+borrow or lease outlives it in this process. What the kernel still owes the
+rings' buffers is a kill's: the mappings live until their last request ends.
+
 ## 1e. The data directory's hold (`hold.rs`, ADR-0222 D1, D6)
 
 Two plain system calls on a descriptor the caller's `File` keeps open for
