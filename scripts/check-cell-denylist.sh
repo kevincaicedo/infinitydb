@@ -26,6 +26,10 @@
 # line. Clippy's `disallowed-macros` resolves their paths and draws nothing at a
 # use of a built-in macro. One site is admitted: the release at a clean stop
 # (D4), the one line HOLD_RELEASE_LINE of HOLD_RELEASE, character for character.
+# Nor does the server name inf-store's `TieredLookup`: its cold answer is the
+# first slot of a key's fingerprint, whosever record, which a command that
+# slept must not compare with the record it chose. It searches with
+# `KeySearch` and asks again with `still_at`. No marker admits one.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -58,6 +62,8 @@ ENV_PATTERN='env::var|env::set_var|env::remove_var|env::temp_dir|env::home_dir|g
 HOLD_PATTERN='flock|unregister_files|register_files_update|FilesUpdate|DestinationSlot|types::Fixed|libc::syscall|(^|[^A-Za-z0-9_])syscall[[:space:]]*[(]|SYS_io_uring_register|link_name|(^|[^A-Za-z0-9_])(global_|naked_)?asm([^A-Za-z0-9_]|$)'
 HOLD_RELEASE='crates/inf-runtime/src/uring.rs'
 HOLD_RELEASE_LINE='let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop'
+SEARCH_SCOPE='crates/inf-server/src/'
+SEARCH_PATTERN='(^|[^A-Za-z0-9_])TieredLookup([^A-Za-z0-9_]|$)'
 MARKER='denylist-allow'
 
 # Each listing is read whole before its loop, so a walk that fails fails the gate.
@@ -114,11 +120,13 @@ $f"*) continue ;; esac
         stripped=$((stripped + s))
         # A hit is allowed when its line or the line above carries the
         # marker WITH a reason; full-line comments never execute. An
-        # environment hit is never allowed. A hold hit is never allowed but
-        # for the release's, its whole line.
+        # environment hit is never allowed, nor the server's use of the
+        # store's lookup. A hold hit is never allowed but for the release's,
+        # its whole line.
         out=$(awk -f "$STRIP" "$f" | awk -v pat="$PATTERN" -v envpat="$ENV_PATTERN" -v marker="$MARKER" \
             -v holdpat="$HOLD_PATTERN" -v releaseline="$HOLD_RELEASE_LINE" \
-            -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" '
+            -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" \
+            -v searchpat="$SEARCH_PATTERN" -v search="$(case "$f" in "$SEARCH_SCOPE"*) echo 1 ;; *) echo 0 ;; esac)" '
             function reason(s) { sub("^.*" marker ":[[:space:]]*", "", s); return s }
             function trimmed(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
             function judge(n, s,    code, withreason) {
@@ -129,6 +137,8 @@ $f"*) continue ;; esac
                 } else if (code && (s ~ holdpat || (uring && s ~ /(^|[^A-Za-z0-9_])Fixed([^A-Za-z0-9_]|$)/))) {
                     if (release == 1 && trimmed(s) == releaseline) { print "H " n ": " reason(s) }
                     else { print "V " n ": " s "   <-- the data directory hold: no " marker " marker admits it but one release" }
+                } else if (code && search == 1 && s ~ searchpat) {
+                    print "V " n ": " s "   <-- the server searches with KeySearch and still_at: no " marker " marker admits it"
                 } else if (code && s ~ pat) {
                     if (s ~ withreason) { print "A " n ": " reason(s) }
                     else if (prev ~ withreason) { print "A " n ": " reason(prev) }

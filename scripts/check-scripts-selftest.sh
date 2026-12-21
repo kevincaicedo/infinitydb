@@ -1400,6 +1400,26 @@ do
         "DENY-LISTED in cell code: crates/inf-runtime/src/uring.rs:1:" env INF_CHECK_ROOT="$root" $DENY
 done
 
+# The server asks the index by its search alone: the store's first cold slot
+# is any key's. A marker with a reason admits none, and the store may name it.
+search_plant() { # the one line of crates/<$1>/src/plane.rs
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/crates/$1/src"
+    printf '%s\n' "$2" >"$root/crates/$1/src/plane.rs"
+}
+search_line='matches!(table.lookup(key, hash, &[]), TieredLookup::Cold(now) if now == addr);'
+for line in "$search_line" "$search_line // denylist-allow: a fixture reason" \
+    'use inf_store::{LogicalAddr, TieredLookup as Answer};'
+do
+    search_plant inf-server "$line"
+    expect_red_because "deny-list: the server names the store's lookup: $line" \
+        "the server searches with KeySearch and still_at" env INF_CHECK_ROOT="$root" $DENY
+done
+search_plant inf-store "$search_line"
+expect green "deny-list: the store names its own lookup" env INF_CHECK_ROOT="$root" $DENY
+search_plant inf-server '// The answer of TieredLookup is no recheck.'
+expect green "deny-list: a comment names the store's lookup" env INF_CHECK_ROOT="$root" $DENY
+
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
 pub fn ok() {}
