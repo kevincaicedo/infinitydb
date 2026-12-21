@@ -3,8 +3,9 @@
 //! the longest wait read beside a second heavy run, never over a quiet test's
 //! time. Included by `#[path]` from each test target that waits; never copied.
 #![allow(dead_code, reason = "a target that includes the helper uses a part of it")]
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The hang bound: past it a wait is red, naming what it waited for.
@@ -18,6 +19,12 @@ pub const STOP_DEADLINE_MS: u64 = 150_000;
 /// ceiling (`1..=60000`, ADR-0062), below every reply wait.
 pub const STALL_MS: u64 = 60_000;
 
+/// Tests of one nextest run that may hang before the rest fail at their first
+/// deadline. A hang every node test reaches costs one bound, the tests then in
+/// flight, and not 339 of them over 10 threads (2.8 h, past the gate's own 3 h
+/// kill, which leaves no verdict); hangs met one by one cost at most this many.
+pub const HANGS_MAX: usize = 4;
+
 const _: () = assert!(STOP_DEADLINE_MS * 2 == HANG.as_secs() * 1000);
 const _: () = assert!(STALL_MS < HANG.as_secs() * 1000);
 
@@ -29,9 +36,15 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    /// The hang bound from now.
+    /// The hang bound from now; red at once in a run that hung [`HANGS_MAX`]
+    /// times already.
     #[allow(clippy::disallowed_methods, reason = "test-only: a wait's wall-clock start")]
     pub fn hang(what: &'static str) -> Deadline {
+        if let Some(hung) = run_hangs().and_then(|record| capped(&record)) {
+            panic!(
+                "HANG_CAP: {what} not waited for, as {HANGS_MAX} tests of this run hung: {hung}"
+            );
+        }
         Deadline { start: Instant::now(), bound: HANG, what }
     }
 
@@ -71,12 +84,45 @@ impl Deadline {
     }
 }
 
+/// Where a nextest run records its hangs: a file of its own, made by the first.
+/// `None` under `cargo test`, whose runs have no name, so nothing is capped.
+#[allow(clippy::disallowed_methods, reason = "test-only: the runner names its run there")]
+fn run_hangs() -> Option<PathBuf> {
+    let run = std::env::var("NEXTEST_RUN_ID").ok()?;
+    Some(Path::new(option_env!("CARGO_TARGET_TMPDIR")?).join(format!("hangs-{run}.log")))
+}
+
+/// The tests `record` names, once [`HANGS_MAX`] processes (a test each) wrote
+/// to it, each with the first wait it hung on.
+#[allow(clippy::disallowed_methods, reason = "test-only: the run's record of hangs")]
+pub fn capped(record: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(record).ok()?;
+    let mut hung = BTreeMap::new();
+    for (process, test) in text.lines().filter_map(|line| line.split_once(' ')) {
+        hung.entry(process).or_insert(test);
+    }
+    (hung.len() >= HANGS_MAX).then(|| hung.into_values().collect::<Vec<_>>().join("; "))
+}
+
+/// This process's test, by the name nextest gives its binary after `--exact`.
+fn test_name() -> String {
+    let mut arguments = std::env::args().skip_while(|argument| argument != "--exact");
+    arguments.nth(1).unwrap_or_else(|| "a test unnamed".to_owned())
+}
+
+/// Appends `line` to `file`; a record that cannot be written costs its line alone.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test-only: a record")]
+fn append(file: &Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 impl Drop for Deadline {
     /// The instrument's liveness line: every wait over 1 s says how long it
     /// took, on standard error and in `hang.log` in the target's test
     /// directory, since nextest prints no passing test's standard error.
     #[allow(clippy::disallowed_methods, reason = "test-only: a wait's wall-clock length")]
-    #[allow(clippy::disallowed_types, reason = "test-only: the liveness line's file")]
     fn drop(&mut self) {
         let waited = self.start.elapsed();
         if waited > Duration::from_secs(1) {
@@ -89,10 +135,13 @@ impl Drop for Deadline {
             eprint!("{line}");
             // Cargo names the directory to a test target only, not to compat's library.
             let Some(directory) = option_env!("CARGO_TARGET_TMPDIR") else { return };
-            let log = Path::new(directory).join("hang.log");
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-                let _ = file.write_all(line.as_bytes());
-            }
+            append(&Path::new(directory).join("hang.log"), &line);
+        }
+        if waited > self.bound
+            && self.bound == HANG
+            && let Some(record) = run_hangs()
+        {
+            append(&record, &format!("{} {} ({})\n", std::process::id(), test_name(), self.what));
         }
     }
 }

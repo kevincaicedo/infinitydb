@@ -790,3 +790,41 @@ fn missing_binary() {
     assert!(free(lock.dir(), "turnstile"), "a failed spawn kept the turnstile");
     println!("{REPORT} outcome=refused");
 }
+
+/// A run that hung [`hang::HANGS_MAX`] times fails the rest at their first
+/// deadline (CR-A240-12): a child of this binary, given such a run's name, is
+/// red at once and names each test that hung, and one hang fewer lets it pass.
+/// Two waits of one test are one hang.
+#[test]
+fn a_run_that_hung_often_fails_the_rest_at_once() {
+    const CHILD: &str = "INF_HANG_CAP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        drop(hang::Deadline::hang("a healthy test's wait"));
+        return;
+    }
+    let name = "a_run_that_hung_often_fails_the_rest_at_once";
+    let run_with = |hangs: usize| {
+        let run = format!("cap-{}-{hangs}", std::process::id());
+        let record = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hangs-{run}.log"));
+        let text: String = (0..hangs)
+            .map(|pid| format!("{pid} hung_{pid} (a wait)\n{pid} hung_{pid} (b)\n"))
+            .collect();
+        std::fs::write(&record, text).expect("the run's record");
+        let ran = Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("NEXTEST_RUN_ID", &run)
+            .output()
+            .expect("the child");
+        std::fs::remove_file(&record).expect("the record removed");
+        let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+        (ran.status.success(), said.into_owned())
+    };
+    let (passed, said) = run_with(hang::HANGS_MAX - 1);
+    assert!(passed && said.contains("1 passed"), "one hang under the cap: {said}");
+    let (passed, said) = run_with(hang::HANGS_MAX);
+    assert!(!passed && said.contains("HANG_CAP:"), "at the cap: {said}");
+    for pid in 0..hang::HANGS_MAX {
+        assert!(said.contains(&format!("hung_{pid} (a wait)")), "hung_{pid} is not named: {said}");
+    }
+}
