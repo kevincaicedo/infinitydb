@@ -5,9 +5,14 @@
 //! [`TieredTable::lookup`] offers first changes as records move in and out of
 //! RAM, whosever they are. A command that slept therefore never asks "is my
 //! candidate still the first?". It asks whether the record it read or chose
-//! still stands: its `(hash, address)` pair, under any RAM record of the key.
-//! An address is issued once in a table's life and a cold record's bytes
-//! never change, so the pair names the same bytes for as long as it stands.
+//! still stands, by its address, under any RAM record of the key. An address
+//! is issued once in a table's life and a cold record's bytes never change,
+//! so the address names the same bytes for as long as it is slotted.
+//!
+//! A candidate shares the key's 22-bit filter and, but for one pair in 2⁴²,
+//! not its hash: it is another key's, and it is asked for in the key's probe
+//! chain by address alone. The record a search settled carries the key's own
+//! hash, and is asked for by the exact pair.
 //!
 //! The types hold the two halves of that rule outside this crate:
 //! [`ColdCandidate`] compares with nothing and gives no record's address, and
@@ -87,15 +92,16 @@ impl<'k> KeySearch<'k> {
     /// Whether `candidate`'s record still stands, after a read of it landed.
     #[must_use]
     pub fn standing(&self, table: &TieredTable, candidate: &ColdCandidate) -> Standing {
-        match table.lookup(self.key, self.hash, &[]) {
-            TieredLookup::Ram(addr) => Standing::Ram(addr),
-            TieredLookup::Cold(_) | TieredLookup::Miss
-                if table.contains_pair(self.hash, candidate.0) =>
-            {
-                Standing::Slotted
-            }
-            TieredLookup::Cold(_) | TieredLookup::Miss => Standing::Gone,
+        if let TieredLookup::Ram(addr) = table.lookup(self.key, self.hash, &[]) {
+            return Standing::Ram(addr);
         }
+        #[cfg(not(inf_canary_candidate_by_key_hash))]
+        let slotted = table.index.find(self.hash, |addr| addr == candidate.0).is_some();
+        // Planted-bug canary (`scripts/sim-canaries.sh`): the candidate is
+        // asked for by the key's hash, which it need not have.
+        #[cfg(inf_canary_candidate_by_key_hash)]
+        let slotted = table.contains_pair(self.hash, candidate.0);
+        if slotted { Standing::Slotted } else { Standing::Gone }
     }
 
     /// Settles `candidate`, whose bytes name `record_key`: its address when
@@ -146,7 +152,7 @@ mod tests {
     use crate::address_space::AddressSpaceConfig;
     use crate::demote::DemotionConfig;
     use crate::instance::InstanceIssuer;
-    use crate::tiered::shadow::forced_collision_triple;
+    use crate::tiered::shadow::{filter_collision_pairs, forced_collision_triple};
 
     /// Three keys of one hash, their records in the order written.
     struct Chain {
@@ -158,45 +164,49 @@ mod tests {
 
     const LEN: usize = 100;
 
+    fn table() -> TieredTable {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        TieredTable::new(
+            AddressSpaceConfig {
+                reserve_bytes: 1 << 16,
+                page_bytes: 1 << 12,
+                life_origin: LogicalAddr::ZERO,
+            },
+            DemotionConfig::for_budget(1 << 16, 1 << 12),
+            64,
+            KeyHasher::default(),
+            &census,
+            &mut InstanceIssuer::new(),
+        )
+        .expect("reservation")
+    }
+
+    /// Every record written so far leaves RAM.
+    fn chill(table: &mut TieredTable) {
+        let space = table.space_mut();
+        let tail = space.tail();
+        space.advance_ro_boundary(tail);
+        space.advance_flushed(tail);
+        space.advance_head(tail);
+    }
+
     impl Chain {
         /// The first `cold` keys written and cold.
         fn new(cold: usize) -> Chain {
-            let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-            let table = TieredTable::new(
-                AddressSpaceConfig {
-                    reserve_bytes: 1 << 16,
-                    page_bytes: 1 << 12,
-                    life_origin: LogicalAddr::ZERO,
-                },
-                DemotionConfig::for_budget(1 << 16, 1 << 12),
-                64,
-                KeyHasher::default(),
-                &census,
-                &mut InstanceIssuer::new(),
-            )
-            .expect("reservation");
+            let table = table();
             let keys = forced_collision_triple(5);
             let hash = table.hash_key(&keys[0]);
             let mut chain = Chain { table, keys, hash, at: Vec::new() };
             for key in 0..cold {
                 chain.write(key);
             }
-            chain.chill();
+            chill(&mut chain.table);
             chain
         }
 
         fn write(&mut self, key: usize) {
             let at = self.table.insert(&self.keys[key], &[key as u8; LEN], self.hash);
             self.at.push(at.expect("fits"));
-        }
-
-        /// Every record written so far leaves RAM.
-        fn chill(&mut self) {
-            let space = self.table.space_mut();
-            let tail = space.tail();
-            space.advance_ro_boundary(tail);
-            space.advance_flushed(tail);
-            space.advance_head(tail);
         }
 
         /// The key whose record stands at `at`, as a read of its bytes says.
@@ -263,7 +273,7 @@ mod tests {
             assert_eq!((standing(&chain, &own), still(&chain)), (Standing::Ram(now), false));
             assert!(chain.table.still_at(&name, chain.hash, now), "the record written stands");
             // And cold again: the pair it moved to stands, never its old one.
-            chain.chill();
+            chill(&mut chain.table);
             assert_eq!((standing(&chain, &own), still(&chain)), (Standing::Gone, false), "{key}");
             assert!(chain.table.still_at(&name, chain.hash, now), "as it does cold");
 
@@ -285,8 +295,36 @@ mod tests {
         let mut search = KeySearch::new(&key, chain.hash);
         let candidate = chain.candidate(&search);
         assert_eq!(candidate.at(0), chain.at[0]);
-        chain.chill();
+        chill(&mut chain.table);
         assert_eq!(search.standing(&chain.table, &candidate), Standing::Slotted);
         assert_eq!(search.read(candidate, &chain.named(chain.at[0])), Some(chain.at[0]));
+    }
+
+    /// A neighbour that shares the filter and not the hash is offered first
+    /// and stands as a candidate until it dies: it is read, named another's,
+    /// and the search goes on to the key's own.
+    #[test]
+    fn a_candidate_of_another_hash_stands_by_its_slot() {
+        let mut table = table();
+        let (first, second) =
+            filter_collision_pairs(&KeyHasher::default(), 5, 1).pop().expect("one pair");
+        let hash = table.hash_key(&second);
+        let first_hash = table.hash_key(&first);
+        assert_ne!(first_hash, hash);
+        let other = table.insert(&first, &[1; LEN], first_hash).expect("fits");
+        let own = table.insert(&second, &[2; LEN], hash).expect("fits");
+        chill(&mut table);
+        let mut search = KeySearch::new(&second, hash);
+        let Probed::Cold(candidate) = search.probe(&table) else { panic!("a cold candidate") };
+        assert_eq!(candidate.at(0), other, "VACUOUS: the neighbour is not offered first");
+        assert_eq!(search.standing(&table, &candidate), Standing::Slotted);
+        assert_eq!(search.read(candidate, &first), None);
+        let Probed::Cold(candidate) = search.probe(&table) else { panic!("the key's own") };
+        assert_eq!(search.read(candidate, &second), Some(own));
+        assert!(table.still_at(&second, hash, own));
+        table.delete(first_hash, other, TieredTable::RECORD_HEADER_LEN + first.len() + LEN);
+        let gone = search.standing(&table, &ColdCandidate(other));
+        assert_eq!(gone, Standing::Gone, "a dead neighbour is nobody's");
+        assert_eq!(search.standing(&table, &ColdCandidate(own)), Standing::Slotted);
     }
 }

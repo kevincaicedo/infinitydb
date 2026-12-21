@@ -1379,6 +1379,11 @@ ordered_rows=(
   # The building index's stop at step 1 is its own: noted, and parked where a key changed
   # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
   "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"
+  # A cold candidate shares the key's 22-bit filter and seldom its hash, so whether it still
+  # stands is asked by its slot. Planted, it is asked by the key's hash: a neighbour of the filter
+  # reads as gone for ever, and the key behind it answers `BUSY`.
+  "inf_canary_candidate_by_key_hash m4-tiered NEIGHBOUR"
+  "inf_canary_candidate_by_key_hash crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
