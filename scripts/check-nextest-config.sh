@@ -113,7 +113,7 @@
 #            or `hang::HANG`, a stated value `hang::STOP_DEADLINE_MS` or
 #            `hang::STALL_MS` (ADR-0240 D2). Whether a marked bound is the
 #            test's subject is review's: no text scan decides it. Review's too,
-#            as the scan does not read them (CR-A240-06): a deadline from
+#            as the scan does not read them (ADR-0240 D2): a deadline from
 #            `SystemTime`, from an `Instant` held in a field, a parameter or a
 #            tuple, or by `checked_sub`, `.add(` or `.lt(`; `park_timeout`; a
 #            `poll(` imported by name, or given a name; a counted loop whose

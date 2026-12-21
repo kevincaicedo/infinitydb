@@ -801,7 +801,7 @@ fn missing_binary() {
 }
 
 /// A run that hung [`hang::HANGS_MAX`] times fails the rest at their first
-/// deadline (CR-A240-12): a child of this binary, given such a run's name, is
+/// deadline (ADR-0240 D2): a child of this binary, given such a run's name, is
 /// red at once and names each test that hung, and one hang fewer lets it pass.
 /// Two waits of one test are one hang.
 #[test]
