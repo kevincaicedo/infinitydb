@@ -2848,6 +2848,23 @@ fn the_hopeless_index_parks_alone() {
     }
 }
 
+/// A match cap of 0 refuses a first match and no walk without one, on a
+/// path of one value as on a wildcard: the two are read by different walks
+/// and stop at one place.
+#[test]
+fn a_match_cap_of_zero_stops_at_the_first_match_of_either_walk() {
+    let mut ks = in_turn(1, &[1, 2], 0);
+    declare(&mut ks, 3, "$.absent");
+    declare(&mut ks, 4, "$.absent[*]");
+    settle(&mut ks, &[1, 2, 3, 4], 32);
+    for id in [1, 2] {
+        assert_eq!(phase(&ks, id), parked_by_own_measure(), "index {id}: a match past the cap");
+    }
+    for id in [3, 4] {
+        assert_eq!(phase(&ks, id), AttachState::Converged, "index {id}: no match, no stop");
+    }
+}
+
 /// The caps' form of a walk: a holder's sixty 8-byte keys and the walking
 /// index's sixty pass a key-bytes cap of 800 together, so the walk parks and
 /// the holder keeps the key.
