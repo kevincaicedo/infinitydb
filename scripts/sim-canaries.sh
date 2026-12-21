@@ -2929,9 +2929,17 @@ ordered_rows=(
   # I23's assert: no step's end finds the stream's heap past what its open asked. Planted, the
   # open asked nothing for the emitter, and the first step's end reads its frames.
   "inf_canary_reply_emitter_uncharged crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte passed the own bytes its open asked"
+  # An op whose reply may be a stream takes an entry of its connection before its send (ADR-0229
+  # D5). Planted, it leaves with none, and its stream is open where no budget counts it.
+  "inf_canary_reply_entry_untaken crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers budget-gauge"
+  "inf_canary_reply_entry_untaken m45-reply-account reply.unbudgeted"
   # A vacuity plant: m45-reply-retained's eviction phase skipped, so the engagement set's
   # eviction pairs are reached by no step and the run is VACUOUS on the first of them.
   "inf_canary_reply_eviction_phase_skipped m45-reply-retained unengaged-held-eviction"
+  # A slot retires with its stream budget whole (ADR-0229 D5). Planted, a closing slot's pump
+  # leaves its streams behind it, and the slot is vacated with an entry out.
+  "inf_canary_reply_exit_before_cancel crate-test inf-server lib a_close_at_each_entry_state_leaves_no_stream_open a slot retires with its stream budget whole"
+  "inf_canary_reply_exit_before_cancel m45-reply-account a slot retires with its stream budget whole"
   # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0229
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
@@ -2974,6 +2982,10 @@ ordered_rows=(
   # A reply's byte moves only as its block grows, at most twice (ADR-0229 D8). Planted, the output is
   # one buffer grown a chunk at a time and cut back at each send, and a burst moves each byte 648 times.
   "inf_canary_reply_one_buffer crate-test inf-wire lib a_pipeline_moves_a_byte_at_most_twice moved past twice"
+  # The request's pair bytes return with its first outcome, a stream's too (ADR-0229 D4). Planted,
+  # an open stream holds them to the node's end.
+  "inf_canary_reply_opening_credit_kept crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers opening-credit"
+  "inf_canary_reply_opening_credit_kept m45-reply-account reply.pair-kept"
   # A stream's own bytes revoked by a writer's cap rule leave their entry in that step (ADR-0229
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.

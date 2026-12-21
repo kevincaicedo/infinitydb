@@ -524,11 +524,13 @@ fn main() {
             println!(
                 "inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, charged at \
                  the most {:?} B, walked {:?} B, commands held {:?}, closed {} ms after timeout, \
+                 streams {:?}, \
                  {} steps, hash {:#018x}",
                 reached.charged,
                 reached.walked,
                 reached.holds,
                 reached.closed_after_ms,
+                report.reached.streams,
                 report.scheduler_steps,
                 report.trace_hash
             );

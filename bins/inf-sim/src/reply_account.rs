@@ -1,7 +1,7 @@
 //! `m45-reply-account`: a connection's reply account under clients that do not read (ADR-0229
 //! D8, D10).
 //!
-//! One node of [`CELLS`] cells, or of `--cells`, runs three schedules in turn, each on a cell of
+//! One node of [`CELLS`] cells, or of `--cells`, runs four schedules in turn, each on a cell of
 //! its own, since the gauge it reads is the most any connection of a cell was charged since boot:
 //!
 //! 0. **Paced.** Three clients of one cell write a pipeline each before one byte is read: `GET`s
@@ -13,6 +13,10 @@
 //!    them than the account holds.
 //! 2. **Timeout.** Two clients pipeline as in the first schedule, one reading nothing and one a
 //!    little every 100 ms, a send of each waiting on its read; then `timeout 2`, and ten seconds.
+//! 3. **Streams.** Three clients pipeline one `JSON.GET` more than a connection may have streams
+//!    open, of documents of two other cells that stream, and a small `GET`: one reads in draws,
+//!    one reads nothing until the others end, and one is reset with its streams open, at a step
+//!    the seed draws. Every cell stalls as the seed draws.
 //!
 //! The oracles, after every iteration. F1: a walk over the cell's buffers (`plane.
 //! conn_reply_bytes_for_sim`: capacities, never the account's sums) is at most the gauge the
@@ -23,6 +27,11 @@
 //! F6: ten seconds after `timeout 2` the client that reads nothing is closed and the slow reader
 //! is not. Engagement: a command was held on the paced cell and on the timeout's, the client that
 //! read nothing had a send waiting on its read, and the pushes passed the bound.
+//!
+//! The streams' oracles (ADR-0229 D5). A connection has at most a stream for each receiver of its
+//! account; the owners' streams in use are at most the entries out at the connections, each read
+//! where it stands, so no stream is open that no budget covers; and once every client was answered
+//! or is gone, no stream and no entry is in use and no pair holds a request's bytes.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -41,7 +50,7 @@ use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 
 /// The node's cells where `--cells` names none.
 pub const CELLS: u16 = 4;
-/// Three schedules, a cell each, and one more so that a paced cell has a remote owner.
+/// Four schedules, a cell each.
 pub const CELLS_MIN: u16 = 4;
 const STEP_NS: u64 = 10_000;
 /// The timeout schedule's step: ten seconds are 10,000 of them.
@@ -68,6 +77,11 @@ const WINDOW_BYTES: usize = 8_192;
 const DOC_TEXT_BYTES: usize = 1 << 20;
 const MESSAGES: usize = 40;
 const MESSAGE_BYTES: usize = 100_000;
+/// A document of two chunks, and how many `JSON.GET`s of one a client pipelines past the streams it
+/// may have open: a gate unit each, whatever the node's cells (ADR-0177 D4).
+const WIDE_TEXT_BYTES: usize = 90 << 10;
+const STREAMS_OPEN: usize = 32;
+const STREAMS_ASKED: usize = STREAMS_OPEN + 1;
 /// F6's bar in steps of 1 ms, and the slow reader's period.
 const TIMEOUT_STEPS: u64 = 10_000;
 const SLOW_READ_STEPS: u64 = 100;
@@ -87,6 +101,9 @@ pub struct Reached {
     pub send_waited: [bool; 2],
     /// Virtual milliseconds from `timeout` to the silent client's close.
     pub closed_after_ms: u64,
+    /// The most stream entries a connection of the streams' cell had out, and the owners' streams
+    /// in use as its client was reset.
+    pub streams: [u64; 2],
 }
 
 #[derive(Debug)]
@@ -149,6 +166,7 @@ struct Run {
     pushed: usize,
     uncharged_red: bool,
     bound_red: bool,
+    streams_red: bool,
 }
 
 fn boot(seed: u64, cells: u16) -> Run {
@@ -198,6 +216,7 @@ fn boot(seed: u64, cells: u16) -> Run {
         pushed: usize::MAX,
         uncharged_red: false,
         bound_red: false,
+        streams_red: false,
     }
 }
 
@@ -253,6 +272,7 @@ impl Run {
         self.clock.advance(Nanos(self.step_ns));
         self.read_clients();
         self.read_accounts();
+        self.read_streams();
     }
 
     /// Each client's read of this step, compared with the bytes it is owed next.
@@ -308,6 +328,15 @@ impl Run {
                 );
                 self.violations.push(Clause::here(), text);
             }
+            let streams = cell.node.conn_streams_max.get();
+            if streams > bound / CHUNK_BYTES && !self.streams_red {
+                self.streams_red = true;
+                let text = format!(
+                    "reply.streams: a connection of cell {index} had {streams} streams out at \
+                     step {step}"
+                );
+                self.violations.push(Clause::here(), text);
+            }
             if charged > bound && index != self.pushed && !self.bound_red {
                 self.bound_red = true;
                 let text = format!(
@@ -316,6 +345,31 @@ impl Run {
                 );
                 self.violations.push(Clause::here(), text);
             }
+        }
+    }
+
+    /// The owners' streams in use, and the entries out at the connections.
+    fn streams(&self) -> (u64, u64) {
+        let cells = self.cells.iter();
+        cells.fold((0, 0), |(in_use, out), Cell { plane, .. }| {
+            (
+                in_use + u64::from(plane.reply_streams_for_sim().0),
+                out + plane.conn_streams_for_sim(),
+            )
+        })
+    }
+
+    /// No stream is open that no connection's budget covers.
+    fn read_streams(&mut self) {
+        let (in_use, out) = self.streams();
+        if in_use > out && !self.streams_red {
+            self.streams_red = true;
+            let step = self.step;
+            let text = format!(
+                "reply.unbudgeted: {in_use} streams in use at their owners at step {step}, and \
+                 {out} entries out"
+            );
+            self.violations.push(Clause::here(), text);
         }
     }
 
@@ -522,11 +576,64 @@ fn timed(run: &mut Run, cell: usize) {
     run.settle("timeout-read");
 }
 
+fn streams(run: &mut Run, cell: usize) {
+    let text = [&b"\""[..], &vec![b'w'; WIDE_TEXT_BYTES], b"\""].concat();
+    let setter = run.connect(cell, "streams.setter", Reads::All);
+    let owners = [1, 2].map(|past| (cell + past) % run.cells());
+    let documents = owners.map(|owner| run.key(owner, "wide"));
+    for document in &documents {
+        run.send(setter, &wire(&[b"JSON.SET", document, b"$", &text]), b"+OK\r\n");
+    }
+    run.settle("streams-set");
+    run.stalls = true;
+    let small = run.key(cell, "small");
+    let [_, value] = values(cell);
+    let draws = run.connect(cell, "streams.draws", Reads::Draws);
+    let silent = run.connect(cell, "streams.silent", Reads::Nothing);
+    let gone = run.connect(cell, "streams.gone", Reads::Nothing);
+    for client in [draws, silent, gone] {
+        let (mut request, mut reply) = (Vec::new(), Vec::new());
+        for _ in 0..STREAMS_ASKED {
+            let document = &documents[run.rng.next_u64() as usize % 2];
+            request.extend(wire(&[b"JSON.GET", document]));
+            reply.extend(bulk(&text));
+        }
+        request.extend(wire(&[b"GET", &small]));
+        reply.extend(bulk(&value));
+        run.send(client, &request, &reply);
+    }
+    // The reset meets the streams wherever the draw leaves them: asked, open or landed.
+    let steps = run.rng.next_u64() % 512;
+    let _ = run.drive("streams-open", steps, |_| false);
+    run.reached.streams[1] = run.streams().0;
+    let fd = run.clients[gone].fd;
+    run.cells[cell].net.borrow_mut().client_reset(fd);
+    run.settle("streams");
+    run.clients[silent].reads = Reads::Draws;
+    run.settle("streams-read");
+    let whole = |run: &Run| run.streams() == (0, 0);
+    if !run.drive("streams-end", QUIET_STEPS, whole) && run.violations.is_empty() {
+        let (in_use, out) = run.streams();
+        let text = format!(
+            "reply.stream-kept: {in_use} streams in use and {out} entries out with no reply owed"
+        );
+        run.violations.push(Clause::here(), text);
+    }
+    run.stalls = false;
+    let _ = run.drive("streams-still", 64, |_| false);
+    let held: u64 = run.cells.iter().map(|cell| cell.node.fabric_request_bytes.get()).sum();
+    if held > 0 && run.violations.is_empty() {
+        let text = format!("reply.pair-kept: {held} request bytes in flight with no op out");
+        run.violations.push(Clause::here(), text);
+    }
+    run.reached.streams[0] = run.cells[cell].node.conn_streams_max.get();
+}
+
 fn vacuous(run: &mut Run) {
     if !run.violations.is_empty() {
         return;
     }
-    let Reached { charged, holds, send_waited, .. } = run.reached;
+    let Reached { charged, holds, send_waited, streams, .. } = run.reached;
     let bound = run.bound();
     for (clause, engaged) in [
         ("paced-command-held", holds[0] > 0),
@@ -535,6 +642,7 @@ fn vacuous(run: &mut Run) {
         ("pushes-past-the-bound", charged[1] > bound),
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
+        ("streams-at-the-budget", streams[0] == STREAMS_OPEN as u64),
     ] {
         if !engaged {
             let text = format!("VACUOUS reply-account: {clause}, reached by no step");
@@ -553,7 +661,9 @@ pub fn run_reply_account_scenario(seed: u64, cells: u16) -> ReplyAccountReport {
     let at = |schedule: usize| (first + schedule) % usize::from(cells);
     run.pushed = at(1);
     fill(&mut run);
-    for (schedule, cell) in [(paced as fn(&mut Run, usize), at(0)), (pushed, at(1)), (timed, at(2))]
+    let first_schedule = paced as fn(&mut Run, usize);
+    for (schedule, cell) in
+        [(first_schedule, at(0)), (pushed, at(1)), (timed, at(2)), (streams, at(3))]
     {
         if run.violations.is_empty() {
             schedule(&mut run, cell);

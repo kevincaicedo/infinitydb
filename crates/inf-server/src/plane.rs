@@ -2576,6 +2576,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         most
     }
 
+    /// The stream entries out over this cell's connections, read from the
+    /// budgets themselves (ADR-0229 D5): the simulator holds the producers'
+    /// slots in use to their sum.
+    pub fn conn_streams_for_sim(&self) -> u64 {
+        let mut out = 0;
+        let conns = &self.shared.conns;
+        conns.borrow_mut().for_each_mut(|conn| out += u64::from(conn.streams.out()));
+        out
+    }
+
     /// `channel`'s delivery list between two iterations: its members, and how
     /// many of them no `PUBLISH` counts. The simulator's engagement counters
     /// read it.
