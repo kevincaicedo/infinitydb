@@ -3136,8 +3136,8 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
   # At the wire (the storm's `live` leg, ADR-0241 D6): planted, no leg parks, and 63 drains
-  # begun together meet in one loop iteration on the scanned cell, its p99.9 past 2 ms.
-  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-red --leg live --drains 63"
+  # begun together walk the scanned cell as fast as it runs them, its tokens past the pace's.
+  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-rate --leg live --drains 63"
   # A walk's units past its quota push the next token (ADR-0241 A2.1), and a fire
   # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
   "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
@@ -4521,6 +4521,23 @@ token_line() {
     END { exit !found }'
 }
 
+# storm_arms <log>: a scan-storm run's lines about its two arms, `scan-storm: base …` and
+# `scan-storm: candidate …` (each arm's leg line, which ends in its box, and its VACUOUS and
+# INVALID reasons), indented, read as bytes with the control bytes dropped, 2,000 of each:
+# the run's log goes with the work directory, and a reader of the lane's output judges the
+# box each arm ran beside. Zero when each arm's leg line is there once with its box, and
+# whole.
+storm_arms() {
+  tr -d '\000-\010\013-\037\177' <"$1" | LC_ALL=C awk '
+    /^scan-storm: (base|candidate) / {
+      print "   " substr($0, 1, 2000)
+      if (length($0) <= 2000 && $0 ~ /^scan-storm: [a-z]+ leg [a-z]+: .*; box load .*, foreign /) {
+        seen[$2]++
+      }
+    }
+    END { exit !(seen["base"] == 1 && seen["candidate"] == 1) }'
+}
+
 # binary_control <label> [flags…]: a fork-cost row's control, zero when the
 # plain node, read as the candidate, reads LIVE under the row's own command;
 # else the row is red, named, and fail set.
@@ -4548,9 +4565,11 @@ binary_control() {
 # binary_row <label> <cfg> <instrument[/features]> <token> [flags…]: the
 # instrument's run under the row's deadline (row_deadline_s), its node builds
 # unbounded; the planted node built with the features, after a fork-cost
-# row's control (binary_control) read LIVE.
+# row's control (binary_control) read LIVE. A scan-storm row prints its two
+# arms' lines before its verdict (storm_arms), and is caught only with both.
 binary_row() {
   local label=$1 cfg=$2 name=${3%%/*} token=$4 index=-1 j state status reason line built_at ran_at
+  local arms=1
   local -a flags features
   flags=("${@:5}")
   features=()
@@ -4623,6 +4642,7 @@ binary_row() {
   run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "$bench" "$name" \
     --base "$plain_node" --candidate "$sim_target/canary-$cfg/release/infinityd" "${flags[@]}"
   status=$run_status
+  if [ "$name" = scan-storm ]; then storm_arms "$log" || arms=0; fi
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
   elif reason=$(judged_nothing binary "$status" "$log"); then
@@ -4630,6 +4650,9 @@ binary_row() {
   elif [ "$status" -eq 0 ]; then
     echo "   NOT CAUGHT: the instrument read the planted node within (the plant has no teeth):"
     tail -3 "$log"
+    fail=1
+  elif [ "$status" -eq 1 ] && [ "$arms" -eq 0 ] && line=$(token_line "$token" "$log"); then
+    echo "   red for another reason (not one leg line with its box for each arm): $line"
     fail=1
   elif [ "$status" -eq 1 ] && line=$(token_line "$token" "$log"); then
     echo "   caught: $line ($((ran_at - built_at)) s + $((SECONDS - ran_at)) s)"
