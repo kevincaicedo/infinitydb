@@ -91,7 +91,7 @@ fn a_frame_that_waits_is_charged() {
     assert_eq!(account.take_self_push(7).map(|frames| frames.len()), Some(5_000));
     account.settle(frames, &own);
     let _ = send_all(&mut account);
-    assert_eq!((account.reserved, account.frames_bytes), (0, 0));
+    assert_eq!((account.reserved, account.frames_bytes()), (0, 0));
 }
 
 /// The wake's test is the reservation's: at an empty output the widest command fits, the block

@@ -78,6 +78,14 @@ pub(in crate::plane) struct ConnReplyBytes {
     /// The receivers that left `reserved` with that chunk, reserved again
     /// when it left.
     chunk_receivers: u32,
+    /// The frames that wait; `None` until the connection's first, so one
+    /// that never has any pays a word.
+    waiting: Option<Box<WaitingFrames>>,
+}
+
+/// A connection's frames that wait behind other bytes of its output.
+#[derive(Default)]
+struct WaitingFrames {
     /// A streamed reply's bulk frame is open in `out`, from its first
     /// chunk's copy to its last: the pushes written meanwhile, which follow
     /// the frame, so a push never lands inside it.
@@ -87,7 +95,7 @@ pub(in crate::plane) struct ConnReplyBytes {
     self_push: Vec<(u64, Vec<u8>)>,
     /// The capacities of the frames that wait: behind an open frame, in
     /// `self_push`, or in the pump's window under a [`Charge::Frames`].
-    frames_bytes: usize,
+    bytes: usize,
 }
 
 impl ConnReplyBytes {
@@ -98,9 +106,7 @@ impl ConnReplyBytes {
             out: ReplyBlocks::new(),
             chunk_left: None,
             chunk_receivers: 0,
-            behind_frame: None,
-            self_push: Vec::new(),
-            frames_bytes: 0,
+            waiting: None,
         }
     }
 
@@ -114,8 +120,18 @@ impl ConnReplyBytes {
     #[inline]
     fn held(&self, out_bytes: usize) -> usize {
         // Canary: a frame that waits is held uncharged.
-        let frames = if cfg!(inf_canary_reply_push_uncharged) { 0 } else { self.frames_bytes };
+        let frames = if cfg!(inf_canary_reply_push_uncharged) { 0 } else { self.frames_bytes() };
         out_bytes + frames
+    }
+
+    /// The capacities of the frames that wait.
+    #[inline]
+    fn frames_bytes(&self) -> usize {
+        self.waiting.as_ref().map_or(0, |waiting| waiting.bytes)
+    }
+
+    fn waiting(&mut self) -> &mut WaitingFrames {
+        self.waiting.get_or_insert_default()
     }
 
     /// Whether `wants` fits: every receiver of the whole command, an empty
@@ -183,8 +199,8 @@ impl ConnReplyBytes {
                 self.reserved -= receivers;
             }
             Charge::Frames => {
-                debug_assert!(self.frames_bytes >= waited, "frames leave as they were charged");
-                self.frames_bytes -= waited;
+                debug_assert!(self.frames_bytes() >= waited, "frames leave as they were charged");
+                self.waiting().bytes -= waited;
             }
         }
     }
@@ -228,7 +244,7 @@ impl ConnReplyBytes {
     /// Charges a publisher's own frames, which wait in the pump's window
     /// behind their publish's reply, by their buffer.
     pub(in crate::plane) fn hold_frames(&mut self, frames: &OwnedReply) -> ReplyGrant {
-        self.frames_bytes += frames.capacity();
+        self.waiting().bytes += frames.capacity();
         ReplyGrant { charge: Charge::Frames }
     }
 
@@ -236,12 +252,13 @@ impl ConnReplyBytes {
     /// open bulk frame while there is one (ADR-0229 D2, D8).
     pub(in crate::plane) fn push(&mut self, write: impl FnOnce(&mut ReplyBuf)) {
         // Canary: the push splits the frame.
-        if let Some(behind) = self.behind_frame.as_mut()
+        if let Some(waiting) = self.waiting.as_deref_mut()
+            && let Some(behind) = waiting.behind_frame.as_mut()
             && !cfg!(inf_canary_reply_push_splits_frame)
         {
             let held = behind.capacity();
             write(behind.open());
-            self.frames_bytes += behind.capacity() - held;
+            waiting.bytes += behind.capacity() - held;
             return;
         }
         write(self.out.open());
@@ -249,15 +266,17 @@ impl ConnReplyBytes {
 
     /// Stashes the publisher's own frames of remote publish `sequence`.
     pub(in crate::plane) fn stash_self_push(&mut self, sequence: u64, frames: Vec<u8>) {
-        self.frames_bytes += frames.capacity();
-        self.self_push.push((sequence, frames));
+        let waiting = self.waiting();
+        waiting.bytes += frames.capacity();
+        waiting.self_push.push((sequence, frames));
     }
 
     /// Takes the stashed frames of remote publish `sequence`, if any.
     pub(in crate::plane) fn take_self_push(&mut self, sequence: u64) -> Option<Vec<u8>> {
-        let at = self.self_push.iter().position(|(held, _)| *held == sequence)?;
-        let frames = self.self_push.swap_remove(at).1;
-        self.frames_bytes -= frames.capacity();
+        let waiting = self.waiting.as_deref_mut()?;
+        let at = waiting.self_push.iter().position(|(held, _)| *held == sequence)?;
+        let frames = waiting.self_push.swap_remove(at).1;
+        waiting.bytes -= frames.capacity();
         Some(frames)
     }
 
@@ -273,7 +292,7 @@ impl ConnReplyBytes {
         chunk: &[u8],
     ) -> bool {
         self.append(proto, head, chunk);
-        self.behind_frame.get_or_insert_with(|| ReplyStream::new(Vec::new()));
+        self.waiting().behind_frame.get_or_insert_with(|| ReplyStream::new(Vec::new()));
         debug_assert!(self.chunk_left.is_none(), "one chunk a stream is in `out`");
         self.chunk_left = NonZeroU64::new(self.out.len() as u64);
         let Charge::Receivers(receivers) = grant.charge else {
@@ -302,8 +321,10 @@ impl ConnReplyBytes {
     ) {
         self.release(grant, 0);
         self.append(proto, head, chunk);
-        if let Some(behind) = self.behind_frame.take() {
-            self.frames_bytes -= behind.capacity();
+        if let Some(waiting) = self.waiting.as_deref_mut()
+            && let Some(behind) = waiting.behind_frame.take()
+        {
+            waiting.bytes -= behind.capacity();
             RespWriter::new(self.out.open(), proto).encoded(behind.as_bytes());
         }
     }
@@ -354,20 +375,24 @@ impl ConnReplyBytes {
     /// The unsent bytes the output cap judges: `out`'s, and the pushes
     /// waiting behind an open frame.
     pub(in crate::plane) fn unsent_bytes(&self) -> usize {
-        self.out.len() + self.behind_frame.as_ref().map_or(0, ReplyStream::len)
+        let behind = self.waiting.as_ref().and_then(|waiting| waiting.behind_frame.as_ref());
+        self.out.len() + behind.map_or(0, ReplyStream::len)
     }
 
     /// The bytes the account's buffers hold, for the connection's state.
     pub(in crate::plane) fn state_bytes(&self) -> usize {
-        self.out.capacity() + self.out.list_bytes() + self.frames_bytes
+        let waiting = self.waiting.as_ref().map_or(0, |_| size_of::<WaitingFrames>());
+        self.out.capacity() + self.out.list_bytes() + waiting + self.frames_bytes()
     }
 
     /// The buffers' capacities read from the buffers, never from the sums
     /// the charge is made of: the simulator's walk.
     pub(in crate::plane) fn walked_bytes(&self) -> usize {
-        self.out.walked_capacity()
-            + self.behind_frame.as_ref().map_or(0, ReplyStream::capacity)
-            + self.self_push.iter().map(|(_, frames)| frames.capacity()).sum::<usize>()
+        let frames = self.waiting.as_ref().map_or(0, |waiting| {
+            waiting.behind_frame.as_ref().map_or(0, ReplyStream::capacity)
+                + waiting.self_push.iter().map(|(_, frames)| frames.capacity()).sum::<usize>()
+        });
+        self.out.walked_capacity() + frames
     }
 
     /// A reply written with no grant, by a test or a canary.
