@@ -43,8 +43,8 @@ use inf_log::{
 };
 use inf_server::{SimDisk, load_catalog_from};
 
-use super::fold::{EditLine, frame_at, read_root};
-use super::reader;
+use super::fold::{EditLine, FrameLines, RootFold, read_root};
+use super::reader::{self, FrameRead, read_frame};
 use crate::limits::{ROOT_JUDGE_LINES_HELD_MAX, ROOT_TRACE_QUIET_STEPS, ROOT_TRACE_STEPS_MAX};
 
 /// A call's result: `ok`, or why it failed.
@@ -710,6 +710,46 @@ impl TailRead {
     }
 }
 
+/// The fold of one root file's whole frames below an offset, kept from read
+/// to read: a file read frame by frame in rising order is folded once.
+#[derive(Debug, Default)]
+struct RootCursor {
+    fold: RootFold,
+    to: u64,
+}
+
+impl RootCursor {
+    /// The whole frame at `at` of a root file's `bytes`, with its edits'
+    /// words as the fold of the whole frames ahead of it reads them; `None`
+    /// where that place holds no whole frame. A read below the fold begins
+    /// it again.
+    fn frame_at(&mut self, bytes: &[u8], at: u64) -> Option<FrameLines> {
+        if at < self.to {
+            *self = RootCursor::default();
+        }
+        // Each turn passes one whole frame below `at`, or ends.
+        while self.to < at {
+            let rest = bytes.get(usize::try_from(self.to).ok()?..)?;
+            let FrameRead::Whole(frame) = read_frame(rest, self.to) else { break };
+            if self.fold.land(&frame).is_err() {
+                break;
+            }
+            self.to = frame.end_bytes();
+        }
+        let rest = bytes.get(usize::try_from(at).ok()?..)?;
+        let FrameRead::Whole(frame) = read_frame(rest, at) else { return None };
+        let lines = self.fold.lines(&frame);
+        Some((frame, lines))
+    }
+
+    /// A write at `at`: bytes under the fold changed, and it begins again.
+    fn wrote(&mut self, at: u64) {
+        if at < self.to {
+            *self = RootCursor::default();
+        }
+    }
+}
+
 /// What the root's reader has printed of one `ROOT` file.
 #[derive(Debug, Default)]
 struct RootSeen {
@@ -718,6 +758,10 @@ struct RootSeen {
     landed: BTreeMap<u64, u32>,
     /// The spans written since the last barrier that held.
     unsynced: Vec<(u64, u64)>,
+    /// The fold below the last write read back, and below the last frame a
+    /// barrier landed: each reads the file in rising order.
+    written: RootCursor,
+    synced: RootCursor,
 }
 
 /// How a life stands: none yet, booting, serving, or ended by its own
@@ -818,6 +862,8 @@ pub struct TraceWriter {
     take_swaps: Vec<PathBuf>,
     /// The root spans written in the take under way, by file.
     take_root_spans: Vec<(PathBuf, u64, u64)>,
+    /// The root files read in the take under way: one read a file.
+    take_roots: BTreeMap<PathBuf, Vec<u8>>,
     /// What the root's reader printed of each `ROOT` file.
     roots: BTreeMap<PathBuf, RootSeen>,
     quiet_steps: u32,
@@ -854,6 +900,7 @@ impl TraceWriter {
             take_spans: Vec::new(),
             take_swaps: Vec::new(),
             take_root_spans: Vec::new(),
+            take_roots: BTreeMap::new(),
             roots: BTreeMap::new(),
             quiet_steps: 0,
             step_calls: 0,
@@ -908,6 +955,13 @@ impl TraceWriter {
             return;
         }
         self.lines.push(observation);
+    }
+
+    /// Whether a line pushed now reaches a reader: the text under its cap,
+    /// or an armed judge. A line that reaches neither is read back from no
+    /// file.
+    fn reads_on(&self) -> bool {
+        self.judged.is_some() || self.lines.len() <= ROOT_TRACE_STEPS_MAX
     }
 
     /// Appends one line of `shard`'s.
@@ -971,9 +1025,7 @@ impl TraceWriter {
                 found.insert(frame.at, frame.crc);
                 self.landed(root, &frame, LandedHow::Boot, edits);
             }
-            let seen = self.roots.entry(root.clone()).or_default();
-            seen.unsynced.clear();
-            seen.landed = found;
+            self.roots.insert(root.clone(), RootSeen { landed: found, ..RootSeen::default() });
         } else {
             self.roots.retain(|path, _| path.parent() != Some(shard));
         }
@@ -1194,6 +1246,7 @@ impl TraceWriter {
         self.take_spans.clear();
         self.take_swaps.clear();
         self.take_root_spans.clear();
+        self.take_roots.clear();
         if std::mem::take(&mut self.cut) {
             self.read_after_cut(&disk, &calls);
         }
@@ -1443,6 +1496,8 @@ impl TraceWriter {
         if result == Outcome::Ok {
             let seen = self.roots.entry(call.path.clone()).or_default();
             seen.unsynced.push(span);
+            seen.written.wrote(span.0);
+            seen.synced.wrote(span.0);
             let over = |(path, from, to): &(PathBuf, u64, u64)| {
                 *path == call.path && *from < span.1 && span.0 < *to
             };
@@ -1450,8 +1505,13 @@ impl TraceWriter {
                 return;
             }
             self.take_root_spans.push((call.path.clone(), span.0, span.1));
-            let read = disk.contents(&call.path).and_then(|bytes| frame_at(&bytes, span.0));
-            edits = read.map(|(_, edits)| edits).unwrap_or_default();
+            if self.reads_on() {
+                let read = || disk.contents(&call.path).unwrap_or_default();
+                let bytes = self.take_roots.entry(call.path.clone()).or_insert_with(read);
+                let seen = self.roots.get_mut(&call.path);
+                let frame = seen.and_then(|seen| seen.written.frame_at(bytes, span.0));
+                edits = frame.map(|(_, edits)| edits).unwrap_or_default();
+            }
         }
         let (offset, length) = (Some(span.0), Some(span.1.saturating_sub(span.0)));
         self.push(Observation::RootWrite { offset, length, result, edits });
@@ -1464,12 +1524,18 @@ impl TraceWriter {
     fn root_synced(&mut self, disk: &SimDisk, root: &Path) {
         let seen = self.roots.entry(root.to_path_buf()).or_default();
         let spans = std::mem::take(&mut seen.unsynced);
-        let bytes = disk.contents(root).unwrap_or_default();
+        if !self.reads_on() {
+            return;
+        }
+        let read = self.take_roots.remove(root);
+        let bytes = read.unwrap_or_else(|| disk.contents(root).unwrap_or_default());
         for (from, to) in spans {
             let mut at = from;
             // Each turn passes one whole frame of the span, or ends.
             while at < to {
-                let Some((frame, edits)) = frame_at(&bytes, at) else {
+                let seen = self.roots.get_mut(root);
+                let Some((frame, edits)) = seen.and_then(|seen| seen.synced.frame_at(&bytes, at))
+                else {
                     self.counts.frames_unread += 1;
                     break;
                 };
@@ -1477,6 +1543,7 @@ impl TraceWriter {
                 self.landed(root, &frame, LandedHow::Sync, edits);
             }
         }
+        self.take_roots.insert(root.to_path_buf(), bytes);
     }
 
     /// The places of the frames in `segment`'s file from call `at` of the
@@ -2487,6 +2554,79 @@ mod tests {
         writer.arm_judge();
         for _ in 0..=ROOT_JUDGE_LINES_HELD_MAX {
             writer.tick(0);
+        }
+    }
+
+    /// A kept fold reads each frame as a fold from the file's first byte
+    /// does: in rising order, the same place again, a place below it, past
+    /// a frame the fold refuses, where it stops, and past a write under it,
+    /// where a second `create` becomes the first.
+    #[test]
+    fn a_kept_fold_reads_a_frame_as_a_fold_from_the_first_byte_does() {
+        use super::super::fold::frame_at;
+        let create = |section| Edit::Create { section, start: 1, namespace: 16, partition: 0 };
+        let counted = Edit::Counted { epoch: 0, end: 0 };
+        // The fourth frame owns at an epoch that is not the next: refused.
+        let frames = [
+            (1, vec![own(1)]),
+            (1, vec![counted.clone(), create(0)]),
+            (1, vec![create(0)]),
+            (5, vec![own(5)]),
+            (1, vec![create(1)]),
+            (1, vec![create(1)]),
+        ];
+        let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
+        for (epoch, edits) in &frames {
+            offsets.push(bytes.len() as u64);
+            bytes.extend(encode_frame(bytes.len() as u64, *epoch, edits).expect("a frame"));
+        }
+        let mut cursor = RootCursor::default();
+        for at in [0, 1, 2, 2, 1, 2, 5, 4, 5].map(|frame: usize| offsets[frame]) {
+            assert_eq!(cursor.frame_at(&bytes, at), frame_at(&bytes, at), "at {at}");
+        }
+        let words =
+            |lines: &FrameLines| lines.1.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let last = cursor.frame_at(&bytes, offsets[5]).expect("the last frame");
+        assert_eq!(words(&last), ["create:s=1:start=1"], "the create ahead of it never landed");
+        let other = [counted, create(2)];
+        let other = encode_frame(offsets[1], 1, &other).expect("a frame of the same length");
+        bytes[offsets[1] as usize..offsets[2] as usize].copy_from_slice(&other);
+        cursor.wrote(offsets[1]);
+        let fresh = frame_at(&bytes, offsets[2]).expect("the third frame");
+        assert_eq!(cursor.frame_at(&bytes, offsets[2]), Some(fresh.clone()));
+        assert_eq!(words(&fresh), ["create:s=0:start=1"]);
+    }
+
+    /// Past the text's cap a root's lines are counted and read back from no
+    /// file, so no `landed` follows a barrier; an armed judge is still given
+    /// each, read back.
+    #[test]
+    fn a_roots_line_past_the_cap_is_read_back_for_a_judge_alone() {
+        for armed in [false, true] {
+            let (_disk, mut writer, mut root) = rooted();
+            if armed {
+                writer.arm_judge();
+            }
+            for _ in 0..ROOT_TRACE_STEPS_MAX {
+                writer.tick(0);
+            }
+            assert_eq!(writer.counts().lines_past, 0, "the text is at its cap");
+            writer.drain_judged();
+            send(&mut root, 0, 1, &[own(1)]);
+            root.sync_data().expect("the barrier");
+            writer.tick(0);
+            let judged: Vec<_> = writer.drain_judged().iter().map(|j| text(&j.line)).collect();
+            if armed {
+                let wanted = [
+                    "root-write 0 65 ok own:e=1",
+                    "root-sync ok",
+                    "landed 0 sync own:e=1",
+                    "tick 0",
+                ];
+                assert_eq!(judged, wanted);
+            } else {
+                assert_eq!(writer.counts().lines_past, 3, "a write, a barrier and a tick");
+            }
         }
     }
 }
