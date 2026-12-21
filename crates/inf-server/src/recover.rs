@@ -1394,6 +1394,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         };
         debug_assert_eq!(dirs.log, self.log_dir);
         let manifest = read_manifest(&self.boot_reads, &self.shard_dir)?;
+        #[cfg(inf_canary_ckpt_orphan_loaded)]
+        let manifest = self.orphan_as_unit(ks, manifest)?;
         // ADR-0232 D6: the manifest names the secret that placed its
         // checkpoint's refs; a boot holding another one refuses here,
         // before the checkpoint loads. `infinityd` pre-scans every shard
@@ -1490,6 +1492,29 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
         self.phase = self.finish_tier_map(ks, walk.then())?;
         Ok(RecoveryProgress::Working)
+    }
+
+    /// The plant: a boot that finds a staging orphan takes it as its unit, as
+    /// if its publication had happened; the MANIFEST no longer decides.
+    #[cfg(inf_canary_ckpt_orphan_loaded)]
+    fn orphan_as_unit(
+        &self,
+        ks: &Keyspace,
+        manifest: Option<Manifest>,
+    ) -> io::Result<Option<Manifest>> {
+        #[allow(clippy::disallowed_methods, reason = "listing: a canary build's ckpt/")]
+        let names = self.fs().list_dir(&self.ckpt_dir)?;
+        let staged = |name: &String| {
+            name.strip_suffix(".new").and_then(parse_ick_file_name).map(|id| (id, name.clone()))
+        };
+        let Some((ckpt_id, name)) = names.iter().find_map(staged) else { return Ok(manifest) };
+        let unit = self.ckpt_dir.join(ick_file_name(ckpt_id));
+        self.fs().rename(&self.ckpt_dir.join(name), &unit)?;
+        let reader = IckReader::open(&self.boot_reads, &unit, IckReaderConfig::default())
+            .map_err(|err| io_msg(format!("the orphan as the unit: {err:?}")))?;
+        let begin = reader.info().begin_lsn;
+        let secret = ks.hasher().identity();
+        Ok(Some(Manifest::tierless(ckpt_id, begin, vec![begin.segment], secret)))
     }
 
     /// The checkpoint the MANIFEST names, opened after the tier map (the

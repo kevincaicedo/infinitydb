@@ -1463,6 +1463,10 @@ ordered_rows=(
   # A checkpoint directory that cannot be opened asked no barrier (ADR-0221 D4). Planted,
   # its refusal abandons the image and the dataset is walked again.
   "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
+  # A staging `.ick.new` is no unit until its MANIFEST names it. Planted, a boot takes the
+  # orphan a cut left inside its sidecar section, beside a published unit and with none.
+  "inf_canary_ckpt_orphan_loaded crate-test crash-matrix test:sidecar mid_sidecar_write_orphan_is_harmless_and_collected boot:"
+  "inf_canary_ckpt_orphan_loaded crate-test crash-matrix test:sidecar mid_sidecar_write_without_any_published_unit_rebuilds boot:"
   # The phase is live until the rename succeeds, so a refused one is an abort (ADR-0221
   # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
@@ -2885,6 +2889,11 @@ ordered_rows=(
   # A replay cannot refuse a record: its refusal stops every tree it measures (ADR-0223 D19).
   # Planted, the loaded trees stay live over the record they did not take.
   "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"
+  # Replay maintains each record it applies (ADR-0072 D4): over a tree loaded from a sidecar
+  # nothing else supplies the tail's rows. Planted, it maintains none: a cursor kept over the
+  # cut pages the stale tree, and the check after finds it so.
+  "inf_canary_replay_skips_maintenance m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_replay_skips_maintenance m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   # The hold table's answer while its cell holds no read hold is one load and one branch: it
   # never reads the listing (ADR-0229 D9). Planted, the branch is gone and every free or rewrite
   # probes the listing; the store-tier test sees a listing it must not read. Its cost is read

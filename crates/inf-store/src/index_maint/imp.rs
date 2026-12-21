@@ -2908,7 +2908,8 @@ impl StoreMut<'_> {
     /// maintained truthfully) and replay proceeds unmaintained.
     pub(crate) fn idx_replay_begin(&mut self, key: &[u8]) -> Option<ReplayBracket> {
         let mode = self.store.idx.replay_mode()?;
-        if !self.store.idx.is_active() {
+        // The plant: a replayed record maintains no index.
+        if cfg!(inf_canary_replay_skips_maintenance) || !self.store.idx.is_active() {
             return None;
         }
         if self.idx_bracket_enter().is_err() {
