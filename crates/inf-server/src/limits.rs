@@ -1366,8 +1366,9 @@ pub const ROOT_LANE_OPS_MAX: u64 = (1 << 56) - 1;
 
 /// The ring's shares, each bound its commander's own: the checkpoint's commit; the rotor's
 /// `segment`, one prealloc ahead and a rotation that catches it; a DDL's `create` under the
-/// node's one ticket; a `drop` for each live tombstone; the open's `own` and one batch at a
-/// time; a `yield`.
+/// node's one ticket; a `drop` for each tombstone this life applied, a boot's being the open's
+/// batches; the open's `own` and one batch at a time; a `yield`. The ring holds their sum and
+/// reads no commander's name: each share is its commander's to hold.
 const ROOT_COMMANDED_SHARES: [usize; 6] = [1, 2, 1, crate::control::DROPPED_NS_MAX, 2, 1];
 
 /// Batches commanded to a cell's root lane and not durable. Under the shares the ring is

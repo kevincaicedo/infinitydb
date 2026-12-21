@@ -124,13 +124,19 @@ is the lease's custody in the lane's states:
 2. A sealed frame has no writer: `seal` consumes the builder, and
    `RootFrameLease` offers no mutable access, so a resend pushes the same
    bytes.
-3. The lease is freed only by `release`. The lane holds it by value in
-   `FrameSent` from the push to the sync token's completion, which is the
-   chain's last in every outcome, and in `FrameOwed` between two pushes,
-   with no op in flight. It frees it at a landing, and at a stop's close
-   of a held frame, which is taken from `FrameOwed` alone.
+3. The lease is freed only by `release` or with the state that owns it.
+   The lane holds it by value in `FrameSent` from the push to the sync
+   token's completion, and in `FrameOwed` between two pushes, with no op
+   in flight. It frees it at a landing, and at a stop's close of a held
+   frame, which is taken from `FrameOwed` alone. The sync token's is the
+   chain's last completion, and the lane asserts the write token's before
+   it (`FrameSent::read`): a chain ends by a `SyncEnded` and nothing else.
 4. A lane is dropped as its cell's plane is: no end of a cell's thread
-   frees the plane over an op in its ring (`zero_window`, point 3).
+   frees the plane over an op in its ring (`zero_window`, point 3). A
+   panic's unwind frees a deeper frame's locals before `EndsOnPanic` ends
+   the process, so no call takes a chain in flight out of the lane and
+   then runs what can panic: `reap` reads a completion in place and
+   asserts there, and `step` moves a sent state and calls nothing.
 
 No plane starts a lane yet, so point 4 has no site to read: the change
 that gives the lane its owner holds it in the plane, and says so here.

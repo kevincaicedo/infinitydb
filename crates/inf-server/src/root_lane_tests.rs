@@ -182,7 +182,10 @@ impl Rig {
 
     fn framed(&mut self, plain: Plain, framing: RootFraming) -> Result<RootSeq, RootRefused> {
         let edits = BatchEdits::new(plain.edits()).expect("edits inside the row");
-        self.lane.command(edits, framing, plain)
+        self.lane.command(edits, framing, plain).map_err(|untaken| {
+            assert_eq!(untaken.descriptor, plain, "a batch not taken comes back");
+            untaken.why
+        })
     }
 
     fn step(&mut self) {
@@ -244,7 +247,15 @@ impl Rig {
         }
     }
 
+    /// The write lands and its sync fails.
     fn fail_sync(&mut self, errno: i32) -> Reaped {
+        let (write, _) = self.chain();
+        assert_eq!(self.reap(write, CompletionResult::LogWritten), Reaped::Written);
+        self.end_sync(errno)
+    }
+
+    /// The sync token's `Error`, behind a write that ended.
+    fn end_sync(&mut self, errno: i32) -> Reaped {
         let (_, sync) = self.chain();
         self.reap(sync, CompletionResult::Error { errno, buf: None })
     }
@@ -352,6 +363,32 @@ const TABLE: &[Row] = &[
         same("ops", rig.hands.ops.clone(), vec![frame(&rig, 0, bytes)])?;
         same("charge", rig.charged(), (u64::from(bytes), 2))
     }),
+    ("Building: a batch commanded meanwhile goes in the next frame", || {
+        let mut rig = Rig::new();
+        for _ in 0..2 {
+            rig.command(Plain::Drop(8_000)).map_err(|refused| format!("{refused:?}"))?;
+        }
+        rig.step();
+        let late = rig.command(Plain::Segments(1)).map_err(|refused| format!("{refused:?}"))?;
+        rig.step();
+        same("the frame's content was fixed", durable_through(rig.land()), Some((2, None)))?;
+        same("the late batch", rig.lane.landing(late), RootLanding::Waits)?;
+        rig.step();
+        same("the next frame", durable_through(rig.land()), Some((3, None)))
+    }),
+    ("Building: a slice holds batches to its row's last byte", || {
+        // 25 + 9 × 7,266 and 9 × 13 are 65,536 together.
+        for (edits, pushed) in [(9, 1), (10, 0)] {
+            let mut rig = Rig::new();
+            rig.command(Plain::Drop(7_266)).map_err(|refused| format!("{refused:?}"))?;
+            rig.command(Plain::Segments(edits)).map_err(|refused| format!("{refused:?}"))?;
+            rig.step();
+            same("pushed in the first slice", rig.hands.ops.len(), pushed)?;
+            rig.step();
+            same("pushed by the second", rig.hands.ops.len(), 1)?;
+        }
+        Ok(())
+    }),
     ("FrameSent, LogWritten: nothing", || {
         let mut rig = Rig::new();
         rig.sent();
@@ -369,7 +406,7 @@ const TABLE: &[Row] = &[
         same("state", rig.lane.kind(), Kind::FrameSent)?;
         same("counted", rig.lane.stats().write_failed, 1)?;
         // The chain's errno is the write token's: the sync's echo is not classed.
-        let held = rig.fail_sync(libc::ECANCELED);
+        let held = rig.end_sync(libc::ECANCELED);
         let hold = RootHold { cause_errno: libc::EDQUOT, since: rig.now, probe_failed: false };
         same("the chain's class", held, Reaped::Held(Held::Began(hold)))
     }),
@@ -410,7 +447,8 @@ const TABLE: &[Row] = &[
     ("FrameSent, the sync's Error, any other class: the node stops", || {
         let mut rig = Rig::at(82);
         rig.sent();
-        let (_, sync) = rig.chain();
+        let (write, sync) = rig.chain();
+        rig.reap(write, CompletionResult::LogWritten);
         let stop = RootStop::Chain { offset_bytes: 82, errno: libc::EIO };
         same("the stop", rig.reap_stops(sync, libc::EIO), Ok(stop))?;
         same("counted", rig.lane.stats().barrier_failed, 1)?;
@@ -463,7 +501,20 @@ const TABLE: &[Row] = &[
         )?;
         same("tokens of its own", rig.chain() != (write, sync), true)?;
         same("charged again", rig.charged(), (82, 4))?;
+        same("held while its probe flies", rig.lane.hold().is_some(), true)?;
         same("counted", rig.lane.stats().hold_probes, 1)
+    }),
+    ("FrameOwed { 0 }: the pace runs from the push, not from the failure", || {
+        let mut rig = Rig::new();
+        rig.sent();
+        rig.after(PACE_NS - 1);
+        rig.fail_sync(libc::ENOSPC);
+        rig.back_off();
+        rig.step();
+        same("one nanosecond inside it", rig.lane.kind(), Kind::FrameOwed)?;
+        rig.after(1);
+        rig.step();
+        same("a pace past the push", rig.lane.kind(), Kind::FrameSent)
     }),
     ("FrameSent, a probe's Error: the hold stands", || {
         let mut rig = Rig::new();
@@ -522,6 +573,27 @@ const TABLE: &[Row] = &[
         same("a second settle", rig.lane.settle(), Settled::GivenUp(hold))?;
         same("no veto", rig.lane.vetoes_park(), false)
     }),
+    ("Closed: each commander and the asker read their own end", || {
+        let mut rig = Rig::new();
+        same("no ask", rig.lane.naming(), RootNaming::Unasked)?;
+        let none = rig.lane.commanded().map_err(|refused| format!("{refused:?}"))?;
+        same(
+            "nothing commanded: nothing to wait for",
+            rig.lane.landing(none),
+            RootLanding::Durable,
+        )?;
+        let landed = rig.sent();
+        rig.land();
+        let held = rig.held();
+        same("commanded", rig.lane.commanded(), Ok(held))?;
+        same("ask", rig.lane.ask_name(DIRECTORY), Ok(()))?;
+        same("the ask waits", rig.lane.naming(), RootNaming::Waits)?;
+        same("settle", matches!(rig.lane.settle(), Settled::Closed(_)), true)?;
+        same("landed before", rig.lane.landing(landed), RootLanding::Durable)?;
+        same("given up", rig.lane.landing(held), RootLanding::Closed)?;
+        same("the ask given up", rig.lane.naming(), RootNaming::Closed)?;
+        same("no watermark", rig.lane.commanded(), Err(RootRefused::Closed))
+    }),
     ("A settle closes no lane with an op in flight", || {
         let mut rig = Rig::new();
         same("idle, nothing commanded", rig.lane.settle(), Settled::Clean)?;
@@ -556,7 +628,9 @@ const TABLE: &[Row] = &[
             rig.step();
             same("one waits or flies", rig.lane.ask_name(DIRECTORY), Err(RootRefused::Full))?;
             let token = rig.name_token();
+            same("in flight", rig.lane.naming(), RootNaming::Waits)?;
             same("reaped", rig.reap(token, result), Reaped::Name(ended))?;
+            same("ended", rig.lane.naming(), RootNaming::Unasked)?;
             same("state", rig.lane.kind(), Kind::Idle)?;
         }
         same("counted", rig.lane.stats().commanded_full, 2)
@@ -575,14 +649,19 @@ const TABLE: &[Row] = &[
         let other = ckpt_token(TokenClass::ManifestSync, 9);
         let text = sent.reap_asserts(other, CompletionResult::Synced);
         same("a token nobody minted", text.contains(witness), true)?;
-        let mut sent = Rig::new();
-        sent.sent();
+        // The assert unwinds with the chain in flight: its lease is still the lane's.
+        same("the lane as it stood", sent.lane.kind(), Kind::FrameSent)?;
         let text = sent.reap_asserts(write, CompletionResult::Synced);
         same("the write token's Synced", text.contains(witness), true)?;
-        let mut sent = Rig::new();
-        sent.sent();
+        let text = sent.reap_asserts(sync, CompletionResult::Synced);
+        same("the sync token ahead of the write's", text.contains(witness), true)?;
+        same("the write", sent.reap(write, CompletionResult::LogWritten), Reaped::Written)?;
+        let text = sent.reap_asserts(write, CompletionResult::LogWritten);
+        same("the write token twice", text.contains(witness), true)?;
         let text = sent.reap_asserts(sync, CompletionResult::LogWritten);
         same("the sync token's LogWritten", text.contains(witness), true)?;
+        same("nothing folded", sent.hands.folded.len(), 0)?;
+        same("the chain", sent.lane.kind(), Kind::FrameSent)?;
         let mut closed = Rig::new();
         closed.held();
         closed.lane.settle();
@@ -654,9 +733,14 @@ fn frames_of(batches: &[(Plain, RootFraming)]) -> Vec<u32> {
     for &(plain, framing) in batches {
         rig.framed(plain, framing).expect("room");
     }
+    let mut slices = 0;
     while rig.lane.settle() != Settled::Clean {
+        slices += 1;
+        assert!(slices < 1_000, "the lane makes no progress at {:?}", rig.lane.kind());
         rig.step();
-        rig.land();
+        if rig.lane.kind() == Kind::FrameSent {
+            rig.land();
+        }
     }
     rig.hands.folded.iter().map(|&(_, edits, _)| edits).collect()
 }
@@ -668,7 +752,8 @@ type ContentRow = (&'static str, Vec<(Plain, RootFraming)>, Vec<u32>);
 fn a_frame_of_several_batches_holds_at_most_the_row() {
     let singles = |count: usize| vec![(Plain::Segments(1), RootFraming::Joins); count];
     let joins = |edits: u32| (Plain::Segments(edits), RootFraming::Joins);
-    let rows: [ContentRow; 12] = [
+    let drops = |objects: u32| (Plain::Drop(objects), RootFraming::Joins);
+    let rows: [ContentRow; 13] = [
         ("no batch", singles(0), vec![]),
         ("1 single", singles(1), vec![1]),
         ("63 singles", singles(63), vec![63]),
@@ -679,6 +764,7 @@ fn a_frame_of_several_batches_holds_at_most_the_row() {
         ("a batch of 65", vec![joins(1), joins(65), joins(1)], vec![1, 65, 1]),
         ("a batch of 4,096", vec![joins(4_096), joins(1)], vec![4_096, 1]),
         ("an own", vec![(Plain::Own, RootFraming::Joins), joins(1), joins(1)], vec![1, 2]),
+        ("two past the byte row together", vec![drops(400_000), drops(100_000)], vec![1, 1]),
         ("an own behind", vec![joins(1), (Plain::Own, RootFraming::Joins)], vec![1, 1]),
         (
             "a batch commanded alone",
@@ -749,6 +835,8 @@ enum Reference {
     FrameSent {
         batches: usize,
         bytes: u32,
+        /// Whether the write token ended, and its errno.
+        wrote: bool,
         errno: Option<i32>,
         pushed: u64,
         hold: Option<RootHold>,
@@ -776,6 +864,8 @@ struct Plainly {
     durable: u64,
     charged: (u64, u64),
     pushes: usize,
+    /// Steps of a held frame that the pace alone held back.
+    paced: u64,
     stats: RootLaneStats,
 }
 
@@ -798,7 +888,8 @@ impl Plainly {
                 }
                 self.push_frame(bytes);
                 self.last_frame = true;
-                Reference::FrameSent { batches, bytes, errno: None, pushed: now, hold: None }
+                let (wrote, errno) = (false, None);
+                Reference::FrameSent { batches, bytes, wrote, errno, pushed: now, hold: None }
             }
             Reference::Idle if self.name => {
                 self.name = false;
@@ -815,7 +906,12 @@ impl Plainly {
             {
                 self.push_frame(bytes);
                 self.stats.hold_probes += 1;
-                Reference::FrameSent { batches, bytes, errno: None, pushed: now, hold: Some(hold) }
+                let (wrote, errno, hold) = (false, None, Some(hold));
+                Reference::FrameSent { batches, bytes, wrote, errno, pushed: now, hold }
+            }
+            held @ Reference::FrameOwed { .. } => {
+                self.paced += 1;
+                held
             }
             other => other,
         }
@@ -823,7 +919,8 @@ impl Plainly {
 
     /// The sync token's completion over a chain whose errno is `errno`.
     fn ended(&mut self, state: Reference, sync: Option<i32>, now: u64) -> Reference {
-        let Reference::FrameSent { batches, bytes, errno, pushed, hold } = state else {
+        let Reference::FrameSent { batches, bytes, wrote: true, errno, pushed, hold } = state
+        else {
             panic!("the reference ends a chain only in flight")
         };
         match errno.or(sync) {
@@ -862,9 +959,16 @@ fn kind_of(state: &Reference) -> Kind {
 /// One seed: `events` random commands, asks, steps, completions, faults and
 /// settles, the lane and the reference compared after each. Answers the
 /// chains that failed, so the test can say its faults were reached.
-fn one_seed(seed: u64, events: u32) -> RootLaneStats {
+fn one_seed(seed: u64, events: u32) -> (RootLaneStats, u64) {
     let mut rng = SplitMix64::new(seed);
     let (mut rig, mut plain, mut state) = (Rig::new(), Plainly::default(), Reference::Idle);
+    let mut taken: Vec<RootSeq> = Vec::new();
+    // Over the slow clock the back-off's 64 slices end inside the pace, so the pace binds.
+    let clock = if rng.next_below(2) == 0 {
+        [0, 1_000_000, 400_000_000, 2_000_000_000]
+    } else {
+        [0, 1_000_000, 10_000_000, 30_000_000]
+    };
     let errnos = [libc::ENOSPC, libc::EDQUOT, libc::ENOSPC, libc::EDQUOT, libc::ENOSPC, libc::EIO];
     for event in 0..events {
         let at = format!("seed {seed:#x} event {event}");
@@ -892,7 +996,9 @@ fn one_seed(seed: u64, events: u32) -> RootLaneStats {
                     plain.ring.push((plain.commanded, batch.edits(), alone, batch.bytes()));
                     Ok(plain.commanded)
                 };
-                assert_eq!(rig.framed(batch, framing).map(RootSeq::edits), want, "{at}: a command");
+                let got = rig.framed(batch, framing);
+                assert_eq!(got.map(RootSeq::edits), want, "{at}: a command");
+                taken.extend(got);
             }
             3 => {
                 let want = if !open {
@@ -907,16 +1013,16 @@ fn one_seed(seed: u64, events: u32) -> RootLaneStats {
                 assert_eq!(rig.lane.ask_name(DIRECTORY), want, "{at}: an ask");
             }
             4..=6 => {
-                rig.after([0, 1_000_000, 400_000_000, 2_000_000_000][rng.next_below(4) as usize]);
+                rig.after(clock[rng.next_below(4) as usize]);
                 state = plain.step(state, rig.now.0);
                 rig.step();
             }
             7..=8 => match state.clone() {
-                Reference::FrameSent { batches, bytes, errno, pushed, hold } => {
+                Reference::FrameSent { batches, bytes, wrote, errno, pushed, hold } => {
                     let (write, sync) = rig.chain();
                     let fault =
                         (rng.next_below(3) == 0).then(|| errnos[rng.next_below(6) as usize]);
-                    if rng.next_below(2) == 0 && errno.is_none() {
+                    if !wrote {
                         let (result, want) = match fault {
                             Some(errno) => {
                                 (CompletionResult::Error { errno, buf: None }, Reaped::WriteFailed)
@@ -924,7 +1030,8 @@ fn one_seed(seed: u64, events: u32) -> RootLaneStats {
                             None => (CompletionResult::LogWritten, Reaped::Written),
                         };
                         plain.stats.write_failed += u64::from(fault.is_some());
-                        state = Reference::FrameSent { batches, bytes, errno: fault, pushed, hold };
+                        let (wrote, errno) = (true, fault);
+                        state = Reference::FrameSent { batches, bytes, wrote, errno, pushed, hold };
                         assert_eq!(rig.reap(write, result), want, "{at}: the write token");
                         continue;
                     }
@@ -1002,6 +1109,21 @@ fn one_seed(seed: u64, events: u32) -> RootLaneStats {
             }
         }
         assert_eq!(rig.lane.kind(), kind_of(&state), "{at}: the state");
+        let hold = match &state {
+            Reference::FrameSent { hold, .. } => *hold,
+            Reference::FrameOwed { hold, .. } | Reference::Closed(hold) => Some(*hold),
+            Reference::Idle | Reference::NameSent | Reference::Stopped => None,
+        };
+        assert_eq!(rig.lane.hold(), hold, "{at}: the hold");
+        for &seq in taken.iter().rev().take(70) {
+            let want = match &state {
+                Reference::Stopped => RootLanding::Waits,
+                _ if seq.edits() <= plain.durable => RootLanding::Durable,
+                Reference::Closed(_) => RootLanding::Closed,
+                _ => RootLanding::Waits,
+            };
+            assert_eq!(rig.lane.landing(seq), want, "{at}: a commander's read");
+        }
         assert_eq!(rig.charged(), plain.charged, "{at}: the charge");
         assert_eq!(rig.hands.ops.len(), plain.pushes, "{at}: the pushes");
         assert_eq!(rig.lane.stats(), plain.stats, "{at}: the counters");
@@ -1015,18 +1137,22 @@ fn one_seed(seed: u64, events: u32) -> RootLaneStats {
         let landed: u64 = rig.hands.folded.iter().map(|&(_, _, bytes)| u64::from(bytes)).sum();
         assert_eq!(landed, plain.end, "{at}: the root's end is what landed");
     }
-    plain.stats
+    (plain.stats, plain.paced)
 }
 
 #[test]
 fn random_orders_of_completions_and_faults_agree_with_a_plain_reference() {
-    let (mut failed, mut probes, mut closed) = (0, 0, 0);
+    let (mut failed, mut probes, mut closed, mut paced) = (0, 0, 0, 0);
     for seed in 0..256u64 {
-        let stats = one_seed(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 1_500);
+        let (stats, held_back) = one_seed(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 1_500);
         failed += stats.barrier_failed;
         probes += stats.hold_probes;
         closed += stats.closed_at_stop;
+        paced += held_back;
     }
-    let reached = failed > 256 && probes > 64 && closed > 8;
-    assert!(reached, "VACUOUS: {failed} chains failed, {probes} probes, {closed} lanes closed");
+    let reached = failed > 256 && probes > 64 && closed > 8 && paced > 256;
+    assert!(
+        reached,
+        "VACUOUS: {failed} chains failed, {probes} probes, {closed} closed, {paced} steps paced"
+    );
 }

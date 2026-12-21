@@ -1,8 +1,9 @@
 //! The lane's ops in flight, and what each leaves. Every type here has one
 //! constructor, and the module's privacy is the proof: a sent state is
-//! built only by the function that pushes and charges its op, a landing
-//! only by the sync token's `Synced` over a chain with no errno kept, and
-//! a probe only from a held frame whose pace has passed.
+//! built only by the function that pushes and charges its op; a chain ends
+//! only by a [`SyncEnded`], which only the sync token's completion behind
+//! the write token's makes; a landing is only a `Synced` over a chain with
+//! no errno kept; and a probe is only of a held frame whose pace has passed.
 
 use std::os::fd::RawFd;
 
@@ -13,7 +14,7 @@ use inf_runtime::{CompletionToken, IoOp, WriteBarrier};
 
 use super::fault::{FRAME_OPS, RootHold, RootRates, hold_pace};
 use super::ring::RootSeq;
-use super::{RootHands, RootSlice};
+use super::{OpEvent, RootHands, RootSlice};
 use crate::limits::ROOT_BACKOFF_SLICES;
 use crate::log_bytes;
 
@@ -91,8 +92,36 @@ impl SealedFrame {
             barrier: WriteBarrier::LinkedFsync { fsync_token: tokens.sync },
         });
         slice.charge.charge(bytes, u64::from(FRAME_OPS));
-        FrameSent { frame: self, tokens, write_errno: None, pushed_at: slice.now, hold }
+        FrameSent { frame: self, tokens, write: WriteToken::InFlight, pushed_at: slice.now, hold }
     }
+}
+
+/// What has come back of a chain's write token.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum WriteToken {
+    InFlight,
+    Written,
+    /// Its errno, kept: the chain's.
+    Failed(i32),
+}
+
+/// The sync token's completion, the chain's last: what a chain ends by.
+/// [`FrameSent::read`] alone makes one, so no other completion and no step
+/// ends a chain or frees its lease.
+#[derive(Debug)]
+pub(super) struct SyncEnded {
+    errno: Option<i32>,
+}
+
+/// A completion, as the chain in flight reads it.
+pub(super) enum ChainRead {
+    Written,
+    WriteFailed,
+    Ended(SyncEnded),
+    /// No op of the chain's in flight: another's token, one that ended
+    /// already, the sync token's ahead of the write token's, or a result
+    /// its op does not end in.
+    Foreign,
 }
 
 /// A frame's chain in flight: the one op of the class. It holds the lease
@@ -101,38 +130,53 @@ impl SealedFrame {
 pub(super) struct FrameSent {
     frame: SealedFrame,
     tokens: ChainTokens,
-    /// The write token's errno, kept: the chain's.
-    write_errno: Option<i32>,
+    write: WriteToken,
     pushed_at: Nanos,
     /// The hold this push probes; `None` for a frame's first push.
     hold: Option<RootHold>,
 }
 
 impl FrameSent {
-    pub(super) fn is_write(&self, token: CompletionToken) -> bool {
-        token == self.tokens.write
-    }
-
-    pub(super) fn is_sync(&self, token: CompletionToken) -> bool {
-        token == self.tokens.sync
-    }
-
     pub(super) fn hold(&self) -> Option<RootHold> {
         self.hold
     }
 
-    /// The write token ended in `errno`: the chain has failed, and its
-    /// class is this errno's. The first one is kept.
-    pub(super) fn write_failed(&mut self, errno: i32) {
-        self.write_errno = self.write_errno.or(Some(errno));
+    /// Reads a completion in place: the chain stays in flight, its lease
+    /// held, whatever `token` is. Each token ends once, the write's first.
+    pub(super) fn read(&mut self, token: CompletionToken, event: Option<OpEvent>) -> ChainRead {
+        if token == self.tokens.write && self.write == WriteToken::InFlight {
+            return match event {
+                Some(OpEvent::Written) => {
+                    self.write = WriteToken::Written;
+                    ChainRead::Written
+                }
+                Some(OpEvent::Failed(errno)) => {
+                    self.write = WriteToken::Failed(errno);
+                    ChainRead::WriteFailed
+                }
+                Some(OpEvent::Synced) | None => ChainRead::Foreign,
+            };
+        }
+        if token == self.tokens.sync && self.write != WriteToken::InFlight {
+            return match event {
+                Some(OpEvent::Synced) => ChainRead::Ended(SyncEnded { errno: None }),
+                Some(OpEvent::Failed(errno)) => ChainRead::Ended(SyncEnded { errno: Some(errno) }),
+                Some(OpEvent::Written) | None => ChainRead::Foreign,
+            };
+        }
+        ChainRead::Foreign
     }
 
-    /// The sync token's completion, the chain's last: `None` for `Synced`.
-    /// The chain's errno is the write token's when the write failed, else
-    /// the sync token's; a chain with an errno is never a landing.
-    pub(super) fn ended(self, sync_errno: Option<i32>) -> ChainEnd {
-        let FrameSent { frame, tokens: _, write_errno, pushed_at, hold } = self;
-        match write_errno.or(sync_errno) {
+    /// The chain's end. Its errno is the write token's when the write
+    /// failed, else the sync token's; a chain with an errno is never a
+    /// landing.
+    pub(super) fn ended(self, sync: SyncEnded) -> ChainEnd {
+        let FrameSent { frame, tokens: _, write, pushed_at, hold } = self;
+        let errno = match write {
+            WriteToken::Failed(errno) => Some(errno),
+            WriteToken::InFlight | WriteToken::Written => sync.errno,
+        };
+        match errno {
             None => {
                 let durable = RootDurable { through: frame.through };
                 ChainEnd::Landed(LandedFrame { frame, durable, hold })

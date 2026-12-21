@@ -17,7 +17,7 @@
 //! | `FrameOwed` | a stop's settle | `Closed` |
 //! | `NameSent` | its token ends | `Idle`: named or abandoned, its asker's |
 //! | `Closed` | step, command, ask | `Closed`: `RootRefused::Closed` |
-//! | any | a completion that is no op in flight's | a release assert: a second issuer |
+//! | any | a completion that is no op in flight's | a release assert, the state unmoved |
 //!
 //! "Its turn": no op of the other kind waits, or the other kind was sent
 //! last. A frame's content is the head batch, then each next one commanded
@@ -26,7 +26,8 @@
 //! batch commanded `Alone` are each a frame alone. A build encodes at most
 //! `ROOT_BUILD_BYTES_SLICE` a slice. A chain is charged its bytes and 2
 //! ops at each push, a probe again. The chain's errno is the write
-//! token's when the write failed, else the sync token's. A landing folds
+//! token's when the write failed, else the sync token's, and the write
+//! token ends first: the driver's order for a linked pair. A landing folds
 //! the frame, moves the root's end, mints `RootDurable` and ends a hold. A
 //! probe pushes the same lease at the same offset. `Closed` drops the
 //! lease, every commanded batch and a waiting ask, and releases nothing.
@@ -72,11 +73,12 @@ use inf_runtime::{
 };
 
 use chain::{
-    ChainEnd, ChainTokens, FrameOwed, FrameSent, NameSent, OwedStep, RootTarget, SealedFrame,
+    ChainEnd, ChainRead, ChainTokens, FrameOwed, FrameSent, NameSent, OwedStep, RootTarget,
+    SealedFrame, SyncEnded,
 };
 pub(crate) use chain::{Held, RootDurable};
 pub(crate) use fault::{RootFault, RootHold, RootRates};
-pub(crate) use ring::{BatchEdits, RootFraming, RootRefused, RootSeq};
+pub(crate) use ring::{BatchEdits, RootFraming, RootRefused, RootSeq, RootUntaken};
 use ring::{CommandRing, Commanded};
 
 use crate::ckpt::ckpt_token;
@@ -207,6 +209,19 @@ pub(crate) enum RootLanding {
     Waits,
     /// The lane closed over the batch: it was not sent, and nothing was
     /// released for it.
+    Closed,
+}
+
+/// The asker's read of its name barrier, as [`RootLanding`] is a commander's
+/// of its batch.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum RootNaming {
+    /// No barrier is asked: none was, or `Reaped::Name` ended it.
+    Unasked,
+    /// Asked, or in flight: `Reaped::Name` ends it.
+    Waits,
+    /// The lane closed, and an ask that waited was not sent: no
+    /// `Reaped::Name` follows.
     Closed,
 }
 
@@ -357,18 +372,31 @@ impl<D> RootLane<D> {
     }
 
     /// Commands a batch: the lane's from here, never withdrawn, sent
-    /// behind every batch commanded before it.
+    /// behind every batch commanded before it. One not taken comes back.
     pub(crate) fn command(
         &mut self,
         edits: BatchEdits,
         framing: RootFraming,
         descriptor: D,
-    ) -> Result<RootSeq, RootRefused> {
+    ) -> Result<RootSeq, RootUntaken<D>> {
         let taken = match &mut self.phase {
             Phase::Open(lane) => lane.core.ring.command(edits, framing, descriptor),
-            Phase::Closed(_) | Phase::Stopped => Err(RootRefused::Closed),
+            Phase::Closed(_) | Phase::Stopped => {
+                Err(RootUntaken { why: RootRefused::Closed, descriptor })
+            }
         };
-        self.count_full(taken)
+        self.count_full(taken.as_ref().err().map(|untaken| untaken.why));
+        taken
+    }
+
+    /// The ordinal of the last edit commanded: `Durable` at
+    /// [`landing`](Self::landing) is a root durable through every edit
+    /// commanded before this read, at once where none was in this life.
+    pub(crate) fn commanded(&self) -> Result<RootSeq, RootRefused> {
+        match &self.phase {
+            Phase::Open(lane) => Ok(lane.core.ring.commanded()),
+            Phase::Closed(_) | Phase::Stopped => Err(RootRefused::Closed),
+        }
     }
 
     /// Asks the name barrier on the `.ick`'s `directory`. One ask waits or
@@ -383,14 +411,14 @@ impl<D> RootLane<D> {
             }
             Phase::Closed(_) | Phase::Stopped => Err(RootRefused::Closed),
         };
-        self.count_full(taken)
+        self.count_full(taken.err());
+        taken
     }
 
-    fn count_full<T>(&mut self, taken: Result<T, RootRefused>) -> Result<T, RootRefused> {
-        if matches!(taken, Err(RootRefused::Full)) {
+    fn count_full(&mut self, refused: Option<RootRefused>) {
+        if refused == Some(RootRefused::Full) {
             self.stats.commanded_full += 1;
         }
-        taken
     }
 
     /// One MAINTAIN slice of the lane.
@@ -416,8 +444,18 @@ impl<D> RootLane<D> {
         now: Nanos,
         hands: &mut H,
     ) -> Reaped {
+        // Read in place: the assert unwinds with the chain in flight still the plane's. A
+        // state taken by value first is a local of this frame, whose unwind frees the bytes
+        // the kernel reads before the process ends.
+        let ended = match &mut self.phase {
+            Phase::Open(lane) => match lane.read(completion, &mut self.stats) {
+                OpRead::GoesOn(reaped) => return reaped,
+                OpRead::Ended(ended) => ended,
+            },
+            Phase::Closed(_) | Phase::Stopped => foreign(completion.token),
+        };
         let (phase, reaped) = match std::mem::replace(&mut self.phase, Phase::Stopped) {
-            Phase::Open(lane) => lane.reap(completion, now, hands, &mut self.stats),
+            Phase::Open(lane) => lane.ended(ended, completion.token, now, hands, &mut self.stats),
             Phase::Closed(_) | Phase::Stopped => foreign(completion.token),
         };
         self.phase = phase;
@@ -444,17 +482,26 @@ impl<D> RootLane<D> {
         settled
     }
 
-    /// Whether the batch of ordinal `seq` landed.
+    /// Whether the root is durable through `seq`: the batch of that ordinal
+    /// and every one commanded before it.
     pub(crate) fn landing(&self, seq: RootSeq) -> RootLanding {
-        let (durable, closed) = match &self.phase {
-            Phase::Open(lane) => (lane.core.durable, false),
-            Phase::Closed(closed) => (closed.durable, true),
-            Phase::Stopped => (None, false),
+        let (durable, not_yet) = match &self.phase {
+            Phase::Open(lane) => (lane.core.durable, RootLanding::Waits),
+            Phase::Closed(closed) => (closed.durable, RootLanding::Closed),
+            Phase::Stopped => return RootLanding::Waits,
         };
-        match durable {
-            Some(durable) if durable.covers(seq) => RootLanding::Durable,
-            Some(_) | None if closed => RootLanding::Closed,
-            Some(_) | None => RootLanding::Waits,
+        let covered = durable.map_or(seq == RootSeq::NONE, |durable| durable.covers(seq));
+        if covered { RootLanding::Durable } else { not_yet }
+    }
+
+    /// The asker's read of its name barrier.
+    pub(crate) fn naming(&self) -> RootNaming {
+        match &self.phase {
+            Phase::Open(OpenLane { state: State::NameSent(_), .. }) => RootNaming::Waits,
+            Phase::Open(lane) if lane.core.name.is_some() => RootNaming::Waits,
+            Phase::Open(_) => RootNaming::Unasked,
+            Phase::Closed(_) => RootNaming::Closed,
+            Phase::Stopped => RootNaming::Waits,
         }
     }
 
@@ -507,66 +554,91 @@ impl<D> OpenLane<D> {
         self
     }
 
-    fn reap<H: RootHands>(
+    /// Reads a completion against the op in flight, which stays the lane's.
+    fn read(&mut self, completion: &Completion, stats: &mut RootLaneStats) -> OpRead {
+        let token = completion.token;
+        let event = OpEvent::of(&completion.result);
+        match &mut self.state {
+            State::FrameSent(sent) => match sent.read(token, event) {
+                ChainRead::Written => OpRead::GoesOn(Reaped::Written),
+                ChainRead::WriteFailed => {
+                    stats.write_failed += 1;
+                    OpRead::GoesOn(Reaped::WriteFailed)
+                }
+                ChainRead::Ended(sync) => OpRead::Ended(OpEnded::Chain(sync)),
+                ChainRead::Foreign => foreign(token),
+            },
+            State::NameSent(sent) if sent.is(token) => match event {
+                Some(OpEvent::Synced) => OpRead::Ended(OpEnded::Name(NameEnded::Named)),
+                Some(OpEvent::Failed(errno)) => {
+                    OpRead::Ended(OpEnded::Name(NameEnded::Abandoned { errno }))
+                }
+                Some(OpEvent::Written) | None => foreign(token),
+            },
+            State::Idle(_) | State::Building(_) | State::FrameOwed(_) | State::NameSent(_) => {
+                foreign(token)
+            }
+        }
+    }
+
+    /// The op in flight ended: nothing of it is the kernel's.
+    fn ended<H: RootHands>(
         mut self,
-        completion: &Completion,
+        ended: OpEnded,
+        token: CompletionToken,
         now: Nanos,
         hands: &mut H,
         stats: &mut RootLaneStats,
     ) -> (Phase<D>, Reaped) {
-        let token = completion.token;
-        let event = ChainEvent::of(&completion.result);
-        let (state, reaped) = match self.state {
-            State::FrameSent(mut sent) if sent.is_write(token) => match event {
-                Some(ChainEvent::Written) => (State::FrameSent(sent), Reaped::Written),
-                Some(ChainEvent::Failed(errno)) => {
-                    stats.write_failed += 1;
-                    sent.write_failed(errno);
-                    (State::FrameSent(sent), Reaped::WriteFailed)
-                }
-                Some(ChainEvent::Synced) | None => foreign(token),
-            },
-            State::FrameSent(sent) if sent.is_sync(token) => {
-                let end = match event {
-                    Some(ChainEvent::Synced) => sent.ended(None),
-                    Some(ChainEvent::Failed(errno)) => sent.ended(Some(errno)),
-                    Some(ChainEvent::Written) | None => foreign(token),
-                };
-                self.core.chain_ended(end, now, hands, stats)
+        let (state, reaped) = match (self.state, ended) {
+            (State::FrameSent(sent), OpEnded::Chain(sync)) => {
+                self.core.chain_ended(sent.ended(sync), now, hands, stats)
             }
-            State::NameSent(sent) if sent.is(token) => {
-                let ended = match event {
-                    Some(ChainEvent::Synced) => NameEnded::Named,
-                    Some(ChainEvent::Failed(errno)) => NameEnded::Abandoned { errno },
-                    Some(ChainEvent::Written) | None => foreign(token),
-                };
+            (State::NameSent(sent), OpEnded::Name(ended)) => {
                 (State::Idle(sent.ended()), Reaped::Name(ended))
             }
-            State::Idle(_)
-            | State::Building(_)
-            | State::FrameSent(_)
-            | State::FrameOwed(_)
-            | State::NameSent(_) => foreign(token),
+            // `read` made `ended` from the state this takes.
+            (
+                State::Idle(_)
+                | State::Building(_)
+                | State::FrameSent(_)
+                | State::FrameOwed(_)
+                | State::NameSent(_),
+                OpEnded::Chain(_) | OpEnded::Name(_),
+            ) => foreign(token),
         };
         self.state = state;
         (Phase::Open(self), reaped)
     }
 }
 
+/// What a completion did to the op in flight.
+enum OpRead {
+    GoesOn(Reaped),
+    Ended(OpEnded),
+}
+
+/// How the op in flight ended.
+enum OpEnded {
+    Chain(SyncEnded),
+    Name(NameEnded),
+}
+
 /// A completion as the lane's ops end.
-enum ChainEvent {
+#[derive(Copy, Clone)]
+enum OpEvent {
     Written,
     Synced,
     Failed(i32),
 }
 
-impl ChainEvent {
+impl OpEvent {
     /// `None` for a result no root op ends in.
-    fn of(result: &CompletionResult) -> Option<ChainEvent> {
+    fn of(result: &CompletionResult) -> Option<OpEvent> {
         match result {
-            CompletionResult::LogWritten => Some(ChainEvent::Written),
-            CompletionResult::Synced => Some(ChainEvent::Synced),
-            CompletionResult::Error { errno, buf: _ } => Some(ChainEvent::Failed(*errno)),
+            CompletionResult::LogWritten => Some(OpEvent::Written),
+            CompletionResult::Synced => Some(OpEvent::Synced),
+            CompletionResult::Error { errno, buf: _ } => Some(OpEvent::Failed(*errno)),
             CompletionResult::Accepted { .. }
             | CompletionResult::Recv { .. }
             | CompletionResult::RecvDropped

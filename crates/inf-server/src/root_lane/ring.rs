@@ -51,6 +51,15 @@ pub(crate) enum RootFraming {
     Alone,
 }
 
+/// A command the lane did not take: nothing was queued, no ordinal was
+/// spent, and its commander has its descriptor back, with any receipt the
+/// descriptor holds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct RootUntaken<D> {
+    pub(crate) why: RootRefused,
+    pub(crate) descriptor: D,
+}
+
 /// Why the lane took no command: nothing was queued, and nothing asserts.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum RootRefused {
@@ -91,17 +100,22 @@ impl<D> CommandRing<D> {
         edits: BatchEdits,
         framing: RootFraming,
         descriptor: D,
-    ) -> Result<RootSeq, RootRefused> {
+    ) -> Result<RootSeq, RootUntaken<D>> {
         let Some(through) = self.commanded.0.checked_add(u64::from(edits.0.get())) else {
-            return Err(RootRefused::Full);
+            return Err(RootUntaken { why: RootRefused::Full, descriptor });
         };
         let through = RootSeq(through);
         match self.ring.reserve() {
             Reserved::Slot(slot) => slot.publish(Commanded { through, framing, descriptor }),
-            Reserved::Full => return Err(RootRefused::Full),
+            Reserved::Full => return Err(RootUntaken { why: RootRefused::Full, descriptor }),
         }
         self.commanded = through;
         Ok(through)
+    }
+
+    /// The ordinal of the last edit commanded, `NONE` before the first.
+    pub(super) fn commanded(&self) -> RootSeq {
+        self.commanded
     }
 
     /// Batches commanded and not durable.
