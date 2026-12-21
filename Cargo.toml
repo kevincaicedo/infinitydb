@@ -108,6 +108,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_boot_reservation_ignored)',
     'cfg(inf_canary_boot_run_newest_only)',
     'cfg(inf_canary_boot_run_skipped)',
+    'cfg(inf_canary_boot_run_third_dropped)',
     'cfg(inf_canary_borrow_loops)',
     'cfg(inf_canary_build_turn_by_id)',
     'cfg(inf_canary_building_measured_first)',

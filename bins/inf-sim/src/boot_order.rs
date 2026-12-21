@@ -50,19 +50,45 @@ impl Class {
     }
 }
 
-/// One key the client wrote, once, and its value.
+/// One key the client wrote, once. Its value is the key and `pad` bytes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Entry {
     class: Class,
     key: &'static str,
-    value: &'static str,
+    pad: usize,
 }
 
-const BASE: Entry = Entry { class: Class::Always, key: "base", value: "base-value" };
-const WARM: Entry = Entry { class: Class::Always, key: "warm", value: "warm-value" };
-const OLD: Entry = Entry { class: Class::Everysec, key: "old", value: "old-value" };
-const MID: Entry = Entry { class: Class::Everysec, key: "mid", value: "mid-value" };
-const NEW: Entry = Entry { class: Class::Always, key: "new", value: "new-value" };
+impl Entry {
+    const fn everysec(key: &'static str) -> Entry {
+        Entry { class: Class::Everysec, key, pad: 0 }
+    }
+
+    const fn always(key: &'static str) -> Entry {
+        Entry { class: Class::Always, key, pad: 0 }
+    }
+
+    /// Its frame a third or a quarter of a segment: four rotate the log. A
+    /// `Direct` frame is a block already, and its ring takes no larger one.
+    fn part_of_a_segment(self, io_mode: SegmentIoMode) -> Entry {
+        let pad = if io_mode == SegmentIoMode::Buffered { 5_500 } else { 0 };
+        Entry { pad, ..self }
+    }
+
+    fn value(self) -> Vec<u8> {
+        let mut value = format!("{}-value", self.key).into_bytes();
+        value.resize(value.len() + self.pad, b'.');
+        value
+    }
+}
+
+const BASE: Entry = Entry::always("base");
+const WARM: Entry = Entry::always("warm");
+const OLD: Entry = Entry::everysec("old");
+const FILL: Entry = Entry::everysec("fill");
+const MORE: Entry = Entry::everysec("more");
+const MID: Entry = Entry::everysec("mid");
+const LATE: Entry = Entry::everysec("late");
+const NEW: Entry = Entry::always("new");
 
 /// What a reply in flight answers.
 #[derive(Copy, Clone, Debug)]
@@ -122,7 +148,7 @@ impl Life {
     fn ask(&mut self, asked: Asked) {
         match asked {
             Asked::Set(e) => {
-                self.send(e.class, &[b"SET", e.key.as_bytes(), e.value.as_bytes()], asked);
+                self.send(e.class, &[b"SET", e.key.as_bytes(), &e.value()], asked);
             }
             Asked::Get(e) => self.send(e.class, &[b"GET", e.key.as_bytes()], asked),
             Asked::Plain => unreachable!("a plain command is sent by its own text"),
@@ -167,7 +193,7 @@ impl Record {
                 }
             }
             Asked::Get(entry) => {
-                assert_eq!(reply, bulk(entry.value.as_bytes()), "VACUOUS: {entry:?} not replayed");
+                assert_eq!(reply, bulk(&entry.value()), "VACUOUS: {entry:?} not replayed");
                 self.answered.push(entry);
             }
         }
@@ -199,6 +225,8 @@ struct Cuts {
     taken: u32,
     /// Images judged with an `always` write owed over an older life's key.
     judged_over: u32,
+    /// Images that hold a later frame of the life and not an earlier one.
+    holes: u32,
     red: Vec<String>,
 }
 
@@ -306,17 +334,26 @@ impl Rig {
         self.life.as_mut().expect("a live node").ask(Asked::Set(entry));
     }
 
+    fn everysec_written(&self) -> Vec<Entry> {
+        let written = self.record.written.iter().copied();
+        written.filter(|entry| entry.class == Class::Everysec).collect()
+    }
+
     fn segment(&self, id: SegmentId) -> Option<Vec<u8>> {
-        let log = Path::new(DATA_DIR).join("shard-0/log");
-        self.disk.contents(&log.join(segment_file_name(id)))
+        segment(&self.disk, id)
     }
 
     /// The segment `entry`'s frame landed in, by the file's own bytes.
     fn landed_in(&self, entry: Entry) -> Option<SegmentId> {
-        let holds = |bytes: Vec<u8>| {
-            bytes.windows(entry.value.len()).any(|window| window == entry.value.as_bytes())
-        };
-        (0..16).map(SegmentId).find(|id| self.segment(*id).is_some_and(holds))
+        landed_in(&self.disk, entry)
+    }
+
+    /// Writes `entry` and waits for its reply and its frame.
+    fn write_landed(&mut self, entry: Entry) -> SegmentId {
+        self.write(entry);
+        self.settle();
+        self.until("landed", |rig| rig.landed_in(entry).is_some());
+        self.landed_in(entry).expect("landed above")
     }
 
     /// The segments that hold data no barrier covered, by the disk's log and
@@ -332,7 +369,10 @@ impl Rig {
     fn kill(&mut self, want: &[SegmentId]) {
         let left = self.uncovered_with_data();
         assert_eq!(left, want, "VACUOUS: the segments the kill left under no barrier");
-        let next = left.last().expect("a segment left").next();
+        let last = (0..16)
+            .map(SegmentId)
+            .take_while(|id| self.segment(*id).is_none_or(|bytes| bytes.iter().any(|b| *b != 0)));
+        let next = last.last().expect("a segment with data").next();
         let empty = self.segment(next).is_some_and(|bytes| bytes.iter().all(|b| *b == 0));
         assert!(empty, "VACUOUS: no empty segment after the last with data");
         self.life = None;
@@ -376,6 +416,8 @@ impl Rig {
 
     /// Boots what the cut left and reads every key the client wrote.
     fn judge(&self, image: &SimDisk, cuts: &mut Cuts, draw: u64) {
+        let there = |entry| landed_in(image, entry).is_some();
+        cuts.holes += u32::from(there(LATE) && !there(MID));
         let at = format!("seed {:#x} step {} draw {draw}", self.scenario.seed, cuts.step);
         let read = match read_after_cut(&self.scenario, image, self.clock.now(), &self.record) {
             Ok(read) => read,
@@ -388,7 +430,7 @@ impl Rig {
         cuts.judged_over += u32::from(over);
         for entry in &self.record.written {
             let (value, owed) = (&read[entry.key], self.record.owed.contains(entry));
-            if *value == bulk(entry.value.as_bytes()) {
+            if *value == bulk(&entry.value()) {
                 continue;
             }
             if *value != b"$-1\r\n" {
@@ -400,6 +442,16 @@ impl Rig {
             }
         }
     }
+}
+
+fn segment(disk: &SimDisk, id: SegmentId) -> Option<Vec<u8>> {
+    disk.contents(&Path::new(DATA_DIR).join("shard-0/log").join(segment_file_name(id)))
+}
+
+fn landed_in(disk: &SimDisk, entry: Entry) -> Option<SegmentId> {
+    let value = entry.value();
+    let holds = |bytes: Vec<u8>| bytes.windows(value.len()).any(|window| window == value);
+    (0..16).map(SegmentId).find(|id| segment(disk, *id).is_some_and(holds))
 }
 
 /// Each written key's reply from a node booted over `image`.
@@ -440,11 +492,10 @@ fn segment_named<const ID: u32>(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == segment_file_name(SegmentId(ID)).as_str())
 }
 
-/// The first life, killed with one frame of its last written segment under
-/// no barrier: two `always` writes acknowledged (the second rotates onto a
-/// pre-zeroed segment under `Direct`), then every barrier on a segment held
-/// and an `everysec` write answered and landed.
-fn one_segment_left(io_mode: SegmentIoMode) -> Rig {
+/// The first life with two `always` writes acknowledged (the second rotates
+/// onto a pre-zeroed segment under `Direct`), a next segment named and every
+/// byte under a barrier.
+fn settled(io_mode: SegmentIoMode) -> Rig {
     let mut rig = Rig::new(0x5400, io_mode);
     for entry in [BASE, WARM] {
         rig.write(entry);
@@ -454,14 +505,35 @@ fn one_segment_left(io_mode: SegmentIoMode) -> Rig {
             rig.segment(last.next()).is_some() && rig.uncovered.is_empty()
         });
     }
+    rig
+}
+
+/// The first life, killed with one frame of its last written segment under
+/// no barrier: every barrier on a segment held, then an `everysec` write
+/// answered and landed.
+fn one_segment_left(io_mode: SegmentIoMode) -> Rig {
+    let mut rig = settled(io_mode);
     rig.disk.hold_barriers(Some(any_segment));
-    rig.write(OLD);
-    rig.settle();
-    rig.until("landed", |rig| rig.landed_in(OLD).is_some());
-    let last = rig.landed_in(OLD).expect("landed above");
+    let last = rig.write_landed(OLD);
     assert_eq!(rig.landed_in(WARM), Some(last), "VACUOUS: the write rotated under the hold");
     rig.kill(&[last]);
     rig
+}
+
+/// The first life, killed with its last rotation's seal still out: a frame in
+/// the sealed segment and one in the next, neither under a barrier.
+fn two_segments_left(io_mode: SegmentIoMode) -> (Rig, [SegmentId; 2]) {
+    let mut rig = settled(io_mode);
+    rig.disk.hold_barriers(Some(any_segment));
+    let mut landed = Vec::new();
+    for entry in [OLD, FILL, MORE, MID] {
+        landed.push(rig.write_landed(entry.part_of_a_segment(io_mode)));
+    }
+    let (sealed, last) = (landed[0], landed[3]);
+    assert_eq!(last, sealed.next(), "VACUOUS: the seal's segment and one more");
+    rig.until("a next segment", |rig| rig.segment(last.next()).is_some());
+    rig.kill(&[sealed, last]);
+    (rig, [sealed, last])
 }
 
 /// Runs `leg` in both I/O classes, prints each one's counts, and refuses the
@@ -508,11 +580,64 @@ fn a_frame_sealed_inside_the_boots_barriers_attests_nothing() {
         rig.boot();
         rig.until("past the directories", |rig| rig.directory_syncs >= BOOT_DIRECTORIES);
         rig.life.as_mut().expect("a live node").connect();
-        rig.write(MID);
-        rig.settle();
-        rig.until("landed", |rig| rig.landed_in(MID) == Some(mid));
+        assert_eq!(rig.write_landed(MID), mid);
         rig.until("a next segment", |rig| rig.segment(mid.next()).is_some());
         rig.kill(&[old, mid]);
         rig.boot_under_cuts(&[OLD, MID])
+    });
+}
+
+/// A rotation's seal still out at the kill leaves two segments: both are
+/// durable before an acknowledgment over them, and not the newest alone.
+#[test]
+fn both_segments_of_an_unfolded_seal_are_durable_before_an_acknowledgment() {
+    judged("two segments", |io_mode| {
+        let (rig, _) = two_segments_left(io_mode);
+        let old = rig.everysec_written();
+        rig.boot_under_cuts(&old)
+    });
+}
+
+/// A second life killed before its boot's barriers returned adds its own
+/// segment: the third waits for an entry, and the acknowledgment for it.
+#[test]
+fn a_third_unattested_segment_is_durable_before_an_acknowledgment() {
+    judged("three segments", |io_mode| {
+        let (mut rig, [sealed, last]) = two_segments_left(io_mode);
+        rig.disk.hold_barriers(Some(any_segment));
+        rig.boot();
+        rig.life.as_mut().expect("a live node").connect();
+        let third = rig.write_landed(LATE);
+        rig.until("a next segment", |rig| rig.segment(third.next()).is_some());
+        rig.kill(&[sealed, last, third]);
+        let old = rig.everysec_written();
+        rig.boot_under_cuts(&old)
+    });
+}
+
+/// A life that resumed in an empty segment stamps the end of what it read,
+/// and not that segment's start: a cut that takes its first frame and keeps
+/// its second took nothing a barrier covered, so the next boot opens.
+#[test]
+fn a_cut_of_a_lifes_first_frame_is_no_refusal() {
+    judged("the first frame gone", |io_mode| {
+        let mut rig = settled(io_mode);
+        rig.kill(&[]);
+        rig.boot();
+        rig.life.as_mut().expect("a live node").connect();
+        rig.settle();
+        rig.until("past the boot's barriers", |rig| rig.directory_syncs > BOOT_DIRECTORIES);
+        for _ in 0..STEPS_AFTER {
+            rig.step();
+        }
+        rig.disk.hold_barriers(Some(any_segment));
+        let resumed = rig.write_landed(MID);
+        assert_eq!(rig.write_landed(LATE), resumed, "VACUOUS: two segments");
+        assert_ne!(rig.landed_in(WARM), Some(resumed), "VACUOUS: no empty segment resumed in");
+        rig.cuts = Some(Cuts::default());
+        rig.step();
+        let cuts = rig.cuts.take().expect("cuts armed above");
+        assert!(cuts.holes > 0, "VACUOUS: no cut kept the second frame and not the first");
+        cuts
     });
 }

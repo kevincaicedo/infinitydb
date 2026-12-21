@@ -35,7 +35,10 @@ impl BootRun {
         else {
             return false;
         };
-        *slot = self.rest.take_oldest().map(|next| RunEntry::Open(ticket, next));
+        // Canary: a segment past the first two is dropped with no sync.
+        let next =
+            if cfg!(inf_canary_boot_run_third_dropped) { None } else { self.rest.take_oldest() };
+        *slot = next.map(|segment| RunEntry::Open(ticket, segment));
         slot.is_some()
     }
 }
