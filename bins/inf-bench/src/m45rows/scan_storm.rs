@@ -15,10 +15,11 @@
 //! drains' start, no index: printed with its reaps, gated by none, since its
 //! legs never reach p99.9's rank) and `control′`. The A/A pair's p99.9 a
 //! cell more than 32 µs apart, one bucket at the bar, makes the instrument
-//! the finding. The foreground's offered rate R is 10⁴ ops a second in every
-//! session, where each gated leg's legs on its scanned cell reach p99.9's
-//! rank count, else the leg is `VACUOUS`; session 0 first sweeps offered
-//! rates 10⁴ × 2ᵏ, the load-response curve, printed and deciding nothing.
+//! the finding; each session prints its widest cell. The foreground's offered
+//! rate R is 10⁴ ops a second in every session, where each gated leg's legs on
+//! its scanned cell reach p99.9's rank count, else the leg is `VACUOUS`;
+//! session 0 first sweeps offered rates 10⁴ × 2ᵏ, the load-response curve,
+//! printed and deciding nothing.
 //! Every window prints the box: its load average, and its other processes'
 //! CPU (`/proc/stat` less the node's and this generator's), past 2 cores on
 //! `--reference-box` an invalid window; a window under 10 s, too short for
@@ -1529,14 +1530,12 @@ fn red_lines(session: usize, leg: Leg, read: &LegRead) -> Vec<String> {
     out
 }
 
-/// The A/A pair at a cell more than `AA_BUDGET_US` apart: the instrument is
-/// the finding. The budget is additive, one bucket at the bar: the controls
-/// read in the histogram's 1 µs slots, where a relative rule fails on a
-/// drift the bar cannot see, and a scaling drift is env-check's.
-fn aa_apart(first: &WindowReading, again: &WindowReading) -> bool {
-    first.p999_us.abs_diff(again.p999_us) > AA_BUDGET_US
-}
-
+/// The A/A pair, control and control′: a cell more than `AA_BUDGET_US` apart
+/// makes the instrument the finding. The widest is printed whether it holds
+/// or not: a session without the line compared nothing. The budget is
+/// additive, one bucket at the bar: the controls read in the histogram's
+/// 1 µs slots, where a relative rule fails on a drift the bar cannot see,
+/// and a scaling drift is env-check's.
 fn spread(session: usize, controls: &[LegRead], lines: &mut Lines) {
     let [first, again] = controls else {
         lines.fail(format!(
@@ -1545,15 +1544,22 @@ fn spread(session: usize, controls: &[LegRead], lines: &mut Lines) {
         ));
         return;
     };
+    let (mut most_us, mut cells) = (0, 0);
     for (c, (a, b)) in first.cells.iter().zip(&again.cells).enumerate() {
-        if aa_apart(&a.window, &b.window) {
+        let (a_us, b_us) = (a.window.p999_us, b.window.p999_us);
+        let apart_us = a_us.abs_diff(b_us);
+        (most_us, cells) = (most_us.max(apart_us), c + 1);
+        if apart_us > AA_BUDGET_US {
             lines.fail(format!(
-                "scan-storm session {session} cell {c}: control p99.9 {} us and control' {} us \
-                 more than {AA_BUDGET_US} us apart: the instrument is the finding",
-                a.window.p999_us, b.window.p999_us
+                "scan-storm session {session} cell {c}: control p99.9 {a_us} us and control' \
+                 {b_us} us more than {AA_BUDGET_US} us apart: the instrument is the finding"
             ));
         }
     }
+    lines.note(format!(
+        "scan-storm session {session}: control and control' at most {most_us} us apart over \
+         {cells} cells"
+    ));
 }
 
 /// env-check's two probes a scaling drift moves, as one end of a session
@@ -1998,17 +2004,46 @@ mod tests {
         assert!(numbers.iter().all(|n| !members.contains(n)), "a member in {record:.80}");
     }
 
-    /// The A/A pair at the bar's bucket: 32 µs apart passes, 33
-    /// fails, at the controls' few µs and in the bar's octave alike.
+    /// The A/A pair at the bar's bucket: 32 µs apart at a cell passes, 33
+    /// fails, whichever control reads more, at the controls' few µs and in
+    /// the bar's octave alike. Its line names the widest cell's reading and
+    /// the cells compared, held or not; one control alone is no pair, and
+    /// prints none.
     #[test]
-    fn the_aa_pair_fails_past_32_us() {
-        let at =
-            |p999_us| WindowReading { samples: 1_000, p999_us, p999_bucket: 0, over: 0, top_us: 0 };
-        assert!(!aa_apart(&at(8), &at(40)), "32 µs apart is within");
-        assert!(aa_apart(&at(8), &at(41)), "33 µs apart");
-        assert!(aa_apart(&at(41), &at(8)));
-        assert!(aa_apart(&at(1_000), &at(1_033)));
-        assert!(!aa_apart(&at(14), &at(7)), "7 µs apart");
+    fn the_aa_pair_fails_past_32_us_and_prints_its_widest_cell() {
+        let control = |cell_5_us| {
+            let mut leg = live(0);
+            for cell in &mut leg.cells {
+                cell.window.p999_us = 8;
+            }
+            leg.cells[5].window.p999_us = cell_5_us;
+            leg
+        };
+        let judged = |controls: &[LegRead]| {
+            let mut m = Measurements::new();
+            spread(2, controls, &mut Lines(&mut m));
+            (m.notes.clone(), m.failures().to_vec())
+        };
+        let line = |most_us| {
+            format!(
+                "scan-storm session 2: control and control' at most {most_us} us apart over 8 \
+                 cells"
+            )
+        };
+        for (first, again, most_us) in [(8, 8, 0), (14, 7, 7), (8, 40, 32), (1_000, 1_032, 32)] {
+            let (notes, failures) = judged(&[control(first), control(again)]);
+            assert_eq!(notes, vec![line(most_us)]);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+        for (first, again) in [(8, 41), (41, 8), (1_000, 1_033)] {
+            let (notes, failures) = judged(&[control(first), control(again)]);
+            assert_eq!(notes, vec![line(33)]);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert!(failures[0].starts_with("scan-storm session 2 cell 5: control p99.9 "));
+            assert!(failures[0].ends_with("us apart: the instrument is the finding"));
+        }
+        let (notes, failures) = judged(&[control(8)]);
+        assert_eq!((notes.len(), failures.len()), (0, 1), "not a pair");
     }
 
     /// The box: its CPUs less `/proc/stat`'s idle, less the node's and this
