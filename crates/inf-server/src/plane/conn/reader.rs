@@ -46,13 +46,26 @@ impl Stash {
     }
 
     /// `data` joins the tail. Returns the bytes its growth moved: the vector doubles, so a stash
-    /// moves under two bytes for each it keeps.
-    fn append(&mut self, data: &[u8]) -> u64 {
+    /// moves under two bytes for each it keeps, and never grows past `bound`.
+    fn append(&mut self, data: &[u8], bound: usize) -> Result<u64, StashRefusal> {
         let bytes = &mut self.0.bytes;
-        let grows = bytes.capacity() - bytes.len() < data.len();
-        let moved = if grows { bytes.len() as u64 } else { 0 };
+        let needed = bytes.len() + data.len();
+        // Canary: the bound is never read.
+        if needed > bound && !cfg!(inf_canary_stash_unbounded) {
+            return Err(StashRefusal::PastBound);
+        }
+        let mut moved = 0;
+        if needed > bytes.capacity() {
+            let grown = needed.max((2 * bytes.capacity()).min(bound));
+            let refused = inf_foundation::fault::fire(crate::fault::CONN_STASH_RESERVE_FAIL)
+                || bytes.try_reserve_exact(grown - bytes.len()).is_err();
+            if refused {
+                return Err(StashRefusal::Allocator);
+            }
+            moved = bytes.len() as u64;
+        }
         bytes.extend_from_slice(data);
-        moved
+        Ok(moved)
     }
 
     /// Canary: the read bytes leave the front at once, so every byte behind them moves.
@@ -72,12 +85,25 @@ impl Stash {
     }
 }
 
+/// Why a stash took no more bytes: its connection closes, or its reader ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::plane) enum StashRefusal {
+    /// More than its bound, the receive pool's bytes. Derived never: every buffer a stopped
+    /// connection still receives was the pool's at its stop, and none is received again before the
+    /// stash ran out.
+    PastBound,
+    /// The allocator refused its growth.
+    Allocator,
+}
+
 /// Where a received buffer's bytes went.
 pub(in crate::plane) enum Received<'r> {
     /// To this parser, which the caller feeds: the reader is open.
     Parse(&'r mut ConnParser),
     /// To the stash, whose growth moved this many bytes.
     Kept { moved_bytes: u64 },
+    /// Nowhere: the stash took none of them.
+    Refused(StashRefusal),
 }
 
 /// Which of a Resuming reader's bytes a visit feeds next: its carry once, then its stash.
@@ -177,8 +203,9 @@ impl Reader {
         self.parser.set_limits(limits);
     }
 
-    /// A received buffer, by the input: to the parser at an open reader, else to the stash.
-    pub(in crate::plane) fn take(&mut self, data: &[u8]) -> Received<'_> {
+    /// A received buffer, by the input: to the parser at an open reader, else to the stash, which
+    /// keeps `stash_bound` bytes at most, the bytes of the cell's receive pool.
+    pub(in crate::plane) fn take(&mut self, data: &[u8], stash_bound: usize) -> Received<'_> {
         match &mut self.input {
             Input::Open => Received::Parse(&mut self.parser),
             // Canary: a stopped reader's buffer is parsed and queued.
@@ -193,9 +220,11 @@ impl Reader {
             // Canary: a buffer of a resuming reader is parsed before its stash.
             #[cfg(inf_canary_resume_after_inbox)]
             Input::Resuming(_) => Received::Parse(&mut self.parser),
-            Input::Stopped(stash) | Input::Resuming(stash) => {
-                Received::Kept { moved_bytes: stash.append(data) }
-            }
+            Input::Stopped(stash) | Input::Resuming(stash) => match stash.append(data, stash_bound)
+            {
+                Ok(moved_bytes) => Received::Kept { moved_bytes },
+                Err(refusal) => Received::Refused(refusal),
+            },
         }
     }
 
@@ -289,13 +318,13 @@ mod tests {
         let length = 4 * buffer_bytes;
         let mut partial = format!("*2\r\n$4\r\nECHO\r\n${length}\r\n").into_bytes();
         partial.resize(buffer_bytes, b'x');
-        let Received::Parse(parser) = reader.take(&partial) else {
+        let Received::Parse(parser) = reader.take(&partial, 4 * buffer_bytes) else {
             panic!("an open reader parses");
         };
         assert!(parser.feed(&partial).next().is_none(), "engagement: a partial frame carried");
         assert!(reader.stop());
         for _ in 0..2 {
-            let kept = matches!(reader.take(&partial), Received::Kept { .. });
+            let kept = matches!(reader.take(&partial, 4 * buffer_bytes), Received::Kept { .. });
             assert!(kept, "a stopped reader keeps the buffer");
         }
         assert!(reader.resume());
@@ -313,5 +342,20 @@ mod tests {
         let cut = matches!(reader.next_feed(&mut at, &mut spend, buffer_bytes), ResumeFeed::Cut);
         assert!(cut, "the second slice waits for the next pass");
         assert_eq!(reader.stash_bytes(), buffer_bytes, "its bytes kept");
+    }
+    /// A stash keeps its bound exactly and not a byte more, its growth clamped there.
+    #[test]
+    fn a_stash_keeps_its_bound_and_no_more() {
+        const BUFFER: usize = 4096;
+        let mut stash = Stash::default();
+        let mut moved = 0;
+        for _ in 0..5 {
+            moved += stash.append(&[7; BUFFER], 5 * BUFFER).expect("inside the bound");
+        }
+        assert_eq!((stash.len(), stash.0.bytes.capacity()), (5 * BUFFER, 5 * BUFFER));
+        assert!(moved < 2 * stash.len() as u64, "stash-work: {moved} B moved");
+        let refused = stash.append(&[7], 5 * BUFFER);
+        assert_eq!(refused, Err(StashRefusal::PastBound), "stash-bound: a byte past it is kept");
+        assert_eq!(stash.len(), 5 * BUFFER);
     }
 }

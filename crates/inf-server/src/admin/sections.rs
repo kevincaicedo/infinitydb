@@ -561,10 +561,13 @@ fn tripwires_section(
     push(text, &format!("conn_stops:{}", node.conn_stops.get()));
     push(text, &format!("conn_stash_bytes_max:{}", node.conn_stash_bytes_max.get()));
     push(text, &format!("conn_stash_bytes_moved:{}", node.conn_stash_bytes_moved.get()));
+    push(text, &format!("conn_stash_closes:{}", node.conn_stash_closes.get()));
+    push(text, &format!("conn_stash_alloc_refused:{}", node.conn_stash_alloc_refused.get()));
     push(text, &format!("conn_carry_bytes_max:{}", node.conn_carry_bytes_max.get()));
     push(text, &format!("resume_passes:{}", node.resume_passes.get()));
     push(text, &format!("resume_laps:{}", node.resume_laps.get()));
     push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
+    push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));

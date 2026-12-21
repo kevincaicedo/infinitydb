@@ -701,7 +701,8 @@ fn mark_rearms_a_disarmed_receive() {
     node.hold_sends(0, CLIENT, true);
     let mut pipeline = [frame(&[b"GET", &head]), frame(&[b"QUIT"])].concat();
     let ping = frame(&[b"PING"]);
-    (0..2 * CONN_QUEUE_ENTRIES_HIGH_WATER).for_each(|_| pipeline.extend_from_slice(&ping));
+    (0..2 * crate::limits::CONN_QUEUE_ENTRIES_HIGH_WATER)
+        .for_each(|_| pipeline.extend_from_slice(&ping));
     node.send(0, CLIENT, &pipeline);
     node.rounds(6);
     let counters = &node.cells[0].plane.shared.node;

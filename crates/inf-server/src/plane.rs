@@ -128,9 +128,10 @@ mod table_lane;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, Emitted,
-    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, Received, ResumeAt,
-    ResumeFeed, ResumeSpend, RunOut, SelfFrames, Sink, SlotMut, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
+    Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
+    Queued, Received, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames, Sink, SlotMut,
+    StashRefusal, SweepClock, Taken,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
@@ -204,7 +205,7 @@ use crate::exec::{
     COLD_GAUGES, ColdGauge, ConnCx, ConnNamespace, NodeInfo, NodeState, TIER_FLUSH_GAUGES,
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
-use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_HIGH_WATER, CONN_QUEUE_ENTRIES_LOW_WATER};
+use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
@@ -363,225 +364,6 @@ const _: () = assert!(
     core::mem::size_of::<Gated>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
     "a gated verdict fits a parked entry"
 );
-
-/// A connection queue's entry: a command PARSE deferred to the pump, or a
-/// reply PARSE wrote while the pump owed the connection earlier replies (a
-/// `-LOADING` refusal, a protocol error), queued so it leaves after them.
-enum Queued {
-    Command(OwnedCmd),
-    Reply(OwnedReply),
-}
-
-impl Queued {
-    /// The heap bytes the entry holds.
-    fn mem(&self) -> usize {
-        match self {
-            Queued::Command(cmd) => cmd.mem(),
-            Queued::Reply(reply) => reply.bytes().len(),
-        }
-    }
-
-    /// Returns the entry's buffer to its pool.
-    fn recycle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-        self,
-        shared: &Shared<O, F>,
-    ) {
-        match self {
-            Queued::Command(cmd) => shared.recycle_cmd_buf(cmd.into_buf()),
-            Queued::Reply(reply) => shared.recycle_reply_buf(reply.into_bytes()),
-        }
-    }
-}
-
-/// A connection's queue, oldest entry first, with its byte account.
-#[allow(clippy::disallowed_types, reason = "container: A")]
-#[derive(Default)]
-pub(super) struct ConnQueue {
-    entries: VecDeque<Queued>,
-    bytes: QueueBytes,
-}
-
-/// A connection's queue account (ADR-0229 D7): the flat bytes of the
-/// commands PARSE queued, and of the one its pump took and holds until it
-/// executes it or stages its last op. Its two marks stop and resume the
-/// reader beside the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` no frame is
-/// parsed, and the reader resumes at or under `CONN_QUEUE_BYTES_LOW_WATER`.
-/// A queued reply is no command and takes no charge here.
-#[derive(Default)]
-struct QueueBytes {
-    bytes: u64,
-}
-
-impl QueueBytes {
-    /// Whether an account of `bytes` is at its high water (ADR-0229 D7):
-    /// the one reading of the mark, by the reader before each frame.
-    fn at_high_water(bytes: u64) -> bool {
-        // Canary: the mark is never read, so the count alone stops the
-        // reader and PARSE queues frames far past the mark.
-        !cfg!(inf_canary_queue_bytes_unmarked)
-            && bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
-    }
-}
-
-/// An entry the pump took from its queue: a command it holds, or a reply.
-enum Taken {
-    Command(HeldCmd),
-    Reply(OwnedReply),
-}
-
-/// A command its pump took from the queue: its flat bytes, its charge, stay
-/// in the queue's account until [`ConnQueue::release`] takes it back, once
-/// the pump executed it or staged its last op, and hands the command back
-/// for recycling. Built only by the queue's pop and neither `Copy` nor
-/// `Clone`, so its bytes leave the account once, and the charge is the
-/// command's own length, never a second word beside it.
-#[must_use = "a held command's bytes return to its queue's account"]
-struct HeldCmd {
-    cmd: OwnedCmd,
-}
-
-impl core::ops::Deref for HeldCmd {
-    type Target = OwnedCmd;
-
-    fn deref(&self) -> &OwnedCmd {
-        &self.cmd
-    }
-}
-
-impl ConnQueue {
-    /// Queues `entry`, a command charged its flat bytes.
-    fn push(&mut self, entry: Queued) {
-        if let Queued::Command(cmd) = &entry {
-            self.bytes.bytes += cmd.len_bytes();
-        }
-        self.entries.push_back(entry);
-    }
-
-    /// The oldest entry; a command comes held, its bytes still in the
-    /// account while the pump holds it.
-    fn pop_front(&mut self) -> Option<Taken> {
-        Some(match self.entries.pop_front()? {
-            Queued::Command(cmd) => {
-                // Canary: a command the pump takes leaves the account at
-                // once, so the reader admits frames while the pump holds it.
-                if cfg!(inf_canary_queue_held_uncharged) {
-                    self.bytes.bytes -= cmd.len_bytes();
-                }
-                Taken::Command(HeldCmd { cmd })
-            }
-            Queued::Reply(reply) => Taken::Reply(reply),
-        })
-    }
-
-    /// A held command's bytes leave the account, the pump having executed
-    /// it or staged its last op; the command returns for recycling.
-    fn release(&mut self, held: HeldCmd) -> OwnedCmd {
-        let bytes = if cfg!(inf_canary_queue_held_uncharged) { 0 } else { held.cmd.len_bytes() };
-        debug_assert!(self.bytes.bytes >= bytes, "a queue releases what it charged");
-        self.bytes.bytes -= bytes;
-        held.cmd
-    }
-
-    /// The account's bytes: queued commands and the one the pump holds.
-    pub(super) fn bytes(&self) -> u64 {
-        self.bytes.bytes
-    }
-
-    /// Whether the queue admits no frame, so its reader stops: the count's
-    /// high water or the bytes'.
-    fn at_high_water(&self) -> bool {
-        self.entries.len() >= CONN_QUEUE_ENTRIES_HIGH_WATER
-            || QueueBytes::at_high_water(self.bytes.bytes)
-    }
-
-    /// Whether a stopped reader resumes: the count and the bytes each at or
-    /// under its low water.
-    fn at_low_water(&self) -> bool {
-        // Canary: the count's low water alone resumes a reader.
-        self.entries.len() <= CONN_QUEUE_ENTRIES_LOW_WATER
-            && (self.bytes.bytes <= crate::limits::CONN_QUEUE_BYTES_LOW_WATER
-                || cfg!(inf_canary_reader_resumes_above_low))
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &Queued> {
-        self.entries.iter()
-    }
-
-    /// Takes every entry out, each command's bytes with it; a command the
-    /// pump holds stays charged until its release.
-    fn drain(&mut self) -> impl Iterator<Item = Queued> {
-        for entry in &self.entries {
-            if let Queued::Command(cmd) = entry {
-                self.bytes.bytes -= cmd.len_bytes();
-            }
-        }
-        self.entries.drain(..)
-    }
-}
-
-/// The queue's account (ADR-0229 D7): F1's queue oracle at its owner.
-#[cfg(test)]
-mod queue_bytes_tests {
-    use super::{ConnQueue, OwnedCmd, Queued};
-    use crate::limits::{
-        CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_BYTES_LOW_WATER, CONN_QUEUE_ENTRIES_LOW_WATER,
-    };
-
-    fn command(bytes: usize) -> Queued {
-        Queued::Command(OwnedCmd::from_staged(vec![0; bytes]))
-    }
-
-    /// A command its pump took stays charged until its release (K29), a
-    /// drained command leaves with the drain, and the byte marks stop and
-    /// resume the reader beside the count's.
-    #[test]
-    fn a_held_command_stays_charged_until_its_release() {
-        let mut queue = ConnQueue::default();
-        let half = usize::try_from(CONN_QUEUE_BYTES_HIGH_WATER / 2).expect("fits");
-        [half, half, 8].into_iter().for_each(|bytes| queue.push(command(bytes)));
-        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8);
-        assert!(queue.at_high_water(), "the bytes' high water stops with three entries");
-        let Some(super::Taken::Command(held)) = queue.pop_front() else {
-            panic!("a held command");
-        };
-        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8, "the held command left");
-        let drained = queue.drain().count();
-        assert_eq!(drained, 2);
-        assert_eq!(queue.bytes() as usize, half, "the held command stays charged");
-        assert!(!queue.at_low_water(), "a held command keeps the reader stopped");
-        let _ = queue.release(held);
-        assert_eq!(queue.bytes(), 0);
-        assert!(queue.at_low_water());
-        queue.push(command(usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits")));
-        assert!(queue.at_low_water(), "the low water resumes at its value");
-    }
-
-    /// A reader resumes with both the count and the bytes at or under their low waters, at those
-    /// values and at neither one past either.
-    #[test]
-    fn a_reader_resumes_at_both_low_waters_alone() {
-        let low = usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits");
-        let entries = CONN_QUEUE_ENTRIES_LOW_WATER;
-        for (count, bytes, resumes) in
-            [(entries + 1, 0, false), (1, low + 1, false), (entries, low, true)]
-        {
-            let mut queue = ConnQueue::default();
-            queue.push(command(bytes));
-            (1..count).for_each(|_| queue.push(command(0)));
-            let read = queue.at_low_water();
-            assert_eq!(read, resumes, "resume-low: {count} entries, {bytes} B");
-        }
-    }
-}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct ConnKey {
@@ -2301,7 +2083,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let parser_limits = self.shared.parser_limits.get();
         let node = Rc::clone(&self.shared.node);
         let now_ms = cx.now.as_millis();
-        let inserted = tasks::admit_conn(cx.executor, &self.shared, |pump| {
+        let inserted = tasks::admit_conn(cx.executor, &self.shared, |pump, queue| {
             let conn_cx = ConnCx {
                 proto: Protocol::Resp2,
                 id: 0,
@@ -2314,13 +2096,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            Conn::admitted(pump, conn_cx, Link::new(fd, now_ms), ConnParser::new(parser_limits))
+            let link = Link::new(fd, now_ms);
+            Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits))
         });
         let Some(key) = inserted else {
             // Admission bound (batch 12): the slab is full below
-            // the token slot width, or the `conn` class is full (a closed
-            // connection's pump still ending holds its task) — the same
-            // refusal as the `maxclients` share.
+            // the token slot width, the `conn` class is full (a closed
+            // connection's pump still ending holds its task), or the
+            // allocator refused the queue — the same refusal as the
+            // `maxclients` share.
             self.refuse_accept(cx, fd);
             return;
         };
@@ -2876,6 +2660,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             .with_conn(key, |conn| conn.close_at_once(self.shared.step_at(key)))
             .flatten();
         self.push_close(cx, key, fd);
+    }
+
+    /// `key`'s stash took no more bytes (ADR-0229 D7): the connection closes
+    /// unanswered, or, at a slot already closing, its reader alone ends. The
+    /// commands read before run.
+    fn close_on_stash(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
+        self.close_at_once(cx, key);
+        let owed = self.shared.with_conn(key, |conn| conn.mark(self.shared.step_at(key)));
+        debug_assert_ne!(owed, Some(true), "a closing slot holds no receive to arm");
     }
 
     /// The peer of `key` is gone (a receive or send error): the slot's one

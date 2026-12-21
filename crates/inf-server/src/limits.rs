@@ -776,6 +776,11 @@ pub const CONN_QUEUE_BYTES_LOW_WATER: u64 = 64 << 10;
 /// [`CONN_QUEUE_BYTES_HIGH_WATER`], and the queue never holds more.
 pub const CONN_QUEUE_ENTRIES_HIGH_WATER: usize = 1024;
 
+/// The queue's cap, the count's mark as its deque's: its `reserve()` is the
+/// count's test before each frame, and a stop on the count is one crossing.
+pub const CONN_QUEUE: Cap =
+    Cap::entries::<{ CONN_QUEUE_ENTRIES_HIGH_WATER as u32 }>("conn-queue", CapFill::Serving);
+
 /// The queued entries at or under which a stopped reader resumes, the bytes
 /// being at or under [`CONN_QUEUE_BYTES_LOW_WATER`] too. Unit, owner and
 /// crossing: as [`CONN_QUEUE_ENTRIES_HIGH_WATER`].

@@ -38,8 +38,13 @@ struct ParseInto<'a> {
     sink: Sink<'a>,
     pump_busy: bool,
     queue: &'a mut ConnQueue,
-    /// Canary: the feed is a stopped reader's, parsed with no admit test.
-    #[cfg(inf_canary_stopped_reader_parses)]
+    /// Canary: the feed runs no admit test.
+    #[cfg(any(
+        inf_canary_stopped_reader_parses,
+        inf_canary_closing_parse_unadmitted,
+        inf_canary_active_parse_unadmitted,
+        inf_canary_resume_carry_untested
+    ))]
     untested: bool,
 }
 
@@ -53,8 +58,13 @@ impl ParseInto<'_> {
 
     /// The reader's admit test, before each frame (ADR-0229 D7): a frame
     /// that would defer behind a queue at a high water is not read.
-    fn stops(&self) -> bool {
-        #[cfg(inf_canary_stopped_reader_parses)]
+    fn stops(&mut self) -> bool {
+        #[cfg(any(
+            inf_canary_stopped_reader_parses,
+            inf_canary_closing_parse_unadmitted,
+            inf_canary_active_parse_unadmitted,
+            inf_canary_resume_carry_untested
+        ))]
         if self.untested {
             return false;
         }
@@ -254,7 +264,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// replies render into a recycled buffer, discarded at the entry's end:
     /// the slot holds no `out`. Returns the commands parsed.
     fn parse_entry(
-        &self,
+        &mut self,
         cx: &mut LoopCx<'_>,
         key: ConnKey,
         buf: BufferId,
@@ -264,26 +274,42 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // The parked pump to wake once the deferred commands are queued.
         let mut wake_pump: Option<TaskId> = None;
         let mut dropped_out: Option<ReplyStream> = None;
+        let mut refused = false;
         let node = &self.shared.node;
         let (commands, draining) = {
             let mut conns = self.shared.conns.borrow_mut();
             let Some(conn) = conns.get_mut(key) else { return 0 };
             conn.touch_link(cx.now);
+            #[cfg(any(inf_canary_closing_parse_unadmitted, inf_canary_active_parse_unadmitted))]
+            let ended = !matches!(conn.slot(), ConnSlot::Active { .. });
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
             let Some(target) = conn.parse_target(&mut dropped_out, make_sink) else {
                 return 0;
             };
             let ParseTarget { reader, cx: conn_cx, queue, sink, pump_busy, draining } = target;
             let data = &cx.pool.bytes(buf)[..len as usize];
+            // Canaries: a stopped reader's feed, an ended one's, an active slot's.
             #[cfg(inf_canary_stopped_reader_parses)]
             let untested = !reader.is_open();
-            let commands = match reader.take(data) {
+            #[cfg(inf_canary_closing_parse_unadmitted)]
+            let untested = ended;
+            #[cfg(inf_canary_active_parse_unadmitted)]
+            let untested = !ended;
+            #[cfg(inf_canary_resume_carry_untested)]
+            let untested = false;
+            let stash_bound = cx.pool.capacity() * cx.pool.buf_size();
+            let commands = match reader.take(data, stash_bound) {
                 Received::Parse(parser) => {
                     let mut into = ParseInto {
                         sink,
                         pump_busy,
                         queue,
-                        #[cfg(inf_canary_stopped_reader_parses)]
+                        #[cfg(any(
+                            inf_canary_stopped_reader_parses,
+                            inf_canary_closing_parse_unadmitted,
+                            inf_canary_active_parse_unadmitted,
+                            inf_canary_resume_carry_untested
+                        ))]
                         untested,
                     };
                     let fed = self.feed_parser(key, parser, conn_cx, &mut into, data, staging);
@@ -297,6 +323,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     node.conn_stash_bytes_moved.set(moved);
                     0
                 }
+                Received::Refused(refusal) => {
+                    let count = match refusal {
+                        StashRefusal::PastBound => &node.conn_stash_closes,
+                        StashRefusal::Allocator => &node.conn_stash_alloc_refused,
+                    };
+                    count.set(count.get() + 1);
+                    refused = true;
+                    0
+                }
             };
             (commands, draining)
         };
@@ -305,6 +340,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         if draining {
             node.closed_reader_entries.set(node.closed_reader_entries.get() + 1);
+        }
+        if refused {
+            self.close_on_stash(cx, key);
         }
         if let Some(pump) = wake_pump {
             let _ = cx.executor.wake(pump);
@@ -398,6 +436,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             if !conn.is_resuming() {
                 return Visit::Done;
             }
+            #[cfg(any(
+                inf_canary_stopped_reader_parses,
+                inf_canary_closing_parse_unadmitted,
+                inf_canary_active_parse_unadmitted,
+                inf_canary_resume_carry_untested
+            ))]
+            let ended = !matches!(conn.slot(), ConnSlot::Active { .. });
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
             let Some(target) = conn.parse_target(&mut dropped_out, make_sink) else {
                 return Visit::Done;
@@ -407,8 +452,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 sink,
                 pump_busy,
                 queue,
-                #[cfg(inf_canary_stopped_reader_parses)]
-                untested: false,
+                // Canaries: the pass at an ended reader; its first feed, a carry's.
+                #[cfg(any(
+                    inf_canary_stopped_reader_parses,
+                    inf_canary_closing_parse_unadmitted,
+                    inf_canary_active_parse_unadmitted,
+                    inf_canary_resume_carry_untested
+                ))]
+                untested: cfg!(inf_canary_resume_carry_untested)
+                    || (cfg!(inf_canary_closing_parse_unadmitted) && ended),
             };
             let mut at = ResumeAt::Carry;
             let (visit, end) = loop {
@@ -426,6 +478,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     ResumeFeed::Feed(parser, data) => {
                         cx.note_feed();
                         let fed = self.feed_parser(key, parser, conn_cx, &mut into, data, staging);
+                        #[cfg(inf_canary_resume_carry_untested)]
+                        {
+                            into.untested = false;
+                        }
                         commands += fed.commands;
                         if fed.end != FeedEnd::RanOut {
                             break (Visit::Done, fed.end);
@@ -1137,66 +1193,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     }
 
     fn before_park(&mut self) -> bool {
-        // Boot replay pending: keep polling (M2-S15) — parking would gate
-        // recovery throughput on the park timeout. Throttled (test-only)
-        // boots do park; the park timeout bounds their step cadence.
-        if let Some(boot) = &self.boot
-            && boot.cfg.recover.throttle_bytes_per_sec.is_none()
-        {
-            return true;
+        let vetoed = self.park_vetoed();
+        // Read beside the decision, whatever made it: a park over an owed pass.
+        if !vetoed && self.resume_due() {
+            let node = &self.shared.node;
+            node.resume_owed_parks.set(node.resume_owed_parks.get() + 1);
         }
-        // A resume pass is owed (ADR-0229 D7): the next PARSE runs it, so the
-        // cell does not park on it. Under a `DEBUG SLEEP` stall PARSE takes
-        // nothing, and the pass's wake is the stall's end, as the held
-        // inbox's is: vetoing there would spin the cell for the stall.
-        if self.shared.resume_owed.get() && self.shared.now.get() >= self.shared.stall_until.get() {
-            return true;
-        }
-        // A registered checkpoint waiter keeps the cell unparked while its
-        // sweep is part-way (ADR-0159 A1.4), and while its own slot
-        // published since the start of its last completed sweep
-        // (`interfaces-m2.md`, "Cells never fold the whole board"): the
-        // cell publishes after its sweep step in a MAINTAIN, so the
-        // observation that satisfies its own waiter is the next turn's. At
-        // most `2 * ceil(N / 64)` unparked turns per own publication. The
-        // two O(1) tests go first; the waitlist test stops at its first
-        // live waiter.
-        if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
-            return true;
-        }
-        // A parked loop never holds ready cold work (ADR-0181 R2, R6):
-        // members a turn's allowance left, or a drain that may issue now,
-        // wait for the next turn, not for a park's timeout, park flags or
-        // none.
-        let tier = self.shared.tier.borrow();
-        let cold = tier.as_ref().and_then(|t| t.cold.as_ref());
-        if cold.is_some_and(|cold| cold.holds_ready_work()) {
-            return true;
-        }
-        drop(tier);
-        let Some(flags) = &self.park_flags else { return false };
-        let me = usize::from(self.shared.cell.0);
-        flags[me].store(true, Ordering::Relaxed);
-        // Pairs with the producer's ring → fence → parked-flag load: either
-        // this final check sees the doorbell, or the producer sees the flag
-        // and wakes us. A doubly-missed wake degrades to the park timeout,
-        // never a hang.
-        fence(Ordering::SeqCst);
-        if self.shared.fabric.borrow().doorbell_pending() {
-            flags[me].store(false, Ordering::Relaxed);
-            return true;
-        }
-        // The retirement worker's wakes pair the same way (ADR-0156 D3): it
-        // publishes a result, or releases a stopping cell's lane, then
-        // fences and reads the flag, so either it wakes this cell or this
-        // check sees the result or the release, on the tier's part or on
-        // the part this cell still holds.
-        let tier = self.shared.tier.borrow_mut().as_mut().is_some_and(|t| t.retire_wake_pending());
-        if tier || self.held_part.as_mut().is_some_and(|part| part.wake_pending()) {
-            flags[me].store(false, Ordering::Relaxed);
-            return true;
-        }
-        false
+        vetoed
     }
 
     fn fabric_in(&mut self, cx: &mut LoopCx<'_>) {
@@ -1505,6 +1508,78 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
 /// The MAINTAIN phases, one method per concern (`maintain` reads as the
 /// phase list).
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, F> {
+    /// Whether the next PARSE runs an owed resume pass: no stall holds it.
+    fn resume_due(&self) -> bool {
+        self.shared.resume_owed.get() && self.shared.now.get() >= self.shared.stall_until.get()
+    }
+
+    /// Whether work the loop does not see keeps the cell from parking.
+    fn park_vetoed(&mut self) -> bool {
+        // Boot replay pending: keep polling (M2-S15) — parking would gate
+        // recovery throughput on the park timeout. Throttled (test-only)
+        // boots do park; the park timeout bounds their step cadence.
+        if let Some(boot) = &self.boot
+            && boot.cfg.recover.throttle_bytes_per_sec.is_none()
+        {
+            return true;
+        }
+        // A resume pass is owed (ADR-0229 D7): the next PARSE runs it, so the
+        // cell does not park on it. Under a `DEBUG SLEEP` stall PARSE takes
+        // nothing, and the pass's wake is the stall's end, as the held
+        // inbox's is: vetoing there would spin the cell for the stall.
+        // Canaries: the veto dropped, so the pass waits out a park; and the
+        // veto under a stall too.
+        let spins = cfg!(inf_canary_park_veto_while_stalled) && self.shared.resume_owed.get();
+        if (self.resume_due() && !cfg!(inf_canary_park_veto_dropped)) || spins {
+            return true;
+        }
+        // A registered checkpoint waiter keeps the cell unparked while its
+        // sweep is part-way (ADR-0159 A1.4), and while its own slot
+        // published since the start of its last completed sweep
+        // (`interfaces-m2.md`, "Cells never fold the whole board"): the
+        // cell publishes after its sweep step in a MAINTAIN, so the
+        // observation that satisfies its own waiter is the next turn's. At
+        // most `2 * ceil(N / 64)` unparked turns per own publication. The
+        // two O(1) tests go first; the waitlist test stops at its first
+        // live waiter.
+        if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
+            return true;
+        }
+        // A parked loop never holds ready cold work (ADR-0181 R2, R6):
+        // members a turn's allowance left, or a drain that may issue now,
+        // wait for the next turn, not for a park's timeout, park flags or
+        // none.
+        let tier = self.shared.tier.borrow();
+        let cold = tier.as_ref().and_then(|t| t.cold.as_ref());
+        if cold.is_some_and(|cold| cold.holds_ready_work()) {
+            return true;
+        }
+        drop(tier);
+        let Some(flags) = &self.park_flags else { return false };
+        let me = usize::from(self.shared.cell.0);
+        flags[me].store(true, Ordering::Relaxed);
+        // Pairs with the producer's ring → fence → parked-flag load: either
+        // this final check sees the doorbell, or the producer sees the flag
+        // and wakes us. A doubly-missed wake degrades to the park timeout,
+        // never a hang.
+        fence(Ordering::SeqCst);
+        if self.shared.fabric.borrow().doorbell_pending() {
+            flags[me].store(false, Ordering::Relaxed);
+            return true;
+        }
+        // The retirement worker's wakes pair the same way (ADR-0156 D3): it
+        // publishes a result, or releases a stopping cell's lane, then
+        // fences and reads the flag, so either it wakes this cell or this
+        // check sees the result or the release, on the tier's part or on
+        // the part this cell still holds.
+        let tier = self.shared.tier.borrow_mut().as_mut().is_some_and(|t| t.retire_wake_pending());
+        if tier || self.held_part.as_mut().is_some_and(|part| part.wake_pending()) {
+            flags[me].store(false, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// One MAINTAIN concern of `maintain`, in phase order:
     ///  node memory board (M3-S25): publish this cell's gauges on
     /// a coarse cadence so every cell's INFO renders fresh node-wide

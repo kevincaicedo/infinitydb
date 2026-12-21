@@ -3,11 +3,14 @@
 //! disarm landed are kept (the rig's driver applies no disarm, so every later buffer is one), and
 //! the resume pass parses them before the inbox, in order, arming the receive once they ran out.
 
+use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 
 use super::wire_rig::{Rig, frame};
 use super::*;
-use crate::limits::{CONN_QUEUE_BYTES_HIGH_WATER, CONN_RESUME_PASS_BYTES};
+use crate::limits::{
+    CONN_QUEUE, CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_ENTRIES_HIGH_WATER, CONN_RESUME_PASS_BYTES,
+};
 
 /// The one client, on cell 0, and the second of the tests that need two.
 const CLIENT: RawFd = 41;
@@ -42,6 +45,12 @@ fn numbered_replies(numbers: core::ops::Range<usize>) -> Vec<u8> {
 
 fn node(rig: &Rig) -> &NodeInfo {
     &rig.cells[0].plane.shared.node
+}
+
+/// Cell 0's `conn-queue` row: the most entries a queue held, and the stops on the count.
+fn queue_row(rig: &Rig) -> (u32, u64) {
+    let row = rig.cells[0].plane.shared.census.row("conn-queue").expect("a queue was built");
+    (row.high_water, row.crossings)
 }
 
 /// Cell 0's one connection: its queued entries, and whether its reader is open.
@@ -85,18 +94,21 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
     assert_eq!((queued, open), (filled, false), "queue-count: the parse stopped at the mark");
     assert_eq!(node(&rig).conn_stops.get(), 1);
     assert_eq!(node(&rig).conn_recv_disarms.get(), 1);
-    let kept = node(&rig).conn_stash_bytes_max.get();
-    assert!(kept > 0, "engagement: buffers arrived after the stop");
+    assert_eq!(queue_row(&rig), (CONN_QUEUE.entries_max(), 1), "queue-count: full once");
     rig.freeze(1, false);
     drained(&mut rig, CLIENT, arms, &numbered_replies(0..BEHIND_HEAD));
     assert_eq!(reader(&rig), (0, true));
-    // Growth alone moves a kept byte, under twice each, and no slice does.
-    let moved = node(&rig).conn_stash_bytes_moved.get();
-    assert!(moved > 0 && moved < 2 * kept, "stash-work: {moved} B moved to keep {kept} B");
+    let stops = node(&rig).conn_stops.get();
+    assert_eq!(queue_row(&rig), (CONN_QUEUE.entries_max(), stops), "one crossing a stop");
     // A stopped reader's later buffers are no carry's: a partial frame and a buffer at most.
     let carry = node(&rig).conn_carry_bytes_max.get();
     let bound = (frame(&[b"ECHO", b"2304"]).len() + 4096) as u64;
     assert!(carry > 0 && carry <= bound, "carry-bound: {carry} B carried, past {bound} B");
+    let kept = node(&rig).conn_stash_bytes_max.get();
+    assert!(kept > 0, "engagement: buffers arrived after the stop");
+    // Growth alone moves a kept byte, under twice each, and no slice does.
+    let moved = node(&rig).conn_stash_bytes_moved.get();
+    assert!(moved > 0 && moved < 2 * kept, "stash-work: {moved} B moved to keep {kept} B");
 }
 
 /// The byte mark: the account passes the mark less one by one frame at most, whatever a receive
@@ -106,7 +118,7 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
 fn a_pipeline_past_the_byte_mark_is_bounded_by_the_mark_and_one_frame() {
     const VALUE: usize = 1500;
     const SETS: usize = 2200;
-    let mut rig = Rig::new(2);
+    let mut rig = Rig::with_binary_pool(2);
     let head = rig.key_on(1, "bytes");
     rig.accept(0, CLIENT);
     let arms = rig.recv_arms(0, CLIENT);
@@ -130,6 +142,7 @@ fn a_pipeline_past_the_byte_mark_is_bounded_by_the_mark_and_one_frame() {
     let peak = node(&rig).conn_queue_bytes_max.get();
     assert!(peak <= bound, "queue-bytes: {peak} B after the resumes, past {bound} B");
     assert!(node(&rig).conn_stops.get() > 1, "engagement: a resumed parse stopped again");
+    assert_eq!(queue_row(&rig).1, 0, "a stop on the bytes crosses no cap");
 }
 
 /// With the loop's remote-first ordering the head's reply wakes the pump in the pass before PARSE,
@@ -186,7 +199,7 @@ fn a_pass_owed_under_a_stall_runs_at_its_end() {
 #[test]
 fn a_pass_stops_at_its_budget_and_goes_on_there() {
     const VALUE: usize = 3000;
-    let mut rig = Rig::new(2);
+    let mut rig = Rig::with_binary_pool(2);
     let head = rig.key_on(1, "budget");
     let local = rig.key_on(0, "budget");
     let clients = [CLIENT, OTHER];
@@ -322,6 +335,7 @@ fn an_end_at_a_reader_that_keeps_bytes_runs_every_one_of_them() {
             rig.rounds(1);
             rig.freeze(1, false);
             vacated(&mut rig);
+            assert_eq!(existing(&mut rig, &names), names.len(), "pre-eof-unrun: {at}");
             if end == End::Eof {
                 let owed = [b"$-1\r\n".to_vec(), b"+OK\r\n".repeat(names.len())].concat();
                 assert!(rig.written(0, CLIENT) == owed, "reader-order: {at}");
@@ -334,7 +348,6 @@ fn an_end_at_a_reader_that_keeps_bytes_runs_every_one_of_them() {
                 assert!(counters.conn_stops.get() > 1, "engagement: {at}: a second stop");
                 assert!(counters.closed_reader_resumes.get() > 0, "engagement: {at}: a resume");
             }
-            assert_eq!(existing(&mut rig, &names), names.len(), "pre-eof-unrun: {at}");
         }
     }
 }
@@ -366,6 +379,7 @@ fn nothing_behind_a_quit_runs_whatever_the_readers_input() {
             }
             rig.freeze(1, false);
             vacated(&mut rig);
+            assert_eq!(existing(&mut rig, after), 0, "post-quit-ran: {at}");
             assert_eq!(rig.recv_arms(0, CLIENT) - arms, usize::from(end.is_none()), "arms: {at}");
             let counters = node(&rig);
             let (stops, passes) = (counters.conn_stops.get(), counters.resume_passes.get());
@@ -379,8 +393,138 @@ fn nothing_behind_a_quit_runs_whatever_the_readers_input() {
                 let quits = u64::from(end == Some(End::Reset));
                 assert_eq!(counters.draining_reader_quits.get(), quits, "engagement: {at}");
             }
-            assert_eq!(existing(&mut rig, after), 0, "post-quit-ran: {at}");
             assert_eq!(existing(&mut rig, before), before.len(), "pre-quit-unrun: {at}");
         }
     }
+}
+
+/// A carry of more frames than the queue has room for at the resume: three-byte inline commands,
+/// the stop near the start of their buffer. The pass tests before each of the carry's frames, so
+/// it stops at the count's mark again and no frame meets a full queue. A second command of cell 1
+/// is the queue's last but a few, so the pump still waits when the pass runs, and frames defer.
+#[test]
+fn a_carry_past_the_count_stops_at_the_mark_again() {
+    const FRAME: &[u8] = b"x\r\n";
+    let mut rig = Rig::new(2);
+    let first = CONN_QUEUE_ENTRIES_HIGH_WATER - 6;
+    let carried = 4096 / FRAME.len();
+    let head = rig.key_on(1, "head");
+    rig.accept(0, CLIENT);
+    rig.freeze(1, true);
+    let get = frame(&[b"GET", &head]);
+    let queued = [get.clone(), FRAME.repeat(first - 10), get, FRAME.repeat(10)].concat();
+    rig.send(0, CLIENT, &queued);
+    rig.send(0, CLIENT, &FRAME.repeat(carried));
+    rig.rounds(1);
+    let carry = node(&rig).conn_carry_bytes_max.get() as usize;
+    assert!(carry / FRAME.len() > CONN_QUEUE_ENTRIES_HIGH_WATER, "engagement: {carry} B carried");
+    rig.freeze(1, false);
+    let error = b"-ERR unknown command";
+    for _ in 0..ROUNDS_MAX {
+        rig.rounds(1);
+    }
+    let written = rig.written(0, CLIENT);
+    let errors = written.windows(error.len()).filter(|window| window == error).count();
+    assert_eq!(errors, first + carried, "reader-order: every frame answered once");
+    assert_eq!(node(&rig).conn_stops.get(), 2, "the pass stopped in the carry");
+    assert_eq!(queue_row(&rig).0, CONN_QUEUE.entries_max());
+}
+
+/// A stash that takes no more bytes, the allocator refusing its growth or the bytes past the pool's
+/// (which the rig's driver, applying no disarm, can send): the connection closes unanswered, the
+/// commands read before the stop run and none after does. At a closing slot the reader alone ends.
+#[test]
+fn a_refused_stash_closes_its_connection_and_its_queue_runs() {
+    for (refusal, reset) in [("allocator", false), ("allocator", true), ("bound", false)] {
+        let at = format!("{refusal}, reset {reset}");
+        let mut rig = Rig::new(2);
+        let names = rig.keys_on(0, "refused", PAST_TWO_STOPS);
+        let queued = sets(&names[..CONN_QUEUE_ENTRIES_HIGH_WATER + 100]);
+        stopped(&mut rig, &queued);
+        let stops = node(&rig).conn_stops.get();
+        let more = sets(&names[CONN_QUEUE_ENTRIES_HIGH_WATER + 100..]);
+        if refusal == "allocator" {
+            fault::arm(crate::fault::CONN_STASH_RESERVE_FAIL, FaultSpec::Always);
+            // Past the vector's slack, so it grows.
+            rig.send(0, CLIENT, &more);
+            // Reaped with the bytes, so the slot is closing when PARSE takes them.
+            if reset {
+                rig.reset(0, CLIENT);
+            }
+            rig.rounds(1);
+            assert!(fault::fired(crate::fault::CONN_STASH_RESERVE_FAIL) > 0, "engagement: {at}");
+            fault::disarm(crate::fault::CONN_STASH_RESERVE_FAIL);
+        } else {
+            let filler = vec![b'x'; 200 * 4096];
+            for _ in 0..64 {
+                rig.send(0, CLIENT, &filler);
+                rig.rounds(1);
+            }
+        }
+        let counters = node(&rig);
+        let refused = (counters.conn_stash_alloc_refused.get(), counters.conn_stash_closes.get());
+        let expected = if refusal == "allocator" { (1, 0) } else { (0, 1) };
+        assert_eq!(refused, expected, "stash-refusal: {at}");
+        assert_eq!((stops, counters.conn_stops.get()), (1, 1), "nothing more was parsed: {at}");
+        rig.freeze(1, false);
+        vacated(&mut rig);
+        assert!(rig.written(0, CLIENT).is_empty(), "stash-refusal: {at}: unanswered");
+        // The head is one entry of the mark's.
+        assert_eq!(existing(&mut rig, &names), CONN_QUEUE_ENTRIES_HIGH_WATER - 1, "{at}");
+    }
+}
+
+/// A pass its budget cut leaves its cursor on a slot whose connection is gone, and another's in
+/// it, before the next pass: the cursor is a place, so the new occupant is read afresh, its reader
+/// open and armed once, and the reader behind it resumes. A stall holds PARSE between the two.
+#[test]
+fn a_slot_reused_after_a_cut_is_read_afresh() {
+    const NEXT: RawFd = 43;
+    let mut rig = Rig::with_binary_pool(2);
+    let head = rig.key_on(1, "head");
+    let local = rig.key_on(0, "reuse");
+    let set = frame(&[b"SET", &local, &[b'v'; 3000]]);
+    let kept = usize::try_from(2 * CONN_RESUME_PASS_BYTES + CONN_QUEUE_BYTES_HIGH_WATER);
+    let sets = kept.expect("fits") / set.len() + PENDING_REPLIES_MAX;
+    let pipeline = [frame(&[b"GET", &head]), set.repeat(sets)].concat();
+    [CLIENT, OTHER].into_iter().for_each(|fd| rig.accept(0, fd));
+    rig.freeze(1, true);
+    for part in pipeline.chunks(100 * 4096) {
+        [CLIENT, OTHER].into_iter().for_each(|fd| rig.send(0, fd, part));
+        rig.rounds(1);
+    }
+    rig.freeze(1, false);
+    let cut = |rig: &Rig| {
+        let counters = node(rig);
+        counters.resume_passes.get() > counters.resume_laps.get()
+    };
+    for _ in 0..ROUNDS_MAX {
+        if cut(&rig) {
+            break;
+        }
+        rig.rounds(1);
+    }
+    assert!(cut(&rig), "engagement: the budget cut a pass");
+    let shared = &rig.cells[0].plane.shared;
+    shared.stall_until.set(rig.clock.now() + Nanos::from_secs(1));
+    let index = shared.resume_cursor.get();
+    let key = shared.conns.borrow().key_at(index).expect("the cut reader's slot");
+    let id = shared.with_conn(key, |conn| conn.cx.id).expect("a live slot");
+    assert!(shared.node.clients.borrow_mut().request_kill(id), "the id resolves");
+    for _ in 0..ROUNDS_MAX {
+        if rig.cells[0].plane.connections() == 1 {
+            break;
+        }
+        rig.rounds(1);
+    }
+    rig.accept(0, NEXT);
+    let reused = rig.cells[0].plane.shared.conns.borrow().key_at(index);
+    assert!(reused.is_some_and(|reused| reused != key), "engagement: the slot has a new occupant");
+    rig.clock.advance(Nanos::from_secs(2));
+    rig.send(0, NEXT, &frame(&[b"PING"]));
+    let survivor = if rig.closed(0) == [CLIENT] { OTHER } else { CLIENT };
+    let expected = [b"$-1\r\n".to_vec(), b"+OK\r\n".repeat(sets)].concat();
+    drained(&mut rig, survivor, 1, &expected);
+    assert_eq!(rig.written(0, NEXT), b"+PONG\r\n", "reader-order: the new occupant");
+    assert_eq!(rig.recv_arms(0, NEXT), 1, "slot-reuse: the new occupant is armed once");
 }

@@ -139,6 +139,10 @@ pub struct IterStats {
     pub submitted: u64,
     /// Whether the iteration began by parking (idle).
     pub parked: bool,
+    /// Whether it did work, the loop's own reading: the next entries poll
+    /// `spin_iters` times before one parks, and an iteration without work
+    /// spends one.
+    pub had_work: bool,
     /// Active wall time (excludes park).
     pub active: Nanos,
 }
@@ -424,6 +428,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
         self.turn.begin_iteration();
 
         let commands;
+        let had_work;
         let fabric_msgs;
         let polled;
         {
@@ -504,7 +509,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             // ---- step 10: IDLE policy for the next iteration. A task
             // woken after run_ready (steps 5–8) is work too: parking on
             // top of it would delay it a full park timeout.
-            let had_work = reaped > 0
+            had_work = reaped > 0
                 || entries > 0
                 || commands > 0
                 || cx.turn.fed()
@@ -531,7 +536,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             self.fabric_total += fabric_msgs;
         }
 
-        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, active })
+        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, had_work, active })
     }
 
     /// The serve mark, once, as the first iteration begins: the census its

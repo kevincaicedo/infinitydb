@@ -125,11 +125,20 @@ pub enum CloseLeg {
     /// The same with 1,500 `SET`s, a `QUIT` and 2,000 more: the `QUIT` runs
     /// from bytes the readers kept, and none of the 2,000 does.
     QueuedQuitStopped,
+    /// 5,000 `SET`s behind a held `DEL`: the reader stops and resumes until
+    /// they ran, every reply in order.
+    QueueFlood,
+    /// The same on loops that never spin, where the park's veto alone runs
+    /// an owed pass at once: no cell parks over one.
+    QueueFloodSpin0,
+    /// A `DEBUG SLEEP` among them, the pops before it resuming the reader:
+    /// the stalled cell parks with the pass owed, and runs it at the end.
+    QueueStall,
 }
 
 impl CloseLeg {
     /// Every leg, in the order the help text lists them.
-    pub const ALL: [CloseLeg; 25] = [
+    pub const ALL: [CloseLeg; 28] = [
         CloseLeg::Tasks,
         CloseLeg::TasksLowered,
         CloseLeg::Fan,
@@ -155,6 +164,9 @@ impl CloseLeg {
         CloseLeg::Orphan,
         CloseLeg::HalfCloseStopped,
         CloseLeg::QueuedQuitStopped,
+        CloseLeg::QueueFlood,
+        CloseLeg::QueueFloodSpin0,
+        CloseLeg::QueueStall,
     ];
 
     /// The legs red at this tree. Each runs in one ignored test of `reds`,
@@ -192,6 +204,9 @@ impl CloseLeg {
             CloseLeg::Orphan => "orphan",
             CloseLeg::HalfCloseStopped => "half-close-stopped",
             CloseLeg::QueuedQuitStopped => "queued-quit-stopped",
+            CloseLeg::QueueFlood => "queue-flood",
+            CloseLeg::QueueFloodSpin0 => "queue-flood-spin0",
+            CloseLeg::QueueStall => "queue-stall",
         }
     }
 
@@ -299,6 +314,8 @@ struct Rig {
     step_ns_max: u64,
     /// The cell whose iterations are skipped: its replies are held.
     held: Option<usize>,
+    /// Each cell's run of iterations that polled and did no work.
+    idle_runs: Vec<reader::IdleRun>,
     /// Each cell's loop iterations the harness ran.
     iterations: Vec<u64>,
     clients: Vec<Client>,
@@ -397,6 +414,7 @@ impl Rig {
             rng: SplitMix64::new(seed ^ 0xCA9A_C17E),
             step_ns_max,
             held: None,
+            idle_runs: vec![reader::IdleRun::default(); usize::from(CELLS)],
             iterations: vec![0; usize::from(CELLS)],
             clients: Vec::new(),
             steps: 0,
@@ -442,7 +460,8 @@ impl Rig {
                 continue;
             }
             let (cell_loop, plane) = &mut self.cells[index];
-            cell_loop.run_iteration(plane).expect("sim iteration");
+            let ran = cell_loop.run_iteration(plane).expect("sim iteration");
+            self.idle_runs[index].note(ran);
             self.iterations[index] += 1;
         }
         if let Some(most) = self.tasks_most.as_mut() {
@@ -819,6 +838,11 @@ pub fn run_capacity_scenario(scenario: &CapacityScenario) -> CapacityReport {
         CloseLeg::Orphan => orphan::orphan_leg(seed),
         CloseLeg::HalfCloseStopped => reader::half_close_stopped_leg(seed),
         CloseLeg::QueuedQuitStopped => reader::queued_quit_stopped_leg(seed),
+        CloseLeg::QueueFlood => reader::queue_flood_leg(seed, Shape::SMALL),
+        CloseLeg::QueueFloodSpin0 => {
+            reader::queue_flood_leg(seed, Shape { spin_iters: 0, ..Shape::SMALL })
+        }
+        CloseLeg::QueueStall => reader::queue_stall_leg(seed),
     };
     rig.report(leg)
 }

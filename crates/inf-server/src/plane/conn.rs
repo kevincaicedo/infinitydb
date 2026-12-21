@@ -6,10 +6,12 @@ use core::num::NonZeroU64;
 
 use super::*;
 
+mod queue;
 mod reader;
 mod slot;
 
-pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend};
+pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
+pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
 pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, SlotMut, StepAt};
 use slot::{Slot, end_reader};
 
@@ -538,10 +540,16 @@ pub(super) enum RunOut {
 
 impl Conn {
     /// The one constructor: an admitted connection, its receive armed.
-    pub(super) fn admitted(pump: TaskId, cx: ConnCx, link: Link, parser: ConnParser) -> Conn {
+    pub(super) fn admitted(
+        pump: TaskId,
+        cx: ConnCx,
+        queue: ConnQueue,
+        link: Link,
+        parser: ConnParser,
+    ) -> Conn {
         Conn {
             cx,
-            queue: ConnQueue::default(),
+            queue,
             pump,
             pump_parked: false,
             publish_seq: 0,
@@ -879,10 +887,12 @@ impl Conn {
     /// descriptor whose `RecvArm` goes out, an active slot's: the one place
     /// a stopped connection's receive is armed again.
     pub(super) fn open_reader(&mut self) -> Option<RawFd> {
-        let admits = !self.queue.at_high_water();
         match self.slot.parts() {
             SlotMut::Active { link, reader } => {
-                debug_assert!(admits, "a receive armed with its queue at a high water");
+                debug_assert!(
+                    !self.queue.at_high_water(),
+                    "a receive armed with its queue at a high water"
+                );
                 reader.ran_out();
                 Some(link.fd)
             }
@@ -1006,7 +1016,7 @@ impl Conn {
         // Canary: the immediate close of a flushing slot drops its queue.
         #[cfg(inf_canary_flushing_kill_drops_queue)]
         if let ConnSlot::Flushing { .. } = self.slot() {
-            self.queue = ConnQueue::default();
+            self.queue.drain().for_each(drop);
         }
         // Canary: a kill's close leaves the lists' numbers as they were.
         #[cfg(inf_canary_numsub_kill_stays_counted)]

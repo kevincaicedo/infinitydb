@@ -132,17 +132,19 @@ fn granted<Fut>(admission: TaskAdmission<'_, Fut>) -> Option<TaskPermit<'_, Fut>
 /// permit first, so a full class refuses the accept before anything is installed; then the
 /// task's gate units (ADR-0177 D4), which leave and return with it; then the slot, whose key
 /// the pump serves; the pump's first poll finds no command and parks. `None` when the class,
-/// the gate's units or the slab is full: nothing was installed or made.
+/// the gate's units or the slab is full, or the allocator refuses the connection's queue:
+/// nothing was installed or made.
 pub(super) fn admit_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     executor: &mut CellExecutor,
     shared: &Rc<Shared<O, F>>,
-    conn: impl FnOnce(TaskId) -> Conn,
+    conn: impl FnOnce(TaskId, ConnQueue) -> Conn,
 ) -> Option<ConnKey> {
     let permit = granted(executor.reserve(shared.tasks.conn.0))?;
     let units = shared.gate.borrow().units(GATE_UNITS_PER_CONN_TASK)?;
+    let queue = ConnQueue::build(&shared.census).ok()?;
     shared.conns.borrow_mut().insert_with(|key| {
         let pump_shared = Rc::clone(shared);
-        conn(permit.spawn_local(move || pump(pump_shared, key, units)))
+        conn(permit.spawn_local(move || pump(pump_shared, key, units)), queue)
     })
 }
 

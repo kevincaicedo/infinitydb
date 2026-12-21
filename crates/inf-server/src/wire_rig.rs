@@ -286,6 +286,13 @@ impl Rig {
         rig
     }
 
+    /// `cells` cells on the binary's pool of 4,096 buffers, a buffer a client: a
+    /// stopped reader's stash may keep what the binary's may.
+    #[cfg(test)]
+    pub(super) fn with_binary_pool(cells: u16) -> Rig {
+        Rig::with_maxclients(cells, 4_096)
+    }
+
     /// [`new`](Self::new) with the node's boot capacity `maxclients`, as `infinityd
     /// --maxclients` sets it (ADR-0123 A1): each cell's share and `conn` class are `C`.
     pub(super) fn with_maxclients(cells: u16, maxclients: u32) -> Rig {
