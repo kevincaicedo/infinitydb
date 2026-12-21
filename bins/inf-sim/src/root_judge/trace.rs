@@ -1061,7 +1061,8 @@ impl TraceWriter {
         frames
     }
 
-    /// One logged call's lines: none, one, or a write-through's two.
+    /// One logged call's lines: none, one, or two, a durable write's (the
+    /// write and its barrier) or a recycle's (the unlink and the create).
     fn call_lines(
         &mut self,
         disk: &SimDisk,
