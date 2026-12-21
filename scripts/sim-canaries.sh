@@ -2655,9 +2655,6 @@ ordered_rows=(
   # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
   # neither, so the old cursor of a rebuilt or re-created index pages once the index serves again.
   "inf_canary_ql_cursor_binding_ignored m45-ql-ddl ql-cursor-moved:"
-  # Only an index served by every cell answers a page. Planted, the compiler and each leg's two
-  # gates take an index in any state: a boot's walk serves what it has not walked.
-  "inf_canary_ql_serves_unready m45-index-equiv equiv-unready: --sweep 96 --seed 0xD5EE0000"
   # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
   # count, since a green life prints the clause's name in the scenario's.
   "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"
@@ -2758,6 +2755,9 @@ ordered_rows=(
   # every conjunct residual: the golden's rejection line, and the wire's, answer a page.
   "inf_canary_ql_scan_inferred crate-test inf-query test:partiql_suite partiql_suite_matches_golden golden mismatch"
   "inf_canary_ql_scan_inferred crate-test infinityd test:ql_page ql_page_scan_consent is refused without consent"
+  # Only an index served by every cell answers a page. Planted, the compiler and each leg's two
+  # gates take an index in any state: a boot's walk serves what it has not walked.
+  "inf_canary_ql_serves_unready m45-index-equiv equiv-unready: --sweep 96 --seed 0xD5EE0000"
   # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
   # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
   # compiles under no lowered cap.

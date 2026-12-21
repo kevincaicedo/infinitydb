@@ -58,9 +58,9 @@ const CUT_STEPS: u64 = 160;
 const PAGES_MAX: u32 = 64;
 /// Steps at rest before a check: the eviction arm's tick reaches its budget.
 const REST_STEPS: u32 = 64;
-/// Seeds of a shard past which each of its own counts must have been met:
-/// two of the eviction arm.
-const SHARD_SEEDS_JUDGED: u64 = 8;
+/// Seeds of a shard past which each of its own counts must have been met: a
+/// shard of 40 misses the eviction arm's quarter about once in 10⁵.
+const SHARD_SEEDS_JUDGED: u64 = 40;
 
 /// One index under test: its name, its path, how a statement spells it, its
 /// type and the type's name, and whether only equality is an access step.
@@ -602,9 +602,10 @@ fn all_served(node: &Node, ns: NsId) -> bool {
 
 /// The namespace, its corpus and its four indexes, two each side of the
 /// corpus.
-fn setup(run: &mut Run<'_>, node: &mut Node, evicts: bool) -> Option<(NsId, Clients)> {
+fn setup(run: &mut Run<'_>, node: &mut Node, arm: Arm) -> Option<(NsId, Clients)> {
     let mut c0 = MiniClient::connect(node, 0);
-    let fsync: &[u8] = if run.scenario.seed.is_multiple_of(2) { b"always" } else { b"everysec" };
+    let evicts = arm == Arm::Evicts;
+    let fsync: &[u8] = if arm == Arm::Always { b"always" } else { b"everysec" };
     let durable: [&[u8]; 7] = [b"INF.NS", b"CREATE", NS, b"MODE", b"durable", b"FSYNC", fsync];
     // A budget from the start, so the cells count the namespace apart from the pool.
     let memory: [&[u8]; 9] = [
@@ -831,9 +832,29 @@ fn judge_write(run: &mut Run<'_>, life: &mut Life, row: usize, reply: &[u8], mov
     violation(run, "equiv-reply", format!("{verb} answered {:?}", lossy(reply)));
 }
 
-/// One seed in four runs the eviction arm.
+/// A life's namespace: a memory one under a budget, one seed in four, or a
+/// durable one of either sync class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    Evicts,
+    Always,
+    Everysec,
+}
+
+impl Arm {
+    /// By a mix of the seed, never its residue: a sweep's shard is a residue
+    /// class of the seeds, and each shard owes every arm's counts.
+    fn of(seed: u64) -> Arm {
+        match SplitMix64::new(seed).next_u64() % 8 {
+            0 | 1 => Arm::Evicts,
+            2..=4 => Arm::Always,
+            _ => Arm::Everysec,
+        }
+    }
+}
+
 fn evicts(run: &Run<'_>) -> bool {
-    run.scenario.seed % 4 == 3
+    Arm::of(run.scenario.seed) == Arm::Evicts
 }
 
 /// The cells' deaths and removals so far, since the node's boot.
@@ -1266,7 +1287,7 @@ fn drawn_act(rng: &mut SplitMix64) -> (Act, Cut) {
 
 fn run_life(run: &mut Run<'_>, mut node: Node, life: &mut Life) {
     let evicts = evicts(run);
-    let Some((ns, mut clients)) = setup(run, &mut node, evicts) else { return };
+    let Some((ns, mut clients)) = setup(run, &mut node, Arm::of(run.scenario.seed)) else { return };
     let storm_a = (STORM_COMMANDS, ns, "check 1");
     if !settled_storm(run, &mut node, &mut clients, life, storm_a) {
         return;
@@ -1418,12 +1439,24 @@ impl crate::driver::Fold for EquivFold {
 
 #[cfg(test)]
 mod tests {
-    use super::{EquivFold, EquivReport, EquivTally, SHARD_SEEDS_JUDGED};
+    use super::{Arm, EquivFold, EquivReport, EquivTally, SHARD_SEEDS_JUDGED};
     use crate::driver::Fold;
 
     fn report(short: &[&'static str], tally: EquivTally) -> EquivReport {
         let shortfalls = short.iter().map(|&count| (count, vec![String::new()])).collect();
         EquivReport { shortfalls, tally, ..EquivReport::default() }
+    }
+
+    /// Every shard of a sweep, a residue class of its seeds, draws every arm
+    /// in its first forty.
+    #[test]
+    fn every_shard_draws_every_arm() {
+        for shard in 0..8u64 {
+            for arm in [Arm::Evicts, Arm::Always, Arm::Everysec] {
+                let drawn = (0..40).any(|n| Arm::of(0xD5EE_0000 + shard + 8 * n) == arm);
+                assert!(drawn, "shard {shard}/8 never draws {arm:?}");
+            }
+        }
     }
 
     /// One seed short of a count is a shard's allowance and a second is red;
@@ -1450,6 +1483,6 @@ mod tests {
             assert!(fold.shard_end_clauses().is_empty());
             fold.absorb(&report(&[], EquivTally { zeros: 0, ..met }));
         }
-        assert_eq!(fold.shard_end_clauses(), ["VACUOUS zeros: none in 8 seeds"]);
+        assert_eq!(fold.shard_end_clauses(), ["VACUOUS zeros: none in 40 seeds"]);
     }
 }
