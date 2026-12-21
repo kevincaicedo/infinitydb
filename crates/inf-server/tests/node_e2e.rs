@@ -196,9 +196,9 @@ struct Node {
     /// cleared by [`Node::stop_synced`].
     stop_checkpoint: Arc<AtomicBool>,
     drained: Arc<std::sync::atomic::AtomicU16>,
-    /// Each cell's stop phase as it last read it ([`stop_phase_byte`]), so a
-    /// drain that times out names where every cell stands.
-    stop_phases: Arc<Vec<std::sync::atomic::AtomicU8>>,
+    /// Each cell's stop phase as it last read it, so a drain that times out
+    /// names where every cell stands.
+    stop_phases: Arc<Vec<inf_server::StopReport>>,
     /// Each cell's stop hold as it last read it, beside its phase: the wait
     /// a drain that times out names.
     stop_holds: StopHolds,
@@ -863,7 +863,7 @@ impl Node {
         let stop_checkpoint = Arc::new(AtomicBool::new(true));
         let quiet = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let drained = Arc::new(std::sync::atomic::AtomicU16::new(0));
-        let stop_phases: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        let stop_phases: Arc<Vec<inf_server::StopReport>> =
             Arc::new((0..cells).map(|_| Default::default()).collect());
         let stop_holds: StopHolds = Arc::new((0..cells).map(|_| Default::default()).collect());
         // The node identity (ADR-0124 D5): one value per node, every cell.
@@ -1126,7 +1126,7 @@ impl Node {
                         plane.set_stop_checkpoint(stop_checkpoint.load(Ordering::Relaxed));
                         plane.request_stop();
                         let phase = plane.stop_phase();
-                        stop_phases[i].store(stop_phase_byte(phase), Ordering::Release);
+                        stop_phases[i].store(phase);
                         *stop_holds[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                             plane.stop_hold();
                         if !counted_quiet
@@ -1256,12 +1256,11 @@ impl Node {
             .iter()
             .zip(self.stop_holds.iter())
             .enumerate()
-            .map(|(cell, (byte, hold))| {
-                let byte = byte.load(Ordering::Acquire);
+            .map(|(cell, (report, hold))| {
                 let hold = *hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match stop_phase_of_byte(byte) {
+                match report.last() {
                     Some(phase) => format!("cell {cell} {phase:?} held by {hold:?}"),
-                    None => format!("cell {cell} unread ({byte})"),
+                    None => format!("cell {cell} unread"),
                 }
             })
             .collect();
@@ -1435,26 +1434,6 @@ fn node_geometry(
     let capacity_bytes = staging.capacity_bytes.min(inf_log::max_staging_capacity_bytes(segment));
     let staging = inf_log::StagingConfig { capacity_bytes, ..staging };
     inf_log::LogGeometry::new(staging, segment).expect("the node's log geometry")
-}
-
-/// A cell's stop phase as one byte, so the cell publishes it without a
-/// lock; 0 is a cell that has not read its phase since the stop began.
-fn stop_phase_byte(phase: inf_server::StopPhase) -> u8 {
-    use inf_server::StopPhase as P;
-    match phase {
-        P::Serving => 1,
-        P::Draining => 2,
-        P::Quiet => 3,
-        P::Drained => 4,
-    }
-}
-
-/// The phase [`stop_phase_byte`] encoded as `byte`; `None` for 0.
-fn stop_phase_of_byte(byte: u8) -> Option<inf_server::StopPhase> {
-    use inf_server::StopPhase as P;
-    [P::Serving, P::Draining, P::Quiet, P::Drained]
-        .into_iter()
-        .find(|&phase| stop_phase_byte(phase) == byte)
 }
 
 /// Adds to `at_default` each tiered namespace on `plane`'s cell that runs

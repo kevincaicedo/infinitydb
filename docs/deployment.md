@@ -202,6 +202,25 @@ steps that yielded inside a log frame, a checkpoint section and a demote
 step (`recover_node_yields_in_frame`, `recover_node_yields_in_section`,
 `recover_node_yields_in_demote_step`).
 
+### Stopping a node
+
+`SIGTERM` or `SIGINT` drains the node, which then exits 0. A cell still
+draining past `--shutdown-timeout-ms` (10,000 by default) ends the node with
+exit 1. Where no cell can, the main thread ends it 5 s later, exit 1, and waits
+at most 1 s for its last line to be written.
+
+- **The manager's margin.** Give the process manager the timeout and 7 s, more
+  on a node that holds tens of GiB, whose memory the kernel frees before the
+  process is gone. Docker's default, 10 s, already kills at the shipped
+  timeout: `docker stop -t 17`, or `stop_grace_period: 17s`.
+- **A second signal** ends the process at once, but not as PID 1 of a
+  container, as in the shipped image: the kernel drops it there. A start held
+  before it serves, by a full log pipe say, then ends by `SIGKILL` alone.
+- **What no exit ends.** A thread the kernel holds in uninterruptible sleep, or
+  a disk request the device never answers, keeps the process until the kernel
+  returns, after a `SIGKILL` too. Its data directory stays locked until then,
+  as an old write may still reach it.
+
 ### A start after a crash or a kill
 
 A process that is killed frees its locks while writes it gave the kernel may

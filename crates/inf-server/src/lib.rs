@@ -131,8 +131,8 @@ pub use plane::BracketPlant;
 pub use plane::{BenchRig, RigObserver};
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, Observed, OwnedOutcome, PlaneBuildError,
-    PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StreamEvent, TimerAssemblyError,
-    TimerRole, fold_live_entries,
+    PlaneObserver, RetainedStep, ServerPlane, StopHold, StopPhase, StopReport, StreamEvent,
+    TimerAssemblyError, TimerRole, fold_live_entries,
 };
 pub use plane::{MeshConfigRefused, checked_mesh_config};
 pub use readahead::boot_prefetch_threads_spawned;
