@@ -58,10 +58,10 @@ use inf_log::{
 };
 use inf_store::{
     AddressSpaceConfig, BlobConfig, CompactionWork, DemotionConfig, EXTENT_REF_LEN, ExtentRef,
-    FsyncClass, InstanceIssuer, KeyHasher, KeyWindow, Keyspace, LogicalAddr, NsMode, NsSpec,
-    ReplayCounters, ReplaySpill, Room, SettleProgress, StoreConfig, TierReplay, TierSpec,
-    TieredLookup, TieredTable, WallAnchor, apply_blob_ref_section, apply_live_set_section,
-    apply_ref_section, forced_collision_pair, recover_tiered_ns,
+    FsyncClass, InstanceIssuer, KeyHasher, KeySearch, KeyWindow, Keyspace, LogicalAddr, NsMode,
+    NsSpec, Probed, ReplayCounters, ReplaySpill, Room, SettleProgress, StoreConfig, TierReplay,
+    TierSpec, TieredLookup, TieredTable, WallAnchor, apply_blob_ref_section,
+    apply_live_set_section, apply_ref_section, forced_collision_pair, recover_tiered_ns,
 };
 
 mod seal_census;
@@ -1551,23 +1551,23 @@ impl Run {
         // read and its full key compared, a mismatch (a fingerprint false
         // positive, or a crafted collision — ADR-0093 A7) excluded and
         // the probe retried.
-        let mut exclude: Vec<LogicalAddr> = Vec::new();
+        let mut search = KeySearch::new(key, hash);
         let displaced = loop {
-            match life.table.lookup(key, hash, &exclude) {
-                TieredLookup::Ram(addr) => {
+            match search.probe(&life.table) {
+                Probed::Ram(addr) => {
                     let parts = life.table.record(addr);
                     break Some((addr, parts.encoded_len, parts.version));
                 }
-                TieredLookup::Cold(addr) => {
-                    let bytes = read_cold_record(&self.disk, &life.flush, addr.to_raw())
+                Probed::Cold(candidate) => {
+                    let at = candidate.at(0).to_raw();
+                    let bytes = read_cold_record(&self.disk, &life.flush, at)
                         .expect("cold record readable");
                     let parts = TieredTable::decode_record(&bytes);
-                    if parts.key == key {
+                    if let Some(addr) = search.read(candidate, parts.key) {
                         break Some((addr, parts.encoded_len, parts.version));
                     }
-                    exclude.push(addr);
                 }
-                TieredLookup::Miss => break None,
+                Probed::Miss => break None,
             }
         };
         match op {
@@ -1751,10 +1751,10 @@ impl Run {
     fn audit(&mut self, life: &Life, when: &str) {
         for (key, expect) in &self.model {
             let hash = life.table.hash_key(key);
-            let mut exclude: Vec<LogicalAddr> = Vec::new();
+            let mut search = KeySearch::new(key, hash);
             let got = loop {
-                match life.table.lookup(key, hash, &exclude) {
-                    TieredLookup::Ram(addr) => {
+                match search.probe(&life.table) {
+                    Probed::Ram(addr) => {
                         let parts = life.table.record(addr);
                         match parts.extent_ref() {
                             // M4-S17: the record carries a reference —
@@ -1772,11 +1772,12 @@ impl Run {
                             None => break Some(parts.value.to_vec()),
                         }
                     }
-                    TieredLookup::Cold(addr) => {
-                        match read_cold_record(&self.disk, &life.flush, addr.to_raw()) {
+                    Probed::Cold(candidate) => {
+                        let at = candidate.at(0).to_raw();
+                        match read_cold_record(&self.disk, &life.flush, at) {
                             Some(bytes) => {
                                 let parts = TieredTable::decode_record(&bytes);
-                                if parts.key == key.as_slice() {
+                                if search.read(candidate, parts.key).is_some() {
                                     match parts.extent_ref() {
                                         Some(ext) => {
                                             break read_blob(&self.disk, &self.shard, ext);
@@ -1784,12 +1785,11 @@ impl Run {
                                         None => break Some(parts.value.to_vec()),
                                     }
                                 }
-                                exclude.push(addr); // fingerprint false positive
                             }
                             None => break None,
                         }
                     }
-                    TieredLookup::Miss => break None,
+                    Probed::Miss => break None,
                 }
             };
             self.report.keys_audited += 1;
