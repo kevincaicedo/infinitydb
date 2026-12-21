@@ -714,6 +714,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_resume_budget_unowed)',
     'cfg(inf_canary_resume_pass_unbudgeted)',
     'cfg(inf_canary_resume_pass_unowed)',
+    'cfg(inf_canary_resume_rearms_after_eof)',
     'cfg(inf_canary_retire_bell_in_channel)',
     'cfg(inf_canary_retire_bell_silent)',
     'cfg(inf_canary_retire_block_after_empty_pass)',

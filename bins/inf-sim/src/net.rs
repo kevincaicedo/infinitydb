@@ -112,6 +112,9 @@ struct SimConn {
     sends_after_eof: u64,
     /// Reaps that posted a chunk of this fd and its EOF together.
     shared_reaps: u64,
+    /// The stream's end, an EOF or a reset's error, was posted after the
+    /// receive disarmed ([`CellNet::set_end_after_disarm`]).
+    ended_after_disarm: bool,
     /// The EOF was posted after `rearmed_after_fin`.
     ended_after_rearm: bool,
     /// The net posted a chunk of this fd after its EOF (`net-data-after-eof`).
@@ -224,6 +227,9 @@ pub struct CellNet {
     /// ([`CellNet::deliver_after_disarm`]), and those it delivered so far.
     late_buffers: u32,
     late_delivered: u64,
+    /// A closed client's end follows its late buffers to a disarmed receive
+    /// ([`CellNet::set_end_after_disarm`]).
+    end_after_disarm: bool,
     /// `Send`s answered `ECONNRESET` because their client was reset.
     reset_send_errors: u64,
     /// The net's own invariants that a reap broke, each with its check and
@@ -283,6 +289,7 @@ impl CellNet {
             eof_with_data: false,
             late_buffers: 0,
             late_delivered: 0,
+            end_after_disarm: false,
             reset_send_errors: 0,
             violations: Violations::new(),
         }))
@@ -304,6 +311,19 @@ impl CellNet {
     /// cancel landed. A re-arm takes the rest of the count away.
     pub fn deliver_after_disarm(&mut self, buffers: u32) {
         self.late_buffers = buffers;
+    }
+
+    /// From now on a closed client's end, its EOF or its reset's error,
+    /// follows its last late buffer: what a kernel completed before the
+    /// cancel landed holds the end too.
+    pub fn set_end_after_disarm(&mut self, on: bool) {
+        self.end_after_disarm = on;
+    }
+
+    /// Ends posted to a disarmed receive, over every fd.
+    #[must_use]
+    pub fn ends_after_disarm(&self) -> u64 {
+        self.conns.values().filter(|c| c.ended_after_disarm).count() as u64
     }
 
     /// Buffers delivered to a disarmed receive so far.
@@ -1081,6 +1101,13 @@ fn take_send(
     CompletionResult::Sent { buf }
 }
 
+/// The end of a stream ends its receive, armed or disarmed.
+fn end_receive(conn: &mut SimConn) {
+    conn.ended_after_disarm = !conn.recv_armed;
+    conn.recv_armed = false;
+    conn.late = 0;
+}
+
 /// Posts a closed client's end once the server has taken its bytes: the
 /// receive error of a reset, or the EOF, a zero-length receive with a leased
 /// buffer (the contract), which a dry pool leaves for a later reap.
@@ -1091,13 +1118,13 @@ fn post_end(
     out: &mut Vec<Completion>,
 ) {
     if conn.client_reset {
-        conn.recv_armed = false;
+        end_receive(conn);
         let result = CompletionResult::Error { errno: libc::ECONNRESET, buf: None };
         out.push(Completion { token, result });
         return;
     }
     let Some(buf) = pool.try_lease(LeaseKind::Recv) else { return };
-    conn.recv_armed = false;
+    end_receive(conn);
     conn.eof_posted = true;
     conn.ended_after_rearm = conn.rearmed_after_fin;
     out.push(Completion { token, result: CompletionResult::Recv { buf, len: 0 } });
@@ -1504,18 +1531,19 @@ impl BackendDriver for SimDriver {
                 delivery,
                 eof_with_data,
                 late_delivered,
+                end_after_disarm,
                 ..
             } = &mut *net;
             let Some(conn) = conns.get_mut(&fd) else { continue };
             // A disarm lands as a cancel: the buffers completed before it
-            // still arrive, and no end of stream does.
+            // still arrive, and an end of stream among them if the leg asks.
             let late = !conn.recv_armed && conn.late > 0;
             if !(conn.recv_armed || late) || conn.server_closed || conn.suppressed {
                 continue;
             }
             let token = conn.recv_token.expect("an armed receive has a token");
             if conn.to_server.is_empty() {
-                if conn.client_closed && !late {
+                if conn.client_closed && (!late || *end_after_disarm) {
                     post_end(conn, token, pool, out);
                 }
                 continue;

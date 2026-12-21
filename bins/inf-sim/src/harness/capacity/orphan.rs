@@ -16,7 +16,7 @@
 use crate::driver::Clause;
 use inf_store::NsSpec;
 
-use super::{CELLS, Rig, X, Y, Z, encode};
+use super::{CELLS, Rig, Shape, X, Y, Z, encode};
 use crate::harness::{FROZEN_MESH, namespace_specs};
 
 /// What a peer answers an op for a namespace it does not hold, which a `KEYS` passes through
@@ -35,7 +35,7 @@ fn orphan_with(seed: u64, held: Option<usize>) -> Rig {
     let mut each: [&[NsSpec]; CELLS as usize] = [&[]; CELLS as usize];
     each[X] = &namespace;
     each[Z] = &namespace;
-    let mut rig = Rig::with_setup(seed, 0, 15_000, each, FROZEN_MESH, None);
+    let mut rig = Rig::with_setup(seed, 0, 15_000, each, FROZEN_MESH, None, Shape::SMALL);
     let client = rig.admitted(X);
     if !preconditions(&mut rig, client, &name) {
         rig.settle();

@@ -1729,6 +1729,9 @@ ordered_rows=(
   # at its thaw, the tasks-lowered leg at its admitted clients' ends.
   "inf_canary_draining_count_kept crate-test inf-server lib a_draining_slot_counts_against_the_boot_share_alone draining-count-drift"
   "inf_canary_draining_count_kept m0-capacity draining-count-drift --close-leg tasks-lowered"
+  # ADR-0123 A2 rule 3: nothing behind a `QUIT` runs. Planted, a draining slot's `QUIT` keeps the
+  # reader, and the next pass runs what it kept.
+  "inf_canary_draining_reader_kept_at_quit m0-capacity post-quit-ran --close-leg queued-quit-stopped"
   # A Peer parser ends at the run-out once a take of the inbox completed since its stamp
   # (ADR-0196 D2). Planted, the run-out's test reads false, and the FIN-only client's slot never
   # closes.
@@ -2729,6 +2732,9 @@ ordered_rows=(
   "inf_canary_read_reaps_uncapped crate-test inf-query test:leg an_index_read_reaps_at_most_its_cap_of_expired_records the list's reaps"
   # ADR-0229 D7: the reader's admit test runs before each frame. Planted, it runs once a buffer.
   "inf_canary_reader_admits_per_buffer m45-request-bytes queue.bound"
+  # ADR-0123 A2 rule 2: a closed slot's reader keeps the bytes read before its end. Planted,
+  # `Closed` drops them.
+  "inf_canary_reader_dropped_at_closed m0-capacity pre-eof-unrun --close-leg half-close-stopped"
   # ADR-0229 D7: a pop at both low waters resumes a stopped reader. Planted, its client waits.
   "inf_canary_reader_never_resumes m45-request-bytes quiescence.mark"
   # ADR-0229 D7: a reader resumes at both low waters. Planted, at the count's alone.
@@ -3062,6 +3068,8 @@ ordered_rows=(
   "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
   # ADR-0229 D7: a reader that resumes owes the cell a pass. Planted, none runs.
   "inf_canary_resume_pass_unowed m45-request-bytes quiescence.mark"
+  # ADR-0196 A1.3: a reader whose stream ended arms no receive. Planted, its run-out does.
+  "inf_canary_resume_rearms_after_eof m0-capacity recv-armed-after-eof --close-leg half-close-stopped"
   # ADR-0156 D3: the worker's wake holds no message's slot or turn. Planted,
   # the bell rings into the control channel, and each ring takes the turn
   # of a message queued behind it.

@@ -887,7 +887,7 @@ impl Conn {
                 Some(link.fd)
             }
             // Canary: a half-closed slot's reader that ran out arms its receive.
-            #[cfg(inf_canary_rearm_after_eof)]
+            #[cfg(inf_canary_resume_rearms_after_eof)]
             SlotMut::Ended { link, by: ClosedBy::Peer { reader, .. } } => {
                 reader.ran_out();
                 Some(link.fd)
