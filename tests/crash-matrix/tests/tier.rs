@@ -1,16 +1,16 @@
-//! M4-S11 tier-file crash rows (`m4.toml`, ADR-0056 D6): each named
-//! tier fault point injects its documented failure, the process "dies"
-//! (the writer/pipeline drops), and recovery re-proves the D5 contract —
-//! the file is valid exactly to the **manifested** watermark: retained
-//! frames CRC-verify, everything beyond (torn or clean alike) is
-//! dead-life garbage and is gone, and the file reseals `Recovered`.
+//! M4-S11 tier-file crash rows (`m4.toml`, ADR-0056 D6; ADR-0247 D4, D7):
+//! each named tier fault point injects its documented failure, the
+//! process "dies" (the writer/pipeline drops), and the open re-proves the
+//! contract: a file with no valid footer is no object. No unit names it,
+//! the open removes it and writes no tier byte, and what it held replays
+//! from the tail.
 //!
 //! The claim rule makes the torn-tail argument structural: `flushed`
 //! (hence the manifested watermark) only ever covers full, final frames
 //! while a file is unsealed, and the partial tail frame — the only frame
 //! ever rewritten — is claimable strictly at seal. A torn write can
-//! therefore never land under the watermark; these tests assert the
-//! recovery half of that pair.
+//! therefore never land under the watermark, and a unit names a file only
+//! once its footer is durable (ADR-0247 D3).
 
 #[path = "../receipt.rs"]
 mod receipt;
@@ -24,18 +24,14 @@ use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::manifest::{TierFileRange, TierNsManifest};
 use inf_log::{
     NsId, SealReason, TIER_FOOTER_BYTES, TIER_FRAME_BYTES, TIER_FRAME_DATA, TierDecodeError,
-    TierDrive, TierFlush, TierFlushConfig, TierIdentity, TierIoMode, TierWriter,
-    inspect_tier_bytes, probe_tier_file,
+    TierDrive, TierFlush, TierFlushConfig, TierIoMode, TierWriter, inspect_tier_bytes,
+    probe_tier_file,
 };
 use inf_store::KeyHasher;
 use inf_store::{AddressSpaceConfig, DemotionConfig, Keyspace, LogicalAddr, StoreConfig};
 
 const NS: NsId = NsId(21);
 const PAGE: u64 = 4 << 10;
-
-fn identity() -> TierIdentity {
-    TierIdentity { cell: 0, ns: NS, base: LogicalAddr::ZERO }
-}
 
 fn writer(fs: &MemFs, id: u32) -> TierWriter<MemFs> {
     TierWriter::create(fs, Path::new("shard-0"), id, 0, NS, LogicalAddr::ZERO, TierIoMode::Buffered)
@@ -118,11 +114,11 @@ fn tier_short_write_append_fails_typed() {
 }
 
 /// `tier_torn_frame` — a prefix lands and the call SUCCEEDS (lying-disk
-/// physics); after the crash, recovery truncates to the manifested
-/// watermark, every retained frame verifies, and the file seals
-/// `Recovered` (`reseal-at-watermark`). Seeds vary which append tears.
+/// physics); the file was never sealed, so no unit names it: after the
+/// crash the open removes it and names nothing (`unsealed-removed`).
+/// Seeds vary which append tears.
 #[test]
-fn tier_torn_frame_reseal_at_watermark() {
+fn tier_torn_frame_unsealed_removed() {
     for seed in 0..crash_matrix::seed_count(3) {
         let fs = MemFs::new();
         let mut w = writer(&fs, 0);
@@ -159,29 +155,18 @@ fn tier_torn_frame_reseal_at_watermark() {
             summary.first_bad_frame.is_some_and(|f| f >= 3),
             "the torn frame is beyond the manifested prefix (claim rule) and CRC-detected"
         );
-        // Recovery: valid exactly to the manifested watermark.
-        let path = TierWriter::<MemFs>::recover_seal_existing(
-            &fs,
+        // The open: no unit names an unsealed file, and it is removed.
+        let opened = crash_matrix::open_naming_no_tier_file(
+            fs.clone(),
             Path::new("shard-0"),
-            0,
-            identity(),
-            manifested,
+            NS,
             TierIoMode::Buffered,
-        )
-        .expect("recover");
-        let image = fs.contents(&path).expect("file exists");
-        let summary = inspect_tier_bytes(&image).expect("sealed image parses");
-        let footer = summary.sealed.expect("resealed");
-        assert_eq!(footer.data_len, manifested);
-        assert_eq!(footer.reason, SealReason::Recovered);
-        assert_eq!(summary.first_bad_frame, None, "every retained frame verifies");
-        assert_eq!(
-            image.len(),
-            4096 + 3 * TIER_FRAME_BYTES + TIER_FOOTER_BYTES,
-            "torn/un-manifested frames are gone"
         );
+        assert!(fs.contents(&path).is_none(), "a file with no valid footer is no object");
+        assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+        assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "nothing is named");
     }
-    receipt::verified("tier_torn_frame", "reseal-at-watermark");
+    receipt::verified("tier_torn_frame", "unsealed-removed");
 }
 
 /// `tier_fsync_err` — the barrier fails: the fatal typed class surfaces,
@@ -211,11 +196,10 @@ fn tier_fsync_err_fail_stop() {
 }
 
 /// `tier_footer_torn` — crash between data durability and footer
-/// durability: the file recovers as unsealed, then reseals at the
-/// manifested watermark (`reseal-at-watermark`); the torn footer block
-/// is dropped by the truncation.
+/// durability: the file reads as unsealed, no unit names it, and the open
+/// removes it, torn footer block and all (`unsealed-removed`).
 #[test]
-fn tier_footer_torn_reseal_at_watermark() {
+fn tier_footer_torn_unsealed_removed() {
     let fs = MemFs::new();
     let mut w = writer(&fs, 0);
     let manifested = 2 * TIER_FRAME_DATA as u64;
@@ -237,23 +221,17 @@ fn tier_footer_torn_reseal_at_watermark() {
     assert_eq!(inspect_tier_bytes(&image), Err(TierDecodeError::BadCrc));
     let (_, footer) = probe_tier_file(&fs, &path).expect("header intact");
     assert!(footer.is_none(), "a torn footer never reads as sealed");
-    // Recovery reseals at the manifested watermark; the seal is redone.
-    let path = TierWriter::<MemFs>::recover_seal_existing(
-        &fs,
+    // The open: a torn footer is no footer, and the file is removed.
+    let opened = crash_matrix::open_naming_no_tier_file(
+        fs.clone(),
         Path::new("shard-0"),
-        0,
-        identity(),
-        manifested,
+        NS,
         TierIoMode::Buffered,
-    )
-    .expect("recover");
-    let image = fs.contents(&path).expect("file exists");
-    let summary = inspect_tier_bytes(&image).expect("sealed image parses");
-    let footer = summary.sealed.expect("resealed");
-    assert_eq!(footer.data_len, manifested);
-    assert_eq!(footer.reason, SealReason::Recovered);
-    assert_eq!(summary.first_bad_frame, None);
-    receipt::verified("tier_footer_torn", "reseal-at-watermark");
+    );
+    assert!(fs.contents(&path).is_none(), "a file with no valid footer is no object");
+    assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+    assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "nothing is named");
+    receipt::verified("tier_footer_torn", "unsealed-removed");
 }
 
 /// `tier_write_nospace` — the M4-S21 ENOSPC row
@@ -305,12 +283,11 @@ fn tier_write_nospace_diskfull_typed_then_automatic_recovery() {
 }
 
 /// `tier_write_nospace` — the kill-mid-exhaustion row
-/// (`reseal-at-watermark`): ENOSPC adds no new crash shape, because
-/// nothing a refused write touched was ever claimable — after the kill,
-/// the file recovers valid exactly to the manifested watermark, the
-/// standing D5 contract.
+/// (`unsealed-removed`): ENOSPC adds no new crash shape, because nothing
+/// a refused write touched was ever claimable, and the file it was
+/// refused in was never sealed — after the kill the open removes it.
 #[test]
-fn tier_write_nospace_kill_recovers_at_watermark() {
+fn tier_write_nospace_kill_unsealed_removed() {
     for seed in 0..crash_matrix::seed_count(3) {
         let fs = MemFs::new();
         let mut w = writer(&fs, 0);
@@ -335,24 +312,19 @@ fn tier_write_nospace_kill_recovers_at_watermark() {
         }
         assert!(fault::fired("tier_write_nospace") >= 1, "the row is not vacuous");
         fault::disarm_all();
+        let path = w.path().to_path_buf();
         drop(w); // crash with the device still full
-        let path = TierWriter::<MemFs>::recover_seal_existing(
-            &fs,
+        let opened = crash_matrix::open_naming_no_tier_file(
+            fs.clone(),
             Path::new("shard-0"),
-            0,
-            identity(),
-            manifested,
+            NS,
             TierIoMode::Buffered,
-        )
-        .expect("recover");
-        let image = fs.contents(&path).expect("file exists");
-        let summary = inspect_tier_bytes(&image).expect("sealed image parses");
-        let footer = summary.sealed.expect("resealed");
-        assert_eq!(footer.data_len, manifested, "valid exactly to the manifested watermark");
-        assert_eq!(footer.reason, SealReason::Recovered);
-        assert_eq!(summary.first_bad_frame, None, "every retained frame verifies");
+        );
+        assert!(fs.contents(&path).is_none(), "a file with no valid footer is no object");
+        assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+        assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "nothing is named");
     }
-    receipt::verified("tier_write_nospace", "reseal-at-watermark");
+    receipt::verified("tier_write_nospace", "unsealed-removed");
 }
 
 // ---- M4.5-S31 reactor-drive cut windows (ADR-0084 D4) ----
@@ -440,24 +412,23 @@ fn sim_image(disk: &SimDisk, path: &Path) -> Vec<u8> {
 }
 
 /// Window 1: the seal's footer **write** completed but its fdatasync
-/// never did — the cut lands between wave 1 and wave 2 of a sealing
-/// round. On disk a plausible (never-synced) footer may survive the
-/// cut; the catalog never committed, so recovery's authority is the
-/// manifested watermark: the file reseals `Recovered` exactly there,
-/// dropping the unsynced footer and tail (ADR-0056 D5 at the reactor
-/// tier — the same window the seam drive had between `write_at(footer)`
-/// and `sync_data()`).
+/// never did — the cut lands between a sealing round's writes and its
+/// barriers. On disk a plausible (never-synced) footer may survive the
+/// cut; the catalog never committed and no unit names the file, so the
+/// open removes it, footer or none (ADR-0247 D4.2, D4.3): what it held
+/// replays from the tail.
 #[test]
-fn reactor_seal_barrier_lost_reseals_at_the_manifested_watermark() {
+fn reactor_seal_barrier_lost_leaves_a_file_the_open_removes() {
     for seed in 0..crash_matrix::seed_count(3) {
         let disk = SimDisk::new();
         let mut flush = reactor_pipeline(&disk);
         // Round 1 completes whole: two full frames + a partial tail are
-        // durable; the manifested watermark is the full-frame floor.
+        // durable; the claimable end is the full-frame floor.
         let round1 = vec![0x11u8; 2 * TIER_FRAME_DATA + 500];
         stage_span(&mut flush, LogicalAddr::ZERO, &round1, None).expect("stage");
         run_reactor_round(&disk, &mut flush, true);
         apply_effects(&mut flush);
+        let path = flush.active().expect("the file is active").4.to_path_buf();
         let manifested = flush.confirmable_end().expect("round 1 confirmed");
         assert_eq!(manifested, (2 * TIER_FRAME_DATA) as u64, "full-frame claim floor");
         // Round 2 stages more bytes and a gap seal — footer included —
@@ -468,26 +439,16 @@ fn reactor_seal_barrier_lost_reseals_at_the_manifested_watermark() {
         run_reactor_round(&disk, &mut flush, false);
         disk.power_cut(0x51EA_1000 ^ seed);
 
-        let path = TierWriter::<SimDisk>::recover_seal_existing(
-            &disk,
+        assert!(disk.contents(&path).is_some(), "engagement: the file stood at the cut");
+        let opened = crash_matrix::open_naming_no_tier_file(
+            disk.clone(),
             Path::new("shard-0"),
-            0,
-            identity(),
-            manifested,
+            NS,
             TierIoMode::Buffered,
-        )
-        .expect("recovery reseals at the manifested watermark");
-        let image = sim_image(&disk, &path);
-        let summary = inspect_tier_bytes(&image).expect("valid sealed image");
-        let footer = summary.sealed.expect("resealed");
-        assert_eq!(footer.data_len, manifested, "sealed exactly at the watermark");
-        assert_eq!(footer.reason, SealReason::Recovered);
-        assert_eq!(summary.first_bad_frame, None, "every retained frame verifies");
-        assert_eq!(
-            image.len(),
-            inf_log::TIER_HEADER_BYTES + 2 * TIER_FRAME_BYTES + TIER_FOOTER_BYTES,
-            "the unsynced footer and tail are gone (seed {seed})"
         );
+        assert!(disk.contents(&path).is_none(), "no unit names it: removed (seed {seed})");
+        assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+        assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "nothing is named");
     }
 }
 
@@ -554,7 +515,7 @@ fn tier_dir_open_fail_stages_nothing_and_the_sealed_file_recovers() {
 /// rotation stages nothing and spends no file id, its name is owned by the
 /// pipeline's residue slot (held, due at once), so the next create is
 /// deferred until its unlink answers, and nothing of it is on the disk, then
-/// or after a cut, while the manifested file recovers.
+/// or after a cut.
 #[test]
 fn tier_create_fail_stages_nothing_and_leaves_no_file() {
     let full = 2 * TIER_FRAME_DATA + 400;
@@ -603,7 +564,8 @@ fn tier_create_fail_stages_nothing_and_leaves_no_file() {
 /// left is named by no MANIFEST. Once a later dirent barrier in the same
 /// directory (a blob extent's create syncs it) makes its name durable, a
 /// cut keeps it on the device, and the boot's sweep of unnamed tier files
-/// removes it before the namespace serves; the manifested file recovers.
+/// removes it before the namespace serves, with the active file no unit
+/// names (ADR-0247 D4.2).
 #[test]
 fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
     let full = 2 * TIER_FRAME_DATA + 400;
@@ -626,12 +588,9 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
         stage_span(&mut flush, LogicalAddr::ZERO, &vec![0xC0; full], None).expect("stage A");
         run_reactor_round(&disk, &mut flush, true);
         apply_effects(&mut flush);
-        let manifested = flush.confirmable_end().expect("A's full frames are confirmed");
-        let manifest = TierNsManifest {
-            ns: NS.0,
-            flushed: manifested,
-            files: vec![TierFileRange { id: 0, base: 0, durable_len: manifested }],
-        };
+        // A is active, so no unit names it (ADR-0247 D3): the unit the
+        // open reads names no file of the namespace.
+        let manifest = TierNsManifest { ns: NS.0, flushed: 0, files: Vec::new() };
         // The rotation's create of B fails after B exists.
         fault::arm("tier_create_post_fail", FaultSpec::Nth(1));
         let at = LogicalAddr::from_raw(full as u64).expect("fits");
@@ -657,7 +616,7 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
                     .ring_reserve_bytes()
                     .expect("valid budget"),
                 page_bytes: PAGE as usize,
-                life_origin: LogicalAddr::from_raw(manifested).expect("fits"),
+                life_origin: LogicalAddr::ZERO,
             },
             DemotionConfig::for_budget(4 << 20, PAGE),
             128,
@@ -666,10 +625,9 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
             &mut inf_store::InstanceIssuer::new(),
         )
         .expect("recovery");
-        assert_eq!(recovered.stats.files_removed, 1, "seed {seed}: the sweep removed the file");
+        assert_eq!(recovered.stats.files_removed, 2, "seed {seed}: the file, and A unsealed");
         assert!(disk.open_read(&residue).is_err(), "seed {seed}: no file of the failed create");
-        assert_eq!(recovered.stats.files_sealed, 1, "A recovers at its manifested length");
-        assert_eq!(recovered.replay.sealed()[0].data_len, manifested);
+        assert_eq!(recovered.stats.files_sealed, 0, "A was never sealed: no unit names it");
         fault::disarm_all();
     }
     receipt::verified("tier_create_post_fail", "residue-swept-at-boot");
@@ -680,7 +638,7 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
 /// nothing can close the number again, and the file stays named, as a
 /// retired file is until its unlink. A cut then leaves a file no MANIFEST
 /// names, and the boot's sweep of unnamed tier files removes it before the
-/// namespace serves; the manifested file recovers.
+/// namespace serves, with the active file no unit names (ADR-0247 D4.2).
 #[test]
 fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
     let full = 2 * TIER_FRAME_DATA + 400;
@@ -704,12 +662,9 @@ fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
         stage_span(&mut flush, LogicalAddr::ZERO, &vec![0xC0; full], None).expect("stage A");
         run_reactor_round(&disk, &mut flush, true);
         apply_effects(&mut flush);
-        let manifested = flush.confirmable_end().expect("A's full frames are confirmed");
-        let manifest = TierNsManifest {
-            ns: NS.0,
-            flushed: manifested,
-            files: vec![TierFileRange { id: 0, base: 0, durable_len: manifested }],
-        };
+        // A is active, so no unit names it (ADR-0247 D3): the unit the
+        // open reads names no file of the namespace.
+        let manifest = TierNsManifest { ns: NS.0, flushed: 0, files: Vec::new() };
         // A file no MANIFEST names, its one handle closed as a retired
         // file's is: the close refused, the handle gone either way.
         let handle = disk.create_tier(&retired, TierIoMode::Buffered).expect("the file");
@@ -735,7 +690,7 @@ fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
                     .ring_reserve_bytes()
                     .expect("valid budget"),
                 page_bytes: PAGE as usize,
-                life_origin: LogicalAddr::from_raw(manifested).expect("fits"),
+                life_origin: LogicalAddr::ZERO,
             },
             DemotionConfig::for_budget(4 << 20, PAGE),
             128,
@@ -744,91 +699,57 @@ fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
             &mut inf_store::InstanceIssuer::new(),
         )
         .expect("recovery");
-        assert_eq!(recovered.stats.files_removed, 1, "seed {seed}: the sweep removed the file");
+        assert_eq!(recovered.stats.files_removed, 2, "seed {seed}: the file, and A unsealed");
         assert!(disk.open_read(&retired).is_err(), "seed {seed}: the retired file is gone");
-        assert_eq!(recovered.stats.files_sealed, 1, "A recovers at its manifested length");
+        assert_eq!(recovered.stats.files_sealed, 0, "A was never sealed: no unit names it");
         fault::disarm_all();
     }
     receipt::verified("tier_close_fail", "handle-released-file-swept-at-boot");
 }
 
 /// Window 2: the seal **completed** (footer durable, catalog committed)
-/// but no MANIFEST ever named it — the cut lands between the round's
-/// completion and the next checkpoint. Recovery takes the older
-/// manifest's unsealed range and the sealed fast path keeps the file
-/// **clamped to the manifested prefix** — the physical excess is inert,
-/// never served, never corruption (ADR-0057 D5; the WAL still covers
-/// the excess records, so replay reproduces them in the new life).
+/// but no unit ever named it — the cut lands between the round's
+/// completion and the next commit. The file is sealed and un-named: the
+/// open removes it (ADR-0247 D4.3) and starts the new life at the named
+/// files' greatest end, here 0; the tail still covers its records, so
+/// replay appends them again.
 #[test]
-fn reactor_sealed_file_beyond_the_manifest_is_clamped_inert() {
+fn reactor_sealed_file_no_unit_names_is_removed() {
     let disk = SimDisk::new();
     let mut flush = reactor_pipeline(&disk);
-    // Round 1 completes; a checkpoint at this instant manifests the
-    // full-frame floor of the round's bytes.
+    // Round 1 completes with the file active: a unit at this instant
+    // names no file of the namespace.
     let round1 = vec![0x33u8; 2 * TIER_FRAME_DATA + 400];
     stage_span(&mut flush, LogicalAddr::ZERO, &round1, None).expect("stage");
     run_reactor_round(&disk, &mut flush, true);
     apply_effects(&mut flush);
-    let manifested = flush.confirmable_end().expect("round 1 confirmed");
-    let manifest = TierNsManifest {
-        ns: NS.0,
-        flushed: manifested,
-        files: vec![TierFileRange { id: 0, base: 0, durable_len: manifested }],
-    };
     // Round 2 seals the file whole — durable on disk, committed to the
-    // in-memory catalog — and the cut lands before any covering swap.
+    // in-memory catalog — and the cut lands before any commit names it.
     let at = LogicalAddr::from_raw(round1.len() as u64).expect("fits");
     stage_span(&mut flush, at, &[0x44u8; 600], Some(90_000)).expect("stage");
     run_reactor_round(&disk, &mut flush, true);
     apply_effects(&mut flush);
-    let sealed_len = flush.sealed()[0].data_len;
-    assert!(sealed_len > manifested, "the window is real: sealed past the manifest");
+    let sealed = flush.sealed()[0].path.clone();
     disk.power_cut(0x51EA_2000);
+    let (_, footer) = probe_tier_file(&disk, &sealed).expect("engagement: the file stands");
+    assert!(footer.is_some(), "engagement: the cut kept a sealed file");
 
-    let recovered = inf_store::recover_tiered_ns(
+    let opened = crash_matrix::open_naming_no_tier_file(
         disk.clone(),
-        &manifest,
-        1,
-        TierFlushConfig {
-            shard_dir: Path::new("shard-0").to_path_buf(),
-            cell: 0,
-            ns: NS,
-            mode: TierIoMode::Buffered,
-            file_capacity: 1 << 20,
-            slice_bytes: PAGE,
-            record_len_max: 16 << 20,
-        },
-        AddressSpaceConfig {
-            reserve_bytes: DemotionConfig::for_budget(4 << 20, PAGE)
-                .ring_reserve_bytes()
-                .expect("valid budget"),
-            page_bytes: PAGE as usize,
-            life_origin: LogicalAddr::from_raw(manifested).expect("fits"),
-        },
-        DemotionConfig::for_budget(4 << 20, PAGE),
-        128,
-        KeyHasher::default(),
-        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        &mut inf_store::InstanceIssuer::new(),
-    )
-    .expect("recovery keeps the sealed file");
-    let metas = recovered.replay.sealed();
-    assert_eq!(metas.len(), 1, "the sealed file survives");
-    assert_eq!(
-        metas[0].data_len, manifested,
-        "the catalog clamps to the manifested prefix — the excess is inert"
+        Path::new("shard-0"),
+        NS,
+        TierIoMode::Buffered,
     );
-    assert_eq!(
-        recovered.table.space().life_origin().to_raw(),
-        manifested,
-        "the new life starts at the manifested watermark"
-    );
+    assert!(disk.contents(&sealed).is_none(), "sealed and un-named: removed");
+    assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+    assert!(opened.replay.sealed().is_empty(), "the catalog holds what the unit names");
+    assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "the named files' end");
 }
 
 /// ADR-0202 D5: a listing fault point fired at the boot's listing of a
 /// tiered namespace's `cold/` — at its open, or at a batch — refuses the
 /// boot typed, naming the point; the next boot, the fault cleared, recovers
-/// the unit: its manifested file sealed, its unmanifested one removed.
+/// the unit: its named file sealed, its un-named one removed.
 #[test]
 fn a_listing_fault_refuses_the_boot_typed_and_the_next_boot_recovers() {
     let recover = |fs: &MemFs, manifest: &TierNsManifest| {

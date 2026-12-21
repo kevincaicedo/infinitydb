@@ -28,7 +28,7 @@
 //! leaves no entry: it never reached a file.
 //!
 //! Not logged, though each changes the disk: a write to a file outside the
-//! tail and the root, a truncate (a tier file's cut at its reseal), a
+//! tail and the root, a truncate, a
 //! handle's plain drop, a directory's create, and a create under `ROOT`,
 //! `ROOT.new`, `META.new` or a checkpoint's final name. An extent
 //! (`blob-NNNNNN.iblob`) is of no family: its create and its `unlink_tier`

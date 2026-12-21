@@ -431,8 +431,7 @@ impl<F: SegmentFs> TierFlush<F> {
     }
 
     /// A recovered pipeline (M4-S12, ADR-0057 D6): `sealed` seeds the
-    /// catalog with the previous lives' manifested files (the recovered
-    /// unsealed file re-sealed `Recovered` included), so the next
+    /// catalog with the previous lives' named files, each sealed, so the next
     /// checkpoint's manifest names old and new files uniformly and cold
     /// reads resolve through one catalog. Entries carry **manifested**
     /// lengths — a sealed file's inert physical excess is not readable

@@ -13,9 +13,9 @@
 //!   every manifested tier byte reads back exactly, un-manifested tier
 //!   state (bytes *and* whole files) is dead-life garbage and is gone
 //!   after recovery.
-//! - `reseal-at-watermark` — as S11's rows, but the manifested length
-//!   now comes from a real epoch-2 MANIFEST read back from disk (the
-//!   S11 harness-supplied-length deviation retired).
+//! - `unsealed-removed` — as S11's rows, over a real epoch-2 MANIFEST
+//!   read back from disk: the file with no valid footer is named by no
+//!   unit and the open removes it (ADR-0247 D4.2).
 //!
 //! The sixth ADR-0057 D8 window — copy-forward emptying a file vs the
 //! checkpoint that unpins it — lands here with M4-S15 (ADR-0059):
@@ -183,6 +183,7 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
     // swap dies at the rename (the commit point).
     fill_and_flush(&mut table, &mut flush, 1, 400);
     assert!(table.space().flushed().to_raw() > old_tier.flushed, "the window is real");
+    commit_seal(&mut table, &mut flush, 2);
     fault::arm("manifest_rename_fail", FaultSpec::Nth(1));
     let tiers = vec![table.tier_manifest(NS.0, &flush)];
     let err = write_manifest(
@@ -267,6 +268,7 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
     fill_and_flush(&mut table, &mut flush, 0, 400);
     publish(&fs, &mut table, &mut flush, 1);
     fill_and_flush(&mut table, &mut flush, 1, 400);
+    commit_seal(&mut table, &mut flush, 2);
     fault::arm("dir_fsync_fail", FaultSpec::Nth(1));
     let tiers = vec![table.tier_manifest(NS.0, &flush)];
     let new_flushed = tiers[0].flushed;
@@ -316,14 +318,12 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
     receipt::verified("dir_fsync_fail", "unit-resolves");
 }
 
-/// `tier_torn_frame` driven end-to-end through MANIFEST v2 — the
-/// mid-tier-file window with the manifested length read from disk, not
-/// supplied by the harness (the S11 deviation retired): recovery
-/// truncates the torn tail to the manifested watermark, reseals
-/// `Recovered`, and the manifested prefix reads back clean
-/// (`reseal-at-watermark`).
+/// `tier_torn_frame` driven end-to-end through MANIFEST v2: the unit
+/// names the files its commit sealed, and the appends after it tear in a
+/// file no unit names. The open removes that file and writes no tier
+/// byte; every named range reads back clean (`unsealed-removed`).
 #[test]
-fn tier_torn_frame_reseal_from_manifest_v2() {
+fn tier_torn_frame_unsealed_removed_under_manifest_v2() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
@@ -351,59 +351,49 @@ fn tier_torn_frame_reseal_from_manifest_v2() {
     }
     assert!(fault::fired("tier_torn_frame") >= 1, "the row is not vacuous");
     fault::disarm_all();
+    let is_named = |id: u32| tier.files.binary_search_by_key(&id, |file| file.id).is_ok();
+    let (_, _, _, _, torn) = flush.active().expect("engagement: the torn file is active");
+    let torn = torn.to_path_buf();
+    let named: Vec<_> = flush.sealed().iter().filter(|m| is_named(m.id)).cloned().collect();
+    assert_eq!(named.len(), tier.files.len(), "engagement: every named file is sealed");
+    let named_bytes: Vec<_> = named.iter().map(|m| fs.contents(&m.path)).collect();
     drop((table, flush)); // crash
 
-    // Recovery from the durable manifest alone.
-    let recovered = recover_tiered_ns(
-        fs.clone(),
-        &tier,
-        manifest.ckpt_id,
-        flush_config(),
-        space_config(0),
-        demote(),
-        256,
-        KeyHasher::default(),
-        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        &mut InstanceIssuer::new(),
-    )
-    .expect("recovery");
-    assert!(
-        recovered.stats.files_sealed + recovered.stats.files_removed > 0,
-        "the torn window left un-manifested state to clean"
-    );
-    // The manifested catalog carries exactly the manifested ranges, and
-    // every one reads back CRC-clean; the resealed file's footer sits at
-    // its manifested length.
+    // The open, from the durable unit alone.
+    let open = || {
+        recover_tiered_ns(
+            fs.clone(),
+            &tier,
+            manifest.ckpt_id,
+            flush_config(),
+            space_config(0),
+            demote(),
+            256,
+            KeyHasher::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            &mut InstanceIssuer::new(),
+        )
+        .expect("recovery")
+    };
+    let recovered = open();
+    assert!(fs.contents(&torn).is_none(), "the file with no footer is no object: removed");
+    assert!(recovered.stats.files_removed >= 1, "its removal is counted");
+    assert_eq!(recovered.stats.files_sealed as usize, tier.files.len());
+    // The catalog carries exactly the named files, each at its own
+    // length, and every one reads back CRC-clean.
+    assert_eq!(recovered.replay.sealed().len(), tier.files.len());
     for (range, meta) in tier.files.iter().zip(recovered.replay.sealed()) {
-        assert_eq!(meta.id, range.id);
-        assert_eq!(meta.data_len, range.durable_len, "catalog carries manifested lengths");
-        if meta.reason == SealReason::Recovered {
-            let image = fs.contents(&meta.path).expect("file exists");
-            let summary = inf_log::inspect_tier_bytes(&image).expect("sealed image parses");
-            assert_eq!(summary.sealed.expect("sealed").data_len, range.durable_len);
-            assert_eq!(summary.first_bad_frame, None, "every retained frame verifies");
-        }
+        assert_eq!((meta.id, meta.data_len), (range.id, range.durable_len));
+        assert_ne!(meta.reason, SealReason::Recovered, "no file is recovered unsealed");
         let len = usize::try_from(range.durable_len.min(2048)).expect("fits");
         assert!(read_manifested(&fs, recovered.replay.sealed(), range.base, len).is_some());
     }
-    // Recovery of recovery: running it again from the same durable state
-    // is a no-op fast path (the reseal is terminal and idempotent).
-    let again = recover_tiered_ns(
-        fs.clone(),
-        &tier,
-        manifest.ckpt_id,
-        flush_config(),
-        space_config(0),
-        demote(),
-        256,
-        KeyHasher::default(),
-        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        &mut InstanceIssuer::new(),
-    )
-    .expect("recovery is idempotent");
-    assert_eq!(again.stats.files_removed, 0, "second boot takes the sealed fast path");
-    assert_eq!(again.stats.files_removed, 0);
-    receipt::verified("tier_torn_frame", "reseal-at-watermark");
+    let after: Vec<_> = named.iter().map(|m| fs.contents(&m.path)).collect();
+    assert_eq!(after, named_bytes, "the open wrote no tier byte");
+    // The open again, over the same durable state, finds nothing to remove.
+    drop(recovered);
+    assert_eq!(open().stats.files_removed, 0, "the second open removes nothing");
+    receipt::verified("tier_torn_frame", "unsealed-removed");
 }
 
 /// `tier_fsync_err` with a published unit — the fatal class freezes the
@@ -414,6 +404,7 @@ fn tier_fsync_frozen_watermark_bounds_manifest() {
     let fs = MemFs::new();
     let (mut table, mut flush) = rig(&fs);
     fill_and_flush(&mut table, &mut flush, 0, 400);
+    commit_seal(&mut table, &mut flush, 1);
     let frozen = table.space().flushed().to_raw();
     for i in 0..32u32 {
         let key = format!("f:{i:04}");
@@ -429,6 +420,7 @@ fn tier_fsync_frozen_watermark_bounds_manifest() {
     assert_eq!(table.space().flushed().to_raw(), frozen, "watermark frozen");
     let section = table.tier_manifest(NS.0, &flush);
     assert_eq!(section.flushed, frozen);
+    assert!(!section.files.is_empty(), "the commit before the failure named its files");
     assert!(
         section.files.iter().all(|f| f.end() <= frozen),
         "no manifested range outruns the frozen watermark"
@@ -520,8 +512,7 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
 
     // The covering checkpoint begins after the last removal, marks the
     // file retiring — and its swap dies at the commit point.
-    table.begin_ckpt_walk(2);
-    table.end_ckpt_walk();
+    commit_seal(&mut table, &mut flush, 2);
     assert_eq!(table.retire_scan(2, &flush), 1);
     fault::arm("manifest_rename_fail", FaultSpec::Nth(1));
     let err = write_manifest(
@@ -590,8 +581,7 @@ fn s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims() {
     let first_path = flush.sealed()[0].path.clone();
     assert!(first.is_dead());
 
-    table.begin_ckpt_walk(2);
-    table.end_ckpt_walk();
+    commit_seal(&mut table, &mut flush, 2);
     assert_eq!(table.retire_scan(2, &flush), 1);
     fault::arm("dir_fsync_fail", FaultSpec::Nth(1));
     let _err = write_manifest(
@@ -654,8 +644,7 @@ fn s15_unlink_failure_is_nonfatal_and_redriven() {
     kill_cold_prefix(&fs, &mut table, &flush, 400, 100);
     let first = table.live_set().files()[0].clone();
     assert!(first.is_dead());
-    table.begin_ckpt_walk(2);
-    table.end_ckpt_walk();
+    commit_seal(&mut table, &mut flush, 2);
     assert_eq!(table.retire_scan(2, &flush), 1);
     publish(&fs, &mut table, &mut flush, 2); // the covering swap lands
     let ids = table.commit_retirement();

@@ -24,25 +24,20 @@ use inf_log::fs::sim::SimDisk;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
     ExtentId, ExtentWriter, NsId, SealReason, TIER_FOOTER_BYTES, TIER_FRAME_BYTES, TIER_FRAME_DATA,
-    TierDecodeError, TierIdentity, TierIoMode, TierWriter, inspect_extent_bytes,
-    inspect_tier_bytes, probe_tier_file,
+    TierDecodeError, TierIoMode, TierWriter, inspect_extent_bytes, inspect_tier_bytes,
+    probe_tier_file,
 };
 use inf_store::LogicalAddr;
 
 const NS: NsId = NsId(21);
 const SHARD: &str = "shard-0";
 
-fn identity() -> TierIdentity {
-    TierIdentity { cell: 0, ns: NS, base: LogicalAddr::ZERO }
-}
-
 fn direct_writer(disk: &SimDisk) -> TierWriter<SimDisk> {
     TierWriter::create(disk, Path::new(SHARD), 0, 0, NS, LogicalAddr::ZERO, TierIoMode::Direct)
         .expect("create Direct tier file")
 }
 
-/// Three full frames, synced — the manifested prefix the claim rule
-/// covers.
+/// Three full frames, synced — the prefix the claim rule covers.
 fn manifested_prefix(w: &mut TierWriter<SimDisk>) -> u64 {
     let manifested = 3 * TIER_FRAME_DATA as u64;
     w.append(LogicalAddr::ZERO, &vec![0x11; manifested as usize]).expect("append");
@@ -52,8 +47,8 @@ fn manifested_prefix(w: &mut TierWriter<SimDisk>) -> u64 {
 }
 
 /// Goal: `tier_torn_frame` injects on a Direct file — a prefix lands,
-/// the call succeeds, and recovery reseals at the manifested watermark
-/// (`reseal-at-watermark`). Method: the sim asserts the O_DIRECT
+/// the call succeeds, and the open removes the file, which no unit names
+/// (`unsealed-removed`). Method: the sim asserts the O_DIRECT
 /// contract on every write of a Direct inode; before the fix the point
 /// wrote `4096 × 2 / 3` bytes and this test died in that assertion.
 #[test]
@@ -82,23 +77,16 @@ fn tier_torn_frame_injects_on_a_direct_tier_file() {
         "the torn frame is the first un-manifested one and CRC-detected"
     );
     assert_eq!(image.len(), 4096 + 5 * TIER_FRAME_BYTES, "the clean frame landed past the tear");
-    let path = TierWriter::<SimDisk>::recover_seal_existing(
-        &disk,
+    let opened = crash_matrix::open_naming_no_tier_file(
+        disk.clone(),
         Path::new(SHARD),
-        0,
-        identity(),
-        manifested,
+        NS,
         TierIoMode::Direct,
-    )
-    .expect("recover");
-    let image = disk.contents(&path).expect("file exists");
-    let summary = inspect_tier_bytes(&image).expect("sealed image parses");
-    let footer = summary.sealed.expect("resealed");
-    assert_eq!(footer.data_len, manifested);
-    assert_eq!(footer.reason, SealReason::Recovered);
-    assert_eq!(summary.first_bad_frame, None, "every retained frame verifies");
-    assert_eq!(image.len(), 4096 + 3 * TIER_FRAME_BYTES + TIER_FOOTER_BYTES);
-    receipt::verified("tier_torn_frame", "reseal-at-watermark");
+    );
+    assert!(disk.contents(&path).is_none(), "a file with no valid footer is no object");
+    assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+    assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "nothing is named");
+    receipt::verified("tier_torn_frame", "unsealed-removed");
 }
 
 /// Goal: the torn prefix is sector-granular and keeps the block's prior
@@ -162,14 +150,14 @@ fn tier_short_write_injects_on_a_direct_tier_file() {
 
 /// Goal: `tier_footer_torn` injects on a Direct file — the footer block
 /// lands with its CRC cover torn, the probe reads it as unsealed (its
-/// CRC-refuse branch), and recovery reseals at the watermark. Method:
+/// CRC-refuse branch), and the open removes it (`unsealed-removed`). Method:
 /// the footer's 12-byte prefix is written as one legal block whose tail
 /// is zero.
 #[test]
 fn tier_footer_torn_injects_on_a_direct_tier_file() {
     let disk = SimDisk::new();
     let mut w = direct_writer(&disk);
-    let manifested = manifested_prefix(&mut w);
+    manifested_prefix(&mut w);
     fault::arm("tier_footer_torn", FaultSpec::Nth(1));
     let path = w.path().to_path_buf();
     let err = w.seal(SealReason::Shutdown).expect_err("the seal dies mid-footer");
@@ -181,20 +169,16 @@ fn tier_footer_torn_injects_on_a_direct_tier_file() {
     assert_eq!(inspect_tier_bytes(&image), Err(TierDecodeError::BadCrc), "refused typed");
     let (_, footer) = probe_tier_file(&disk, &path).expect("header intact");
     assert!(footer.is_none(), "a torn footer never reads as sealed");
-    let path = TierWriter::<SimDisk>::recover_seal_existing(
-        &disk,
+    let opened = crash_matrix::open_naming_no_tier_file(
+        disk.clone(),
         Path::new(SHARD),
-        0,
-        identity(),
-        manifested,
+        NS,
         TierIoMode::Direct,
-    )
-    .expect("recover");
-    let image = disk.contents(&path).expect("file exists");
-    let footer = inspect_tier_bytes(&image).expect("parses").sealed.expect("resealed");
-    assert_eq!(footer.data_len, manifested);
-    assert_eq!(footer.reason, SealReason::Recovered);
-    receipt::verified("tier_footer_torn", "reseal-at-watermark");
+    );
+    assert!(disk.contents(&path).is_none(), "a file with no valid footer is no object");
+    assert_eq!((opened.stats.files_removed, opened.stats.files_sealed), (1, 0));
+    assert_eq!(opened.table.space().life_origin(), LogicalAddr::ZERO, "nothing is named");
+    receipt::verified("tier_footer_torn", "unsealed-removed");
 }
 
 /// Goal: `blob_short_write` injects on a Direct extent for a one-frame

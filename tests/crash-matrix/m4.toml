@@ -13,10 +13,10 @@
 #   append-fails-typed  — a short device write surfaces as a typed I/O
 #                         error; the range is treated as never appended,
 #                         the watermark does not move
-#   reseal-at-watermark — after the crash, recovery truncates to the
-#                         manifested watermark, verifies every retained
-#                         frame, and seals `Recovered`; bytes beyond the
-#                         watermark are gone (torn or clean alike)
+#   unsealed-removed    — a file with no valid footer is no object
+#                         (ADR-0247 D4.2): no unit names it, the open
+#                         removes it and writes no tier byte, and what it
+#                         held replays from the tail
 #   sealed-unnamed-removed — the kill between a commit's last seal and its
 #                         unit (ADR-0247 D7): the unit before is the
 #                         open's, which removes the sealed file no unit
@@ -108,8 +108,8 @@ expect = "append-fails-typed"
 [[row]]
 point = "tier_torn_frame"
 tier = "node"
-test = "crash-matrix::tier::tier_torn_frame_reseal_at_watermark"
-expect = "reseal-at-watermark"
+test = "crash-matrix::tier::tier_torn_frame_unsealed_removed"
+expect = "unsealed-removed"
 
 # The `tier_fsync_err` and `tier_write_nospace` rows whose tests are in
 # `tests/tier.rs` and `tests/recovery_v2.rs` (this row,
@@ -127,8 +127,8 @@ expect = "fail-stop"
 [[row]]
 point = "tier_footer_torn"
 tier = "node"
-test = "crash-matrix::tier::tier_footer_torn_reseal_at_watermark"
-expect = "reseal-at-watermark"
+test = "crash-matrix::tier::tier_footer_torn_unsealed_removed"
+expect = "unsealed-removed"
 
 # ---- F-L04-14 (review 2026-08-30): the same points on a `Direct`-mode
 # file (the namespace default) — carried by `tests/tier_direct.rs` on
@@ -140,7 +140,7 @@ expect = "reseal-at-watermark"
 point = "tier_torn_frame"
 tier = "node"
 test = "crash-matrix::tier_direct::tier_torn_frame_injects_on_a_direct_tier_file"
-expect = "reseal-at-watermark"
+expect = "unsealed-removed"
 
 [[row]]
 point = "tier_short_write"
@@ -152,7 +152,7 @@ expect = "append-fails-typed"
 point = "tier_footer_torn"
 tier = "node"
 test = "crash-matrix::tier_direct::tier_footer_torn_injects_on_a_direct_tier_file"
-expect = "reseal-at-watermark"
+expect = "unsealed-removed"
 
 [[row]]
 point = "blob_short_write"
@@ -183,8 +183,8 @@ expect = "unit-resolves"
 [[row]]
 point = "tier_torn_frame"
 tier = "node"
-test = "crash-matrix::recovery_v2::tier_torn_frame_reseal_from_manifest_v2"
-expect = "reseal-at-watermark"
+test = "crash-matrix::recovery_v2::tier_torn_frame_unsealed_removed_under_manifest_v2"
+expect = "unsealed-removed"
 
 [[row]]
 point = "tier_fsync_err"
@@ -340,14 +340,14 @@ tier = "node"
 test = "crash-matrix::tier::tier_write_nospace_diskfull_typed_then_automatic_recovery"
 expect = "diskfull-typed-then-automatic-recovery"
 
-# Kill mid-exhaustion: the file recovers valid exactly to the
-# manifested watermark — ENOSPC adds no new crash shape (nothing the
-# refusal touched was ever claimable).
+# Kill mid-exhaustion: the file the refusal met was never sealed, so no
+# unit names it and the open removes it — ENOSPC adds no new crash shape
+# (nothing the refusal touched was ever claimable).
 [[row]]
 point = "tier_write_nospace"
 tier = "node"
-test = "crash-matrix::tier::tier_write_nospace_kill_recovers_at_watermark"
-expect = "reseal-at-watermark"
+test = "crash-matrix::tier::tier_write_nospace_kill_unsealed_removed"
+expect = "unsealed-removed"
 
 [[row]]
 point = "blob_write_nospace"
@@ -359,10 +359,10 @@ expect = "blob-write-fails-typed"
 # Cut-timing windows, not fault points, so they carry as named
 # power-cut tests in tier.rs (the documents.rs precedent — the row
 # schema requires a declared point):
-#   reactor_seal_barrier_lost_reseals_at_the_manifested_watermark
-#     (footer write completed, seal fdatasync did not → reseal-at-watermark)
-#   reactor_sealed_file_beyond_the_manifest_is_clamped_inert
-#     (seal completed, MANIFEST never named it → manifested-prefix clamp)
+#   reactor_seal_barrier_lost_leaves_a_file_the_open_removes
+#     (footer write completed, seal fdatasync did not → unsealed-removed)
+#   reactor_sealed_file_no_unit_names_is_removed
+#     (seal completed, no unit named it → removed, ADR-0247 D4.3)
 
 # ---- M4.5-S34 write-through (FUA-class) frames on Direct segments
 # (ADR-0086 D8) — sim-disk physics, carried by tests/fua.rs ----

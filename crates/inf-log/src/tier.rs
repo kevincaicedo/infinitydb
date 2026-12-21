@@ -15,10 +15,9 @@
 //! fdatasync. A record never spans files; sealing cuts only at record
 //! boundaries (the flush pipeline's contract, [`crate::flush`]).
 //!
-//! Recovery reseals an unsealed file through [`TierReseal`] with the
-//! **manifested** durable length as the sole authority (ADR-0056 D5):
-//! bytes beyond it are dead-life garbage, truncated before any new flush —
-//! never trusted, never "recovered". [`inspect_tier_bytes`] is the typed, iterative,
+//! No file is recovered unsealed (ADR-0247 D4.2): a file with no valid
+//! footer at an open is no object, named by no unit and removed, and what
+//! it held replays from the tail. [`inspect_tier_bytes`] is the typed, iterative,
 //! bounded decoder for untrusted disk bytes (`fuzz_tierfile_decode`
 //! drives it — L9). fsync failure anywhere on this path is
 //! fatal-by-default (§8.4; ADR-0056 D4) — surfaced typed via
@@ -155,10 +154,8 @@ pub fn parse_tier_file_name(name: &str) -> Option<u32> {
 /// their frame CRCs **lazily, on read** — an eager pass would read the
 /// whole cold tier at boot, the fat-checkpoint pathology the hybrid
 /// exists to kill. `Some(footer)` = sealed (footer CRC-valid, geometry
-/// agrees with the file length); `None` = unsealed or a torn seal —
-/// recovery reseals at the manifested watermark either way
-/// ([`TierWriter::recover_seal_existing`], safe because the manifested
-/// prefix is the only durable claim).
+/// agrees with the file length); `None` = unsealed or a torn seal: no
+/// object at an open, which removes it (ADR-0247 D4.2).
 ///
 /// # Errors
 /// I/O failures, or a header that does not parse (`InvalidData` — the
@@ -425,151 +422,6 @@ pub struct TierIdentity {
     pub base: LogicalAddr,
 }
 
-/// An unsealed tier file's reseal in progress (ADR-0056 D5), cut into its
-/// three kinds of unit so a recovery step can stop between frames: its open
-/// ([`open`](Self::open): the open, the header read and check, the truncate
-/// to the manifested frames), its frame reads ([`verify`](Self::verify),
-/// each CRC-checked) and its seal ([`VerifiedTier::seal`]: the `Recovered`
-/// footer and one barrier). It holds the one handle recovery writes the file
-/// through from its open to its seal, the next frame to verify and the frame
-/// count; while a cell recovers, recovery is the file's only writer, so a
-/// frame verified before a stop is the same bytes after it. A cut anywhere
-/// before the seal's barrier leaves the file unsealed, and the next boot
-/// reseals it again.
-pub struct TierReseal<F: SegmentFs> {
-    file: F::File,
-    path: PathBuf,
-    durable_len: u64,
-    /// The retained frames, `ceil(durable_len / TIER_FRAME_DATA)`.
-    frames: u64,
-    /// The next frame to verify, `<= frames`.
-    next: u64,
-    /// The end of the retained frames: the truncation's length and the
-    /// footer's offset.
-    cut: u64,
-    staging: FrameStaging,
-}
-
-/// A reseal whose every retained frame verified: made only by the
-/// [`TierReseal::verify`] call that reads the last one, and consumed by its
-/// [`seal`](Self::seal), so a seal before every frame verified does not
-/// compile.
-pub struct VerifiedTier<F: SegmentFs> {
-    file: F::File,
-    path: PathBuf,
-    durable_len: u64,
-    /// The footer's offset: the end of the retained frames.
-    footer_at: u64,
-    staging: FrameStaging,
-}
-
-/// What a [`TierReseal::verify`] call left.
-pub enum Verify<F: SegmentFs> {
-    /// Frames remain to verify: the reseal at its next frame.
-    More(TierReseal<F>),
-    /// Every retained frame verified.
-    Verified(VerifiedTier<F>),
-}
-
-impl<F: SegmentFs> TierReseal<F> {
-    /// The reseal's open unit: opens the manifested file `id` in `mode`,
-    /// verifies its header against `expect` and truncates it to the
-    /// manifested frames.
-    ///
-    /// # Errors
-    /// I/O failures from the fs seam; `InvalidData` when the header does
-    /// not verify or match `expect`.
-    pub fn open(
-        fs: &F,
-        shard_dir: &Path,
-        id: u32,
-        expect: TierIdentity,
-        durable_len: u64,
-        mode: TierIoMode,
-    ) -> io::Result<TierReseal<F>> {
-        let path = shard_dir.join("cold").join(tier_file_name(id));
-        let mut file = fs.open_tier(&path, mode)?;
-        let mut staging = FrameStaging::new(1);
-        read_block(&file, 0, staging.frame_mut())?;
-        let header = parse_tier_header(staging.frame_mut())
-            .map_err(|e| invalid(&path, format!("tier header: {e}")))?;
-        if header.identity != expect {
-            return Err(invalid(
-                &path,
-                format!(
-                    "tier identity mismatch: {:?} on disk, {expect:?} manifested",
-                    header.identity
-                ),
-            ));
-        }
-        let frames = durable_len.div_ceil(TIER_FRAME_DATA as u64);
-        let cut = TIER_HEADER_BYTES as u64 + frames * TIER_FRAME_BYTES as u64;
-        file.truncate(cut)?;
-        Ok(TierReseal { file, path, durable_len, frames, next: 0, cut, staging })
-    }
-
-    /// The retained frames not verified yet.
-    #[must_use]
-    pub fn frames_left(&self) -> u64 {
-        self.frames.saturating_sub(self.next)
-    }
-
-    /// The reseal's frame reads: CRC-checks the next retained frames, at
-    /// most `max` and at least one while any is left, each one block read
-    /// through the held handle, and answers what is left with the frames it
-    /// read. The call that reads the last frame answers `Verified`.
-    ///
-    /// # Errors
-    /// I/O failures; `InvalidData` when a frame at or below the manifested
-    /// watermark fails its CRC: served-data corruption, since the durable
-    /// copy is authoritative only when it verifies.
-    pub fn verify(mut self, max: u64) -> io::Result<(Verify<F>, u64)> {
-        let end = self.next.saturating_add(max.max(1)).min(self.frames);
-        let read = end.saturating_sub(self.next);
-        // Every retained frame must verify — the §3.1 durable copy is
-        // authoritative only when it does (bounded loop: `max` frames, one
-        // block read each).
-        for frame_index in self.next..end {
-            read_block(&self.file, tier_frame_offset(frame_index), self.staging.frame_mut())?;
-            let frame = self.staging.frame_mut();
-            let stored = u32::from_le_bytes(
-                frame[TIER_FRAME_DATA..TIER_FRAME_BYTES].try_into().expect("4 bytes"),
-            );
-            if crc32c(&frame[..TIER_FRAME_DATA]) != stored {
-                return Err(invalid(
-                    &self.path,
-                    format!("frame {frame_index} fails CRC below the manifested watermark"),
-                ));
-            }
-        }
-        self.next = end;
-        if self.next < self.frames {
-            return Ok((Verify::More(self), read));
-        }
-        let TierReseal { file, path, durable_len, cut, staging, .. } = self;
-        let verified = VerifiedTier { file, path, durable_len, footer_at: cut, staging };
-        Ok((Verify::Verified(verified), read))
-    }
-}
-
-impl<F: SegmentFs> VerifiedTier<F> {
-    /// The reseal's seal: the [`SealReason::Recovered`] footer at the
-    /// manifested length, then one fdatasync, which covers the
-    /// truncation, the footer and the final state — durable before any new
-    /// flush references the range. Answers the file's path.
-    ///
-    /// # Errors
-    /// I/O failures; an fsync-class failure is fatal to the cell, never
-    /// retried (ADR-0056 D4).
-    pub fn seal(mut self) -> io::Result<PathBuf> {
-        let footer = self.staging.frame_mut();
-        encode_tier_footer(footer, self.durable_len, SealReason::Recovered);
-        self.file.write_at(self.footer_at, footer)?;
-        self.file.sync_data()?;
-        Ok(self.path)
-    }
-}
-
 impl<F: SegmentFs> TierWriter<F> {
     /// The writer's file handle, the writer ending here: nothing is synced
     /// or closed, so its one close is the new owner's (a dropped
@@ -671,43 +523,6 @@ impl<F: SegmentFs> TierWriter<F> {
             // The header block is already on the device (written above).
             device_bytes: TIER_HEADER_BYTES as u64,
         })
-    }
-    /// Recovers an **unsealed** tier file to the manifested durable
-    /// length and seals it there (ADR-0056 D5 — the recovery pre-flush
-    /// rule), whole: the [`TierReseal`] units in their one order — the
-    /// open (the header verified against `expect`, the file **truncated**
-    /// to exactly `header + ceil(durable_len / TIER_FRAME_DATA)` frames:
-    /// torn tails, un-manifested bytes and stale footers beyond are
-    /// dead-life garbage, dropped, never trusted), every retained frame
-    /// CRC-verified, then the [`SealReason::Recovered`] footer at
-    /// `durable_len` and one fdatasync. The boot's recovery driver runs the
-    /// same units a step at a time. The next flush starts a **new** file at
-    /// the adjacent base — recovery never resumes appends into recovered
-    /// frames, so no claimed byte is ever rewritten in place (the
-    /// torn-rewrite hazard v1 exists to remove).
-    ///
-    /// # Errors
-    /// I/O failures from the fs seam; `InvalidData` when the header does
-    /// not verify or match `expect`, or when a frame at or below the
-    /// manifested watermark fails its CRC (served-data corruption —
-    /// §3.1: the durable copy is authoritative only when it verifies).
-    /// fsync-class failures are fatal per §8.4 (ADR-0056 D4).
-    pub fn recover_seal_existing(
-        fs: &F,
-        shard_dir: &Path,
-        id: u32,
-        expect: TierIdentity,
-        durable_len: u64,
-        mode: TierIoMode,
-    ) -> io::Result<PathBuf> {
-        let mut reseal = TierReseal::open(fs, shard_dir, id, expect, durable_len, mode)?;
-        // Bound: one call verifies every retained frame.
-        loop {
-            match reseal.verify(u64::MAX)?.0 {
-                Verify::More(rest) => reseal = rest,
-                Verify::Verified(verified) => return verified.seal(),
-            }
-        }
     }
 
     /// First logical address of this file's range.
@@ -1783,191 +1598,16 @@ mod tests {
         assert_eq!(summary.first_bad_frame, None, "every frame verifies");
     }
 
-    /// Recovery re-seals an unsealed file at the manifested watermark:
-    /// bytes beyond it (torn or clean) are dropped, the file gains a
-    /// `Recovered` footer, and every retained frame verifies.
+    /// `fuzz_tierfile_decode`'s corpus holds a footer sealed by a
+    /// checkpoint's commit (ADR-0247 D2): the seed parses to reason 6.
     #[test]
-    fn recover_seal_truncates_to_the_manifested_watermark() {
-        let fs = MemFs::new();
-        let base = LogicalAddr::ZERO;
-        let identity = TierIdentity { cell: 0, ns: NsId(17), base };
-        let mut writer = TierWriter::create(
-            &fs,
-            Path::new("shard-0"),
-            11,
-            0,
-            NsId(17),
-            base,
-            TierIoMode::Buffered,
-        )
-        .expect("create");
-        // Manifested prefix: two full frames' worth, synced.
-        let manifested = 2 * TIER_FRAME_DATA as u64;
-        writer.append(base, &vec![0x11; manifested as usize]).expect("append");
-        writer.sync().expect("sync");
-        // Un-manifested tail: more bytes, synced or not — dead-life
-        // garbage either way once the crash happens.
-        writer.append(base.advanced(manifested).expect("fits"), &[0x22; 500]).expect("append");
-        writer.sync().expect("sync");
-        drop(writer); // crash
-        let path = TierWriter::<MemFs>::recover_seal_existing(
-            &fs,
-            Path::new("shard-0"),
-            11,
-            identity,
-            manifested,
-            TierIoMode::Buffered,
-        )
-        .expect("recover");
-        let image = fs.contents(&path).expect("file exists");
-        let summary = inspect_tier_bytes(&image).expect("valid sealed image");
-        let footer = summary.sealed.expect("sealed by recovery");
-        assert_eq!(footer.data_len, manifested);
-        assert_eq!(footer.reason, SealReason::Recovered);
-        assert_eq!(summary.frames, 2);
-        assert_eq!(summary.first_bad_frame, None);
-        assert_eq!(
-            image.len(),
-            TIER_HEADER_BYTES + 2 * TIER_FRAME_BYTES + TIER_FOOTER_BYTES,
-            "un-manifested frames are gone"
+    fn the_fuzz_corpus_holds_a_commit_sealed_footer() {
+        let seed = include_bytes!(
+            "../fuzz/corpus/fuzz_tierfile_decode/e97fa77dc3fbfc640fc8017256722328983d6b1e"
         );
-    }
-
-    /// The reseal's three kinds of unit (ADR-0056 D5, cut into steps): a
-    /// reseal verified one frame a call reads each retained frame once,
-    /// answers `Verified` only at the call that reads the last, and seals
-    /// the bytes the whole reseal seals; dropped before its seal, it leaves
-    /// the file unsealed, and a later reseal seals it.
-    #[test]
-    fn a_reseal_a_frame_at_a_time_seals_what_the_whole_reseal_seals() {
-        let base = LogicalAddr::ZERO;
-        let identity = TierIdentity { cell: 0, ns: NsId(17), base };
-        let manifested = 5 * TIER_FRAME_DATA as u64 - 7;
-        let unsealed = |fs: &MemFs| {
-            let mut writer = TierWriter::create(
-                fs,
-                Path::new("shard-0"),
-                11,
-                0,
-                NsId(17),
-                base,
-                TierIoMode::Buffered,
-            )
-            .expect("create");
-            writer.append(base, &vec![0x5A; manifested as usize + 500]).expect("append");
-            writer.sync().expect("sync");
-        };
-        let open = |fs: &MemFs| {
-            TierReseal::open(
-                fs,
-                Path::new("shard-0"),
-                11,
-                identity,
-                manifested,
-                TierIoMode::Buffered,
-            )
-            .expect("the reseal's open")
-        };
-        let whole = MemFs::new();
-        unsealed(&whole);
-        let path = TierWriter::<MemFs>::recover_seal_existing(
-            &whole,
-            Path::new("shard-0"),
-            11,
-            identity,
-            manifested,
-            TierIoMode::Buffered,
-        )
-        .expect("the whole reseal");
-        let stepped = MemFs::new();
-        unsealed(&stepped);
-        let mut reseal = open(&stepped);
-        let reads = stepped.reads();
-        let mut calls = 0;
-        let verified = loop {
-            assert_eq!(reseal.frames_left(), 5 - calls, "one frame a call");
-            calls += 1;
-            match reseal.verify(1).expect("a frame verifies") {
-                (Verify::More(rest), 1) => reseal = rest,
-                (Verify::Verified(verified), 1) => break verified,
-                (_, read) => panic!("a call read {read} frames"),
-            }
-        };
-        assert_eq!(calls, 5, "Verified at the call that reads the last frame");
-        assert_eq!(stepped.reads() - reads, 5, "each retained frame read once");
-        verified.seal().expect("the seal");
-        assert_eq!(stepped.contents(&path), whole.contents(&path), "the whole reseal's bytes");
-        let cut = MemFs::new();
-        unsealed(&cut);
-        let (verify, read) = open(&cut).verify(2).expect("two frames");
-        assert!(matches!(verify, Verify::More(_)) && read == 2, "frames remain");
-        drop(verify); // a cut before the seal
-        let (_, footer) = probe_tier_file(&cut, &path).expect("probe");
-        assert!(footer.is_none(), "the file is still unsealed");
-        TierWriter::<MemFs>::recover_seal_existing(
-            &cut,
-            Path::new("shard-0"),
-            11,
-            identity,
-            manifested,
-            TierIoMode::Buffered,
-        )
-        .expect("the next boot's reseal");
-        assert_eq!(cut.contents(&path), whole.contents(&path), "the next boot seals it");
-    }
-
-    /// Recovery refuses a wrong identity and a corrupt retained frame —
-    /// typed, never a silent overwrite (D5).
-    #[test]
-    fn recover_seal_refuses_mismatch_and_corruption() {
-        let fs = MemFs::new();
-        let base = LogicalAddr::ZERO;
-        let mut writer = TierWriter::create(
-            &fs,
-            Path::new("shard-0"),
-            12,
-            0,
-            NsId(17),
-            base,
-            TierIoMode::Buffered,
-        )
-        .expect("create");
-        writer.append(base, &[0x33; 100]).expect("append");
-        writer.sync().expect("sync");
-        let path = writer.path().to_path_buf();
-        drop(writer);
-        // Wrong namespace in `expect`.
-        let wrong = TierIdentity { cell: 0, ns: NsId(99), base };
-        let err = TierWriter::<MemFs>::recover_seal_existing(
-            &fs,
-            Path::new("shard-0"),
-            12,
-            wrong,
-            100,
-            TierIoMode::Buffered,
-        )
-        .expect_err("identity mismatch refuses");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        // Flip a bit inside the manifested frame: corruption, typed.
-        {
-            let mut file = fs.open_write(&path).expect("open");
-            let mut block = vec![0u8; TIER_FRAME_BYTES];
-            let n = file.read_at(tier_frame_offset(0), &mut block).expect("read");
-            assert_eq!(n, TIER_FRAME_BYTES);
-            block[7] ^= 0x01;
-            file.write_at(tier_frame_offset(0), &block).expect("write");
-        }
-        let good = TierIdentity { cell: 0, ns: NsId(17), base };
-        let err = TierWriter::<MemFs>::recover_seal_existing(
-            &fs,
-            Path::new("shard-0"),
-            12,
-            good,
-            100,
-            TierIoMode::Buffered,
-        )
-        .expect_err("corrupt manifested frame refuses");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let footer = parse_tier_footer(seed).expect("the seed is a valid footer");
+        assert_eq!(footer, TierFooterV1 { data_len: 4092, reason: SealReason::Commit });
+        assert_eq!(SealReason::Commit as u8, 6);
     }
 
     /// The untrusted decoder is total: header/footer/geometry failures
