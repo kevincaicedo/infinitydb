@@ -1346,6 +1346,14 @@ ordered_rows=(
   # the table lane, and the liveness leg reads the candidate VACUOUS; its control, the plain
   # node, reads LIVE.
   "inf_canary_bench_fixture_dropped binary fork-cost FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
+  # A boot's last barrier alone covers a byte, and it covers the end of what the replay applied
+  # (ADR-0243 D2, D6). Planted, it covers the append cursor, so a cut that took the resumed
+  # segment's first frame alone reads as a loss of covered bytes and the boot refuses.
+  "inf_canary_boot_floor_at_cursor crate-test inf-sim lib a_cut_of_a_lifes_first_frame_is_no_refusal BOOT REFUSED after a cut"
+  # Planted, every boot entry covers that end, so a frame sealed behind the first directory's
+  # fold attests a segment whose sync is still out: the third boot leaves it unsynced, and a cut
+  # that takes it leaves a frame that swears to it, which the boot refuses.
+  "inf_canary_boot_floor_at_first_fold crate-test inf-sim lib a_frame_sealed_inside_the_boots_barriers_attests_nothing BOOT REFUSED after a cut"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -1353,6 +1361,13 @@ ordered_rows=(
   # ADR-0148 D4: no cell is built after a refused boot reservation. Planted,
   # the assembly reserves again and builds the node regardless.
   "inf_canary_boot_reservation_ignored crate-test inf-server test:tier_boot_reservation boot_reservation_refusals_are_typed CELL_BUILT_AFTER_REFUSAL:"
+  # A boot syncs every replayed segment no stamp attests before it acknowledges (ADR-0243 D6).
+  # Planted, the segment with data that is newest alone: the sealed one's tail is a cut's.
+  "inf_canary_boot_run_newest_only crate-test inf-sim lib both_segments_of_an_unfolded_seal_are_durable_before_an_acknowledgment ACKNOWLEDGED OVER A LOSS"
+  # Planted, the segment the log resumes in alone, which after a kill is the empty next one.
+  "inf_canary_boot_run_skipped crate-test inf-sim lib a_killed_lifes_segment_is_durable_before_an_acknowledgment_over_it ACKNOWLEDGED OVER A LOSS"
+  # Planted, a segment past the boot's two entries is dropped with no sync.
+  "inf_canary_boot_run_third_dropped crate-test inf-sim lib a_third_unattested_segment_is_durable_before_an_acknowledgment late is gone"
   # A removal borrows at most once (ADR-0139 D5): the rightmost split leaves the last leaf short,
   # and it heals an entry a removal. Planted, the leaf borrows until it is back at its minimum.
   "inf_canary_borrow_loops crate-test inf-store lib the_leaf_a_removal_empties_borrows_or_merges one borrow"
