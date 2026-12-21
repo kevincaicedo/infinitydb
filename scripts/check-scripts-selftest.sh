@@ -7503,7 +7503,8 @@ ls_gate() { # <maximum> <backing sites>
 LS_ATTR='#![cfg_attr(
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
-)]'
+)]
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]'
 LS_DENY='#![cfg_attr(
     not(test),
     deny(
@@ -7564,6 +7565,26 @@ root=$(ls_root ls-clean)
 expect green "lint-scopes: clean roots, empty table" ls_run "$root"
 printf 'pub fn f() {}\n' >"$root/crates/fake/src/lib.rs"
 expect red "lint-scopes: a crate root without the D1 attribute" ls_run "$root"
+# One thread writes the node's lines: every root denies the print macros but the
+# four tools' own, and no fifth crate is exempt.
+printf '%s\n' "$LS_ATTR" | grep -v print_stderr >"$root/crates/fake/src/lib.rs"
+expect_red_because "lint-scopes: a crate root without the print deny" \
+    "crates/fake/src/lib.rs: crate root lacks the print deny" ls_run "$root"
+printf '%s\n' "$LS_ATTR" | sed 's/, clippy::print_stdout//' >"$root/crates/fake/src/lib.rs"
+expect_red_because "lint-scopes: a crate root that denies one print lint of the two" \
+    "crates/fake/src/lib.rs: crate root lacks the print deny" ls_run "$root"
+printf '%s\n' "$LS_ATTR" >"$root/crates/fake/src/lib.rs"
+mkdir -p "$root/bins/inf/src"
+printf '[package]\nname = "inf"\n' >"$root/bins/inf/Cargo.toml"
+{ printf '%s\n' "$LS_ATTR" | grep -v print_stderr; echo 'fn main() {}'; } >"$root/bins/inf/src/main.rs"
+expect green "lint-scopes: a tool's root is exempt from the print deny" ls_run "$root"
+rm -rf "$root/bins/inf"
+cp "$LINTSCOPES" "$work/lint-scopes.kept"
+sed -i.bak 's|^PRINT_EXEMPT = ("bins/inf", |&"crates/fake", |' "$LINTSCOPES"
+rm -f "$LINTSCOPES.bak"
+expect_red_because "lint-scopes: a fifth crate exempt from the print deny" \
+    "5 crates exempt from the print deny, over 4" ls_run "$root"
+cp "$work/lint-scopes.kept" "$LINTSCOPES"
 root=$(ls_root ls-audit)
 ls_case() {
     local want=$1 label=$2 body=$3
@@ -7675,6 +7696,22 @@ ls_api_diag std::fs::read 2
 expect red "lint-scopes: clock function cannot hide a filesystem call" ls_api_run
 ls_api_diag std::thread::sleep 2
 expect red "lint-scopes: clock function cannot hide a blocking sleep" ls_api_run
+# One thread writes standard error: its handle is a `control-thread:` allow's,
+# and an exit, which leaves the queued line behind, is no allow's.
+ls_case green "standard error's handle fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "control-thread: the one writer")]
+    let _ = std::io::stderr();
+}'
+ls_api_diag std::io::stderr 2
+expect green "lint-scopes: standard error's handle under control-thread" ls_api_run
+ls_api_diag std::process::exit 2
+expect red "lint-scopes: a control-thread allow cannot hide an exit" ls_api_run
+ls_case green "a boot statement over standard error's handle fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "boot: fixture")]
+    let _ = std::io::stderr();
+}'
+ls_api_diag std::io::stderr 2
+expect red "lint-scopes: a boot allow cannot hide standard error's handle" ls_api_run
 # ADR-0209 D3: the process environment has no allow class in cell code,
 # so neither a boot: statement nor a clock: function sanctions a read of it.
 ls_case green "boot statement over an environment read fixture" 'pub fn f() {

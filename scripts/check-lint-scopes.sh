@@ -4,7 +4,10 @@
 #
 #   * D1: every crate root (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`
 #     under crates/ and bins/) carries the wildcard deny, so a new crate
-#     is born under it;
+#     is born under it. So does it deny `print_stderr` and `print_stdout`:
+#     one thread writes the node's lines (`inf_runtime::lines`), and neither
+#     lint admits an allow. PRINT_EXEMPT names the four tools, whose output is
+#     their product and which serve no client; no fifth is admitted;
 #   * D2: no attribute silences a lint of the ADR except a reasoned
 #     `#[allow]` at that lint's scope whose reason is in that lint's
 #     classes. The audit is structural (ADR-0125 A3's): attributes are
@@ -173,7 +176,21 @@ LINTS = {
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
     "await_holding_invalid_type": ("none", ()),
+    # One thread writes standard error (`inf_runtime::lines`), and standard
+    # output is written by its `print`: a print at a site has no reason.
+    "print_stderr": ("none", ()),
+    "print_stdout": ("none", ()),
 }
+# Why a lint with no class admits no allow.
+NO_ALLOW = {
+    "await_holding_invalid_type": "a reservation is consumed before any await, and a resumed step "
+                                  "reserves again (ADR-0144 A2)",
+    "print_stderr": "one thread writes the node's lines: inf_runtime::lines::say or end",
+    "print_stdout": "a node writes standard output by inf_runtime::lines::print alone",
+}
+# The crates whose output is their product and which serve no client.
+PRINT_EXEMPT = ("bins/inf", "bins/inf-bench", "bins/inf-compare", "bins/inf-sim")
+PRINT_EXEMPT_MAX = 4  # only a lower number may replace this one
 if os.environ.get("INF_LINT_RULES") == "1":
     for lint, (scope, classes) in LINTS.items():
         example = next((cls for cls in classes if cls != "ADR-0143:"), "-")
@@ -216,6 +233,10 @@ GROUPS = ("clippy::pedantic", "clippy::restriction", "clippy::style", "clippy::a
 ROOT_ATTR = re.compile(
     r"#!\[cfg_attr\(\s*not\(test\),\s*deny\(\s*clippy::wildcard_enum_match_arm,\s*"
     r"clippy::match_wildcard_for_single_variants,?\s*\)\s*,?\s*\)\]"
+)
+PRINT_ATTR = re.compile(
+    r"^#!\[cfg_attr\(\s*not\(test\),\s*deny\(\s*clippy::print_stderr,\s*clippy::print_stdout,?\s*\)"
+    r"\s*,?\s*\)\]", re.M
 )
 REASON = re.compile(r'reason\s*=\s*"((?:[^"\\]|\\.)*)"')
 
@@ -569,8 +590,7 @@ def audit(path, exempt_sites):
                 for lint in named:
                     scope, classes = LINTS[lint]
                     if not classes:
-                        errors.append(f"{site}: {lint} admits no allow — a reservation is consumed before "
-                                      "any await, and a resumed step reserves again (ADR-0144 A2)")
+                        errors.append(f"{site}: {lint} admits no allow — {NO_ALLOW[lint]}")
                         valid = False
                         continue
                     if not why.startswith(classes) or not why.partition(":")[2].strip():
@@ -651,6 +671,12 @@ for top in (Path("crates"), Path("bins")):
             roots += 1
             if not ROOT_ATTR.search(root.read_text()):
                 errors.append(f"{root}: crate root lacks the ADR-0144 D1 wildcard deny")
+            if crate.as_posix() not in PRINT_EXEMPT and not PRINT_ATTR.search(root.read_text()):
+                errors.append(f"{root}: crate root lacks the print deny (print_stderr, print_stdout): "
+                              "one thread writes the node's lines (inf_runtime::lines)")
+if len(PRINT_EXEMPT) > PRINT_EXEMPT_MAX:
+    errors.append(f"{SELF}: {len(PRINT_EXEMPT)} crates exempt from the print deny, over "
+                  f"{PRINT_EXEMPT_MAX}: a new crate says its lines through inf_runtime::lines")
 if roots == 0:
     print("LINT-SCOPES SCOPE ERROR: no crate root found under crates/ and bins/")
     sys.exit(1)
@@ -816,8 +842,12 @@ if diagnostics:
         environment = path.startswith("std::env::") or path in {
             "libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv"
         }
-        if environment:
+        # Standard error has one writer, and every exit of the node waits for
+        # its line: an exit has no class (`inf_runtime::lines`).
+        if environment or path == "std::process::exit":
             classes = set()
+        elif path == "std::io::stderr":
+            classes = {"control-thread"}
         elif hold:
             classes = {"hold"}
         elif fs:
@@ -1310,7 +1340,7 @@ if errors:
         print(f"LINT-SCOPES violation: {e}")
     print(f"lint-scopes FAILED: {len(errors)} violation(s)")
     sys.exit(1)
-scope = f"{roots} crate roots under the wildcard deny, {files} files audited, {len(oks)} reasoned allow(s), {len(table)}/{MAX} ADR-0143 exemptions, {len(targets)} fuzz targets scoped, {len(scopes_tbl.scopes)} scope(s): {denied_n} (scope, family) denied, {ratchet_n} ratcheted, {len(lossy_sites)} Lossy payload(s), {len(wrap_sites)} WrapWithProof site(s), {len(reservation_types)} reservation type(s) under the await ban"
+scope = f"{roots} crate roots under the wildcard deny, {len(PRINT_EXEMPT)}/{PRINT_EXEMPT_MAX} crates exempt from the print deny ({', '.join(PRINT_EXEMPT)}), {files} files audited, {len(oks)} reasoned allow(s), {len(table)}/{MAX} ADR-0143 exemptions, {len(targets)} fuzz targets scoped, {len(scopes_tbl.scopes)} scope(s): {denied_n} (scope, family) denied, {ratchet_n} ratcheted, {len(lossy_sites)} Lossy payload(s), {len(wrap_sites)} WrapWithProof site(s), {len(reservation_types)} reservation type(s) under the await ban"
 scope += (f"; container exemptions: {len(crows)} row(s), counts {csum}/{CONTAINER_MAX}, "
           f"{len(backing)}/{BACKING_SITES} capped-backing, "
           + ("counts judged against the census" if diagnostics else "counts judged in the ratchet's API pass")
