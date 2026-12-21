@@ -2430,10 +2430,22 @@ fn port_seed() -> u32 {
 /// live directory. A directory an earlier process of the same id left
 /// behind is cleared.
 fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+    data_dir_under(std::env::temp_dir(), tag)
+}
+
+/// A data directory in memory where the host mounts one (`/dev/shm`): a bound
+/// on the node's own pace then reads no device, and so none of the box's other
+/// writers. Elsewhere the temporary directory.
+fn memory_data_dir(tag: &str) -> std::path::PathBuf {
+    let memory = std::path::PathBuf::from("/dev/shm");
+    data_dir_under(if memory.is_dir() { memory } else { std::env::temp_dir() }, tag)
+}
+
+fn data_dir_under(base: std::path::PathBuf, tag: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let call = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("inf-s08-{tag}-{}-{call}", std::process::id());
-    let dir = std::env::temp_dir().join(name);
+    let dir = base.join(name);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).expect("clear stale test dir");
     }
@@ -5662,10 +5674,11 @@ fn t_ckpt_seconds(share_bytes_per_s: f64, owed: f64, cap: f64, charged: f64, del
 /// footer behind its debt) plus 2 s of harness slack.
 // nextest-alone: 1.0-2.0 s. Its bound, about 3.5 s, is its subject and leaves
 // less slack than a hang bound, so the CPU and device that sibling test
-// processes take would move the verdict (ADR-0200 D7).
+// processes take would move the verdict (ADR-0200 D7). Its data is in memory:
+// another run's writes to the device are no sibling's (ADR-0240).
 #[test]
 fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
-    let dir = temp_data_dir("ckpt-overrun");
+    let dir = memory_data_dir("ckpt-overrun");
     let model = overrun_test_model();
     let key = key_for_cell(2, 0);
     let chunk = vec![b'v'; 900 << 10];

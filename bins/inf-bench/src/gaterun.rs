@@ -197,8 +197,14 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// How long a started server may take to listen: a hang bound, past a boot
+/// that probes its device (ADR-0091 D1: about 10 s on the reference device,
+/// bounded by `--probe-seconds` × nine rows) and past one behind a disk that
+/// another run holds. A server that exits is seen at its exit, not here.
+const READY_WITHIN: Duration = Duration::from_secs(180);
+
 fn wait_ready(port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + READY_WITHIN;
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return Ok(());
@@ -221,19 +227,13 @@ pub(crate) fn spawn_infinityd(
     cells: u16,
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
-    // A boot that probes (ADR-0091 D1: `--device-probe auto` on a fresh
-    // directory, ≈ 10 s on the reference device, bounded by
-    // `--probe-seconds` × nine rows) needs a longer ready deadline than
-    // the instant start every explicit arm gets.
-    let probes = extra.windows(2).any(|w| w[0] == "--device-probe" && w[1] == "auto");
-    let ready_within = Duration::from_secs(if probes { 180 } else { 10 });
     let (mut guard, started) = launch_infinityd(bin, cells, extra)?;
     let port = guard.port;
     // Poll the child alongside the port: a fail-stopped server (M2.5-S01 —
     // e.g. io_uring_setup ENOMEM prints `cell N failed: …` and exits) is
     // detected in milliseconds and named, instead of burning the full TCP
     // deadline on a corpse and reporting an unclassified "never came up".
-    let deadline = started + ready_within;
+    let deadline = started + READY_WITHIN;
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return Ok(guard);
