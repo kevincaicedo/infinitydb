@@ -74,3 +74,18 @@ pub const SCAN_PAGE_SLOTS: u64 = 512;
 /// a page under it is not judged; at it or above, a page no other reader
 /// met at the device is.
 pub const SCAN_ORACLE_READS_MIN: u64 = 16;
+
+/// Lines of one step trace. Owner: the trace's writer
+/// (`root_judge::trace::TraceWriter`). Crossing: the line that crosses it is
+/// kept, so the trace reads as one past its cap and a model-sized replay of
+/// it ends outside its geometry; every later observation is counted
+/// (`TraceCounts::lines_past`) and not kept. The writer still takes the
+/// disk's logged calls, so the log holds none back for it.
+pub const ROOT_TRACE_STEPS_MAX: usize = 4_096;
+
+/// Scheduler steps in a row with no logged disk call, no reply unread by
+/// the harness's client and no harness timer due, after which the trace's
+/// writer counts the node at rest. Owner: the trace's writer. Crossing: one
+/// `rest` line, and no other until a step that is not quiet; a run with no
+/// such stretch has no `rest` line and no verdict at a rest.
+pub const ROOT_TRACE_QUIET_STEPS: u32 = 64;

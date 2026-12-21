@@ -55,6 +55,7 @@ use crate::lift::LiftNs;
 
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
+use crate::root_judge::trace::{StepFacts, TraceWriter};
 
 mod audit;
 #[cfg(test)]
@@ -1582,6 +1583,9 @@ pub(crate) struct TraceObserver(
     crate::state::Recorder,
     Rc<RefCell<crate::census::CensusVerdict>>,
     Rc<RefCell<Option<Vec<Applied>>>>,
+    /// The step trace's writer, once armed: the node writes its lines at
+    /// its boot, each step, its end and a power cut.
+    Rc<RefCell<Option<TraceWriter>>>,
 );
 
 /// One command a cell applied, as an armed feed holds it until its scenario
@@ -1651,7 +1655,23 @@ impl TraceObserver {
         folded
     }
 
+    /// Arms the step trace: from the next boot on, the run's nodes write
+    /// their lines to `writer`.
+    #[cfg(test)]
+    pub(crate) fn arm_root_trace(&self, writer: TraceWriter) {
+        *self.4.borrow_mut() = Some(writer);
+    }
+
+    /// Runs `act` on the step trace's writer; nothing while none is armed.
+    pub(crate) fn root_trace(&self, act: impl FnOnce(&mut TraceWriter)) {
+        if let Some(writer) = self.4.borrow_mut().as_mut() {
+            act(writer);
+        }
+    }
+
     pub(crate) fn power_cut(&self, disk: &SimDisk, now: Nanos, seed: u64) {
+        // The trace's line is written before the cut is made.
+        self.root_trace(|trace| trace.power(Some(seed)));
         self.1.update(|state| {
             state.number(b"cut-time", now.0);
             state.number(b"cut-seed", seed);
@@ -2336,6 +2356,25 @@ pub(crate) fn boot_meshed(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
+    // The step trace's `boot` line is written before any cell exists, and
+    // a boot the node refuses ends that life in its `boot-end` line.
+    observer.root_trace(|trace| trace.boot(disk, &data_dir, scenario.cells));
+    let node = boot_cells(scenario, mesh, data_dir, disk, clock, observer);
+    if let Err(err) = &node {
+        observer.root_trace(|trace| trace.boot_refused(err.kind()));
+    }
+    node
+}
+
+/// The boot itself: the node with every cell built and its recovery begun.
+fn boot_cells(
+    scenario: &DurableScenario,
+    mesh: inf_fabric::MeshConfig,
+    data_dir: PathBuf,
+    disk: &SimDisk,
+    clock: &Rc<VirtualClock>,
+    observer: &TraceObserver,
+) -> std::io::Result<Node> {
     observer.1.update(|state| {
         state.number(b"boot", clock.now().0);
         state.disk(disk);
@@ -2459,6 +2498,9 @@ impl Drop for Node {
     /// rule, their liveness and the gates' derived counts), and its nets'
     /// invariants drained.
     fn drop(&mut self) {
+        // The step trace reads the node's end first: the calls this drop
+        // makes come after it.
+        self.observer.root_trace(TraceWriter::node_gone);
         // A life's end is a process exit for the transport: every part, on a
         // plane or not yet handed out, is cut before any field drops
         // (ADR-0157 D3). An unwind cuts nothing: the backings' panicking arm
@@ -2570,6 +2612,7 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Cell(cell), clock.now());
             self.iter_stats[idx] = Some(cell_loop.run_iteration(plane).expect("sim iteration"));
             if let Some(err) = plane.take_boot_error() {
+                self.observer.root_trace(|trace| trace.boot_refused(err.kind()));
                 return Err(err);
             }
         }
@@ -2593,6 +2636,10 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Worker, clock.now());
             self.tier.iterate(disk);
         }
+        // The step trace takes what the disk logged in this step, before
+        // the next step's release. A durable life's harness arms no timer.
+        self.observer
+            .root_trace(|trace| trace.step(StepFacts { ready: self.ready(), timers_past: true }));
         // The draw [`step_ns_mean`] averages: change the two together.
         clock.advance(Nanos(STEP_NS_FLOOR + rng.next_u64() % step_ns_max));
         if !self.observed_ready && self.ready() {
