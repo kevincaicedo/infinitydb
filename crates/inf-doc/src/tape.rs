@@ -78,8 +78,8 @@ pub(crate) fn read_u24(bytes: &[u8], off: usize) -> usize {
 }
 
 /// A validated string slice out of a tape or arena cell. UTF-8 was checked
-/// at the trust boundary; comparisons stay memcmp (`as_bytes`), and the
-/// `&str` view re-asserts the invariant instead of re-paying it per hop.
+/// at the trust boundary; comparisons stay memcmp (`as_bytes`); the `&str`
+/// view (`to_str`) validates the bytes again on every call.
 ///
 /// It has no `==`: a compare is a call, which the raw tier's lint sees.
 #[derive(Copy, Clone, Debug)]
