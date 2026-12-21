@@ -1,7 +1,8 @@
-//! Phase 7f: pairs of keys of one hash, cold together. The index cannot tell
-//! two cold keys of a hash apart, so every command on one of them reads until
-//! the bytes name its key, and what it asks the index after a read is whether
-//! that record still stands there, never which slot of the hash comes first.
+//! Phase 7f: pairs of keys the index cannot tell apart, cold together: some
+//! share the whole hash, some its 22-bit filter and home group alone. Every
+//! command on one of them reads until the bytes name its key, and what it asks
+//! the index after a read is whether that record still stands there, never
+//! which slot of the filter comes first.
 //!
 //! Two halves, over fresh pairs on one cell. **Inside the read:** the key is
 //! cold, its neighbour in RAM and in the slot probed first; the command's read
@@ -56,9 +57,12 @@ const AT_REST: [(Verb, bool); 5] = [
     (Verb::Getset, true),
 ];
 
+/// Two keys and the row judged on them. The first is written first, so its
+/// slot is probed first.
 struct Pair {
     first: Vec<u8>,
     second: Vec<u8>,
+    verb: Verb,
     blob: bool,
 }
 
@@ -85,13 +89,27 @@ macro_rules! bail {
 pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdict {
     let ratio = burst_quiet(cx, node, audit)?;
     let seed = cx.scenario.seed;
-    let pair = |i: usize, blob: bool| {
-        let (first, second) = inf_store::forced_collision_pair(seed ^ 0x7F7F_0000 ^ i as u64);
-        Pair { first: first.to_vec(), second: second.to_vec(), blob }
+    // Each row twice: over a pair of one hash, and over one of one filter.
+    let tag = seed ^ 0x7F7F_0000;
+    let hasher = crate::harness::node_hasher(cx.harness.seed);
+    let mut of_filter =
+        inf_store::filter_collision_pairs(&hasher, tag, INSIDE.len() + AT_REST.len()).into_iter();
+    let mut of_hash = (0..).map(|i: u64| {
+        let (first, second) = inf_store::forced_collision_pair(tag ^ i);
+        (first.to_vec(), second.to_vec())
+    });
+    let mut pairs = |rows: &[(Verb, bool)]| -> Vec<Pair> {
+        rows.iter()
+            .flat_map(|&(verb, blob)| {
+                let kinds = [of_hash.next(), of_filter.next()];
+                kinds.map(|pair| {
+                    let (first, second) = pair.expect("a pair for each row");
+                    Pair { first, second, verb, blob }
+                })
+            })
+            .collect()
     };
-    let inside: Vec<Pair> = INSIDE.iter().enumerate().map(|(i, row)| pair(i, row.1)).collect();
-    let rest: Vec<Pair> =
-        AT_REST.iter().enumerate().map(|(i, row)| pair(INSIDE.len() + i, row.1)).collect();
+    let (inside, rest) = (pairs(&INSIDE), pairs(&AT_REST));
     let owner = support::owner_cell(cx.scenario.cells, &inside[0].first);
     let client = MiniClient::connect(node, owner);
     let mut phase =
@@ -109,13 +127,15 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
     // Each half has its own pairs: both are judged before the phase ends.
     let halves = [phase.inside_the_read(&inside), phase.at_rest(&rest)];
     halves.into_iter().collect::<Verdict>()?;
-    phase.read_back()?;
+    for pair in inside.iter().chain(&rest) {
+        phase.read_back(pair)?;
+    }
     let live = phase.model.len() as u64 + (phase.batches - FIRST_BATCH) * late::FILL_KEYS;
     let counted = phase.dbsize()? - before;
     if counted != live {
         bail!(phase, "NEIGHBOUR VIOLATION: DBSIZE counts {counted} keys of the phase, not {live}");
     }
-    phase.cx.report.neighbour_rows += (INSIDE.len() + AT_REST.len()) as u64;
+    phase.cx.report.neighbour_rows += (inside.len() + rest.len()) as u64;
     let set_back: &[&[u8]] = &[b"INF.NS", b"SET", NS_NAME, b"COMPACTION-DEAD-RATIO", &ratio];
     phase.expect(set_back, b"+OK\r\n")
 }
@@ -265,8 +285,8 @@ impl Phase<'_, '_> {
         }
         let mut wants = Vec::with_capacity(pairs.len());
         self.cx.disk.hold_reads(Some(is_tier_file));
-        for ((pair, row), racer) in pairs.iter().zip(INSIDE).zip(&mut racers) {
-            let (argv, want) = self.owed(row.0, row.1, &pair.second);
+        for (pair, racer) in pairs.iter().zip(&mut racers) {
+            let (argv, want) = self.owed(pair.verb, pair.blob, &pair.second);
             racer.send(self.node, &words(&argv));
             wants.push(want);
         }
@@ -288,10 +308,10 @@ impl Phase<'_, '_> {
                 break;
             }
         }
-        let judged: Vec<Verdict> = INSIDE
+        let judged: Vec<Verdict> = pairs
             .iter()
             .zip(replies.iter().zip(&wants))
-            .map(|((verb, blob), (reply, want))| {
+            .map(|(Pair { verb, blob, .. }, (reply, want))| {
                 let what = format!("{verb:?} (blob: {blob}), its neighbour cold inside the read");
                 self.judge(&what, reply.as_deref(), want)
             })
@@ -334,8 +354,8 @@ impl Phase<'_, '_> {
     /// Both cold and nothing moving: each command on the key behind its
     /// neighbour, then the same on the neighbour.
     fn at_rest(&mut self, pairs: &[Pair]) -> Verdict {
-        for (pair, (verb, blob)) in pairs.iter().zip(AT_REST) {
-            for (key, place) in [(&pair.second, "behind"), (&pair.first, "in front")] {
+        for &Pair { ref first, ref second, verb, blob } in pairs {
+            for (key, place) in [(second, "behind"), (first, "in front")] {
                 let before = self.reads();
                 let (argv, want) = self.owed(verb, blob, key);
                 let reply = self.call(&words(&argv))?;
@@ -351,15 +371,11 @@ impl Phase<'_, '_> {
         Ok(())
     }
 
-    /// Every key of the phase, live or deleted, reads as the model has it.
-    fn read_back(&mut self) -> Verdict {
-        for i in 0..INSIDE.len() + AT_REST.len() {
-            let pair =
-                inf_store::forced_collision_pair(self.cx.scenario.seed ^ 0x7F7F_0000 ^ i as u64);
-            for key in [&pair.0[..], &pair.1[..]] {
-                let want = self.model.get(key).map_or(b"$-1\r\n".to_vec(), |value| bulk(value));
-                self.expect(&[b"GET", key], &want)?;
-            }
+    /// Both keys of the pair, live or deleted, read as the model has them.
+    fn read_back(&mut self, pair: &Pair) -> Verdict {
+        for key in [&pair.first, &pair.second] {
+            let want = self.model.get(key).map_or(b"$-1\r\n".to_vec(), |value| bulk(value));
+            self.expect(&[b"GET", key], &want)?;
         }
         Ok(())
     }
