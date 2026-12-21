@@ -1156,10 +1156,13 @@ every cell is quiet, each durable cell writes a stop checkpoint
 (`--shutdown-checkpoint`, on by default) and a final sync, and the process
 exits 0 when all cells have drained. Every acknowledged write of every class
 is then in the image the next boot recovers, and that boot replays nothing.
-If a second signal arrives, or the stop takes longer than
-`--shutdown-timeout-ms` (10 s by default; the process exits with code 1 and
-names the stuck phase), the next boot falls back to crash recovery. There is
-no `SHUTDOWN` command.
+A cell still draining past `--shutdown-timeout-ms` (10 s by default) ends the
+process with code 1, naming its phase and the wait that holds it. A node whose
+cells cannot, each blocked or already drained, is ended 5 s later by the main
+thread, with code 1 and a line naming each cell that has not ended. A second
+signal ends the process at once, except as PID 1 of a container, where the
+kernel drops it. After any of these the next boot falls back to crash recovery.
+There is no `SHUTDOWN` command.
 
 ## Tiered storage: datasets larger than RAM
 

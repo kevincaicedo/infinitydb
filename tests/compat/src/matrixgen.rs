@@ -1154,13 +1154,15 @@ pub fn render() -> String {
     push("riding that held frame carry the same ≤ 250 µs of extra process-crash exposure.");
     push("The power-loss window is unchanged; durability semantics are unchanged.");
     push("");
-    push("A **clean stop** (`SIGTERM`/`SIGINT`, ADR-0124) keeps every acked write of");
+    push("A **clean stop** (`SIGTERM`/`SIGINT`, ADR-0231) keeps every acked write of");
     push("every class: each cell stops admitting, flushes and closes its connections (a");
     push("pipeline still arriving is answered up to the stop — every executed command is");
     push("answered — then a FIN), publishes a stop checkpoint (`--shutdown-checkpoint");
     push("on|off`, default on: the next boot replays nothing) and lands its final sync;");
-    push("the node exits 0 only once every cell is drained, else 1 within");
-    push("`--shutdown-timeout-ms` (10 000, Redis's `shutdown-timeout`) with the phase named.");
+    push("the node exits 0 only once every cell is drained, else 1: past");
+    push("`--shutdown-timeout-ms` (10 000, Redis's `shutdown-timeout`) by a cell still");
+    push("draining, its phase named, or 5 s later by the node's own bound where no cell can,");
+    push("the cells not ended named.");
     push("The `everysec` window is a crash property only. Redis's `SIGTERM` handler fsyncs");
     push("the AOF and closes clients without answering them; `SHUTDOWN` the command stays");
     push("absent (below).");
