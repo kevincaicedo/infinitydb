@@ -335,9 +335,12 @@ fn verdict(reading: &Reading, bar: Bar, budget_percent: f64) -> Verdict {
     match (fault, &reading.short, &reading.generator, spread, bar.margin(reading.value)) {
         (Some(why), ..) => Verdict::Invalid(why),
         (None, Some(why), ..) => Verdict::Vacuous(why.clone()),
-        (None, None, Some(why), ..) => Verdict::Void(why.clone()),
-        (None, None, None, Some(why), _) => Verdict::Void(why),
-        (None, None, None, None, margin) if margin < -budget => Verdict::Red,
+        (None, None, _, Some(why), _) => Verdict::Void(why),
+        // A generator that binds slows a write row's control alone, so it
+        // lifts the ratio: a reading under the bar stays under it. A row of
+        // an absolute rate or latency has no such side, and needs its own arm.
+        (None, None, _, None, margin) if margin < -budget => Verdict::Red,
+        (None, None, Some(why), None, _) => Verdict::Void(why.clone()),
         (None, None, None, None, margin) if margin <= budget => Verdict::Unresolved,
         (None, None, None, None, _) => Verdict::Pass,
     }

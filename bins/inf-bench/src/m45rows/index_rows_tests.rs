@@ -31,12 +31,15 @@ fn each_verdict_row_decides() {
     reading.fault = None;
     assert_eq!(read(&reading), Verdict::Vacuous("no insert".into()));
     reading.short = None;
-    assert_eq!(read(&reading), Verdict::Void("the generator".into()));
-    reading.generator = None;
     let apart = "the control pair reads 4.08 % apart, budget 1 %";
     assert_eq!(read(&reading), Verdict::Void(apart.into()));
     reading.control = [1.002, 0.998];
-    assert_eq!(read(&reading), Verdict::Red);
+    assert_eq!(read(&reading), Verdict::Red, "a bound generator only lifts the ratio");
+    for value in [0.70, 0.75] {
+        reading.value = value;
+        assert_eq!(read(&reading), Verdict::Void("the generator".into()), "{value}");
+    }
+    reading.generator = None;
     reading.value = 0.70;
     assert_eq!(read(&reading), Verdict::Unresolved);
     reading.value = 0.75;
