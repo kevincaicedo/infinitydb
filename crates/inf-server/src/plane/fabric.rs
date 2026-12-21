@@ -750,7 +750,7 @@ pub(super) fn staged_outcome<'a>(scratch: &'a [u8], reply: &StagedReply) -> Outc
 /// The origin's owned copy of a leg's outcome. A reply owns its parked
 /// bytes via the reply pool — no per-reply heap traffic on the steady-state
 /// path — and its outcome from the wire's variant (ADR-0190 D3).
-fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+pub(super) fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     outcome: Outcome<'_>,
 ) -> OwnedOutcome {
@@ -762,20 +762,19 @@ fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Outcome::Nil => OwnedOutcome::Nil,
         Outcome::Bool(b) => OwnedOutcome::Bool(b),
         Outcome::Err(code) => OwnedOutcome::Err(code),
-        Outcome::StreamReady { stream, length: inf_fabric::StreamLength::Measured(length) } => {
-            OwnedOutcome::Stream { stream, length }
-        }
-        // Every `JSON.*` producer measures its stream (ADR-0229 D4): an
-        // unmeasured one is a peer's fault, refused.
-        Outcome::StreamReady { length: inf_fabric::StreamLength::Unmeasured, .. } => {
+        // A stream opens at its entry before its outcome is owned (ADR-0229
+        // D5): one here answers an op sent with none, or is unmeasured,
+        // which no `JSON.*` producer's is (D4). Refused.
+        Outcome::StreamReady { .. } => {
             note_stream_unowned(shared);
             OwnedOutcome::Err(ErrCode::Unknown(0))
         }
     }
 }
 
-/// Counts a progress-lane frame that reached a cell with no stream table.
-fn note_stream_unowned<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// Counts a stream's frame that reached a cell with no place for it: a
+/// progress-lane op with no stream table, or a `StreamReady` with no entry.
+pub(super) fn note_stream_unowned<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
 ) {
     shared.stream_ops_unowned.set(shared.stream_ops_unowned.get().saturating_add(1));

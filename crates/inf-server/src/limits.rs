@@ -771,6 +771,17 @@ pub fn conn_reply_receivers(cells: u16) -> u32 {
     if cfg!(inf_canary_reply_account_short) {
         return 8;
     }
+    conn_streams(cells)
+}
+
+/// The streams one connection may have open, its budget's entries (ADR-0229
+/// D5, D8): one a gate unit of its task, or one for every cell where there
+/// are more, the count of its account's receivers. Unit: entries per
+/// connection. Owner: the connection's `StreamBudget`. Crossing: pace. With
+/// none free the pump dispatches nothing more until a stream ends, and keeps
+/// emitting.
+#[must_use]
+pub fn conn_streams(cells: u16) -> u32 {
     GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
 }
 

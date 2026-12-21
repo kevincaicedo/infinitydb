@@ -1100,7 +1100,7 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut rig = three_cells();
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let mut entry = PageEntry::take(&shared, ConnKey { slot: 0, generation: 0 });
     let pk = rig.keys_on(1, "doc", 2).remove(0);
     let k = v_key(2);
     write_doc(&rig, 1, &pk, &format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(70_000)), None);
@@ -1111,7 +1111,14 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut gather = gather(&node(), 3);
     let fetched = polled(
         &mut rig,
-        gather.fetch(&shared, &units, conn, (CellId(1), AdmitAt::New), &program, at),
+        gather.fetch(
+            &shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(1), AdmitAt::New),
+            &program,
+            at,
+        ),
     );
     let handle = match fetched {
         Ok(Fetched::Inline(handle)) => handle,
@@ -1125,7 +1132,14 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     assert_eq!((pair.pk, &text[..]), (&pk[..], &br#"{"v":2,"small":true}"#[..]), "its pair");
     let refused = polled(
         &mut rig,
-        gather.fetch(&shared, &units, conn, (CellId(1), AdmitAt::New), &stale, at),
+        gather.fetch(
+            &shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(1), AdmitAt::New),
+            &stale,
+            at,
+        ),
     );
     let Err(failure) = refused else { panic!("a refused fetch answered a record") };
     assert_eq!(arm(&failure), 4, "the gate's refusal, its class `Unbound`");
@@ -1167,12 +1181,18 @@ fn fetch_own(
 ) -> (Answered, Option<(Vec<u8>, String)>) {
     let shared = &rig.cells[usize::from(cell)].plane.shared;
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let mut entry = PageEntry::take(shared, ConnKey { slot: 0, generation: 0 });
     let at = FetchAt { sent: Some(record), record };
     let mut gather = gather(&node(), 3);
     let fetched = {
-        let fetch =
-            pin!(gather.fetch(shared, &units, conn, (CellId(cell), AdmitAt::New), program, at));
+        let fetch = pin!(gather.fetch(
+            shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(cell), AdmitAt::New),
+            program,
+            at
+        ));
         match fetch.poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(fetched) => fetched,
             Poll::Pending => panic!("the own cell's fetch awaits nothing"),
@@ -1345,14 +1365,14 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the cancelled stream's slot is free");
     let mut out = false;
-    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out() > 0);
     assert!(!out, "the connection's stream entry is free");
 }
 
 /// Whether a stream entry of cell 0's connections is out.
 fn entry_out(rig: &Rig) -> bool {
     let mut out = false;
-    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out() > 0);
     out
 }
 

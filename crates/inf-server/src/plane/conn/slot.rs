@@ -363,11 +363,11 @@ mod tests {
 
     /// A slab entry's bytes: what every admitted connection costs its cell (L5),
     /// its queue, capped, with its byte account among them (ADR-0229 D7), its reply account, the
-    /// output's block list in it (ADR-0229 D8), the context's owner mark (ADR-0229 D5), and the
-    /// word of a reader that is open (ADR-0229 D7).
+    /// output's block list in it (ADR-0229 D8), its stream budget's list of free entries and the
+    /// context's owner mark (ADR-0229 D5), and the word of a reader that is open (ADR-0229 D7).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {
-        assert_eq!(size_of::<Conn>(), 440);
+        assert_eq!(size_of::<Conn>(), 456);
     }
 }

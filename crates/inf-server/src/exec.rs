@@ -324,6 +324,10 @@ pub struct NodeState {
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
+    /// The stream opens this cell refused with every slot held by a reader
+    /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
+    /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
+    pub reply_stream_opens_refused: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
@@ -458,6 +462,10 @@ pub struct NodeState {
     /// charged since boot (ADR-0229 D8; cell scope, `# Tripwires`): its
     /// output's blocks, its promised receivers and its waiting frames.
     pub conn_reply_bytes_max: Cell<u64>,
+    /// The most stream entries any connection of this cell has had out since
+    /// boot, each reserved for a remote op or its stream's (ADR-0229 D5; cell
+    /// scope, `# Tripwires`).
+    pub conn_streams_max: Cell<u64>,
     /// Commands and queued replies this cell's pumps held outside dispatch
     /// for want of room in their connection's reply account (ADR-0229 D8;
     /// cell scope, `# Tripwires`).

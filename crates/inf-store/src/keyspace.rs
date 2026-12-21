@@ -2519,6 +2519,13 @@ impl Keyspace {
         self.holds.retained_read(now_ms, counts).clone()
     }
 
+    /// The counters of the caps an open meets and of a writer's step at the
+    /// retained cap, over the cell's life (ADR-0229 D9).
+    #[must_use]
+    pub fn reply_counts(&self) -> crate::ReplyCounts {
+        self.holds.counts()
+    }
+
     /// Whether the account has a Queued version: a release turn's drain
     /// is handed even empty then (ADR-0229 A2 rule 4).
     #[must_use]

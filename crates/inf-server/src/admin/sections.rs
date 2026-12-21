@@ -580,9 +580,11 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
-    // The most any connection's reply account was charged, and the commands
-    // held for want of room in one (ADR-0229 D8; cell scope).
+    // The most any connection's reply account was charged and the most of its
+    // stream entries out, and the commands held for want of room in one
+    // (ADR-0229 D5, D8; cell scope).
     push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
     push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
     push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
@@ -628,8 +630,11 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
     scan_lines(text, node);
     query_lines(text, node);
-    // The producer's streams in use (ADR-0229 D3).
+    // The producer's streams in use and the opens its slots refused (ADR-0229
+    // D3, D9).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
+    let refused = node.reply_stream_opens_refused.get();
+    push(text, &format!("reply_stream_opens_refused:{refused}"));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
     // the reply/command pools were the last unattributed malloc
     // consumers — the warm-up-grower hypothesis instrument, read

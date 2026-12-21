@@ -82,6 +82,10 @@ fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
         assert!(walked <= charged, "reply-uncharged: {walked} B held, {charged} B charged");
         assert!(charged <= (N * inf_fabric::limits::REPLY_CHUNK_BYTES_MAX) as u64, "reply-bound");
     }
+    let requests = rig.cells[0].plane.shared.fabric.borrow().request_bytes().0;
+    assert_eq!(requests, 0, "opening-credit: an open stream holds its request's pair bytes");
+    let noted = rig.cells[0].plane.shared.node.conn_streams_max.get();
+    assert_eq!(noted, most as u64, "budget-gauge: the entries out at the most");
     assert_eq!(most, N, "budget-engaged: the streams open at the most, {} asked", N + 1);
     rig.hold_sends(0, CLIENT, false);
     let mut want = reply.repeat(N + 1);
@@ -182,13 +186,20 @@ fn close_at(at: At, by: By) {
     rig.rounds(16);
     rig.freeze(1, false);
     rig.hold_sends(0, CLIENT, false);
-    rig.rounds(512);
+    // A closed queue runs one command a turn, each stream's Cancel a round trip on the pair's one
+    // progress credit.
+    let mut rounds = 0;
+    while streams(&rig) != (0, asked as u64) && rounds < ROUNDS_MAX {
+        rig.rounds(1);
+        rounds += 1;
+    }
+    rig.rounds(16);
     let (in_use, opened) = streams(&rig);
     assert_eq!((in_use, opened), (0, asked as u64), "stream-leaked: {at:?} {by:?}");
     assert_eq!(rig.cells[0].plane.reply_stray_results(), 0, "stray: {at:?} {by:?}");
     let mut left = 0;
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        left += usize::from(conn.streams.out());
+        left += conn.streams.out();
     });
     assert_eq!(left, 0, "budget-kept: a slot stayed with an entry out, {at:?} {by:?}");
     let draining = rig.cells[0].plane.shared.conns.borrow().draining();
@@ -234,4 +245,70 @@ fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
     rig.rounds(16);
     let want = format!("-{refusal}\r\n+PONG\r\n");
     assert_eq!(String::from_utf8_lossy(&rig.written(0, LATE)), want, "refusal: typed, and open");
+    let counts = rig.cells[1].plane.shared.store.borrow().reply_counts();
+    assert_eq!(counts.opens_refused, 1, "refusal: counted at the owner");
+    let noted = rig.cells[0].plane.shared.node.conn_streams_max.get();
+    assert_eq!(noted, N as u64, "a refused open gave its entry back");
+}
+
+/// A stream whose receiver's memory is refused is cancelled at its producer, and its command
+/// answers one whole `-TRYAGAIN` with no byte served (ADR-0229 D4): the commands beside it, and
+/// their streams, do not notice.
+#[test]
+fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(2));
+    let pipeline = [frame(&[b"JSON.GET", &key]).repeat(3), frame(&[b"PING"])].concat();
+    rig.send(0, CLIENT, &pipeline);
+    let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    let line = format!("-{refusal}\r\n");
+    let want = [&reply[..], line.as_bytes(), &reply, b"+PONG\r\n"].concat();
+    read_whole(&mut rig, CLIENT, &want);
+    let fired = fault::fired(crate::fault::REPLY_RECEIVER_REFUSED);
+    fault::disarm_all();
+    assert_eq!(fired, 1, "engagement: one receiver refused");
+    assert_eq!(streams(&rig), (0, 3), "stream-leaked: the refused stream's slot");
+}
+
+/// An op whose waiter was dropped (ADR-0229 D5): its `StreamReady` opens the entry FABRIC-IN
+/// cancels, with no relay, and the entry returns at the Cancel's result; an outcome that is no
+/// stream returns it at once. A connection that closes meanwhile keeps its slot until then.
+#[test]
+fn an_orphans_stream_is_cancelled_and_its_slot_retires_after_it() {
+    for opens in [true, false] {
+        let mut rig = Rig::new(2);
+        let (doc, _) = stored(&mut rig);
+        let key = if opens { doc } else { rig.key_on(1, "absent") };
+        rig.accept(0, CLIENT);
+        let shared = Rc::clone(&rig.cells[0].plane.shared);
+        let mut keys = Vec::new();
+        shared.conns.borrow_mut().for_each_keyed_mut(|key, _| keys.push(key));
+        let [conn] = keys[..] else { panic!("one connection on cell 0") };
+        let units = shared.gate.borrow().units(4).expect("a task's units");
+        let opener = stream_consumer::take_entry(&shared, conn);
+        let argv: [&[u8]; 2] = [b"JSON.GET", &key];
+        let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
+        let sent = try_send_apply(&shared, &units, CellId(1), client, resp2, 0, &argv, opener);
+        let SendNow::Sent(waiter) = sent else { panic!("staged on a free pair") };
+        drop(waiter);
+        rig.reset(0, CLIENT);
+        rig.freeze(1, true);
+        rig.rounds(4);
+        assert_eq!(entries_out(&rig), 1, "slot-early: it retired with its entry out");
+        rig.freeze(1, false);
+        rig.rounds(32);
+        assert_eq!(streams(&rig), (0, u64::from(opens)), "stream-leaked: the orphan's slot");
+        assert_eq!(rig.cells[0].plane.shared.conns.borrow().live(), 0, "slot-kept: {opens}");
+    }
+}
+
+/// The entries out over cell 0's connections.
+fn entries_out(rig: &Rig) -> u32 {
+    let mut out = 0;
+    let conns = &rig.cells[0].plane.shared.conns;
+    conns.borrow_mut().for_each_mut(|conn| out += conn.streams.out());
+    out
 }

@@ -116,8 +116,10 @@ mod json_gather;
 mod split;
 mod stop;
 pub use stop::{StopPhase, StopReport};
+mod stream_budget;
 mod stream_consumer;
-use stream_consumer::{ConsumerStreams, route_stream_result};
+use stream_budget::StreamBudget;
+use stream_consumer::route_own_op;
 mod stream_hooks;
 // A producer streams only `JSON.GET`'s whole form, so it carries its feature.
 #[cfg(feature = "doc")]
@@ -137,7 +139,7 @@ use conn::{
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
-    FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
+    FanLegs, FanReserve, Opener, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
@@ -153,7 +155,7 @@ use fabric::{
 pub use json_gather::parse_json_mget_leg;
 use ns_ddl::{
     SendNow, SendRefused, Sent, dispatch_ns, program_ckpt, program_ns_ddl, send_apply,
-    send_apply_ns, send_fan_leg, try_send_apply,
+    send_apply_ns, send_fan_leg, send_streamed, try_send_apply,
 };
 use publish::{
     SubNotes, dispatch_pubsub, enforce_output_cap, flush_sub_deltas, handle_pubsub_apply,
@@ -2047,7 +2049,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let token = fabric.next_token();
         // A general send: a refusal, the reserve's included, keeps the
         // socket local, as a peer without credit always did.
-        if fabric.stage_general(Turn::Fresh(to), &PointOp::adopt_conn(token, fd)).is_err() {
+        if fabric.stage_general(Turn::Fresh(to), &mut PointOp::adopt_conn(token, fd)).is_err() {
             return false;
         }
         shared.adopt_acks.borrow_mut().push(token.0);
@@ -2108,7 +2110,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             };
             let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
             let link = Link::new(fd, now_ms, receivers);
-            Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits))
+            let streams = StreamBudget::new(crate::limits::conn_streams(self.shared.cells));
+            Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });
         let Some(key) = inserted else {
             // Admission bound (batch 12): the slab is full below
@@ -2559,15 +2562,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// The most bytes one connection of this cell holds in its output's
-    /// blocks, its waiting frames and its stream's receiver, walked over the
+    /// blocks, its waiting frames and its streams' receivers, walked over the
     /// buffers between two iterations (ADR-0229 D8): the simulator compares
     /// it with `conn_reply_bytes_max`. The replies in a pump's window are its
     /// future's own and are not walked.
     pub fn conn_reply_bytes_for_sim(&self) -> u64 {
         let mut most = 0;
         self.shared.conns.borrow_mut().for_each_mut(|conn| {
-            let receiver = conn.streams.receiver_capacity();
-            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receiver);
+            let receivers = conn.streams.receivers_capacity();
+            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receivers);
             most = most.max(held.unwrap_or(0) as u64);
         });
         most

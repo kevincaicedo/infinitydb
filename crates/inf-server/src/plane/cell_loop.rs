@@ -1248,8 +1248,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let wakes = &mut self.stream_wakes;
         #[cfg(feature = "doc")]
         let produced = &mut self.producer_out;
-        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, routed| {
-            let Some(op) = route_stream_result(shared, from, op, routed, wakes) else { return };
+        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, returned| {
+            let own = (op, returned);
+            let Some(op) = route_own_op(shared, now, from, own, wakes, &mut orphans) else {
+                return;
+            };
             #[cfg(feature = "doc")]
             let Some(op) = stream_producer::route_stream_step(shared, from, op, produced) else {
                 return;
@@ -1271,9 +1274,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
-        // A landed result's pump, and a granted slot's list head, wake once
-        // the drain has given the fabric back.
-        self.stream_wakes.wake(cx.executor, &shared.step_waiters);
+        // A landed result's pump and a granted slot's list head wake, and an
+        // opened stream's first step is staged, once the drain has given the
+        // fabric back.
+        self.stream_wakes.settle(shared, cx.executor);
         // The stall clock reads this pass's one clock reading before any
         // Prepared of the pass; a drain that spent its budget may have left
         // a `Next` in the ring, so the pass takes no stalled stream
@@ -2069,6 +2073,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.query.set(self.shared.query.counters());
         #[cfg(feature = "doc")]
         node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
+        let counts = self.shared.store.borrow().reply_counts();
+        node.reply_stream_opens_refused.set(counts.opens_refused);
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:

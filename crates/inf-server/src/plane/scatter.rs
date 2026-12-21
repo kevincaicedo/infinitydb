@@ -2,7 +2,6 @@
 //! `KEYS`, `SCAN`, `RANDOMKEY`, `MSETNX`, the cross-cell `MOVE` (ADR-0110)
 //! — and the typed reply parsers the folds and `exec` share.
 
-use super::stream_consumer::{EntryTaken, give_back_entry};
 use super::*;
 
 // ---- fabric-program helpers (M1-S02) -------------------------------------------
@@ -345,7 +344,10 @@ pub(super) async fn scatter_send<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 /// A command whose keys have one remote owner, shipped whole to it under
 /// `scope`: the owner executes it and its reply is the client's, staged as
 /// one remote op of the connection's window. The one single-owner send of
-/// both dispatch sites and of a `JSON.MGET` whose keys share an owner.
+/// both dispatch sites and of a `JSON.MGET` whose keys share an owner. A
+/// `STREAMED` row's carries the stream entry its connection took for it, so
+/// its reply may be a stream (ADR-0229 D5).
+#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
 pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -354,38 +356,15 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     db: u16,
     scope: ScatterScope,
     argv: &[&[u8]],
+    opener: Option<Opener>,
 ) -> PendingReply<'u> {
-    match scatter_send(shared, units, owner, proto, db, scope, argv).await {
+    let sent = match opener {
+        Some(opener) => send_streamed(shared, units, owner, proto, db, scope, argv, opener).await,
+        None => scatter_send(shared, units, owner, proto, db, scope, argv).await,
+    };
+    match sent {
         Ok(waiter) => PendingReply::Remote { waiter, proto },
         Err(refused) => PendingReply::Done(refused.into_reply(shared, proto)),
-    }
-}
-
-/// A `STREAMED` row's single-owner send, in a numbered database or a named
-/// namespace, with the connection's stream entry it took before the send
-/// (ADR-0229 D5): a send refused gives the entry back.
-#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
-pub(super) async fn send_streamed<
-    'u,
-    O: PlaneObserver + 'static,
-    F: SegmentFs + Clone + 'static,
->(
-    shared: &'u Rc<Shared<O, F>>,
-    units: &'u GateUnits,
-    key: ConnKey,
-    owner: CellId,
-    proto: Protocol,
-    db: u16,
-    scope: ScatterScope,
-    argv: &[&[u8]],
-    entry: EntryTaken,
-) -> PendingReply<'u> {
-    match scatter_send(shared, units, owner, proto, db, scope, argv).await {
-        Ok(waiter) => PendingReply::Streamed { waiter, proto, to: owner, entry },
-        Err(refused) => {
-            give_back_entry(shared, key, Some(entry));
-            PendingReply::Done(refused.into_reply(shared, proto))
-        }
     }
 }
 

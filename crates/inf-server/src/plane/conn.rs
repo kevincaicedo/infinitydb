@@ -9,6 +9,7 @@ mod queue;
 mod reader;
 mod slot;
 
+use super::stream_budget::{EntryTaken, OpenEntry};
 pub(super) use account::{ConnReplyBytes, ReplyGrant, ReplySink, Wants};
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
@@ -26,12 +27,11 @@ pub enum OwnedOutcome {
     Nil,
     Bool(bool),
     Err(ErrCode),
-    /// The owner's reply is a stream it holds (ADR-0229 D4): its identity
-    /// and its frame's measured bytes. Only a send that took its
-    /// connection's stream entry pulls it; any other holder answers the
-    /// fabric refusal.
+    /// The owner's reply is a stream it holds (ADR-0229 D4), open at its
+    /// connection's entry, with its frame's measured bytes. Only an op sent
+    /// with an entry has one: any other waiter answers the fabric refusal.
     Stream {
-        stream: inf_fabric::StreamId,
+        entry: super::stream_budget::OpenEntry,
         length: u64,
     },
 }
@@ -164,9 +164,10 @@ pub(super) struct Conn {
     /// back to this cell can pair the publisher's own frames with its
     /// own reply. Never advances for unsubscribed publishers.
     pub(super) publish_seq: u64,
-    /// The connection's one stream entry and its receiver (ADR-0229 D5),
-    /// made with its task and freed with it: FABRIC-IN reaches it by key.
-    pub(super) streams: ConsumerStreams,
+    /// The connection's stream entries and their receivers (ADR-0229 D5),
+    /// made with its task and freed with it: FABRIC-IN reaches one by key
+    /// and index, and the slot retires with every one free.
+    pub(super) streams: StreamBudget,
     /// Its open reservation's names: the kind, and how many of its context's
     /// names of that kind are theirs, the last ones. Set in the borrow that
     /// adds them and cleared by [`Conn::confirm`], so the step that ends its
@@ -564,6 +565,7 @@ impl Conn {
         queue: ConnQueue,
         link: Link,
         parser: ConnParser,
+        streams: StreamBudget,
     ) -> Conn {
         Conn {
             cx,
@@ -573,7 +575,7 @@ impl Conn {
             // first read of the queue.
             head: HeadWait::Server,
             publish_seq: 0,
-            streams: ConsumerStreams::new(),
+            streams,
             reserving: None,
             slot: Slot::admitted(link, parser),
             #[cfg(inf_canary_closing_slot_sends)]
@@ -669,9 +671,14 @@ impl Conn {
 
     /// The connection's account promises a command its receivers, or gives
     /// its wants back; a slot that cannot send reserves nothing and grants
-    /// at once, so its queue runs to its end (ADR-0229 D8, D10).
+    /// at once, so its queue runs to its end (ADR-0229 D8, D10). In every
+    /// state a command waits while no stream entry is free, whether or not
+    /// it would take one: it is not read before its arm.
     #[inline]
     pub(super) fn reserve(&mut self, wants: Wants) -> Result<ReplyGrant, Wants> {
+        if self.streams.is_full() {
+            return Err(wants);
+        }
         let Some(link) = self.slot.parts().link() else {
             // Canary: a closing slot keeps its charges, and its run-out waits on them.
             if cfg!(inf_canary_reply_charge_kept_on_drop) {
@@ -697,7 +704,8 @@ impl Conn {
             // owes replies, the pump asleep beside them, or running.
             let planted = cfg!(inf_canary_reply_held_sleeps_in_window)
                 || cfg!(inf_canary_reply_held_is_destination);
-            if window_empty || planted {
+            // A full budget is freed by results, not by the client's read.
+            if (window_empty || planted) && !self.streams.is_full() {
                 self.hold(wants);
             }
         })
@@ -735,6 +743,15 @@ impl Conn {
         }
     }
 
+    /// A stream entry for one remote op (ADR-0229 D5), before its send;
+    /// `None` with every one out.
+    pub(super) fn take_entry(&mut self) -> Option<EntryTaken> {
+        let taken = self.streams.take()?;
+        let most = &self.cx.node.conn_streams_max;
+        most.set(most.get().max(u64::from(self.streams.out())));
+        Some(taken)
+    }
+
     /// A grant with no reply to settle.
     pub(super) fn give_back(&mut self, grant: ReplyGrant) {
         if let Some(link) = self.link_mut() {
@@ -752,17 +769,18 @@ impl Conn {
     /// Whether the bytes entered `out`.
     pub(super) fn copy_chunk(
         &mut self,
+        entry: &OpenEntry,
         grant: &mut Option<ReplyGrant>,
         head: Option<&[u8]>,
         last: bool,
     ) -> bool {
         let Some(link) = self.slot.parts().link() else {
             if !last {
-                self.streams.consume();
+                self.streams.consume(entry);
             }
             return false;
         };
-        let (proto, chunk) = (self.cx.proto, self.streams.receiver());
+        let (proto, chunk) = (self.cx.proto, self.streams.receiver(entry));
         if last {
             let Some(grant) = grant.take() else {
                 debug_assert!(false, "a stream's grant is spent by its last chunk");
@@ -773,7 +791,7 @@ impl Conn {
             let stays = grant
                 .as_ref()
                 .is_none_or(|grant| link.replies.copy_chunk(grant, proto, head, chunk));
-            self.streams.copied(stays);
+            self.streams.copied(entry, stays);
         }
         link.note_charge(&self.cx.node);
         true
@@ -795,13 +813,15 @@ impl Conn {
     /// Whether the copied chunk's bytes left `out`, or the slot stopped
     /// sending: the receiver is then free and the stream Idle. While they
     /// have not, the head waits on the client's read.
-    pub(super) fn stream_sent(&mut self) -> bool {
-        if self.slot.parts().link().is_some_and(|link| link.replies.chunk_waits()) {
+    pub(super) fn stream_sent(&mut self, entry: &OpenEntry) -> bool {
+        let link = self.slot.parts().link();
+        let sends = link.is_some();
+        if link.is_some_and(|link| link.replies.chunk_waits()) {
             self.head = HeadWait::Destination(Awaits::Chunk);
             return false;
         }
         debug_assert_eq!(self.head, HeadWait::Server, "the take that woke the pump wrote it");
-        self.streams.sent();
+        self.streams.sent(entry, sends);
         true
     }
 
@@ -1077,7 +1097,7 @@ impl Conn {
             HeadWait::None | HeadWait::Destination(Awaits::Chunk) => true,
             // Canary: a close wakes no pump that holds a command.
             HeadWait::Destination(Awaits::Room(_)) => !cfg!(inf_canary_reply_close_leaves_held),
-            HeadWait::Server => self.streams.out(),
+            HeadWait::Server => self.streams.out() > 0,
         };
         wakes.then(|| self.take_pump())
     }
