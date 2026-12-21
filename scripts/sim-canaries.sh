@@ -327,17 +327,6 @@ rows=(
   # inline without reading its type, so a GET beside a read that promoted
   # a blob's 24-byte reference serves the reference (phase 7d's pair).
   "inf_canary_promoted_extent_inline m4-tiered PROMOTED-EXTENT"
-  # A cold record's identity after a wait. The recheck of a write or a delete
-  # takes the first cold slot of the fingerprint for the key's: a key behind a
-  # neighbour of its hash is never deleted, only answered `BUSY`.
-  "inf_canary_recheck_first_candidate m4-tiered NEIGHBOUR"
-  "inf_canary_recheck_first_candidate crate-test inf-server lib a_cold_key_behind_its_neighbour_is_deleted a cold key took its neighbour for itself"
-  # A candidate that no longer stands first is excluded with its bytes unread:
-  # a neighbour that goes cold during the read hides the key.
-  "inf_canary_retry_excludes_unread m4-tiered NEIGHBOUR"
-  "inf_canary_retry_excludes_unread crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
-  # GETDEL answers the value its resolve copied, not the one its delete ends.
-  "inf_canary_getdel_value_kept crate-test inf-server lib getdel_answers_the_value_its_delete_ends an acknowledged value was deleted unread"
   # ADR-0139 D2 rule 2 at the wire tier: the alias view is always empty,
   # so `DEL` of one alias takes the shared entry from the survivor — the
   # `m45-backfill` alias leg's from-scratch truth must see it.
@@ -1875,6 +1864,9 @@ ordered_rows=(
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
   "inf_canary_gated_pump_extra m0-smoke gated-tasks-full-at-assembly"
+  # GETDEL answers the value its delete ends. Planted, it answers the one its resolve copied,
+  # which a write in place has replaced during the read of a shadow twin.
+  "inf_canary_getdel_value_kept crate-test inf-server lib getdel_answers_the_value_its_delete_ends an acknowledged value was deleted unread"
   # A lost index bracket closes its indexes at its guard's exit, before any other begin (ADR-0139
   # A1.1). Planted, the exit does not look, and the loss waits for the store's next begin.
   "inf_canary_guard_exit_misses crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed"
@@ -2793,6 +2785,11 @@ ordered_rows=(
   # the dropped namespace's tier files are still on the disk.
   "inf_canary_receipt_jobs_out_ignored crate-test inf-server lib a_drained_namespaces_receipt_waits_for_its_jobs_out RECEIPT_WITH_JOBS_OUT:"
   "inf_canary_receipt_jobs_out_ignored m4-ns-lifetimes HELD-WORKER"
+  # A write and a delete ask, after a wait, whether the record they chose still stands. Planted,
+  # the recheck takes the first cold slot of the key's fingerprint for it: a key behind a
+  # neighbour of its hash is never deleted, only answered `BUSY`.
+  "inf_canary_recheck_first_candidate m4-tiered NEIGHBOUR"
+  "inf_canary_recheck_first_candidate crate-test inf-server lib a_cold_key_behind_its_neighbour_is_deleted a cold key took its neighbour for itself"
   # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
   # so no room waits on it and no refusal fires: the model sees the record's key absent.
   "inf_canary_recover_skip_unapplied crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE at"
@@ -3167,6 +3164,11 @@ ordered_rows=(
   # ADR-0156 D4: a worker pass runs at most 8 jobs. Planted, it ignores them,
   # and the full pass's step unlinks 16 tier files.
   "inf_canary_retire_worker_unpaced m4-ns-lifetimes RETIRE-STEP"
+  # A cold record is passed over only once its bytes named another key. Planted, one that no
+  # longer stands first is passed over unread: a neighbour that goes cold during the read hides
+  # the key.
+  "inf_canary_retry_excludes_unread m4-tiered NEIGHBOUR"
+  "inf_canary_retry_excludes_unread crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
   # ADR-0157 D3: a backing owner dropped before its retirement leaks
   # silently instead of failing stop.
   "inf_canary_ring_drop_live_silent crate-test inf-fabric lib a_backing_dropped_before_its_retirement_fails_stop FAIL_STOP_MISSING:"
