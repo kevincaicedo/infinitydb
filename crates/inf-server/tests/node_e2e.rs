@@ -1195,7 +1195,7 @@ impl Node {
             while !control.recovery_board().all_ready() {
                 // A cell thread that exited during recovery panicked on
                 // its boot error (fail-stop): report that now, with
-                // the refusal on stderr, instead of a 30 s timeout.
+                // the refusal on stderr, instead of a timeout.
                 assert!(
                     !node.handles.any_finished(),
                     "a cell thread exited during recovery (fail-stop — see stderr)"
@@ -4234,6 +4234,19 @@ fn scrape_u64(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The writes of one lap of a loop that writes until its node reports what it
+/// waits for, `written` so far: 64, and past 8,192 one each 20 ms. At 4 KiB a
+/// write that is 32 MiB and then 200 KiB/s, so a lap still moves what is waited
+/// for, and a wait that runs to its hang bound writes tens of MiB, not the disk.
+fn lap_writes(written: u32) -> u32 {
+    if written < 8_192 {
+        return 64;
+    }
+    #[allow(clippy::disallowed_methods, reason = "test harness thread, not cell code")]
+    std::thread::sleep(Duration::from_millis(20));
+    1
+}
+
 /// Waits until demotion has genuinely pushed records cold. Batch-1 trap
 /// (review remediation, 2026-08-31): cold-ness must be **asserted**
 /// (flush-confirmed bytes past `min_confirmed` AND decommitted pages),
@@ -4582,7 +4595,7 @@ fn a_checkpoint_names_a_ticketed_blob_winner_in_its_image_alone() {
             }
             deadline.check(|| {
                 format!(
-                    "flushed stuck at {confirmed} below the winner's end {winner_end} for 30 s \
+                    "flushed stuck at {confirmed} below the winner's end {winner_end} \
                  ({inflight} rounds in flight)"
                 )
             });
@@ -5462,7 +5475,7 @@ fn bytes_threshold_triggers_a_checkpoint() {
     let deadline = hang::Deadline::hang("a published MANIFEST");
     let mut i = 0u32;
     let info = loop {
-        for _ in 0..64 {
+        for _ in 0..lap_writes(i) {
             let key = format!("evt:{i:06}");
             c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
             read_exactly(&mut c, b"+OK\r\n");
@@ -8325,11 +8338,13 @@ fn everysec_only_cell_skips_pre_zeroing_until_an_always_namespace_exists() {
     // small): no zero byte is ever written, the class stays flush.
     let value = vec![b'z'; 4096];
     let deadline = hang::Deadline::hang("the class's published state");
+    let mut i = 0u32;
     let info = loop {
-        for i in 0..256 {
-            let key = format!("e:{i:05}");
+        for _ in 0..lap_writes(i) {
+            let key = format!("e:{:05}", i % 256);
             c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
             read_exactly(&mut c, b"+OK\r\n");
+            i += 1;
         }
         let info = info_persistence(&mut c);
         if info_field(&info, "rotations_unzeroed") >= 2 || deadline.passed() {
@@ -8349,7 +8364,7 @@ fn everysec_only_cell_skips_pre_zeroing_until_an_always_namespace_exists() {
     let deadline = hang::Deadline::hang("the FUA class");
     let mut i = 0u32;
     let info = loop {
-        for _ in 0..64 {
+        for _ in 0..lap_writes(i) {
             let key = format!("f:{i:05}");
             c.write_all(&cmd(&[b"SET", key.as_bytes(), &value])).expect("write");
             read_exactly(&mut c, b"+OK\r\n");
@@ -11625,7 +11640,7 @@ fn a_tiered_drop_frees_its_origins_tier_files_without_a_restart() {
         }
         deadline.check(|| {
             format!(
-                "tier files of the dropped namespace are still on disk 10 s after its swap, \
+                "tier files of the dropped namespace are still on disk past the bound, \
              (tier files, extents) per cell {now:?}; at the hold {held:?}"
             )
         });

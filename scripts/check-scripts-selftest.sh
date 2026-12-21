@@ -12889,6 +12889,31 @@ std::thread::sleep(Duration::from_millis(20));
 nc_clock "50: a marked counted loop that sleeps is green" "green" '// nextest-clock: three paced probes, no wait
 for _ in 0..3 { probe(); std::thread::sleep(NAP); }
 '
+nc_clock "51: a wait marked a subject in a test not run alone is red" "5: a subject bound not alone" '#[test]
+fn stop() {
+    let took = t0.elapsed();
+    // nextest-clock: the bound is the subject
+    assert!(took < BOUND);
+}
+'
+nc_clock "52: a wait marked a subject in a run-alone test is green" "green" '// nextest-alone: 2 s. The bound is the subject.
+#[test]
+fn stop() {
+    let took = t0.elapsed();
+    // nextest-clock: the bound is the subject
+    assert!(took < BOUND);
+}
+' stop
+nc_clock "53: a duration since an instant under a bound is red" "1: .\.duration_since. compared" 'if Instant::now().duration_since(began) > BOUND { panic!(); }
+'
+nc_clock "54: a duration since the epoch is green" "green" 'let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() > zero;
+'
+nc_clock "55: a condvar wait with a predicate and no hang bound is red" "1: .wait_timeout_while. takes no hang bound" 'cv.wait_timeout_while(guard, Duration::from_secs(5), |held| *held);
+'
+nc_clock "56: a condvar wait with a predicate at the hang bound is green" "green" 'cv.wait_timeout_while(guard, hang::HANG, |held| *held);
+'
+nc_clock "57: a stop value in one string is red" "1: .--shutdown-timeout-ms=5000. states a stop value" 'node.arg("--shutdown-timeout-ms=5000");
+'
 nc_tree # 16: the helper at its path is the one file the rule leaves out
 mkdir -p "$NC_DIR/bins/infinityd/tests/support"
 printf 'let d = Instant::now() + HANG;\n' >"$NC_DIR/bins/infinityd/tests/support/hang.rs"
