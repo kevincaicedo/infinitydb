@@ -1,5 +1,6 @@
-//! RESP command parser (M0-S11): resumable per-connection state over
-//! borrowed input slices.
+//! RESP command parser: per-connection state over borrowed input slices. A
+//! frame that spans feeds accumulates, and each feed parses the accumulated
+//! bytes again from their start.
 //!
 //! ## Mechanical sympathy
 //!
@@ -7,23 +8,23 @@
 //! strings — so length prefixes tell the parser where **every** CRLF must
 //! be. The hot path therefore performs *zero scanning*: SWAR-parse the
 //! count/length digits (`inf_simd::swar_parse_int`), bounds-check the
-//! expected `\r\n`, and slice the payload without ever reading it. SIMD CRLF
-//! scanning (`inf_simd::find_crlf`) is needed only for inline commands (the
-//! telnet/debug path).
+//! expected `\r\n`, and slice the payload without ever reading it. CRLF
+//! scanning (`inf_simd::find_crlf`, a scalar byte loop) is needed only for
+//! inline commands (the telnet/debug path).
 //!
 //! ## Buffer model (the Vortex lesson, adapted to provided buffers)
 //!
-//! Frames wholly inside one `feed` input parse **zero-copy** — argv slices
-//! borrow the wire buffer. A frame spanning recv buffers falls back to a
-//! bounded per-connection accumulator: the partial tail is copied in (the
-//! only copy in the parser), completed by later feeds, and parsed from
-//! there. The accumulator is hard-capped by
-//! [`ParserLimits::max_frame_bytes`] — the frame as a whole, from its
-//! declared layout (ADR-0122 D1) — and each bulk by
-//! [`ParserLimits::max_bulk_bytes`] (`proto-max-bulk-len`); a declared
-//! length over either cap is rejected **from its length line** — a
-//! `$104857600` announcement on a 16 MiB-cap connection fails immediately
-//! without buffering a byte of payload (the bounded-accumulator AC).
+//! While the accumulator is empty, frames wholly inside one `feed` input parse
+//! **zero-copy** — argv slices borrow the wire buffer. A frame spanning recv
+//! buffers falls back to a bounded per-connection accumulator: the partial
+//! tail is copied in, and while the accumulator holds bytes every later feed's
+//! whole input is appended to it and parsed from there. The accumulator is
+//! hard-capped by [`ParserLimits::max_frame_bytes`] — the frame as a whole,
+//! from its declared layout (ADR-0122 D1) — and each bulk by
+//! [`ParserLimits::max_bulk_bytes`] (`proto-max-bulk-len`); a declared length
+//! over either cap is rejected **from its length line** — a `$104857600`
+//! announcement on a 16 MiB-cap connection fails immediately without buffering
+//! a byte of payload (the bounded-accumulator AC).
 //!
 //! ## Retention rule, enforced by lifetimes
 //!
@@ -212,7 +213,8 @@ pub enum Parsed<'a> {
     ProtocolError(WireError),
 }
 
-/// Per-connection resumable parser state.
+/// Per-connection parser state: a frame that spans feeds accumulates and is
+/// parsed again from its start.
 #[derive(Debug)]
 pub struct ConnParser {
     limits: ParserLimits,
@@ -259,7 +261,8 @@ impl ConnParser {
         } else if self.acc.is_empty() {
             Mode::Direct
         } else {
-            // Spanning frame: complete it in the accumulator (the one copy).
+            // Spanning frame: append this whole input to the accumulator and
+            // parse from there.
             self.acc.extend_from_slice(input);
             Mode::Accumulated
         };
