@@ -2724,6 +2724,8 @@ ordered_rows=(
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
   # and one client's 64 KiB SETs queue past the mark and one frame.
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
+  # ADR-0229 D7: the same on the wire, its pump held by a checkpoint while the burst arrives.
+  "inf_canary_queue_bytes_unmarked crate-test infinityd test:queue_burst a_burst_behind_a_checkpoint_queues_the_mark_and_one_frame queue-bound"
   # ADR-0229 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
   # A queued index is in no plan: a write measures the holders and the one building index
@@ -3326,6 +3328,8 @@ ordered_rows=(
   "inf_canary_stopped_feeds_carry m0-capacity reader-bytes --close-leg half-close-stopped"
   # ADR-0229 D7: a stopped reader keeps a buffer unparsed. Planted, it is parsed and queued.
   "inf_canary_stopped_reader_parses m45-request-bytes queue.bound"
+  # ADR-0229 D7: the same on the wire, whose multishot receive posts a tail behind the stop.
+  "inf_canary_stopped_reader_parses crate-test infinityd test:queue_burst a_burst_behind_a_checkpoint_queues_the_mark_and_one_frame queue-bound"
   # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
   # Planted, it counts as passed, and the walk converges without its entries.
   "inf_canary_strike_advances crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the walk converged without the struck document"
