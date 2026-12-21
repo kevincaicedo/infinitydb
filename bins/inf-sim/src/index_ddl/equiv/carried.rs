@@ -196,7 +196,8 @@ fn ask(
     run.call(node, &mut clients.writers[2], &request)
 }
 
-/// Page 1 of each statement, its cursor kept where the page left a rest.
+/// Page 1 of each statement, its cursor kept where the page left a rest. A
+/// wrong page 1 is a probe's red: the `cut-` clauses are the rests' alone.
 pub(super) fn first_pages(
     run: &mut Run<'_>,
     node: &mut Node,
@@ -216,7 +217,7 @@ pub(super) fn first_pages(
         let page = Page::parse(&reply).filter(|page| items.starts_with(&page.items));
         let (Some(page), Some(bound)) = (page, binding(node, ns, index)) else {
             let text = format!("page 1 of {statement:?} is not its rows' first: {}", lossy(&reply));
-            violation(run, "cut-cursor", text);
+            violation(run, "equiv-probe", text);
             return carried;
         };
         let on = page.items.len().checked_sub(1).and_then(|last| asked.rows().nth(last)).cloned();
@@ -228,7 +229,7 @@ pub(super) fn first_pages(
     let statement = "SELECT * FROM ex.SCAN".to_owned();
     let reply = ask(run, node, clients, &statement, None);
     let Some(page) = Page::parse(&reply) else {
-        violation(run, "cut-scan", format!("page 1 answered {:?}", lossy(&reply)));
+        violation(run, "equiv-probe", format!("page 1 answered {:?}", lossy(&reply)));
         return carried;
     };
     if let Some(cursor) = page.cursor {
