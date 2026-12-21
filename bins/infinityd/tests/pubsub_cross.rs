@@ -16,6 +16,8 @@
 //! pump fans back: every reply arrives, `:2`, only while the fan's legs draw
 //! a credit no unanswered publish can hold.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -23,7 +25,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_store::SlotRouter;
 use node::{Node, NodeBinary};
@@ -34,9 +36,6 @@ const PUBLISHES_PER_CONNECTION: usize = 64;
 /// Connections opened to find 40 publishers and a subscriber on each cell,
 /// at most: the kernel spreads them, the test does not place them.
 const CONNECT_ATTEMPTS_MAX: usize = 1_000;
-/// Every reply arrives within this, or the run is stalled.
-const REPLY_DEADLINE: Duration = Duration::from_secs(30);
-
 struct Server {
     child: Node,
     stderr: PathBuf,
@@ -74,7 +73,7 @@ fn spawn() -> (Server, u16) {
         .spawn()
         .expect("spawn infinityd");
     let mut server = Server { child, stderr };
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = server.child.try_wait().expect("try_wait") {
             panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -88,23 +87,24 @@ fn spawn() -> (Server, u16) {
         {
             return (server, port);
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {}", server.text());
+        deadline.check(|| format!("infinityd never came up: {}", server.text()));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 /// A connection and the cell that accepted it, read from `INFO server`'s
 /// `cell:` line.
+#[track_caller]
 fn connect(port: u16) -> (TcpStream, u16) {
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    c.set_read_timeout(Some(REPLY_DEADLINE)).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n").expect("write");
     let mut reader = BufReader::new(c.try_clone().expect("clone"));
     let mut head = String::new();
     reader.read_line(&mut head).expect("bulk header");
     let len: usize = head.trim().strip_prefix('$').expect("a bulk reply").parse().expect("length");
     let mut body = vec![0u8; len + 2];
-    reader.read_exact(&mut body).expect("INFO body");
+    hang::read_reply(&mut reader, &mut body);
     let text = String::from_utf8_lossy(&body);
     let cell = text
         .lines()
@@ -173,8 +173,8 @@ fn two_cells_publishing_to_each_others_channels_answer_every_publish() {
                 let mut seen = 0usize;
                 let mut carry: Vec<u8> = Vec::new();
                 let mut buf = vec![0u8; 64 * 1024];
-                let deadline = Instant::now() + REPLY_DEADLINE * 2;
-                while seen < delivered && Instant::now() < deadline {
+                let deadline = hang::Deadline::hang("a subscriber's messages");
+                while seen < delivered && !deadline.passed() {
                     match sub.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
@@ -208,11 +208,8 @@ fn two_cells_publishing_to_each_others_channels_answer_every_publish() {
     for (cell, conns) in publishers.iter_mut().enumerate() {
         for (index, conn) in conns.iter_mut().enumerate() {
             let mut got = vec![0u8; want.len()];
-            conn.read_exact(&mut got).unwrap_or_else(|e| {
-                panic!(
-                    "cell {cell} publisher {index}: replies stalled past {REPLY_DEADLINE:?}: {e}"
-                )
-            });
+            conn.read_exact(&mut got)
+                .unwrap_or_else(|e| panic!("cell {cell} publisher {index}: replies stalled: {e}"));
             assert_eq!(
                 got,
                 want,

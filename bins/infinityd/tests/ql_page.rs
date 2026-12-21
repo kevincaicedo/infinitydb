@@ -17,16 +17,18 @@
 //! nothing (ADR-0200 D7).
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: usize = 2;
 const DOCS: usize = 250;
@@ -95,7 +97,7 @@ fn start_as(tag: &str, cells: usize, boot: Boot<'_>) -> Server {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         let text = std::fs::read_to_string(&stderr).unwrap_or_default();
         if let Some(status) = child.try_wait().expect("try_wait") {
@@ -116,7 +118,7 @@ fn start_as(tag: &str, cells: usize, boot: Boot<'_>) -> Server {
         {
             return Server { child, port };
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -127,7 +129,7 @@ struct Conn(BufReader<TcpStream>);
 impl Conn {
     fn open(port: u16) -> Option<Conn> {
         let s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+        s.set_read_timeout(Some(hang::HANG)).ok()?;
         Some(Conn(BufReader::new(s)))
     }
 
@@ -154,9 +156,10 @@ impl Conn {
     }
 
     /// One RESP value's bytes, appended to `out`.
+    #[track_caller]
     fn read(&mut self, out: &mut Vec<u8>) {
         let mut line = Vec::new();
-        self.0.read_until(b'\n', &mut line).expect("read");
+        hang::reply(None, || self.0.read_until(b'\n', &mut line));
         out.extend_from_slice(&line);
         let text = String::from_utf8_lossy(&line[1..line.len() - 2]).into_owned();
         match line[0] {
@@ -165,7 +168,7 @@ impl Conn {
                 let len: i64 = text.parse().expect("len");
                 if len >= 0 {
                     let mut payload = vec![0u8; usize::try_from(len).expect("len") + 2];
-                    self.0.read_exact(&mut payload).expect("bulk");
+                    hang::read_reply(&mut self.0, &mut payload);
                     out.extend_from_slice(&payload);
                 }
             }
@@ -228,13 +231,13 @@ fn seed(server: &Server, docs: &[(String, String)]) -> Vec<Vec<u8>> {
             pair
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     loop {
         let reply = c.call(&["INF.QL", RANGE]);
         if reply.starts_with(b"*2\r\n") {
             return pairs;
         }
-        assert!(Instant::now() < deadline, "the index never served: {reply:?}");
+        deadline.check(|| format!("the index never served: {reply:?}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -448,13 +451,13 @@ fn ql_page_errors() {
     let foreign = c.call_bytes(&[b"INF.QL", other.as_bytes(), &token]);
     assert_eq!(foreign, b"-ERR invalid cursor\r\n", "another statement's cursor");
     assert_eq!(c.call(&["INF.IDX", "REBUILD", "by_price", "ON", "docs"]), b"+OK\r\n");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("a stale token");
     loop {
         let stale = c.call_bytes(&[b"INF.QL", RANGE.as_bytes(), &token]);
         if stale == b"-ERR stale query, re-issue the statement\r\n" {
             break;
         }
-        assert!(Instant::now() < deadline, "never stale: {:?}", String::from_utf8_lossy(&stale));
+        deadline.check(|| format!("never stale: {:?}", String::from_utf8_lossy(&stale)));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -577,13 +580,13 @@ fn ql_page_cursor_bound() {
     let create = ["INF.IDX", "CREATE", "by_name", "ON", "docs", "PATH", "$.name", "TYPE", "string"];
     assert_eq!(c.call(&create), b"+OK\r\n");
     let statement = "SELECT COUNT(*) FROM docs WHERE name >= 'a'";
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     let first = loop {
         let reply = c.call(&["INF.QL", statement]);
         if reply.starts_with(b"*2\r\n") {
             break reply;
         }
-        assert!(Instant::now() < deadline, "the index never served: {reply:?}");
+        deadline.check(|| format!("the index never served: {reply:?}"));
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(first.starts_with(b"*2\r\n$1768\r\n"), "the longest token's bulk");
@@ -1045,13 +1048,13 @@ fn limited_ns(server: &Server, ns: &str, limit: Option<u64>, cells: usize) -> Ve
     let index = ["INF.IDX", "CREATE", "by_price", "ON", ns, "PATH", charges::QL_INDEX_PATH];
     assert_eq!(c.call(&[index.as_slice(), &["TYPE", "f64"]].concat()), b"+OK\r\n");
     let ready = format!("SELECT COUNT(*) FROM {ns} WHERE price >= 0");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     loop {
         let reply = c.call(&["INF.QL", &ready]);
         if reply.starts_with(b"*2\r\n") {
             return keys;
         }
-        assert!(Instant::now() < deadline, "{ns}'s index never served: {reply:?}");
+        deadline.check(|| format!("{ns}'s index never served: {reply:?}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1266,7 +1269,7 @@ fn ql_explain() {
     ]);
     // The index serves on this cell once its backfill ends; until then its
     // state is the compiler's line.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     loop {
         let reply = c.call(&["INF.QL", "EXPLAIN", begins]);
         if reply == begins_text {
@@ -1275,7 +1278,7 @@ fn ql_explain() {
         let shown = String::from_utf8_lossy(&reply).into_owned();
         assert!(shown.starts_with("-ERR index 'by_name' is "), "not ready, or its text: {shown}");
         assert!(shown.ends_with("; only ready indexes serve queries\r\n"), "{shown}");
-        assert!(Instant::now() < deadline, "by_name never served: {shown}");
+        deadline.check(|| format!("by_name never served: {shown}"));
         std::thread::sleep(Duration::from_millis(20));
     }
     let range = |rest: &[&'static str]| {
@@ -1402,13 +1405,13 @@ fn query_lines(c: &mut Conn) -> (Vec<u64>, u64) {
 fn fenced(c: &mut Conn, fence: usize, gauge: u64) -> (Vec<u64>, u64) {
     let point = format!("SELECT * FROM docs WHERE $key = 'fence:{fence}'");
     assert_eq!(c.call(&["INF.QL", &point]), b"*2\r\n$-1\r\n*0\r\n", "the fence's page");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("a published fence");
     loop {
         let (lines, now) = query_lines(c);
         if now > gauge {
             return (lines, now);
         }
-        assert!(Instant::now() < deadline, "no MAINTAIN published fence {fence}");
+        deadline.check(|| format!("no MAINTAIN published fence {fence}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -25,6 +25,8 @@
     reason = "test target: the node's stderr file, not cell code (ADR-0144 D5)"
 )]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/info_cells.rs"]
 mod info_cells;
 #[path = "support/node.rs"]
@@ -42,17 +44,6 @@ const CELLS: usize = 4;
 /// `PATH_WALK_ENTRIES_MAX` (ADR-0217 D6), spelled here: a row's shape is
 /// sized against the published limit, not against the engine's constant.
 const ENTRIES_MAX: usize = 1 << 22;
-
-/// A row whose command the meter must end, or whose work must be linear:
-/// its reply's hang bound. A refused walk is seconds on an unoptimized node
-/// beside other tests; without the meter the widest such rows hold their
-/// cell for minutes there.
-const HANG_BOUND: Duration = Duration::from_secs(30);
-
-/// The hang bound of every other exchange: a setup, a control's reply. A
-/// control runs up to 4.2 million entries on an unoptimized node beside other
-/// tests, so its bound is slack.
-const SETUP_BOUND: Duration = Duration::from_secs(60);
 
 const REFUSED: &[u8] = b"-ERR path examined too many entries\r\n";
 
@@ -111,7 +102,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr };
-        let deadline = Instant::now() + SETUP_BOUND;
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             let text = std::fs::read_to_string(&server.stderr).unwrap_or_default();
             if let Some(status) = server.child.try_wait().expect("try_wait") {
@@ -126,7 +117,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -172,12 +163,11 @@ impl Client {
     }
 
     /// At least `count` buffered bytes, or a panic at the hang bound.
-    fn fill(&mut self, count: usize, deadline: Instant, what: &str) {
+    fn fill(&mut self, count: usize, deadline: &hang::Deadline, what: &str) {
         let mut chunk = vec![0u8; 1 << 16];
         while self.buffered.len() < count {
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "{what}: the hang bound passed with no reply");
-            self.stream.set_read_timeout(Some(left)).expect("timeout");
+            deadline.check(|| format!("{what}: {} of {count} bytes", self.buffered.len()));
+            self.stream.set_read_timeout(Some(deadline.left())).expect("timeout");
             match self.stream.read(&mut chunk) {
                 Ok(0) => panic!("{what}: the node closed the connection"),
                 Ok(n) => self.buffered.extend_from_slice(&chunk[..n]),
@@ -189,7 +179,7 @@ impl Client {
     }
 
     /// The bytes of one line and its terminator.
-    fn line(&mut self, deadline: Instant, what: &str) -> Vec<u8> {
+    fn line(&mut self, deadline: &hang::Deadline, what: &str) -> Vec<u8> {
         let mut seen = 0;
         loop {
             if let Some(at) = self.buffered[seen..].windows(2).position(|pair| pair == b"\r\n") {
@@ -202,8 +192,8 @@ impl Client {
 
     /// One RESP2 reply, whole, as its bytes: a bulk's payload and an array's
     /// elements included.
-    fn reply(&mut self, bound: Duration, what: &str) -> Vec<u8> {
-        let deadline = Instant::now() + bound;
+    fn reply(&mut self, what: &str) -> Vec<u8> {
+        let deadline = &hang::Deadline::hang("a reply");
         let mut reply = Vec::new();
         let mut owed: u64 = 1;
         while owed > 0 {
@@ -230,13 +220,13 @@ impl Client {
         reply
     }
 
-    fn call(&mut self, parts: &[&[u8]], bound: Duration, what: &str) -> Vec<u8> {
+    fn call(&mut self, parts: &[&[u8]], what: &str) -> Vec<u8> {
         self.send(parts);
-        self.reply(bound, what)
+        self.reply(what)
     }
 
     fn setup(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        self.call(parts, SETUP_BOUND, "setup")
+        self.call(parts, "setup")
     }
 
     /// A setup command that must answer `+OK`.
@@ -321,8 +311,8 @@ fn assert_refused(server: &Server, what: &str, parts: &[&[u8]]) {
     // `d` is the walked document's key, so the node routes this read to the
     // cell that walks it.
     other.send(&[b"EXISTS", b"d"]);
-    let reply = walker.reply(HANG_BOUND, what);
-    let read = other.reply(HANG_BOUND, "the keyed read behind the walk");
+    let reply = walker.reply(what);
+    let read = other.reply("the keyed read behind the walk");
     assert!(reply == REFUSED, "{what} answered {}", shown(&reply));
     assert_eq!(read, b":1\r\n", "the keyed read behind {what}");
     let before = before.expect("INFO counts the walks a spent meter refused");
@@ -473,7 +463,7 @@ fn matches_past_four_million_elements_answer_their_values() {
     let late = vec![r#"{"v":0}"#; 65_536].join(",");
     let lead = vec!["0"; 4_000_000].join(",");
     set_doc(&mut client, &format!("[{lead},{late}]"));
-    let reply = client.call(&[b"JSON.GET", b"d", b"$[*].v"], HANG_BOUND, "the late matches");
+    let reply = client.call(&[b"JSON.GET", b"d", b"$[*].v"], "the late matches");
     let values = array(65_536, "0");
     let want = format!("${}\r\n{values}\r\n", values.len());
     assert!(reply == want.as_bytes(), "the late matches answered {}", shown(&reply));
@@ -490,7 +480,7 @@ fn a_merge_of_disjoint_keys_answers() {
     set_doc(&mut client, &object(KEYS, "t", "0"));
     let patch = object(KEYS, "p", "1");
     let parts: [&[u8]; 4] = [b"JSON.MERGE", b"d", b"$", patch.as_bytes()];
-    assert_eq!(client.call(&parts, HANG_BOUND, "the merge"), b"+OK\r\n");
+    assert_eq!(client.call(&parts, "the merge"), b"+OK\r\n");
     let members = format!("*1\r\n:{}\r\n", 2 * KEYS);
     assert_eq!(client.setup(&[b"JSON.OBJLEN", b"d", b"$"]), members.as_bytes());
 }
@@ -599,10 +589,10 @@ fn pipelined_commands_within_the_ceiling_all_answer() {
     client.stream.write_all(&command.repeat(8)).expect("write");
     let sent = Instant::now();
     other.send(&[b"EXISTS", b"d"]);
-    assert_eq!(other.reply(SETUP_BOUND, "the keyed read"), b":1\r\n");
+    assert_eq!(other.reply("the keyed read"), b":1\r\n");
     eprintln!("a keyed read behind eight walks waited {:?}", sent.elapsed());
     for n in 0..8 {
-        assert_eq!(client.reply(SETUP_BOUND, "a pipelined walk"), EMPTY, "walk {n}");
+        assert_eq!(client.reply("a pipelined walk"), EMPTY, "walk {n}");
     }
     assert_none_refused(&server);
 }
@@ -628,7 +618,7 @@ fn the_keyed_path_cache_answers_as_before() {
         (b".a", b"$1\r\n1\r\n"),
     ];
     for (path, expected) in reads {
-        let reply = client.call(&[b"JSON.GET", b"k", path], SETUP_BOUND, "a JSON.GET");
+        let reply = client.call(&[b"JSON.GET", b"k", path], "a JSON.GET");
         let shown_path = String::from_utf8_lossy(path);
         assert_eq!(reply, expected, "JSON.GET k {shown_path} answered {}", shown(&reply));
     }
@@ -706,7 +696,7 @@ fn row_argv<'a>(row: &'a charges::Charge, key: &'a str) -> Vec<&'a [u8]> {
 /// One command's reply on `client`, and the refusals it moved on the node.
 fn counted(server: &Server, client: &mut Client, argv: &[&[u8]]) -> (Vec<u8>, u64) {
     let before = server.walks_refused().expect("INFO counts the walks a spent meter refused");
-    let reply = client.call(argv, SETUP_BOUND, "a row's command");
+    let reply = client.call(argv, "a row's command");
     let after = server.walks_refused().expect("INFO counts them still");
     (reply, after - before)
 }

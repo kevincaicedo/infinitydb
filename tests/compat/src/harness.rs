@@ -18,7 +18,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::matrix::{Case, Check};
 use crate::resp::{encode_command, frame_len};
@@ -32,6 +32,9 @@ use crate::resp::{encode_command, frame_len};
 // this file.
 #[path = "../../../bins/infinityd/tests/support/node.rs"]
 pub mod node;
+// The one hang bound of the workspace's tests, which `node` takes from here.
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+pub mod hang;
 
 use node::{Node, NodeBinary};
 
@@ -87,12 +90,6 @@ pub struct ProcessGuard {
 /// Bytes of the kept log printed on failure.
 const LOG_TAIL_BYTES: usize = 16 * 1024;
 
-/// The hang bound on a harness connection's reads, on a compat test's reads
-/// of a node and on a node's readiness wait: it ends a hang and decides no
-/// verdict (ADR-0200 D7). A four-cell node beside a loaded box can answer
-/// past 5 s, so the bound is the readiness wait's 30 s.
-pub const HANG_BOUND: Duration = Duration::from_secs(30);
-
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         // Whether the process ended on its own before the test did — a
@@ -132,15 +129,15 @@ impl ProcessGuard {
         self.process.id()
     }
 
-    /// Waits up to `timeout` for the process to exit on its own; `None`
+    /// Waits up to the hang bound for the process to exit on its own; `None`
     /// when it is still running (a refusal a test asserts on must exit).
-    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + timeout;
+    pub fn wait_exit(&mut self) -> Option<ExitStatus> {
+        let deadline = hang::Deadline::hang("the process's exit");
         loop {
             if let Ok(Some(status)) = self.process.try_wait() {
                 return Some(status);
             }
-            if Instant::now() >= deadline {
+            if deadline.passed() {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -203,11 +200,11 @@ pub fn reserve_port() -> u16 {
 /// (the dockerized CI oracle). Panics if the address never answers —
 /// CI asked for a pinned oracle, so silently skipping would be a lie.
 fn connect_external(addr: &str) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection");
     let stream = loop {
         match TcpStream::connect(addr) {
             Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => {
+            Err(_) if !deadline.passed() => {
                 // Test orchestration thread — not cell code.
                 #[allow(clippy::disallowed_methods)]
                 std::thread::sleep(Duration::from_millis(50));
@@ -215,7 +212,7 @@ fn connect_external(addr: &str) -> TcpStream {
             Err(e) => panic!("INF_COMPAT_ORACLE_ADDR={addr} never answered: {e}"),
         }
     };
-    stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     stream
 }
 
@@ -263,14 +260,14 @@ fn spawn_redis() -> (ProcessGuard, TcpStream) {
             );
         });
     let mut guard = ProcessGuard { process: Spawned::Oracle(child), scratch: Some(dir), log: None };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection");
     let stream = loop {
         if let Some(status) = guard.process.try_wait().expect("poll Redis oracle") {
             panic!("redis-server exited before readiness: {status}");
         }
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => {
+            Err(_) if !deadline.passed() => {
                 // Test orchestration thread waiting on a child process —
                 // not cell code (the deny-list protects the data plane).
                 #[allow(clippy::disallowed_methods)]
@@ -279,7 +276,7 @@ fn spawn_redis() -> (ProcessGuard, TcpStream) {
             Err(e) => panic!("redis-server never came up on {port}: {e}"),
         }
     };
-    stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     (guard, stream)
 }
 
@@ -392,7 +389,7 @@ pub fn candidate() -> Option<NodeBinary> {
 /// Spawns `bin` on an explicit `port` and waits for readiness. `Err`
 /// carries the story when the process exits before answering `PING`
 /// (its status and log tail); a process that neither answers nor exits
-/// within 30 s panics with the log tail. A `PONG` is only readiness when
+/// within the hang bound panics with the log tail. A `PONG` is only readiness when
 /// `INFO server:process_id` names the spawned child (batch 61): a foreign
 /// node already on the port answers first, before the child reaches its
 /// owned-port refusal, and pre-fix the test was silently paired with it.
@@ -411,7 +408,7 @@ pub fn infinityd_at(
 ) -> Result<(ProcessGuard, TcpStream), String> {
     let mut guard = spawn_infinityd_at(bin, cells, port, scratch_base);
     let dir = guard.scratch.clone().expect("spawned node has a scratch dir");
-    let deadline = Instant::now() + HANG_BOUND;
+    let deadline = hang::Deadline::hang("the node's boot");
     let stream = loop {
         if let Ok(Some(status)) = guard.process.try_wait() {
             let log = std::fs::read_to_string(dir.join("infinityd.log")).unwrap_or_default();
@@ -419,12 +416,12 @@ pub fn infinityd_at(
                 "infinityd exited before answering PING on {port}: {status}; log tail:\n{log}"
             ));
         }
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             let log = std::fs::read_to_string(dir.join("infinityd.log")).unwrap_or_default();
             panic!("infinityd never answered PING on {port}; log tail:\n{log}");
         }
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
-            s.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+            s.set_read_timeout(Some(hang::HANG)).expect("timeout");
             if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
                 let mut buf = Vec::new();
                 // A reset or EOF here is a foreign socket on the port or a

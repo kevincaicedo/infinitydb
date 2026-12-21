@@ -2025,6 +2025,10 @@ ordered_rows=(
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
   # So is a commit half whose diff walks an alias group past its bound, `Over`.
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_over_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
+  # A start and a writer take the wait their lock was given (CR-A240-05). Planted, each takes the
+  # box-wide lock's: 300 s, which its test's own bound meets, and 120 s.
+  "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock a_foreign_exclusive_holder_times_a_start_out"
+  "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock the_writers_deadline_frees_what_it_took ASK_WAITED_THE_DEFAULT:"
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
@@ -2473,6 +2477,12 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # A gate run's exit and its label follow its generator probe (ADR-0240 A1). Planted, a probe
+  # that is no plateau does not fail the run, a change under 5 % reads GENERATOR-LIMITED, or
+  # no run ever reads PLATEAU, which is red at the test's hang bound.
+  "inf_canary_probe_exit_ignored crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_EXIT:"
+  "inf_canary_probe_label_wrong crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_LABEL:"
+  "inf_canary_probe_never_plateau crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions runs read PLATEAU:"
   # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
   # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
   "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"
@@ -2699,6 +2709,11 @@ ordered_rows=(
   # A queued index is in no plan: a write measures the holders and the one building index
   # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
   "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
+  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline, on injected time
+  # and at the binary. Planted, a cell drains 11 s after its stop is asked for.
+  "inf_canary_quiet_drain_slow crate-test inf-sim/dst test:tier_turn a_quiet_drain_ends_within_the_shipped_stop_deadline STOP-DEFAULT"
+  "inf_canary_quiet_drain_slow crate-test infinityd test:graceful_stop a_quiet_stop_at_the_shipped_default_exits_zero QUIET_STOP:"
+  "inf_canary_quiet_drain_slow m2-clean-stop STOP-DEFAULT"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
@@ -3133,8 +3148,8 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
   # At the wire (the storm's `live` leg, ADR-0241 D6): planted, no leg parks, and 63 drains
-  # begun together meet in one loop iteration on the scanned cell, its p99.9 past 2 ms.
-  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-red --leg live --drains 63"
+  # begun together walk the scanned cell as fast as it runs them, its tokens past the pace's.
+  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-rate --leg live --drains 63"
   # A walk's units past its quota push the next token (ADR-0241 A2.1), and a fire
   # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
   "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"
@@ -3235,16 +3250,26 @@ ordered_rows=(
   # The schedule property's two keys in one bracket keep the build's rows off the held sum.
   # Planted, a second key is refused for the first key's build rows.
   "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the keys applied"
+  # `main` holds the node's bound on a stop: no cell need read its deadline (ADR-0231 D3).
+  # Planted, the bound ends nothing, and a node whose every cell is held runs on.
+  "inf_canary_stop_bound_never crate-test infinityd test:graceful_stop a_held_cell_ends_the_stop_at_the_nodes_bound HELD_CELL_NO_EXIT:"
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
+  # The node's last line is a thread's of its own (ADR-0231 D3). Planted, `main` writes it, and a
+  # full standard error nobody reads holds the exit.
+  "inf_canary_stop_line_on_main crate-test infinityd test:graceful_stop a_full_stderr_pipe_does_not_hold_the_stop FULL_STDERR_NO_EXIT:"
+  # A drain that never ends is ended by the node itself, at its stated deadline and naming the
+  # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
+  "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"
   # The stop's mark ends every parser (ADR-0196 A1.1). Planted, it reaches active slots alone,
   # and a SET held past the stop runs.
   "inf_canary_stop_skips_peer_reader crate-test inf-server lib stop_ends_every_reader set-after-stop"
-  # ADR-0124 D3, ADR-0157 D4: the stop reads its lane's release one load a
+  # ADR-0231 D3, ADR-0157 D4: the stop reads its lane's release one load a
   # turn. Planted, it waits for the release in a loop, so a held control
-  # thread holds the cell past its stop deadline.
-  "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # thread holds each cell past its stop deadline: the node's bound ends every
+  # stop, and no cell's own deadline ever does.
+  "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
   # Planted, it counts as passed, and the walk converges without its entries.
   "inf_canary_strike_advances crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the walk converged without the struck document"
@@ -3302,6 +3327,11 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
+  # A tier flush that wedges ends the R3-exit legs (CR-A240-01): at the first -STALLED where every
+  # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
+  # round and no other.
+  "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write TIER_FILL_WEDGED:"
+  "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write TIER_FILL_STALLED:"
   # The sweep counts each visit that keeps a connection the server owes past its clock
   # (`idle_sweep_deferrals_cell`, ADR-0193 D4), the instrument's liveness. Planted, the visit
   # is kept and not counted, and the held client's test reads no deferral.
@@ -4518,6 +4548,23 @@ token_line() {
     END { exit !found }'
 }
 
+# storm_arms <log>: a scan-storm run's lines about its two arms, `scan-storm: base …` and
+# `scan-storm: candidate …` (each arm's leg line, which ends in its box, and its VACUOUS and
+# INVALID reasons), indented, read as bytes with the control bytes dropped, 2,000 of each:
+# the run's log goes with the work directory, and a reader of the lane's output judges the
+# box each arm ran beside. Zero when each arm's leg line is there once with its box, and
+# whole.
+storm_arms() {
+  tr -d '\000-\010\013-\037\177' <"$1" | LC_ALL=C awk '
+    /^scan-storm: (base|candidate) / {
+      print "   " substr($0, 1, 2000)
+      if (length($0) <= 2000 && $0 ~ /^scan-storm: [a-z]+ leg [a-z]+: .*; box load .*, foreign /) {
+        seen[$2]++
+      }
+    }
+    END { exit !(seen["base"] == 1 && seen["candidate"] == 1) }'
+}
+
 # binary_control <label> [flags…]: a fork-cost row's control, zero when the
 # plain node, read as the candidate, reads LIVE under the row's own command;
 # else the row is red, named, and fail set.
@@ -4545,9 +4592,11 @@ binary_control() {
 # binary_row <label> <cfg> <instrument[/features]> <token> [flags…]: the
 # instrument's run under the row's deadline (row_deadline_s), its node builds
 # unbounded; the planted node built with the features, after a fork-cost
-# row's control (binary_control) read LIVE.
+# row's control (binary_control) read LIVE. A scan-storm row prints its two
+# arms' lines before its verdict (storm_arms), and is caught only with both.
 binary_row() {
   local label=$1 cfg=$2 name=${3%%/*} token=$4 index=-1 j state status reason line built_at ran_at
+  local arms=1
   local -a flags features
   flags=("${@:5}")
   features=()
@@ -4620,6 +4669,7 @@ binary_row() {
   run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "$bench" "$name" \
     --base "$plain_node" --candidate "$sim_target/canary-$cfg/release/infinityd" "${flags[@]}"
   status=$run_status
+  if [ "$name" = scan-storm ]; then storm_arms "$log" || arms=0; fi
   if [ "$run_late" -eq 1 ]; then
     hung_red planted "$run_late_s" "$run_late_whose" "$log"
   elif reason=$(judged_nothing binary "$status" "$log"); then
@@ -4627,6 +4677,9 @@ binary_row() {
   elif [ "$status" -eq 0 ]; then
     echo "   NOT CAUGHT: the instrument read the planted node within (the plant has no teeth):"
     tail -3 "$log"
+    fail=1
+  elif [ "$status" -eq 1 ] && [ "$arms" -eq 0 ] && line=$(token_line "$token" "$log"); then
+    echo "   red for another reason (not one leg line with its box for each arm): $line"
     fail=1
   elif [ "$status" -eq 1 ] && line=$(token_line "$token" "$log"); then
     echo "   caught: $line ($((ran_at - built_at)) s + $((SECONDS - ran_at)) s)"

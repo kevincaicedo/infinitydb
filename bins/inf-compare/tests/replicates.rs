@@ -5,6 +5,9 @@
 //! Exercise the shipping orchestrator with deterministic servers and generators.
 #![cfg(unix)]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 #[path = "replicates/affinity.rs"]
 mod affinity_cases;
 
@@ -37,7 +40,7 @@ impl Server {
                     break;
                 }
                 let mut stream = stream.unwrap();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                stream.set_read_timeout(Some(hang::HANG)).unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();

@@ -915,7 +915,8 @@ Distinct names and types for distinct quantities:
   pinned-memory budget or rate that another process moves, and a bound
   on wall-clock time ends a hang instead of deciding pass or fail. A
   test whose verdict must read one of those, or whose bound is its
-  subject, runs alone and says why.
+  subject, runs alone and says why. A bound on the product's own timing is
+  not such a subject: it is judged on an injected clock (ADR-0240 A1).
 - **Generate the hostile inputs from the limits**: 0, 1, limit − 1,
   limit, limit + 1, the integer maximum, 2³² where a `u32` narrows,
   negative, non-UTF-8, repeated and contradictory options. A generator

@@ -3,7 +3,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use super::hang;
 
 pub fn resp(parts: &[&[u8]]) -> Vec<u8> {
     let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
@@ -21,18 +23,18 @@ pub struct Client(TcpStream);
 impl Client {
     pub fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
     pub fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             let reply = self.call_once(parts);
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 60 s");
+            deadline.check(|| "still -LOADING".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -42,7 +44,7 @@ impl Client {
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            self.read(&mut byte, parts);
             reply.push(byte[0]);
             if reply.ends_with(b"\r\n") {
                 break;
@@ -54,10 +56,17 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("bulk");
+            self.read(&mut payload, parts);
             reply.extend_from_slice(&payload);
         }
         reply
+    }
+
+    /// Fills `bytes` from the reply to `parts`; a node that never answers is
+    /// red at the hang bound, by the command it left waiting.
+    #[track_caller]
+    fn read(&mut self, bytes: &mut [u8], parts: &[&[u8]]) {
+        hang::reply(Some(parts[0]), || self.0.read_exact(bytes));
     }
 
     pub fn ok(&mut self, parts: &[&[u8]]) {

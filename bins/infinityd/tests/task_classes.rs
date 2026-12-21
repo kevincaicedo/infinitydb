@@ -22,6 +22,8 @@
     reason = "test target: the node's stderr file and the signal commands, not cell code"
 )]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -30,17 +32,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: u16 = 2;
-
-/// A reply read's hang bound.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long the node may take to retire the slots of closed subscribers and
-/// admit clients again: a few iterations, so the bound is slack by orders of
-/// magnitude. A hang bound, never the verdict.
-const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Redis's reply past `maxclients` (networking.c), then a close.
 const MAXCLIENTS_REFUSAL: &[u8] = b"-ERR max number of clients reached\r\n";
@@ -88,7 +82,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -104,7 +98,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -115,7 +109,7 @@ impl Server {
 
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         stream.set_nodelay(true).expect("nodelay");
         stream
     }
@@ -149,18 +143,19 @@ fn wire(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// One reply line, then a bulk's payload when the line opens one.
+#[track_caller]
 fn reply(stream: &mut TcpStream) -> Vec<u8> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while !line.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte).expect("read");
+        hang::read_reply(stream, &mut byte);
         line.push(byte[0]);
     }
     if line[0] == b'$' && !line.starts_with(b"$-1") {
         let len: usize =
             std::str::from_utf8(&line[1..line.len() - 2]).expect("utf8").parse().expect("len");
         let mut payload = vec![0u8; len + 2];
-        stream.read_exact(&mut payload).expect("payload");
+        hang::read_reply(stream, &mut payload);
         line.extend_from_slice(&payload);
     }
     line
@@ -297,6 +292,7 @@ impl Churn<'_> {
     /// has none, reading the cell's share from its caps, else a subscriber
     /// to a pattern of its own. A cell that admits a client past the share
     /// it holds is the bound broken where a client sees it.
+    #[track_caller]
     fn keep(&mut self, cell: usize, mut stream: TcpStream) {
         let Some(held) = self.cells[cell].as_mut() else {
             let share = cap_row(&caps(&mut stream), "conn-tasks").entries_max;
@@ -322,7 +318,7 @@ impl Churn<'_> {
             format!("*3\r\n$10\r\npsubscribe\r\n${}\r\n{pattern}\r\n:1\r\n", pattern.len());
         stream.write_all(&wire(&[b"PSUBSCRIBE", pattern.as_bytes()])).expect("write");
         let mut read = vec![0u8; confirmed.len()];
-        stream.read_exact(&mut read).expect("the subscription's confirmation");
+        hang::read_reply(&mut stream, &mut read);
         assert_eq!(read, confirmed.as_bytes(), "PSUBSCRIBE {pattern}");
         held.subscribers.push(stream);
     }
@@ -335,14 +331,14 @@ impl Churn<'_> {
     /// full, or one whose closed subscribers' slots are not yet vacated)
     /// leaves the client closed, and the next one tries again.
     fn fill(&mut self, what: &str) {
-        let deadline = Instant::now() + SETTLE_DEADLINE;
+        let deadline = hang::Deadline::hang("the cells' refill to their share");
         while !self.full() {
             let mut stream = self.server.connect();
             stream.write_all(&wire(&[b"CLIENT", b"ID"])).expect("write");
             if let Admission::Admitted { cell } = admission(&mut stream) {
                 self.keep(cell, stream);
             }
-            assert!(Instant::now() < deadline, "{what}: the cells never refilled to their share");
+            deadline.check(|| format!("{what}: the cells never refilled to their share"));
         }
     }
 
@@ -413,7 +409,7 @@ fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
         closed += held.subscribers.len();
         held.subscribers.clear();
     }
-    let deadline = Instant::now() + SETTLE_DEADLINE;
+    let deadline = hang::Deadline::hang("the closed subscribers' patterns");
     for (cell, held) in churn.cells.iter_mut().enumerate() {
         let held = held.as_mut().expect("a probe on every cell");
         loop {
@@ -421,11 +417,12 @@ fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
             if patterns == 0 {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "cell {cell}: {patterns} patterns still counted {SETTLE_DEADLINE:?} after every \
+            deadline.check(|| {
+                format!(
+                    "cell {cell}: {patterns} patterns still counted after every \
                  subscriber closed"
-            );
+                )
+            });
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -494,7 +491,7 @@ fn sixty_four_pipelined_dels_answer_exact_counts_within_their_window() {
             .collect();
         fan.write_all(&sets).expect("write");
         let mut oks = vec![0u8; 5 * present(del)];
-        fan.read_exact(&mut oks).expect("the SETs' replies");
+        hang::read_reply(&mut fan, &mut oks);
         assert!(oks == b"+OK\r\n".repeat(present(del)), "DEL {del}'s keys were not all set");
     }
     let dels: Vec<u8> = (0..DELS)

@@ -9,6 +9,7 @@
 //! reference-box runs can bind the milestone verdict.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -26,9 +27,68 @@ pub(crate) mod serving;
 
 pub(crate) use proc::{CLOCK_TICKS_PER_S, PeakRssSampler, ProcReadError, ProcSample, read_proc};
 
+/// A server the harness runs, killed and reaped on drop. Its command is
+/// [`ServerCommand`]'s, so the kernel kills it when the thread that spawned it
+/// ends, unwound or not; not `Send`, so no guard leaves that thread.
 pub(crate) struct ServerGuard {
     child: Child,
     pub port: u16,
+    thread: PhantomData<*const ()>,
+}
+
+/// The one command that starts a server a [`ServerGuard`] holds (ADR-0240 D4).
+///
+/// On Linux it runs `setpriv --pdeathsig KILL -- <bin>`, which execs the
+/// server in its own pid: a harness killed outright runs no drop, and the
+/// signal ends its server. A harness that dies before `setpriv` reaches its
+/// `prctl` sends none: under a millisecond after the spawn returns on a quiet
+/// box, longer on a busy one. macOS has no parent-death signal: there the
+/// server runs as named, and a harness killed outright leaves it running.
+pub(crate) struct ServerCommand {
+    command: Command,
+    bin: String,
+}
+
+impl ServerCommand {
+    /// Refuses, naming it, a `setpriv` that is missing or knows no
+    /// `--pdeathsig`: no server starts without the signal.
+    pub(crate) fn new(bin: &str) -> Result<ServerCommand, String> {
+        let bin = bin.to_owned();
+        if !cfg!(target_os = "linux") {
+            return Ok(ServerCommand { command: Command::new(&bin), bin });
+        }
+        const SETPRIV: [&str; 3] = ["--pdeathsig", "KILL", "--"];
+        let probe = Command::new("setpriv").args(SETPRIV).arg("true").output();
+        let probed = probe.map_err(|e| format!("setpriv (util-linux) ends a server: {e}"))?;
+        if !probed.status.success() {
+            let said = String::from_utf8_lossy(&probed.stderr).trim().to_owned();
+            return Err(format!("setpriv (util-linux) refuses --pdeathsig KILL: {said}"));
+        }
+        let mut command = Command::new("setpriv");
+        command.args(SETPRIV).arg(&bin);
+        Ok(ServerCommand { command, bin })
+    }
+
+    fn args(&mut self, args: &[&str]) -> &mut ServerCommand {
+        self.command.args(args);
+        self
+    }
+
+    fn stdout(&mut self, stdout: Stdio) -> &mut ServerCommand {
+        self.command.stdout(stdout);
+        self
+    }
+
+    fn stderr(&mut self, stderr: Stdio) -> &mut ServerCommand {
+        self.command.stderr(stderr);
+        self
+    }
+
+    /// Starts the server, which will serve on `port`.
+    fn spawn(&mut self, port: u16) -> Result<ServerGuard, String> {
+        let child = self.command.spawn().map_err(|e| format!("spawn {}: {e}", self.bin))?;
+        Ok(ServerGuard { child, port, thread: PhantomData })
+    }
 }
 
 impl ServerGuard {
@@ -152,7 +212,10 @@ fn wait_ready(port: u16) -> Result<(), String> {
 
 /// Spawns infinityd and waits for its port to accept (the orchestration
 /// readiness most rows use; the empty-node rows time the first `+PONG`
-/// instead, through [`launch_infinityd`] and [`serving::wait_pong`]).
+/// instead, through [`launch_infinityd`] and [`serving::wait_pong`]). An
+/// accept is not serving: a row whose first command writes starts through
+/// [`spawn_serving`], or its first command rides each `-LOADING` it meets,
+/// or it waits for `loading:0`; a review rule until a lint holds it.
 pub(crate) fn spawn_infinityd(
     bin: &str,
     cells: u16,
@@ -219,14 +282,14 @@ pub(crate) fn launch_infinityd(
     extra: &[&str],
 ) -> Result<(ServerGuard, Instant), String> {
     let port = free_port();
-    let mut cmd = Command::new(bin);
-    cmd.args(["--port", &port.to_string(), "--cells", &cells.to_string()]);
+    let mut cmd = ServerCommand::new(bin)?;
+    cmd.args(&["--port", &port.to_string(), "--cells", &cells.to_string()]);
     // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
     // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
     // a campaign measuring the shipped first boot forwards `--device-probe
     // auto` itself.
     if !extra.contains(&"--device-probe") {
-        cmd.args(["--device-probe", "off"]);
+        cmd.args(&["--device-probe", "off"]);
     }
     cmd.args(extra).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
@@ -243,16 +306,15 @@ pub(crate) fn launch_infinityd(
         }
     }
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|e| format!("spawn {bin}: {e}"))?;
-    Ok((ServerGuard { child, port }, started))
+    Ok((cmd.spawn(port)?, started))
 }
 
 /// Comparator spawn (ADR-0006 shape): thread count matched to our cell
 /// count, persistence off, version recorded by the caller.
 pub(crate) fn spawn_dragonfly(bin: &str, cells: u16) -> Result<ServerGuard, String> {
     let port = free_port();
-    let child = Command::new(bin)
-        .args([
+    let guard = ServerCommand::new(bin)?
+        .args(&[
             &format!("--port={port}"),
             &format!("--proactor_threads={cells}"),
             "--dbfilename=",
@@ -260,9 +322,7 @@ pub(crate) fn spawn_dragonfly(bin: &str, cells: u16) -> Result<ServerGuard, Stri
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
-    let guard = ServerGuard { child, port };
+        .spawn(port)?;
     wait_ready(port)?;
     Ok(guard)
 }
@@ -281,13 +341,11 @@ pub(crate) fn dragonfly_version(bin: &str) -> String {
 
 pub(crate) fn spawn_redis(bin: &str) -> Result<ServerGuard, String> {
     let port = free_port();
-    let child = Command::new(bin)
-        .args(["--port", &port.to_string(), "--save", "", "--appendonly", "no"])
+    let guard = ServerCommand::new(bin)?
+        .args(&["--port", &port.to_string(), "--save", "", "--appendonly", "no"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
-    let guard = ServerGuard { child, port };
+        .spawn(port)?;
     wait_ready(port)?;
     Ok(guard)
 }
@@ -1206,17 +1264,73 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn spawn_ready(script: &str) -> ServerGuard {
         use std::io::Read as _;
-        let child = Command::new("sh")
-            .args(["-c", script])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
-        let mut guard = ServerGuard { child, port: 0 };
+        let mut command = ServerCommand::new("sh").expect("setpriv");
+        let mut guard =
+            command.args(&["-c", script]).stdout(Stdio::piped()).spawn(0).expect("spawn sh");
         let mut line = [0u8; 6];
         let stdout = guard.child.stdout.as_mut().expect("piped");
         stdout.read_exact(&mut line).expect("sh's ready line");
         assert_eq!(&line, b"ready\n", "the script prints `ready` first");
         guard
+    }
+
+    /// A server ends with its harness: a child process of this test's binary
+    /// guards a server, a 600 s `sleep`, and is killed outright, so no drop
+    /// of it runs; the kernel ends the server (P4 of ADR-0240). Without the
+    /// parent-death signal the server is still there at the hang bound.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_server_ends_with_a_harness_killed_outright() {
+        use std::io::BufRead as _;
+        const HARNESS: &str = "INF_BENCH_KILLED_HARNESS";
+        const HANG_S: u64 = 300;
+        if std::env::var_os(HARNESS).is_some() {
+            let mut command = ServerCommand::new("sleep").expect("setpriv");
+            let guard = command.args(&["600"]).stdout(Stdio::null()).spawn(0).expect("a server");
+            println!("\nserver {}", guard.pid());
+            std::thread::sleep(Duration::from_secs(2 * HANG_S));
+            return;
+        }
+        let name = "gaterun::tests::a_server_ends_with_a_harness_killed_outright";
+        let mut harness = Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", name, "--nocapture"])
+            .env(HARNESS, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the harness");
+        let said = std::io::BufReader::new(harness.stdout.take().expect("piped"));
+        let pid = said
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("server ")?.parse::<u32>().ok());
+        let stat =
+            pid.map(|pid| format!("/proc/{pid}/stat")).expect("the harness names its server");
+        // The kernel names an ended process's state until its new parent reaps it.
+        let ended = || match std::fs::read_to_string(&stat) {
+            Err(_) => true,
+            Ok(text) => text.rsplit_once(')').is_some_and(|(_, rest)| rest.trim().starts_with('Z')),
+        };
+        // The signal is armed once `setpriv` has become the server, an order the
+        // plant waits for: a harness killed before it orphans the server still.
+        let comm = stat.replace("/stat", "/comm");
+        let spawned = Instant::now();
+        while std::fs::read_to_string(&comm).is_ok_and(|name| name.trim() != "sleep") {
+            assert!(
+                spawned.elapsed() < Duration::from_secs(HANG_S),
+                "setpriv never ran it: {comm}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!ended(), "VACUOUS: the server ended before its harness");
+        harness.kill().expect("kill the harness");
+        let killed = Instant::now();
+        harness.wait().expect("reap the harness");
+        while !ended() {
+            assert!(killed.elapsed() < Duration::from_secs(HANG_S), "SERVER_ORPHANED: {stat}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("the server ended {:?} after its harness's kill", killed.elapsed());
     }
 
     /// A warm directory needs exit 0 after `SIGTERM`: a process the signal

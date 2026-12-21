@@ -258,7 +258,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     }
     if only_s14 {
         m.note("--only-s14: every other row was skipped; their gate keys are absent");
-        scan_storm::scan_storm_row(&infinityd, &data_root, &mut m)?;
+        let tier = if reference_box { scan_storm::Tier::Reference } else { scan_storm::Tier::Dev };
+        scan_storm::scan_storm_row(&infinityd, &data_root, &mut m, tier)?;
         return finish_report(
             "m4.5",
             &gates_list,

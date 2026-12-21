@@ -36,16 +36,18 @@
 // at least its 8 MiB MEM-BUDGET; no write parks (ADR-0053 D4), so the stall
 // bound is never read.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Per-process unique suffix for directories and stderr files.
 fn unique() -> u32 {
@@ -96,7 +98,7 @@ fn launch(dir: &Path) -> Launched {
 /// for a serving one. Serving means nothing about the directory —
 /// callers that need it populated ack a DDL.
 fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = launched.child.try_wait().expect("try_wait") {
             let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -108,7 +110,7 @@ fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
         {
             return Ok((Server { _node: launched.child, port }, text));
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -145,30 +147,32 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
     /// The whole reply (a simple line, or a bulk string with its payload).
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             let reply = self.call_once(parts);
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 60 s");
+            deadline.check(|| "still loading".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness, not cell code
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
+    #[track_caller]
     fn call_once(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         self.0.write_all(&resp(parts)).expect("write");
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             reply.push(byte[0]);
             if reply.ends_with(b"\r\n") {
                 break;
@@ -180,12 +184,13 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("bulk");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));

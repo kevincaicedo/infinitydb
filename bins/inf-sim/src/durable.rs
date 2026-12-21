@@ -1365,6 +1365,9 @@ pub struct DurableReport {
     /// (0 without `clean_stop`), and the reboot's tail records applied
     /// (must be 0 after a clean stop — the stop checkpoint covers it).
     pub clean_stop_steps: u64,
+    /// The clean stop's drain, from the request to the last cell drained, on
+    /// the injected clock: under the shipped stop deadline (ADR-0240 A1.5).
+    pub clean_stop_drain_ms: u64,
     pub clean_stop_replay_records: u64,
     pub commands_done: u64,
     pub sim_seconds: f64,

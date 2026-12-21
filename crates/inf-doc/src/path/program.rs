@@ -417,6 +417,14 @@ pub(crate) fn read_op(bytes: &[u8], at: usize) -> (Op<'_>, usize) {
     (Op::Union(UnionRef { count, bytes, members_at }), next)
 }
 
+/// The k of a `Filter(k)` op at `at` on validated bytes; `None` for any other op.
+pub(crate) fn filter_operand(bytes: &[u8], at: usize) -> Option<u8> {
+    match bytes[at..] {
+        [OP_FILTER, k, ..] => Some(k),
+        _ => None,
+    }
+}
+
 /// One non-union op on validated bytes.
 #[allow(
     clippy::arithmetic_side_effects,

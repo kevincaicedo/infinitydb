@@ -14,13 +14,15 @@ mod loop_scrape;
 #[path = "../../inf-bench/src/resp.rs"]
 mod resp;
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
 use node::{Node, NodeBinary};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Server {
     child: Node,
@@ -51,7 +53,7 @@ fn spawn() -> (Server, u16) {
         .spawn()
         .unwrap();
     let mut server = Server { child, root };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         assert!(
             server.child.try_wait().unwrap().is_none(),
@@ -64,7 +66,7 @@ fn spawn() -> (Server, u16) {
             assert_eq!(info["process_id"], server.child.id().to_string());
             return (server, port);
         }
-        assert!(Instant::now() < deadline, "server never became ready");
+        deadline.check(|| "server never became ready".to_owned());
         std::thread::sleep(Duration::from_millis(10));
     }
 }

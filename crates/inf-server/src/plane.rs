@@ -113,6 +113,8 @@ mod timers;
 mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
+mod stop;
+pub use stop::{StopPhase, StopReport};
 mod stream_consumer;
 use stream_consumer::{ConsumerStreams, route_stream_result};
 mod stream_hooks;
@@ -1070,21 +1072,6 @@ enum StagedReply {
     Stream(inf_fabric::StreamId, u64),
 }
 
-/// Where a cell is in its graceful stop (ADR-0124 D2): `Serving` until
-/// [`ServerPlane::request_stop`]; `Draining` while connections flush and
-/// close; `Quiet` once none is live — the cell still applies peers' hops
-/// and waits for the assembly's [`ServerPlane::finish_stop`] (every cell
-/// quiet: no client-driven hop is in flight anywhere); then the stop
-/// checkpoint publishes and the final sync lands; `Drained` once nothing
-/// durable is in motion.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum StopPhase {
-    Serving,
-    Draining,
-    Quiet,
-    Drained,
-}
-
 /// A cell's connection owners, as [`ServerPlane::conn_owners`] reads them:
 /// raw counts, which the simulator compares (ADR-0177 D2's O1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1137,6 +1124,8 @@ struct StopDrive {
     /// The wait the last step returned from; `None` before the first step
     /// and once `Drained`.
     hold: Option<StopHold>,
+    #[cfg(inf_canary_quiet_drain_slow)]
+    asked: Nanos,
 }
 
 /// A stop's checkpoint (ADR-0159 D3): the cell's final credit until the
@@ -2399,6 +2388,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 checkpoint,
                 final_sync_requested: false,
                 hold: None,
+                #[cfg(inf_canary_quiet_drain_slow)]
+                asked: self.shared.now.get(),
             });
         }
     }
@@ -2445,6 +2436,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         let drained = Self::drain_step(stop, &self.shared, self.stop_checkpoint)
             .and_then(|()| Self::transport_step(&self.shared, &mut self.held_part, now));
+        // Planted: a quiet drain takes 11 s, past the shipped stop deadline.
+        #[cfg(inf_canary_quiet_drain_slow)]
+        let drained = match now.0.saturating_sub(stop.asked.0) < 11_000_000_000 {
+            true => Err(StopHold::NodeQuiet),
+            false => drained,
+        };
+        // Planted: cell 0 never reaches `Drained`.
+        #[cfg(inf_canary_stop_never_drains)]
+        let drained = match self.shared.cell.0 {
+            0 => Err(StopHold::NodeQuiet),
+            _ => drained,
+        };
         match drained {
             Ok(()) => {
                 stop.phase = StopPhase::Drained;

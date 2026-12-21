@@ -62,24 +62,6 @@ filter = 'binary_id(inf-server::node_e2e) & test(=a_checkpoint_holding_a_value_a
 threads-required = "num-test-threads"
 priority = 100
 
-# Run alone, first: the verdict holds while the device delivers the model's rate.
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::node_e2e) & test(=a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write)'
-threads-required = "num-test-threads"
-priority = 100
-
-# Run alone, first: the verdict holds while the device delivers the model's rate.
-[[profile.default.overrides]]
-filter = 'binary_id(inf-server::node_e2e) & test(=two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write)'
-threads-required = "num-test-threads"
-priority = 100
-
-# Run alone, first: the verdict needs eight fill episodes in one 100 ms window.
-[[profile.default.overrides]]
-filter = 'binary_id(infinityd::timer_owners) & test(=a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell)'
-threads-required = "num-test-threads"
-priority = 100
-
 [[profile.default.overrides]]
 filter = 'binary_id(inf-bench::gate_exit)'
 test-group = "gate-exit"
@@ -92,6 +74,10 @@ priority = 50
 
 # The long tests, the longest first: each starts at its marker's seconds, 49 at
 # most. A start order changes no verdict.
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-sim::tier_turn) & test(=a_1mb_namespace_beside_a_thief_waits_within_the_turns_bound)'
+priority = 49
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-sim) & test(=durable::timers::tests::a_sparse_fill_writer_keeps_a_cells_timers_within_its_roles)'
@@ -118,8 +104,16 @@ filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recov
 priority = 49
 
 [[profile.default.overrides]]
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_held_cell_ends_the_stop_at_the_nodes_bound)'
+priority = 49
+
+[[profile.default.overrides]]
 filter = 'binary_id(infinityd::device_probe) & test(=a_fresh_data_directory_is_probed_once_and_the_model_is_identity_bound)'
 priority = 48
+
+[[profile.default.overrides]]
+filter = 'binary_id(inf-server::node_e2e) & test(=a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write)'
+priority = 45
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-server::recover_replay_steps) & test(=the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal)'
@@ -176,6 +170,10 @@ priority = 18
 [[profile.default.overrides]]
 filter = 'binary_id(inf-store::address_space_model) & test(=address_space_storm_million_ops)'
 priority = 18
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_full_stderr_pipe_does_not_hold_the_stop)'
+priority = 17
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_end_of_the_unparked_boot)'

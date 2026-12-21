@@ -24,6 +24,8 @@
 //! those frames in flight.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 #[path = "support/resp_client.rs"]
@@ -56,6 +58,7 @@ const WAITED: &str = "infinityd: waited ";
 /// hundred of its polls, in which a wait that ends early is read as one. The
 /// lock is held throughout, so a boot that waits for it cannot leave, however
 /// long this is (ADR-0200 D7).
+// nextest-clock: a hold's length, no bound: the wait it watches has a deadline
 const HELD_BACK: Duration = Duration::from_millis(500);
 /// One frame's worth of value: the frame is cut in two halves below.
 const BIG_BYTES: usize = 2 << 20;
@@ -110,7 +113,7 @@ fn launch_cells(dir: &Path, cells: u16) -> Launched {
 /// after the port was announced — so readiness is a gated command
 /// answering, and an exit at any point is the refusal).
 fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = launched.child.try_wait().expect("try_wait") {
             let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -122,7 +125,7 @@ fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
         {
             return Ok((Server { _node: launched.child, port }, text));
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -132,7 +135,7 @@ fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
 /// reset are all "not yet".
 fn serving(port: u16) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
-    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
     if s.write_all(&resp(&[b"DBSIZE"])).is_err() {
         return false;
     }
@@ -161,9 +164,9 @@ impl DeadRing {
     fn over(dir: &Path) -> DeadRing {
         let held = std::fs::File::open(dir).expect("the data directory");
         // A killed life's own rings hold it until the kernel has freed them.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("life 1's rings");
         while let Err(err) = held.try_lock() {
-            assert!(Instant::now() < deadline, "life 1's rings never left: {err}");
+            deadline.check(|| format!("life 1's rings never left: {err}"));
             std::thread::sleep(Duration::from_millis(2));
         }
         DeadRing(held)
@@ -187,7 +190,7 @@ enum Boot {
 /// its wait has ended is read until it serves: the lock is held all along.
 fn boot_under_a_dead_ring(dir: &Path) -> Boot {
     let mut launched = launch(dir);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("boot 2's wait or its serving");
     let mut waits_since = None;
     loop {
         let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -198,13 +201,14 @@ fn boot_under_a_dead_ring(dir: &Path) -> Boot {
         }
         if text.contains(WAITING) && !text.contains(WAITED) {
             let since: Instant = *waits_since.get_or_insert_with(Instant::now);
+            // nextest-clock: a hold's least length: load only lengthens it
             if since.elapsed() >= HELD_BACK {
                 return Boot::Waits(launched);
             }
         }
         let exited = launched.child.try_wait().expect("try_wait");
         assert!(exited.is_none(), "boot 2 neither waited nor served: {exited:?}\n{text}");
-        assert!(Instant::now() < deadline, "boot 2 neither waits nor serves: {text}");
+        deadline.check(|| format!("boot 2 neither waits nor serves: {text}"));
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -255,13 +259,13 @@ impl Crash {
         c.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
         c.ok(&[b"INF.NS", b"USE", b"al"]);
         let doc = format!("{{\"n\":0,\"pad\":\"{}\"}}", "x".repeat(4000));
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the log's second segment");
         loop {
             c.ok(&[b"JSON.SET", b"doc", b"$", doc.as_bytes()]);
             if begun(&segment) {
                 break;
             }
-            assert!(Instant::now() < deadline, "VACUOUS: the log never left its first segment");
+            deadline.check(|| "VACUOUS: the log never left its first segment".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
         let before = std::fs::read(&segment).expect("segment");
@@ -398,9 +402,9 @@ impl Zerofill {
         let mut c = Client::connect(server.port);
         c.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
         let bytes: u64 = SEGMENT_BYTES.parse().expect("bytes");
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("life 1's next segment");
         while std::fs::metadata(&next).map(|m| m.len()).unwrap_or(0) < bytes {
-            assert!(Instant::now() < deadline, "life 1 never made its next segment");
+            deadline.check(|| "life 1 never made its next segment".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(c);
@@ -693,10 +697,15 @@ impl TierRound {
         let (server, _) = spawn(&dir).expect("first boot");
         let mut c = Client::connect(server.port);
         let kind: [&[u8]; 5] = [b"MODE", b"durable", b"FSYNC", b"always", b"MEM-BUDGET"];
-        let window: [&[u8]; 3] = [b"3mb", b"TAIL-STALL-TIMEOUT", b"60000"];
-        c.ok(&[&[b"INF.NS".as_slice(), b"CREATE", b"t"], kind.as_slice(), &window].concat());
+        let create =
+            [&[b"INF.NS".as_slice(), b"CREATE", b"t"], kind.as_slice(), &[b"3mb"]].concat();
+        c.ok(&[
+            create.as_slice(),
+            &[b"TAIL-STALL-TIMEOUT".as_slice(), hang::STALL_MS.to_string().as_bytes()],
+        ]
+        .concat());
         let loading = Loading::on(&server, "t", 0);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("a round past a checkpoint's end");
         // Until a round has written past what the last checkpoint named: where
         // that fell on a file's end, the next one names another.
         loop {
@@ -705,7 +714,7 @@ impl TierRound {
             if rounds_past(&dir) >= BLOCK {
                 break;
             }
-            assert!(Instant::now() < deadline, "VACUOUS: no round wrote past a checkpoint's end");
+            deadline.check(|| "VACUOUS: no round wrote past a checkpoint's end".to_owned());
         }
         let wrote = loading.killed(server);
         // What the kernel still had of life 1 has ended: the test places the rest.

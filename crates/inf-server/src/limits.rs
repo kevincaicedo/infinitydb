@@ -598,6 +598,14 @@ pub const NUMSUB_LEG_BYTES: usize =
 /// is refused whole with `BOOT_CAPACITY_REFUSAL`.
 pub const MAXCLIENTS_BOOT_DEFAULT: u32 = 10_000;
 
+/// `--shutdown-timeout-ms`'s default, in milliseconds: how long a graceful
+/// stop may drain, per node. Owner: the binary, which parses the flag and
+/// applies the default; it is here so the simulator holds a quiet node's
+/// drain under it on injected time (`m2-clean-stop`). Crossing: a cell still
+/// draining past it ends the process, exit 1, naming what holds the drain; a
+/// node none of whose cells can is ended [`STOP_GRACE_MS`] later.
+pub const SHUTDOWN_TIMEOUT_MS_DEFAULT: u64 = 10_000;
+
 /// Connection slots one cell holds at most (ADR-0123 A1): the ceiling of
 /// `C = max(1, B / cells)`, the connection token's slot range (2^24 − 1).
 /// Unit: connection slots, and from ADR-0177 D2 `conn` tasks, per cell.
@@ -1264,6 +1272,21 @@ pub const OWNER_WRITES_WAIT_MS_MAX: u64 = 60_000;
 /// resolution of the wait, and how late a stop request in it is served
 /// (ADR-0222 D2). Owner: the assembly's wait. Nothing crosses it.
 pub const OWNER_WRITES_POLL_MS: u64 = 2;
+
+/// Milliseconds past `--shutdown-timeout-ms` a stop may still take, per node,
+/// counted with it from the supervisor's own read of the signal (ADR-0231 D3).
+/// It keeps the better line first: a cell that still runs, and read the signal
+/// within the grace of the supervisor's read, ends the node at its own deadline
+/// with the wait that holds its drain. Owner: the binary's supervisor.
+/// Crossing: the process ends at once, exit 1, running no handler and no
+/// destructor, with a line naming each cell not ended and its last report.
+pub const STOP_GRACE_MS: u64 = 5_000;
+
+/// Milliseconds the supervisor waits for its last line to be written, or until
+/// the node's bound where that is later (ADR-0231 D3): standard error can be a
+/// pipe nobody reads. Owner: the binary's supervisor. Crossing: the line is
+/// given up and the exit status kept.
+pub const STOP_LINE_WAIT_MS: u64 = 1_000;
 
 /// Bytes read of `/proc/locks` to name who holds the data directory's lock
 /// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
