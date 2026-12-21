@@ -273,7 +273,7 @@ pub fn manifest(seed: u64, corpus: &[CorpusDoc]) -> String {
     out
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);

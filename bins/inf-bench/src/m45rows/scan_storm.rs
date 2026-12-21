@@ -76,7 +76,7 @@ const WINDOW: Duration = Duration::from_secs(30);
 /// band, behind 7 `meter` legs each pushing the cell's token up to (1 +
 /// 2²² ÷ (2,048 × the scale)) pace intervals of 2 ms, longest at a scale of
 /// 1: 8 × 2,050 × 2 ms ≈ 32.8 s.
-const HANG: Duration = Duration::from_secs(64);
+pub(super) const HANG: Duration = Duration::from_secs(64);
 /// The bar, loop-iteration p99.9 a cell (ADR-0241 D6).
 const BAR_US: u64 = 2_000;
 const SESSIONS: usize = 3;
@@ -509,7 +509,7 @@ impl LegRead {
     }
 }
 
-fn field(info: &BTreeMap<String, String>, name: &str) -> Result<u64, String> {
+pub(super) fn field(info: &BTreeMap<String, String>, name: &str) -> Result<u64, String> {
     info.get(name).and_then(|v| v.parse().ok()).ok_or_else(|| format!("INFO lacks {name}"))
 }
 
@@ -743,11 +743,11 @@ fn load_deadline(spec: &LoadSpec) -> Instant {
     Instant::now() + spec.warmup + spec.duration + HANG
 }
 
-fn call(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
+pub(super) fn call(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
     request_bounded(&mut connect_bounded(port)?, argv, PAGE_BYTES_MAX)
 }
 
-fn create_ns(port: u16, ns: &str) -> Result<(), String> {
+pub(super) fn create_ns(port: u16, ns: &str) -> Result<(), String> {
     let reply = call(port, &[b"INF.NS", b"CREATE", ns.as_bytes(), b"MODE", b"memory"])?;
     if reply != b"+OK\r\n" {
         return Err(format!("INF.NS CREATE {ns}: {}", String::from_utf8_lossy(&reply)));

@@ -1,0 +1,216 @@
+//! The verdict's order, each of its rows read by a planted reading, and the
+//! rules a leg is judged by: its faults and what its index counters owe.
+
+use super::*;
+use crate::load::split::Split;
+
+const BAR: Bar = Bar { side: Side::AtLeast, threshold: 0.70 };
+
+fn clean(value: f64) -> Reading {
+    Reading { fault: None, short: None, generator: None, control: [1.002, 0.998], value }
+}
+
+fn read(reading: &Reading) -> Verdict {
+    verdict(reading, BAR, WRITE_BUDGET_PERCENT)
+}
+
+/// Every condition holds at once, and each is lifted in the table's order:
+/// a verdict that asks two of them the other way round names the wrong one.
+#[test]
+fn each_verdict_row_decides() {
+    let mut reading = Reading {
+        fault: Some("an error reply".into()),
+        short: Some("no insert".into()),
+        generator: Some("the generator".into()),
+        control: [1.02, 0.98],
+        value: 0.40,
+    };
+    assert_eq!(read(&reading), Verdict::Invalid("an error reply".into()));
+    reading.fault = None;
+    assert_eq!(read(&reading), Verdict::Vacuous("no insert".into()));
+    reading.short = None;
+    assert_eq!(read(&reading), Verdict::Void("the generator".into()));
+    reading.generator = None;
+    let apart = "the control pair reads 4.08 % apart, budget 1 %";
+    assert_eq!(read(&reading), Verdict::Void(apart.into()));
+    reading.control = [1.002, 0.998];
+    assert_eq!(read(&reading), Verdict::Red);
+    reading.value = 0.70;
+    assert_eq!(read(&reading), Verdict::Unresolved);
+    reading.value = 0.75;
+    assert_eq!(read(&reading), Verdict::Pass);
+}
+
+/// The budget is the margin, on both sides of a bar and of either sense: a
+/// reading inside it is no pass and no red, whatever the pair read.
+#[test]
+fn the_budget_is_the_margin_that_decides() {
+    for (value, expected) in [
+        (0.6929, Verdict::Red),
+        (0.6932, Verdict::Unresolved),
+        (0.7069, Verdict::Unresolved),
+        (0.7072, Verdict::Pass),
+    ] {
+        assert_eq!(read(&clean(value)), expected, "{value}");
+        let lucky = Reading { control: [1.0, 1.0], ..clean(value) };
+        assert_eq!(read(&lucky), expected, "{value} under a pair that reads alike");
+    }
+    let at_most = Bar { side: Side::AtMost, threshold: 5.0 };
+    let judge = |value| verdict(&clean(value), at_most, 5.0);
+    assert_eq!(
+        [judge(4.7), judge(4.8), judge(5.2), judge(5.3)],
+        [Verdict::Pass, Verdict::Unresolved, Verdict::Unresolved, Verdict::Red]
+    );
+}
+
+#[test]
+fn a_missing_sample_is_invalid() {
+    let missing = Verdict::Invalid("a missing sample".into());
+    for value in [f64::NAN, f64::INFINITY, 0.0] {
+        assert_eq!(read(&clean(value)), missing, "{value}");
+        let pair = Reading { control: [1.0, value], ..clean(0.75) };
+        assert_eq!(read(&pair), missing, "a pair of 1 and {value}");
+    }
+}
+
+#[test]
+fn the_generator_is_the_limit_by_its_cpus_or_by_its_connections() {
+    assert_eq!(generator_limit(8.0, 16, 4.9, 1.0), None);
+    assert!(generator_limit(8.1, 16, 0.0, 1.0).is_some_and(|why| why.contains("8.10 cores")));
+    let by_connections = generator_limit(1.0, 16, 5.0, 1.0).expect("5 % is the generator's");
+    assert!(by_connections.contains("96 connections read +5.0 % over 64"), "{by_connections}");
+    assert_eq!(generator_limit(1.0, 16, 24.0, 25.0), None, "inside a smoke's noise");
+}
+
+/// A leg of `ops` writes a second that moved its counters by `moved`.
+fn leg(arm: Arm, ops: f64, acked: Acked, moved: IndexMoved) -> LegRead {
+    LegRead {
+        arm,
+        connections: CONNECTIONS,
+        report: WriteReport {
+            mix: WriteMix::GATE,
+            ops_per_s: ops,
+            acked,
+            latency: crate::m45rows::ql_load::ClassLatency::new(),
+            errors: 0,
+            first_error: None,
+            past_slot: false,
+            split: Split::new(vec![16; 4]).expect("four cells"),
+            generator_cores: 0.5,
+        },
+        node_cores: 4.0,
+        rss_bytes: 0,
+        attributed_bytes: 0,
+        index_tree_bytes: 0,
+        loops: LoadWindow { cells: Vec::new(), sqes_per_submit: 16.0, p999_us: 1 },
+        moved,
+    }
+}
+
+const ACKED: Acked =
+    Acked { documents: 500_000, indexed: [60_000, 61_000, 62_000, 63_000], unindexed: 250_000 };
+
+fn inserts(inserts: u64) -> IndexMoved {
+    IndexMoved { inserts, removes: inserts, prunes: 0, bracket_commits: inserts }
+}
+
+/// An index owes one insert a whole document and one a path write to its own
+/// field; a twin owes only once it is indexed.
+#[test]
+fn an_arm_owes_its_own_inserts() {
+    assert_eq!(Arm::Zero.owes(&ACKED), 0);
+    assert_eq!(Arm::One.owes(&ACKED), 560_000);
+    assert_eq!(Arm::Four.owes(&ACKED), 2_246_000);
+    assert_eq!(Arm::Eight.owes(&ACKED), 4_496_000);
+}
+
+#[test]
+fn an_index_that_did_not_move_is_vacuous() {
+    let short = |arm, moved| leg(arm, 1.0, ACKED, moved).short_of(arm).is_some();
+    assert!(!short(Arm::Zero, IndexMoved::default()));
+    assert!(short(Arm::Zero, IndexMoved { prunes: 1, ..IndexMoved::default() }));
+    assert!(short(Arm::Zero, IndexMoved { bracket_commits: 1, ..IndexMoved::default() }));
+    let in_flight = (CONNECTIONS * PIPELINE) as u64;
+    assert!(!short(Arm::One, inserts(560_000)));
+    assert!(!short(Arm::One, inserts(560_000 - in_flight)));
+    assert!(short(Arm::One, inserts(560_000 - in_flight - 1)));
+    assert!(short(Arm::One, inserts(560_000 + in_flight + 1)));
+    assert!(!short(Arm::Four, inserts(2_246_000 * 98 / 100)));
+    assert!(short(Arm::Four, inserts(2_246_000 * 98 / 100 - 1)));
+    let twins = Acked { unindexed: 9, ..Acked::default() };
+    let unpruned = leg(Arm::Four, 1.0, twins, IndexMoved::default());
+    assert!(unpruned.short_of(Arm::Four).is_some(), "no write reached an index");
+    let unindexed = leg(Arm::Zero, 1.0, ACKED, IndexMoved::default());
+    assert!(unindexed.short_of(Arm::One).is_some(), "docs0 read as docs1");
+}
+
+#[test]
+fn a_leg_with_a_fault_is_named() {
+    let good = || leg(Arm::Zero, 1.0, ACKED, IndexMoved::default());
+    assert_eq!(good().fault(), None);
+    let mut refused = good();
+    (refused.report.errors, refused.report.first_error) = (2, Some("-BUSY".into()));
+    let mut past = good();
+    past.report.past_slot = true;
+    let mut uneven = good();
+    uneven.report.split = Split::new(vec![17, 15, 16, 16]).expect("four cells");
+    let mut unbatched = good();
+    unbatched.loops.sqes_per_submit = 7.9;
+    for (leg, said) in [
+        (refused, "2 error replies, the first: -BUSY"),
+        (past, "the end of its op slot"),
+        (uneven, "cell 0 holds 17 connections"),
+        (unbatched, "sqes/submit 7.9, under 8"),
+    ] {
+        let fault = leg.fault().expect("a fault");
+        assert!(fault.contains(said), "{fault}");
+    }
+}
+
+/// The estimator over two replicates and their probe: the arm's median over
+/// its own replicate's control, each control side by the same rule.
+#[test]
+fn a_row_is_its_arm_over_its_replicates_control() {
+    let control = |ops| leg(Arm::Zero, ops, ACKED, IndexMoved::default());
+    let four = |ops| leg(Arm::Four, ops, ACKED, inserts(2_246_000));
+    let legs = [
+        [control(100.0), four(66.0), control(100.0)],
+        [control(201.0), four(140.0), control(199.0)],
+        [control(50.0), four(34.0), control(50.0)],
+    ];
+    let compared: Vec<Compared<'_>> =
+        legs.iter().map(|[first, arm, last]| Compared { control: [first, last], arm }).collect();
+    let read = reading(&compared, Arm::Four, &control(101.0), &PASS);
+    assert_eq!((read.fault, read.short, read.generator), (None, None, None));
+    assert!((read.value - 0.68).abs() < 1e-9, "{}", read.value);
+    assert_eq!(read.control, [1.0, 1.0]);
+    let limited = reading(&compared, Arm::Four, &control(106.0), &PASS);
+    assert!(limited.generator.is_some_and(|why| why.contains("+6.0 %")));
+    let vacuous = reading(&compared, Arm::One, &control(101.0), &PASS);
+    assert!(vacuous.short.is_some(), "four indexes' inserts are not one's");
+}
+
+/// The gates file states each bar this module binds, by the source it sets.
+#[test]
+fn the_gates_file_states_the_write_bars() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let gates = crate::gates::load(path).expect("the gates file parses");
+    for ((id, _), threshold) in WRITE_GATES.into_iter().zip([0.85, 0.70]) {
+        let bar = Bar::of(&gates, id).expect("a write gate");
+        assert_eq!((bar.side, bar.threshold), (Side::AtLeast, threshold), "{id}");
+        let gate = gates.iter().find(|gate| gate.id == id).expect("a write gate");
+        assert_eq!(gate.source, source(id));
+        assert_eq!(gate.tier, "linux-reference-box");
+        assert!(!gate.informational, "{id} binds");
+    }
+    assert!(Bar::of(&gates, "idx_write_3").is_err());
+}
+
+#[test]
+fn a_cpu_list_reads_as_the_kernel_prints_it() {
+    assert_eq!(cpu_list("8-23,30"), Some(vec![8..24, 30..31]));
+    assert_eq!(cpu_list("0,2,4-7"), Some(vec![0..1, 2..3, 4..8]));
+    for bad in ["", "8-", "7-3", "a"] {
+        assert_eq!(cpu_list(bad), None, "{bad:?}");
+    }
+}

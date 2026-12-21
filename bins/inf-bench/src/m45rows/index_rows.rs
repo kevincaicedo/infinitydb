@@ -1,0 +1,925 @@
+//! The indexed rows on the wire. Today one: what maintaining an index costs a
+//! write, as the rate of one write stream over an indexed namespace against
+//! the same stream over an unindexed one, on one node of four cells.
+//!
+//! Three namespaces of one corpus, in memory, hold 0, 1 and 4 indexes. In
+//! memory because an index writes no log record: a durable namespace adds the
+//! same bytes to every arm, can only raise the ratio, and its device could
+//! saturate before the cells do. A replicate runs the gate's mix on the
+//! unindexed namespace, on the two indexed ones and on the unindexed one
+//! again, every other replicate in the opposite order; a row reads the median
+//! over its replicates of its arm over the mean of that replicate's two
+//! control legs. The two pure classes, whole documents and path writes, are
+//! printed beside it and gated by nothing.
+//!
+//! [`verdict`] reads a row in one order, the first condition that holds
+//! deciding: a fault, an index that did not move as the acknowledged writes
+//! owe, a generator that was the limit, a control pair apart by more than the
+//! budget, and only then the bar. The budget is fixed here, before a reading;
+//! the pair's own difference never decides, or one lucky pair would.
+//!
+//! Every session reads two planted reds: whole documents under eight indexes,
+//! which must be `RED` against the four-index bar, and the unindexed leg read
+//! as the one-index one, which must be `VACUOUS`.
+//!
+//! `--smoke` runs every leg small, beside other work, and gives no verdict.
+
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
+use crate::gaterun::loop_scrape::LoopScraper;
+use crate::gaterun::saturation::{SENSITIVITY_PERCENT, probe_connections};
+use crate::gaterun::{
+    CLOCK_TICKS_PER_S, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
+    spawn_serving, sum_field,
+};
+use crate::gates::Gate;
+use crate::index_corpus::{
+    Corpus, FIELDS, Field, INDEXED, RowHeader, SEED, WriteClass, WriteMix, WriteStream,
+};
+use crate::load::split_line;
+use crate::loop_histogram::LoadWindow;
+
+use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
+use super::scan_storm::{HANG, call, create_ns, field};
+
+const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
+/// The node's CPUs: a performance core a cell, its sibling idle.
+const NODE_CPUS: Range<usize> = 0..8;
+const NODE_PINS: [&str; 4] = ["--pin-start", "0", "--pin-stride", "2"];
+const CONNECTIONS: usize = 64;
+/// `sqes/submit` under this on a closed-loop leg is a red tripwire.
+const SQES_PER_SUBMIT_MIN: f64 = 8.0;
+/// The write rows' budget: how far apart the control pair may read, and how
+/// far from its bar a row must read to decide.
+const WRITE_BUDGET_PERCENT: f64 = 1.0;
+/// The index inserts a leg owes, less the zipf values a write repeats, which
+/// move nothing: about 1 % of a zipf field's.
+const INSERTS_OWED_PERCENT: u64 = 98;
+
+/// The section the index counters are in.
+const COUNTERS: [&[u8]; 1] = [b"stats"];
+
+/// The gates these rows bind, by their arm.
+const WRITE_GATES: [(&str, Arm); 2] = [("idx_write_1", Arm::One), ("idx_write_4", Arm::Four)];
+
+/// What a session runs.
+struct Size {
+    documents: u64,
+    warmup: Duration,
+    leg: Duration,
+    replicates: usize,
+    pure_replicates: usize,
+    budget_percent: f64,
+}
+
+const PASS: Size = Size {
+    documents: 2_000_000,
+    warmup: Duration::from_secs(1),
+    leg: Duration::from_secs(5),
+    replicates: 5,
+    pure_replicates: 3,
+    budget_percent: WRITE_BUDGET_PERCENT,
+};
+
+/// Every leg once, small. Its budget is a shared box's noise: it decides the
+/// planted reds alone, which stand further from their bar.
+const SMOKE: Size = Size {
+    documents: 1_000,
+    warmup: Duration::from_millis(250),
+    leg: Duration::from_millis(500),
+    replicates: 1,
+    pure_replicates: 1,
+    budget_percent: 40.0,
+};
+
+/// The indexes a leg's namespace holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    Zero,
+    One,
+    Four,
+    /// The four-index namespace, its unindexed twins indexed too: the plant.
+    Eight,
+}
+
+impl Arm {
+    fn indexes(self) -> usize {
+        match self {
+            Arm::Zero => 0,
+            Arm::One => 1,
+            Arm::Four => INDEXED,
+            Arm::Eight => FIELDS.len(),
+        }
+    }
+
+    fn namespace(self) -> &'static str {
+        match self {
+            Arm::Zero => "docs0",
+            Arm::One => "docs1",
+            Arm::Four | Arm::Eight => "docs4",
+        }
+    }
+
+    /// The index inserts `acked` owes a namespace of this arm.
+    fn owes(self, acked: &Acked) -> u64 {
+        let paths: u64 = acked.indexed.iter().take(self.indexes()).sum();
+        let twins = if self == Arm::Eight { acked.unindexed } else { 0 };
+        acked.documents * self.indexes() as u64 + paths + twins
+    }
+}
+
+/// How far the index counters moved over a leg, summed over the cells.
+#[derive(Clone, Copy, Debug, Default)]
+struct IndexMoved {
+    inserts: u64,
+    removes: u64,
+    prunes: u64,
+    bracket_commits: u64,
+}
+
+/// One leg: the client's side and the node's.
+struct LegRead {
+    arm: Arm,
+    connections: usize,
+    report: WriteReport,
+    node_cores: f64,
+    rss_bytes: u64,
+    attributed_bytes: u64,
+    /// The index trees, which `sum(domains)` has no row for.
+    index_tree_bytes: u64,
+    loops: LoadWindow,
+    moved: IndexMoved,
+}
+
+impl LegRead {
+    /// Why the leg is no reading at all.
+    fn fault(&self) -> Option<String> {
+        let report = &self.report;
+        let of = self.arm.namespace();
+        if let Some(reply) = &report.first_error {
+            return Some(format!("{of}: {} error replies, the first: {reply}", report.errors));
+        }
+        if report.past_slot {
+            return Some(format!("{of}: a connection reached the end of its op slot"));
+        }
+        if let Some(uneven) = report.split.uneven() {
+            return Some(format!("{of}: {uneven}"));
+        }
+        if self.loops.sqes_per_submit < SQES_PER_SUBMIT_MIN {
+            let read = self.loops.sqes_per_submit;
+            return Some(format!("{of}: sqes/submit {read:.1}, under {SQES_PER_SUBMIT_MIN}"));
+        }
+        None
+    }
+
+    /// What the index counters lack for a leg of `arm`: the writes the client
+    /// had acknowledged say what they owe, so an index that is not there, or
+    /// that maintains nothing, is no reading of its cost.
+    fn short_of(&self, arm: Arm) -> Option<String> {
+        let IndexMoved { inserts, removes, prunes, bracket_commits } = self.moved;
+        let of = self.arm.namespace();
+        let owed = arm.owes(&self.report.acked);
+        let in_flight = (self.connections * PIPELINE) as u64;
+        let floor = match arm {
+            Arm::Zero => {
+                let moved = inserts + removes + prunes + bracket_commits;
+                return (moved > 0).then(|| format!("{of}: {moved} index counts, none owed"));
+            }
+            Arm::One => owed.saturating_sub(in_flight),
+            Arm::Four | Arm::Eight => owed * INSERTS_OWED_PERCENT / 100,
+        };
+        if !(floor..=owed + in_flight).contains(&inserts) {
+            return Some(format!("{of}: {inserts} index inserts of {owed} owed"));
+        }
+        (owed == 0 && prunes == 0).then(|| format!("{of}: no write reached its indexes"))
+    }
+
+    fn line(&self) -> String {
+        let report = &self.report;
+        let latency: Vec<String> = WriteClass::ALL
+            .into_iter()
+            .map(|class| (class, report.latency.of(class)))
+            .filter(|(_, histogram)| histogram.count() > 0)
+            .map(|(class, histogram)| {
+                let [p50, p99, p999] = [50.0, 99.0, 99.9].map(|p| histogram.percentile(p));
+                format!("{} p50/p99/p99.9 {p50}/{p99}/{p999} us", class.name())
+            })
+            .collect();
+        let IndexMoved { inserts, removes, prunes, bracket_commits } = self.moved;
+        format!(
+            "{} (indexes: {}) {}x{PIPELINE}: {:.0} ops/s · {} · node {:.2} cores · generator \
+             {:.2} of {} CPUs · sqes/submit {:.1} · loop p99.9 {} us · inserts {inserts} of {} \
+             owed, removes {removes}, prunes {prunes}, bracket commits {bracket_commits} · RSS {} \
+             MiB, sum(domains) {} MiB and index trees {} MiB · split {} · errors {}",
+            self.arm.namespace(),
+            self.arm.indexes(),
+            self.connections,
+            report.ops_per_s,
+            latency.join(", "),
+            self.node_cores,
+            report.generator_cores,
+            generator_cpus(),
+            self.loops.sqes_per_submit,
+            self.loops.p999_us,
+            self.arm.owes(&report.acked),
+            self.rss_bytes >> 20,
+            self.attributed_bytes >> 20,
+            self.index_tree_bytes >> 20,
+            split_line(&report.split),
+            report.errors,
+        )
+    }
+}
+
+fn generator_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// A bar as the gates file states it.
+#[derive(Clone, Copy, Debug)]
+struct Bar {
+    side: Side,
+    threshold: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    AtLeast,
+    AtMost,
+}
+
+impl Bar {
+    fn of(gates: &[Gate], id: &str) -> Result<Bar, String> {
+        let gate = gates.iter().find(|gate| gate.id == id);
+        let gate = gate.ok_or_else(|| format!("the gates file holds no `{id}`"))?;
+        let side = match gate.comparator.as_str() {
+            ">=" | ">" => Side::AtLeast,
+            "<=" | "<" => Side::AtMost,
+            other => return Err(format!("{id}: comparator {other:?}")),
+        };
+        Ok(Bar { side, threshold: gate.threshold })
+    }
+
+    /// How far `value` stands on the bar's green side, as a share of the bar.
+    fn margin(self, value: f64) -> f64 {
+        let over = (value - self.threshold) / self.threshold;
+        match self.side {
+            Side::AtLeast => over,
+            Side::AtMost => -over,
+        }
+    }
+}
+
+/// A row's readings, taken after its last leg ended.
+#[derive(Clone, Debug)]
+struct Reading {
+    /// An error reply, a red tripwire, an uneven split, a leg that broke.
+    fault: Option<String>,
+    /// The engagement counter that is short of its count.
+    short: Option<String>,
+    /// How the generator, not the node, was the limit.
+    generator: Option<String>,
+    /// The same-binary pair, each side by the row's own estimator.
+    control: [f64; 2],
+    value: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Verdict {
+    Invalid(String),
+    Vacuous(String),
+    Void(String),
+    Red,
+    /// Within the budget of the bar: no pass.
+    Unresolved,
+    Pass,
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Verdict::Invalid(why) => write!(f, "INVALID ({why})"),
+            Verdict::Vacuous(why) => write!(f, "VACUOUS ({why})"),
+            Verdict::Void(why) => write!(f, "VOID ({why})"),
+            Verdict::Red => f.write_str("RED"),
+            Verdict::Unresolved => f.write_str("UNRESOLVED"),
+            Verdict::Pass => f.write_str("PASS"),
+        }
+    }
+}
+
+/// A row's verdict: the first condition that holds, in this order, decides.
+/// `budget_percent` bounds the control pair and is the margin the reading
+/// must leave its bar by.
+fn verdict(reading: &Reading, bar: Bar, budget_percent: f64) -> Verdict {
+    let budget = budget_percent / 100.0;
+    let [first, second] = reading.control;
+    let read = [first, second, reading.value];
+    let missing = !read.iter().all(|value| value.is_finite() && *value > 0.0);
+    let fault = reading.fault.clone().or(missing.then(|| "a missing sample".to_owned()));
+    let apart = (first - second).abs() / first.min(second);
+    let spread = (apart > budget).then(|| {
+        format!("the control pair reads {:.2} % apart, budget {budget_percent} %", apart * 100.0)
+    });
+    match (fault, &reading.short, &reading.generator, spread, bar.margin(reading.value)) {
+        (Some(why), ..) => Verdict::Invalid(why),
+        (None, Some(why), ..) => Verdict::Vacuous(why.clone()),
+        (None, None, Some(why), ..) => Verdict::Void(why.clone()),
+        (None, None, None, Some(why), _) => Verdict::Void(why),
+        (None, None, None, None, margin) if margin < -budget => Verdict::Red,
+        (None, None, None, None, margin) if margin <= budget => Verdict::Unresolved,
+        (None, None, None, None, _) => Verdict::Pass,
+    }
+}
+
+/// One replicate as one row reads it: its arm between its two control legs.
+struct Compared<'a> {
+    control: [&'a LegRead; 2],
+    arm: &'a LegRead,
+}
+
+impl Compared<'_> {
+    /// `ops` over the mean of the two control legs'.
+    fn over_control(&self, ops: f64) -> f64 {
+        let [first, second] = self.control.map(|leg| leg.report.ops_per_s);
+        ops / ((first + second) / 2.0)
+    }
+
+    fn ratio(&self) -> f64 {
+        self.over_control(self.arm.report.ops_per_s)
+    }
+}
+
+/// The write rows' estimator: the median over `replicates` of the arm's rate
+/// over its replicate's control. `read_as` is the arm the engagement is read
+/// against, the leg's own but for a plant; `probe` is the control at half as
+/// many connections again.
+fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Size) -> Reading {
+    let legs = || replicates.iter().flat_map(|r| [r.control[0], r.control[1], r.arm]);
+    let engaged = |r: &Compared<'_>| {
+        let control = r.control.iter().find_map(|leg| leg.short_of(Arm::Zero));
+        control.or_else(|| r.arm.short_of(read_as))
+    };
+    let over = |read: &dyn Fn(&Compared<'_>) -> f64| {
+        median(&mut replicates.iter().map(read).collect::<Vec<f64>>())
+    };
+    let control = [0, 1].map(|side: usize| {
+        over(&|r: &Compared<'_>| r.over_control(r.control[side].report.ops_per_s))
+    });
+    let control_ops = over(&|r: &Compared<'_>| r.control[0].report.ops_per_s);
+    let generator_cores =
+        legs().map(|leg| leg.report.generator_cores).fold(0.0, |most, cores| cores.max(most));
+    Reading {
+        fault: legs().chain([probe]).find_map(LegRead::fault),
+        short: replicates.iter().find_map(engaged),
+        generator: generator_limit(
+            generator_cores,
+            generator_cpus(),
+            (probe.report.ops_per_s / control_ops - 1.0) * 100.0,
+            size.budget_percent,
+        ),
+        control,
+        value: over(&|r: &Compared<'_>| r.ratio()),
+    }
+}
+
+/// The generator was the limit: it took over half of its CPUs, or the control
+/// served more to more connections. A change inside the budget is noise.
+fn generator_limit(
+    cores: f64,
+    cpus: usize,
+    change_percent: f64,
+    budget_percent: f64,
+) -> Option<String> {
+    let bar = cpus as f64 * GENERATOR_CPU_BAR_PERCENT / 100.0;
+    if cores > bar {
+        return Some(format!("the generator took {cores:.2} cores, its bar is {bar:.1} of {cpus}"));
+    }
+    (change_percent >= SENSITIVITY_PERCENT.max(budget_percent)).then(|| {
+        let more = probe_connections(CONNECTIONS);
+        format!("the generator: {more} connections read {change_percent:+.1} % over {CONNECTIONS}")
+    })
+}
+
+/// What a session says, on the terminal as it happens and in the report.
+#[derive(Default)]
+struct Log {
+    notes: Vec<String>,
+    legs: String,
+}
+
+impl Log {
+    fn note(&mut self, line: String) {
+        println!("index-rows: {line}");
+        self.notes.push(line);
+    }
+
+    fn leg(&mut self, what: &str, leg: &LegRead) {
+        let line = format!("{what}: {}", leg.line());
+        println!("  {line}");
+        self.legs.push_str(&line);
+        self.legs.push('\n');
+    }
+}
+
+/// The node, its three namespaces and the op stream's next free slot.
+struct Node {
+    guard: ServerGuard,
+    scraper: LoopScraper,
+    stream: WriteStream,
+    size: &'static Size,
+    slots: u64,
+}
+
+impl Node {
+    fn up(infinityd: &str, dir: &str, size: &'static Size, log: &mut Log) -> Result<Node, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        let mut args = vec!["--data-dir", dir];
+        args.extend(NODE_PINS);
+        let guard = spawn_serving(infinityd, CELLS.get() as u16, &args)?;
+        let scraper = LoopScraper::connect(guard.port, CELLS.get() as u16)?;
+        let stream = WriteStream::new(SEED, size.documents);
+        let mut node = Node { guard, scraper, stream, size, slots: 0 };
+        let corpus = Corpus::new(SEED);
+        for arm in [Arm::Zero, Arm::One, Arm::Four] {
+            let began = Instant::now();
+            create_ns(node.guard.port, arm.namespace())?;
+            fill(node.guard.port, CELLS, arm.namespace(), &corpus, size.documents)?;
+            let filled_s = began.elapsed().as_secs_f64();
+            node.index(arm.namespace(), &FIELDS[..arm.indexes()])?;
+            log.note(format!(
+                "{}: {} documents in {filled_s:.1} s; indexes: {}, built in {:.1} s",
+                arm.namespace(),
+                size.documents,
+                arm.indexes(),
+                began.elapsed().as_secs_f64() - filled_s
+            ));
+        }
+        Ok(node)
+    }
+
+    /// A slot of the op stream no leg has run.
+    fn slot(&mut self) -> u64 {
+        self.slots += 1;
+        self.slots - 1
+    }
+
+    /// `names`' counters, each summed over the cells; a cell that prints one
+    /// of them not at all fails the read.
+    fn sums<const N: usize>(&mut self, names: [&str; N]) -> Result<[u64; N], String> {
+        let infos = self.scraper.info(&COUNTERS)?;
+        let mut sums = [0; N];
+        for (sum, name) in sums.iter_mut().zip(names) {
+            for info in &infos {
+                *sum += field(info, name)?;
+            }
+        }
+        Ok(sums)
+    }
+
+    /// Declares an index a field and waits until each holds every document.
+    fn index(&mut self, namespace: &str, fields: &[Field]) -> Result<(), String> {
+        const PROGRESS: [&str; 5] = [
+            "idx_backfill_inserted",
+            "idx_backfill_queued",
+            "idx_backfill_walking",
+            "idx_backfill_parked",
+            "idx_backfill_published",
+        ];
+        let [before, ..] = self.sums(PROGRESS)?;
+        for field in fields {
+            let path = field.path();
+            let argv: [&[u8]; 9] = [
+                b"INF.IDX",
+                b"CREATE",
+                field.name.as_bytes(),
+                b"ON",
+                namespace.as_bytes(),
+                b"PATH",
+                path.as_bytes(),
+                b"TYPE",
+                field.index_type().as_bytes(),
+            ];
+            let reply = call(self.guard.port, &argv)?;
+            if reply != b"+OK\r\n" {
+                let reply = String::from_utf8_lossy(&reply).trim_end().to_owned();
+                return Err(format!("INF.IDX CREATE {} ON {namespace}: {reply}", field.name));
+            }
+        }
+        let owed = self.size.documents * fields.len() as u64;
+        let began = Instant::now();
+        loop {
+            let [inserted, open @ ..] = self.sums(PROGRESS)?;
+            if open == [0; 4] && inserted - before >= owed {
+                return Ok(());
+            }
+            if began.elapsed() >= HANG {
+                let held = inserted - before;
+                return Err(format!("{namespace}: {held} of {owed} entries built, open {open:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn index_counts(&mut self) -> Result<[u64; 4], String> {
+        self.sums([
+            "idx_maint_inserts",
+            "idx_maint_removes",
+            "idx_maint_prunes",
+            "idx_bracket_commits",
+        ])
+    }
+
+    fn process(&self) -> Result<ProcSample, String> {
+        self.guard.proc_sample().map_err(|e| format!("the node's /proc: {e}"))
+    }
+
+    fn leg(
+        &mut self,
+        arm: Arm,
+        mix: WriteMix,
+        connections: usize,
+        slot: u64,
+    ) -> Result<LegRead, String> {
+        let counts_before = self.index_counts()?;
+        let loops_before = self.scraper.fresh()?;
+        let (began, ticks_before) = (Instant::now(), self.process()?.cpu_ticks());
+        let load = WriteLoad {
+            port: self.guard.port,
+            cells: CELLS,
+            namespace: arm.namespace(),
+            connections,
+            warmup: self.size.warmup,
+            duration: self.size.leg,
+            stream: &self.stream,
+            mix,
+            slot,
+        };
+        let report = load.run()?;
+        let (after, elapsed_s) = (self.process()?, began.elapsed().as_secs_f64());
+        let loops = LoadWindow::between(&loops_before, &self.scraper.fresh()?)?;
+        let counts = self.index_counts()?;
+        let mut moved = [0; 4];
+        for ((moved, after), before) in moved.iter_mut().zip(counts).zip(counts_before) {
+            *moved = after.checked_sub(before).ok_or("an index counter went back")?;
+        }
+        let infos = self.scraper.info(&[])?;
+        let [inserts, removes, prunes, bracket_commits] = moved;
+        Ok(LegRead {
+            arm,
+            connections,
+            report,
+            node_cores: (after.cpu_ticks() - ticks_before) as f64
+                / CLOCK_TICKS_PER_S as f64
+                / elapsed_s,
+            rss_bytes: after.rss_bytes(),
+            attributed_bytes: attributed_bytes(&infos),
+            index_tree_bytes: sum_field(&infos, "idx_tree_bytes"),
+            loops,
+            moved: IndexMoved { inserts, removes, prunes, bracket_commits },
+        })
+    }
+
+    /// Runs `legs` in order, or in the opposite one in an odd replicate, and
+    /// returns them in the order given.
+    fn mirrored<const N: usize>(
+        &mut self,
+        replicate: usize,
+        legs: [(Arm, WriteMix, u64); N],
+        log: &mut Log,
+    ) -> Result<[LegRead; N], String> {
+        let mut order: Vec<usize> = (0..N).collect();
+        if replicate % 2 == 1 {
+            order.reverse();
+        }
+        let mut read: [Option<LegRead>; N] = std::array::from_fn(|_| None);
+        for at in order {
+            let (arm, mix, slot) = legs[at];
+            let leg = self.leg(arm, mix, CONNECTIONS, slot)?;
+            log.leg(&format!("replicate {replicate}, slot {slot}"), &leg);
+            read[at] = Some(leg);
+        }
+        Ok(read.map(|leg| leg.expect("every leg ran")))
+    }
+}
+
+/// One replicate of the gate's mix: its two control legs and an arm a gate.
+struct Replicate {
+    control: [LegRead; 2],
+    arms: [LegRead; WRITE_GATES.len()],
+}
+
+/// Runs `count` replicates. The arms share the first control leg's ops; the
+/// second control leg has a slot of its own, or it would store what the first
+/// left there.
+fn replicates(
+    node: &mut Node,
+    done: usize,
+    count: usize,
+    log: &mut Log,
+) -> Result<Vec<Replicate>, String> {
+    (done..done + count)
+        .map(|replicate| {
+            let (slot, second) = (node.slot(), node.slot());
+            let [first, one, four, last] = node.mirrored(
+                replicate,
+                [
+                    (Arm::Zero, WriteMix::GATE, slot),
+                    (Arm::One, WriteMix::GATE, slot),
+                    (Arm::Four, WriteMix::GATE, slot),
+                    (Arm::Zero, WriteMix::GATE, second),
+                ],
+                log,
+            )?;
+            Ok(Replicate { control: [first, last], arms: [one, four] })
+        })
+        .collect()
+}
+
+/// A gate's row, read.
+struct Row {
+    gate: &'static str,
+    reading: Reading,
+    verdict: Verdict,
+}
+
+fn judge(
+    replicates: &[Replicate],
+    probe: &LegRead,
+    bars: [Bar; WRITE_GATES.len()],
+    size: &Size,
+) -> [Row; WRITE_GATES.len()] {
+    std::array::from_fn(|at| {
+        let (gate, arm) = WRITE_GATES[at];
+        let compared: Vec<Compared<'_>> = replicates
+            .iter()
+            .map(|r| Compared { control: [&r.control[0], &r.control[1]], arm: &r.arms[at] })
+            .collect();
+        let reading = reading(&compared, arm, probe, size);
+        let verdict = verdict(&reading, bars[at], size.budget_percent);
+        Row { gate, reading, verdict }
+    })
+}
+
+/// What a session read.
+struct Session {
+    rows: [Row; WRITE_GATES.len()],
+    /// A pure leg that is no reading, and a planted red that did not read red.
+    faults: Vec<String>,
+}
+
+fn session(
+    infinityd: &str,
+    dir: &str,
+    gates: &[Gate],
+    size: &'static Size,
+    log: &mut Log,
+) -> Result<Session, String> {
+    let mut bars = [Bar { side: Side::AtLeast, threshold: 0.0 }; WRITE_GATES.len()];
+    for (bar, (gate, _)) in bars.iter_mut().zip(WRITE_GATES) {
+        *bar = Bar::of(gates, gate)?;
+    }
+    let mut node = Node::up(infinityd, dir, size, log)?;
+    let mut read = replicates(&mut node, 0, size.replicates, log)?;
+    let slot = node.slot();
+    let probe = node.leg(Arm::Zero, WriteMix::GATE, probe_connections(CONNECTIONS), slot)?;
+    log.leg("generator probe", &probe);
+    let mut rows = judge(&read, &probe, bars, size);
+    if size.replicates > 1 && rows.iter().any(|row| row.verdict == Verdict::Unresolved) {
+        log.note("a row reads within its budget of its bar: its replicates run once more".into());
+        read.extend(replicates(&mut node, read.len(), size.replicates, log)?);
+        rows = judge(&read, &probe, bars, size);
+    }
+    let header = RowHeader::of(&read[0].control[0].report.mix);
+    log.note(format!(
+        "write overhead: {header}; {CONNECTIONS} connections x {PIPELINE}, closed loop, {CELLS} \
+         cells, {} documents, {} replicates",
+        size.documents,
+        read.len()
+    ));
+    for row in &rows {
+        let Reading { value, control: [first, second], .. } = row.reading;
+        log.note(format!(
+            "{}: {value:.4} of the unindexed rate, control pair {first:.4}/{second:.4}",
+            row.gate
+        ));
+    }
+    let mut faults = pure_classes(&mut node, log)?;
+    faults.extend(plants(&mut node, &probe, bars, log)?);
+    Ok(Session { rows, faults })
+}
+
+/// The pure classes: each mix over an indexed namespace against the unindexed
+/// one, printed beside the gate's mix and gated by nothing.
+fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Vec<String>, String> {
+    let (documents, indexed, unindexed) =
+        (WriteMix::DOCUMENTS, WriteMix::INDEXED_PATHS, WriteMix::UNINDEXED_PATHS);
+    let mut read = Vec::new();
+    for replicate in 0..node.size.pure_replicates {
+        let slots = [node.slot(), node.slot(), node.slot()];
+        let legs = [
+            (Arm::Zero, documents, slots[0]),
+            (Arm::One, documents, slots[0]),
+            (Arm::Four, documents, slots[0]),
+            (Arm::Zero, indexed, slots[1]),
+            (Arm::Four, indexed, slots[1]),
+            (Arm::Zero, unindexed, slots[2]),
+            (Arm::Four, unindexed, slots[2]),
+        ];
+        read.push(node.mirrored(replicate, legs, log)?);
+    }
+    for (control, arm) in [(0, 1), (0, 2), (3, 4), (5, 6)] {
+        let mut ratios: Vec<f64> = read
+            .iter()
+            .map(|legs| legs[arm].report.ops_per_s / legs[control].report.ops_per_s)
+            .collect();
+        log.note(format!(
+            "gated by nothing, {}; indexes: {}; {:.4} of the unindexed rate",
+            RowHeader::of(&read[0][arm].report.mix),
+            read[0][arm].arm.indexes(),
+            median(&mut ratios)
+        ));
+    }
+    let faults = read.iter().flatten().filter_map(|leg| {
+        leg.fault().or_else(|| leg.short_of(leg.arm)).map(|why| format!("a pure leg: {why}"))
+    });
+    Ok(faults.collect())
+}
+
+/// The planted reds, read by the rows' own estimator and verdict: whole
+/// documents under eight indexes against the four-index bar, and the
+/// unindexed leg read as the one-index one. The first indexes the twins of
+/// the four-index namespace, so it runs last. It is one replicate, so one
+/// voided or unresolved reading of it is read again, once.
+fn plants(
+    node: &mut Node,
+    probe: &LegRead,
+    bars: [Bar; WRITE_GATES.len()],
+    log: &mut Log,
+) -> Result<Vec<String>, String> {
+    node.index(Arm::Eight.namespace(), &FIELDS[INDEXED..])?;
+    let mut read = planted(node, 0, probe, bars, log)?;
+    if matches!(read[0], Verdict::Void(_) | Verdict::Unresolved) {
+        read = planted(node, 1, probe, bars, log)?;
+    }
+    let [eight, unindexed] = read;
+    let mut faults = Vec::new();
+    if eight != Verdict::Red {
+        faults.push(format!("planted: eight indexes must read RED, read {eight}"));
+    }
+    if !matches!(unindexed, Verdict::Vacuous(_)) {
+        faults.push(format!("planted: docs0 read as docs1 must read VACUOUS, read {unindexed}"));
+    }
+    Ok(faults)
+}
+
+/// One reading of the two plants, in [`plants`]' order.
+fn planted(
+    node: &mut Node,
+    attempt: usize,
+    probe: &LegRead,
+    [one_bar, four_bar]: [Bar; WRITE_GATES.len()],
+    log: &mut Log,
+) -> Result<[Verdict; 2], String> {
+    let (slot, second) = (node.slot(), node.slot());
+    let legs = [
+        (Arm::Zero, WriteMix::DOCUMENTS, slot),
+        (Arm::Eight, WriteMix::DOCUMENTS, slot),
+        (Arm::Zero, WriteMix::DOCUMENTS, second),
+    ];
+    let [first, eight, last] = node.mirrored(attempt, legs, log)?;
+    let read = |arm, read_as, bar| {
+        let compared = [Compared { control: [&first, &last], arm }];
+        let reading = reading(&compared, read_as, probe, node.size);
+        (reading.value, verdict(&reading, bar, node.size.budget_percent))
+    };
+    let (value, red) = read(&eight, Arm::Eight, four_bar);
+    log.note(format!("planted, whole documents under 8 indexes: {value:.4}, {red}"));
+    let (_, vacuous) = read(&first, Arm::One, one_bar);
+    log.note(format!("planted, docs0 read as docs1: {vacuous}"));
+    Ok([red, vacuous])
+}
+
+/// A session in a directory of its own, removed when the node is gone.
+fn session_in(
+    infinityd: &str,
+    data_root: &str,
+    gates: &[Gate],
+    size: &'static Size,
+    log: &mut Log,
+) -> Result<Session, String> {
+    let dir = format!("{data_root}/index-rows-{}", std::process::id());
+    let ended = session(infinityd, &dir, gates, size, log);
+    let _ = std::fs::remove_dir_all(&dir);
+    ended
+}
+
+/// The rows at their gated size, into the report. A gate's key is set by a
+/// verdict alone, so a row with none leaves its gate unmeasured.
+pub(super) fn index_rows(
+    infinityd: &str,
+    data_root: &str,
+    gates: &[Gate],
+    m: &mut Measurements,
+) -> Result<(), String> {
+    let generator = generator_admitted()?;
+    m.row_open("indexed-writes");
+    m.row_write_amp("n/a (no log: every namespace in memory)");
+    m.note(format!("generator on CPUs {generator}, cells on 0, 2, 4 and 6"));
+    m.note(
+        "a tree here holds 5 x 10^5 entries a cell, about one level fewer than 10^7 would: the \
+         rows read an index a little cheaper than a full one",
+    );
+    let mut log = Log::default();
+    let ended = session_in(infinityd, data_root, gates, &PASS, &mut log);
+    for note in log.notes {
+        m.note(note);
+    }
+    m.raw_section("indexed rows, a line a leg", &log.legs);
+    let session = match ended {
+        Ok(session) => session,
+        Err(why) => {
+            m.fail(format!("indexed rows: INVALID ({why})"));
+            return Ok(());
+        }
+    };
+    for Row { gate, reading, verdict } in &session.rows {
+        let line = format!("{gate}: {:.4}, {verdict}", reading.value);
+        println!("index-rows-verdict: {line}");
+        match verdict {
+            Verdict::Pass => m.set(source(gate), reading.value),
+            Verdict::Red => {
+                m.set(source(gate), reading.value);
+                m.fail(line.clone());
+            }
+            Verdict::Invalid(_) | Verdict::Vacuous(_) | Verdict::Void(_) | Verdict::Unresolved => {
+                m.fail(line.clone())
+            }
+        }
+        m.note(line);
+    }
+    for fault in session.faults {
+        m.fail(fault);
+    }
+    Ok(())
+}
+
+fn source(gate: &str) -> String {
+    format!("index-rows:{gate}")
+}
+
+/// Every leg at the smoke's size: no verdict and no report. It fails on a
+/// broken leg, an index that did not move, or a planted red that read green.
+pub(super) fn smoke(infinityd: &str, data_root: &str, gates: &[Gate]) -> Result<(), String> {
+    let mut log = Log::default();
+    let session = session_in(infinityd, data_root, gates, &SMOKE, &mut log)?;
+    let broken = session.rows.iter().filter_map(|row| match &row.verdict {
+        Verdict::Invalid(_) | Verdict::Vacuous(_) => Some(format!("{}: {}", row.gate, row.verdict)),
+        Verdict::Void(_) | Verdict::Red | Verdict::Unresolved | Verdict::Pass => None,
+    });
+    let faults: Vec<String> = broken.chain(session.faults).collect();
+    if !faults.is_empty() {
+        return Err(format!("index-rows smoke: {}", faults.join("; ")));
+    }
+    println!("index-rows smoke: every leg ran and both planted reds read red; no verdict");
+    Ok(())
+}
+
+/// This process's CPUs, refused when they meet the node's: a generator on a
+/// cell's core, or on its sibling, is measured with the cell.
+fn generator_admitted() -> Result<String, String> {
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| format!("/proc/self/status: {e}"))?;
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .map(str::trim)
+        .ok_or("/proc/self/status names no Cpus_allowed_list")?;
+    let cpus = cpu_list(list).ok_or_else(|| format!("a CPU list: {list:?}"))?;
+    if cpus.iter().any(|range| range.start < NODE_CPUS.end && NODE_CPUS.start < range.end) {
+        return Err(format!(
+            "the generator may run on CPUs {list}, the node's are 0-7: run it under \
+             `taskset -c 8-23`"
+        ));
+    }
+    Ok(list.to_owned())
+}
+
+/// The kernel's list format: `8-23`, `0,2,4-7`.
+fn cpu_list(text: &str) -> Option<Vec<Range<usize>>> {
+    text.split(',')
+        .map(|part| {
+            let (first, last) = part.split_once('-').unwrap_or((part, part));
+            let (first, last): (usize, usize) = (first.parse().ok()?, last.parse().ok()?);
+            (first <= last).then_some(first..last + 1)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "index_rows_tests.rs"]
+mod tests;

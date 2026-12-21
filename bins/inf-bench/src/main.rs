@@ -44,6 +44,7 @@ mod forkcost;
 mod gaterun;
 mod gates;
 mod idle_resident;
+mod index_corpus;
 mod load;
 mod loop_histogram;
 mod m1rows;
@@ -87,6 +88,11 @@ USAGE:
                    m4.5 rows: [--data-root DIR] [--pin-start N]
                             (S29 tiered-always scaling row; data-root
                              must not be tmpfs — fsyncs must hit a device)
+                            [--only-s17 [--smoke]]  (the indexed corpus: a
+                             write's rate at 1 and 4 indexes against none, on
+                             4 cells at CPUs 0, 2, 4 and 6; run it under
+                             `taskset -c 8-23`. --smoke runs every leg small,
+                             beside other work, and gives no verdict)
     inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
                    [--pressure-mb 2048] [--data-root DIR] [--ready-timeout-s 10]
                    [--pin-start N] [--artifacts-root DIR]

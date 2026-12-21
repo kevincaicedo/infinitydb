@@ -1043,3 +1043,36 @@ tier = "any"
 source = "idxmem:docs1017x64_arrival_ascending"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 informational = true
+
+# What maintaining an index costs a write, over the wire: the rate of one
+# write stream over a namespace with one or four indexes against the same
+# stream over an unindexed one, on one node of four cells. The mix is part of
+# the gate, fixed before the first reading and moved by none: 50 % whole
+# documents, 25 % path writes to an indexed field, 25 % path writes to an
+# unindexed one, uniform over 2 x 10^6 documents of 1 KiB, 64 connections of
+# 16. The report prints whole documents alone and path writes alone beside it.
+# The unindexed leg runs twice a replicate: the pair apart by more than 1 %
+# voids the row, and a reading within 1 % of its bar decides nothing. What
+# turns the four-index row red, in every session: whole documents under eight
+# indexes. What makes a row vacuous: index inserts that are not the ones the
+# acknowledged writes owe, read in every session from the unindexed leg.
+
+[[gate]]
+id = "idx_write_1"
+name = "Index write overhead: 1 index, writes against the unindexed rate"
+threshold = 0.85
+comparator = ">="
+unit = "x (ops/s ratio on one node)"
+tier = "linux-reference-box"
+source = "index-rows:idx_write_1"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
+
+[[gate]]
+id = "idx_write_4"
+name = "Index write overhead: 4 indexes, writes against the unindexed rate"
+threshold = 0.70
+comparator = ">="
+unit = "x (ops/s ratio on one node)"
+tier = "linux-reference-box"
+source = "index-rows:idx_write_4"
+measured_by = "gate-run m4.5 --only-s17, median of replicates"
