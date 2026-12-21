@@ -2173,14 +2173,18 @@ mod tests {
             assert_eq!(cold.inflight_on(key(pair)) as usize, reads + 1, "{pair:?}");
         }
         assert_eq!(cold.inflight_on(key((0, u32::MAX))), 0, "a pair no read pinned");
+        for bit in 0..u32::BITS {
+            assert_ne!(key((1, 0)), key((0, 1 << bit)), "the halves share bit {bit}");
+        }
     }
 
-    /// Reads never merge across files, whatever their offsets say.
+    /// Reads never merge across files, whatever their offsets say. Both ask
+    /// through one descriptor number, so their pin keys alone keep them apart.
     #[test]
     fn merging_never_crosses_files() {
         let cold = path(4);
         let a = ask(&cold, 3, pin(11), 0, FRAME as usize);
-        let b = ask(&cold, 4, pin(12), FRAME, FRAME as usize);
+        let b = ask(&cold, 3, pin(12), FRAME, FRAME as usize);
         let ops = drain_ops(&cold);
         assert_eq!(ops.len(), 2, "adjacent offsets, different files: two device reads");
         drop((a, b));

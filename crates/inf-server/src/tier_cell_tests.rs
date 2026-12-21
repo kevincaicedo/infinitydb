@@ -1907,6 +1907,8 @@ fn a_cold_read_queued_before_a_drop_reads_its_own_file() {
     assert_eq!(cold.inflight_on(key), 1, "engagement: the queued read pins its file");
     cell.drop_ns(NsId(16));
     cell.retire_walk(Nanos(0), |_| true, |_| true);
+    // The worker closes and unlinks what the walk offered: not the pinned file.
+    cell.step_worker();
     assert_eq!(cell.live_count(), 0, "engagement: dropped with the read queued");
     let mut ops = Vec::new();
     cold.drain(|op| ops.push(op));
@@ -2271,6 +2273,40 @@ fn a_cold_reads_end_releases_only_its_own_namespaces_file() {
     drop(held);
     assert!(kept[1], "17's file 3 was deleted with a read in flight on it");
     assert!(!kept[0], "17's read deferred 16's retired file 3, which no read holds");
+}
+
+/// A plan pins the file the retirement asks for: a read planned on each of
+/// namespace 16's sealed files and queued before its drop keeps them on the
+/// disk through the walk's and the worker's turns; cancelled, they go.
+#[test]
+fn a_planned_read_keeps_its_sealed_file_through_a_drop() {
+    let (mut cell, _ks) = compaction_fixture();
+    let cold = cell.cold.clone().expect("the cell's cold engine");
+    let class = inf_runtime::ReadClass::Foreground;
+    let t = cell.nth(0);
+    let files: Vec<_> =
+        t.flush.sealed().iter().take(8).map(|meta| (meta.base, meta.path.clone())).collect();
+    let waits: Vec<_> = files
+        .iter()
+        .map(|&(base, _)| {
+            let (fd, key, offset, frames, _) = t.plan_cold_read(base, 1).expect("a sealed file");
+            let bytes = frames as usize * TIER_FRAME_BYTES;
+            cold.enqueue(fd, key, offset, bytes, class, 0).expect("queued")
+        })
+        .collect();
+    assert!(!waits.is_empty(), "engagement: a read is queued on a sealed file");
+    cell.drop_ns(NsId(16));
+    for turn in 0..4 {
+        cell.retire_walk(Nanos(turn), |_| true, |_| true);
+        cell.step_worker();
+    }
+    let kept = files.iter().filter(|(_, path)| on_disk(&cell, path)).count();
+    drop(waits);
+    cold.drain(|_| panic!("a cancelled read is issued"));
+    assert_eq!(kept, files.len(), "a file was deleted with a planned read queued on it");
+    cell.drain_until_quiet(Nanos(4), 16);
+    let left = files.iter().filter(|(_, path)| on_disk(&cell, path)).count();
+    assert_eq!(left, 0, "a file no read holds stays on the disk");
 }
 
 /// The receipt waits for every job's result (ADR-0156 D3): with the worker
