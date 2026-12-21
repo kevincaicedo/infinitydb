@@ -57,7 +57,7 @@ impl Rig {
             id: NS,
             name: b"tiered".to_vec(),
             mode: NsMode::Durable,
-            fsync: Some(FsyncClass::Always),
+            fsync: Some(FsyncClass::Everysec),
             policy: None,
             maxmemory: None,
             tier: Some(spec),
@@ -161,14 +161,13 @@ impl Rig {
     /// [`READS_MAX`] reads does not end.
     fn run(&self, argv: &[&[u8]], mut held: impl FnMut(usize)) -> String {
         let shared = &self.plane.shared;
-        let meta = lookup(argv[0]).expect("a registered command");
-        let class = Some(FsyncClass::Always);
-        let mut command = pin!(run_command(shared, NS, meta, argv, Protocol::Resp2, class));
+        let origin = ExecOrigin::Conn(0, 0);
+        let mut command =
+            pin!(scatter::ns_run_local(shared, origin, Protocol::Resp2, 1, 0, NS, argv));
         let mut cx = Context::from_waker(Waker::noop());
         let cold = shared.tier.borrow().as_ref().and_then(|t| t.cold.clone()).expect("an engine");
         for read in 0..=READS_MAX {
-            if let Poll::Ready(outcome) = command.as_mut().poll(&mut cx) {
-                let (TierWrite::Done(reply) | TierWrite::Staged { reply, .. }) = outcome;
+            if let Poll::Ready(reply) = command.as_mut().poll(&mut cx) {
                 return String::from_utf8_lossy(reply.bytes()).into_owned();
             }
             let mut ops = Vec::new();
