@@ -279,6 +279,15 @@ fn judge_lives(lines: &[Observation], text: &str) {
     let harness = |name: &&str| matches!(*name, "boot" | "boot-end" | "kill" | "rest");
     let acts: Vec<_> = names.iter().copied().filter(harness).collect();
     assert_eq!(acts, ["boot", "boot-end", "rest", "kill", "boot", "boot-end", "rest"]);
+    // The second boot finds the three places the first life wrote, in the
+    // files the tail's directory lists, and no root: the first, a birth,
+    // finds nothing and has no line.
+    let kept: Vec<_> = lines.iter().filter(|line| line.name() == "kept").collect();
+    let [Observation::Kept { root_end: None, tail_end: 3, listing, holes }] = kept.as_slice()
+    else {
+        panic!("one kept line, at the second boot: {kept:?}");
+    };
+    assert!(!listing.is_empty() && holes.is_empty(), "the tail's files and no hole: {kept:?}");
     assert!(text.starts_with("irt1 node "), "the head line");
     let end = text.lines().last().expect("an end line");
     assert!(end.starts_with(&format!("end {} unlogged=0 ", lines.len())), "the end line: {end}");

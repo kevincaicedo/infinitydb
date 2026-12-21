@@ -30,9 +30,14 @@ use std::path::{Path, PathBuf};
 
 use inf_log::ckpt::{IckReaderConfig, parse_ick_file_name, read_ick};
 use inf_log::fs::sim::{CallCursor, CallResult, DiskCall, DiskFile, LoggedCall};
-use inf_log::{Lsn, ReaderConfig, RecordView, SegmentId, SegmentReader, parse_segment_file_name};
+use inf_log::{
+    DEFAULT_MAX_FRAME_LEN, Lsn, ReaderConfig, RecordView, SegmentId, SegmentReader, decode_frame,
+    parse_segment_file_name,
+};
 use inf_server::{SimDisk, load_catalog_from};
 
+use super::fold::{EditLine, frame_at, read_root};
+use super::reader;
 use crate::limits::{ROOT_TRACE_QUIET_STEPS, ROOT_TRACE_STEPS_MAX};
 
 /// A call's result: `ok`, or why it failed.
@@ -181,21 +186,23 @@ pub enum Observation {
     Rest {
         quiet_steps: u32,
     },
-    /// `edits`: each edit as the root's reader prints it.
+    /// `edits`: the frame the write left at its offset, read back.
     RootWrite {
         offset: Option<u64>,
         length: Option<u64>,
         result: Outcome,
-        edits: Vec<String>,
+        edits: Vec<EditLine>,
     },
     RootSync {
         result: Outcome,
     },
+    /// `edits`: the fold the snapshot states. Its parts are read by no
+    /// code yet, so a live line holds none.
     SnapWrite {
         offset: Option<u64>,
         length: Option<u64>,
         result: Outcome,
-        edits: Vec<String>,
+        edits: Vec<EditLine>,
     },
     SnapSync {
         result: Outcome,
@@ -262,13 +269,15 @@ pub enum Observation {
     ManifestSwap {
         result: Outcome,
     },
+    /// One whole frame of a root, at its offset: its edits in order.
     Landed {
         offset: Option<u64>,
         how: LandedHow,
-        edits: Vec<String>,
+        edits: Vec<EditLine>,
     },
-    /// `holes`: the places below the tail's end its reader could not read;
-    /// printed only where there is one.
+    /// What a boot finds: the root's end under the cut, the last place of
+    /// the tail that still reads, and the tail's files. `holes`: the places
+    /// below that end that no longer read; printed only where there is one.
     Kept {
         root_end: Option<u64>,
         tail_end: u32,
@@ -450,7 +459,7 @@ impl Observation {
             Observation::RootWrite { offset, length, result, edits }
             | Observation::SnapWrite { offset, length, result, edits } => {
                 let span = format!("{} {} {}", opt(*offset), opt(*length), result.word());
-                edits.iter().fold(span, |line, edit| line + " " + edit)
+                edits.iter().fold(span, |line, edit| line + " " + &edit.to_string())
             }
             Observation::RootSync { result }
             | Observation::SnapSync { result }
@@ -502,6 +511,7 @@ impl Observation {
                 format!("{} {} {}", result.word(), read(names), read(tombstones))
             }
             Observation::Landed { offset, how, edits } => {
+                let edits: Vec<String> = edits.iter().map(EditLine::to_string).collect();
                 format!("{} {} {}", opt(*offset), how.word(), edits.join(" "))
             }
             Observation::Kept { root_end, tail_end, listing, holes } => {
@@ -604,8 +614,28 @@ struct TailRead {
     file_end: BTreeMap<u32, u32>,
     /// Each placed record's position in the tail, in place order.
     placed: Vec<(Lsn, u32)>,
+    /// Each frame that brought a place: where it lies, and its places.
+    frames: Vec<PlacedFrame>,
     written_end: u32,
     durable_end: u32,
+}
+
+/// A tail frame the reader placed records of.
+#[derive(Debug)]
+struct PlacedFrame {
+    path: PathBuf,
+    begin_bytes: u32,
+    first_lsn: Lsn,
+    places: Vec<u32>,
+}
+
+/// What the root's reader has printed of one `ROOT` file.
+#[derive(Debug, Default)]
+struct RootSeen {
+    /// Each landed frame's offset and `crc`: a frame is printed once.
+    landed: BTreeMap<u64, u32>,
+    /// The spans written since the last barrier that held.
+    unsynced: Vec<(u64, u64)>,
 }
 
 /// How a life stands: none yet, booting, serving, or ended by its own
@@ -647,6 +677,9 @@ pub struct TraceCounts {
     pub records_other: u64,
     /// Observations past [`ROOT_TRACE_STEPS_MAX`], not kept.
     pub lines_past: u64,
+    /// Root writes a barrier covered whose bytes read as no whole frame at
+    /// the barrier: no `landed` line.
+    pub frames_unread: u64,
 }
 
 /// The trace's writer: armed on a run's observer, it takes the disk's
@@ -674,6 +707,10 @@ pub struct TraceWriter {
     /// way: a second one over either reads back what the first does.
     take_spans: Vec<(u32, u64, u64)>,
     take_swaps: Vec<PathBuf>,
+    /// The root spans written in the take under way, by file.
+    take_root_spans: Vec<(PathBuf, u64, u64)>,
+    /// What the root's reader printed of each `ROOT` file.
+    roots: BTreeMap<PathBuf, RootSeen>,
     quiet_steps: u32,
     step_calls: u64,
     rested: bool,
@@ -701,6 +738,8 @@ impl TraceWriter {
             names_owed: Vec::new(),
             take_spans: Vec::new(),
             take_swaps: Vec::new(),
+            take_root_spans: Vec::new(),
+            roots: BTreeMap::new(),
             quiet_steps: 0,
             step_calls: 0,
             rested: false,
@@ -740,7 +779,8 @@ impl TraceWriter {
     }
 
     /// A node's boot, before any cell exists: the first opens the cursor
-    /// the run reads the disk's log through.
+    /// the run reads the disk's log through. Each shard is read as the
+    /// last life left it, before the open writes a byte.
     pub fn boot(&mut self, disk: &SimDisk, data_dir: &Path, cells: u16) {
         if self.disk.is_none() {
             self.disk = Some((disk.clone(), disk.call_cursor_oldest(), data_dir.to_path_buf()));
@@ -749,6 +789,75 @@ impl TraceWriter {
         self.take_calls();
         self.life = Life::Booting;
         self.each_cell(|cell| Observation::Boot { cell });
+        for cell in 0..cells {
+            self.boot_read(disk, &data_dir.join(format!("shard-{cell}")));
+        }
+    }
+
+    /// What a boot finds of one shard. First each whole frame of its root
+    /// that no line printed: one in flight at the node's end, in the chain
+    /// the cut keeps or behind it. Then what an open would keep: the root's
+    /// end, the cut's offset or the file's length where nothing is cut;
+    /// the tail's last place that reads; the tail's files; the places
+    /// below that end that are gone. A shard with no root and no tail file
+    /// is a birth: nothing was kept, and it has no line. A read the judge's
+    /// reader refuses cuts nothing, so its root's end is the file's length.
+    /// A write no barrier covered is owed no line past the boot: what it
+    /// left whole is printed here, and the next barrier is another life's.
+    fn boot_read(&mut self, disk: &SimDisk, shard: &Path) {
+        let roots = disk.names_where(is_root);
+        let root = roots.iter().find(|path| path.parent() == Some(shard));
+        let mut root_end = None;
+        if let Some((root, bytes)) = root.and_then(|root| Some((root, disk.contents(root)?))) {
+            let read = read_root(&bytes);
+            let whole = bytes.len() as u64;
+            root_end = Some(read.verdict.as_ref().map_or(whole, |scan| scan.end_bytes));
+            for (frame, edits) in read.kept.into_iter().chain(read.beyond) {
+                self.landed(root, &frame, LandedHow::Boot, edits);
+            }
+            self.roots.entry(root.clone()).or_default().unsynced.clear();
+        }
+        let (tail_end, listing, holes) = self.tail_kept(disk, &shard.join("log"));
+        if root_end.is_some() || !listing.is_empty() {
+            self.push(Observation::Kept { root_end, tail_end, listing, holes });
+        }
+    }
+
+    /// The tail under `log_dir` as a boot finds it: the last place whose
+    /// frame still decodes where the reader placed it, the segment files
+    /// listed, and the places below that end whose frame does not. A frame
+    /// is read at its own offset, so one behind a lost block still reads.
+    fn tail_kept(&self, disk: &SimDisk, log_dir: &Path) -> (u32, Vec<u32>, Vec<u32>) {
+        let names = disk.names_where(is_segment);
+        let listed = names.iter().filter(|path| path.parent() == Some(log_dir));
+        let mut listing: Vec<u32> = listed.filter_map(|path| segment_of(path)).collect();
+        listing.sort_unstable();
+        let (mut kept, mut gone) = (Vec::new(), Vec::new());
+        let mut files: BTreeMap<&Path, Option<Vec<u8>>> = BTreeMap::new();
+        let placed = self.tail.frames.iter().filter(|f| f.path.parent() == Some(log_dir));
+        for frame in placed {
+            let bytes = files.entry(&frame.path).or_insert_with(|| disk.contents(&frame.path));
+            let rest = bytes.as_deref().and_then(|bytes| bytes.get(frame.begin_bytes as usize..));
+            let found = rest.and_then(|rest| decode_frame(rest, DEFAULT_MAX_FRAME_LEN).ok());
+            if found.is_some_and(|(found, _)| found.first_lsn() == frame.first_lsn) {
+                kept.extend_from_slice(&frame.places);
+            } else {
+                gone.extend_from_slice(&frame.places);
+            }
+        }
+        let tail_end = kept.iter().copied().max().unwrap_or(0);
+        gone.retain(|place| *place < tail_end);
+        gone.sort_unstable();
+        (tail_end, listing, gone)
+    }
+
+    /// A `landed` line for a whole frame of `root`, unless a line printed
+    /// that frame at its offset before.
+    fn landed(&mut self, root: &Path, frame: &reader::Frame, how: LandedHow, edits: Vec<EditLine>) {
+        let seen = self.roots.entry(root.to_path_buf()).or_default();
+        if seen.landed.insert(frame.at, frame.crc) != Some(frame.crc) {
+            self.push(Observation::Landed { offset: Some(frame.at), how, edits });
+        }
     }
 
     /// A boot the node refused, by its typed error's kind.
@@ -897,6 +1006,7 @@ impl TraceWriter {
         self.counts.calls += calls.len() as u64;
         self.take_spans.clear();
         self.take_swaps.clear();
+        self.take_root_spans.clear();
         let mut frames = self.new_frames(&disk, &calls);
         for call in &calls {
             let read = |writer: &TraceWriter| {
@@ -941,12 +1051,12 @@ impl TraceWriter {
             if end_bytes <= from {
                 continue;
             }
-            let mut records = Vec::new();
+            let (mut records, first_lsn) = (Vec::new(), frame.first_lsn());
             for record in frame.records() {
                 let Ok((lsn, record)) = record else { break };
                 records.push((lsn, RecordRead::of(&record)));
             }
-            frames.push(Frame { end_bytes, records });
+            frames.push(Frame { begin_bytes: base, end_bytes, first_lsn, records });
         }
         frames
     }
@@ -969,7 +1079,7 @@ impl TraceWriter {
                         self.tail_write(call, result, (offset_bytes, end_bytes), durable, frames);
                     }
                     DiskFile::Root => {
-                        self.push(Observation::RootWrite { offset, length, result, edits });
+                        self.root_write(disk, call, result, (offset_bytes, end_bytes))
                     }
                     DiskFile::RootStaging => {
                         self.push(Observation::SnapWrite { offset, length, result, edits });
@@ -1031,13 +1141,59 @@ impl TraceWriter {
                 return;
             }
             self.take_spans.push((segment, offset_bytes, end_bytes));
-            places = self.place_frames(segment, end_bytes, frames);
+            places = self.place_frames((segment, &call.path), end_bytes, frames);
         }
         let end = places.last().copied().unwrap_or(self.tail.written_end);
         self.push(Observation::TailWrite { segment, end, result, places });
         if durable && result == Outcome::Ok {
             let end = self.tail_synced(segment);
             self.push(Observation::TailSync { segment, end, result });
+        }
+    }
+
+    /// A root write's line, with the edits of the frame it left at its
+    /// offset, read back from the file. Its span is owed a `landed` line at
+    /// the next barrier that holds. A write over bytes an earlier write of
+    /// this take wrote cannot be read back: the file holds one of the two.
+    fn root_write(&mut self, disk: &SimDisk, call: &LoggedCall, result: Outcome, span: (u64, u64)) {
+        let mut edits = Vec::new();
+        if result == Outcome::Ok {
+            let seen = self.roots.entry(call.path.clone()).or_default();
+            seen.unsynced.push(span);
+            let over = |(path, from, to): &(PathBuf, u64, u64)| {
+                *path == call.path && *from < span.1 && span.0 < *to
+            };
+            if self.take_root_spans.iter().any(over) {
+                self.unreadable("root-write");
+                return;
+            }
+            self.take_root_spans.push((call.path.clone(), span.0, span.1));
+            let read = disk.contents(&call.path).and_then(|bytes| frame_at(&bytes, span.0));
+            edits = read.map(|(_, edits)| edits).unwrap_or_default();
+        }
+        let (offset, length) = (Some(span.0), Some(span.1.saturating_sub(span.0)));
+        self.push(Observation::RootWrite { offset, length, result, edits });
+    }
+
+    /// A root's barrier that held: a `landed` line for each whole frame in
+    /// a span written since the last one that held. A frame is read at its
+    /// write's own offset, so one written below the end the reader last
+    /// read is printed there.
+    fn root_synced(&mut self, disk: &SimDisk, root: &Path) {
+        let seen = self.roots.entry(root.to_path_buf()).or_default();
+        let spans = std::mem::take(&mut seen.unsynced);
+        let bytes = disk.contents(root).unwrap_or_default();
+        for (from, to) in spans {
+            let mut at = from;
+            // Each turn passes one whole frame of the span, or ends.
+            while at < to {
+                let Some((frame, edits)) = frame_at(&bytes, at) else {
+                    self.counts.frames_unread += 1;
+                    break;
+                };
+                at = frame.end_bytes();
+                self.landed(root, &frame, LandedHow::Sync, edits);
+            }
         }
     }
 
@@ -1053,10 +1209,10 @@ impl TraceWriter {
     }
 
     /// The places of `segment`'s unplaced frames that end at or below
-    /// `end_bytes`: the records this write brought into the file.
+    /// `end_bytes`: the records this write brought into the file at `path`.
     fn place_frames(
         &mut self,
-        segment: u32,
+        (segment, path): (u32, &Path),
         end_bytes: u64,
         frames: &mut BTreeMap<u32, Vec<Frame>>,
     ) -> Vec<u32> {
@@ -1065,11 +1221,18 @@ impl TraceWriter {
         let covered = unplaced.iter().take_while(|f| u64::from(f.end_bytes) <= end_bytes).count();
         for frame in unplaced.drain(..covered) {
             self.tail.read_to.insert(segment, frame.end_bytes);
+            let first = places.len();
             for (lsn, record) in frame.records {
                 if let Some(place) = self.place_record(record) {
                     self.tail.placed.push((lsn, place));
                     places.push(place);
                 }
+            }
+            if places.len() > first {
+                let (path, begin_bytes, first_lsn) =
+                    (path.to_path_buf(), frame.begin_bytes, frame.first_lsn);
+                let places = places[first..].to_vec();
+                self.tail.frames.push(PlacedFrame { path, begin_bytes, first_lsn, places });
             }
         }
         if let Some(&last) = places.last() {
@@ -1136,7 +1299,12 @@ impl TraceWriter {
                 self.push(Observation::TailSync { segment, end, result });
             }
             DiskFile::CheckpointStaging => self.image_close(disk, call, result),
-            DiskFile::Root => self.push(Observation::RootSync { result }),
+            DiskFile::Root => {
+                self.push(Observation::RootSync { result });
+                if result == Outcome::Ok {
+                    self.root_synced(disk, &call.path);
+                }
+            }
             DiskFile::RootStaging => self.push(Observation::SnapSync { result }),
             DiskFile::Meta | DiskFile::MetaStaging | DiskFile::Checkpoint | DiskFile::Tier => {}
         }
@@ -1217,7 +1385,13 @@ impl TraceWriter {
                 self.take_swaps.push(call.path.clone());
                 self.meta_swap(disk, data_dir, result);
             }
-            Some(DiskFile::Root) => self.push(Observation::RootSwap { result }),
+            // A swap that held begins another file: its offsets are its own.
+            Some(DiskFile::Root) => {
+                self.push(Observation::RootSwap { result });
+                if result == Outcome::Ok {
+                    self.roots.remove(&call.path);
+                }
+            }
             Some(DiskFile::Checkpoint) => {
                 let (name, dir) = (image_of(&call.path), call.path.parent());
                 if let (Outcome::Ok, Some(name), Some(dir)) = (result, name, dir) {
@@ -1291,10 +1465,12 @@ pub struct CmdSent {
     pub place: Option<u32>,
 }
 
-/// One frame read from a tail file: where it ends and its records.
+/// One frame read from a tail file: where it lies and its records.
 #[derive(Debug)]
 struct Frame {
+    begin_bytes: u32,
     end_bytes: u32,
+    first_lsn: Lsn,
     records: Vec<(Lsn, RecordRead)>,
 }
 
@@ -1344,6 +1520,14 @@ fn kebab(name: &str) -> String {
     word
 }
 
+fn is_root(path: &Path) -> bool {
+    DiskFile::of(path) == Some(DiskFile::Root)
+}
+
+fn is_segment(path: &Path) -> bool {
+    DiskFile::of(path) == Some(DiskFile::Segment)
+}
+
 /// The id a tail segment's path names.
 fn segment_of(path: &Path) -> Option<u32> {
     parse_segment_file_name(path.file_name()?.to_str()?).map(|id| id.0)
@@ -1386,7 +1570,7 @@ mod tests {
     fn each_kind_prints_its_fields_in_the_grammars_order() {
         let (ok, cell) = (Outcome::Ok, 0);
         let (image, name) = (ObjectKind::Image, ObjectName { epoch: 1, counter: 2 });
-        let own = || vec!["own:e=1".to_owned()];
+        let own = || vec![EditLine::Own { epoch: 1 }];
         let refused = BootOutcome::Refused("lost-block".to_owned());
         let set = Command::Set;
         let rows = vec![
@@ -1630,5 +1814,158 @@ mod tests {
         let text = body(&mut writer);
         assert_eq!(text, "1 boot 0; 2 meta-swap ok - -; end 2 unlogged=0 meta-swap=2");
         assert_eq!(writer.counts().calls_unreadable, 1);
+    }
+
+    use inf_log::fs::{SegmentFile, SegmentFs};
+    use inf_log::{FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp, NsId};
+
+    use super::super::fold::encode_frame;
+    use super::super::reader::{Edit, FORMAT_EPOCH};
+
+    fn own(epoch: u32) -> Edit {
+        Edit::Own { epoch, nonce: [7; 16], format: FORMAT_EPOCH, key_hash: 9 }
+    }
+
+    /// A booted writer over an empty shard, and its `ROOT`, open.
+    fn rooted() -> (SimDisk, TraceWriter, <SimDisk as SegmentFs>::File) {
+        let (disk, dir) = (SimDisk::new(), Path::new("node"));
+        disk.create_dir_all(&dir.join("shard-0/log")).expect("the shard");
+        let mut writer = TraceWriter::new("node", 7);
+        writer.boot(&disk, dir, 1);
+        let root = disk.create_meta(&dir.join("shard-0/ROOT")).expect("the root");
+        (disk, writer, root)
+    }
+
+    /// Writes one frame of `edits` at `at`; the frame's length.
+    fn send(root: &mut impl SegmentFile, at: u64, epoch: u32, edits: &[Edit]) -> u64 {
+        let frame = encode_frame(at, epoch, edits).expect("a frame");
+        root.write_at(at, &frame).expect("the root's write");
+        frame.len() as u64
+    }
+
+    /// A frame is landed by the barrier that covers its write, once: the
+    /// write's line holds its edits, a barrier with nothing written lands
+    /// nothing, and the same bytes written again are no second landing.
+    #[test]
+    fn a_frame_lands_at_the_barrier_that_covers_its_write() {
+        let (_disk, mut writer, mut root) = rooted();
+        let birth = send(&mut root, 0, 1, &[own(1)]);
+        root.sync_data().expect("the barrier");
+        root.sync_data().expect("a barrier over nothing");
+        let create = Edit::Create { section: 0, start: 1, namespace: 16, partition: 0 };
+        send(&mut root, birth, 1, &[Edit::Counted { epoch: 0, end: 0 }, create]);
+        writer.tick(0);
+        root.sync_data().expect("the batch's barrier");
+        send(&mut root, 0, 1, &[own(1)]);
+        root.sync_data().expect("the same bytes again");
+        let wanted = "1 boot 0; 2 root-write 0 65 ok own:e=1; 3 root-sync ok; \
+                      4 landed 0 sync own:e=1; 5 root-sync ok; \
+                      6 root-write 65 74 ok counted:e=0:end=0 create:s=0:start=1; \
+                      7 tick 0; 8 root-sync ok; \
+                      9 landed 65 sync counted:e=0:end=0 create:s=0:start=1; \
+                      10 root-write 0 65 ok own:e=1; 11 root-sync ok; \
+                      end 11 unlogged=0 root-sync=4 root-write=3";
+        assert_eq!(body(&mut writer), wanted);
+        assert_eq!(writer.counts().frames_unread, 0);
+    }
+
+    /// A frame written below the root's end is landed at its own write's
+    /// offset; a write that leaves no whole frame lands nothing and is
+    /// counted; a second write over one span in one take is no line, and
+    /// the first's line reads the bytes the second left, a frame of an
+    /// epoch that is not its owner's.
+    #[test]
+    fn a_frame_below_the_end_lands_at_its_writes_offset() {
+        let (_disk, mut writer, mut root) = rooted();
+        let birth = send(&mut root, 0, 1, &[own(1)]);
+        let second = birth + send(&mut root, birth, 2, &[own(2)]);
+        root.sync_data().expect("the barrier");
+        writer.tick(0);
+        send(&mut root, birth, 1, &[Edit::Yield { epoch: 1 }]);
+        root.write_at(second, b"no frame").expect("a write of no frame");
+        root.sync_data().expect("the barrier");
+        writer.tick(0);
+        send(&mut root, second, 2, &[Edit::Yield { epoch: 2 }]);
+        send(&mut root, second, 2, &[Edit::Segment { upto: 4 }]);
+        let wanted = "1 boot 0; 2 root-write 0 65 ok own:e=1; 3 root-write 65 65 ok own:e=2; \
+                      4 root-sync ok; 5 landed 0 sync own:e=1; 6 landed 65 sync own:e=2; 7 tick 0; \
+                      8 root-write 65 37 ok yield; 9 root-write 130 8 ok; 10 root-sync ok; \
+                      11 landed 65 sync yield; 12 tick 0; 13 root-write 130 37 ok segment; \
+                      end 13 unlogged=0 root-sync=2 root-write=6";
+        assert_eq!(body(&mut writer), wanted);
+        assert_eq!((writer.counts().frames_unread, writer.counts().calls_unreadable), (1, 1));
+    }
+
+    /// A boot prints the frames no line printed, then what it keeps. Of a
+    /// first life whose batch was written and never synced: the batch,
+    /// found at the boot. Of a file torn at its end: the cut's offset. Of
+    /// a frame lost under a later one: the file's length, nothing cut. A
+    /// shard with no root and no tail file has no `kept` line.
+    #[test]
+    fn a_boot_prints_the_frames_first_seen_and_what_it_keeps() {
+        let (disk, mut writer, mut root) = rooted();
+        let dir = Path::new("node");
+        let birth = send(&mut root, 0, 1, &[own(1)]);
+        root.sync_data().expect("the barrier");
+        let batch = birth + send(&mut root, birth, 1, &[Edit::Counted { epoch: 0, end: 0 }]);
+        writer.node_gone();
+        writer.boot(&disk, dir, 1);
+        root.write_at(batch, &[b'I'; 30]).expect("a torn frame");
+        writer.node_gone();
+        writer.boot(&disk, dir, 1);
+        let third = batch + send(&mut root, batch, 2, &[own(2)]);
+        root.write_at(birth + 20, &[0xFF]).expect("a lost block");
+        writer.node_gone();
+        writer.boot(&disk, dir, 1);
+        let wanted = format!(
+            "1 boot 0; 2 root-write 0 65 ok own:e=1; 3 root-sync ok; 4 landed 0 sync own:e=1; \
+             5 root-write 65 45 ok counted:e=0:end=0; 6 kill 0; 7 boot 0; \
+             8 landed 65 boot counted:e=0:end=0; 9 kept {batch} 0 -; \
+             10 root-write {batch} 30 ok; 11 kill 0; 12 boot 0; 13 kept {batch} 0 -; \
+             14 root-write {batch} 65 ok own:e=2; 15 root-write 85 1 ok; 16 kill 0; 17 boot 0; \
+             18 kept {third} 0 -; end 18 unlogged=0 root-sync=1 root-write=5"
+        );
+        assert_eq!(body(&mut writer), wanted);
+    }
+
+    /// The tail a boot finds: three frames placed, the second lost. The
+    /// end is the third's place, a record behind the lost block; the hole
+    /// is named; the listing is the directory's. With the third lost too,
+    /// the end is the first's and nothing below it is gone.
+    #[test]
+    fn a_kept_line_names_the_tails_end_its_files_and_its_holes() {
+        let disk = SimDisk::new();
+        let log = Path::new("node/shard-0/log");
+        disk.create_dir_all(log).expect("the shard");
+        let mut writer = TraceWriter::new("node", 7);
+        writer.boot(&disk, Path::new("node"), 1);
+        let path = log.join(inf_log::segment_file_name(SegmentId(0)));
+        let mut file = disk.create_segment(&path, 0).expect("a tail file");
+        let mut begins = Vec::new();
+        for place in 1..=3_u32 {
+            let begin_bytes = u32::try_from(file.file_size().expect("a size")).expect("a segment");
+            // A frame states its first record's cursor, one header past its base.
+            let first_lsn = Lsn::new(SegmentId(0), begin_bytes + FRAME_HEADER_LEN as u32);
+            let mut builder = FrameBuilder::new();
+            let (key, value) = (key_bytes(0), value_bytes(place));
+            builder.append(&RecordView::StringPostImage { ns: NsId(16), key: &key, value: &value });
+            let stamp = FrameStamp { epoch: 1, seq: u64::from(place), covered_lsn: 0 };
+            let frame = builder.finalize(first_lsn, stamp, FrameLayout::Packed).to_vec();
+            file.write_at(u64::from(begin_bytes), &frame).expect("a tail write");
+            let (path, places) = (path.clone(), vec![place]);
+            writer.tail.frames.push(PlacedFrame { path, begin_bytes, first_lsn, places });
+            begins.push(u64::from(begin_bytes));
+        }
+        assert_eq!(writer.tail_kept(&disk, log), (3, vec![0], vec![]));
+        file.write_at(begins[1] + 12, &[0xFF; 4]).expect("a lost block");
+        assert_eq!(writer.tail_kept(&disk, log), (3, vec![0], vec![2]));
+        file.write_at(begins[2] + 12, &[0xFF; 4]).expect("a second");
+        assert_eq!(writer.tail_kept(&disk, log), (1, vec![0], vec![]));
+        assert_eq!(writer.tail_kept(&disk, Path::new("node/shard-1/log")), (0, vec![], vec![]));
+        let kept =
+            Observation::Kept { root_end: None, tail_end: 1, listing: vec![0], holes: vec![] };
+        writer.node_gone();
+        writer.boot(&disk, Path::new("node"), 1);
+        assert_eq!(writer.lines().last(), Some(&kept), "a tail file and no root");
     }
 }
