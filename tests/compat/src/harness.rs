@@ -585,7 +585,12 @@ pub fn read_frames(stream: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> Vec<u
                 break;
             }
             let mut chunk = [0u8; 4096];
-            let read = stream.read(&mut chunk).expect("server read");
+            let read = match stream.read(&mut chunk) {
+                // A signal or a freeze of this process can end a read that
+                // has a timeout with nothing read: no answer of the server's.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read.expect("server read"),
+            };
             assert!(read > 0, "server closed the connection mid-script");
             buf.extend_from_slice(&chunk[..read]);
         }
