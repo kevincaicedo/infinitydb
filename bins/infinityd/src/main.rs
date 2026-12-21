@@ -8,8 +8,11 @@
 //! its connections, a durable cell publishes a stop checkpoint and its
 //! final sync, and the node exits 0 once every cell is drained — every
 //! acked write is in the image the next boot recovers, and that boot
-//! replays nothing. A second signal terminates at once; the drain is
-//! bounded by `--shutdown-timeout-ms` (exit 1, phase named).
+//! replays nothing. A cell still draining past `--shutdown-timeout-ms` ends
+//! the node, exit 1, with its phase and its wait named; a node whose cells
+//! cannot is ended 5 s later by `main`, exit 1, with those cells named
+//! (ADR-0231 D3). A second signal terminates at once, but not as a
+//! container's PID 1, where the kernel drops it.
 //! `--route-local-only` is the cross-cell penalty A/B leg (§6 gate): the
 //! router treats every key as local to the accepting cell.
 #![forbid(unsafe_code)]
@@ -23,6 +26,7 @@ use std::os::fd::IntoRawFd;
 use std::rc::Rc;
 
 mod owner_wait;
+mod supervise;
 
 use inf_alloc::BufferPool;
 use inf_fabric::{CellFabric, Mesh, MeshConfig};
@@ -880,12 +884,13 @@ fn main() {
     let park_flags: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
         (0..args.cells.get()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
     );
-    let mut process_sampler = inf_server::ProcessSampler::default();
+    let process_sampler = inf_server::ProcessSampler::default();
     let wiring = std::sync::Arc::new(NodeWiring {
         stop,
         process_board: process_sampler.board(),
         quiet_cells: std::sync::atomic::AtomicU16::new(0),
         drained_cells: std::sync::atomic::AtomicU16::new(0),
+        stop_reports: (0..args.cells.get()).map(|_| inf_server::StopReport::default()).collect(),
         rings_created: std::sync::Barrier::new(usize::from(args.cells.get())),
         #[cfg(target_os = "linux")]
         park_flags: std::sync::Arc::clone(&park_flags),
@@ -1181,17 +1186,33 @@ fn main() {
     // Each cell takes its own checkpoint allowance (ADR-0159 A1.2). The
     // control writer's quota paid the boot restamp; this binary makes no
     // direct requests, so the host drops it. Each cell's tier-file
-    // transport part stays in this frame until its thread exists; no exit
-    // from here drops one (`exit_failed` and `process::exit` run no
-    // destructor).
+    // transport part stays with the spawns until its thread exists; no exit
+    // from here drops one (`exit_failed`, `process::exit` and `end_process`
+    // run no destructor).
     let (boot, mut cell_issuers, mut cell_parts) = match boot {
         Some((boot, issuers, parts)) => (Some(boot), issuers.cells.into_iter(), parts.into_iter()),
         None => (None, Vec::new().into_iter(), Vec::new().into_iter()),
     };
 
+    eprintln!("{}", version_line());
+    eprintln!(
+        "infinityd: {} cells, port {}, backend {}, route {}, accept-handoff {}",
+        args.cells.get(),
+        args.port,
+        backend_name(),
+        if args.route_local_only { "local-only" } else { "natural" },
+        if args.accept_handoff { "on" } else { "off" }
+    );
     let mut cache_boot = inf_server::CacheBootGroup::new(args.cells.non_zero());
-    let mut handles = Vec::new();
-    for (i, fabric) in fabrics.into_iter().enumerate() {
+    let reports = std::sync::Arc::clone(&wiring);
+    let watched = supervise::Stop {
+        asked: stop,
+        timeout_ms: args.shutdown_timeout_ms,
+        last_report: move |cell: CellId| reports.stop_reports[usize::from(cell.0)].last(),
+    };
+    // One cell a `next`. The iterator drops once every cell is spawned, so an
+    // unissued boot permit fails the group before `supervise` waits on a cell.
+    let cells = fabrics.into_iter().enumerate().map(move |(i, fabric)| {
         let Some(cache_permit) = cache_boot.next() else {
             eprintln!("infinityd: fabric exceeds the validated boot topology");
             std::process::exit(1);
@@ -1212,29 +1233,27 @@ fn main() {
         let (part_tx, part_rx) = std::sync::mpsc::sync_channel(1);
         let part = cell_parts.next();
         let spawned = std::thread::Builder::new().name(format!("cell-{i}")).spawn(move || {
-            // The part arrives first, before `catch_unwind`: a refused receive
-            // (the assembly gone) is the cell's failure.
-            let part = match part_rx.recv() {
-                Ok(part) => part,
-                Err(error) => exit_failed(cell, &error),
-            };
-            let launch =
-                CellLaunch { cell, fabric, wake_fd, cache_permit, ckpt_issuer, part, hold };
-            // Fail-stop at the thread boundary (M2.5-S01 mechanism 2): the
-            // in-order join loop below blocks on cell 0 forever, so a later
-            // cell's setup error would otherwise leave a dead cell the
-            // narrator reports as stuck in its last phase — the captured
-            // wedge was cell 3 exiting `setup:driver` on an io_uring_setup
-            // failure nobody printed. A cell that cannot run takes the node
-            // down loudly, here and now: `cell_main` ends every failure in
-            // `exit_failed`, and returns only from a drained stop.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Fail-stop at the thread boundary (M2.5-S01 mechanism 2): a cell
+            // that cannot run takes the node down loudly, here and now.
+            // `cell_main` ends every failure in `exit_failed` and returns only
+            // from a drained stop, so to `supervise` a thread that ended is a
+            // cell that stopped clean. The whole body is under `catch_unwind`,
+            // its captures moved in, so no panic of it is read as one: one
+            // before the cell's loop existed ends here, a later one ended the
+            // process in `cell_main`.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                // A refused receive (the assembly gone) is the cell's failure.
+                let part = match part_rx.recv() {
+                    Ok(part) => part,
+                    Err(error) => exit_failed(cell, &error),
+                };
+                let launch =
+                    CellLaunch { cell, fabric, wake_fd, cache_permit, ckpt_issuer, part, hold };
                 cell_main(launch, &args, boot, hasher, &wiring)
             }));
-            if outcome.is_err() {
-                // A panic before the cell's loop existed: a later one ended
-                // the process in `cell_main`.
-                exit_panicked(CellId(cell));
+            match ended {
+                Ok(clean) => clean,
+                Err(_) => exit_panicked(CellId(cell)),
             }
         });
         let handle = match spawned {
@@ -1245,61 +1264,27 @@ fn main() {
         if part_tx.send(part).is_err() {
             exit_failed(cell, &"its thread ended before its tier part arrived");
         }
-        handles.push(handle);
-    }
-    // Unissued permits fail the group before supervision can wait on a cell.
-    drop(cache_boot);
-    eprintln!("{}", version_line());
-    eprintln!(
-        "infinityd: {} cells, port {}, backend {}, route {}, accept-handoff {}",
-        args.cells.get(),
-        args.port,
-        backend_name(),
-        if args.route_local_only { "local-only" } else { "natural" },
-        if args.accept_handoff { "on" } else { "off" }
-    );
-    sample_until_cells_exit(&mut process_sampler, &handles);
-    for handle in handles {
-        handle.join().expect("a cell's panic exits the process first");
-    }
-    // Every cell returned `Ok` — only a drained stop does that.
-    eprintln!("infinityd: clean stop ({} cells)", args.cells.get());
+        handle
+    });
+    supervise::supervise(process_sampler, watched, cells)
 }
 
 /// What every cell shares with the node: the park board (doorbell
-/// wakeups, M0-R1) and the graceful stop (ADR-0124 D3) — the signal flag
-/// and the count of cells that reached `Drained`.
+/// wakeups, M0-R1) and the graceful stop (ADR-0231 D3) — the signal flag,
+/// the count of cells that reached `Drained`, and each cell's own report.
 struct NodeWiring {
     stop: &'static std::sync::atomic::AtomicBool,
     process_board: std::sync::Arc<inf_server::ProcessBoard>,
     quiet_cells: std::sync::atomic::AtomicU16,
     drained_cells: std::sync::atomic::AtomicU16,
+    /// Where each cell stands in the stop, by cell id: that cell writes its
+    /// own, the supervisor alone reads them.
+    stop_reports: Box<[inf_server::StopReport]>,
     /// Every cell's driver exists (`cell_main`): the ring's mandatory
     /// RLIMIT_MEMLOCK charge precedes any cell's optional registration.
     rings_created: std::sync::Barrier,
     #[cfg(target_os = "linux")]
     park_flags: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
-}
-
-/// The existing main thread is the process-gauge owner, including memory-only
-/// boots. Sampling runs at most once a second; shutdown polls stay at 100 ms.
-fn sample_until_cells_exit(
-    sampler: &mut inf_server::ProcessSampler,
-    handles: &[std::thread::JoinHandle<()>],
-) {
-    while handles.iter().any(|h| !h.is_finished()) {
-        sampler.sample();
-        for _ in 0..10 {
-            if handles.iter().all(std::thread::JoinHandle::is_finished) {
-                return;
-            }
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "control-thread: process supervisor wait"
-            )]
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
 }
 
 /// Three SplitMix64 outputs — the 40-hex identity's digits.
@@ -1360,7 +1345,8 @@ struct CellLaunch {
 
 /// A cell's drained stop: made only at `Drained`, where its transport is
 /// Retired, so `cell_main` returns only from there; every failure ends in
-/// [`exit_failed`] instead, and no `?` compiles in it.
+/// [`exit_failed`] instead, and no `?` compiles in it. Each cell's thread
+/// returns one, so a thread that ended is the clean end `supervise` reads.
 struct CleanStop(());
 
 /// A cell's failure after the boot reservation: the cell's error line,
@@ -1641,13 +1627,15 @@ fn cell_main(
 
     mark(16); // setup:loop — the next publish is drive_recovery's phase 1
     let mut iterations: u64 = 0;
-    // The graceful stop (ADR-0124 D3): `deadline` is set at the request.
+    // The graceful stop (ADR-0231 D3): `deadline` is set at the request, for
+    // a cell that runs; `supervise` holds the node's bound for one that does not.
     // Two node-wide barriers: every cell `Quiet` (no connection anywhere,
     // so no client-driven hop is in flight) before any cell's stop
     // checkpoint, and every cell `Drained` before any thread returns.
     let mut deadline: Option<std::time::Instant> = None;
     let mut counted_quiet = false;
     let mut counted = false;
+    let report = &wiring.stop_reports[usize::from(cell)];
     loop {
         or_exit!(cell, cell_loop.run_iteration(&mut plane));
         node.loop_snapshot
@@ -1659,6 +1647,8 @@ fn cell_main(
             std::process::exit(1);
         }
         if deadline.is_none() && wiring.stop.load(std::sync::atomic::Ordering::Acquire) {
+            // Before the line below, which can block this cell for good.
+            report.store(plane.stop_phase());
             if cell == 0 {
                 eprintln!("infinityd: stop requested — draining {} cells", args.cells.get());
             }
@@ -1672,6 +1662,9 @@ fn cell_main(
         }
         if let Some(due) = deadline {
             let phase = plane.stop_phase();
+            if report.last() != Some(phase) {
+                report.store(phase);
+            }
             if !counted_quiet
                 && matches!(phase, inf_server::StopPhase::Quiet | inf_server::StopPhase::Drained)
             {

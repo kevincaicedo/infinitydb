@@ -104,6 +104,10 @@ filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recov
 priority = 49
 
 [[profile.default.overrides]]
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_held_cell_ends_the_stop_at_the_nodes_bound)'
+priority = 49
+
+[[profile.default.overrides]]
 filter = 'binary_id(infinityd::device_probe) & test(=a_fresh_data_directory_is_probed_once_and_the_model_is_identity_bound)'
 priority = 48
 
@@ -166,6 +170,10 @@ priority = 18
 [[profile.default.overrides]]
 filter = 'binary_id(inf-store::address_space_model) & test(=address_space_storm_million_ops)'
 priority = 18
+
+[[profile.default.overrides]]
+filter = 'binary_id(infinityd::graceful_stop) & test(=a_full_stderr_pipe_does_not_hold_the_stop)'
+priority = 17
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_end_of_the_unparked_boot)'

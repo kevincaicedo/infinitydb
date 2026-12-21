@@ -3250,19 +3250,26 @@ ordered_rows=(
   # The schedule property's two keys in one bracket keep the build's rows off the held sum.
   # Planted, a second key is refused for the first key's build rows.
   "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the keys applied"
+  # `main` holds the node's bound on a stop: no cell need read its deadline (ADR-0231 D3).
+  # Planted, the bound ends nothing, and a node whose every cell is held runs on.
+  "inf_canary_stop_bound_never crate-test infinityd test:graceful_stop a_held_cell_ends_the_stop_at_the_nodes_bound HELD_CELL_NO_EXIT:"
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
+  # The node's last line is a thread's of its own (ADR-0231 D3). Planted, `main` writes it, and a
+  # full standard error nobody reads holds the exit.
+  "inf_canary_stop_line_on_main crate-test infinityd test:graceful_stop a_full_stderr_pipe_does_not_hold_the_stop FULL_STDERR_NO_EXIT:"
   # A drain that never ends is ended by the node itself, at its stated deadline and naming the
   # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
   "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"
   # The stop's mark ends every parser (ADR-0196 A1.1). Planted, it reaches active slots alone,
   # and a SET held past the stop runs.
   "inf_canary_stop_skips_peer_reader crate-test inf-server lib stop_ends_every_reader set-after-stop"
-  # ADR-0124 D3, ADR-0157 D4: the stop reads its lane's release one load a
+  # ADR-0231 D3, ADR-0157 D4: the stop reads its lane's release one load a
   # turn. Planted, it waits for the release in a loop, so a held control
-  # thread holds the cell past its stop deadline.
-  "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # thread holds each cell past its stop deadline: the node's bound ends every
+  # stop, and no cell's own deadline ever does.
+  "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
   # Planted, it counts as passed, and the walk converges without its entries.
   "inf_canary_strike_advances crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the walk converged without the struck document"

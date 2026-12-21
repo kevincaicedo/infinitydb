@@ -113,6 +113,8 @@ mod timers;
 mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
+mod stop;
+pub use stop::{StopPhase, StopReport};
 mod stream_consumer;
 use stream_consumer::{ConsumerStreams, route_stream_result};
 mod stream_hooks;
@@ -1068,21 +1070,6 @@ enum StagedReply {
     /// An opened stream and its frame's bytes: its `StreamReady` (ADR-0229 D4).
     #[cfg(feature = "doc")]
     Stream(inf_fabric::StreamId, u64),
-}
-
-/// Where a cell is in its graceful stop (ADR-0124 D2): `Serving` until
-/// [`ServerPlane::request_stop`]; `Draining` while connections flush and
-/// close; `Quiet` once none is live — the cell still applies peers' hops
-/// and waits for the assembly's [`ServerPlane::finish_stop`] (every cell
-/// quiet: no client-driven hop is in flight anywhere); then the stop
-/// checkpoint publishes and the final sync lands; `Drained` once nothing
-/// durable is in motion.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum StopPhase {
-    Serving,
-    Draining,
-    Quiet,
-    Drained,
 }
 
 /// A cell's connection owners, as [`ServerPlane::conn_owners`] reads them:
