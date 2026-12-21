@@ -3412,6 +3412,7 @@ ordered_rows=(
   # ADR-0248 D8, D12: a name costs O(log S), MAINTAIN reads none, and a
   # command past the connection's bound is refused whole.
   "inf_canary_subs_gauges_walk crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-gauge-reads"
+  "inf_canary_subs_member_scan crate-test inf-server lib a_connection_leaves_a_list_unwalked subs-member-scan"
   "inf_canary_subs_mirror_copies crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-mirror-reads"
   "inf_canary_subs_refusal_partial crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-refusal-partial"
   "inf_canary_subs_scan crate-test inf-server lib a_names_work_does_not_grow_with_the_names_held subs-work-superlinear"

@@ -11,16 +11,17 @@ use super::SubKind;
 use crate::limits::CONN_SUBSCRIPTION_BYTES_MAX;
 
 // The bytes below are `pubsub_cost_tests::the_charge_covers_what_a_node_holds`' readings of a
-// counting allocator: names subscribed in ascending order, which leaves a tree's nodes half full,
-// and in shuffled order, which leaves them two-thirds full.
+// counting allocator, at names of 16 and 40 bytes subscribed in ascending order, which leaves a
+// tree's nodes half full, and in shuffled order, which leaves them two-thirds full. A length whose
+// chunk rounds up by more, 1 to 15 bytes and 25 to 31, is charged up to 11 % under in the first.
 
 /// Heap bytes of a name in its connection's set beside its text, within 10 % in either order.
 const HELD_NAME_OVERHEAD: usize = 46;
 /// What the charge takes for a name's two copies on its subscriber's cell, the connection's and the
 /// cell's list's, beside their text: the higher reading, rounded up.
-const NEAR_COPIES_OVERHEAD: u64 = 232;
+const NEAR_COPIES_OVERHEAD: u64 = 190;
 /// The same for one cell's entry of the routing index, beside its text and its count a cell.
-const INDEX_ENTRY_OVERHEAD: u64 = 132;
+const INDEX_ENTRY_OVERHEAD: u64 = 128;
 
 /// Where a name of a connection stands: the lists hold its confirmed names, the reserved sets the
 /// others (ADR-0248 D1).

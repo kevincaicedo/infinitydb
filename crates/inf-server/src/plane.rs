@@ -370,7 +370,9 @@ const _: () = assert!(
     "a gated verdict fits a parked entry"
 );
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+/// A connection's place in its cell's slab. Its order, the slot's then the
+/// generation's, is that of a name's connections (ADR-0248 D3).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct ConnKey {
     slot: u32,
     generation: u32,

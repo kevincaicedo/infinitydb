@@ -6,7 +6,7 @@
 use super::push_order_tests::{Client, bulk, exchange, settle};
 use super::wire_rig::Rig;
 use super::*;
-use crate::pubsub::{SetReads, charge_for_test, lower_bound_for_test};
+use crate::pubsub::{SetReads, charge_for_test, lower_bound_for_test, take_member_reads};
 use inf_alloc::CountingAllocator;
 use std::collections::BTreeSet;
 
@@ -56,7 +56,7 @@ fn hold(kind: SubKind, names: &[Vec<u8>], cells: u16) -> Held {
     let index = live_bytes();
     Held {
         own: own - start + slack,
-        lists: lists - own + slack + names.len() as i64 * chunk_slack(4 * size_of::<u64>()),
+        lists: lists - own + slack,
         index: index - lists + slack + names.len() as i64 * chunk_slack(4 * usize::from(cells)),
         own_gauge: subscriptions.own_bytes(),
         lists_gauge: near.state_bytes(),
@@ -93,11 +93,9 @@ fn the_charge_covers_what_a_node_holds() {
             assert!(charge >= read, "subs-charge-under: {leg}");
             assert!(4 * charge <= 5 * read, "subs-charge-over: {leg}");
             // The estimates are read at names of 16 bytes, whose chunks round the same each time.
-            let gauges = [
-                ("own", held.own, held.own_gauge),
-                ("lists", held.lists, held.lists_gauge),
-                ("index", held.index, held.index_gauge),
-            ];
+            // The registry's is one gauge over the lists and the index.
+            let (registry, kept) = (held.lists + held.index, held.lists_gauge + held.index_gauge);
+            let gauges = [("own", held.own, held.own_gauge), ("registry", registry, kept)];
             for (gauge, read, kept) in gauges.into_iter().filter(|_| length == 16) {
                 let off = (kept as i64 - read).abs();
                 assert!(10 * off <= read, "subs-gauge-off: {gauge}: {kept} for {read}: {leg}");
@@ -106,28 +104,38 @@ fn the_charge_covers_what_a_node_holds() {
     }
 }
 
-/// Connections of one channel: each pays its own set's first node and a slot of the list, less than
-/// it is charged.
+/// Connections of one channel: each pays its own set's first node and a place among the list's
+/// members, less than it is charged, and the kept gauge follows the members in either order.
 #[test]
 fn connections_of_one_channel_are_charged_past_what_they_hold() {
     const CONNS: u64 = 10_000;
     let argv: [&[u8]; 1] = [b"one:channel:0001"];
-    let start = live_bytes();
-    let mut near: PubSubCell<u64> = PubSubCell::new(4);
-    let mut held = Vec::with_capacity(CONNS as usize);
-    let vector = live_bytes();
-    for conn in 0..CONNS {
-        let mut subscriptions = Subscriptions::default();
-        let admitted = subscriptions.admits(SubKind::Channel, &argv, 4).expect("within the bound");
-        subscriptions.gain(admitted, Standing::Confirmed, |_, _, _| {});
-        held.push(subscriptions);
-        let reservation = near.reserve(SubKind::Channel, vec![argv[0].to_vec()], conn);
-        near.commit(reservation, &conn::Confirming::over_no_window(Side::Counted));
+    for shuffled in [false, true] {
+        let mut held = Vec::with_capacity(CONNS as usize);
+        let start = live_bytes();
+        for _ in 0..CONNS {
+            let mut subscriptions = Subscriptions::default();
+            let admitted =
+                subscriptions.admits(SubKind::Channel, &argv, 4).expect("within the bound");
+            subscriptions.gain(admitted, Standing::Confirmed, |_, _, _| {});
+            held.push(subscriptions);
+        }
+        let own = (live_bytes() - start) / CONNS as i64 + chunk_slack(16);
+        let mut near: PubSubCell<u64> = PubSubCell::new(4);
+        let start = live_bytes();
+        for at in 0..CONNS {
+            let conn = if shuffled { at * 7_919 % CONNS } else { at };
+            let reservation = near.reserve(SubKind::Channel, vec![argv[0].to_vec()], conn);
+            near.commit(reservation, &conn::Confirming::over_no_window(Side::Counted));
+        }
+        let member = (live_bytes() - start) / CONNS as i64;
+        let kept = near.state_bytes() as i64 / CONNS as i64;
+        let charge = charge_for_test(SubKind::Channel, 16, 4) as i64;
+        let leg = format!("shuffled: {shuffled}: {own} and {member} a connection of {charge}");
+        assert!(own > 150 && member > 8, "engagement: {leg}");
+        assert!(own + member <= charge, "subs-one-channel: {leg}");
+        assert!(5 * (kept - member).abs() <= member, "subs-gauge-off: members: {kept}: {leg}");
     }
-    let read = (live_bytes() - vector) / CONNS as i64 + chunk_slack(16);
-    let charge = charge_for_test(SubKind::Channel, 16, 4) as i64;
-    assert!(vector >= start && read > 0, "engagement");
-    assert!((200..=charge).contains(&read), "subs-one-channel: {read} a connection of {charge}");
 }
 
 // ---- the work of a name ----------------------------------------------------------------------
@@ -531,4 +539,57 @@ fn names_of_any_length_are_charged_by_their_bytes() {
         subscriptions.admits(SubKind::Pattern, &argv, 2).is_err(),
         "two cells: 64 MiB and more"
     );
+}
+
+// ---- the close ---------------------------------------------------------------------------------
+
+/// The names `cell`'s connections hold, and how many connections stand there.
+fn held_on(rig: &Rig, cell: usize) -> (usize, usize) {
+    let (mut names, mut standing) = (0, 0);
+    rig.cells[cell].plane.shared.conns.borrow_mut().for_each_keyed_mut(|_, conn| {
+        names += conn.cx.subscriptions.len();
+        standing += 1;
+    });
+    (names, standing)
+}
+
+/// No cell holds a name or a delta's trace of one, and no list stands apart from its connections.
+fn holds_nothing(rig: &Rig, leg: &str) {
+    for (cell, node) in rig.cells.iter().enumerate() {
+        assert_eq!(node.plane.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}, cell {cell}");
+        let registry = node.plane.shared.pubsub.borrow();
+        assert_eq!(registry.state_bytes(), 0, "subs-gauge-left: {leg}, cell {cell}");
+        assert_eq!(registry.live_owned_channel_count(), 0, "subs-delta-lost: {leg}, cell {cell}");
+    }
+}
+
+/// Connections of one channel that subscribe and close: none is walked past, at n and at 2n.
+#[test]
+fn a_connection_leaves_a_list_unwalked() {
+    for count in [1_024_usize, 2_048] {
+        let mut rig = Rig::new(2);
+        let channel: &[u8] = b"one:channel";
+        let clients: Vec<Client> = (0..count)
+            .map(|at| Client::connect(&mut rig, NEAR, 100 + at as RawFd, Protocol::Resp2))
+            .collect();
+        let _ = take_member_reads();
+        // A round's receives are bounded by the fixture's buffers.
+        for client in &clients {
+            client.send(&rig, &[&[b"SUBSCRIBE", channel]]);
+            rig.rounds(1);
+        }
+        settle(&mut rig);
+        let near = &rig.cells[NEAR].plane;
+        assert_eq!(near.pubsub_list_for_sim(channel), (count, 0), "engagement: every one joined");
+        for at in 0..count {
+            rig.eof(NEAR, 100 + at as RawFd);
+            if at % 16 == 0 {
+                rig.rounds(1);
+            }
+        }
+        settle(&mut rig);
+        assert_eq!(held_on(&rig, NEAR), (0, 0), "every close ran");
+        assert_eq!(take_member_reads(), 0, "subs-member-scan: {count} connections of a channel");
+        holds_nothing(&rig, "one channel");
+    }
 }
