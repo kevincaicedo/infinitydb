@@ -79,9 +79,9 @@ fn a_fetch_past_the_reply_limit_answers_its_line_on_every_cell() {
         [b"INF.IDX", b"CREATE", b"by_price", b"ON", b"docs", b"PATH", b"$.price", b"TYPE", b"f64"];
     assert_eq!(call(&mut c, &create), b"+OK\r\n");
     let ready = b"SELECT COUNT(*) FROM docs WHERE price >= 0";
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     while !call(&mut c, &[b"INF.QL", ready]).starts_with(b"*2\r\n") {
-        assert!(Instant::now() < deadline, "the index never served");
+        deadline.check(|| "the index never served".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     }
     for resp3 in [false, true] {
@@ -161,9 +161,9 @@ fn a_fetch_at_the_stores_document_cap_answers_its_pair_on_every_cell() {
         [b"INF.IDX", b"CREATE", b"by_price", b"ON", b"docs", b"PATH", b"$.price", b"TYPE", b"f64"];
     assert_eq!(call(&mut c, &create), b"+OK\r\n");
     let ready = b"SELECT COUNT(*) FROM docs WHERE price >= 0";
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     while !call(&mut c, &[b"INF.QL", ready]).starts_with(b"*2\r\n") {
-        assert!(Instant::now() < deadline, "the index never served");
+        deadline.check(|| "the index never served".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     }
     for cell in 0..CAP_CELLS {

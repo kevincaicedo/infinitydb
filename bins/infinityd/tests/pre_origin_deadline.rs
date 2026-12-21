@@ -10,6 +10,8 @@
 //! cannot go red on a correct binary; a regression goes red only when the
 //! pipeline lands inside that millisecond, so the test boots several times.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -18,7 +20,7 @@ use node::{Node, NodeBinary};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Boots per run. A release binary that clamped onto the origin served the
 /// key on 19 of 40 boots, so eight boots miss that regression with
@@ -42,8 +44,8 @@ impl Booted {
     /// failed (a reset alone does not).
     fn stderr(&mut self) -> String {
         // A reset means the node is exiting: let it finish its last line.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        let deadline = hang::Deadline::hang("the node's last line");
+        while matches!(self.child.try_wait(), Ok(None)) && !deadline.passed() {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.child.end_with_stderr().unwrap_or_default()
@@ -71,7 +73,7 @@ fn read_replies(
     node: &mut Booted,
     stream: &mut TcpStream,
     count: usize,
-    deadline: Instant,
+    deadline: &hang::Deadline,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -83,11 +85,7 @@ fn read_replies(
         if end.is_some() {
             return buf;
         }
-        assert!(
-            Instant::now() < deadline,
-            "replies incomplete: {:?}",
-            String::from_utf8_lossy(&buf)
-        );
+        deadline.check(|| format!("replies incomplete: {:?}", String::from_utf8_lossy(&buf)));
         let read = match stream.read(&mut chunk) {
             Ok(read) if read > 0 => read,
             outcome => panic!(
@@ -117,7 +115,7 @@ fn boot_and_connect() -> (Booted, TcpStream) {
         .spawn()
         .expect("spawn infinityd");
     let mut node = Booted { child };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
             return (node, stream);
@@ -125,7 +123,7 @@ fn boot_and_connect() -> (Booted, TcpStream) {
         if let Some(status) = node.child.try_wait().expect("try_wait") {
             panic!("infinityd exited during boot: {status}: {}", node.stderr());
         }
-        assert!(Instant::now() < deadline, "infinityd never accepted on {port}");
+        deadline.check(|| format!("infinityd never accepted on {port}"));
         std::thread::sleep(Duration::from_micros(200));
     }
 }
@@ -136,13 +134,13 @@ fn a_pre_origin_exat_sent_at_connect_is_nil_on_every_boot() {
     for boot in 0..BOOTS {
         let (mut node, mut stream) = boot_and_connect();
         stream.write_all(PIPELINE).expect("send the pipeline");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        stream.set_read_timeout(Some(Duration::from_secs(30))).expect("read timeout");
-        let replies = read_replies(&mut node, &mut stream, 2, deadline);
+        let deadline = hang::Deadline::hang("the pipeline's replies");
+        stream.set_read_timeout(Some(hang::HANG)).expect("read timeout");
+        let replies = read_replies(&mut node, &mut stream, 2, &deadline);
         // The node answering is the one this boot spawned, not a process
         // that took the port between the probe bind and the boot.
         stream.write_all(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n").expect("send INFO");
-        let info = read_replies(&mut node, &mut stream, 1, deadline);
+        let info = read_replies(&mut node, &mut stream, 1, &deadline);
         let pid = format!("process_id:{}\r\n", node.child.id());
         assert!(String::from_utf8_lossy(&info).contains(&pid), "boot {boot}: another server");
         if replies != b"+OK\r\n$-1\r\n" {

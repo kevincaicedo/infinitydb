@@ -12,6 +12,8 @@
 //! once. The test holds the directory's lock as a dead life's ring would.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 #[path = "support/resp_client.rs"]
@@ -31,9 +33,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const WAITING: &str = "infinityd: waiting for the data directory's last owner";
-/// Past the wait's own bound of 60 s: a wait that serves no stop is read as its
-/// refusal, not as this bound.
-const HANG_BOUND: Duration = Duration::from_secs(90);
 
 fn scratch(tag: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -68,8 +67,6 @@ impl Boot {
         let node = NodeBinary::built()
             .command()
             .args(["--port", "0", "--device-probe", probe, "--segment-bytes", "16777216"])
-            // A stop's end is the test's verdict, its time is not.
-            .args(["--shutdown-timeout-ms", &HANG_BOUND.as_millis().to_string()])
             .args(["--cells", &cells.to_string(), "--data-dir"])
             .arg(data_dir)
             .stdout(Stdio::null())
@@ -94,11 +91,11 @@ impl Boot {
 
     /// Waits until its text is `wanted`, `what` in words.
     fn until(&mut self, what: &str, wanted: impl Fn(&str) -> bool) {
-        let deadline = Instant::now() + HANG_BOUND;
+        let deadline = hang::Deadline::hang("the node's words");
         while !wanted(&self.text()) {
             let exited = self.node.try_wait().expect("try_wait");
             assert!(exited.is_none(), "exited {exited:?} before {what}: {}", self.text());
-            assert!(Instant::now() < deadline, "never said {what}: {}", self.text());
+            deadline.check(|| format!("never said {what}: {}", self.text()));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -111,12 +108,12 @@ impl Boot {
 
     /// Reaps it, as soon as it has exited.
     fn reaped(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + HANG_BOUND;
+        let deadline = hang::Deadline::hang("the node's exit");
         loop {
             if let Some(status) = self.node.try_wait().expect("try_wait") {
                 return status;
             }
-            assert!(Instant::now() < deadline, "never exited: {}", self.text());
+            deadline.check(|| format!("never exited: {}", self.text()));
             std::thread::sleep(Duration::from_micros(100));
         }
     }
@@ -129,9 +126,9 @@ impl Boot {
 
     /// Waits until it has exited or serves.
     fn exits_or_serves(&mut self) {
-        let deadline = Instant::now() + HANG_BOUND;
+        let deadline = hang::Deadline::hang("the node's exit or its serving");
         while self.node.try_wait().expect("try_wait").is_none() && !self.serves() {
-            assert!(Instant::now() < deadline, "neither exits nor serves: {}", self.text());
+            deadline.check(|| format!("neither exits nor serves: {}", self.text()));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -142,7 +139,7 @@ impl Boot {
         let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
             return false;
         };
-        stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         let mut reply = [0u8; 1];
         stream.write_all(b"*1\r\n$6\r\nDBSIZE\r\n").is_ok()
             && stream.read_exact(&mut reply).is_ok()
@@ -180,9 +177,9 @@ fn announced_port(text: &str) -> Option<u16> {
 /// The directory, locked by this test.
 fn dead_ring(dir: &Path) -> File {
     let held = File::open(dir).expect("open");
-    let deadline = Instant::now() + HANG_BOUND;
+    let deadline = hang::Deadline::hang("the last life's rings");
     while held.try_lock().is_err() {
-        assert!(Instant::now() < deadline, "the last life's rings never left");
+        deadline.check(|| "the last life's rings never left".to_owned());
         std::thread::sleep(Duration::from_millis(2));
     }
     held
@@ -254,11 +251,11 @@ fn every_ring_of_a_node_holds_its_data_directory() {
     boot.says("listening on");
     let path = std::fs::canonicalize(&dir).expect("path").to_string_lossy().into_owned();
     let pid = boot.node.id();
-    let deadline = Instant::now() + HANG_BOUND;
+    let deadline = hang::Deadline::hang("four rings, read whole");
     let rings = loop {
         match ring_files(pid) {
             Some(rings) if rings.len() == 4 => break rings,
-            rings => assert!(Instant::now() < deadline, "four rings, read whole: {rings:?}"),
+            rings => deadline.check(|| format!("four rings, read whole: {rings:?}")),
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -313,6 +310,7 @@ fn ended_unreaped(pid: u32) {
 #[test]
 fn a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone() {
     /// A ring that does not hold the directory frees it at the reap.
+    // nextest-clock: a watch's length, no bound: load only lengthens it
     const WATCHED: Duration = Duration::from_millis(200);
     let dir = scratch("ring-copies").join("data");
     let mut boot = Boot::of(&dir, 4, "stderr");
@@ -333,6 +331,7 @@ fn a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone() {
     let next = File::open(&dir).expect("open");
     while let Some(ring) = rings.pop() {
         let begun = Instant::now();
+        // nextest-clock: a watch's length: load only lengthens it
         while begun.elapsed() < WATCHED {
             let held = next.try_lock().is_err();
             assert!(held, "the directory is free with {} rings left", rings.len() + 1);
@@ -474,7 +473,7 @@ fn a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read() 
 /// opens them by path, so they are put in both, or the probe itself refuses.
 fn probe_scratch(boot: &mut Boot, dir: &Path, copy: &Path) -> Vec<std::ffi::OsString> {
     boot.says("probing the device");
-    let deadline = Instant::now() + HANG_BOUND;
+    let deadline = hang::Deadline::hang("the probe's file");
     loop {
         let names = std::fs::read_dir(dir).expect("read").map(|name| name.expect("name"));
         let made: Vec<_> =
@@ -482,7 +481,7 @@ fn probe_scratch(boot: &mut Boot, dir: &Path, copy: &Path) -> Vec<std::ffi::OsSt
         if !made.is_empty() {
             return made;
         }
-        assert!(Instant::now() < deadline, "the probe made nothing: {}", boot.text());
+        deadline.check(|| format!("the probe made nothing: {}", boot.text()));
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -519,14 +518,18 @@ fn a_directory_renamed_in_the_wait_is_its_new_paths() {
 
 /// A clean stop gives the directory back by the node's reap, so the next boot
 /// waits for nothing. The test tries the lock itself: a ring's teardown after
-/// a kill is tens of milliseconds, which a boot's own start would hide.
+/// a kill is tens of milliseconds, which a boot's own start would hide. A try
+/// is prompt within 5 ms of the reap; runs repeat until five were, under the
+/// hang bound, and each run's try is judged.
 #[test]
 fn a_clean_stop_gives_the_directory_back_by_the_nodes_reap() {
-    const RUNS: u32 = 8;
+    const PROMPT_RUNS: u32 = 5;
+    // nextest-clock: an engagement window, reached by repetition under a Deadline
     const PROMPT: Duration = Duration::from_millis(5);
     let dir = scratch("clean-stop").join("data");
-    let mut prompt = 0;
-    for run in 0..RUNS {
+    let deadline = hang::Deadline::hang("five prompt tries after a reap");
+    let (mut prompt, mut run) = (0, 0u32);
+    while prompt < PROMPT_RUNS {
         let mut boot = Boot::of(&dir, 4, "stderr");
         let mut client = boot.client();
         assert!(!boot.text().contains(WAITING), "run {run} waited: {}", boot.text());
@@ -541,12 +544,15 @@ fn a_clean_stop_gives_the_directory_back_by_the_nodes_reap() {
         let status = boot.reaped();
         let reaped = Instant::now();
         let tried = next.try_lock();
+        // nextest-clock: an engagement window, reached by repetition under a Deadline
         prompt += u32::from(reaped.elapsed() < PROMPT);
         assert_eq!(status.code(), Some(0), "{}", boot.text());
         assert!(boot.text().contains("clean stop"), "{}", boot.text());
         assert!(tried.is_ok(), "run {run}: the directory is still held at the reap");
+        run += 1;
+        deadline
+            .check(|| format!("VACUOUS: {prompt} of {run} tries within {PROMPT:?} of the reap"));
     }
-    assert!(prompt >= 5, "VACUOUS: {prompt} of {RUNS} tries under {PROMPT:?} after the reap");
 }
 
 /// A node's thread, held as it begins to exit: no descriptor of the node's that
@@ -605,7 +611,7 @@ impl AtExit {
 
     /// Waits until it has begun to exit; each signal on the way is its own.
     fn reached(&self) {
-        let deadline = Instant::now() + HANG_BOUND;
+        let deadline = hang::Deadline::hang("the node's exit's start");
         loop {
             let mut status = 0;
             // SAFETY: `status` is live and writable for the call.
@@ -614,7 +620,7 @@ impl AtExit {
             };
             assert!(found >= 0, "waitpid: {}", std::io::Error::last_os_error());
             if found == 0 {
-                assert!(Instant::now() < deadline, "the node never began to exit");
+                deadline.check(|| "the node never began to exit".to_owned());
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
@@ -672,7 +678,7 @@ fn a_stopped_nodes_directory_is_its_own_until_its_last_thread_ends() {
 /// Waits until `descriptor` is ready for `events`, and answers which it is.
 fn polled(descriptor: &impl AsRawFd, events: libc::c_short) -> libc::c_short {
     let mut poll = libc::pollfd { fd: descriptor.as_raw_fd(), events, revents: 0 };
-    let bound = libc::c_int::try_from(HANG_BOUND.as_millis()).expect("a timeout");
+    let bound = libc::c_int::try_from(hang::HANG.as_millis()).expect("a timeout");
     // SAFETY: one `pollfd`, live and writable for the call.
     let ready = unsafe { libc::poll(&raw mut poll, 1, bound) };
     assert_eq!(ready, 1, "poll: {}", std::io::Error::last_os_error());
@@ -732,8 +738,12 @@ fn a_panicked_cell() {
     let mut client = boot.client();
     client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
     let tiered: [&[u8]; 5] = [b"MODE", b"durable", b"FSYNC", b"always", b"MEM-BUDGET"];
-    let window: [&[u8]; 3] = [b"3mb", b"TAIL-STALL-TIMEOUT", b"60000"];
-    client.ok(&[&[b"INF.NS".as_slice(), b"CREATE", b"t"], tiered.as_slice(), &window].concat());
+    let create = [&[b"INF.NS".as_slice(), b"CREATE", b"t"], tiered.as_slice(), &[b"3mb"]].concat();
+    client.ok(&[
+        create.as_slice(),
+        &[b"TAIL-STALL-TIMEOUT".as_slice(), hang::STALL_MS.to_string().as_bytes()],
+    ]
+    .concat());
     client.ok(&[b"INF.NS", b"USE", b"t"]);
     let begun = Arc::new(AtomicU32::new(0));
     let clients: Vec<_> = (0..4)
@@ -742,9 +752,9 @@ fn a_panicked_cell() {
             std::thread::spawn(move || writes_until_gone(client, at, &begun))
         })
         .collect();
-    let deadline = Instant::now() + HANG_BOUND;
+    let deadline = hang::Deadline::hang("a client's first write");
     while begun.load(Ordering::Acquire) < 4 {
-        assert!(Instant::now() < deadline, "VACUOUS: a client wrote nothing: {}", boot.text());
+        deadline.check(|| format!("VACUOUS: a client wrote nothing: {}", boot.text()));
         std::thread::sleep(Duration::from_millis(1));
     }
     let exiting = AtExit::asked_of(&boot, "cell-0");
@@ -910,4 +920,8 @@ fn overlay_refused_and_a_mount_serves() {
     served.signal(libc::SIGTERM);
     assert_eq!(served.exits().0, Some(0));
     assert!(Path::new(&real).join("LOCK").exists(), "the directory mounted there served");
+    // The kernel makes its work directory mode 0, which no walk of `target/` reads.
+    let kernels = Path::new(&work).join("work");
+    let opened = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(kernels, opened).expect("the work directory opened to its owner");
 }

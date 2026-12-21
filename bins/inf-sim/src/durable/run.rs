@@ -59,6 +59,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         cap_rows_crossed: 0,
         stalled: false,
         clean_stop_steps: 0,
+        clean_stop_drain_ms: 0,
         clean_stop_replay_records: 0,
         commands_done: 0,
         sim_seconds: 0.0,
@@ -837,6 +838,11 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             }
             node.plane_mut(cell).request_stop();
         }
+        let asked = clock.now();
+        if cfg!(inf_canary_quiet_drain_slow) {
+            // Planted: the drain waits 11 s more, past the shipped deadline.
+            clock.advance(Nanos(11_000_000_000));
+        }
         let mut steps = 0u64;
         loop {
             let phases: Vec<inf_server::StopPhase> =
@@ -898,6 +904,22 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             }
         }
         report.clean_stop_steps = steps;
+        report.clean_stop_drain_ms = (clock.now().0 - asked.0) / 1_000_000;
+        // The stop-tick shape holds the drain's syncs itself: no quiet drain.
+        let deadline_ms = inf_server::limits::SHUTDOWN_TIMEOUT_MS_DEFAULT;
+        let drained_ms = report.clean_stop_drain_ms;
+        if stop_tick.is_none() && drained_ms >= deadline_ms {
+            fail(
+                &mut report,
+                Clause::here(),
+                format!(
+                    "STOP-DEFAULT VIOLATION seed {:#x}: a quiet drain took {} ms, past the \
+                     shipped --shutdown-timeout-ms {deadline_ms}",
+                    scenario.seed, drained_ms
+                ),
+            );
+            return finish(report, &observer, &clock);
+        }
         if let Some(arm) = &stop_tick {
             arm.judge(scenario.seed, &node, cells, &mut report);
         }

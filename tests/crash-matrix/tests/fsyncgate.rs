@@ -25,6 +25,9 @@
 //! writes; the tier where those bytes vanish is the M2-S18 sim disk.
 #![cfg(target_os = "linux")]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 #[path = "../receipt.rs"]
 mod receipt;
 
@@ -37,7 +40,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_alloc::BufferPool;
 use inf_fabric::{Mesh, MeshConfig};
@@ -157,9 +160,9 @@ fn start_node(
         );
     });
     // Serve only once recovery finished (fresh dirs finish immediately).
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's recovery");
     while !control.recovery_board().all_ready() {
-        assert!(Instant::now() < deadline, "recovery did not finish in 30s");
+        deadline.check(|| "recovery did not finish".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -218,15 +221,15 @@ fn fsyncgate_child() {
     }
 }
 
-fn wait_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
-    let deadline = Instant::now() + timeout;
+fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = hang::Deadline::hang("the child's fail-stop");
     loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             return status;
         }
-        if Instant::now() > deadline {
+        if deadline.passed() {
             child.kill().ok();
-            panic!("fsyncgate child did not exit within {timeout:?} — no fail-stop happened");
+            panic!("fsyncgate child did not exit within the hang bound — no fail-stop happened");
         }
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(10));
@@ -251,19 +254,19 @@ fn fsyncgate_fail_stop() {
         .expect("spawn child");
 
     // Discover the child's port.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the child's port");
     let port: u16 = loop {
         if let Ok(text) = std::fs::read_to_string(&port_file)
             && let Ok(port) = text.trim().parse()
         {
             break port;
         }
-        assert!(Instant::now() < deadline, "child never published its port");
+        deadline.check(|| "child never published its port".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(10));
     };
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.set_nodelay(true).expect("nodelay");
 
     // Durable ns; first SET durably acked — fsync completion #1 passes.
@@ -294,7 +297,7 @@ fn fsyncgate_fail_stop() {
     );
 
     // The process contract: exit code 3 + the typed stderr line.
-    let status = wait_exit(&mut child, Duration::from_secs(30));
+    let status = wait_exit(&mut child);
     assert_eq!(
         status.code(),
         Some(inf_server::EXIT_DURABLE_FAILSTOP),
@@ -313,7 +316,7 @@ fn fsyncgate_fail_stop() {
     let stop = Arc::new(AtomicBool::new(false));
     let (port, handles) = start_node(&dir, Vec::new(), Arc::clone(&stop));
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("reconnect");
-    c.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(&cmd(&[b"INF.NS", b"USE", b"gate"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     c.write_all(&cmd(&[b"GET", b"acct:1"])).expect("write");

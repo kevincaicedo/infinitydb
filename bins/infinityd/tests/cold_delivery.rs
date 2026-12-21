@@ -20,6 +20,8 @@
 // the writer's batches never reach. The cold reads park on the device, never
 // on a stall.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -29,7 +31,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Keys written, each a small value: about 13 MB, four times the
 /// namespace's budget, so the first ones age to the tier and its flush
@@ -41,12 +43,6 @@ const VALUE_LEN: usize = 400;
 const SET_BATCH: usize = 500;
 /// The readers, each sending one `GET` of the next cold key.
 const READERS: usize = 128;
-/// How long the demotion and the gauges' flush may take: slack by orders of
-/// magnitude over a few MiB written and a few iterations.
-const DEADLINE: Duration = Duration::from_secs(60);
-/// The namespace's tail-stall bound, ms: a write waits at most this long on
-/// flush progress, far past what one batch of the writer waits.
-const TAIL_STALL_TIMEOUT_MS: &[u8] = b"60000";
 
 struct Server {
     child: Node,
@@ -82,7 +78,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr };
-        let deadline = Instant::now() + DEADLINE;
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -98,7 +94,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -121,7 +117,7 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
@@ -217,7 +213,7 @@ fn write_and_demote(client: &mut Client) {
             assert_eq!(client.reply(), b"+OK\r\n");
         }
     }
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = hang::Deadline::hang("a cold working set");
     loop {
         let tiering = client.info("tiering");
         if field(&tiering, "tiering_flush_confirmed_bytes") > 3 << 20
@@ -225,7 +221,7 @@ fn write_and_demote(client: &mut Client) {
         {
             return;
         }
-        assert!(Instant::now() < deadline, "demotion never made a cold working set: {tiering}");
+        deadline.check(|| format!("demotion never made a cold working set: {tiering}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -250,7 +246,7 @@ fn a_cold_burst_is_delivered_a_turn_at_a_time() {
         b"MEM-BUDGET",
         b"3mb",
         b"TAIL-STALL-TIMEOUT",
-        TAIL_STALL_TIMEOUT_MS,
+        hang::STALL_MS.to_string().as_bytes(),
     ]);
     setup.ok(&[b"INF.NS", b"USE", b"cd"]);
     write_and_demote(&mut setup);
@@ -277,7 +273,7 @@ fn a_cold_burst_is_delivered_a_turn_at_a_time() {
     // The gauges are flushed by the tiered MAINTAIN: read until the
     // delivery has caught up with every request.
     let gets = READERS as u64;
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = hang::Deadline::hang("delivery");
     let after = loop {
         let tiering = setup.info("tiering");
         let enqueued =
@@ -286,7 +282,7 @@ fn a_cold_burst_is_delivered_a_turn_at_a_time() {
         if work == enqueued && field(&tiering, "cold_delivery_pending_members") == 0 {
             break tiering;
         }
-        assert!(Instant::now() < deadline, "delivery never caught up: {tiering}");
+        deadline.check(|| format!("delivery never caught up: {tiering}"));
         std::thread::sleep(Duration::from_millis(20));
     };
     let delta = |name: &str| field(&after, name) - field(&before, name);

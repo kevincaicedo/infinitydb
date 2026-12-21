@@ -31,9 +31,9 @@ fn a_page_broken_after_its_stream_opened_answers_its_line_and_serves_the_next() 
         [b"INF.IDX", b"CREATE", b"by_price", b"ON", b"docs", b"PATH", b"$.price", b"TYPE", b"f64"];
     assert_eq!(replies(&mut c, &cmd(&create), 1), b"+OK\r\n");
     let ready = cmd(&[b"INF.QL", b"SELECT COUNT(*) FROM docs WHERE price >= 0"]);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the index's first serving");
     while !replies(&mut c, &ready, 1).ends_with(b":1\r\n:1\r\n") {
-        assert!(Instant::now() < deadline, "the index never served the document");
+        deadline.check(|| "the index never served the document".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     }
     let statement = cmd(&[b"INF.QL", b"SELECT * FROM docs WHERE price >= 7"]);

@@ -216,10 +216,10 @@ these declared semantics.
   (ADR-0217 D11). The predicates of one command share one meter. Either one
   spent is a **typed error** of its own — never a truncated or
   silently-false result. One document's fuel is capped at
-  `QL_PREDICATE_FUEL`: (`QL_SCAN_QUOTA`, 2,048, − 2) ×
-  `QL_RESIDUAL_STEPS_PER_WORK`, the filter's steps a page-budget work
-  unit (§8; a step a unit of fuel or a meter charge; ADR-0245 D7.4);
-  past it the statement answers `-ERR
+  `QL_PREDICATE_FUEL`, 4,092 as built: (`QL_SCAN_QUOTA`, 2,048, − 2) ×
+  `QL_RESIDUAL_STEPS_PER_WORK`, 2 as built, the filter's steps a
+  page-budget work unit (§8; a step a unit of fuel or a meter charge;
+  ADR-0245 D7.4); past it the statement answers `-ERR
   predicate fuel exhausted`. A leg whose own work ends before a document
   it cannot pay is no error: its page ends there and the next page's leg
   judges that document whole, so a `.SCAN` drain may answer a page with

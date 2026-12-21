@@ -45,14 +45,14 @@ fn run_child(child: &str, dir: &std::path::Path) -> (Option<i32>, String) {
         let mut stderr = String::new();
         pipe.read_to_string(&mut stderr).map(|_| stderr)
     });
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = hang::Deadline::hang("the node's fail-stop");
     let status = loop {
         if let Some(status) = process.try_wait().expect("the child's status") {
             break status;
         }
-        if Instant::now() > deadline {
+        if deadline.passed() {
             process.kill().ok();
-            panic!("{child} did not exit within 120 s: no fail-stop happened");
+            panic!("{child} did not exit within the hang bound: no fail-stop happened");
         }
         std::thread::sleep(Duration::from_millis(10));
     };

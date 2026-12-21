@@ -45,7 +45,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 
 use compat::harness::{
-    CaseOverride, Expect, HANG_BOUND, OracleGuard, candidate, infinityd, infinityd_at, oracle,
+    CaseOverride, Expect, OracleGuard, candidate, hang, infinityd, infinityd_at, oracle,
     parse_int_reply, read_frames, run_matrix, spawn_infinityd_at,
 };
 use compat::matrix::MATRIX;
@@ -569,7 +569,7 @@ fn quit_closes_a_namespace_bound_connection_like_redis() {
     let n = cmd(&mut node, &mut nb, &["QUIT"]);
     assert_eq!(o, n, "QUIT reply differs from Redis");
     for (who, stream) in [("redis", &mut oracle), ("node", &mut node)] {
-        stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         let mut rest = Vec::new();
         match stream.read_to_end(&mut rest) {
             Ok(_) => assert!(rest.is_empty(), "{who}: bytes after QUIT's +OK: {rest:?}"),
@@ -692,7 +692,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
     assert_eq!(keys_of(&cmd(&mut oracle, &mut ob, &["INFO", "keyspace"])), 400);
     // Peers publish on their MAINTAIN cadence: poll, bounded.
     #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("the node-wide key count");
     loop {
         let reply = cmd(&mut node, &mut nb, &["INFO", "keyspace"]);
         let text = String::from_utf8_lossy(&reply).to_string();
@@ -706,7 +706,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
             break;
         }
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        let overdue = std::time::Instant::now() >= deadline;
+        let overdue = deadline.passed();
         assert!(!overdue, "db0:keys={keys} vs DBSIZE 400: {text}");
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -717,7 +717,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
 fn sibling(stream: &TcpStream) -> TcpStream {
     let peer = stream.peer_addr().expect("peer addr");
     let s = TcpStream::connect(peer).expect("connect");
-    s.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
     s
 }
 
@@ -798,7 +798,7 @@ fn a_second_node_on_an_owned_port_refuses_to_start() {
     let port = first.peer_addr().expect("peer addr").port();
     let mut second = spawn_infinityd_at(&bin, 4, port, scratch_base());
     // A refusal exits; a joiner serves — its log then says "listening".
-    let status = second.wait_exit(std::time::Duration::from_secs(5)).unwrap_or_else(|| {
+    let status = second.wait_exit().unwrap_or_else(|| {
         panic!("a second node stayed up on the owned port {port}; its log:\n{}", second.log_text())
     });
     let log = second.log_text();
@@ -1153,18 +1153,26 @@ fn deadline_millisecond_read_matches_redis() {
         }
         (zero_seen, gets_at_zero)
     }
-    let (oracle_zero, oracle_gets) = sample(&mut oracle, "redis");
-    assert!(oracle_zero > 0, "redis never sampled a deadline millisecond — box too loaded");
+    // The engagement is reached, not timed: a loaded box samples again.
+    let deadline = hang::Deadline::hang("a sampled deadline millisecond");
+    let reached = |stream: &mut TcpStream, who: &str| {
+        let mut gets_at_zero = BTreeSet::new();
+        loop {
+            let (zero, gets) = sample(stream, who);
+            gets_at_zero.extend(gets);
+            if zero > 0 {
+                return gets_at_zero;
+            }
+            deadline.check(|| format!("VACUOUS: {who}: PTTL never answered 0 (inclusive expiry)"));
+        }
+    };
+    let oracle_gets = reached(&mut oracle, "redis");
     assert_eq!(
         oracle_gets,
         BTreeSet::from([b"$1\r\nv\r\n".to_vec()]),
         "redis serves the value at PTTL 0"
     );
-    let (node_zero, node_gets) = sample(&mut node, "node");
-    assert!(
-        node_zero > 0,
-        "node: PTTL never answered 0 on {KEYS} deadline milliseconds (inclusive expiry)"
-    );
+    let node_gets = reached(&mut node, "node");
     assert_eq!(node_gets, oracle_gets, "node serves the value at PTTL 0, as redis");
 }
 
@@ -1228,14 +1236,15 @@ fn reset(stream: TcpStream) {
 
 /// R6's shape: `GET` of the large value read at 1 MiB per 250 ms through a
 /// 256 KiB receive buffer under `timeout 1`. The bytes read before the
-/// server's close, and whether it closed within `timeout` + 2 s of the last.
+/// server's close, and whether it closed after the last, within the hang
+/// bound. The reader's pace, a gap under the server's `timeout`, is the box's
+/// wall clock: a residue subject (ADR-0240 A1.2).
 fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     timeout_setup(server, key);
     let mut reader = sibling(server);
     receive_buffer(&reader, 256 * 1024);
-    // `in_time` judges the close; the bound, past its 3 s, only ends a hang.
-    reader.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+    reader.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let wire = encode_command(&["GET".to_string(), key.to_string()]);
     reader.write_all(&wire).expect("write");
     let mut read = 0usize;
@@ -1263,14 +1272,12 @@ fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(250));
     }
-    let last = Instant::now();
     let closed = ended || {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).is_ok() && rest.is_empty()
     };
-    let in_time = last.elapsed() <= Duration::from_secs(3);
     timeout_teardown(server, key);
-    (read, closed && in_time)
+    (read, closed)
 }
 
 /// A slow reader is answered whole on both engines, then closed: the node
@@ -1311,6 +1318,7 @@ fn non_reader(server: &mut TcpStream, key: &str, quit: bool) -> f64 {
     let sent = Instant::now();
     let mut probe = sibling(server);
     let mut probe_buf = Vec::new();
+    let deadline = hang::Deadline::hang("the non-reader's close");
     loop {
         let list = cmd(&mut probe, &mut probe_buf, &["CLIENT", "LIST"]);
         let listed =
@@ -1318,7 +1326,7 @@ fn non_reader(server: &mut TcpStream, key: &str, quit: bool) -> f64 {
         if !listed {
             break;
         }
-        assert!(sent.elapsed() < Duration::from_secs(10), "the non-reader was never closed");
+        deadline.check(|| "the non-reader was never closed".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1374,10 +1382,6 @@ fn timeout_reaps_a_flushing_non_reader_like_redis() {
 
 // ---- A close runs what its client sent (ADR-0123 A2; ADR-0196 and its A1) ----
 
-/// A read's hang bound: a stream a server still holds open past it was never
-/// closed. It ends the wait; it decides nothing a server sent.
-const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// How a read to the end of a stream ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
@@ -1385,19 +1389,20 @@ enum End {
     Fin,
     /// The server's reset.
     Reset,
-    /// Still open at [`CLOSE_DEADLINE`].
+    /// Still open at the hang bound.
     Open,
 }
 
 /// Every byte `stream` reads until the server closes it, and how it closed.
 fn read_until_closed(stream: &mut TcpStream) -> (Vec<u8>, End) {
     use std::io::ErrorKind;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    // nextest-clock: a poll's interval; the loop's bound is a Deadline
     stream.set_read_timeout(Some(Duration::from_millis(500))).expect("read timeout");
-    let begin = Instant::now();
+    let deadline = hang::Deadline::hang("the stream's close");
     let mut delivered = Vec::new();
     let mut chunk = vec![0u8; 1 << 16];
-    while begin.elapsed() < CLOSE_DEADLINE {
+    while !deadline.passed() {
         match stream.read(&mut chunk) {
             Ok(0) => return (delivered, End::Fin),
             Ok(n) => delivered.extend_from_slice(&chunk[..n]),
@@ -1512,19 +1517,19 @@ fn sibling_with_receive_buffer(server: &TcpStream, bytes: libc::c_int) -> TcpStr
         unsafe { libc::connect(socket.as_raw_fd(), std::ptr::from_ref(&address).cast(), len) };
     assert_eq!(status, 0, "connect: {}", std::io::Error::last_os_error());
     let stream = TcpStream::from(socket);
-    stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     stream
 }
 
 /// Polls `condition` every 20 ms until it holds; false when it still fails at
-/// [`CLOSE_DEADLINE`], a hang bound: the server's step that makes it true
+/// the hang bound: the server's step that makes it true
 /// takes a few iterations. A leg orders its next step after the server's by
 /// such a condition, never by a fixed sleep.
 fn eventually(mut condition: impl FnMut() -> bool) -> bool {
-    use std::time::{Duration, Instant};
-    let begin = Instant::now();
+    use std::time::Duration;
+    let deadline = hang::Deadline::hang("the server's step");
     while !condition() {
-        if begin.elapsed() >= CLOSE_DEADLINE {
+        if deadline.passed() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1606,7 +1611,7 @@ fn oracle_hold(guard: &OracleGuard) -> HoldBy {
 }
 
 /// Writes `bytes`, then the client's FIN when `fin`, each bounded by
-/// [`CLOSE_DEADLINE`]: a stopped server takes nothing, and the bound ends a
+/// the hang bound: a stopped server takes nothing, and the bound ends a
 /// write its buffers cannot hold. A server that closes as it reads, at a
 /// `QUIT` or a protocol error with input behind it unread, resets the
 /// connection (ADR-0196 D6.2), and the reset can reach the client before its
@@ -1621,9 +1626,9 @@ fn write_then_fin(stream: &mut TcpStream, bytes: &[u8], fin: bool) -> Option<End
             ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::NotConnected
         )
     };
-    stream.set_write_timeout(Some(CLOSE_DEADLINE)).expect("write timeout");
+    stream.set_write_timeout(Some(hang::HANG)).expect("write timeout");
     if let Err(error) = stream.write_all(bytes) {
-        assert!(closed(&error), "a write failed, bound {CLOSE_DEADLINE:?}: {error}");
+        assert!(closed(&error), "a write failed, bound {:?}: {error}", hang::HANG);
         return Some(End::Reset);
     }
     if fin && let Err(error) = stream.shutdown(Shutdown::Write) {
@@ -2693,17 +2698,14 @@ fn half_closed_readings(server: &TcpStream, channel: &str, owed: bool) -> Vec<u8
         subscriber.write_all(&encode_command(&get)).expect("the GET");
     }
     subscriber.shutdown(Shutdown::Write).expect("the half-close");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the half-closed subscriber's row");
     loop {
         // The end of stream may be read between the two commands, so the pair that counts is the
         // one after it.
         if numsub_then_publish(&mut asker, channel).ends_with(b"\r\n:0\r\n") {
             return numsub_then_publish(&mut asker, channel);
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "VACUOUS: a PUBLISH counts the half-closed subscriber"
-        );
+        deadline.check(|| "VACUOUS: a PUBLISH counts the half-closed subscriber".to_owned());
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

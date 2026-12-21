@@ -4,6 +4,8 @@
 //! does not depend on how rustfmt lays out an arm; a flag the usage line
 //! omits on purpose is a row of `NOT_IN_HELP` with its reason.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 

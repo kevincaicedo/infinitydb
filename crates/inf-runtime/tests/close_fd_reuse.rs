@@ -16,10 +16,13 @@
 
 #![cfg(all(target_os = "linux", feature = "uring"))]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::io::{ErrorKind, Read};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_alloc::{BufferPool, LeaseKind};
 use inf_runtime::{
@@ -31,14 +34,8 @@ use inf_runtime::{
 mod uring_env;
 
 const ACCEPT_TOKEN: u32 = 1;
+// nextest-clock: a poll's interval; each loop it paces has a Deadline
 const PARK: Duration = Duration::from_millis(20);
-/// How long the last close may take to settle before the test calls the
-/// driver hung: a hang bound, as `pump_until`'s, never a latency budget.
-/// The two closes and the cancelled send complete in the kernel within a
-/// few of [`PARK`]'s pumps; the window ends early once all three have
-/// ended, so the verdict reads which completions arrived, not how fast
-/// (ADR-0200 D7: the CPUs are shared with every test process beside it).
-const SETTLE_HANG_BOUND: Duration = Duration::from_secs(5);
 /// Sends are one pool buffer. Loopback's MSS is 64 KiB, so a locked
 /// receive window reopens only once half of it is read (SWS avoidance):
 /// the opening read below frees ~16 KiB, the resumed send writes that
@@ -101,7 +98,7 @@ fn pump_until(
     pool: &mut BufferPool,
     pred: impl Fn(&Completion) -> bool,
 ) -> Vec<Completion> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("a completion");
     let mut seen = Vec::new();
     loop {
         let mut got = pump(driver, pool, Wait::Park { timeout: Some(PARK) });
@@ -110,7 +107,7 @@ fn pump_until(
         if hit {
             return seen;
         }
-        assert!(Instant::now() < deadline, "timed out; saw: {seen:?}");
+        deadline.check(|| format!("timed out; saw: {seen:?}"));
     }
 }
 
@@ -151,9 +148,9 @@ fn release_sends(pool: &mut BufferPool, seen: &[Completion]) -> Vec<(CompletionT
     done
 }
 
-/// Drain a peer socket to EOF (or the read timeout) and count the bytes.
-fn drain(peer: &mut TcpStream, timeout: Duration) -> usize {
-    peer.set_read_timeout(Some(timeout)).expect("timeout");
+/// Drain a peer socket to EOF (or the hang bound) and count the bytes.
+fn drain(peer: &mut TcpStream) -> usize {
+    peer.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let mut total = 0;
     let mut scratch = [0u8; 8192];
     loop {
@@ -220,6 +217,7 @@ fn a_reused_fd_number_keeps_both_closes_and_never_carries_the_predecessors_bytes
     // exit — before the close below is queued, exactly the reap order
     // the lane's step 3 needs (short write reaped in the close's pump).
     let mut opened = vec![0u8; OPENING_READ];
+    // nextest-clock: a quiet read ends the opening, whatever it took
     peer_a.set_read_timeout(Some(Duration::from_millis(300))).expect("timeout");
     let mut opened_len = 0usize;
     while opened_len < OPENING_READ {
@@ -269,11 +267,11 @@ fn a_reused_fd_number_keeps_both_closes_and_never_carries_the_predecessors_bytes
     // missing). One poll after that collects a completion already posted,
     // so a second `Closed` for either close still counts against it.
     driver.push(IoOp::Close { fd: fd_b, token: close_token(200) });
-    let settle_deadline = Instant::now() + SETTLE_HANG_BOUND;
+    let settle_deadline = hang::Deadline::hang("the last close");
     loop {
         let settled = [100, 200].iter().all(|slot| closed.iter().any(|t| t.slot() == *slot))
             && ended.iter().any(|(t, _)| *t == blocked);
-        let wait = if settled || Instant::now() >= settle_deadline {
+        let wait = if settled || settle_deadline.passed() {
             Wait::Poll
         } else {
             Wait::Park { timeout: Some(PARK) }
@@ -290,7 +288,7 @@ fn a_reused_fd_number_keeps_both_closes_and_never_carries_the_predecessors_bytes
 
     // Regime oracle (tree-independent): A's peer saw the full sends plus
     // a strict part of the blocked one — the blocked send WAS short-written.
-    let a_bytes = opened_len + drain(&mut peer_a, Duration::from_secs(1));
+    let a_bytes = opened_len + drain(&mut peer_a);
     let partial = a_bytes.checked_sub(full_sends * BUF).expect("no fewer than the full sends");
     assert!(
         partial > 0 && partial < BUF,
@@ -303,7 +301,7 @@ fn a_reused_fd_number_keeps_both_closes_and_never_carries_the_predecessors_bytes
     assert_eq!(closed_slots, vec![100, 200], "both closes complete exactly once");
 
     // (a) The successor never receives the predecessor's bytes.
-    let leaked = drain(&mut peer_b, Duration::from_secs(1));
+    let leaked = drain(&mut peer_b);
     assert_eq!(leaked, 0, "connection B received {leaked} bytes of A's remainder");
     // The short-written send terminates as cancelled, never `Sent` after
     // its fd was closed.

@@ -22,6 +22,8 @@
 //! readiness is a `DBSIZE` answer, a refusal is the exit.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -32,7 +34,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_log::{Lsn, ReaderConfig, SegmentReader, read_manifest, segment_file_name};
 
@@ -60,20 +62,22 @@ struct Server {
 
 impl Server {
     /// `SIGTERM` (the graceful stop, with its stop checkpoint), then the
-    /// exit status; the process is killed by `Drop` if it outlives 30 s.
-    fn stop(&mut self) -> std::process::ExitStatus {
+    /// exit status and the node's standard error; the process is killed by
+    /// `Drop` if it outlives the hang bound.
+    fn stop(&mut self) -> (std::process::ExitStatus, String) {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
             .expect("kill(1)");
         assert!(sent.success(), "kill -TERM failed");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
         loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
-            }
+            let ended = self.child.try_wait().expect("try_wait");
             let text = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-            assert!(Instant::now() < deadline, "still running 30 s after SIGTERM: {text}");
+            if let Some(status) = ended {
+                return (status, text);
+            }
+            deadline.check(|| format!("still running after SIGTERM: {text}"));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -102,7 +106,7 @@ fn launch(dir: &Path) -> Launched {
 /// Up = listening *and* out of the `-LOADING` window; an exit at any
 /// point is the refusal (a loop-resident recovery listens first).
 fn wait_up(mut launched: Launched) -> Result<Server, (i32, String)> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = launched.child.try_wait().expect("try_wait") {
             let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -114,7 +118,7 @@ fn wait_up(mut launched: Launched) -> Result<Server, (i32, String)> {
         {
             return Ok(Server { child: launched.child, port, stderr: launched.stderr });
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -122,7 +126,7 @@ fn wait_up(mut launched: Launched) -> Result<Server, (i32, String)> {
 /// One `DBSIZE` on a throwaway connection: an integer reply means ready.
 fn serving(port: u16) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
-    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
     if s.write_all(&resp(&[b"DBSIZE"])).is_err() {
         return false;
     }
@@ -157,7 +161,7 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
@@ -285,8 +289,8 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
             c.ok(&[b"SET", format!("k:{i}").as_bytes(), b"v"]);
         }
         drop(c);
-        let status = server.stop();
-        assert_eq!(status.code(), Some(0), "a graceful stop exits 0");
+        let (status, text) = server.stop();
+        assert_eq!(status.code(), Some(0), "a graceful stop exits 0: {text}");
     }
     let shard = dir.join("shard-0");
     let begin = read_manifest(&inf_server::StdSegmentFs, &shard)

@@ -453,8 +453,8 @@ Status column tracks arrival.
   record, `(key, pk)`, so a leg that stops inside an alias group leaves
   the group to the next leg's `Within`. At most `QL_SCAN_QUOTA` work units
   a leg, an entry one and a record's residual one for every
-  `QL_RESIDUAL_STEPS_PER_WORK` steps (`inf_query::limits`, its one home;
-  no document restates its value), rounded up, but for its last
+  `QL_RESIDUAL_STEPS_PER_WORK` steps (`inf_query::limits`, its one
+  home), rounded up, but for its last
   record's meter part (ADR-0245 D7.1, D7.6). A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
@@ -496,13 +496,17 @@ one seam, every test's work on the command's meter.
   twin are one program. A command builds them before any read, once a
   distinct filter path text (`JSON.GET`'s paths through `CommandPaths`), at
   most `PATH_FILTERS_MAX` (4) a path, dropped at its end.
-- **One charge site:** the walk's `Filter(k)` arm visits a node's children
-  as `*` does, each charged, tests each, then charges the test's `fuel_used`
-  to the command's `EntryMeter`. Each test is handed the whole
+- **One charge site:** the walk steps through a `Filter(k)` op's children as
+  `*` does, each charged; its judge tests each, then charges the test's
+  `fuel_used` to the command's `EntryMeter`. Each test is handed the whole
   `QL_PREDICATE_FUEL`; past it the command answers `predicate fuel
   exhausted` and counts `json_path_filter_fuel_refused_cell`; the meter's
   stop stays `path examined too many entries`. Neither leaves a partial
   match set or writes anything.
+- **One step (type):** every walk takes `advance`, a plain function no judge
+  parameterizes, so a path with no filter runs the step it ran before the
+  seam. A `const` of a function-pointer type holds it: a generic `advance`
+  does not compile.
 - **Full image:** a write through a filter path logs the document's full
   image (`EditLog::Full`), never a delta, since a delta names a
   `PathProgram`; it never takes the in-place scalar lane, and the index

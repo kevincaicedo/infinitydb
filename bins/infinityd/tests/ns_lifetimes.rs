@@ -37,6 +37,8 @@
 // other one is created, refused or booted from a seeded catalog and never
 // written, so its window's stall bound is never read.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -46,7 +48,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Tiered namespace lifetimes a node holds (ADR-0148 A1.1's limit).
 const LIFETIMES_MAX: usize = 64;
@@ -75,21 +77,23 @@ struct Server {
 }
 
 impl Server {
-    /// `SIGTERM` (the graceful stop), then the exit status; the process is
-    /// killed by `Drop` if it outlives 60 s.
-    fn stop(&mut self) -> std::process::ExitStatus {
+    /// `SIGTERM` (the graceful stop), then the exit status and the node's
+    /// standard error, read before a caller removes the directory it is in;
+    /// the process is killed by `Drop` if it outlives the hang bound.
+    fn stop(&mut self) -> (std::process::ExitStatus, String) {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
             .expect("kill(1)");
         assert!(sent.success(), "kill -TERM failed");
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
         loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
-            }
+            let ended = self.child.try_wait().expect("try_wait");
             let text = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-            assert!(Instant::now() < deadline, "still running 60 s after SIGTERM: {text}");
+            if let Some(status) = ended {
+                return (status, text);
+            }
+            deadline.check(|| format!("still running after SIGTERM: {text}"));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -124,7 +128,7 @@ fn spawn(dir: &Path, command: NodeCommand<BoxWide>) -> Server {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         let text = std::fs::read_to_string(&stderr).unwrap_or_default();
         if let Some(status) = child.try_wait().expect("try_wait") {
@@ -135,7 +139,7 @@ fn spawn(dir: &Path, command: NodeCommand<BoxWide>) -> Server {
         {
             return Server { child, port, stderr };
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -150,7 +154,7 @@ fn announced_port(stderr: &str) -> Option<u16> {
 /// One `DBSIZE` on a throwaway connection: an integer reply means ready.
 fn serving(port: u16) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
-    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    s.set_read_timeout(Some(hang::HANG)).expect("timeout");
     if s.write_all(&resp(&[b"DBSIZE"])).is_err() {
         return false;
     }
@@ -191,7 +195,7 @@ fn the_sixty_fifth_tiered_create_is_refused_at_the_limit() {
     let dir = data_root("limit");
     let mut server = start(&dir);
     let mut c = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let mut replies = Vec::new();
     for at in 0..=LIFETIMES_MAX {
         let name = format!("tiered-{at:02}");
@@ -200,9 +204,9 @@ fn the_sixty_fifth_tiered_create_is_refused_at_the_limit() {
         replies.push(line(&mut c, &parts));
     }
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the node stopped gracefully: {status}");
+    assert!(status.success(), "the node stopped gracefully: {status}: {text}");
     let refused: Vec<(usize, &String)> =
         replies[..LIFETIMES_MAX].iter().enumerate().filter(|(_, r)| *r != "+OK\r\n").collect();
     assert!(refused.is_empty(), "a CREATE below the limit was refused: {refused:?}");
@@ -234,7 +238,7 @@ fn a_tiered_create_refused_after_its_catalog_swap_is_not_served_after_a_cut() {
     let dir = data_root("refused");
     let mut capped = start_capped(&dir, CHILD_AS_CAP_KIB);
     let mut c = TcpStream::connect(("127.0.0.1", capped.port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let refusal = line(&mut c, &create(b"refused"));
     let before_cut = line(&mut c, &[b"INF.NS", b"USE", b"refused"]);
     drop(c);
@@ -242,13 +246,13 @@ fn a_tiered_create_refused_after_its_catalog_swap_is_not_served_after_a_cut() {
     drop(capped);
     let mut server = start(&dir);
     let mut c = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let after_cut = line(&mut c, &[b"INF.NS", b"USE", b"refused"]);
     let uncapped = line(&mut c, &create(b"uncapped"));
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the rebooted node stopped gracefully: {status}");
+    assert!(status.success(), "the rebooted node stopped gracefully: {status}: {text}");
     assert_eq!(
         refusal, "-ERR MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation\r\n",
         "engagement: the capped node refused the CREATE at its ring reservation"
@@ -284,7 +288,7 @@ fn a_refused_create_spends_no_namespace_id_at_the_binary() {
     let dir = data_root("ids");
     let mut server = start(&dir);
     let mut c = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     let create = |name: &'static [u8]| -> [&'static [u8]; 5] {
         [b"INF.NS", b"CREATE", name, b"MODE", b"durable"]
     };
@@ -296,9 +300,9 @@ fn a_refused_create_spends_no_namespace_id_at_the_binary() {
     assert_eq!(line(&mut c, &create(b"b")), "+OK\r\n");
     let next = ns_id(&mut c, b"b");
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the node stopped gracefully: {status}");
+    assert!(status.success(), "the node stopped gracefully: {status}: {text}");
     assert_eq!(
         next,
         accepted + 1,
@@ -356,13 +360,13 @@ fn boot_refused(dir: &Path) -> (std::process::ExitStatus, String) {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the boot's refusal");
     loop {
         let text = std::fs::read_to_string(&stderr).unwrap_or_default();
         if let Some(status) = child.try_wait().expect("try_wait") {
             return (status, text);
         }
-        if announced_port(&text).is_some() || Instant::now() >= deadline {
+        if announced_port(&text).is_some() || deadline.passed() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("infinityd came up, or never exited, on a catalog it must refuse: {text}");
@@ -382,22 +386,23 @@ fn boot_refused(dir: &Path) -> (std::process::ExitStatus, String) {
 fn a_boot_serves_at_most_sixty_four_live_tiered_definitions() {
     let dir = data_root("boot-boundary");
     let mut fresh = start(&dir);
-    assert!(fresh.stop().success(), "the fresh node stopped gracefully");
+    let (status, text) = fresh.stop();
+    assert!(status.success(), "the fresh node stopped gracefully: {status}: {text}");
     for live in [63, LIFETIMES_MAX as u32] {
         let last = seed_tiered_catalog(&dir, live);
         let mut server = start(&dir);
         let mut c = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         let used = line(&mut c, &[b"INF.NS", b"USE", last.as_bytes()]);
         let parts: [&[u8]; 7] =
             [b"INF.NS", b"CREATE", b"one-more", b"MODE", b"durable", b"MEM-BUDGET", b"3mb"];
         let created = line(&mut c, &parts);
         drop(c);
-        let status = server.stop();
+        let (status, text) = server.stop();
         assert_eq!(used, "+OK\r\n", "{live} live tiered definitions serve their last, {last}");
         let room = if live == 63 { "+OK\r\n" } else { "-ERR tiered namespace limit reached\r\n" };
         assert_eq!(created, room, "the booted book holds {live} grants, the tombstones none");
-        assert!(status.success(), "the node of {live} stopped gracefully: {status}");
+        assert!(status.success(), "the node of {live} stopped gracefully: {status}: {text}");
     }
     seed_tiered_catalog(&dir, LIFETIMES_MAX as u32 + 1);
     let (status, stderr) = boot_refused(&dir);
@@ -425,9 +430,6 @@ fn a_boot_serves_at_most_sixty_four_live_tiered_definitions() {
         "the refusal names the id and the counter: {stderr}"
     );
 }
-
-/// The written namespace's tail-stall bound: a hang bound, the test's own.
-const TAIL_STALL_TIMEOUT_MS: &[u8] = b"60000";
 
 /// The `.itier` files of namespace `id` on every shard of `dir`.
 fn tier_files(dir: &Path, id: u32) -> usize {
@@ -479,19 +481,22 @@ fn a_dropped_namespaces_lifetime_returns_once_the_worker_retired_its_files() {
     let dir = data_root("return");
     let mut server = start(&dir);
     let mut c = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
-    let written: [&[u8]; 9] = [
-        b"INF.NS",
-        b"CREATE",
-        b"tiered-00",
-        b"MODE",
-        b"durable",
-        b"MEM-BUDGET",
-        b"3mb",
-        b"TAIL-STALL-TIMEOUT",
-        TAIL_STALL_TIMEOUT_MS,
-    ];
-    assert_eq!(line(&mut c, &written), "+OK\r\n");
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
+    let created = line(
+        &mut c,
+        &[
+            b"INF.NS",
+            b"CREATE",
+            b"tiered-00",
+            b"MODE",
+            b"durable",
+            b"MEM-BUDGET",
+            b"3mb",
+            b"TAIL-STALL-TIMEOUT",
+            hang::STALL_MS.to_string().as_bytes(),
+        ],
+    );
+    assert_eq!(created, "+OK\r\n");
     for at in 1..LIFETIMES_MAX {
         let name = format!("tiered-{at:02}");
         let parts: [&[u8]; 7] =
@@ -500,13 +505,13 @@ fn a_dropped_namespaces_lifetime_returns_once_the_worker_retired_its_files() {
     }
     let id = ns_id(&mut c, b"tiered-00");
     let mut writer = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-    writer.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    writer.set_read_timeout(Some(hang::HANG)).expect("timeout");
     assert_eq!(line(&mut writer, &[b"INF.NS", b"USE", b"tiered-00"]), "+OK\r\n");
     let value = vec![b'v'; 1024];
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the written namespace's first tier file");
     let mut next = 0usize;
     while tier_files(&dir, id) == 0 {
-        assert!(Instant::now() < deadline, "the written namespace never flushed a tier file");
+        deadline.check(|| "the written namespace never flushed a tier file".to_owned());
         let mut wire = Vec::new();
         for i in next..next + BATCH {
             wire.extend_from_slice(&resp(&[
@@ -527,22 +532,22 @@ fn a_dropped_namespaces_lifetime_returns_once_the_worker_retired_its_files() {
     assert_eq!(line(&mut c, &[b"INF.NS", b"DROP", b"tiered-00"]), "+OK\r\n");
     let create: [&[u8]; 7] =
         [b"INF.NS", b"CREATE", b"tiered-64", b"MODE", b"durable", b"MEM-BUDGET", b"3mb"];
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the dropped namespace's lifetime");
     loop {
         let reply = line(&mut c, &create);
         if reply == "+OK\r\n" {
             break;
         }
         assert_eq!(reply, "-TRYAGAIN tiered namespace capacity in use\r\n", "while it retires");
-        assert!(Instant::now() < deadline, "the dropped namespace's lifetime never returned");
+        deadline.check(|| "the dropped namespace's lifetime never returned".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     }
     let left = tier_files(&dir, id);
     let jobs = info_field(&mut c, b"tripwires", "retire_worker_jobs") - jobs_before;
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the node stopped gracefully: {status}");
+    assert!(status.success(), "the node stopped gracefully: {status}: {text}");
     assert_eq!(left, 0, "the dropped namespace's tier files are gone ({files} before the DROP)");
     assert!(jobs >= files as u64, "the worker ran {jobs} jobs for {files} tier files");
 }

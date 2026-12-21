@@ -27,6 +27,8 @@
     reason = "test target: the node's stderr file, not cell code (ADR-0144 D5)"
 )]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/info_cells.rs"]
 mod info_cells;
 #[path = "support/node.rs"]
@@ -39,10 +41,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CELLS: usize = 4;
-const BOUND: Duration = Duration::from_secs(60);
 const FUEL_REFUSED: &[u8] = b"-ERR predicate fuel exhausted\r\n";
 
 /// `INFO stats`' count of commands a filter test's spent fuel refused, and
@@ -495,7 +496,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0 };
-        let deadline = Instant::now() + BOUND;
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             let text = std::fs::read_to_string(&stderr).unwrap_or_default();
             if let Some(status) = server.child.try_wait().expect("try_wait") {
@@ -510,7 +511,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -547,12 +548,11 @@ enum Resp {
 }
 
 impl Client {
-    fn fill(&mut self, count: usize, deadline: Instant) {
+    fn fill(&mut self, count: usize, deadline: &hang::Deadline) {
         let mut chunk = vec![0u8; 1 << 16];
         while self.buffered.len() < count {
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "the hang bound passed with no reply");
-            self.stream.set_read_timeout(Some(left)).expect("timeout");
+            deadline.check(|| format!("{} of {count} bytes", self.buffered.len()));
+            self.stream.set_read_timeout(Some(deadline.left())).expect("timeout");
             match self.stream.read(&mut chunk) {
                 Ok(0) => panic!("the node closed the connection"),
                 Ok(n) => self.buffered.extend_from_slice(&chunk[..n]),
@@ -563,7 +563,7 @@ impl Client {
         }
     }
 
-    fn line(&mut self, deadline: Instant) -> Vec<u8> {
+    fn line(&mut self, deadline: &hang::Deadline) -> Vec<u8> {
         let mut seen = 0;
         loop {
             if let Some(at) = self.buffered[seen..].windows(2).position(|pair| pair == b"\r\n") {
@@ -575,7 +575,7 @@ impl Client {
     }
 
     /// One reply: its bytes whole, and the reply parsed.
-    fn reply(&mut self, deadline: Instant) -> (Vec<u8>, Resp) {
+    fn reply(&mut self, deadline: &hang::Deadline) -> (Vec<u8>, Resp) {
         let line = self.line(deadline);
         let count = || {
             let digits = std::str::from_utf8(&line[1..line.len() - 2]).expect("text");
@@ -618,7 +618,7 @@ impl Client {
             wire.extend_from_slice(b"\r\n");
         }
         self.stream.write_all(&wire).expect("write");
-        self.reply(Instant::now() + BOUND)
+        self.reply(&hang::Deadline::hang("a reply"))
     }
 
     fn ok(&mut self, parts: &[&[u8]]) {
@@ -890,9 +890,9 @@ fn an_index_follows_a_write_through_a_filter() {
     assert_eq!(refused, b"-ERR invalid index path\r\n", "{}", shown(&refused));
     client.ok(&[b"JSON.SET", b"d0", b"$", br#"{"a":[{"b":1},{"b":5}]}"#]);
     client.ok(&create("by_b", "$.a[*].b").each_ref().map(Vec::as_slice));
-    let deadline = Instant::now() + BOUND;
+    let deadline = hang::Deadline::hang("the index's first serving");
     while served(&mut client, "SELECT * FROM idx WHERE a[*].b = 5") != Ok(vec![0]) {
-        assert!(Instant::now() < deadline, "the index never served");
+        deadline.check(|| "the index never served".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     }
     client.ok(&[b"JSON.SET", b"d0", b"$.a[?(@.b > 1)].b", b"0"]);

@@ -25,7 +25,7 @@ use crate::cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
 use super::PathProgram;
-use super::program::{FilterPath, Op, read_op};
+use super::program::{FilterPath, Op, filter_operand, read_op};
 
 /// Evaluation bounds (ADR-0217 D6). `max_matches` is a product limit
 /// (documented at S22): the pathological `$..*` over a 16 MiB document
@@ -112,27 +112,38 @@ impl From<EvalError> for FilteredError {
     }
 }
 
-/// How a walk judges a `Filter(k)` op's candidates.
-pub(crate) trait Judge {
+/// Whether a walk keeps an item the op at `op_at` selected: a `Filter(k)`
+/// op's candidate as its test says, any other op's item always. The walk asks
+/// after [`advance`], never inside it, so `advance` has no judge to be generic
+/// over.
+trait Judge {
     type Stop: From<EvalError> + core::fmt::Debug + PartialEq;
-    fn judge(
+    fn keeps(
         &mut self,
-        k: u8,
-        candidate: MatchValue<'_>,
+        program: ProgramView<'_>,
+        op_at: u32,
+        item: MatchValue<'_>,
         meter: &mut EntryMeter,
     ) -> Result<bool, Self::Stop>;
 }
 
 /// A `PathProgram`'s judge: it holds no `Filter` op by its constructors
-/// (ADR-0246 I2), so the walk never calls it and a filterless walk keeps
+/// (ADR-0246 I2), so it keeps every item and a filterless walk keeps
 /// `EvalError` as its stop.
-pub(crate) struct NoFilter;
+struct NoFilter;
 
 impl Judge for NoFilter {
     type Stop = EvalError;
 
-    fn judge(&mut self, _: u8, _: MatchValue<'_>, _: &mut EntryMeter) -> Result<bool, EvalError> {
-        unreachable!("a PathProgram holds no filter op")
+    fn keeps(
+        &mut self,
+        program: ProgramView<'_>,
+        op_at: u32,
+        _: MatchValue<'_>,
+        _: &mut EntryMeter,
+    ) -> Result<bool, EvalError> {
+        debug_assert!(program.filter_at(op_at).is_none(), "a PathProgram holds no filter op");
+        Ok(true)
     }
 }
 
@@ -143,13 +154,15 @@ struct Charged<'f, F: NodeFilter>(&'f mut F);
 impl<F: NodeFilter> Judge for Charged<'_, F> {
     type Stop = FilteredError;
 
-    fn judge(
+    fn keeps(
         &mut self,
-        k: u8,
-        candidate: MatchValue<'_>,
+        program: ProgramView<'_>,
+        op_at: u32,
+        item: MatchValue<'_>,
         meter: &mut EntryMeter,
     ) -> Result<bool, FilteredError> {
-        let verdict = match self.0.test(FilterIndex(k), candidate, meter) {
+        let Some(k) = program.filter_at(op_at) else { return Ok(true) };
+        let verdict = match self.0.test(k, item, meter) {
             Ok(verdict) => verdict,
             Err(FilterStop::Fuel) => return Err(FilteredError::Fuel),
             Err(FilterStop::Entries) => return Err(FilteredError::Eval(EvalError::TooManyEntries)),
@@ -731,6 +744,11 @@ impl<'a> ProgramView<'a> {
     fn filtered(path: &'a FilterPath) -> Self {
         Self { bytes: path.op_bytes() }
     }
+
+    /// The filter the op at `op_at` names, when it is a `Filter(k)`.
+    fn filter_at(self, op_at: u32) -> Option<FilterIndex> {
+        filter_operand(self.bytes, op_at as usize).map(FilterIndex)
+    }
 }
 
 /// A read's evaluation: each match's value, every selection charged to the
@@ -827,8 +845,12 @@ fn walk<'a, R: Recorder<'a>, J: Judge>(
     let mut stack = Vec::new();
     consume(root_item(program, root), &mut stack, kept, end, limits)?;
     while let Some(top) = stack.last_mut() {
-        match advance(top, program, meter, judge)? {
-            Some(item) => consume(item, &mut stack, kept, end, limits)?,
+        match advance(top, program, meter)? {
+            Some(item) => {
+                if judge.keeps(program, top.op_at, item.node, meter)? {
+                    consume(item, &mut stack, kept, end, limits)?;
+                }
+            }
             None => {
                 if top.stepped {
                     kept.leave();
@@ -990,7 +1012,8 @@ where
     }
 }
 
-/// The general lane: the recorded walk's loop over [`VisitFrames`].
+/// The general lane: the recorded walk's loop over [`VisitFrames`]. It takes a
+/// `PathProgram`, which holds no filter op, so it has no [`Judge`] to ask.
 fn visit_frames<'a, F>(
     program: &PathProgram,
     root: MatchValue<'a>,
@@ -1014,7 +1037,7 @@ where
         let Some(top) = frames.last_mut() else {
             return VisitOutcome { end: VisitEnd::Complete, nodes_visited };
         };
-        let item = match advance(top, program, meter, &mut NoFilter) {
+        let item = match advance(top, program, meter) {
             Ok(Some(item)) => item,
             Ok(None) => {
                 frames.pop_discard();
@@ -1151,12 +1174,11 @@ fn program_end(program: ProgramView<'_>) -> u32 {
 
 /// Advance one frame by one selection, charged before it is handed on.
 /// `None` ⇒ the frame is exhausted.
-fn advance<'a, J: Judge>(
+fn advance<'a>(
     frame: &mut Frame<'a>,
     program: ProgramView<'_>,
     meter: &mut EntryMeter,
-    judge: &mut J,
-) -> Result<Option<Item<'a>>, J::Stop> {
+) -> Result<Option<Item<'a>>, EvalError> {
     let (op, _) = read_op(program.bytes, frame.op_at as usize);
     match op {
         Op::Child(key) => {
@@ -1175,12 +1197,9 @@ fn advance<'a, J: Judge>(
             let found = select_index(array, index, meter)?;
             Ok(found.map(|(ord, value)| child_item(frame, program, value, ord)))
         }
-        Op::ChildAny => {
-            let child = next_child(frame, meter)?;
-            Ok(child.map(|(value, ord)| child_item(frame, program, value, ord)))
-        }
-        Op::Filter(k) => advance_filter(frame, program, meter, k, judge),
-        Op::Slice(spec) => Ok(advance_slice(frame, program, &spec, meter)?),
+        // A filter's candidates; the walk's judge tests each.
+        Op::ChildAny | Op::Filter(_) => advance_child_any(frame, program, meter),
+        Op::Slice(spec) => advance_slice(frame, program, &spec, meter),
         Op::Union(u) => {
             let member = match &frame.progress {
                 Progress::Fresh => 0,
@@ -1203,28 +1222,21 @@ fn advance<'a, J: Judge>(
             let pc = union_member_pc(&u, member);
             Ok(Some(Item { node: frame.node, pc, cont: frame.next_pc, step: None }))
         }
-        Op::Descend => Ok(advance_descend(frame, program, meter)?),
+        Op::Descend => advance_descend(frame, program, meter),
         Op::Root => unreachable!("Root never becomes a frame"),
     }
 }
 
-/// `Filter(k)`: the node's children as `*` visits them, each entry charged,
-/// each tested; the next one selected is the selection (ADR-0246 D3). The
-/// loop ends with the children, and every child charges the meter.
-fn advance_filter<'a, J: Judge>(
-    frame: &mut Frame<'a>,
-    program: ProgramView<'_>,
-    meter: &mut EntryMeter,
-    k: u8,
-    judge: &mut J,
-) -> Result<Option<Item<'a>>, J::Stop> {
-    while let Some((value, ord)) = next_child(frame, meter)? {
-        if judge.judge(k, value, meter)? {
-            return Ok(Some(child_item(frame, program, value, ord)));
-        }
-    }
-    Ok(None)
-}
+/// Every walk's step is one plain function. Generic over a judge, it is
+/// compiled again in each crate that walks, and its copies share helpers that
+/// are then called, not inlined: each item of a filterless walk is handed back
+/// through memory once more, 6 to 21 % of the cycles of the measured walks.
+type Advance = for<'a> fn(
+    &mut Frame<'a>,
+    ProgramView<'_>,
+    &mut EntryMeter,
+) -> Result<Option<Item<'a>>, EvalError>;
+const _: Advance = advance;
 
 /// Whether a one-shot op's frame has not fired yet; it has now.
 fn take_once(frame: &mut Frame<'_>) -> bool {
@@ -1241,11 +1253,12 @@ fn union_member_pc(union: &super::program::UnionRef<'_>, member: u8) -> u32 {
     union.member_at(member) as u32
 }
 
-/// `*`'s and a filter's next child and its ordinal, its entry charged.
-fn next_child<'a>(
+/// `*`, and a filter's candidates: each entry is one selection.
+fn advance_child_any<'a>(
     frame: &mut Frame<'a>,
+    program: ProgramView<'_>,
     meter: &mut EntryMeter,
-) -> Result<Option<(MatchValue<'a>, u32)>, EvalError> {
+) -> Result<Option<Item<'a>>, EvalError> {
     if let Progress::Fresh = frame.progress {
         frame.progress = match frame.node {
             MatchValue::Obj(o) => Progress::Obj { it: o.entries(), next_ord: 0 },
@@ -1271,7 +1284,7 @@ fn next_child<'a>(
     let Some(value) = value else { return Ok(None) };
     let ord = *next_ord;
     *next_ord += 1;
-    Ok(Some((value, ord)))
+    Ok(Some(child_item(frame, program, value, ord)))
 }
 
 /// A positive step passes the array once, every entry up to the slice's stop
