@@ -1918,6 +1918,13 @@ mod single_tests {
             row(&nested, "$.three[*]", false),
             row(&nested, "$.o.*.q", false),
         ];
+        // A name's length passes one byte of the program at 128.
+        for length in [127, 128, 4_000] {
+            let name = "n".repeat(length);
+            let named = Value::Obj(vec![member("n", Value::Null), member(&name, Value::I64(5))]);
+            rows.push((named.clone(), format!("$.{name}"), true));
+            rows.push((named, format!("$.{name}n"), true));
+        }
         for steps in [1, SEGMENTS_MAX - 1, SEGMENTS_MAX] {
             let deep = (0..steps).fold(Value::I64(9), |inner, _| Value::Arr(vec![inner]));
             rows.push((deep, format!("${}", "[0]".repeat(steps)), true));

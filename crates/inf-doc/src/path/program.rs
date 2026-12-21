@@ -202,13 +202,7 @@ impl PathProgram {
     pub(crate) fn simple_steps(&self) -> Option<SimpleSteps<'_>> {
         let mut at = 3;
         while at < self.bytes.len() {
-            let (op, next) = read_op(&self.bytes, at);
-            // The plant: a wildcard is classed as one value.
-            let planted = cfg!(inf_canary_single_takes_any) && matches!(op, Op::ChildAny);
-            if !planted && !matches!(op, Op::Child(_) | Op::Index(_)) {
-                return None;
-            }
-            at = next;
+            (_, at) = SimpleSteps::read(&self.bytes, at)?;
         }
         Some(SimpleSteps { bytes: &self.bytes, at: 3 })
     }
@@ -226,24 +220,31 @@ pub struct SinglePath<'a> {
     pub(super) steps: SimpleSteps<'a>,
 }
 
+impl<'a> SimpleSteps<'a> {
+    /// The step at `at` and where the next one is, or none past the fence.
+    #[inline]
+    fn read(bytes: &'a [u8], at: usize) -> Option<(SimpleStep<'a>, usize)> {
+        // The plant: a wildcard is classed as one value and read as `[0]`.
+        if cfg!(inf_canary_single_takes_any) && bytes[at] == OP_CHILD_ANY {
+            return Some((SimpleStep::Index(0), at.saturating_add(1)));
+        }
+        read_simple(bytes, at)
+    }
+}
+
 impl<'a> Iterator for SimpleSteps<'a> {
     type Item = SimpleStep<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.at == self.bytes.len() {
             return None;
         }
-        let (op, next) = read_op(self.bytes, self.at);
+        let Some((step, next)) = Self::read(self.bytes, self.at) else {
+            unreachable!("simple_steps prevalidated the whole program")
+        };
         self.at = next;
-        Some(match op {
-            Op::Child(key) => SimpleStep::Child(key),
-            Op::Index(index) => SimpleStep::Index(index),
-            // The plant's reading of the wildcard it let in.
-            Op::ChildAny if cfg!(inf_canary_single_takes_any) => SimpleStep::Index(0),
-            Op::Root | Op::ChildAny | Op::Slice(_) | Op::Union(_) | Op::Descend | Op::Filter(_) => {
-                unreachable!("simple_steps prevalidated the whole program")
-            }
-        })
+        Some(step)
     }
 }
 
@@ -441,7 +442,10 @@ pub(crate) fn filter_operand(bytes: &[u8], at: usize) -> Option<u8> {
     }
 }
 
-/// One non-union op on validated bytes.
+/// A `Child` or an `Index` at `at` on validated bytes and what is past it,
+/// the one decode of either; none at any other op. A chain's walk decodes
+/// each step twice, to class the program and to take the step, so it is kept
+/// apart from the ops that take more, small enough to be inlined there.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
@@ -450,20 +454,46 @@ pub(crate) fn filter_operand(bytes: &[u8], at: usize) -> Option<u8> {
               length is added — every cursor is <= bytes.len() <= isize::MAX; u64 -> usize is \
               exact on the 64-bit usize inf-foundation const-asserts"
 )]
+#[inline]
+fn read_simple(bytes: &[u8], at: usize) -> Option<(SimpleStep<'_>, usize)> {
+    let opcode = bytes[at];
+    if opcode != OP_CHILD && opcode != OP_INDEX {
+        return None;
+    }
+    let (operand, used) = match bytes[at + 1] {
+        byte if byte < 0x80 => (u64::from(byte), 1),
+        _ => long_operand(&bytes[at + 1..]),
+    };
+    let next = at + 1 + used;
+    if opcode == OP_INDEX {
+        return Some((SimpleStep::Index(varint::unzigzag(operand)), next));
+    }
+    let key = &bytes[next..][..operand as usize];
+    Some((SimpleStep::Child(key), next + key.len()))
+}
+
+/// A name's length from 128 up, or an index as far from either end: the
+/// varint's loop, out of line so that [`read_simple`] stays in its walks.
+#[inline(never)]
+fn long_operand(bytes: &[u8]) -> (u64, usize) {
+    varint::decode_u64(bytes).expect("validated varint")
+}
+
+/// One non-union op on validated bytes.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: bytes[at] is indexed first, and a one-byte operand before the sum past \
+              it, so every cursor is <= bytes.len() <= isize::MAX"
+)]
 fn read_leaf(bytes: &[u8], at: usize) -> (Op<'_>, usize) {
+    match read_simple(bytes, at) {
+        Some((SimpleStep::Child(key), next)) => return (Op::Child(key), next),
+        Some((SimpleStep::Index(index), next)) => return (Op::Index(index), next),
+        None => {}
+    }
     match bytes[at] {
         OP_ROOT => (Op::Root, at + 1),
-        OP_CHILD => {
-            let (len, used) = varint::decode_u64(&bytes[at + 1..]).expect("validated varint");
-            let data_at = at + 1 + used;
-            let key = &bytes[data_at..][..len as usize];
-            (Op::Child(key), data_at + key.len())
-        }
         OP_CHILD_ANY => (Op::ChildAny, at + 1),
-        OP_INDEX => {
-            let (raw, used) = varint::decode_u64(&bytes[at + 1..]).expect("validated varint");
-            (Op::Index(varint::unzigzag(raw)), at + 1 + used)
-        }
         OP_SLICE => {
             let (slice, next) = read_slice(bytes, at);
             (Op::Slice(slice), next)
