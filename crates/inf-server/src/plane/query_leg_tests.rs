@@ -603,8 +603,10 @@ fn a_peer_scan_leg_past_the_parked_cap_answers_busy() {
 
 /// A scan leg's program is read inside its pace's walk alone: bytes that are
 /// no program are refused where a token walks them, park unread behind it,
-/// are refused at their turn's fire, and at a full parked set answer `Busy`,
-/// so a leg the pace has not started costs its cell no reading.
+/// are refused at their turn's fire, each with its reply to the cell that
+/// sent it, and at a full parked set answer `Busy`, so a leg the pace has not
+/// started costs its cell no reading. No statement of the sender's awaits
+/// these legs' tokens, so its fabric counts each reply it meets as an orphan.
 #[test]
 fn a_scan_legs_program_is_read_by_its_walk_alone() {
     use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
@@ -618,10 +620,16 @@ fn a_scan_legs_program_is_read_by_its_walk_alone() {
     let (_, busy) = scan_staged(&rig, unread, 99);
     assert!(busy.is_some(), "a full parked set answers before the program is read");
     let legs = shared.scan.gauges().legs;
+    let replies = |rig: &Rig| rig.cells[0].plane.fabric_stats().orphan_replies;
+    let before = replies(&rig);
     for _ in 0..=QL_SCAN_PARKED_MAX {
         rig.clock.advance(QL_SCAN_TOKEN_INTERVAL);
         rig.rounds(1);
     }
+    // The last fire's reply lands at its sender's next round.
+    rig.rounds(1);
+    let answered = replies(&rig) - before;
+    assert_eq!(answered, QL_SCAN_PARKED_MAX as u64, "each refusal's reply reached its sender");
     let after = shared.scan.gauges();
     assert_eq!((after.legs - legs, after.parked_bytes), (0, 0), "refused at their turns");
 }
