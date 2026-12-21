@@ -1443,7 +1443,8 @@ def main():
     ap.add_argument("--check", action="store_true", help="exit 1 if site/ differs from a fresh build")
     args = ap.parse_args()
     out = build()
-    existing = {p.relative_to(OUT).as_posix() for p in OUT.rglob("*") if p.is_file()} if OUT.exists() else set()
+    # A link counts, whatever it names: the deploy packs what a link points at.
+    existing = {p.relative_to(OUT).as_posix() for p in OUT.rglob("*") if p.is_symlink() or not p.is_dir()} if OUT.exists() else set()
     if args.check:
         stale = sorted(p for p, t in out.items() if differs(p, t))
         extra = sorted(existing - set(out))

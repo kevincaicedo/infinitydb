@@ -252,14 +252,15 @@ The `check` recipe in the [`justfile`](justfile) is the exact list. While
 you edit one crate, its clippy and `cargo nextest run -p <crate>` are the
 quick loop.
 
-CI runs the lines of `just check` on every pull request. It leaves out the
-document gates, which a plain clone skips too, and runs the `compat` tests
-in a job of their own, with pinned oracles. It also runs what `just check`
-does not: the layer checks below, release builds, a few packages built
-alone, and a parse of its own workflow files. The gates' self-test holds the
-two lists together (`workflow_twins` in `scripts/check-scripts-selftest.sh`):
-a line that only one of them runs, or a CI job without a place, is red until
-it has a row that gives the reason.
+CI runs the lines of `just check` on every pull request, a few of them on its
+Linux legs alone. It leaves out `scripts/check-parent-doc-gates.sh`, which a
+plain clone skips too, and runs the `compat` tests in a job of their own,
+with pinned oracles. It also runs what `just check` does not: the layer
+checks below, release builds, a few packages built alone, and a parse of its
+own workflow files. The gates' self-test holds the two lists together
+(`workflow_twins` in `scripts/check-scripts-selftest.sh`): a line that only
+one of them runs, or a CI job without a place, is red until it has a row that
+gives the reason.
 
 Under nextest a static lock in a test target no longer keeps its tests
 apart, so `.config/nextest.toml` does: a lock that keeps tests apart puts

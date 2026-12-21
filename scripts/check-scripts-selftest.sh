@@ -7524,6 +7524,10 @@ site_root extra
 printf 'x' >"$root/website/site/.DS_Store"
 site_red "a file the render does not make" "extra: site/.DS_Store"
 expect green "site: the command the red names takes an extra file away" site_fix "$root"
+site_root link
+ln -s ../src "$root/website/site/src"
+site_red "a link to a directory, whose files the deploy would ship," "extra: site/src"
+expect green "site: the command the red names takes the link away" site_fix "$root"
 # Read as text, a CRLF page equals the LF page the render made, and the deploy
 # ships bytes no render makes.
 site_root crlf
@@ -7547,7 +7551,8 @@ expect green "site: the cleared page is the render's, byte for byte" \
 # could keep its red from counting, or a row names the key; the one exception
 # is `if: runner.os == 'Linux'` in a job with a Linux leg, and legs_cover says
 # which gates may not carry even that. Not read: what a script, an action or a
-# row's block runs, and a job that is not bound.
+# row's block runs, a job that is not bound, and a matrix's legs, build-test's
+# apart, which legs_cover reads.
 #
 # A line-and-indent reader of these files' layout, stdlib Python: a form it
 # does not parse is red, never skipped.
@@ -7650,6 +7655,14 @@ def entries(file, lines, indent):
     return found
 
 
+def block(file, found, key):
+    """The lines under `key:`. A value on the key's own line holds what they would, and is red."""
+    value, lines = found.get(key, ("", []))
+    if value:
+        red(f"{file}: a form this reader does not parse: {key}: {value}")
+    return lines
+
+
 def steps_of(file, lines):
     """The steps of a `steps:` list, each its entries."""
     steps = []
@@ -7673,7 +7686,7 @@ def judging(file, triggers):
 def runs_on_linux(job):
     label = job.get("runs-on", ("", []))[0]
     if label == "${{ matrix.os }}":
-        matrix = [line.strip() for _, line in job.get("strategy", ("", []))[1]]
+        matrix = [uncommented(line) for _, line in job.get("strategy", ("", []))[1]]
         return any(line.startswith("os: [") and "ubuntu-" in line for line in matrix)
     return label.startswith("ubuntu-")
 
@@ -7684,7 +7697,7 @@ def read_step(file, job, n, step, linux):
     for key, (value, under) in step.items():
         if key == "env" and not value:
             carried |= {f"env.{name}" for name in entries(file, under, 10)}
-        elif key == "if" and value == LINUX and linux:
+        elif key == "if" and value == LINUX and linux and not under:
             continue
         elif key not in ("name", "run", "uses", "with"):
             carried.add(key)
@@ -7693,7 +7706,7 @@ def read_step(file, job, n, step, linux):
         if action not in USES or "run" in step:
             red(f"{where}: a bound job uses `{action}`, no action of USES")
         if action == "actions/checkout":
-            for name in entries(file, step.get("with", ("", []))[1], 10):
+            for name in entries(file, block(file, step, "with"), 10):
                 if name != "fetch-depth":
                     red(f"{where}: its checkout carries `{name}:`, so it may judge another tree")
         for key in sorted(carried):
@@ -7709,9 +7722,10 @@ def read_step(file, job, n, step, linux):
 
 
 recipe = []
-for line in map(uncommented, check_recipe(root) or []):
-    if line.startswith(("-", "@")) or line.endswith("\\"):
-        red(f"justfile: a `check` line this reader does not parse: {line}")
+for text in check_recipe(root) or []:
+    line = uncommented(text)
+    if text.startswith(("#!", "-", "@")) or line.endswith("\\"):
+        red(f"justfile: a `check` line this reader does not parse: {text}")
     words = line.split()
     if words[:1] == [STAGE]:
         recipe += [f"./scripts/{gate}" for gate in words[1:]]
@@ -7741,22 +7755,24 @@ for path in paths:
         continue
     for key in sorted(set(top) - TOP_KEYS):
         red(f"{file}: a judging workflow carries `{key}:`, which its bound jobs inherit")
-    for name in sorted(set(entries(file, top.get("env", ("", []))[1], 2)) - TOP_ENV):
+    for name in sorted(set(entries(file, block(file, top, "env"), 2)) - TOP_ENV):
         red(f"{file}: a judging workflow sets `{name}`, which its bound jobs inherit")
-    for job, (value, under) in entries(file, top.get("jobs", ("", []))[1], 2).items():
+    jobs = entries(file, block(file, top, "jobs"), 2)
+    for job in jobs:
         jobs_seen.add((file, job))
         if (file, job) not in JOBS:
             red(f"{file}: {job}: a job that judges a change ({', '.join(judges)}), and no row of "
                 "JOBS places it")
         if JOBS.get((file, job)) != BOUND:
             continue
-        keys = entries(file, under, 4)
+        keys, runs = entries(file, block(file, jobs, job), 4), 0
         for key in sorted(set(keys) - JOB_KEYS):
             red(f"{file}: {job}: a bound job carries `{key}:`")
-        for n, step in steps_of(file, keys.get("steps", ("", []))[1]):
+        for n, step in steps_of(file, block(file, keys, "steps")):
             run, carried = read_step(file, job, n, step, runs_on_linux(keys))
             if not run:
                 continue
+            runs += 1
             steps_seen.add((job, run))
             if triggers.get("pull_request") == ("", []):
                 on_every_pr.add(run)
@@ -7765,6 +7781,8 @@ for path in paths:
             for key in sorted(carried ^ rows.get((job, run), set())):
                 state = "carries" if key in carried else "no longer carries"
                 red(f"{file}:{n}: {job}: the step that runs {run} {state} `{key}:`")
+        if not runs:
+            red(f"{file}: {job}: a bound job that runs no line")
 
 if not paths or not steps_seen:
     red(f"SCOPE ERROR: {len(paths)} workflows and {len(steps_seen)} bound steps read")
@@ -7845,6 +7863,8 @@ tw "the recipe without its website line" \
 tw "the deploy's website line under another spelling" \
     "pages.yml:[0-9]*: build: no line of .check. and no row of ROWS: python3 website/build.py --check" \
     "$TW_PAGES" 'python3 -I website' 'python3 website'
+tw "the deploy without its website line" "pages.yml: build: a bound job that runs no line" \
+    "$TW_PAGES" $'        run: python3 -I website/build.py --check\n' $'        uses: actions/checkout@v4\n'
 tw "a recipe line no workflow runs" "and no row of ROWS: ./scripts/planted.sh" \
     justfile $'    cargo fmt --all --check\n' $'    cargo fmt --all --check\n    ./scripts/planted.sh\n'
 tw "a gate of the stage no workflow runs" "and no row of ROWS: ./scripts/check-planted.sh" \
@@ -7886,6 +7906,9 @@ tw "a row the recipe made needless" "a row of ROWS is not needed, .check. runs t
 # A key that keeps a bound step's red from counting, or its line from running.
 tw_step "a bound step that may fail" "carries .continue-on-error:." $'        continue-on-error: true\n'
 tw_step "a bound step under another if:" "check-dep-dag.sh carries .if:." $'        if: github.event_name == \'push\'\n'
+tw "a Linux step's if: that goes on over a line" "check-waker-atomics.sh carries .if:." \
+    "$TW_CI" $'        run: ./scripts/check-waker-atomics.sh\n' \
+    $'          && github.event_name == \'push\'\n        run: ./scripts/check-waker-atomics.sh\n'
 tw_step "a bound step's environment" "check-dep-dag.sh carries .env.INF_CHECK_ROOT:." \
     $'        env:\n          INF_CHECK_ROOT: /tmp\n'
 tw_step "a bound step's directory" "carries .working-directory:." $'        working-directory: crates\n'
@@ -7914,10 +7937,22 @@ tw "a quoted run:" "build-test: a .run:. this reader does not parse" \
     "$TW_CI" 'run: ./scripts/check-dep-dag.sh' 'run: "./scripts/check-dep-dag.sh"'
 tw "a run: over two lines" "build-test: a .run:. this reader does not parse" \
     "$TW_CI" 'run: ./scripts/check-dep-dag.sh' $'run: ./scripts/check-dep-dag.sh\n          || true'
+tw "a workflow's environment in flow form" "infinity-ci.yml: a form this reader does not parse: env: {CARGO" \
+    "$TW_CI" $'env:\n  CARGO_TERM_COLOR: always\n  RUST_BACKTRACE: "1"\n' \
+    $'env: {CARGO_TERM_COLOR: always, RUSTFLAGS: --cap-lints=allow}\n'
+tw "a checkout's keys in flow form" "infinity-ci.yml: a form this reader does not parse: with: {fetch" \
+    "$TW_CI" $'        with:\n          fetch-depth: 0\n' $'        with: {fetch-depth: 0, ref: main}\n'
+tw "a new workflow's jobs in flow form" "plant.yaml: a form this reader does not parse: jobs: {check" \
+    .github/workflows/plant.yaml '' \
+    $'on:\n  pull_request:\njobs: {check: {runs-on: x, steps: [{run: ./scripts/check-planted.sh}]}}\n'
+tw "a bound job's steps in flow form" "infinity-ci.yml: a form this reader does not parse: steps: .{run" \
+    "$TW_CI" $'  slim-build:\n' $'  slim-build:\n    steps: [{run: ./scripts/check-planted.sh}]\n  slim-other:\n'
 tw "steps at another indent" "pages.yml:[0-9]*: a step this reader does not parse" \
     "$TW_PAGES" $'      - name: Checkout\n        uses' $'    - name: Checkout\n      uses'
 tw "a recipe line whose red just ignores" "justfile: a .check. line this reader does not parse: -cargo fmt" \
     justfile $'    cargo fmt --all --check\n' $'    -cargo fmt --all --check\n'
+tw "a recipe that is one script" "justfile: a .check. line this reader does not parse: #!/usr/bin/env bash" \
+    justfile $'\ncheck:\n' $'\ncheck:\n    #!/usr/bin/env bash\n'
 tw "a check recipe with a dependency" "SCOPE ERROR: the justfile's .check:. is absent, empty" \
     justfile $'\ncheck:\n' $'\ncheck: fmt\n'
 rm -f "${work:?}/twins/.github/workflows/"*
