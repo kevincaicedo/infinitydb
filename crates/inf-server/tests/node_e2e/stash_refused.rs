@@ -58,8 +58,12 @@ fn a_refused_stash_closes_its_connection_and_the_commands_before_the_stop_run() 
         "engagement: one stop, one refusal, none at the bound"
     );
     let mut answered = Vec::new();
-    // An end or a reset: the kernel resets a socket closed over unread bytes.
-    let _ = client.read_to_end(&mut answered);
+    // An end or a reset: the kernel resets a socket closed over unread bytes. A read that meets
+    // its hang bound is a connection the refusal left open.
+    if let Err(error) = client.read_to_end(&mut answered) {
+        let reset = error.kind() == std::io::ErrorKind::ConnectionReset;
+        assert!(reset, "stash-refused: the connection is still open: {error}");
+    }
     assert!(answered.is_empty(), "the connection closes unanswered");
     sender.join().expect("the sender");
     assert_eq!(size(&mut observer), 0, "engagement: the queue waits on the CREATE");
