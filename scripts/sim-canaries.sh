@@ -3283,7 +3283,7 @@ ordered_rows=(
   # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
   # ADR-0229 D7: a stash drops no byte before it ran out. Planted, each slice drains its front.
-  "inf_canary_stash_drain_per_slice crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order stash-work"
+  "inf_canary_stash_drain_per_slice crate-test inf-server lib a_slice_moves_no_byte_behind_it stash-work"
   # ADR-0229 D7: a stash keeps the receive pool's bytes at most. Planted, its bound is never read.
   "inf_canary_stash_unbounded crate-test inf-server lib a_stash_keeps_its_bound_and_no_more stash-bound"
   "inf_canary_step4_bound_counts_build crate-test inf-store test:index_maint_meter a_patch_is_not_declined_for_the_build a patch declined for the build's rows"
