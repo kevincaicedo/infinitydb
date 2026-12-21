@@ -153,6 +153,48 @@ impl Rig {
         self.node = None;
     }
 
+    /// A power cut: the node dropped, then the disk cut at `draw`.
+    fn cut(&mut self, draw: u64) {
+        self.kill();
+        self.observer.power_cut(&self.disk, self.clock.now(), draw);
+    }
+
+    /// Sends a `set` of `key` and steps the node `steps` times, its reply
+    /// unread: the write's place.
+    fn send_unanswered(&mut self, key: u32, steps: u32) -> u32 {
+        let mut sent = None;
+        self.observer.root_trace(|trace| sent = Some(trace.cmd(Command::Set, Some(0), Some(key))));
+        let place = sent.and_then(|sent| sent.place).expect("an armed trace and a write");
+        let (node, client) = (self.node.as_mut().expect("a live node"), self.client.as_mut());
+        let (key, value) = (key_bytes(key), value_bytes(place));
+        let argv: [&[u8]; 3] = [b"SET", &key, &value];
+        client.expect("a connection").send(node, &argv);
+        for _ in 0..steps {
+            self.step();
+        }
+        place
+    }
+
+    /// Whether a `tail-write` that held has brought `place` into a file,
+    /// and whether a barrier that held then covered it.
+    fn landed(&self, place: u32) -> (bool, bool) {
+        let (mut landed, mut synced) = (false, false);
+        self.observer.root_trace(|trace| {
+            for line in trace.lines() {
+                match line {
+                    Observation::TailWrite { places, result: Outcome::Ok, .. } => {
+                        landed |= places.contains(&place);
+                    }
+                    Observation::TailSync { end, result: Outcome::Ok, .. } => {
+                        synced |= landed && *end >= place;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (landed, synced)
+    }
+
     /// Ends the run with its node alive: the trace's text, its lines and
     /// its counts. The drop that follows is the run's end, no kill.
     fn finish(self) -> (String, Vec<Observation>, TraceCounts) {
@@ -298,6 +340,138 @@ fn judge_lives(lines: &[Observation], text: &str) {
     assert!(text.starts_with("irt1 node "), "the head line");
     let end = text.lines().last().expect("an end line");
     assert!(end.starts_with(&format!("end {} unlogged=0 ", lines.len())), "the end line: {end}");
+}
+
+/// How a first life ends with its third write sent and unanswered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// `node`'s program, a kill one step ahead of the disk's log of the
+    /// write: in flight.
+    KillInFlight,
+    /// `power`'s program, a power cut behind the step that logged the
+    /// write's call.
+    CutWritten,
+}
+
+impl Ending {
+    /// The geometry whose program the schedule runs, and the two commands
+    /// answered ahead of the third write.
+    fn program(self) -> (&'static str, [Command; 2]) {
+        match self {
+            Ending::KillInFlight => ("node", [Command::Set, Command::Del]),
+            Ending::CutWritten => ("power", [Command::Set, Command::Set]),
+        }
+    }
+}
+
+/// A rig with `ending`'s two commands answered.
+fn two_answered(seed: u64, ending: Ending) -> Rig {
+    let (geometry, answered) = ending.program();
+    let mut rig = Rig::new(geometry, seed);
+    for command in answered {
+        assert_eq!(rig.command(command, Some(0)), ReplyClass::Ok);
+    }
+    rig
+}
+
+/// Scheduler steps from the third write's send to the disk's log of its
+/// call, on `seed`'s run: the same run takes the same steps again.
+fn steps_to_land(seed: u64, ending: Ending) -> u32 {
+    let mut rig = two_answered(seed, ending);
+    let place = rig.send_unanswered(0, 0);
+    for steps in 1..=STEPS_MAX {
+        rig.step();
+        if rig.landed(place).0 {
+            return steps;
+        }
+    }
+    panic!("write {place} reached no file in {STEPS_MAX} steps");
+}
+
+/// Two commands answered, a third write sent, the first life's `ending`,
+/// then a second life and its rest. The cut falls behind the write's
+/// barrier: the step that logs a write logs its barrier, a buffered tail's
+/// too, and a disk dead between the two calls ends the process by the
+/// durable path's fail-stop, so no run in this process cuts between them.
+fn cut_short(seed: u64, ending: Ending) -> (String, Vec<Observation>, TraceCounts) {
+    let land = steps_to_land(seed, ending);
+    let mut rig = two_answered(seed, ending);
+    let place = rig.send_unanswered(0, land - 1);
+    assert!(!rig.landed(place).0, "the write is in flight one step ahead of its call");
+    match ending {
+        Ending::KillInFlight => rig.kill(),
+        Ending::CutWritten => {
+            rig.step();
+            assert_eq!(rig.landed(place), (true, true), "a step between a write and its barrier");
+            rig.cut(seed);
+        }
+    }
+    rig.boot();
+    rig.use_section();
+    rig.rest();
+    rig.finish()
+}
+
+/// Prints a schedule's trace between the marker lines, and its reading.
+fn print(name: &str, text: &str, lines: &[Observation], counts: TraceCounts) {
+    println!("irt1-trace-begin {name}\n{text}irt1-trace-end");
+    println!("first-step {name}: {}", reading(lines, counts));
+}
+
+/// A life cut short, by the disk alone: the two writes answered are kept
+/// with no hole, the third is kept or not, and from the second boot on
+/// every barrier's end is what that boot kept. Returns the `kept` end and
+/// whether the third write reached a file after the first life's end.
+fn judge_cut_short(lines: &[Observation], counts: TraceCounts) -> (u32, bool) {
+    let ended = |line: &Observation| matches!(line.name(), "kill" | "power");
+    let end = first(lines, "kill or power", ended);
+    let brought = |lines: &[Observation]| {
+        let mut places = Vec::new();
+        for line in lines {
+            if let Observation::TailWrite { places: more, result: Outcome::Ok, .. } = line {
+                places.extend_from_slice(more);
+            }
+        }
+        places
+    };
+    assert_eq!(brought(&lines[..end])[..2], [1, 2], "the answered writes, in order");
+    let kept: Vec<_> = lines.iter().filter(|line| line.name() == "kept").collect();
+    let [Observation::Kept { root_end: None, tail_end, holes, .. }] = kept.as_slice() else {
+        panic!("one kept line, at the second boot: {kept:?}");
+    };
+    assert!((2..=3).contains(tail_end) && holes.is_empty(), "an answered write lost: {kept:?}");
+    let late = brought(&lines[end..]);
+    for line in &lines[end..] {
+        if let Observation::TailSync { end, result: Outcome::Ok, .. } = line {
+            assert!(late.contains(&3) || end == tail_end, "a barrier past what was kept: {line:?}");
+        }
+    }
+    assert_eq!((counts.records_unplaced, counts.calls_unreadable), (0, 0), "a line owed");
+    (*tail_end, late.contains(&3))
+}
+
+/// A kill with a write in flight: the driver's queue goes with the node,
+/// so the third write reaches no file, in the first life or after it.
+#[test]
+fn a_kill_with_a_write_in_flight_keeps_the_answered_writes() {
+    for seed in [0xC0_FFEE, 0xC0_FFEF] {
+        let (text, lines, counts) = cut_short(seed, Ending::KillInFlight);
+        print(&format!("node-{seed:x}-kill-in-flight"), &text, &lines, counts);
+        assert_eq!(judge_cut_short(&lines, counts), (2, false), "seed {seed:#x}");
+        assert!(text.contains(" kill 0\n") && !text.contains(" power "), "one kill");
+    }
+}
+
+/// A power cut behind a write the disk took and its barrier: the record
+/// is kept, unanswered, and the next life's ends are what its boot kept.
+#[test]
+fn a_power_cut_behind_a_barrier_keeps_the_record_it_covered() {
+    for seed in [0xC0_FFEE, 0xC0_FFEF] {
+        let (text, lines, counts) = cut_short(seed, Ending::CutWritten);
+        print(&format!("power-{seed:x}-cut-written"), &text, &lines, counts);
+        assert_eq!(judge_cut_short(&lines, counts), (3, false), "seed {seed:#x}");
+        assert!(text.contains(&format!(" power 0 {seed}\n")), "the cut's line and its draw");
+    }
 }
 
 /// A buffered tail: a write and its barrier are two calls.
