@@ -133,6 +133,7 @@ fn connections_of_one_channel_are_charged_past_what_they_hold() {
 // ---- the work of a name ----------------------------------------------------------------------
 
 const NEAR: usize = 0;
+const OWNER: usize = 1;
 /// The names of a command, under the parser's 1,023.
 const COMMAND_NAMES: usize = 1_000;
 
@@ -233,9 +234,18 @@ fn an_iteration_and_a_mirror_read_no_name() {
         assert!(node.conn_state_bytes.get() > 8 * count as u64, "engagement: the sweep ran");
         let owned = rig.cells.iter().map(|cell| cell.plane.shared.node.pubsub_channels.get());
         assert_eq!(owned.sum::<u64>(), count as u64, "engagement: the gauges ran");
+        // Queued behind a read its frozen owner holds, so the pump runs each under a mirror of the
+        // context; with no reply owed, PARSE runs it on the context itself.
+        let key = rig.key_on(OWNER as u16, "k");
+        rig.freeze(OWNER, true);
         let select: &[&[u8]] = &[b"SELECT", b"0"];
+        client.send(&rig, &[&[b"GET", &key]]);
         client.send(&rig, &[select; 64]);
-        assert_eq!(read_whole(&mut rig, &mut client, 64 * 5), "+OK\r\n".repeat(64));
+        rig.rounds(4);
+        assert_eq!(client.taken(&rig), "", "engagement: the read is owed");
+        rig.freeze(OWNER, false);
+        let want = client.nil() + &"+OK\r\n".repeat(64);
+        assert_eq!(read_whole(&mut rig, &mut client, want.len()), want);
         assert_eq!(SetReads::take().entries, 0, "subs-mirror-reads: {count} names held");
         // The set was put back whole.
         run(&mut rig, &mut client, SubVerb::Unsubscribe, &names[..1], count);
