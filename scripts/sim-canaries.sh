@@ -2849,6 +2849,9 @@ ordered_rows=(
   "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
   # In m45-reply-retained: bodies under the least charge fill a 256 KiB cap, then a larger one retires.
   "inf_canary_reply_charge_below_floor m45-reply-retained retained.step_frees"
+  # A sent reply byte moves at most one other: the rest of the output moves down only over a sent
+  # prefix at least its size. Planted, it moves at every send, 610 bytes a byte sent in a burst.
+  "inf_canary_reply_compact_every_send crate-test inf-wire lib a_pipeline_moves_at_most_the_bytes_it_sends moved more than it sent"
   # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
   # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.
