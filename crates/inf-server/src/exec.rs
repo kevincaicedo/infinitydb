@@ -467,16 +467,30 @@ pub struct NodeState {
     pub conn_stash_closes: Cell<u64>,
     pub conn_stash_alloc_refused: Cell<u64>,
     pub conn_carry_bytes_max: Cell<u64>,
+    /// The bytes reserved for the occupied slots' queues, 32 KiB a slot at
+    /// its admission (ADR-0229 D7). Most of an idle one's are not resident,
+    /// as a queue takes a page when its entries reach it, so
+    /// `conn_state_bytes`, which the resident attribution sums, leaves
+    /// them out.
+    pub conn_queue_reserved_bytes: Cell<u64>,
+    /// Accepts refused because their queue could not be built, answered as
+    /// one past `maxclients` is.
+    pub conn_queue_refused: Cell<u64>,
     /// The cell's resume passes (ADR-0229 D7; cell scope, `# Tripwires`):
-    /// all of them, those whose lap reached every slot, and the most bytes
-    /// one fed, as its budget counts them.
+    /// all of them, those whose lap reached every slot, the slots they
+    /// visited, each at most once a pass, and the most bytes one fed, as its
+    /// budget counts them.
     pub resume_passes: Cell<u64>,
     pub resume_laps: Cell<u64>,
+    pub resume_visits: Cell<u64>,
     pub resume_pass_bytes_max: Cell<u64>,
     /// Parks the cell took with a resume pass owed and no stall holding it,
     /// derived never: a park waits for the next event, and the client with
     /// it (ADR-0229 D7; cell scope, `# Tripwires`).
     pub resume_owed_parks: Cell<u64>,
+    /// Parks refused because a resume pass was owed: the loop asked to
+    /// park and the veto bound.
+    pub resume_park_vetoes: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that

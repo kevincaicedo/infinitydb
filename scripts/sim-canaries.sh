@@ -2384,6 +2384,8 @@ ordered_rows=(
   "inf_canary_park_veto_dropped m0-capacity resume-owed-park --close-leg queue-flood-spin0"
   # ADR-0229 D7: a stalled cell parks, the pass owed. Planted, the veto spins it for the sleep.
   "inf_canary_park_veto_while_stalled crate-test inf-server lib a_pass_owed_under_a_stall_runs_at_its_end stall-spun"
+  # ADR-0229 D7: the same on a node, its sleep run by the pump that resumes the reader.
+  "inf_canary_park_veto_while_stalled m0-capacity stall-spun --close-leg queue-stall"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
@@ -2731,6 +2733,8 @@ ordered_rows=(
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
   # and one client's 64 KiB SETs queue past the mark and one frame.
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
+  # ADR-0229 D7: the same on the wire, its pump held by a checkpoint while the burst arrives.
+  "inf_canary_queue_bytes_unmarked crate-test infinityd test:queue_burst a_burst_behind_a_checkpoint_queues_the_mark_and_one_frame queue-bound"
   # ADR-0229 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
   # A queued index is in no plan: a write measures the holders and the one building index
@@ -2769,6 +2773,8 @@ ordered_rows=(
   "inf_canary_rearm_after_eof m0-capacity recv-armed-after-eof --close-leg half-close"
   # ADR-0229 D7: a receive is armed once the kept bytes ran out. Planted, over a stash.
   "inf_canary_rearm_on_resume crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order a receive armed over a stash"
+  # ADR-0229 D7: the same on a node, over a tail near its pool's bytes: the kept bytes are lost.
+  "inf_canary_rearm_on_resume m0-capacity STALL --close-leg queue-small-pool"
   # No leaf under a parent but the rightmost is left below its minimum (ADR-0139 D5); the
   # tree's `validate` reads the floor. Planted, a leaf a removal left short is not rebalanced.
   "inf_canary_rebalance_skipped crate-test inf-store lib no_leaf_but_the_rightmost_is_left_below_its_minimum Occupancy"
@@ -3084,6 +3090,9 @@ ordered_rows=(
   "inf_canary_resume_budget_unowed crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there reader-order"
   # ADR-0229 D7: the pass tests before each of a carry's frames. Planted, the carry's feed runs none.
   "inf_canary_resume_carry_untested crate-test inf-server lib a_carry_past_the_count_stops_at_the_mark_again conn-queue-full-past-admit"
+  # ADR-0229 D7: a pass visits each slot once. Planted, ten times, which `inf-bench resume-walk`
+  # reads on a quiet box by hand (no row kind runs it against a planted node).
+  "inf_canary_resume_lap_tenfold crate-test inf-server lib a_pass_visits_each_slot_at_most_once lap-bound"
   # ADR-0229 D7: a pass feeds at most its budget, a frame and two buffers. Planted, all kept.
   "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
   # ADR-0229 D7: a reader that resumes owes the cell a pass. Planted, none runs.
@@ -3340,6 +3349,8 @@ ordered_rows=(
   "inf_canary_stopped_feeds_carry m0-capacity reader-bytes --close-leg half-close-stopped"
   # ADR-0229 D7: a stopped reader keeps a buffer unparsed. Planted, it is parsed and queued.
   "inf_canary_stopped_reader_parses m45-request-bytes queue.bound"
+  # ADR-0229 D7: the same on the wire, whose multishot receive posts a tail behind the stop.
+  "inf_canary_stopped_reader_parses crate-test infinityd test:queue_burst a_burst_behind_a_checkpoint_queues_the_mark_and_one_frame queue-bound"
   # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
   # Planted, it counts as passed, and the walk converges without its entries.
   "inf_canary_strike_advances crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the walk converged without the struck document"

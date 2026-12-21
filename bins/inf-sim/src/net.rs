@@ -105,6 +105,9 @@ struct SimConn {
     /// Buffers the net still delivers though the receive is disarmed: those
     /// it completed before the disarm landed ([`CellNet::late_buffers`]).
     late: u32,
+    /// The reap this fd's next receive completions are held to
+    /// ([`CellNet::hold_receives`]).
+    held_until: u64,
     /// The plane re-armed this fd's receive after a disarm while the client
     /// had already sent its FIN.
     rearmed_after_fin: bool,
@@ -119,6 +122,16 @@ struct SimConn {
     ended_after_rearm: bool,
     /// The net posted a chunk of this fd after its EOF (`net-data-after-eof`).
     data_after_eof: bool,
+}
+
+/// How a net holds receive and cancel completions ([`CellNet::hold_receives`]).
+#[derive(Clone, Copy, Debug)]
+struct ReceiveHold {
+    /// A receive's completions wait at most this many reaps past the last ones.
+    reaps: u64,
+    /// Then at most this many are posted in one reap, and at most this many
+    /// follow a disarm, whose cancel lands behind them.
+    buffers: u32,
 }
 
 /// A parked accept arm's class: the two failures the driver contract parks
@@ -227,6 +240,11 @@ pub struct CellNet {
     /// ([`CellNet::deliver_after_disarm`]), and those it delivered so far.
     late_buffers: u32,
     late_delivered: u64,
+    /// The seeded hold of receive and cancel completions, off by default,
+    /// the reaps so far, and those that posted two buffers of one receive.
+    hold: Option<ReceiveHold>,
+    reaps: u64,
+    receive_bursts: u64,
     /// A closed client's end follows its late buffers to a disarmed receive
     /// ([`CellNet::set_end_after_disarm`]).
     end_after_disarm: bool,
@@ -289,6 +307,9 @@ impl CellNet {
             eof_with_data: false,
             late_buffers: 0,
             late_delivered: 0,
+            hold: None,
+            reaps: 0,
+            receive_bursts: 0,
             end_after_disarm: false,
             reset_send_errors: 0,
             violations: Violations::new(),
@@ -311,6 +332,24 @@ impl CellNet {
     /// cancel landed. A re-arm takes the rest of the count away.
     pub fn deliver_after_disarm(&mut self, buffers: u32) {
         self.late_buffers = buffers;
+    }
+
+    /// Hold receive and cancel completions from now on, as a kernel whose
+    /// completions a cell reaps late: a connection's wait a seeded count of
+    /// reaps, `reaps` at most, then come together, `buffers` at most; a
+    /// disarm's cancel lands behind a seeded count of them; and the
+    /// connections, and a reap's receives beside its other completions, come
+    /// in a seeded order. Each connection's bytes stay in their order, and
+    /// one's end behind them.
+    pub fn hold_receives(&mut self, reaps: u32, buffers: u32) {
+        assert!(reaps > 0 && buffers > 0, "a hold of nothing");
+        self.hold = Some(ReceiveHold { reaps: u64::from(reaps), buffers });
+    }
+
+    /// Reaps that posted two buffers or more of one connection.
+    #[must_use]
+    pub fn receive_bursts(&self) -> u64 {
+        self.receive_bursts
     }
 
     /// From now on a closed client's end, its EOF or its reset's error,
@@ -1101,6 +1140,116 @@ fn take_send(
     CompletionResult::Sent { buf }
 }
 
+impl CellNet {
+    /// Deliver one seeded chunk per armed connection per reap (BTreeMap
+    /// order = deterministic). Chunk boundaries are random so spanning
+    /// frames exercise the parser's accumulator on every run. Under a hold
+    /// ([`CellNet::hold_receives`]) a connection's turn comes a few reaps
+    /// apart and posts several, `out` past `before` this reap's completions.
+    fn deliver_receives(
+        &mut self,
+        pool: &mut BufferPool,
+        before: usize,
+        out: &mut Vec<Completion>,
+    ) {
+        self.reaps += 1;
+        let mut fds: Vec<RawFd> = self.conns.keys().copied().collect();
+        let Some(hold) = self.hold else {
+            for fd in fds {
+                self.deliver_buffer(fd, pool, out);
+            }
+            return;
+        };
+        let first = out.len();
+        if !fds.is_empty() {
+            let turn = (self.rng.next_u64() as usize) % fds.len();
+            fds.rotate_left(turn);
+        }
+        for fd in fds {
+            if self.conns.get(&fd).is_none_or(|conn| conn.held_until > self.reaps) {
+                continue;
+            }
+            let most = 1 + self.rng.next_u64() % u64::from(hold.buffers);
+            let mut posted = 0;
+            while posted < most && self.deliver_buffer(fd, pool, out) {
+                posted += 1;
+            }
+            self.receive_bursts += u64::from(posted > 1);
+            if posted > 0
+                && let Some(conn) = self.conns.get_mut(&fd)
+            {
+                conn.held_until = self.reaps + 1 + self.rng.next_u64() % hold.reaps;
+            }
+        }
+        // No order holds between a receive's completion and a send's.
+        if self.rng.next_u64().is_multiple_of(2) {
+            out[before..].rotate_left(first - before);
+        }
+    }
+
+    /// One buffer of `fd`'s bytes, or its end once they are taken, posted to
+    /// its receive. Whether it was a buffer of bytes, so more may follow it.
+    fn deliver_buffer(
+        &mut self,
+        fd: RawFd,
+        pool: &mut BufferPool,
+        out: &mut Vec<Completion>,
+    ) -> bool {
+        let CellNet {
+            conns,
+            rng,
+            plant,
+            plant_fired,
+            delivery,
+            eof_with_data,
+            late_delivered,
+            end_after_disarm,
+            ..
+        } = self;
+        let Some(conn) = conns.get_mut(&fd) else { return false };
+        // A disarm lands as a cancel: the buffers completed before it
+        // still arrive, and an end of stream among them if the leg asks.
+        let late = !conn.recv_armed && conn.late > 0;
+        if !(conn.recv_armed || late) || conn.server_closed || conn.suppressed {
+            return false;
+        }
+        let token = conn.recv_token.expect("an armed receive has a token");
+        if conn.to_server.is_empty() {
+            if conn.client_closed && (!late || *end_after_disarm) {
+                post_end(conn, token, pool, out);
+            }
+            return false;
+        }
+        if *eof_with_data && conn.client_closed && !late {
+            post_with_end(conn, token, pool, out);
+            return false;
+        }
+        // The lost-wakeup plant: one seeded readiness edge vanishes.
+        if *plant == Plant::LostWakeup && !*plant_fired && rng.next_u64() % 256 == 0 {
+            conn.suppressed = true;
+            *plant_fired = true;
+            return false;
+        }
+        let Some(buf) = pool.try_lease(LeaseKind::Recv) else { return false };
+        let max = conn.to_server.len().min(pool.buf_size());
+        let chunk = match delivery {
+            Delivery::Whole => max,
+            Delivery::Chunked => 1 + (rng.next_u64() as usize) % max,
+        };
+        let bytes = pool.bytes_mut(buf);
+        for (i, b) in conn.to_server.drain(..chunk).enumerate() {
+            bytes[i] = b;
+        }
+        conn.data_after_eof |= conn.eof_posted;
+        if late {
+            conn.late -= 1;
+            *late_delivered += 1;
+        }
+        out.push(Completion { token, result: CompletionResult::Recv { buf, len: chunk as u32 } });
+        true
+    }
+}
+
 /// The end of a stream ends its receive, armed or disarmed.
 fn end_receive(conn: &mut SimConn) {
     conn.ended_after_disarm = !conn.recv_armed;
@@ -1287,7 +1436,10 @@ impl BackendDriver for SimDriver {
                     }
                 }
                 IoOp::RecvDisarm { fd } => {
-                    let late = net.late_buffers;
+                    let late = match net.hold {
+                        None => net.late_buffers,
+                        Some(hold) => 1 + (net.rng.next_u64() % u64::from(hold.buffers)) as u32,
+                    };
                     if let Some(conn) = net.conns.get_mut(&fd) {
                         conn.recv_armed = false;
                         conn.disarmed = true;
@@ -1518,66 +1670,7 @@ impl BackendDriver for SimDriver {
             }
         }
 
-        // Deliver one seeded chunk per armed connection per reap (BTreeMap
-        // order = deterministic). Chunk boundaries are random so spanning
-        // frames exercise the parser's accumulator on every run.
-        let fds: Vec<RawFd> = net.conns.keys().copied().collect();
-        for fd in fds {
-            let CellNet {
-                conns,
-                rng,
-                plant,
-                plant_fired,
-                delivery,
-                eof_with_data,
-                late_delivered,
-                end_after_disarm,
-                ..
-            } = &mut *net;
-            let Some(conn) = conns.get_mut(&fd) else { continue };
-            // A disarm lands as a cancel: the buffers completed before it
-            // still arrive, and an end of stream among them if the leg asks.
-            let late = !conn.recv_armed && conn.late > 0;
-            if !(conn.recv_armed || late) || conn.server_closed || conn.suppressed {
-                continue;
-            }
-            let token = conn.recv_token.expect("an armed receive has a token");
-            if conn.to_server.is_empty() {
-                if conn.client_closed && (!late || *end_after_disarm) {
-                    post_end(conn, token, pool, out);
-                }
-                continue;
-            }
-            if *eof_with_data && conn.client_closed && !late {
-                post_with_end(conn, token, pool, out);
-                continue;
-            }
-            // The lost-wakeup plant: one seeded readiness edge vanishes.
-            if *plant == Plant::LostWakeup && !*plant_fired && rng.next_u64() % 256 == 0 {
-                conn.suppressed = true;
-                *plant_fired = true;
-                continue;
-            }
-            let Some(buf) = pool.try_lease(LeaseKind::Recv) else { continue };
-            let max = conn.to_server.len().min(pool.buf_size());
-            let chunk = match delivery {
-                Delivery::Whole => max,
-                Delivery::Chunked => 1 + (rng.next_u64() as usize) % max,
-            };
-            let bytes = pool.bytes_mut(buf);
-            for (i, b) in conn.to_server.drain(..chunk).enumerate() {
-                bytes[i] = b;
-            }
-            conn.data_after_eof |= conn.eof_posted;
-            if late {
-                conn.late -= 1;
-                *late_delivered += 1;
-            }
-            out.push(Completion {
-                token,
-                result: CompletionResult::Recv { buf, len: chunk as u32 },
-            });
-        }
+        net.deliver_receives(pool, before, out);
 
         let produced = out.len() - before;
         let reads = out[before..].iter().filter(|c| c.token.class() == TokenClass::TierRead);
@@ -1657,6 +1750,69 @@ mod close_capability_tests {
         assert_eq!(received(&out), [ping.len() as u32, 0], "the chunk, then the end, in one reap");
         assert_eq!(net.borrow().eof_shared_reaps(), 1);
         assert!(net.borrow().eof_posted(fd));
+    }
+
+    /// A net that holds its receives posts several buffers of one connection in a reap after reaps
+    /// that post none, buffers behind a disarm, the connections in either order and receives on
+    /// either side of a send; each connection's bytes stay in their order, its end behind them.
+    #[test]
+    fn held_receives_come_in_bursts_and_keep_each_streams_order() {
+        const BYTES: usize = 40_000;
+        let net = CellNet::new(0, 7, Plant::None);
+        let mut driver = SimDriver::new(Rc::clone(&net));
+        let mut pool = BufferPool::new(64, 512);
+        let stream: Vec<u8> = (0..BYTES).map(|n| (n % 251) as u8).collect();
+        let token = |slot| CompletionToken::new(TokenClass::Recv, slot, 0);
+        let fds = [0, 1].map(|_| net.borrow_mut().connect());
+        for (fd, slot) in fds.into_iter().zip([1, 2]) {
+            net.borrow_mut().client_send(fd, &stream);
+            net.borrow_mut().client_close(fd);
+            driver.push(IoOp::RecvArm { fd, token: token(slot) });
+        }
+        net.borrow_mut().hold_receives(4, 8);
+        let mut read = [Vec::new(), Vec::new()];
+        let (mut ends, mut quiet, mut orders, mut sides) = ([0; 2], 0, [0; 2], [0; 2]);
+        for reap in 0..400 {
+            // The first connection's receive is disarmed and armed again as it runs.
+            match reap % 8 {
+                4 if ends[0] == 0 => driver.push(IoOp::RecvDisarm { fd: fds[0] }),
+                6 if ends[0] == 0 => driver.push(IoOp::RecvArm { fd: fds[0], token: token(1) }),
+                _ => {}
+            }
+            let sent = pool.try_lease(LeaseKind::Send).expect("a send buffer");
+            pool.submit_send(sent);
+            let send = CompletionToken::new(TokenClass::Send, 1, 0);
+            driver.push(IoOp::Send { fd: fds[0], buf: sent, len: 1, token: send });
+            let mut out = Vec::new();
+            driver.submit_and_reap(&mut pool, Wait::Poll, &mut out).expect("reap");
+            let first = out.iter().position(|c| matches!(c.result, CompletionResult::Recv { .. }));
+            quiet += u32::from(first.is_none() && ends != [1, 1]);
+            if let Some(at) = first {
+                sides[usize::from(at == 0)] += 1;
+                orders[usize::from(out[at].token.slot() == 1)] += 1;
+            }
+            for completion in out {
+                match completion.result {
+                    CompletionResult::Recv { buf, len } => {
+                        let of = usize::from(completion.token.slot() == 2);
+                        assert_eq!(ends[of], 0, "nothing follows a stream's end");
+                        read[of].extend_from_slice(&pool.bytes(buf)[..len as usize]);
+                        ends[of] += u32::from(len == 0);
+                        pool.release(buf);
+                    }
+                    CompletionResult::Sent { buf } => {
+                        pool.complete_send(buf);
+                        pool.release(buf);
+                    }
+                    other => panic!("no other completion is due: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(ends, [1, 1], "each stream's end");
+        assert!(read.iter().all(|bytes| *bytes == stream), "stream-order: bytes out of order");
+        let net = net.borrow();
+        assert!(net.receive_bursts() > 0 && net.late_delivered() > 0 && quiet > 0, "engagement");
+        assert!(orders.iter().chain(&sides).all(|&count| count > 0), "{orders:?} {sides:?}");
     }
 
     /// A net that breaks two of its clauses prints both. Six sends after a

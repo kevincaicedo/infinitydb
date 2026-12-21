@@ -623,6 +623,9 @@ impl Conn {
         (drifted, received, reserved)
     }
 
+    /// The entry's bytes and the heap's it holds, but its queue's reserve
+    /// (`conn_queue_reserved_bytes`), which is resident only where entries
+    /// reached it.
     pub(super) fn state_bytes(&self) -> usize {
         let slot = match self.slot() {
             ConnSlot::Active { link, reader } => link.bytes() + reader.state_bytes(),
