@@ -1,0 +1,1455 @@
+//! `m45-index-equiv`: four typed indexes against the documents they index,
+//! one life a seed on two cells. The truth is [`crate::index_truth`]'s: its
+//! own evaluator over what the store holds, values never encoded.
+//!
+//! A life: the corpus, two indexes declared before it and two after; a storm
+//! of writes, path verbs, deadlines and renames; check 1; a drawn rebuild, or
+//! a drop and its re-creation, under a second storm; one power cut; the
+//! rebuild window; check 2; a third storm; check 3. One seed in four runs the
+//! eviction arm instead: a memory namespace under a budget its corpus is
+//! past, no cut, ending at check 1. A check stands at three points because a
+//! rebuild or a boot's walk repairs a wrong tree: check 1 sees the first
+//! storm's fault, check 3 the last's.
+//!
+//! The clauses:
+//! - `equiv-tree`: a served copy, decoded in tree order, is the truth's rows
+//!   sorted by value then reference, so one comparison holds both content and
+//!   order;
+//! - `equiv-docs`: the scan's documents over the cells are the wire's
+//!   `EXISTS`;
+//! - `equiv-probe`: a drained statement's items are the truth's rows in its
+//!   range, in order, each once, with the text `JSON.GET` answers;
+//! - `equiv-unready`: no page answers a statement at no step of whose bracket
+//!   every cell served the index, under the DDL and from the boot's first step;
+//! - `equiv-reply`: a write answers no error its row of [`MIX`] does not
+//!   name.
+//!
+//! A stall is a violation, and an engagement under its least count is
+//! `VACUOUS <count>:` on a single life; a sweep's shard allows one short seed
+//! a count.
+
+use std::collections::BTreeMap;
+
+use inf_foundation::rng::{Entropy, SplitMix64};
+use inf_foundation::time::Clock;
+use inf_store::{AttachState, IndexKeyType, NsId};
+
+use super::{DdlScenario, LIMIT_LINES, MiniClient, Node, Run, STEPS_MAX, key_of, meta, ns_id};
+use crate::driver::{Clause, Violations};
+use crate::durable::TraceObserver;
+use crate::index_truth::{Met, Row, Typed, difference, tree_rows, truth};
+use crate::ql_dst::Page;
+
+const NS: &[u8] = b"ex";
+const CELLS: u16 = 2;
+/// Keys of the pool, each a document of the corpus.
+const DOCS: u64 = 200;
+/// A document's pad, below this: a leg's reply is 64 KiB of items, so at 2 KB
+/// a document a wide range ends a leg on its bytes, a third of a page in, and
+/// a page is merged under a bound its legs set.
+const PAD_BYTES_MAX: usize = 4_000;
+const STEP_NS_MAX: u64 = 2_000_000;
+/// Commands of the first storm, and of the second and the third.
+const STORM_COMMANDS: u32 = 300;
+const SHORT_STORM_COMMANDS: u32 = 100;
+/// Steps after its DDL is sent in which a cut inside the second storm lands.
+const CUT_STEPS: u64 = 160;
+/// Pages a drained statement may take.
+const PAGES_MAX: u32 = 64;
+/// Steps at rest before a check: the eviction arm's tick reaches its budget.
+const REST_STEPS: u32 = 64;
+/// Seeds of a shard past which each of its own counts must have been met:
+/// two of the eviction arm.
+const SHARD_SEEDS_JUDGED: u64 = 8;
+
+/// One index under test: its name, its path, how a statement spells it, its
+/// type and the type's name, and whether only equality is an access step.
+struct Index {
+    name: &'static str,
+    path: &'static str,
+    spelled: &'static str,
+    key_type: IndexKeyType,
+    type_name: &'static str,
+    points_only: bool,
+}
+
+/// The first two are declared before the corpus, the last two after it.
+static INDEXES: [Index; 4] = [
+    Index {
+        name: "i",
+        path: "$.i",
+        spelled: "i",
+        key_type: IndexKeyType::I64,
+        type_name: "i64",
+        points_only: false,
+    },
+    Index {
+        name: "s",
+        path: "$.t[*]",
+        spelled: "t[*]",
+        key_type: IndexKeyType::Utf8,
+        type_name: "string",
+        points_only: true,
+    },
+    Index {
+        name: "f",
+        path: "$.o.f",
+        spelled: "o.f",
+        key_type: IndexKeyType::F64,
+        type_name: "f64",
+        points_only: false,
+    },
+    Index {
+        name: "b",
+        path: "$.t2[1]",
+        spelled: "t2[1]",
+        key_type: IndexKeyType::Bool,
+        type_name: "bool",
+        points_only: false,
+    },
+];
+
+const TWO_POW_53: i64 = 1 << 53;
+const I64_EDGES: [i64; 10] = [
+    i64::MIN,
+    i64::MIN + 1,
+    -1,
+    0,
+    1,
+    TWO_POW_53 - 1,
+    TWO_POW_53,
+    TWO_POW_53 + 1,
+    i64::MAX - 1,
+    i64::MAX,
+];
+const F64_EDGES: [f64; 9] = [
+    f64::MIN,
+    -1.5,
+    -0.0,
+    0.0,
+    5e-324,
+    0.1,
+    9_007_199_254_740_992.0,
+    9_223_372_036_854_775_808.0,
+    f64::MAX,
+];
+
+/// The string edges: the longest text a key admits, its terminator a byte of
+/// the cap, and one byte over, which has no row.
+fn string_edges() -> [String; 8] {
+    let longest = "x".repeat(inf_store::ORDERED_KEY_MAX - 1);
+    let over = format!("{longest}x");
+    ["", "a", "a\0", "a\0b", "a\u{ff}", "\u{10ffff}", &longest, &over].map(str::to_owned)
+}
+
+/// The edges of an index's type, as the truth holds a value of it.
+fn edges(key_type: IndexKeyType) -> Vec<Typed> {
+    match key_type {
+        IndexKeyType::I64 => I64_EDGES.into_iter().map(Typed::I64).collect(),
+        IndexKeyType::F64 => F64_EDGES.into_iter().map(Typed::F64).collect(),
+        IndexKeyType::Utf8 => string_edges().into_iter().map(Typed::Utf8).collect(),
+        IndexKeyType::Bool => vec![Typed::Bool(false), Typed::Bool(true)],
+    }
+}
+
+fn below(rng: &mut SplitMix64, bound: usize) -> usize {
+    (rng.next_u64() % bound as u64) as usize
+}
+
+/// `text` as a JSON string.
+fn json_string(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The `i64` index's member: an edge, a coerced, an inexact or a sparse
+/// value, or a small number many documents share.
+fn drawn_i(rng: &mut SplitMix64) -> String {
+    let small = below(rng, 40).cast_signed() - 20;
+    match below(rng, 10) {
+        0..=2 => I64_EDGES[below(rng, I64_EDGES.len())].to_string(),
+        3 => format!("{small}.0"),
+        4 => ["3.5", "\"7\"", "null"][below(rng, 3)].to_owned(),
+        _ => small.to_string(),
+    }
+}
+
+/// The `f64` index's member, a negative as often as not.
+fn drawn_f(rng: &mut SplitMix64) -> String {
+    let small = below(rng, 40).cast_signed() - 20;
+    match below(rng, 10) {
+        0..=2 => format!("{:?}", F64_EDGES[below(rng, F64_EDGES.len())]),
+        3 => small.to_string(),
+        4 => ["1152921504606846977", "\"7.0\"", "null"][below(rng, 3)].to_owned(),
+        _ => format!("{:?}", small as f64 / 4.0),
+    }
+}
+
+fn drawn_string(rng: &mut SplitMix64) -> String {
+    let edges = string_edges();
+    if below(rng, 4) == 0 {
+        return json_string(&edges[below(rng, edges.len())]);
+    }
+    json_string(&format!("s{}", below(rng, 30)))
+}
+
+/// The members of a document, each a `(name, value)` of its text: absent
+/// parents and an array where an object stood among them.
+fn drawn_members(rng: &mut SplitMix64) -> Vec<String> {
+    let mut members = vec![format!(r#""i":{}"#, drawn_i(rng))];
+    match below(rng, 10) {
+        0 => {}
+        1 => members.push(format!(r#""o":[{}]"#, drawn_f(rng))),
+        _ => members.push(format!(r#""o":{{"f":{}}}"#, drawn_f(rng))),
+    }
+    match below(rng, 12) {
+        0 => {}
+        1 => members.push(r#""t":null"#.to_owned()),
+        2 => members.push(format!(r#""t":{{"k":{},"n":{{"d":"deep"}}}}"#, drawn_string(rng))),
+        _ => {
+            let strings: Vec<String> = (0..below(rng, 5)).map(|_| drawn_string(rng)).collect();
+            members.push(format!(r#""t":[{}]"#, strings.join(",")));
+        }
+    }
+    match below(rng, 8) {
+        0 => {}
+        1 => members.push(r#""t2":[true]"#.to_owned()),
+        _ => members.push(format!(r#""t2":[0,{}]"#, ["true", "false", "null"][below(rng, 3)])),
+    }
+    members
+}
+
+/// A document no index holds the most of: its pad is the bulk, so half the
+/// corpus outweighs what a storm's first deadlines add to a cell's tables.
+fn drawn_document(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut members = drawn_members(rng);
+    members.push(format!(r#""pad":"{}""#, "p".repeat(below(rng, PAD_BYTES_MAX))));
+    format!("{{{}}}", members.join(",")).into_bytes()
+}
+
+fn drawn_key(rng: &mut SplitMix64) -> Vec<u8> {
+    key_of(rng.next_u64() % DOCS)
+}
+
+fn argv(words: &[&[u8]]) -> Vec<Vec<u8>> {
+    words.iter().map(|word| word.to_vec()).collect()
+}
+
+/// One row of the storm's mix: its share of a hundred, what it sends, and the
+/// errors a document's absence or kind may answer it.
+struct Mix {
+    share: usize,
+    draw: fn(&mut SplitMix64) -> Vec<Vec<u8>>,
+    errors: &'static [&'static [u8]],
+}
+
+const NO_KEY: &[u8] = b"-ERR no such key\r\n";
+/// A command whose two keys two cells own has no form in a named namespace.
+const SPANS: &[u8] =
+    b"-ERR multi-key commands spanning cells are not supported in named namespaces\r\n";
+/// `COPY` has no form in a named namespace; the row holds its line.
+const NO_COPY: &[u8] = b"-ERR COPY within a named namespace is not supported\r\n";
+/// `JSON.NUMINCRBY` past an `i64`: the edges are a step from it.
+const OVERFLOW: &[u8] = b"-ERR arithmetic overflows a 64-bit integer\r\n";
+const NO_DOCUMENT: &[u8] = b"-ERR could not perform this operation on a key that doesn't exist\r\n";
+/// A statement at a cell whose boot has not recovered it.
+const LOADING: &[u8] = b"-LOADING Redis is loading the dataset in memory\r\n";
+/// What a statement answers on an index `?` some cell does not serve: its
+/// own cell's state, its absence between a `DROP` and the `CREATE`, or a
+/// leg's refusal of the binding.
+const REFUSED_UNREADY: [&str; 5] = [
+    "-ERR index '?' is declared; only ready indexes serve queries\r\n",
+    "-ERR index '?' is backfilling; only ready indexes serve queries\r\n",
+    "-ERR index '?' is dropping; only ready indexes serve queries\r\n",
+    "-ERR unknown index '?'\r\n",
+    "-ERR stale query, re-issue the statement\r\n",
+];
+/// The eviction arm's: nothing left to evict for a write.
+const NO_MEMORY: &[u8] = b"-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+
+const MIX: [Mix; 10] = [
+    Mix {
+        share: 35,
+        draw: |rng| argv(&[b"JSON.SET", &drawn_key(rng), b"$", &drawn_document(rng)]),
+        errors: &[],
+    },
+    Mix {
+        share: 10,
+        draw: |rng| {
+            let members = drawn_members(rng);
+            let patch = match below(rng, 5) {
+                0 => r#"{"o":null}"#.to_owned(),
+                _ => format!("{{{}}}", members[below(rng, members.len())]),
+            };
+            argv(&[b"JSON.MERGE", &drawn_key(rng), b"$", patch.as_bytes()])
+        },
+        errors: &[],
+    },
+    Mix { share: 15, draw: |rng| argv(&[b"DEL", &drawn_key(rng)]), errors: &[] },
+    Mix {
+        share: 8,
+        draw: |rng| {
+            let by = ["1", "-3", "2.5"][below(rng, 3)];
+            argv(&[b"JSON.NUMINCRBY", &drawn_key(rng), b"$.i", by.as_bytes()])
+        },
+        errors: &[NO_DOCUMENT, OVERFLOW],
+    },
+    Mix {
+        share: 7,
+        draw: |rng| {
+            let text = drawn_string(rng);
+            argv(&[b"JSON.ARRAPPEND", &drawn_key(rng), b"$.t", text.as_bytes()])
+        },
+        errors: &[NO_DOCUMENT],
+    },
+    Mix {
+        share: 5,
+        draw: |rng| argv(&[b"JSON.ARRPOP", &drawn_key(rng), b"$.t"]),
+        errors: &[NO_DOCUMENT],
+    },
+    Mix {
+        share: 5,
+        draw: |rng| {
+            let path = ["$.i", "$.o.f", "$.o", "$.t[0]", "$.t2[1]"][below(rng, 5)];
+            argv(&[b"JSON.DEL", &drawn_key(rng), path.as_bytes()])
+        },
+        errors: &[],
+    },
+    Mix {
+        share: 10,
+        draw: |rng| {
+            let after_ms = (1 + below(rng, 60)).to_string();
+            argv(&[b"PEXPIRE", &drawn_key(rng), after_ms.as_bytes()])
+        },
+        errors: &[],
+    },
+    Mix { share: 3, draw: |rng| moved_key(rng, &[b"RENAME"], &[]), errors: &[NO_KEY, SPANS] },
+    Mix {
+        share: 2,
+        draw: |rng| moved_key(rng, &[b"COPY"], &[b"REPLACE"]),
+        errors: &[NO_COPY, SPANS],
+    },
+];
+
+/// A `RENAME` or `COPY` of a drawn key over another, three in four held to
+/// one cell by [`same_cell`].
+fn moved_key(rng: &mut SplitMix64, head: &[&[u8]], tail: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut words = argv(head);
+    words.extend([drawn_key(rng), drawn_key(rng)]);
+    words.extend(argv(tail));
+    words
+}
+
+/// The second key of a two-key write moved to the first's cell, three times
+/// in four: across cells the row holds the line it answers.
+fn same_cell(run: &mut Run<'_>, words: &mut [Vec<u8>]) {
+    let [_, source, target, ..] = words else { return };
+    if !target.starts_with(b"d:") || below(&mut run.rng, 4) == 0 {
+        return;
+    }
+    let owner = (0..CELLS).map(inf_foundation::CellId).find(|&c| run.router.is_local(source, c));
+    let owner = owner.expect("a key has an owner");
+    if !run.router.is_local(target, owner) {
+        let mut at: u64 = std::str::from_utf8(&target[2..]).expect("digits").parse().expect("n");
+        while !run.router.is_local(&key_of(at), owner) {
+            at = (at + 1) % DOCS;
+        }
+        *target = key_of(at);
+    }
+}
+
+/// What the life's DDL does under the second storm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    None,
+    Rebuild,
+    Recreate,
+}
+
+/// Where the power cut lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// The second storm and its DDL answered.
+    Answered,
+    /// This many steps after the DDL was sent, or at the storm's end.
+    Within(u64),
+}
+
+/// What the lives met, each count named by its own field.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EquivTally {
+    pub checks: u64,
+    pub trees_compared: u64,
+    pub trees_empty: u64,
+    pub probes_sent: u64,
+    pub probes_at_an_edge: u64,
+    pub items_served: u64,
+    pub pages: u64,
+    pub multi_page: u64,
+    /// Entries converged trees lost to the first and the third storm.
+    pub removes: u64,
+    pub expired: u64,
+    pub evicted: u64,
+    /// Statements of the rebuild window refused as not ready, and answered.
+    pub refused_unready: u64,
+    pub window_pages: u64,
+    /// Writes refused while the DDL moved an index or the budget was met.
+    pub writes_refused: u64,
+    pub coerced: u64,
+    pub zeros: u64,
+    pub inexact: u64,
+    pub sparse: u64,
+    pub too_long: u64,
+}
+
+impl EquivTally {
+    fn met(&mut self, met: Met) {
+        self.coerced += met.coerced;
+        self.zeros += met.zeros;
+        self.inexact += met.inexact;
+        self.sparse += met.sparse;
+        self.too_long += met.too_long;
+    }
+
+    /// The counts a shard owes once each, by name.
+    fn of_a_shard(&self) -> [(&'static str, u64); 7] {
+        [
+            ("refused_unready", self.refused_unready),
+            ("coerced", self.coerced),
+            ("inexact", self.inexact),
+            ("sparse", self.sparse),
+            ("zeros", self.zeros),
+            ("expired", self.expired),
+            ("evicted", self.evicted),
+        ]
+    }
+
+    /// The counts a coverage line and a manifest print.
+    fn printed(&self) -> [(&'static str, u64); 18] {
+        let Self { checks, trees_compared, probes_sent, probes_at_an_edge, .. } = *self;
+        let [refused, coerced, inexact, sparse, zeros, expired, evicted] = self.of_a_shard();
+        [
+            ("checks", checks),
+            ("trees_compared", trees_compared),
+            ("probes", probes_sent),
+            ("edge_probes", probes_at_an_edge),
+            ("items_served", self.items_served),
+            ("pages", self.pages),
+            ("multi_page", self.multi_page),
+            ("removes", self.removes),
+            ("window_pages", self.window_pages),
+            ("writes_refused", self.writes_refused),
+            ("too_long", self.too_long),
+            refused,
+            coerced,
+            inexact,
+            sparse,
+            zeros,
+            expired,
+            evicted,
+        ]
+    }
+
+    fn line(&self) -> String {
+        let fields = self.printed().map(|(name, count)| format!("{name}={count}"));
+        fields.join(" ")
+    }
+
+    fn absorb(&mut self, life: &EquivTally) {
+        let Self {
+            checks,
+            trees_compared,
+            trees_empty,
+            probes_sent,
+            probes_at_an_edge,
+            items_served,
+            pages,
+            multi_page,
+            removes,
+            expired,
+            evicted,
+            refused_unready,
+            window_pages,
+            writes_refused,
+            coerced,
+            zeros,
+            inexact,
+            sparse,
+            too_long,
+        } = self;
+        for (sum, one) in [
+            (checks, life.checks),
+            (trees_compared, life.trees_compared),
+            (trees_empty, life.trees_empty),
+            (probes_sent, life.probes_sent),
+            (probes_at_an_edge, life.probes_at_an_edge),
+            (items_served, life.items_served),
+            (pages, life.pages),
+            (multi_page, life.multi_page),
+            (removes, life.removes),
+            (expired, life.expired),
+            (evicted, life.evicted),
+            (refused_unready, life.refused_unready),
+            (window_pages, life.window_pages),
+            (writes_refused, life.writes_refused),
+            (coerced, life.coerced),
+            (zeros, life.zeros),
+            (inexact, life.inexact),
+            (sparse, life.sparse),
+            (too_long, life.too_long),
+        ] {
+            *sum += one;
+        }
+    }
+}
+
+/// One life's report.
+#[derive(Debug, Default)]
+pub struct EquivReport {
+    pub seed: u64,
+    pub violations: Violations,
+    pub tally: EquivTally,
+    /// The counts under their least, each with its line.
+    pub shortfalls: BTreeMap<&'static str, Vec<String>>,
+    pub scheduler_steps: u64,
+    pub trace_hash: u64,
+    pub state_hash: u64,
+}
+
+impl EquivReport {
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+/// The life's own state beside the driver's run.
+#[derive(Default)]
+struct Life {
+    tally: EquivTally,
+    shortfalls: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl Life {
+    /// `count` met `got` times where it owes `least`: kept for the verdict,
+    /// a single life's or a shard's.
+    fn owes(&mut self, count: &'static str, row: &str, got: u64, least: u64) {
+        if got < least {
+            let line = format!("VACUOUS {count}: {row}: {got}, at least {least}");
+            self.shortfalls.entry(count).or_default().push(line);
+        }
+    }
+}
+
+/// The clients of one boot: four that write, one that sends the DDL.
+struct Clients {
+    writers: Vec<MiniClient>,
+    ddl: MiniClient,
+}
+
+fn violation(run: &mut Run<'_>, clause: &'static str, text: String) {
+    run.report.violations.push_named(clause, text);
+}
+
+fn connect(run: &mut Run<'_>, node: &mut Node) -> Clients {
+    let cells = usize::from(CELLS);
+    let mut writers: Vec<MiniClient> =
+        (0..4).map(|at| MiniClient::connect(node, at % cells)).collect();
+    for writer in &mut writers {
+        let used = run.call(node, writer, &[b"INF.NS", b"USE", NS]);
+        run.expect_reply("equiv-setup", &used, b"+OK\r\n");
+    }
+    Clients { writers, ddl: MiniClient::connect(node, 0) }
+}
+
+fn create_argv(index: &Index) -> Vec<Vec<u8>> {
+    let (name, path, kind) = (index.name, index.path, index.type_name);
+    let words = ["INF.IDX", "CREATE", name, "ON", "ex", "PATH", path, "TYPE", kind];
+    words.map(|word| word.as_bytes().to_vec()).to_vec()
+}
+
+fn words(argv: &[Vec<u8>]) -> Vec<&[u8]> {
+    argv.iter().map(Vec::as_slice).collect()
+}
+
+/// Whether every cell serves `index`: its copy's binding accepted and its
+/// attach state a serving one.
+fn served(node: &Node, ns: NsId, index: &Index) -> bool {
+    (0..usize::from(CELLS)).all(|cell| {
+        let ks = node.plane(cell).keyspace();
+        let Some(spec) = ks.idx_registry().get(ns, index.name.as_bytes()) else { return false };
+        let bound = ks.idx_registry().validate_binding(ns, spec.id, spec.generation).is_ok();
+        let phase = ks.idx_phase(ns, spec.id);
+        bound && matches!(phase, Some(AttachState::Converged | AttachState::Loaded))
+    })
+}
+
+fn declared(node: &Node, ns: NsId, index: &Index) -> bool {
+    node.plane(0).keyspace().idx_registry().get(ns, index.name.as_bytes()).is_some()
+}
+
+fn all_served(node: &Node, ns: NsId) -> bool {
+    node.control.ddl_holder().is_none() && INDEXES.iter().all(|index| served(node, ns, index))
+}
+
+/// The namespace, its corpus and its four indexes, two each side of the
+/// corpus.
+fn setup(run: &mut Run<'_>, node: &mut Node, evicts: bool) -> Option<(NsId, Clients)> {
+    let mut c0 = MiniClient::connect(node, 0);
+    let fsync: &[u8] = if run.scenario.seed.is_multiple_of(2) { b"always" } else { b"everysec" };
+    let durable: [&[u8]; 7] = [b"INF.NS", b"CREATE", NS, b"MODE", b"durable", b"FSYNC", fsync];
+    // A budget from the start, so the cells count the namespace apart from the pool.
+    let memory: [&[u8]; 9] = [
+        b"INF.NS",
+        b"CREATE",
+        NS,
+        b"MODE",
+        b"memory",
+        b"EVICTION",
+        b"allkeys-lru",
+        b"MAXMEMORY",
+        b"1gb",
+    ];
+    let created = run.call(node, &mut c0, if evicts { &memory } else { &durable });
+    run.expect_reply("equiv-setup", &created, b"+OK\r\n");
+    let ns = ns_id(node, NS)?;
+    let mut clients = connect(run, node);
+    for (at, index) in INDEXES.iter().enumerate() {
+        if at == INDEXES.len() / 2 {
+            load(run, node, &mut clients.writers[0])?;
+        }
+        let reply = run.call(node, &mut clients.ddl, &words(&create_argv(index)));
+        run.expect_reply("equiv-setup", &reply, b"+OK\r\n");
+    }
+    if !run.until(node, "equiv-setup", |node| all_served(node, ns)) || run.red() {
+        return None;
+    }
+    if evicts {
+        let budget = budget_of_half(node, ns).to_string();
+        let set: [&[u8]; 5] = [b"INF.NS", b"SET", NS, b"MAXMEMORY", budget.as_bytes()];
+        let reply = run.call(node, &mut clients.ddl, &set);
+        run.expect_reply("equiv-setup", &reply, b"+OK\r\n");
+    }
+    (!run.red()).then_some((ns, clients))
+}
+
+/// The budget the arm's namespace is evicted under: what it holds, trees and
+/// tables among it, less half its documents, where eviction's low watermark
+/// (15/16 of a cell's share) comes to rest.
+fn budget_of_half(node: &Node, ns: NsId) -> u64 {
+    let (mut held, mut documents) = (0, 0);
+    for cell in 0..usize::from(CELLS) {
+        let ks = node.plane(cell).keyspace();
+        held += ks.used_bytes() - ks.pool_used_bytes();
+        let report = ks.ns_store(ns).expect("the arm's namespace").report();
+        documents += report.records_live_bytes + report.doc_tape_bytes + report.doc_arena_bytes;
+    }
+    (held - documents / 2) / 15 * 16
+}
+
+/// Every key of the pool with a drawn document, pipelined.
+fn load(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient) -> Option<()> {
+    let sets: Vec<Vec<Vec<u8>>> = (0..DOCS)
+        .map(|i| argv(&[b"JSON.SET", &key_of(i), b"$", &drawn_document(&mut run.rng)]))
+        .collect();
+    let replies = pipelined(run, node, client, &sets)?;
+    let refused = replies.iter().find(|reply| *reply != b"+OK\r\n");
+    if let Some(reply) = refused {
+        violation(run, "equiv-setup", format!("the corpus answered {:?}", lossy(reply)));
+    }
+    refused.is_none().then_some(())
+}
+
+fn lossy(reply: &[u8]) -> String {
+    String::from_utf8_lossy(&reply[..reply.len().min(200)]).into_owned()
+}
+
+/// Every command sent, then every reply read, in order.
+fn pipelined(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    client: &mut MiniClient,
+    commands: &[Vec<Vec<u8>>],
+) -> Option<Vec<Vec<u8>>> {
+    for command in commands {
+        client.send(node, &words(command));
+    }
+    let mut replies = Vec::with_capacity(commands.len());
+    for _ in 0..STEPS_MAX {
+        while let Some(reply) = client.recv(node) {
+            replies.push(reply);
+        }
+        if replies.len() == commands.len() {
+            return Some(replies);
+        }
+        if !run.step(node) {
+            return None;
+        }
+    }
+    let read = replies.len();
+    violation(run, "equiv-stall", format!("{read} of {} pipelined replies", commands.len()));
+    None
+}
+
+/// The DDL a storm runs beside its writes: its commands in turn, each
+/// answered `+OK` before the next.
+struct Moving {
+    ns: NsId,
+    index: &'static Index,
+    commands: Vec<Vec<Vec<u8>>>,
+    sent: usize,
+    answered: usize,
+    /// Steps since the first was sent.
+    steps: u64,
+}
+
+impl Moving {
+    fn of(act: Act, ns: NsId, index: &'static Index) -> Moving {
+        let on = |verb: &str| {
+            ["INF.IDX", verb, index.name, "ON", "ex"].map(|w| w.as_bytes().to_vec()).to_vec()
+        };
+        let commands = match act {
+            Act::None => Vec::new(),
+            Act::Rebuild => vec![on("REBUILD")],
+            Act::Recreate => vec![on("DROP"), create_argv(index)],
+        };
+        Moving { ns, index, commands, sent: 0, answered: 0, steps: 0 }
+    }
+
+    fn done(&self) -> bool {
+        self.answered == self.commands.len()
+    }
+
+    fn poll(&mut self, run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient) {
+        if self.sent > self.answered
+            && let Some(reply) = client.recv(node)
+        {
+            run.expect_reply("equiv-ddl", &reply, b"+OK\r\n");
+            self.answered += 1;
+        }
+        if self.sent == self.answered && self.sent < self.commands.len() {
+            client.send(node, &words(&self.commands[self.sent]));
+            self.sent += 1;
+        }
+        self.steps += 1;
+    }
+}
+
+/// `commands` writes over four connections, one outstanding on each, beside
+/// `moving`; answers whether the storm ran to `cut` or to its end.
+fn storm(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    life: &mut Life,
+    (commands, mut moving, cut): (u32, Moving, Cut),
+) -> bool {
+    let mut left = commands;
+    let mut waiting: [Option<usize>; 4] = [None; 4];
+    let moves = !moving.commands.is_empty();
+    let mut standing = moves.then(|| Standing::on(node, moving.index));
+    for _ in 0..STEPS_MAX {
+        for (writer, waiting) in clients.writers.iter_mut().zip(&mut waiting) {
+            if waiting.is_none() && left > 0 {
+                let row = drawn_row(&mut run.rng);
+                let mut command = (MIX[row].draw)(&mut run.rng);
+                same_cell(run, &mut command);
+                writer.send(node, &words(&command));
+                *waiting = Some(row);
+                left -= 1;
+            }
+        }
+        moving.poll(run, node, &mut clients.ddl);
+        let ended = left == 0 && waiting.iter().all(Option::is_none) && moving.done();
+        let at_cut = matches!(cut, Cut::Within(steps) if moving.steps > steps);
+        if ended || at_cut || run.red() {
+            return !run.red();
+        }
+        if let Some(standing) = &mut standing {
+            standing.send(node, moving.ns);
+        }
+        if !run.step(node) {
+            return false;
+        }
+        if let Some(standing) = &mut standing {
+            standing.paged(run, node, moving.ns, life);
+        }
+        for (writer, waiting) in clients.writers.iter_mut().zip(&mut waiting) {
+            if let Some(row) = *waiting
+                && let Some(reply) = writer.recv(node)
+            {
+                *waiting = None;
+                judge_write(run, life, row, &reply, moves);
+            }
+        }
+    }
+    violation(run, "equiv-stall", format!("a storm of {commands} stalled, {left} unsent"));
+    false
+}
+
+fn drawn_row(rng: &mut SplitMix64) -> usize {
+    let mut at = below(rng, 100);
+    for (row, mix) in MIX.iter().enumerate() {
+        if at < mix.share {
+            return row;
+        }
+        at -= mix.share;
+    }
+    unreachable!("the shares of the mix are a hundred")
+}
+
+const _: () = {
+    let (mut sum, mut at) = (0, 0);
+    while at < MIX.len() {
+        sum += MIX[at].share;
+        at += 1;
+    }
+    assert!(sum == 100, "the shares of the mix are a hundred");
+};
+
+/// A write's reply: anything but an error, or an error its row names; while
+/// an index moves, or on the eviction arm, the refusals those answer.
+fn judge_write(run: &mut Run<'_>, life: &mut Life, row: usize, reply: &[u8], moves: bool) {
+    if reply.first() != Some(&b'-') || MIX[row].errors.contains(&reply) {
+        return;
+    }
+    let refused = (moves && LIMIT_LINES.contains(&reply)) || (evicts(run) && reply == NO_MEMORY);
+    if refused {
+        life.tally.writes_refused += 1;
+        return;
+    }
+    let mut again = SplitMix64::new(0);
+    let verb = lossy(&(MIX[row].draw)(&mut again)[0]);
+    violation(run, "equiv-reply", format!("{verb} answered {:?}", lossy(reply)));
+}
+
+/// One seed in four runs the eviction arm.
+fn evicts(run: &Run<'_>) -> bool {
+    run.scenario.seed % 4 == 3
+}
+
+/// The cells' deaths and removals so far, since the node's boot.
+fn deaths(node: &Node, ns: NsId) -> (u64, u64, u64) {
+    let mut sums = (0, 0, 0);
+    for cell in 0..usize::from(CELLS) {
+        let ks = node.plane(cell).keyspace();
+        let Some(store) = ks.ns_store(ns) else { continue };
+        let stats = store.stats();
+        sums.0 += stats.expired_lazy + stats.expired_active;
+        sums.1 += stats.evicted_keys;
+        sums.2 += ks.idx_counters_total().maint_removes;
+    }
+    sums
+}
+
+/// A storm of writes alone, then the rest a check stands on: every copy
+/// served, no deadline armed and no store owing a sweep.
+fn settled_storm(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    life: &mut Life,
+    (commands, ns, row): (u32, NsId, &'static str),
+) -> bool {
+    let before = deaths(node, ns);
+    let still = Moving::of(Act::None, ns, &INDEXES[0]);
+    if !storm(run, node, clients, life, (commands, still, Cut::Answered)) {
+        return false;
+    }
+    let rested = rest(run, node, ns, row);
+    let after = deaths(node, ns);
+    life.tally.expired += after.0 - before.0;
+    life.tally.evicted += after.1 - before.1;
+    life.tally.removes += after.2 - before.2;
+    rested
+}
+
+fn rest(run: &mut Run<'_>, node: &mut Node, ns: NsId, row: &'static str) -> bool {
+    let clock = run.clock.clone();
+    let settled = move |node: &Node| {
+        let now = clock.now();
+        all_served(node, ns)
+            && (0..usize::from(CELLS)).all(|cell| {
+                let ks = node.plane(cell).keyspace();
+                ks.ns_store(ns).is_none_or(|s| s.wheel_armed() == 0 && s.expiry_settled(now))
+            })
+    };
+    run.until(node, row, settled) && (0..REST_STEPS).all(|_| run.step(node))
+}
+
+/// Trees, documents and probes at one quiet point.
+fn check(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    life: &mut Life,
+    (ns, row): (NsId, &'static str),
+) {
+    life.tally.checks += 1;
+    let (truths, documents) = trees_hold(run, node, life, (ns, row));
+    let Some(texts) = texts(run, node, &mut clients.writers[1], (documents, row)) else { return };
+    let before = life.tally;
+    if !cfg!(inf_canary_equiv_vacuous) {
+        for (index, held) in INDEXES.iter().zip(&truths) {
+            for nth in 0..3 {
+                let probe = drawn_probe(&mut run.rng, index, held, nth);
+                life.tally.probes_at_an_edge += u64::from(probe.at_an_edge);
+                life.tally.probes_sent += 1;
+                run_probe(run, node, clients, life, &Asked { index, held, texts: &texts, probe });
+                if run.red() {
+                    return;
+                }
+            }
+        }
+    }
+    let sent = life.tally.probes_sent - before.probes_sent;
+    let edges = life.tally.probes_at_an_edge - before.probes_at_an_edge;
+    life.owes("probes_sent", row, sent, 8);
+    life.owes("probes_at_an_edge", row, edges, 2);
+    run.trace.extend_from_slice(row.as_bytes());
+    run.trace.extend_from_slice(&run.report.scheduler_steps.to_le_bytes());
+    let rows = inf_foundation::hash64(format!("{truths:?}").as_bytes(), 0);
+    run.trace.extend_from_slice(&rows.to_le_bytes());
+}
+
+/// `equiv-tree` over every cell and index; answers the node's rows of each
+/// index in order, and the documents the scans met.
+fn trees_hold(
+    run: &mut Run<'_>,
+    node: &Node,
+    life: &mut Life,
+    (ns, row): (NsId, &'static str),
+) -> ([Vec<Row>; 4], u64) {
+    let now = run.clock.now();
+    let mut truths: [Vec<Row>; 4] = Default::default();
+    let (mut documents, mut compared) = (0, 0);
+    for (index, truths) in INDEXES.iter().zip(&mut truths) {
+        documents = 0;
+        for cell in 0..usize::from(CELLS) {
+            let ks = node.plane(cell).keyspace();
+            let spec = ks.idx_registry().get(ns, index.name.as_bytes());
+            let bound = spec.filter(|spec| {
+                ks.idx_registry().validate_binding(ns, spec.id, spec.generation).is_ok()
+            });
+            let Some(spec) = bound else {
+                let text = format!("{row}: cell {cell} does not serve {}", index.name);
+                violation(run, "equiv-tree", text);
+                continue;
+            };
+            let truth = truth(&ks, ns, index.path, index.key_type, now);
+            let tree = tree_rows(&ks, ns, spec.id, index.key_type);
+            let empty = truth.rows.is_empty();
+            compared += u64::from(!empty);
+            life.tally.trees_empty += u64::from(empty);
+            life.tally.met(truth.met);
+            documents += truth.docs;
+            if tree != truth.rows {
+                let parts = difference(&truth.rows, &tree);
+                let text =
+                    format!("{row}: cell {cell}'s {} is not its documents': {parts}", index.name);
+                violation(run, "equiv-tree", text);
+            }
+            truths.extend(truth.rows);
+        }
+        truths.sort();
+    }
+    life.tally.trees_compared += compared;
+    life.owes("trees_compared", row, compared, 8);
+    (truths, documents)
+}
+
+/// A document as the wire answers it: its key, and its text or its reply.
+type Item = (Vec<u8>, Vec<u8>);
+/// Each key's item, by its reference.
+type Texts = BTreeMap<u64, Item>;
+
+/// `equiv-docs`, one `EXISTS` a key (a named namespace answers no command
+/// whose keys span cells), then each key's text as `JSON.GET` answers it, by
+/// its reference.
+fn texts(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    client: &mut MiniClient,
+    (documents, row): (u64, &'static str),
+) -> Option<Texts> {
+    let of_each_key = |verb: &[u8]| -> Vec<Vec<Vec<u8>>> {
+        (0..DOCS).map(|i| argv(&[verb, &key_of(i)])).collect()
+    };
+    let exists = pipelined(run, node, client, &of_each_key(b"EXISTS"))?;
+    let live = exists.iter().filter(|reply| *reply == b":1\r\n").count() as u64;
+    let absent = exists.iter().filter(|reply| *reply == b":0\r\n").count() as u64;
+    if live != documents || live + absent != DOCS {
+        let text = format!("{row}: {documents} scanned, EXISTS answers {live} and {absent} absent");
+        violation(run, "equiv-docs", text);
+    }
+    let texts = pipelined(run, node, client, &of_each_key(b"JSON.GET"))?;
+    let hasher = node.plane(0).keyspace().hasher();
+    let keyed = (0..DOCS).map(key_of).zip(texts);
+    Some(keyed.map(|(key, reply)| (hasher.hash(&key), (key, reply))).collect())
+}
+
+/// A statement's range: `[lo, hi)`, or `lo` alone.
+struct Probe {
+    lo: Typed,
+    hi: Option<Typed>,
+    at_an_edge: bool,
+}
+
+/// Where a probe's value is drawn from: half edges and half held values is
+/// the pool.
+enum From {
+    Held,
+    Edges,
+    Pool,
+}
+
+/// The first probe is a point at a value held, the second a point at an edge
+/// of the type, the third a range between two draws of the pool; a path of
+/// many matches has points alone.
+fn drawn_probe(rng: &mut SplitMix64, index: &Index, held: &[Row], nth: u32) -> Probe {
+    let edges = edges(index.key_type);
+    let mut draw = |from: From| {
+        let edge = match from {
+            From::Held => held.is_empty(),
+            From::Edges => true,
+            From::Pool => held.is_empty() || below(rng, 2) == 0,
+        };
+        let value = if edge {
+            edges[below(rng, edges.len())].clone()
+        } else {
+            held[below(rng, held.len())].0.clone()
+        };
+        (value, edge)
+    };
+    match nth {
+        0 => {
+            let (lo, at_an_edge) = draw(From::Held);
+            Probe { lo, hi: None, at_an_edge }
+        }
+        1 => Probe { lo: draw(From::Edges).0, hi: None, at_an_edge: true },
+        _ if index.points_only => {
+            let (lo, at_an_edge) = draw(From::Pool);
+            Probe { lo, hi: None, at_an_edge }
+        }
+        _ => {
+            let ((a, first), (b, second)) = (draw(From::Pool), draw(From::Pool));
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            Probe { lo, hi: Some(hi), at_an_edge: first || second }
+        }
+    }
+}
+
+/// A value as the statement grammar spells it.
+fn literal(value: &Typed) -> String {
+    match value {
+        Typed::Bool(true) => "TRUE".to_owned(),
+        Typed::Bool(false) => "FALSE".to_owned(),
+        Typed::I64(v) => v.to_string(),
+        Typed::F64(f) => format!("{f:?}"),
+        Typed::Utf8(text) => format!("'{}'", text.replace('\'', "''")),
+        Typed::Unread(key) => unreachable!("a truth row or an edge is typed, not {key:02x?}"),
+    }
+}
+
+/// One probe and what answers it.
+struct Asked<'a> {
+    index: &'a Index,
+    held: &'a [Row],
+    texts: &'a Texts,
+    probe: Probe,
+}
+
+impl Asked<'_> {
+    fn statement(&self) -> String {
+        let Index { name, spelled, .. } = self.index;
+        let lo = literal(&self.probe.lo);
+        let condition = match &self.probe.hi {
+            None => format!("{spelled} = {lo}"),
+            Some(hi) => format!("{spelled} >= {lo} AND {spelled} < {}", literal(hi)),
+        };
+        format!("SELECT * FROM ex.{name} WHERE {condition}")
+    }
+
+    /// The truth's rows in the range, as items: each document's key and text.
+    fn items(&self) -> Vec<Item> {
+        // An `f64` literal −0.0 is 0.0's key.
+        let zeroed = |value: &Typed| match value {
+            Typed::F64(f) if *f == 0.0 => Typed::F64(0.0),
+            Typed::Bool(_) | Typed::I64(_) | Typed::F64(_) | Typed::Utf8(_) | Typed::Unread(_) => {
+                value.clone()
+            }
+        };
+        let lo = zeroed(&self.probe.lo);
+        let hi = self.probe.hi.as_ref().map(zeroed);
+        let within = |value: &Typed| match &hi {
+            None => *value == lo,
+            Some(hi) => lo <= *value && value < hi,
+        };
+        let rows = self.held.iter().filter(|(value, _)| within(value));
+        let absent = || (b"(no key of the pool)".to_vec(), Vec::new());
+        rows.map(|(_, at)| self.texts.get(at).cloned().unwrap_or_else(absent)).collect()
+    }
+}
+
+/// `equiv-probe`: the statement drained, its items the truth's.
+fn run_probe(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    life: &mut Life,
+    asked: &Asked<'_>,
+) {
+    let statement = asked.statement();
+    let reader = below(&mut run.rng, clients.writers.len());
+    let (mut items, mut cursor, mut pages) = (Vec::new(), None::<Vec<u8>>, 0);
+    let short: String = statement.chars().take(120).collect();
+    loop {
+        let mut request: Vec<&[u8]> = vec![b"INF.QL", statement.as_bytes()];
+        request.extend(cursor.as_deref());
+        let reply = run.call(node, &mut clients.writers[reader], &request);
+        let Some(page) = Page::parse(&reply) else {
+            return violation(
+                run,
+                "equiv-probe",
+                format!("{short:?} answered {:?}", lossy(&reply)),
+            );
+        };
+        pages += 1;
+        items.extend(page.items);
+        cursor = page.cursor;
+        if cursor.is_none() {
+            break;
+        }
+        if pages == PAGES_MAX {
+            return violation(
+                run,
+                "equiv-probe",
+                format!("{short:?} did not end in {pages} pages"),
+            );
+        }
+    }
+    life.tally.pages += u64::from(pages);
+    life.tally.multi_page += u64::from(pages > 1);
+    life.tally.items_served += items.len() as u64;
+    let wanted: Vec<Item> = asked
+        .items()
+        .into_iter()
+        .map(|(key, reply)| (key, bulk_text(&reply).unwrap_or(reply)))
+        .collect();
+    if items != wanted {
+        let at = items.iter().zip(&wanted).take_while(|(a, b)| a == b).count();
+        let pair = |items: &[Item]| items.get(at).map(|(key, text)| (lossy(key), lossy(text)));
+        let text = format!(
+            "{short:?}: {} items, {} of the documents; at {at} {:?}, not {:?}",
+            items.len(),
+            wanted.len(),
+            pair(&items),
+            pair(&wanted)
+        );
+        violation(run, "equiv-probe", text);
+    }
+}
+
+/// The text a `JSON.GET` reply carries.
+fn bulk_text(reply: &[u8]) -> Option<Vec<u8>> {
+    let at = reply.strip_prefix(b"$")?;
+    let end = at.windows(2).position(|w| w == b"\r\n")?;
+    Some(at.get(end + 2..at.len().checked_sub(2)?)?.to_vec())
+}
+
+/// The boot after the cut, a statement on each index the cut kept standing
+/// from its first step to its first page. A copy once served stays served:
+/// no DDL runs here.
+fn rebuild_window(run: &mut Run<'_>, node: &mut Node, ns: NsId, life: &mut Life) {
+    let Some(book) = meta(&run.disk) else {
+        return violation(run, "equiv-window", "META unreadable at the cut".to_owned());
+    };
+    let kept = |index: &&Index| book.index.entries.iter().any(|e| e.name == index.name.as_bytes());
+    let mut open: Vec<Standing<'_>> =
+        INDEXES.iter().filter(kept).map(|index| Standing::on(node, index)).collect();
+    for _ in 0..STEPS_MAX {
+        open.iter_mut().for_each(|standing| standing.send(node, ns));
+        if open.is_empty() || !run.step(node) {
+            return;
+        }
+        open.retain_mut(|standing| !standing.paged(run, node, ns, life));
+    }
+    violation(run, "equiv-stall", "a statement of the rebuild window has no page".to_owned());
+}
+
+/// A statement on one index sent again at each reply, so one is in flight at
+/// every step an index moves: a page is admissible only where every cell
+/// served the index at some step of its own bracket.
+struct Standing<'a> {
+    index: &'a Index,
+    client: MiniClient,
+    statement: String,
+    sent: bool,
+    /// Every cell served the index at some step since the statement was sent.
+    served: bool,
+}
+
+impl<'a> Standing<'a> {
+    fn on(node: &mut Node, index: &'a Index) -> Standing<'a> {
+        let edge = literal(&edges(index.key_type)[0]);
+        let statement = format!("SELECT * FROM ex.{} WHERE {} = {edge}", index.name, index.spelled);
+        Standing {
+            index,
+            client: MiniClient::connect(node, 0),
+            statement,
+            sent: false,
+            served: false,
+        }
+    }
+
+    fn send(&mut self, node: &mut Node, ns: NsId) {
+        if !self.sent {
+            self.client.send(node, &[b"INF.QL", self.statement.as_bytes()]);
+            (self.sent, self.served) = (true, served(node, ns, self.index));
+        }
+    }
+
+    /// One step's end: whether a page answered.
+    fn paged(&mut self, run: &mut Run<'_>, node: &mut Node, ns: NsId, life: &mut Life) -> bool {
+        self.served = self.served || served(node, ns, self.index);
+        let Some(reply) = self.client.recv(node) else { return false };
+        self.sent = false;
+        let name = self.index.name;
+        let refused = REFUSED_UNREADY.map(|line| line.replace('?', name));
+        if refused.iter().any(|line| line.as_bytes() == reply) {
+            life.tally.refused_unready += 1;
+            return false;
+        }
+        if reply == LOADING {
+            return false;
+        }
+        if Page::parse(&reply).is_none() {
+            violation(run, "equiv-window", format!("{name} answered {:?}", lossy(&reply)));
+        } else if self.served {
+            life.tally.window_pages += 1;
+        } else {
+            let text = format!("{name}: a page, and no step served the index on every cell");
+            violation(run, "equiv-unready", text);
+        }
+        true
+    }
+}
+
+/// The indexes a cut lost between a `DROP` and its `CREATE`, declared again.
+fn redeclare(run: &mut Run<'_>, node: &mut Node, ns: NsId, clients: &mut Clients) {
+    for index in &INDEXES {
+        if declared(node, ns, index) {
+            continue;
+        }
+        let reply = run.call(node, &mut clients.ddl, &words(&create_argv(index)));
+        run.expect_reply("equiv-setup", &reply, b"+OK\r\n");
+    }
+}
+
+/// The act and where the cut lands, drawn a life.
+fn drawn_act(rng: &mut SplitMix64) -> (Act, Cut) {
+    let act = [Act::None, Act::Rebuild, Act::Recreate][below(rng, 3)];
+    let cut = match below(rng, 4) {
+        0 => Cut::Answered,
+        _ => Cut::Within(rng.next_u64() % CUT_STEPS),
+    };
+    (act, cut)
+}
+
+fn run_life(run: &mut Run<'_>, mut node: Node, life: &mut Life) {
+    let evicts = evicts(run);
+    let Some((ns, mut clients)) = setup(run, &mut node, evicts) else { return };
+    let storm_a = (STORM_COMMANDS, ns, "check 1");
+    if !settled_storm(run, &mut node, &mut clients, life, storm_a) {
+        return;
+    }
+    check(run, &mut node, &mut clients, life, (ns, "check 1"));
+    if evicts || run.red() {
+        return;
+    }
+    let (act, cut) = drawn_act(&mut run.rng);
+    let moved = &INDEXES[below(&mut run.rng, INDEXES.len())];
+    let storm_b = (SHORT_STORM_COMMANDS, Moving::of(act, ns, moved), cut);
+    if !storm(run, &mut node, &mut clients, life, storm_b) {
+        return;
+    }
+    drop(clients);
+    run.power_off(node, "equiv-boot");
+    let Some(mut node) = run.start("equiv-boot") else { return };
+    rebuild_window(run, &mut node, ns, life);
+    if run.red() || !run.until(&mut node, "equiv-boot", Node::ready) {
+        return;
+    }
+    let mut clients = connect(run, &mut node);
+    redeclare(run, &mut node, ns, &mut clients);
+    if run.red() || !rest(run, &mut node, ns, "check 2") {
+        return;
+    }
+    check(run, &mut node, &mut clients, life, (ns, "check 2"));
+    let storm_c = (SHORT_STORM_COMMANDS, ns, "check 3");
+    if run.red() || !settled_storm(run, &mut node, &mut clients, life, storm_c) {
+        return;
+    }
+    check(run, &mut node, &mut clients, life, (ns, "check 3"));
+}
+
+/// One life of the scenario.
+#[must_use]
+pub fn run_equiv_scenario(seed: u64) -> EquivReport {
+    let scenario = DdlScenario { seed, cells: CELLS, docs: DOCS, step_ns_max: STEP_NS_MAX };
+    let observer = TraceObserver::default();
+    let mut life = Life::default();
+    let report = super::run_observed(&scenario, observer.clone(), |run, node| {
+        run_life(run, node, &mut life);
+    });
+    if report.violations.is_empty() {
+        life.owes("items_served", "the life", life.tally.items_served, 1);
+        life.owes("removes", "the life", life.tally.removes, 1);
+    }
+    EquivReport {
+        seed,
+        violations: report.violations,
+        tally: life.tally,
+        shortfalls: life.shortfalls,
+        scheduler_steps: report.scheduler_steps,
+        trace_hash: report.trace_hash,
+        state_hash: observer.seal().state_hash,
+    }
+}
+
+/// A single life's verdict: its shortfalls are its violations.
+#[must_use]
+pub fn run_equiv_single(seed: u64) -> EquivReport {
+    let mut report = run_equiv_scenario(seed);
+    for (count, lines) in std::mem::take(&mut report.shortfalls) {
+        for line in lines {
+            report.violations.push(Clause::named(count), line);
+        }
+    }
+    report
+}
+
+/// The CLI's arm: a single life, or a sweep whose shard judges engagement by
+/// its counts.
+#[must_use]
+pub fn run_cli(
+    seed: u64,
+    verify: crate::driver::Verify,
+    sweep: Option<&crate::driver::Sweep>,
+) -> crate::driver::Exit {
+    const NAME: &str = "m45-index-equiv";
+    if let Some(sweep) = sweep {
+        return crate::driver::run_sweep(NAME, sweep, EquivFold::default(), run_equiv_scenario);
+    }
+    crate::driver::run_single(seed, verify, run_equiv_single, |report| {
+        println!(
+            "inf-sim: scenario {NAME} seed {seed:#x}: {}, {} steps, hash {:#018x}",
+            report.tally.line(),
+            report.scheduler_steps,
+            report.trace_hash
+        );
+        Ok(())
+    })
+}
+
+/// A sweep's shard: each seed's shortfalls printed, more than one seed short
+/// of a count red (ADR-0119 D3's scope), and the counts a shard owes.
+#[derive(Default)]
+pub struct EquivFold {
+    seeds: u64,
+    short: BTreeMap<&'static str, u64>,
+    tally: EquivTally,
+    steps: u64,
+    steps_max: u64,
+}
+
+impl crate::driver::Fold for EquivFold {
+    type Report = EquivReport;
+
+    fn absorb(&mut self, report: &EquivReport) {
+        self.seeds += 1;
+        self.tally.absorb(&report.tally);
+        self.steps += report.scheduler_steps;
+        self.steps_max = self.steps_max.max(report.scheduler_steps);
+        for (&count, lines) in &report.shortfalls {
+            for line in lines {
+                eprintln!("inf-sim: seed {:#x} short: {line}", report.seed);
+            }
+            *self.short.entry(count).or_default() += 1;
+        }
+    }
+
+    fn coverage(&self) -> String {
+        let (steps, most) = (self.steps, self.steps_max);
+        format!(
+            "{} seeds, {}, {steps} steps, most a life {most}, short seeds by count {:?}",
+            self.seeds,
+            self.tally.line(),
+            self.short
+        )
+    }
+
+    fn manifest_tail(&self) -> String {
+        let short: u64 = self.short.values().sum();
+        let (steps, most) = (self.steps, self.steps_max);
+        format!("{} short_seeds={short} steps={steps} steps_max={most}", self.tally.line())
+    }
+
+    fn shard_end_clauses(&self) -> Vec<String> {
+        let over = self.short.iter().filter(|(_, seeds)| **seeds > 1);
+        let over = over.map(|(count, seeds)| {
+            format!("VACUOUS {count}: {seeds} seeds of {} short", self.seeds)
+        });
+        let owed = self.tally.of_a_shard().into_iter();
+        let owed = owed
+            .filter(|&(_, met)| met == 0 && self.seeds >= SHARD_SEEDS_JUDGED)
+            .map(|(count, _)| format!("VACUOUS {count}: none in {} seeds", self.seeds));
+        over.chain(owed).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EquivFold, EquivReport, EquivTally, SHARD_SEEDS_JUDGED};
+    use crate::driver::Fold;
+
+    fn report(short: &[&'static str], tally: EquivTally) -> EquivReport {
+        let shortfalls = short.iter().map(|&count| (count, vec![String::new()])).collect();
+        EquivReport { shortfalls, tally, ..EquivReport::default() }
+    }
+
+    /// One seed short of a count is a shard's allowance and a second is red;
+    /// a count the shard itself owes is red at zero, once enough seeds ran.
+    #[test]
+    fn a_shard_judges_its_counts() {
+        let met = EquivTally {
+            refused_unready: 1,
+            coerced: 1,
+            inexact: 1,
+            sparse: 1,
+            zeros: 1,
+            expired: 1,
+            evicted: 1,
+            ..EquivTally::default()
+        };
+        let mut fold = EquivFold::default();
+        fold.absorb(&report(&["removes"], met));
+        assert!(fold.shard_end_clauses().is_empty());
+        fold.absorb(&report(&["removes"], met));
+        assert_eq!(fold.shard_end_clauses(), ["VACUOUS removes: 2 seeds of 2 short"]);
+        let mut fold = EquivFold::default();
+        for _ in 0..SHARD_SEEDS_JUDGED {
+            assert!(fold.shard_end_clauses().is_empty());
+            fold.absorb(&report(&[], EquivTally { zeros: 0, ..met }));
+        }
+        assert_eq!(fold.shard_end_clauses(), ["VACUOUS zeros: none in 8 seeds"]);
+    }
+}

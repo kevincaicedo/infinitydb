@@ -151,6 +151,35 @@ fn nodelist<'v>(steps: &[Step], root: &'v Value) -> Vec<&'v Value> {
     nodes
 }
 
+/// What the scan met on its way to the rows: the kinds of value an index
+/// admits changed, or refuses, so a run can say its corpus held them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Met {
+    /// An integer in an `f64` index or an integral `f64` in an `i64` one.
+    pub(crate) coerced: u64,
+    /// A −0.0, whose row is 0.0's.
+    pub(crate) zeros: u64,
+    pub(crate) inexact: u64,
+    pub(crate) sparse: u64,
+    pub(crate) too_long: u64,
+}
+
+impl Met {
+    fn note(&mut self, key_type: IndexKeyType, value: &Value) {
+        let kept = typed_of_value(key_type, value);
+        match (kept, value) {
+            (Ok(Typed::I64(_)), Value::F64(_)) | (Ok(Typed::F64(_)), Value::I64(_)) => {
+                self.coerced += 1;
+            }
+            (Ok(_), Value::F64(f)) if f.to_bits() == (-0.0f64).to_bits() => self.zeros += 1,
+            (Ok(_), _) => {}
+            (Err(KeySkip::Inexact), _) => self.inexact += 1,
+            (Err(KeySkip::TooLong), _) => self.too_long += 1,
+            (Err(KeySkip::Sparse | KeySkip::NotANumber), _) => self.sparse += 1,
+        }
+    }
+}
+
 /// A matched node as an index of `key_type` admits it, or why it has no row.
 /// A container is never a key.
 fn typed_of_value(key_type: IndexKeyType, value: &Value) -> Result<Typed, KeySkip> {
@@ -211,11 +240,7 @@ fn utf8_of_key(key: &[u8]) -> Option<String> {
 }
 
 /// What one cell's documents derive under `path` as a `key_type` index, in
-/// the type's order then by reference: the scan is the read-only digest walk
-/// a checkpoint reads the store by.
-///
-/// # Panics
-/// On a path [`steps_of`] does not read: a harness's constant.
+/// the type's order then by reference.
 pub(crate) fn truth_rows(
     ks: &Keyspace,
     ns: NsId,
@@ -223,24 +248,51 @@ pub(crate) fn truth_rows(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> Vec<Row> {
+    truth(ks, ns, path, key_type, now).rows
+}
+
+/// One cell's truth, and what its scan met.
+#[derive(Debug, Default)]
+pub(crate) struct Truth {
+    pub(crate) rows: Vec<Row>,
+    /// Documents scanned, an expired one not among them.
+    pub(crate) docs: u64,
+    pub(crate) met: Met,
+}
+
+/// [`truth_rows`] with its scan's counts: the scan is the read-only digest
+/// walk a checkpoint reads the store by.
+///
+/// # Panics
+/// On a path [`steps_of`] does not read: a harness's constant.
+pub(crate) fn truth(
+    ks: &Keyspace,
+    ns: NsId,
+    path: &str,
+    key_type: IndexKeyType,
+    now: Nanos,
+) -> Truth {
     let steps = steps_of(path).expect("a path of the harness's index grammar");
     // A numbered database's store is not a named namespace's.
     let numbered = || usize::try_from(ns.0).ok().and_then(|db| ks.db(db));
-    let Some(store) = ks.ns_store(ns).or_else(numbered) else { return Vec::new() };
+    let Some(store) = ks.ns_store(ns).or_else(numbered) else { return Truth::default() };
     // An entry is a (value, document) pair once, however many matches yield it.
     let mut rows = BTreeSet::new();
+    let mut scanned = Truth::default();
     let mut cursor = 0u64;
     loop {
         cursor = store.digest_checkpoint_images(cursor, 128, now, |key, image, _expire| {
             let CheckpointImage::JsonDoc { idoc, .. } = image else { return };
             let document = from_tape(&TapeDoc::from_validated_bytes(idoc));
             let entry_ref = ks.hasher().hash(key);
+            scanned.docs += 1;
             for node in nodelist(&steps, &document) {
+                scanned.met.note(key_type, node);
                 rows.extend(typed_of_value(key_type, node).map(|value| (value, entry_ref)));
             }
         });
         if cursor == 0 {
-            return rows.into_iter().collect();
+            return Truth { rows: rows.into_iter().collect(), ..scanned };
         }
     }
 }

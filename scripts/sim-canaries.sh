@@ -1776,6 +1776,9 @@ ordered_rows=(
   # with the last chunk and the FIN in one reap, one behind a held reply.
   "inf_canary_eof_closes_at_once m0-capacity half-close-unanswered --close-leg half-close-eof-with-data"
   "inf_canary_eof_closes_at_once m0-capacity half-close-unanswered --close-leg half-close"
+  # The equivalence run with no statement sent: its trees compared alone. The row names the
+  # count.
+  "inf_canary_equiv_vacuous m45-index-equiv probes_sent"
   # An `always` write whose verdict is an error reply leaves at once, not gated (ADR-0177 D6).
   # Planted, the error waits as a verdict for the next record's `seq`, and so for the hold.
   "inf_canary_error_reply_gated m0-capacity error-held --close-leg gated-error"
@@ -2106,6 +2109,7 @@ ordered_rows=(
   # A write takes its document's old row out of a converged tree (ADR-0139 D2). Planted, the
   # bracket keeps every second one: a served tree holds rows of no document.
   "inf_canary_maint_skips_delete m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_maint_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
   # the active one, whose name a cut can take.
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
@@ -2147,6 +2151,8 @@ ordered_rows=(
   "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
   # The same plant across four cells under writes: an untouched document emitted twice.
   "inf_canary_merge_past_safe_bound m45-ql-storm ql-untouched:"
+  # And over typed ranges past one page, after a power cut's rebuild too.
+  "inf_canary_merge_past_safe_bound m45-index-equiv equiv-probe: --sweep 96 --seed 0xD5EE0000"
   # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
   # error, never `Done`. Planted, the stuck arms close the page `Done`.
   "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model a_step_before_the_stubs_answer_is_stuck assertion"

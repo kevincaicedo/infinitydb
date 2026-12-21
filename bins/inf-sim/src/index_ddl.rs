@@ -30,9 +30,11 @@
 //! Every row asserts its own engagement.
 //!
 //! `m45-ddl-cut` ([`cut`]) is the sweep's half: one life a seed, its power cut
-//! drawn from the programs' stages.
+//! drawn from the programs' stages. `m45-index-equiv` ([`equiv`]) drives the
+//! same node under typed indexes, judged by the documents alone.
 
 mod cut;
+pub mod equiv;
 
 pub use cut::{CUT_POINTS, Landing, run_ddl_cut_scenario};
 
@@ -66,6 +68,9 @@ const HOST_INDEX: IndexId = IndexId(63);
 const RESERVE: &[u8] = b"-OOM index reservation refused\r\n";
 /// `CapacityBusy(Index)`: a write meeting an index whose rebuild is asked.
 const BUSY: &[u8] = b"-TRYAGAIN index capacity in use\r\n";
+/// The refusals of a write that meets an index a DDL is moving: its rebuild
+/// asked or walking, or its copy closed.
+const LIMIT_LINES: [&[u8]; 2] = [BUSY, b"-ERR index limit reached\r\n"];
 /// The path every index of both scenarios declares: a string in every
 /// document (the corpus's `price` is a number, which a `string` index never
 /// holds), so each tree holds an entry a document.
@@ -245,6 +250,12 @@ impl Run<'_> {
     }
 
     fn reboot(&mut self, what: &'static str) -> Option<Node> {
+        let mut node = self.start(what)?;
+        self.until(&mut node, what, Node::ready).then_some(node)
+    }
+
+    /// A boot begun: its recovery has taken no step.
+    fn start(&mut self, what: &'static str) -> Option<Node> {
         self.report.boots += 1;
         let base = base(&BackfillScenario {
             seed: self.scenario.seed,
@@ -253,7 +264,7 @@ impl Run<'_> {
             step_ns_max: self.scenario.step_ns_max,
         });
         match boot(&base, PathBuf::from(DIR), &self.disk, &self.clock, &self.observer) {
-            Ok(mut node) => self.until(&mut node, what, Node::ready).then_some(node),
+            Ok(node) => Some(node),
             Err(err) => {
                 self.report.violations.push_named(what, format!("boot failed: {err}"));
                 None
@@ -262,6 +273,11 @@ impl Run<'_> {
     }
 
     fn cut(&mut self, node: Node, what: &'static str) -> Option<Node> {
+        self.power_off(node, what);
+        self.reboot(what)
+    }
+
+    fn power_off(&mut self, node: Node, what: &'static str) {
         let salt = self.report.cuts.len() as u64;
         self.observer.power_cut(
             &self.disk,
@@ -272,7 +288,6 @@ impl Run<'_> {
         self.report.cuts.push(what.to_owned());
         self.trace.extend_from_slice(what.as_bytes());
         self.model.boot();
-        self.reboot(what)
     }
 
     /// A key of the corpus that cell `cell` owns.
@@ -545,7 +560,11 @@ fn corpus(
 /// A life of a scenario: its rows, run on the node the setup booted.
 type Life = fn(&mut Run<'_>, Node);
 
-fn run_observed(scenario: &DdlScenario, observer: TraceObserver, life: Life) -> DdlReport {
+fn run_observed(
+    scenario: &DdlScenario,
+    observer: TraceObserver,
+    life: impl FnOnce(&mut Run<'_>, Node),
+) -> DdlReport {
     let mut run = Run {
         scenario,
         rng: SplitMix64::new(scenario.seed ^ 0x1D_D1),

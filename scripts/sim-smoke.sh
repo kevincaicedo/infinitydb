@@ -174,6 +174,9 @@ rows=(
   # The same programs cut at a drawn stage, ADR-0216 D3 to D8; `just
   # durable-sweep` runs the row's 10,000 seeds.
   "m45-ddl-cut --verify-determinism"
+  # Four typed indexes under path verbs, deadlines, a rebuild and a power cut: each served
+  # tree, in its order, and each drained statement against the documents' own derivation.
+  "m45-index-equiv --verify-determinism"
   "m45-push-order --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under

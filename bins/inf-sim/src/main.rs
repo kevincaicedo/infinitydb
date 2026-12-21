@@ -475,6 +475,11 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // Four typed indexes against the documents they index: trees, statements and refusals.
+    if scenario_name == "m45-index-equiv" {
+        let exit = inf_sim::index_ddl::equiv::run_cli(seed, determinism, sweep.as_ref());
+        std::process::exit(exit.code());
+    }
     // `INF.QL` under writes, index DDL and expiry: a shadow of each cell's applied writes.
     if matches!(scenario_name.as_str(), "m45-ql-storm" | "m45-ql-ddl" | "m45-ql-ttl") {
         let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
