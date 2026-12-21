@@ -40,9 +40,16 @@ pub const LINES_QUEUED_MAX: usize = 1_024;
 pub const LINE_BYTES_MAX: usize = 4_096;
 
 /// Milliseconds an exit waits for one write to standard error that does not
-/// return, a full pipe nobody reads, and its whole wait past the node's own
-/// bound on a stop (ADR-0231 D3). Unit: milliseconds per exit. Owner:
-/// `lines::end`. Crossing: the line is given up and the exit status kept.
+/// return, a full pipe nobody reads: 3,000, past the 2 s the kernel can hold a
+/// thread at its return from a write (its group over `memory.high`). That
+/// write's bytes are out, and the line behind it is only late. Unit:
+/// milliseconds per write. Owner: `lines::end`. Crossing: the line is given up
+/// and the exit status kept.
+pub const LINE_HELD_MS: u64 = 3_000;
+
+/// Milliseconds of an exit's whole wait past the node's own bound on a stop
+/// (ADR-0231 D3). Unit: milliseconds per exit. Owner: `lines::end`. Crossing:
+/// the line is given up and the exit status kept.
 pub const LINE_WAIT_MS: u64 = 1_000;
 
 /// Milliseconds an exit waits for a line that no write holds, one that is only

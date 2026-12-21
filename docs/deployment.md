@@ -213,12 +213,13 @@ at most 1 s for its last line to be written.
   closed, on a full disk, or a full pipe nobody reads loses lines and stops
   nothing: the node boots, serves, stops with its status and fails with its
   status. `INFO stats` counts the lines not written in
-  `stderr_lines_unwritten`: a number that stays is a dead log. An exit waits
-  1 s for a write that does not return and up to 10 s for a line that is only
-  late. A `SIGKILL` loses the lines said in the last moments. The last words of
-  a stack overflow, a failed allocation or a panic within a panic are written
-  by the thread that ends, so a full pipe can hold that thread; a stop still
-  ends the node.
+  `stderr_lines_unwritten`, a lost one for good: a number that stays above 0
+  is a log that is dead, or was. An exit waits 3 s for a write that does not
+  return and up to 10 s for a line that is only late, and a panic as long
+  again for its own words first. A `SIGKILL` loses the lines said in the last
+  moments. The last words of a stack overflow, a failed allocation or a panic
+  within a panic are written by the thread that ends, so a full pipe can hold
+  that thread; a stop still ends the node.
 
 - **The manager's margin.** Give the process manager the timeout and 7 s, more
   on a node that holds tens of GiB, whose memory the kernel frees before the

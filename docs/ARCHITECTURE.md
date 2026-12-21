@@ -177,7 +177,7 @@ stop: past it, it ends the process whatever the cells do.
 hands it a line and goes on, so a log that is closed, on a full disk, or a full
 pipe nobody reads costs the node that line and neither ends a cell nor holds
 one. A thread that ends the node waits for its last line: up to 10 s for a
-late one, 1 s for one whose write does not return, and no more than 1 s past
+late one, 3 s for one whose write does not return, and no more than 1 s past
 the node's bound on a stop.
 
 **Boot.** `main` parses flags (there is no config file) and owns the data
@@ -1543,8 +1543,9 @@ its capacity now, which a slab that retires worn-out slots lowers.
 
 `stderr_lines_unwritten`, in `stats`, is the whole node's: the lines said and
 not written to standard error, read once a second. 0, or a line in flight, is a
-log that is read. A number that stays says that the log is dead and the node is
-not: a waiting line leaves the count once it is written, a lost one never does.
+log that is read. A number that stays above 0 says that the log is dead, or
+was, and the node is not: a waiting line leaves the count once it is written, a
+lost one never does.
 
 The tripwires are always on, and turning them off is only possible in an
 A/B build that proves they cost nothing: SQEs per submit, CQEs per reap,

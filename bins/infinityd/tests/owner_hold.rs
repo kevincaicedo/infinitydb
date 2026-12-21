@@ -12,6 +12,8 @@
 //! once. The test holds the directory's lock as a dead life's ring would.
 #![cfg(target_os = "linux")]
 
+#[path = "support/full_pipe.rs"]
+mod full_pipe;
 #[path = "support/hang.rs"]
 mod hang;
 #[path = "support/node.rs"]
@@ -704,9 +706,31 @@ fn writes_until_gone(mut client: Client, at: usize, begun: &AtomicU32) {
 /// begins to exit say what it dropped, and no clock does.
 #[test]
 fn a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open() {
-    let refused = std::thread::spawn(|| {
+    beside_refused_ring_pages(|| a_panicked_cell(Reader::Gone));
+}
+
+/// The same over a full pipe: the panic's own words cannot be written, and the
+/// node ends with its status all the same. std's hook would hold the cell in
+/// its write for good, so what is red is the wait for the exit's start.
+#[test]
+fn a_panicked_cell_ends_the_node_behind_a_full_pipe() {
+    beside_refused_ring_pages(|| a_panicked_cell(Reader::Stopped));
+}
+
+/// What the reader of a node's error output did before the panic.
+#[derive(Clone, Copy)]
+enum Reader {
+    /// It has closed the pipe: each write fails.
+    Gone,
+    /// It holds the pipe and reads no more, and the pipe is full: each write
+    /// waits.
+    Stopped,
+}
+
+fn beside_refused_ring_pages(test: fn()) {
+    let refused = std::thread::spawn(move || {
         refuse_ring_pages();
-        a_panicked_cell();
+        test();
     });
     if let Err(red) = refused.join() {
         std::panic::resume_unwind(red);
@@ -723,7 +747,7 @@ fn refuse_ring_pages() {
     refuse(libc::SYS_mprotect, &[(1, bytes), (2, access)], libc::ENOMEM);
 }
 
-fn a_panicked_cell() {
+fn a_panicked_cell(reader: Reader) {
     let dir = scratch("panic").join("data");
     let (mut said, says) = std::io::pipe().expect("pipe");
     let stderr = says.try_clone().expect("a second writer");
@@ -758,9 +782,18 @@ fn a_panicked_cell() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let exiting = AtExit::asked_of(&boot, "cell-0");
-    drop(said);
-    // No copy of the reader is left, in a child another test starts either.
-    assert_ne!(polled(&says, 0) & libc::POLLERR, 0);
+    let _unread = match reader {
+        Reader::Gone => {
+            drop(said);
+            // No copy of the reader is left, in a child another test starts either.
+            assert_ne!(polled(&says, 0) & libc::POLLERR, 0);
+            None
+        }
+        Reader::Stopped => {
+            full_pipe::fill(&said);
+            Some(said)
+        }
+    };
     // The first write of the tiered namespace takes its ring's first page.
     let panics = std::thread::spawn(move || client.set_until_gone(b"key", b"value"));
     exiting.reached();

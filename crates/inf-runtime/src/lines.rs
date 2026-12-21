@@ -5,7 +5,7 @@
 //! and waits when its write waits. A line not written is counted
 //! ([`unwritten`]) and changes nothing else.
 //!
-//! A thread that ends the node waits for its last line ([`end`]), 1 s for one
+//! A thread that ends the node waits for its last line ([`end`]), 3 s for one
 //! that cannot be written. No data path says a line or reads one (L1): the
 //! queue's sender is a process-wide static set once, as the stop flag is.
 //!
@@ -22,14 +22,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
-use crate::limits::{LINE_BYTES_MAX, LINE_LATE_MS, LINE_WAIT_MS, LINES_QUEUED_MAX};
+use crate::limits::{LINE_BYTES_MAX, LINE_HELD_MS, LINE_LATE_MS, LINE_WAIT_MS, LINES_QUEUED_MAX};
 
 /// How long an exit waits for its line, late or not: the `within` of an exit
 /// that has no bound of its own.
 pub const LINE_LATE: Duration = Duration::from_millis(LINE_LATE_MS);
 
-/// How long an exit waits for one write that does not return, and its whole
-/// wait where the node's own bound has passed.
+/// How long an exit waits for one write that does not return.
+const LINE_HELD: Duration = Duration::from_millis(LINE_HELD_MS);
+
+/// How long an exit waits where the node's own bound has passed: its `within`.
 pub const LINE_WAIT: Duration = Duration::from_millis(LINE_WAIT_MS);
 
 /// The time between two looks of a waiting exit at the queue and the writer.
@@ -61,10 +63,10 @@ pub fn say(line: String) {
 }
 
 /// Ends the process with `status` once `line` is written or given up: at the
-/// first of the line written or lost, one write that has not returned for
-/// [`LINE_WAIT`], and `within`. Every other thread ends where it stands.
+/// first of the line written or lost, one write that has not returned for 3 s
+/// (`LINE_HELD_MS`), and `within`. Every other thread ends where it stands.
 pub fn end(status: i32, line: String, within: Duration) -> ! {
-    let waits = Waits { write_held: LINE_WAIT, within };
+    let waits = Waits { write_held: LINE_HELD, within };
     LINES.last(line, waits, &mut standard_error());
     crate::signal::end_process(status)
 }
@@ -225,7 +227,7 @@ impl Lines {
             }
             return;
         }
-        let waits = Waits { write_held: LINE_WAIT, within: LINE_LATE };
+        let waits = Waits { write_held: LINE_HELD, within: LINE_LATE };
         if asked {
             let _ = self.hand_over(self.line(message + "\n", None), out);
             self.last(trace(), waits, out);
@@ -524,18 +526,23 @@ mod tests {
     }
 
     /// The hook hands over the thread, the place and the text, waits for them,
-    /// and returns to the unwind.
+    /// and returns to the unwind. A hook is the process's, so a panic of any
+    /// other test's thread goes where it went before.
     #[test]
     fn a_panic_is_said_with_its_thread_place_and_text() {
         let (lines, took) = scripted(Vec::new(), usize::MAX);
-        let before = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|info| lines.panicked(info, &mut Refused)));
+        let before = Arc::new(std::panic::take_hook());
+        let others = Arc::clone(&before);
+        std::panic::set_hook(Box::new(move |info| match std::thread::current().name() {
+            Some("a-cell") => lines.panicked(info, &mut Refused),
+            _ => others(info),
+        }));
         let ended = std::thread::Builder::new()
             .name("a-cell".to_owned())
             .spawn(|| panic!("the text {}", 7))
             .expect("spawn")
             .join();
-        std::panic::set_hook(before);
+        std::panic::set_hook(Box::new(move |info| before(info)));
         assert!(ended.is_err());
         let said = String::from_utf8(took.lock().expect("took").clone()).expect("utf-8");
         assert!(said.starts_with("thread 'a-cell' panicked at "), "{said}");

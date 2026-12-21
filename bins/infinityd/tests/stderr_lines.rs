@@ -15,6 +15,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
+#[path = "support/full_pipe.rs"]
+mod full_pipe;
 #[path = "support/hang.rs"]
 mod hang;
 #[path = "support/node.rs"]
@@ -22,10 +24,8 @@ mod node;
 #[path = "support/resp_client.rs"]
 mod resp_client;
 
-use std::io::{ErrorKind, PipeReader, Read as _, Write as _};
+use std::io::{PipeReader, Read as _, Write as _};
 use std::net::TcpStream;
-use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -217,7 +217,7 @@ fn info(port: u16, name: &str) -> u64 {
 fn broken(kind: StandardError, pipe: Option<PipeReader>) -> Option<PipeReader> {
     match (kind, pipe) {
         (StandardError::PipeFull, Some(pipe)) => {
-            fill(&pipe);
+            full_pipe::fill(&pipe);
             Some(pipe)
         }
         (StandardError::PipeClosed, pipe) => {
@@ -228,30 +228,19 @@ fn broken(kind: StandardError, pipe: Option<PipeReader>) -> Option<PipeReader> {
     }
 }
 
-/// Fills the pipe `reads` is the read end of, a byte a write, so no page of it
-/// keeps room: full is `EAGAIN`, never a count of bytes. The writes go through
-/// an open of the pipe's own, so `O_NONBLOCK` is this end's alone: a duplicate
-/// would share the flag with the node, whose writes would fail, not wait.
-fn fill(reads: &PipeReader) {
-    let path = format!("/proc/self/fd/{}", reads.as_raw_fd());
-    let mut writes = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .expect("the pipe opens again");
-    let full = loop {
-        if let Err(error) = writes.write_all(b"#") {
-            break error;
-        }
-    };
-    assert_eq!(full.kind(), ErrorKind::WouldBlock, "the pipe's fill: {full}");
-}
-
-/// `test` over the four standard errors, side by side, a node each. One red
-/// names every standard error that is red and its text.
-fn over_each(red: &str, test: fn(StandardError)) {
+/// `test` over the four standard errors, side by side, a node and a data
+/// directory each. One red names every standard error that is red and its text.
+/// A green run's directory goes once its nodes are reaped, a red one's stays.
+fn over_each(red: &str, tag: &str, test: fn(StandardError, &Path)) {
     let reds: Vec<String> = std::thread::scope(|scope| {
-        let runs = EACH.map(|kind| (kind, scope.spawn(move || test(kind))));
+        let runs = EACH.map(|kind| {
+            let dir = data_root(tag, kind);
+            let run = move || {
+                test(kind, &dir);
+                std::fs::remove_dir_all(&dir).expect("a green run's data directory");
+            };
+            (kind, scope.spawn(run))
+        });
         runs.into_iter()
             .filter_map(|(kind, run)| {
                 let panicked = run.join().err()?;
@@ -277,21 +266,20 @@ fn data_root(tag: &str, kind: StandardError) -> PathBuf {
 /// node or holds it.
 #[test]
 fn a_node_boots_whatever_its_standard_error() {
-    over_each("BROKEN_STDERR_BOOT:", |kind| {
-        let mut server = Server::spawn(&data_root("boot", kind), kind, true);
+    over_each("BROKEN_STDERR_BOOT:", "boot", |kind, dir| {
+        let mut server = Server::spawn(dir, kind, true);
         server.serves();
     });
 }
 
 /// `SIGTERM` drains the node, exit 0: every acknowledged write is in the stop
 /// checkpoint, so the next boot replays no record. The full pipe holds the
-/// last line's write, which `main` gives up after 1 s with its status kept.
+/// last line's write, which `main` gives up after 3 s with its status kept.
 #[test]
 fn a_stop_drains_whatever_its_standard_error() {
     const KEYS: usize = 200;
-    over_each("BROKEN_STDERR_STOP:", |kind| {
-        let dir = data_root("stop", kind);
-        let mut server = Server::boot(&dir, kind);
+    over_each("BROKEN_STDERR_STOP:", "stop", |kind, dir| {
+        let mut server = Server::boot(dir, kind);
         let mut client = server.connect();
         client.ok(&[b"INF.NS", b"CREATE", b"acked", b"MODE", b"durable", b"FSYNC", b"everysec"]);
         client.ok(&[b"INF.NS", b"USE", b"acked"]);
@@ -306,7 +294,7 @@ fn a_stop_drains_whatever_its_standard_error() {
         assert_eq!(status.code(), Some(0), "the stop ended with {status}");
         drop(server);
 
-        let server = Server::boot(&dir, StandardError::PipeRead);
+        let server = Server::boot(dir, StandardError::PipeRead);
         let mut client = server.connect();
         client.ok(&[b"INF.NS", b"USE", b"acked"]);
         let kept = client.call(&[b"DBSIZE"]);
@@ -322,9 +310,8 @@ fn a_stop_drains_whatever_its_standard_error() {
 /// is read it comes back to 0.
 #[test]
 fn a_failed_checkpoint_line_costs_no_cell() {
-    over_each("BROKEN_STDERR_CKPT:", |kind| {
-        let dir = data_root("ckpt", kind);
-        let server = Server::boot(&dir, kind);
+    over_each("BROKEN_STDERR_CKPT:", "ckpt", |kind, dir| {
+        let server = Server::boot(dir, kind);
         let mut client = server.connect();
         client.ok(&[b"INF.NS", b"CREATE", b"kept", b"MODE", b"durable", b"FSYNC", b"everysec"]);
         // A directory at each of the next staging names: the staging file's
@@ -376,9 +363,8 @@ fn a_failed_checkpoint_line_costs_no_cell() {
 /// standard error, and its line on the one that is read.
 #[test]
 fn a_refused_swap_ends_the_node_whatever_its_standard_error() {
-    over_each("BROKEN_STDERR_SWAP:", |kind| {
-        let dir = data_root("swap", kind);
-        let mut server = Server::boot(&dir, kind);
+    over_each("BROKEN_STDERR_SWAP:", "swap", |kind, dir| {
+        let mut server = Server::boot(dir, kind);
         // A directory where the swap stages: its creation fails for root too.
         std::fs::create_dir(dir.join("META.new")).expect("META.new");
         let mut asks = TcpStream::connect(("127.0.0.1", server.ports[0])).expect("connect");

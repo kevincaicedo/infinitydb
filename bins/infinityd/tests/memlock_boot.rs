@@ -97,11 +97,17 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         .local_addr()
         .expect("probe address")
         .port();
-    // One file for every boot of this process: they run one at a time.
+    // One file for every boot of this process: they run one at a time. Each
+    // removes it once its text is read.
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/e2e-memlock-boot");
     std::fs::create_dir_all(&dir).expect("the test's directory");
     let said = dir.join(format!("stderr-{}", std::process::id()));
     let text = || String::from_utf8_lossy(&std::fs::read(&said).unwrap_or_default()).into_owned();
+    let whole = || {
+        let whole = text();
+        std::fs::remove_file(&said).expect("the boot's stderr file");
+        whole
+    };
     let command = NodeBinary::built_or("INF_MEMLOCK_BOOT_BIN")
         .command()
         .ulimit(Ulimit::LockedKib(memlock_kib))
@@ -126,7 +132,7 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
     if !served {
         // A reset can precede the failing cell's stderr line; let it exit.
         wait_for_exit(&mut node, &deadline);
-        return Boot::Exited(text());
+        return Boot::Exited(whole());
     }
     // `capabilities` is said before `listening on`, by the same cell; the
     // caller reads the first, and the assertion below the second.
@@ -139,7 +145,7 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         std::thread::sleep(Duration::from_millis(1));
     }
     drop(node);
-    let stderr = text();
+    let stderr = whole();
     // The answer came from this boot's node, not a process that took the
     // port between the probe bind and the boot.
     assert!(stderr.contains(&listening), "another server: {stderr}");
