@@ -467,10 +467,12 @@ pub struct NodeState {
     pub conn_stash_closes: Cell<u64>,
     pub conn_stash_alloc_refused: Cell<u64>,
     pub conn_carry_bytes_max: Cell<u64>,
-    /// The bytes reserved for the occupied slots' queues, 32 KiB a slot at
-    /// its admission (ADR-0229 D7). Not resident bytes: an idle queue holds
-    /// the page its block begins in, and those the heap had written there
-    /// before it, so `conn_state_bytes`, which the resident attribution
+    /// The bytes reserved for the occupied slots' queues, 37,408 B a slot at
+    /// its admission (ADR-0229 D7): the backing's, which is more than the
+    /// cap's entries take. Not resident bytes: the whole pages inside go
+    /// back to the kernel at the admission, an idle queue holds the page its
+    /// block begins in, and a queue that filled keeps what it wrote until
+    /// its close, so `conn_state_bytes`, which the resident attribution
     /// sums, leaves them out.
     pub conn_queue_reserved_bytes: Cell<u64>,
     /// Accepts refused because their queue could not be built, answered as

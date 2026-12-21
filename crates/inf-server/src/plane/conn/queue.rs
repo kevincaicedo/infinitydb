@@ -5,6 +5,7 @@
 use inf_foundation::bounded::{CapCensus, CapError, CappedDeque, Reserve, Reserved};
 
 use super::*;
+use crate::limits::CONN_QUEUE_BACKING_ENTRIES;
 
 /// A connection queue's entry: a command PARSE deferred to the pump, or a
 /// reply PARSE wrote while the pump owed the connection earlier replies (a
@@ -34,6 +35,15 @@ impl Queued {
         }
     }
 }
+
+/// The most a request may ask of the musl size class that serves a queue's
+/// backing: 2,340 units of 16 B, less the 4 B the allocator keeps.
+const MUSL_CLASS_REQUEST_BYTES_MAX: usize = 2_340 * 16 - 4;
+
+const _: () = assert!(
+    MUSL_CLASS_REQUEST_BYTES_MAX / size_of::<Queued>() == CONN_QUEUE_BACKING_ENTRIES,
+    "a connection queue's backing fills its musl size class"
+);
 
 /// A connection's queue, oldest entry first, with its byte account. Its cap
 /// is the count's mark (ADR-0229 D7), its backing reserved at admission, so
@@ -91,14 +101,25 @@ impl core::ops::Deref for HeldCmd {
 }
 
 impl ConnQueue {
-    /// What an admitted connection's queue reserves: its cap's entries.
+    /// What an admitted connection's queue reserves: its backing, more than
+    /// its cap's entries.
     pub(in crate::plane) const RESERVED_BYTES: usize =
-        crate::limits::CONN_QUEUE_ENTRIES_HIGH_WATER * size_of::<Queued>();
+        CONN_QUEUE_BACKING_ENTRIES * size_of::<Queued>();
 
     /// An admitted connection's queue, empty; an error when the allocator
-    /// refuses its backing.
+    /// refuses its backing. An idle queue writes none of it, so its whole
+    /// pages go back to the kernel here: any a freed buffer wrote before
+    /// would stay resident for the connection's life. An entry faults in the
+    /// page it lies on, once.
     pub(in crate::plane) fn build(census: &Rc<CapCensus>) -> Result<ConnQueue, CapError> {
-        let entries = CappedDeque::new(crate::limits::CONN_QUEUE, census)?;
+        let cap = crate::limits::CONN_QUEUE;
+        let entries =
+            CappedDeque::new_unwritten(cap, CONN_QUEUE_BACKING_ENTRIES, census, |slots| {
+                // Canary: the reserve keeps the pages the heap left under it.
+                if !cfg!(inf_canary_conn_reserve_kept) {
+                    inf_alloc::pages::release_pages(slots);
+                }
+            })?;
         Ok(ConnQueue { entries, bytes: QueueBytes::default() })
     }
 
@@ -239,7 +260,7 @@ mod tests {
     /// holds beside its account; and an entry's stride, which the queue's backing is made of.
     #[test]
     fn a_queued_commands_capacity_is_its_bytes_and_a_pool_buffer() {
-        assert_eq!(size_of::<Queued>(), 32, "the backing is 32 KiB a connection");
+        assert_eq!(ConnQueue::RESERVED_BYTES, 37_408, "the backing's bytes a connection");
         for recycled in [0, 64, super::CMD_POOL_BUF_CAP] {
             for value in [0, 1, 4_000, 4_096, 5_000, 8_192, 70_000, 1 << 20] {
                 let wire = super::wire_rig::frame(&[b"SET", b"k", &vec![b'v'; value]]);

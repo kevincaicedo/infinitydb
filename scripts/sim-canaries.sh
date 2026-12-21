@@ -1519,6 +1519,9 @@ ordered_rows=(
   # its first reply returns and vacates its slot, the socket left open, and the admitted reader
   # outnumbers its cell's slots.
   "inf_canary_conn_owner_lost m0-capacity conn-under-clients --close-leg close"
+  # ADR-0229 D7: an accept gives back the whole pages of its queue's reserve, which an idle
+  # connection never writes. Planted, it keeps those a freed buffer wrote.
+  "inf_canary_conn_reserve_kept crate-test inf-server test:idle_connection_pages an_idle_connection_holds_a_page_of_its_reserve reserve-resident:"
   # A slot stays occupied until its pump returns, so the conn tasks alive equal the occupied
   # slots at every step (O1). Planted, the slot is vacated at Closed, before its pump returns,
   # and O1 reads fewer slots than tasks.
@@ -1724,6 +1727,9 @@ ordered_rows=(
   # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
   # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
   "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
+  # ADR-0151 D6: a capped deque built over slots its host will not write soon lends them all,
+  # once, before an entry, so the host gives their pages back. Planted, it lends none.
+  "inf_canary_deque_lends_no_slot crate-test inf-foundation lib the_loan_is_every_slot_and_the_cap_is_not_the_backing slots-unlent:"
   # The divert parks an origin's durable apply behind its pump while the pump is applying or
   # holds its work (ADR-0083 D1), so an origin has one open gated slot, its back (ADR-0177 D6).
   # Planted, the queue alone diverts: a flat write runs inline while a tiered write of the same
@@ -2830,6 +2836,11 @@ ordered_rows=(
   # written (ADR-0194 D1's second note). Planted, it moves the occupant out as a take does and
   # drops it off its slot, at another address than the one the slab lent.
   "inf_canary_release_moves_occupant crate-test inf-foundation lib release_drops_the_occupant_where_it_lies release-moved"
+  # A loan's whole pages go back to the kernel and no byte beside it moves (the connection queue's
+  # reserve, ADR-0229 D7). Planted, the call is not made; or the range is rounded outward, over
+  # the neighbours' bytes in its first and last page.
+  "inf_canary_release_pages_none crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves pages-kept:"
+  "inf_canary_release_pages_outward crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves neighbour-moved:"
   # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
   # as a command's and refuses past the ceiling, and a delta the log holds
   # fails at boot.
@@ -3304,6 +3315,9 @@ ordered_rows=(
   "inf_canary_ser_yield_early crate-test inf-doc lib sliced_steps_equal_the_whole_run_at_every_budget_pair a yield wrote nothing"
   # A step that yields under a bounded entry is not the value's end. Planted, it is taken for it.
   "inf_canary_ser_yield_is_ok crate-test inf-doc lib the_bounded_mapping_agrees_with_the_frozen_walker_at_every_limit the bounded verdict differs"
+  # ADR-0151 D6: a deque over 8 KiB built while its cell serves lends its slots. Planted, the
+  # constructor that lends to nobody never asks the size.
+  "inf_canary_serving_backing_unasked crate-test inf-foundation lib a_large_backing_made_while_serving_lends_its_slots backing-unasked:"
   # A holder's removal stops on its meter only under a lowered start (ADR-0223 D15), and every
   # cell's count of it reads 0 before each power cut, after each recovery and at the end. Planted
   # (a premise plant), each cell's store takes a removal start of 0 before the writes of a life

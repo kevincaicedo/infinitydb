@@ -229,8 +229,14 @@ pub(super) fn queue_flood_leg(seed: u64, spin_iters: u32) -> Rig {
     rig
 }
 
-/// The flood on a pool of 64 buffers of 512 B, 32 KiB of it under a pipeline of 300 KB. A receive
-/// armed over a stash would run it past the pool, whose bytes are its bound, or lose its bytes.
+/// The flood on a pool of 64 buffers of 512 B, 32 KiB of it under a pipeline of 300 KB. The leg
+/// reads a stop that never disarms its receive, whose stash passes the pool's bytes, its bound
+/// (`stash-closed`), and kept bytes lost (a stall, `reply-wrong`). It cannot see a receive armed
+/// over a stash that keeps its bytes: a stash of 32 KiB always runs out in the one pass, so the
+/// receive is armed in the iteration it would be anyway. `inf-server`'s `reader_tests` hold that
+/// rule, by the count of arms: `kept_bytes_parse_before_the_inbox`,
+/// `a_pipeline_past_the_count_stops_there_and_resumes_in_order` and
+/// `a_pass_stops_at_its_budget_and_goes_on_there` among them.
 pub(super) fn queue_small_pool_leg(seed: u64) -> Rig {
     let shape = Shape { recv_buffers: 64, recv_buffer_bytes: 512, ..Shape::SMALL };
     Flood { shape, burst: 32, sets: 8_000, stops: 1 }.run(seed)
