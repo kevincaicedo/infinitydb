@@ -488,7 +488,13 @@ a readiness-based backend. Only `inf-runtime` names io_uring or kqueue.
 
 **io_uring (Linux, the production backend).** The ring is created with
 `SINGLE_ISSUER` and `DEFER_TASKRUN`, falling back one flag at a time on
-kernels that reject them. On kernels that support it (6.0 and later) the ring uses multishot
+kernels that reject them. It has 512 submission entries and 1,024 completion
+entries, the largest shape whose two kernel blocks are at most 32 KiB each: a
+kernel may refuse a larger block while its free memory is in small pieces, and a
+refused ring ends the boot (ADR-0179 A1.1). `RingEntries` holds the bound, and a
+larger shape does not compile. A turn that queues more submissions enters the
+kernel once for each 512 of them, and reaps the completion queue before each
+enter. On kernels that support it (6.0 and later) the ring uses multishot
 receive over a kernel-provided buffer group. It uses multishot accept from 6.8:
 some earlier kernels lose the socket a multishot accept took when the completion
 queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot

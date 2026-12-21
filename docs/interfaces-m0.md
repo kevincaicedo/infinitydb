@@ -301,7 +301,8 @@ impl Arena {
 > issues nothing; a re-arm while its receive is being cancelled waits for
 > both completions, and `Closed` follows the completions of every op the
 > close cancelled and of their cancellations. The ring's completion queue
-> is sized from the shares.
+> is 1,024 entries; a completion past it waits in the kernel, in order, for
+> the next entry.
 
 > (edition-2024 keyword), the Pin-sound `PollImmediate` shape,
 > `FabricGate<V>`, `submit_stats()`/`performance_tier`, fallible

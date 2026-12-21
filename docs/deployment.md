@@ -22,6 +22,10 @@
   recommended). InfinityDB probes the kernel at boot and uses the best
   available `io_uring` features (multishot receive and provided buffers from
   6.0, multishot accept from 6.8).
+- At boot each cell asks the kernel for two blocks of 32 KiB, each in one piece.
+  A node that ends with `driver setup (ring create): Cannot allocate memory` was
+  refused one: free some memory on the host and start the node again. Kernels
+  from 6.14 until 7.3 may charge rings to `RLIMIT_MEMLOCK`; raise it there.
 - For Docker: a runtime that lets you set a seccomp profile (Docker, Podman,
   containerd) — see [below](#the-io_uring--seccomp-requirement).
 - macOS builds for development and correctness testing (via `kqueue`) but is
