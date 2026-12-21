@@ -1218,21 +1218,7 @@ impl Conn {
                 return Idleness::Closing;
             }
         };
-        // `close_requested` is set and read inside one command's execution,
-        // so no sweep sees it set; the rest is the connection's context.
-        let ConnCx {
-            proto: _,
-            id: _,
-            db: _,
-            ns: _,
-            sub_channels,
-            sub_patterns,
-            node: _,
-            close_requested: _,
-            program: _,
-            stream: _,
-        } = cx;
-        if !sub_channels.is_empty() || !sub_patterns.is_empty() {
+        if subscribed(cx) {
             return Idleness::Subscribed;
         }
         // The self-push stash holds frames only while the pump holds that
@@ -1284,6 +1270,27 @@ impl Conn {
         };
         Idleness::Idle(IdleSince { since_ms })
     }
+}
+
+/// Whether the connection holds a channel or a pattern. It destructures the
+/// context whole, so a field of it that can hold work does not compile
+/// without its term in [`Conn::idleness`].
+fn subscribed(cx: &ConnCx) -> bool {
+    // `close_requested` is set and read inside one command's execution, so
+    // no sweep sees it set; the rest is the connection's context.
+    let ConnCx {
+        proto: _,
+        id: _,
+        db: _,
+        ns: _,
+        sub_channels,
+        sub_patterns,
+        node: _,
+        close_requested: _,
+        program: _,
+        stream: _,
+    } = cx;
+    !sub_channels.is_empty() || !sub_patterns.is_empty()
 }
 
 /// Whether a flushing slot's stream may hold bytes reaped before the end of

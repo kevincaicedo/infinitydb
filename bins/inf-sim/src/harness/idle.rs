@@ -165,80 +165,98 @@ impl Reader {
     /// One step's reading, `streams` the streams its document's owner has
     /// open. A close or a deadline is judged on the injected clock.
     fn step(&mut self, net: &mut CellNet, at: &ReaderAt, streams: u32, out: &mut Judged<'_>) {
-        let ReaderAt { now, timeout, lower, upper } = *at;
-        let closed = net.closed(self.fd);
         match self.state {
-            ReaderState::Storing => self.ask(net, now, out.violations),
-            ReaderState::Asked { at } => {
-                // Engagement: its reply's send waits on its read, and a
-                // reply of another cell is a stream its owner holds open.
-                let remote = self.owner != self.cell;
-                if net.send_held(self.fd) && (!remote || streams > 0) {
-                    self.state = ReaderState::Unread { since: now, sip: half_after(now, timeout) };
-                } else if closed || now.0.saturating_sub(at.0) > upper.0 {
-                    self.end(
-                        net,
-                        out,
-                        format!(
-                            "VACUOUS unread-unheld: no send of {} waited on its read with its \
-                             stream open, closed {closed}, {streams} streams",
-                            self.name
-                        ),
-                    );
-                }
-            }
-            ReaderState::Unread { since, sip } => {
-                let held_for = Nanos(now.0.saturating_sub(since.0));
-                match self.reads {
-                    Reads::Nothing if closed => {
-                        self.state = ReaderState::Closed;
-                        if held_for < lower {
-                            out.violations.push(
-                                Clause::here(),
-                                format!(
-                                    "unread-early: {} closed {} ns after its last send, before its \
-                                     {} ns deadline",
-                                    self.name, held_for.0, timeout.0
-                                ),
-                            );
-                        }
-                        out.report.unread_closed += 1;
-                    }
-                    Reads::Nothing if held_for > upper => self.end(
-                        net,
-                        out,
-                        format!(
-                            "{}: {} still open {} ns past its {} ns deadline",
-                            self.kept,
-                            self.name,
-                            held_for.0 - timeout.0,
-                            timeout.0
-                        ),
-                    ),
-                    Reads::Nothing => {}
-                    Reads::Sips if closed => self.end(
-                        net,
-                        out,
-                        format!(
-                            "unread-sipper-closed: {} closed {} ns after its first held send, {} B \
-                             read",
-                            self.name,
-                            held_for.0,
-                            self.rx.len()
-                        ),
-                    ),
-                    Reads::Sips if now >= sip => {
-                        // With no send held its socket has the rest, and no
-                        // later read of it is one the server sees.
-                        let sip = if net.send_held(self.fd) { SIP_BYTES } else { usize::MAX };
-                        self.rx.extend_from_slice(&net.client_recv_some(self.fd, sip));
-                        self.state = ReaderState::Unread { since, sip: half_after(now, timeout) };
-                        self.judge_sipped(net, held_for, timeout, out);
-                    }
-                    Reads::Sips => {}
-                }
-            }
+            ReaderState::Storing => self.ask(net, at.now, out.violations),
+            ReaderState::Asked { at: asked } => self.engage(net, at, asked, streams, out),
+            ReaderState::Unread { since, sip } => match self.reads {
+                Reads::Nothing => self.judge_unread(net, at, since, out),
+                Reads::Sips => self.sip(net, at, since, sip, out),
+            },
             ReaderState::Closed => {}
+        }
+    }
+
+    /// Its engagement: a send of its reply waits on its read, and a reply of
+    /// another cell is a stream its owner holds open.
+    fn engage(
+        &mut self,
+        net: &mut CellNet,
+        at: &ReaderAt,
+        asked: Nanos,
+        streams: u32,
+        out: &mut Judged<'_>,
+    ) {
+        let closed = net.closed(self.fd);
+        let streamed = self.owner == self.cell || streams > 0;
+        if net.send_held(self.fd) && streamed {
+            self.state = ReaderState::Unread { since: at.now, sip: at.next_sip() };
+        } else if closed || at.after(asked) > at.upper {
+            let name = self.name;
+            let violation = format!(
+                "VACUOUS unread-unheld: no send of {name} waited on its read with its stream \
+                 open, closed {closed}, {streams} streams"
+            );
+            self.end(net, out, violation);
+        }
+    }
+
+    /// The client that reads nothing is closed once idle for `timeout` since
+    /// its last send, and no later.
+    fn judge_unread(
+        &mut self,
+        net: &mut CellNet,
+        at: &ReaderAt,
+        since: Nanos,
+        out: &mut Judged<'_>,
+    ) {
+        let (idle, name) = (at.after(since), self.name);
+        if net.closed(self.fd) {
+            self.state = ReaderState::Closed;
+            out.report.unread_closed += 1;
+            if idle < at.lower {
+                let violation = format!(
+                    "unread-early: {name} closed {} ns after its last send, before its {} ns \
+                     deadline",
+                    idle.0, at.timeout.0
+                );
+                out.violations.push(Clause::here(), violation);
+            }
+        } else if idle > at.upper {
+            let violation = format!(
+                "{}: {name} still open {} ns past its {} ns deadline",
+                self.kept,
+                idle.0 - at.timeout.0,
+                at.timeout.0
+            );
+            self.end(net, out, violation);
+        }
+    }
+
+    /// The client that reads slowly takes a sip once one is due, and is kept
+    /// to its reply's end.
+    fn sip(
+        &mut self,
+        net: &mut CellNet,
+        at: &ReaderAt,
+        since: Nanos,
+        due: Nanos,
+        out: &mut Judged<'_>,
+    ) {
+        if net.closed(self.fd) {
+            let violation = format!(
+                "unread-sipper-closed: {} closed {} ns after its first held send, {} B read",
+                self.name,
+                at.after(since).0,
+                self.rx.len()
+            );
+            self.end(net, out, violation);
+        } else if at.now >= due {
+            // With no send held its socket has the rest, and no later read of
+            // it is one the server sees.
+            let bytes = if net.send_held(self.fd) { SIP_BYTES } else { usize::MAX };
+            self.rx.extend_from_slice(&net.client_recv_some(self.fd, bytes));
+            self.state = ReaderState::Unread { since, sip: at.next_sip() };
+            self.judge_sipped(net, at, since, out);
         }
     }
 
@@ -247,17 +265,17 @@ impl Reader {
     fn judge_sipped(
         &mut self,
         net: &mut CellNet,
-        held_for: Nanos,
-        timeout: Nanos,
+        at: &ReaderAt,
+        since: Nanos,
         out: &mut Judged<'_>,
     ) {
-        let expected = self.expected();
+        let (held_for, expected) = (at.after(since), self.expected());
         if self.rx.len() < expected.len() {
             return;
         }
         if self.rx != expected {
             self.end(net, out, format!("unread-bytes: {} read another reply", self.name));
-        } else if held_for <= timeout {
+        } else if held_for <= at.timeout {
             self.end(
                 net,
                 out,
@@ -292,17 +310,24 @@ impl Reader {
     }
 }
 
-/// Half a timeout after `now`.
-fn half_after(now: Nanos, timeout: Nanos) -> Nanos {
-    Nanos(now.0 + timeout.0 / 2)
-}
-
 /// A step's instant and the window a close falls in.
 struct ReaderAt {
     now: Nanos,
     timeout: Nanos,
     lower: Nanos,
     upper: Nanos,
+}
+
+impl ReaderAt {
+    /// The time since `then`.
+    fn after(&self, then: Nanos) -> Nanos {
+        Nanos(self.now.0.saturating_sub(then.0))
+    }
+
+    /// The slow client's next sip, half a timeout on.
+    fn next_sip(&self) -> Nanos {
+        Nanos(self.now.0 + self.timeout.0 / 2)
+    }
 }
 
 /// Where a reader's step writes what it judged.

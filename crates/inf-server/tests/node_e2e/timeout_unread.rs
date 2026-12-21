@@ -20,8 +20,10 @@ const TEXT_BYTES: usize = 12 << 20;
 const REPLY_BYTES: usize = "$12582914\r\n".len() + TEXT_BYTES + 2 + "\r\n".len();
 
 /// What the slow reader takes at once, and its pause before it: the reply
-/// lasts about 2.9 s, longer than `timeout`, and no pause nears it.
+/// lasts at least 2.8 s, longer than `timeout`, and one pause a thirtieth of
+/// it.
 const SIP_BYTES: usize = 256 << 10;
+// nextest-clock: a reader's pause, no bound: the pauses together outlast `timeout`
 const SIP_PAUSE: Duration = Duration::from_millis(60);
 
 /// `reply_streams_in_use` of `cell`: the reply streams it produces now.
