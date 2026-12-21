@@ -18,12 +18,14 @@
 # none past the first that does not fit, and takes each setting from the
 # first override that matches a test. A test that runs alone needs every test
 # slot; reached while a group's serial chain holds one, it would leave the
-# lane idle until the chain ends. So each run-alone override sets priority 100
-# and comes before every group's override, which sets 50: the run-alone tests
-# run first, one at a time, before any chain starts. A long test's override
-# sets its marker's seconds, 49 at most: once the run-alone tests end, each
-# chain takes a slot and the long tests the others, the longest first, so a
-# line ends near its floor instead of on a long test its list reached last.
+# lane idle until the chain ends. So each run-alone override sets priority
+# -100: the run-alone tests run last, one at a time, once every other test has
+# ended, and not first, where their clocks read the disk still writing the
+# binaries the line has just linked (ADR-0207 A1). Its override still comes
+# before every group's, so it is the first that matches its test. A group's
+# override sets 50 and a long test's its marker's seconds, 49 at most: each
+# chain takes a slot at the line's start and the long tests the others, the
+# longest first, so the lane drains near its floor.
 # A long override names one test, and no other override selects that test.
 
 # The oldest nextest these rules hold for. `cargo nextest show-config version`
@@ -44,23 +46,23 @@ compat-oracle = { max-threads = 1 }
 # test ends fails the test (ADR-0200 D1): a test ends what it spawns.
 leak-timeout = { period = "100ms", result = "fail" }
 
-# Run alone, first: the user's pinned-memory budget is the verdict's subject.
+# Run alone, last: the user's pinned-memory budget is the verdict's subject.
 [[profile.default.overrides]]
 filter = 'binary_id(infinityd::memlock_boot)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
-# Run alone, first: the verdict reads a live fixture's rate.
+# Run alone, last: the verdict reads a live fixture's rate.
 [[profile.default.overrides]]
 filter = 'binary_id(inf-bench::gate_exit) & test(=m2_only_always_probes_and_enforces_measured_dispositions)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
-# Run alone, first: the bound, two checkpoint waits and 2 s, is the subject.
+# Run alone, last: the bound, two checkpoint waits and 2 s, is the subject.
 [[profile.default.overrides]]
 filter = 'binary_id(inf-server::node_e2e) & test(=a_checkpoint_holding_a_value_above_the_class_cap_completes)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-bench::gate_exit)'
