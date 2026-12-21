@@ -102,12 +102,12 @@ impl Reader {
     /// document's `JSON.SET` sent: the three streams' owners are three cells
     /// at three cells, so each owner's count of open streams is one reader's.
     fn all(cells: u16, nets: &[Rc<RefCell<CellNet>>]) -> Vec<Reader> {
-        let remote = |cell: usize| (cell, (cell + 1) % usize::from(cells));
+        let remote = |n: usize| (n % usize::from(cells), (n + 1) % usize::from(cells));
         let (stream, queue) = ("unread-kept", "unread-queue-kept");
         [
             ("a client that reads nothing", stream, remote(0), Reads::Nothing, false),
             ("one with a PING behind", queue, remote(1), Reads::Nothing, true),
-            ("one that reads slowly", stream, remote(2 % usize::from(cells)), Reads::Sips, true),
+            ("one that reads slowly", stream, remote(2), Reads::Sips, true),
             ("one of its own cell's reply", stream, (0, 0), Reads::Nothing, false),
         ]
         .into_iter()
@@ -181,7 +181,7 @@ impl Reader {
                         out,
                         format!(
                             "VACUOUS unread-unheld: no send of {} waited on its read with its \
-                         stream open, closed {closed}, {streams} streams",
+                             stream open, closed {closed}, {streams} streams",
                             self.name
                         ),
                     );
@@ -197,7 +197,7 @@ impl Reader {
                                 Clause::here(),
                                 format!(
                                     "unread-early: {} closed {} ns after its last send, before its \
-                                 {} ns deadline",
+                                     {} ns deadline",
                                     self.name, held_for.0, timeout.0
                                 ),
                             );
@@ -221,7 +221,7 @@ impl Reader {
                         out,
                         format!(
                             "unread-sipper-closed: {} closed {} ns after its first held send, {} B \
-                         read",
+                             read",
                             self.name,
                             held_for.0,
                             self.rx.len()
