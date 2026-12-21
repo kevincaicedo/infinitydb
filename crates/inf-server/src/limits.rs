@@ -755,6 +755,32 @@ pub(crate) const fn step_routes(
     }
 }
 
+/// A connection's reply account in receivers of one reply chunk (ADR-0229
+/// D8), times [`inf_fabric::limits::REPLY_CHUNK_BYTES_MAX`] its bytes: 2 MiB
+/// on a node of up to 32 cells. One receiver a gate unit of its task, or one
+/// for every cell where there are more, so a gather with a leg at every cell
+/// fits an empty account. Unit: receivers per connection. Owner: the
+/// connection's `ConnReplyBytes`. Crossing: pace. A command whose receivers
+/// do not fit waits unexecuted with every command behind it until the client
+/// reads; past [`CONN_QUEUE_BYTES_HIGH_WATER`] its receive stops, so a client
+/// that writes on without reading blocks in its write. A push passes it, and
+/// so does a reply over a chunk rendered whole.
+#[must_use]
+pub fn conn_reply_receivers(cells: u16) -> u32 {
+    // Canary: an account of eight receivers.
+    if cfg!(inf_canary_reply_account_short) {
+        return 8;
+    }
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
+}
+
+/// The largest empty output block a connection keeps for its next reply
+/// (ADR-0229 D8). Unit: bytes of one buffer's capacity per connection.
+/// Owner: the connection's `ConnReplyBytes`. Crossing: none a client sees;
+/// a larger one is freed with its last byte, and a kept one when a
+/// reservation needs its room.
+pub const CONN_OUT_KEEP_BYTES: usize = 65_536;
+
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
 /// commands PARSE queued and of the one its pump holds until it executes or

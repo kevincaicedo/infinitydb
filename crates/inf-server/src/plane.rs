@@ -126,24 +126,23 @@ mod stream_producer;
 pub(crate) use stream_producer::{StreamMark, WholeOpen};
 mod table_lane;
 
-#[cfg(test)]
-use conn::HeadWait;
 pub use conn::OwnedOutcome;
+#[cfg(test)]
+use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
     Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames, Sink, SlotMut,
-    StashRefusal, SweepClock, Taken,
+    Queued, Received, ReplyGrant, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames,
+    Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
 pub use credit::{MeshConfigRefused, checked_mesh_config};
-use dispatch::Drained;
 use dispatch::{
-    CountedLegs, LegWindow, Legs, OrderedLegs, PendingReply, close_after_reply, is_scatter, pump,
-    render_outcome, send_windowed,
+    CountedLegs, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply, Window,
+    close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -229,6 +228,8 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
+    /// Its reply's receiver, promised as it was staged (ADR-0229 D8).
+    grant: ReplyGrant,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -2105,7 +2106,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            let link = Link::new(fd, now_ms);
+            let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
+            let link = Link::new(fd, now_ms, receivers);
             Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits))
         });
         let Some(key) = inserted else {
@@ -2556,6 +2558,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         drift + listed.abs_diff(received) + held.abs_diff(reserved)
     }
 
+    /// The most bytes one connection of this cell holds in its output's
+    /// blocks, its waiting frames and its stream's receiver, walked over the
+    /// buffers between two iterations (ADR-0229 D8): the simulator compares
+    /// it with `conn_reply_bytes_max`. The replies in a pump's window are its
+    /// future's own and are not walked.
+    pub fn conn_reply_bytes_for_sim(&self) -> u64 {
+        let mut most = 0;
+        self.shared.conns.borrow_mut().for_each_mut(|conn| {
+            let receiver = conn.streams.receiver_capacity();
+            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receiver);
+            most = most.max(held.unwrap_or(0) as u64);
+        });
+        most
+    }
+
     /// `channel`'s delivery list between two iterations: its members, and how
     /// many of them no `PUBLISH` counts. The simulator's engagement counters
     /// read it.
@@ -2853,6 +2870,10 @@ mod push_order_tests;
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(test)]
+#[path = "reply_account_tests.rs"]
+mod reply_account_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]

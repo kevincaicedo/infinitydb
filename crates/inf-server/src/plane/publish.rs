@@ -78,7 +78,6 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
 /// routes to the channel's owner; PUBSUB is an introspection program over
 /// the owner views.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column pubsub")]
-#[allow(clippy::disallowed_types, reason = "container: A")]
 pub(super) async fn dispatch_pubsub<
     'u,
     O: PlaneObserver + 'static,
@@ -90,7 +89,7 @@ pub(super) async fn dispatch_pubsub<
     id: CommandId,
     argv: &[&[u8]],
     proto: Protocol,
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> bool {
     match id {
         CommandId::Publish => {
@@ -107,6 +106,7 @@ pub(super) async fn dispatch_pubsub<
                 // subscribed to its own channel gets its frames *after* the
                 // count reply (Redis order) via a trailing Done entry.
                 let (acc, self_frames) = deliver_local(shared, channel, payload, Some(key));
+                let own = self_frames.map(|own| charge_own(shared, key, own));
                 let targets = shared.pubsub.borrow().fan_targets(channel, shared.cell.0);
                 let mut legs = CountedLegs::new(acc, proto);
                 for cell in targets {
@@ -134,7 +134,9 @@ pub(super) async fn dispatch_pubsub<
                     }
                 }
                 pending.push_back(PendingReply::Counted(legs));
-                pending.extend(trailing_self_frames(self_frames));
+                if let Some(own) = own {
+                    pending.push_frames(own);
+                }
             } else {
                 // ADR-0101 D1: a subscribed publisher tags the forward
                 // with `(conn, seq)` so the owner's fan leg back to this
@@ -187,6 +189,18 @@ pub(super) async fn dispatch_pubsub<
         _ => unreachable!("the barrier drains the subscribe family's window"),
     }
     true
+}
+
+/// A publisher's own frames charged to its connection in the step that
+/// rendered them, before its fan can suspend (ADR-0229 D8).
+fn charge_own<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    own: SelfFrames,
+) -> (OwnedReply, ReplyGrant) {
+    let frames = own.into_reply();
+    let grant = shared.with_conn(key, |conn| conn.hold_frames(&frames));
+    (frames, grant.unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE)))
 }
 
 /// Ships one subscription transition: channel deltas go to the owner cell,
@@ -493,12 +507,6 @@ async fn fan_unreserved<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
 /// leg keeps the three-arg form.
 fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])> {
     item.tag().filter(|_| cell == origin.0)
-}
-
-/// A publisher subscribed to its own channel reads its frames after its
-/// count reply (Redis order), as a trailing reply.
-fn trailing_self_frames(own: Option<SelfFrames>) -> Option<PendingReply<'static>> {
-    own.map(|own| PendingReply::Done(own.into_reply()))
 }
 
 /// PUBSUB introspection over the cell registries: CHANNELS merges the owner

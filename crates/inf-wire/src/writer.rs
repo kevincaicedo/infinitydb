@@ -1,8 +1,8 @@
 //! RESP2/RESP3 reply serializer (M0-S11). Writes one reply into a
 //! [`ReplyBuf`], a buffer that lives beside its reply's start and outcome —
-//! a connection's send buffer or an owner's scratch held by a
-//! [`ReplyStream`], or a pool buffer held by an [`OpenReply`] — with no
-//! internal allocation; integers format through a stack buffer (no
+//! a connection's output held by [`ReplyBlocks`], an owner's scratch held by
+//! a [`ReplyStream`], or a pool buffer held by an [`OpenReply`] — which
+//! grows by one rule; integers format through a stack buffer (no
 //! `format!`). The protocol version is chosen per connection at `HELLO` and
 //! threaded through [`RespWriter::new`]. A reply carries its outcome beside
 //! its bytes (ADR-0190 D1): the writer sets it where it writes an error line
@@ -32,8 +32,8 @@ pub enum ReplyOutcome {
 /// One open reply over a buffer it owns, with where the reply began and its
 /// outcome (ADR-0190 A1.1). It has no public constructor, no `Default` and
 /// no `Clone`: a caller reaches it only as `&mut ReplyBuf`, from
-/// [`ReplyStream::open`] (the next reply at the buffer's end) or
-/// [`OpenReply::reply`] (an owned reply at 0), so a reply's start is set only
+/// [`ReplyBlocks::open`] and [`ReplyStream::open`] (the next reply at the
+/// buffer's end) or [`OpenReply::reply`] (an owned reply at 0), so a reply's start is set only
 /// where a reply opens. It exposes no `&mut Vec<u8>`: bytes enter only
 /// through [`RespWriter`], so no caller can write past the writer or
 /// truncate without resetting the outcome. No struct literal outside this
@@ -82,33 +82,99 @@ impl ReplyBuf {
         let outcome = core::mem::replace(&mut self.outcome, ReplyOutcome::Success);
         OwnedReply { bytes, outcome }
     }
+
+    /// Appends `bytes`, the buffer grown by [`grown_capacity`]'s rule alone.
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        self.room(bytes.len());
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn put_byte(&mut self, byte: u8) {
+        self.room(1);
+        self.bytes.push(byte);
+    }
+
+    /// Room for `length_bytes` more, so the append after it never grows the
+    /// buffer by the allocator's own rule.
+    #[inline]
+    fn room(&mut self, length_bytes: usize) {
+        if self.bytes.spare_capacity_mut().len() < length_bytes {
+            self.grow(length_bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, length_bytes: usize) {
+        #[cfg(test)]
+        tests::note_moved(self.bytes.len());
+        let needed = self.bytes.len().saturating_add(length_bytes);
+        let to = grown_capacity(self.bytes.capacity(), needed);
+        self.bytes.reserve_exact(to.saturating_sub(self.bytes.len()));
+    }
+
+    /// A builder that was lent the bare buffer grew it by the allocator's
+    /// rule: its capacity is cut back to [`grown_capacity`]'s classes.
+    fn conform(&mut self) {
+        let (length, capacity) = (self.bytes.len(), self.bytes.capacity());
+        let whole = length > REPLY_BLOCK_BYTES && capacity.is_multiple_of(REPLY_BLOCK_BYTES);
+        if capacity > REPLY_BLOCK_BYTES && !whole {
+            let to = length.max(1).next_multiple_of(REPLY_BLOCK_BYTES);
+            #[cfg(test)]
+            tests::note_moved(length);
+            self.bytes.shrink_to(to);
+            self.bytes.reserve_exact(to.saturating_sub(length));
+        }
+    }
 }
 
-/// A buffer of successive replies — a connection's output, an owner's reply
-/// scratch — holding the one [`ReplyBuf`] its replies are written through
-/// (ADR-0190 A1.1). [`ReplyStream::open`] starts each reply at the buffer's
-/// end; the buffer itself is read, sent, appended to and emptied only
-/// between replies, while no reply is borrowed, so a reply's start is its
-/// own. Every read of it starts past the bytes already sent.
+/// A reply block's length at which it closes, and the step its capacity
+/// takes past one: the reply chunk, which the account counts receivers in
+/// (ADR-0229 D8). The fabric owns the chunk's const; the server asserts the
+/// two are one.
+pub const REPLY_BLOCK_BYTES: usize = 65_536;
+
+/// The capacity a reply buffer of `capacity` grows to for `needed` bytes,
+/// more than it holds: doubled through the powers of two up to a chunk while
+/// a chunk is enough; past it whole chunks, the needed ones once and then
+/// doubled. So a reply of at most a chunk never holds more than its receiver,
+/// a block past a chunk is whole chunks (ADR-0229 D8), and a byte of small
+/// replies moves at most twice: a capacity off the powers of two would be
+/// clipped at the chunk, a third move for a few bytes of room.
+fn grown_capacity(capacity: usize, needed: usize) -> usize {
+    // Canary: one buffer that grows a chunk at a time.
+    if cfg!(inf_canary_reply_one_buffer) {
+        return needed.next_multiple_of(REPLY_BLOCK_BYTES);
+    }
+    if needed <= REPLY_BLOCK_BYTES {
+        return needed
+            .max(capacity.saturating_mul(2))
+            .next_power_of_two()
+            .clamp(8, REPLY_BLOCK_BYTES);
+    }
+    let doubled = if capacity > REPLY_BLOCK_BYTES { capacity.saturating_mul(2) } else { 0 };
+    needed.max(doubled).next_multiple_of(REPLY_BLOCK_BYTES)
+}
+
+/// A buffer of successive replies, an owner's reply scratch, holding the one
+/// [`ReplyBuf`] its replies are written through (ADR-0190 A1.1).
+/// [`ReplyStream::open`] starts each reply at the buffer's end; the buffer
+/// itself is read and emptied only between replies, while no reply is
+/// borrowed, so a reply's start is its own.
 #[derive(Debug)]
 pub struct ReplyStream {
     reply: ReplyBuf,
-    /// The buffer's prefix already copied to a send, never more than it
-    /// holds; [`ReplyStream::consume`] alone decides when the rest moves over it.
-    sent: usize,
 }
 
-// The buffer's three words, the reply's start, its outcome and the sent
-// prefix: a field added to either type grows every connection's output and
-// every owner's scratch.
-const _: () = assert!(size_of::<ReplyStream>() == 48, "a reply stream is six words");
+const _: () = assert!(size_of::<ReplyStream>() == 40, "a reply stream is five words");
 
 impl ReplyStream {
     /// A stream over `buf`, which is cleared first.
     pub fn new(mut buf: Vec<u8>) -> ReplyStream {
         buf.clear();
-        let reply = ReplyBuf { bytes: buf, start: 0, outcome: ReplyOutcome::Success };
-        ReplyStream { reply, sent: 0 }
+        ReplyStream { reply: ReplyBuf { bytes: buf, start: 0, outcome: ReplyOutcome::Success } }
     }
 
     /// Opens the next reply at the buffer's end, `Success`, nothing written:
@@ -120,60 +186,171 @@ impl ReplyStream {
         &mut self.reply
     }
 
-    /// Every unsent byte, every reply written so far.
+    /// Every reply written so far.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.reply.bytes[self.sent..]
+        &self.reply.bytes
     }
 
-    /// The unsent bytes.
     pub fn len(&self) -> usize {
-        self.reply.bytes.len().saturating_sub(self.sent)
+        self.reply.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reply.bytes.is_empty()
+    }
+
+    /// The buffer's allocation.
+    pub fn capacity(&self) -> usize {
+        self.reply.bytes.capacity()
+    }
+
+    /// Every buffered byte dropped: a scratch's reset between rounds.
+    pub fn discard(&mut self) {
+        self.reply.bytes.clear();
+    }
+
+    /// The buffer with every byte written.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.reply.bytes
+    }
+}
+
+/// A connection's output: a list of blocks, each a buffer of whole replies,
+/// so what it holds is its blocks' capacities and no byte moves at a send
+/// (ADR-0229 D8). A reply is written in the last block while that block's
+/// length, sent bytes counted, is under [`REPLY_BLOCK_BYTES`], else in a new
+/// one; the front block alone is offered to a send, and it is freed with its
+/// last byte. The only block, emptied, is kept for the next reply until
+/// [`ReplyBlocks::free_empty`].
+#[derive(Debug)]
+pub struct ReplyBlocks {
+    /// The last block, the one a reply opens in.
+    last: ReplyBuf,
+    /// The blocks before it that hold an unsent byte, oldest at `front`; an
+    /// index under `front` is a freed block's place.
+    closed: Vec<Vec<u8>>,
+    front: usize,
+    /// The front block's prefix already copied to a send, under its length.
+    sent: usize,
+    /// The closed blocks' lengths and capacities, summed.
+    closed_length: usize,
+    closed_capacity: usize,
+}
+
+impl ReplyBlocks {
+    /// No block allocated.
+    pub fn new() -> ReplyBlocks {
+        ReplyBlocks {
+            last: ReplyBuf { bytes: Vec::new(), start: 0, outcome: ReplyOutcome::Success },
+            closed: Vec::new(),
+            front: 0,
+            sent: 0,
+            closed_length: 0,
+            closed_capacity: 0,
+        }
+    }
+
+    /// Opens the next reply, `Success`, nothing written, behind every byte
+    /// written so far.
+    #[inline]
+    pub fn open(&mut self) -> &mut ReplyBuf {
+        if self.last.bytes.len() >= REPLY_BLOCK_BYTES && !cfg!(inf_canary_reply_one_buffer) {
+            self.close_last();
+        }
+        self.last.start = self.last.bytes.len();
+        self.last.outcome = ReplyOutcome::Success;
+        &mut self.last
+    }
+
+    /// The last block joins the closed ones and an empty one takes its place.
+    #[cold]
+    fn close_last(&mut self) {
+        let block = core::mem::take(&mut self.last.bytes);
+        self.closed_length = self.closed_length.saturating_add(block.len());
+        self.closed_capacity = self.closed_capacity.saturating_add(block.capacity());
+        self.closed.push(block);
+    }
+
+    /// A closed reply's bytes queued to send after every byte written.
+    pub fn emit(&mut self, reply: &OwnedReply) {
+        self.open().put(&reply.bytes);
+    }
+
+    /// The front block's unsent bytes, the ones a send takes next: empty
+    /// only when nothing is unsent.
+    pub fn unsent(&self) -> &[u8] {
+        let front = self.closed.get(self.front).unwrap_or(&self.last.bytes);
+        &front[self.sent..]
+    }
+
+    /// The first `n` of [`ReplyBlocks::unsent`] were copied to a send: the
+    /// block is freed with its last byte, or emptied when it is the only one.
+    pub fn sent(&mut self, n: usize) {
+        debug_assert!(n <= self.unsent().len(), "a send takes the front block's bytes only");
+        self.sent = self.sent.saturating_add(n);
+        match self.closed.get_mut(self.front) {
+            Some(front) if self.sent >= front.len() => {
+                let freed = core::mem::take(front);
+                debug_assert!(self.closed_length >= freed.len(), "a length leaves once");
+                debug_assert!(self.closed_capacity >= freed.capacity(), "a block leaves once");
+                self.closed_length = self.closed_length.saturating_sub(freed.len());
+                self.closed_capacity = self.closed_capacity.saturating_sub(freed.capacity());
+                self.sent = 0;
+                self.front = self.front.saturating_add(1);
+                // The freed places leave once they are half the list, so a
+                // place moves at most once a block freed.
+                if self.front >= self.closed.len().div_ceil(2) {
+                    self.closed.drain(..self.front);
+                    self.front = 0;
+                }
+            }
+            None if self.sent >= self.last.bytes.len() => {
+                self.last.bytes.clear();
+                self.sent = 0;
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    /// Every unsent byte's count.
+    pub fn len(&self) -> usize {
+        self.closed_length.saturating_add(self.last.bytes.len()).saturating_sub(self.sent)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The buffer's allocation, a sent prefix it still holds included, for
-    /// the connection's memory sum.
+    /// The blocks' allocations, sent bytes a block still holds and an empty
+    /// block included: what the output holds.
+    #[inline]
     pub fn capacity(&self) -> usize {
-        self.reply.bytes.capacity()
+        self.closed_capacity.saturating_add(self.last.bytes.capacity())
     }
 
-    /// The first `n` unsent bytes, sent. The rest moves to the front only
-    /// once it is no larger than the sent prefix it moves over, so a stream
-    /// moves at most the bytes it sends, whatever a peer pipelines, and holds
-    /// under twice its unsent bytes. `n` is at most [`ReplyStream::len`], as
-    /// the send path takes it.
-    pub fn consume(&mut self, n: usize) {
-        debug_assert!(n <= self.len(), "a send takes unsent bytes only");
-        let sent = self.sent.saturating_add(n);
-        let rest = self.reply.bytes.len().saturating_sub(sent);
-        if rest == 0 {
-            self.discard();
-        } else if rest <= sent || cfg!(inf_canary_reply_compact_every_send) {
-            self.reply.bytes.drain(..sent);
-            self.sent = 0;
-        } else {
-            self.sent = sent;
+    /// The blocks' allocations read from the blocks, not from the sum: the
+    /// independent reading an audit compares.
+    pub fn walked_capacity(&self) -> usize {
+        let closed = self.closed.iter().map(Vec::capacity).sum::<usize>();
+        closed.saturating_add(self.last.bytes.capacity())
+    }
+
+    /// The list's own allocation, beside its blocks'.
+    pub fn list_bytes(&self) -> usize {
+        self.closed.capacity().saturating_mul(size_of::<Vec<u8>>())
+    }
+
+    /// The kept empty block freed; nothing when a byte is unsent.
+    pub fn free_empty(&mut self) {
+        if self.is_empty() {
+            self.last.bytes = Vec::new();
         }
     }
+}
 
-    /// A closed reply's bytes queued to send after every buffered byte.
-    pub fn emit(&mut self, reply: &OwnedReply) {
-        self.reply.bytes.extend_from_slice(&reply.bytes);
-    }
-
-    /// Every buffered byte dropped: a scratch's reset between rounds.
-    pub fn discard(&mut self) {
-        self.reply.bytes.clear();
-        self.sent = 0;
-    }
-
-    /// The buffer, every unsent byte kept and no other.
-    pub fn into_vec(mut self) -> Vec<u8> {
-        self.reply.bytes.drain(..self.sent);
-        self.reply.bytes
+impl Default for ReplyBlocks {
+    fn default() -> ReplyBlocks {
+        ReplyBlocks::new()
     }
 }
 
@@ -266,6 +443,11 @@ impl OwnedReply {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The buffer's allocation, which its holder is charged.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
     }
 
     /// The bytes alone, for the pool's recycle.
@@ -370,7 +552,7 @@ impl<'b> RespWriter<'b> {
     /// The one way pre-encoded bytes enter a reply; a whole reply is moved
     /// as an [`OwnedReply`], never pasted (ADR-0190 D1).
     pub fn encoded(&mut self, bytes: &[u8]) {
-        self.r.bytes.extend_from_slice(bytes);
+        self.r.put(bytes);
     }
 
     /// The buffer's end, an offset: the bytes written between two reads are
@@ -431,11 +613,11 @@ impl<'b> RespWriter<'b> {
         // encoding, `!<len>`, so a consumer that reads the first byte takes
         // it for a success.
         if cfg!(inf_canary_resp3_blob_error) {
-            self.r.bytes.push(b'!');
+            self.r.put_byte(b'!');
             self.raw_len(text.len());
-            self.r.bytes.extend_from_slice(b"\r\n");
-            self.r.bytes.extend_from_slice(text);
-            self.r.bytes.extend_from_slice(b"\r\n");
+            self.r.put(b"\r\n");
+            self.r.put(text);
+            self.r.put(b"\r\n");
             return;
         }
         self.push_line(b'-', text);
@@ -443,18 +625,18 @@ impl<'b> RespWriter<'b> {
 
     /// `:N\r\n`.
     pub fn int(&mut self, value: i64) {
-        self.r.bytes.push(b':');
+        self.r.put_byte(b':');
         self.raw_int(value);
-        self.r.bytes.extend_from_slice(b"\r\n");
+        self.r.put(b"\r\n");
     }
 
     /// `$len\r\n<bytes>\r\n`.
     pub fn bulk(&mut self, bytes: &[u8]) {
-        self.r.bytes.push(b'$');
+        self.r.put_byte(b'$');
         self.raw_len(bytes.len());
-        self.r.bytes.extend_from_slice(b"\r\n");
-        self.r.bytes.extend_from_slice(bytes);
-        self.r.bytes.extend_from_slice(b"\r\n");
+        self.r.put(b"\r\n");
+        self.r.put(bytes);
+        self.r.put(b"\r\n");
     }
 
     /// Bulk string of unknown length (ADR-0039 D1's wire half, built at
@@ -490,14 +672,16 @@ impl<'b> RespWriter<'b> {
         build: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
     ) -> Result<(), E> {
         let frame_at = self.r.bytes.len();
-        self.r.bytes.push(b'$');
+        self.r.put_byte(b'$');
         let digits_at = self.r.bytes.len();
-        self.r.bytes.extend_from_slice(b"00000000\r\n");
+        self.r.put(b"00000000\r\n");
         let payload_at = digits_at + PATCHED_DIGITS + 2;
-        if let Err(e) = build(&mut self.r.bytes) {
+        let built = build(&mut self.r.bytes);
+        if built.is_err() {
             self.r.bytes.truncate(frame_at);
-            return Err(e);
         }
+        self.r.conform();
+        built?;
         let len = self.r.bytes.len() - payload_at;
         let mut buf = [0u8; 20];
         let text = utoa(len as u64, false, &mut buf);
@@ -511,33 +695,34 @@ impl<'b> RespWriter<'b> {
                 self.r.bytes.truncate(self.r.bytes.len() - gap);
             }
         } else {
+            self.r.room(text.len().saturating_sub(PATCHED_DIGITS));
             widen_patched_header(&mut self.r.bytes, digits_at, payload_at, text);
         }
-        self.r.bytes.extend_from_slice(b"\r\n");
+        self.r.put(b"\r\n");
         Ok(())
     }
 
     /// Null: `$-1\r\n` (RESP2) / `_\r\n` (RESP3).
     pub fn null(&mut self) {
         match self.proto {
-            Protocol::Resp2 => self.r.bytes.extend_from_slice(b"$-1\r\n"),
-            Protocol::Resp3 => self.r.bytes.extend_from_slice(b"_\r\n"),
+            Protocol::Resp2 => self.r.put(b"$-1\r\n"),
+            Protocol::Resp3 => self.r.put(b"_\r\n"),
         }
     }
 
     /// Null array reply (e.g. timed-out blocking ops): `*-1\r\n` / `_\r\n`.
     pub fn null_array(&mut self) {
         match self.proto {
-            Protocol::Resp2 => self.r.bytes.extend_from_slice(b"*-1\r\n"),
-            Protocol::Resp3 => self.r.bytes.extend_from_slice(b"_\r\n"),
+            Protocol::Resp2 => self.r.put(b"*-1\r\n"),
+            Protocol::Resp3 => self.r.put(b"_\r\n"),
         }
     }
 
     /// `*N\r\n` — N replies follow.
     pub fn array_header(&mut self, n: usize) {
-        self.r.bytes.push(b'*');
+        self.r.put_byte(b'*');
         self.raw_len(n);
-        self.r.bytes.extend_from_slice(b"\r\n");
+        self.r.put(b"\r\n");
     }
 
     /// Push frame of N elements: `>N\r\n` (RESP3) or a flat array (RESP2) —
@@ -546,9 +731,9 @@ impl<'b> RespWriter<'b> {
         match self.proto {
             Protocol::Resp2 => self.array_header(n),
             Protocol::Resp3 => {
-                self.r.bytes.push(b'>');
+                self.r.put_byte(b'>');
                 self.raw_len(n);
-                self.r.bytes.extend_from_slice(b"\r\n");
+                self.r.put(b"\r\n");
             }
         }
     }
@@ -559,9 +744,9 @@ impl<'b> RespWriter<'b> {
         match self.proto {
             Protocol::Resp2 => self.array_header(pairs * 2),
             Protocol::Resp3 => {
-                self.r.bytes.push(b'%');
+                self.r.put_byte(b'%');
                 self.raw_len(pairs);
-                self.r.bytes.extend_from_slice(b"\r\n");
+                self.r.put(b"\r\n");
             }
         }
     }
@@ -571,7 +756,7 @@ impl<'b> RespWriter<'b> {
         match self.proto {
             Protocol::Resp2 => self.int(i64::from(value)),
             Protocol::Resp3 => {
-                self.r.bytes.extend_from_slice(if value { b"#t\r\n" } else { b"#f\r\n" });
+                self.r.put(if value { b"#t\r\n" } else { b"#f\r\n" });
             }
         }
     }
@@ -583,9 +768,9 @@ impl<'b> RespWriter<'b> {
         match self.proto {
             Protocol::Resp2 => self.bulk(text.as_bytes()),
             Protocol::Resp3 => {
-                self.r.bytes.push(b',');
-                self.r.bytes.extend_from_slice(text.as_bytes());
-                self.r.bytes.extend_from_slice(b"\r\n");
+                self.r.put_byte(b',');
+                self.r.put(text.as_bytes());
+                self.r.put(b"\r\n");
             }
         }
     }
@@ -596,13 +781,13 @@ impl<'b> RespWriter<'b> {
         match self.proto {
             Protocol::Resp2 => self.bulk(text),
             Protocol::Resp3 => {
-                self.r.bytes.push(b'=');
+                self.r.put_byte(b'=');
                 self.raw_len(text.len() + 4);
-                self.r.bytes.extend_from_slice(b"\r\n");
-                self.r.bytes.extend_from_slice(kind);
-                self.r.bytes.push(b':');
-                self.r.bytes.extend_from_slice(text);
-                self.r.bytes.extend_from_slice(b"\r\n");
+                self.r.put(b"\r\n");
+                self.r.put(kind);
+                self.r.put_byte(b':');
+                self.r.put(text);
+                self.r.put(b"\r\n");
             }
         }
     }
@@ -613,9 +798,9 @@ impl<'b> RespWriter<'b> {
         match self.proto {
             Protocol::Resp2 => self.bulk(digits.as_bytes()),
             Protocol::Resp3 => {
-                self.r.bytes.push(b'(');
-                self.r.bytes.extend_from_slice(digits.as_bytes());
-                self.r.bytes.extend_from_slice(b"\r\n");
+                self.r.put_byte(b'(');
+                self.r.put(digits.as_bytes());
+                self.r.put(b"\r\n");
             }
         }
     }
@@ -633,9 +818,9 @@ impl<'b> RespWriter<'b> {
             self.push_line_sanitized(tag, text);
             return;
         }
-        self.r.bytes.push(tag);
-        self.r.bytes.extend_from_slice(text);
-        self.r.bytes.extend_from_slice(b"\r\n");
+        self.r.put_byte(tag);
+        self.r.put(text);
+        self.r.put(b"\r\n");
     }
 
     /// The CR/LF-carrying half of [`RespWriter::push_line`]: trim a
@@ -646,9 +831,9 @@ impl<'b> RespWriter<'b> {
     fn push_line_sanitized(&mut self, tag: u8, text: &[u8]) {
         let start = text.iter().position(|b| *b != b'\r' && *b != b'\n').unwrap_or(text.len());
         let end = text.iter().rposition(|b| *b != b'\r' && *b != b'\n').map_or(start, |i| i + 1);
-        self.r.bytes.push(tag);
+        self.r.put_byte(tag);
         let at = self.r.bytes.len();
-        self.r.bytes.extend_from_slice(&text[start..end]);
+        self.r.put(&text[start..end]);
         for byte in &mut self.r.bytes[at..] {
             if *byte == b'\r' || *byte == b'\n' {
                 *byte = b' ';
@@ -657,14 +842,14 @@ impl<'b> RespWriter<'b> {
         // Postcondition: the terminator below is the only CRLF in this
         // reply — the property the whole connection's framing rests on.
         debug_assert!(!self.r.bytes[at..].iter().any(|b| *b == b'\r' || *b == b'\n'));
-        self.r.bytes.extend_from_slice(b"\r\n");
+        self.r.put(b"\r\n");
     }
 
     /// Integer → ASCII via a stack buffer (no allocation, no `format!`).
     fn raw_int(&mut self, value: i64) {
         let mut buf = [0u8; 20];
         let text = itoa(value, &mut buf);
-        self.r.bytes.extend_from_slice(text);
+        self.r.put(text);
     }
 
     /// A length or element count → ASCII. Formatted unsigned: `usize`
@@ -672,7 +857,7 @@ impl<'b> RespWriter<'b> {
     fn raw_len(&mut self, len: usize) {
         let mut buf = [0u8; 20];
         let text = utoa(len as u64, false, &mut buf);
-        self.r.bytes.extend_from_slice(text);
+        self.r.put(text);
     }
 }
 
@@ -1193,76 +1378,118 @@ mod tests {
         assert_eq!(utoa(u64::MAX, false, &mut buf), b"18446744073709551615");
     }
 
-    /// The pool buffer a turn copies out of a stream, at its default size.
+    std::thread_local! {
+        /// The bytes this thread's reply buffers moved as they grew: the
+        /// block list's own count, exact.
+        static MOVED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+
+    /// A buffer of `length_bytes` grows, so its bytes move.
+    pub(super) fn note_moved(length_bytes: usize) {
+        MOVED.with(|moved| moved.set(moved.get() + length_bytes as u64));
+    }
+
+    fn moved() -> u64 {
+        MOVED.with(core::cell::Cell::get)
+    }
+
+    /// The send buffer a turn copies the front block into, at its default size.
     const SEND_BYTES: usize = 4096;
 
-    /// Sends `n` bytes and answers how many bytes that moved: a call that shortens the buffer
-    /// moves what is unsent after it, one that does not moves none. The buffer's own length says
-    /// which, not the stream's count of what it sent.
-    fn send(stream: &mut ReplyStream, n: usize) -> u64 {
-        let held = stream.reply.bytes.len();
-        stream.consume(n);
-        if stream.reply.bytes.len() < held { stream.len() as u64 } else { 0 }
+    /// One send of the front block's first bytes, their count.
+    fn send(blocks: &mut ReplyBlocks) -> u64 {
+        let n = blocks.unsent().len().min(SEND_BYTES);
+        blocks.sent(n);
+        n as u64
     }
 
-    /// A pipeline answered whole before its first send: over the drain, the bytes moved down the
-    /// buffer are at most the bytes sent. A rest moved at every send is 610 bytes a byte sent.
+    /// A pipeline answered whole before its first send: a byte moves only as its block grows, so
+    /// at most twice, and none at a send. One buffer grown a chunk at a time moves each 38 times.
     #[test]
-    fn a_pipeline_moves_at_most_the_bytes_it_sends() {
-        let mut stream = ReplyStream::new(Vec::new());
+    fn a_pipeline_moves_a_byte_at_most_twice() {
+        let (mut blocks, begin) = (ReplyBlocks::new(), moved());
         for _ in 0..1_000_000 {
-            RespWriter::new(stream.open(), Protocol::Resp2).simple("OK");
+            RespWriter::new(blocks.open(), Protocol::Resp2).simple("OK");
         }
-        let (mut sent, mut moved) = (0u64, 0u64);
-        while !stream.is_empty() {
-            let n = stream.len().min(SEND_BYTES);
-            moved += send(&mut stream, n);
-            sent += n as u64;
+        let (moved_whole, mut sent) = (moved() - begin, 0);
+        while !blocks.is_empty() {
+            sent += send(&mut blocks);
         }
         assert_eq!(sent, 5_000_000);
-        assert!(moved > 0, "VACUOUS: no send moved the rest down");
-        assert!(moved <= sent, "a pipeline moved more than it sent: {moved} of {sent}");
+        assert_eq!(moved() - begin, moved_whole, "a send moved a byte");
+        assert!(moved_whole > 0, "VACUOUS: no block grew");
+        assert!(moved_whole <= 2 * sent, "moved past twice: {moved_whole} of {sent}");
     }
 
-    /// A reader slower than its replies: 64 KiB stay unsent while each turn queues what it
-    /// sends. The bytes moved are at most the bytes sent; a rest moved at every send is 16 a byte.
+    /// A paced pipeline, replies of 1 B to a chunk: a backlog stays under two chunks while each
+    /// turn sends a buffer. A byte moves at most twice, whatever the replies' length.
     #[test]
-    fn a_held_backlog_moves_at_most_the_bytes_it_sends() {
-        let reply = OwnedReply::received(vec![b'x'; SEND_BYTES], ReplyOutcome::Success);
-        let reply = reply.expect("a reply has bytes");
-        let mut stream = ReplyStream::new(Vec::new());
-        for _ in 0..16 {
-            stream.emit(&reply);
+    fn a_paced_pipeline_moves_a_byte_at_most_twice() {
+        let chunk = REPLY_BLOCK_BYTES;
+        for length in [1, 5, 64, 1_000, 4_096, 16_384, 61_440, chunk - 1, chunk] {
+            let reply = OwnedReply::received(vec![b'x'; length], ReplyOutcome::Success);
+            let reply = reply.expect("a reply has bytes");
+            let (mut blocks, begin, mut sent) = (ReplyBlocks::new(), moved(), 0);
+            while sent < 4 << 20 {
+                while blocks.len() < 2 * chunk {
+                    blocks.emit(&reply);
+                }
+                sent += send(&mut blocks);
+            }
+            let (moved, written) = (moved() - begin, sent + blocks.len() as u64);
+            // A reply of a whole chunk is its block, written once.
+            assert_eq!(moved > 0, length < chunk, "VACUOUS: no block grew at {length} B");
+            assert!(moved <= 2 * written, "moved past twice at {length} B: {moved} of {written}");
         }
-        let (mut sent, mut moved) = (0u64, 0u64);
-        for _ in 0..4_000 {
-            stream.emit(&reply);
-            moved += send(&mut stream, SEND_BYTES);
-            sent += SEND_BYTES as u64;
+    }
+
+    /// A reply rendered apart holds no more than its receiver: at most a chunk for one of at most
+    /// a chunk, whole chunks past it, whatever the frames it was written by, a builder that grew
+    /// the bare buffer by the allocator's rule among them.
+    #[test]
+    fn an_owned_reply_holds_no_more_than_its_receivers() {
+        let chunk = REPLY_BLOCK_BYTES;
+        let lengths = [1, 3_000, chunk / 2 + 9, chunk - 100, chunk, chunk + 1, 3 * chunk + 7];
+        for (length, pooled) in lengths.into_iter().flat_map(|l| [(l, 0), (l, 3_000)]) {
+            let mut writes: Vec<OpenReply> =
+                (0..3).map(|_| OpenReply::new(Vec::with_capacity(pooled))).collect();
+            RespWriter::new(writes[0].reply(), Protocol::Resp2).encoded(&vec![b'x'; length]);
+            for _ in 0..length {
+                RespWriter::new(writes[1].reply(), Protocol::Resp2).encoded(b"x");
+            }
+            RespWriter::new(writes[2].reply(), Protocol::Resp2).bulk_patched(|out| {
+                (0..length.div_ceil(700)).for_each(|_| out.extend_from_slice(&[b'x'; 700]));
+            });
+            for reply in writes {
+                let (length, capacity) = (reply.bytes().len(), reply.finish().capacity());
+                if length <= chunk {
+                    assert!(capacity <= chunk, "{length} B hold {capacity}");
+                } else {
+                    assert_eq!(capacity % chunk, 0, "{length} B hold {capacity}");
+                }
+            }
         }
-        assert_eq!(stream.len(), 16 * SEND_BYTES, "the backlog is held");
-        assert!(moved > 0, "VACUOUS: no send moved the rest down");
-        assert!(moved <= sent, "a held backlog moved more than it sent: {moved} of {sent}");
     }
 
     #[derive(Clone, Debug)]
-    enum StreamStep {
+    enum BlockStep {
         Reply(usize),
         RolledBack(usize),
         Emit(usize),
-        /// A send of this many thousandths of the unsent bytes.
+        /// A send of this many thousandths of the front block's unsent bytes.
         Send(usize),
-        Discard,
+        FreeEmpty,
     }
 
-    fn stream_step() -> impl Strategy<Value = StreamStep> {
+    fn block_step() -> impl Strategy<Value = BlockStep> {
+        let length = || prop_oneof![6 => 1usize..600, 3 => 20_000usize..=REPLY_BLOCK_BYTES];
         prop_oneof![
-            8 => (0usize..600).prop_map(StreamStep::Reply),
-            2 => (0usize..600).prop_map(StreamStep::RolledBack),
-            4 => (1usize..600).prop_map(StreamStep::Emit),
-            10 => prop_oneof![4 => 0usize..=1000, 1 => Just(0), 1 => Just(1000)]
-                .prop_map(StreamStep::Send),
-            1 => Just(StreamStep::Discard),
+            8 => length().prop_map(BlockStep::Reply),
+            2 => length().prop_map(BlockStep::RolledBack),
+            4 => length().prop_map(BlockStep::Emit),
+            14 => prop_oneof![2 => 0usize..=1000, 1 => Just(0), 4 => Just(1000)]
+                .prop_map(BlockStep::Send),
+            1 => Just(BlockStep::FreeEmpty),
         ]
     }
 
@@ -1273,66 +1500,60 @@ mod tests {
         bytes
     }
 
-    /// A stream beside a plain vector cut at every send: what is unsent, its length, whether any
-    /// is and the vector it closes into are the model's after each step, and the buffer holds
-    /// under twice its unsent bytes or no sent byte.
+    /// The blocks beside a plain vector cut at every send: the front block's unsent bytes are the
+    /// model's first, their count and the walked capacity are the blocks' sums, a reply of at
+    /// most a chunk adds at most a chunk to the capacity in whole chunks, and what is held past
+    /// the unsent bytes is one block's sent prefix and one block's room.
     #[test]
-    fn a_stream_reads_as_its_model() {
-        let [sends, rests] = [0u32; 2].map(core::cell::Cell::new);
+    fn blocks_read_as_their_model() {
+        let [sends, closes] = [0u32; 2].map(core::cell::Cell::new);
         let mut runner = TestRunner::new(ProptestConfig::with_source_file(file!()));
-        let run = runner.run(&prop::collection::vec(stream_step(), 1..200), |steps| {
-            let (mut stream, mut model) = (ReplyStream::new(Vec::new()), Vec::<u8>::new());
+        let run = runner.run(&prop::collection::vec(block_step(), 1..200), |steps| {
+            let (mut blocks, mut model) = (ReplyBlocks::new(), Vec::<u8>::new());
             let mut next = 0u64;
             for step in steps {
+                let chunks = blocks.capacity().div_ceil(REPLY_BLOCK_BYTES);
                 match step {
-                    StreamStep::Reply(length_bytes) => {
+                    BlockStep::Reply(length_bytes) => {
                         let bytes = body(&mut next, length_bytes);
-                        RespWriter::new(stream.open(), Protocol::Resp2).encoded(&bytes);
-                        prop_assert_eq!(stream.reply.bytes(), &bytes[..]);
+                        let reply = blocks.open();
+                        RespWriter::new(reply, Protocol::Resp2).encoded(&bytes);
+                        prop_assert_eq!(reply.bytes(), &bytes[..]);
                         model.extend_from_slice(&bytes);
                     }
-                    StreamStep::RolledBack(length_bytes) => {
-                        let reply = stream.open();
+                    BlockStep::RolledBack(length_bytes) => {
+                        let reply = blocks.open();
                         RespWriter::new(reply, Protocol::Resp2)
                             .encoded(&body(&mut next, length_bytes));
                         reply.clear();
                     }
-                    StreamStep::Emit(length_bytes) => {
+                    BlockStep::Emit(length_bytes) => {
                         let bytes = body(&mut next, length_bytes);
                         model.extend_from_slice(&bytes);
                         let reply = OwnedReply::received(bytes, ReplyOutcome::Success);
-                        stream.emit(&reply.expect("a reply has bytes"));
+                        blocks.emit(&reply.expect("a reply has bytes"));
                     }
-                    StreamStep::Send(thousandths) => {
-                        let n = model.len() * thousandths / 1000;
-                        stream.consume(n);
+                    BlockStep::Send(thousandths) => {
+                        let n = blocks.unsent().len() * thousandths / 1000;
+                        blocks.sent(n);
                         model.drain(..n);
                         sends.set(sends.get() + 1);
-                        rests.set(rests.get() + u32::from(n > 0 && model.len() > n));
                     }
-                    StreamStep::Discard => {
-                        stream.discard();
-                        model.clear();
-                    }
+                    BlockStep::FreeEmpty => blocks.free_empty(),
                 }
-                prop_assert_eq!(stream.as_bytes(), &model[..]);
-                prop_assert_eq!(stream.len(), model.len());
-                prop_assert_eq!(stream.is_empty(), model.is_empty());
-                let held = stream.reply.bytes.len();
-                prop_assert!(
-                    held == model.len() || held < 2 * model.len(),
-                    "{} bytes held for {} unsent",
-                    held,
-                    model.len()
-                );
+                prop_assert!(model.starts_with(blocks.unsent()));
+                prop_assert_eq!(blocks.unsent().is_empty(), model.is_empty());
+                prop_assert_eq!(blocks.len(), model.len());
+                prop_assert_eq!(blocks.capacity(), blocks.walked_capacity());
+                prop_assert!(blocks.capacity().div_ceil(REPLY_BLOCK_BYTES) <= chunks + 1);
+                prop_assert!(blocks.capacity() <= 2 * model.len() + 4 * REPLY_BLOCK_BYTES);
+                closes.set(closes.get() + u32::from(blocks.closed_length > 0));
             }
-            prop_assert_eq!(stream.into_vec(), model);
             Ok(())
         });
         if let Err(failed) = run {
             panic!("{failed}");
         }
-        let (sends, rests) = (sends.get(), rests.get());
-        assert!(rests * 10 > sends, "VACUOUS: {rests} of {sends} sends left more than they sent");
+        assert!(closes.get() * 10 > sends.get(), "VACUOUS: few steps held a closed block");
     }
 }

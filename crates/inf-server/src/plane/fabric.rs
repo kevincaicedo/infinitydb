@@ -499,7 +499,7 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     stage_bytes: &mut Vec<u8>,
     origin: ExecOrigin,
     conn_cx: &mut ConnCx,
-    out: &mut ReplyStream,
+    out: &mut ReplySink<'_>,
 ) {
     if stage.is_empty() {
         return;
@@ -517,40 +517,40 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     }
     let now = shared.now.get();
     let mut argv_buf: [&[u8]; PARSE_STAGE_MAX_ARGS] = [b""; PARSE_STAGE_MAX_ARGS];
-    for e in stage.iter() {
+    for e in stage.drain(..) {
         let argc = read_argv_block(stage_bytes, e.off, &mut argv_buf);
         let argv = &argv_buf[..argc];
         // Staged commands are never conn-state, so the scope before and
         // after execution is the same one.
         let scope = ExecScope::of(conn_cx);
-        // One reply per staged command, each opened at the stream's end, so
-        // its start and outcome are its own (ADR-0190 A1.3).
-        let reply = out.open();
+        // One reply per staged command, opened as its grant is spent, so its
+        // start and outcome are its own (ADR-0190 A1.3, ADR-0229 D8).
         shared.parse_stage_commands.set(shared.parse_stage_commands.get() + 1);
         let (db, proto) = (conn_cx.db, conn_cx.proto);
-        #[cfg(not(inf_canary_entry_skips_bracket))]
-        shared.with_index_bracket(db, e.meta, argv, proto, &mut *reply, |reply| {
-            execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+        out.write(e.grant, |reply| {
+            #[cfg(not(inf_canary_entry_skips_bracket))]
+            shared.with_index_bracket(db, e.meta, argv, proto, &mut *reply, |reply| {
+                execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+            });
+            // Canary: the parse stage writes an indexed database unbracketed.
+            #[cfg(inf_canary_entry_skips_bracket)]
+            {
+                let _ = (db, e.meta, proto);
+                execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+            }
+            shared.observer.execute(
+                &shared.store,
+                crate::plane::RetainedStep::Command,
+                shared.cell,
+                (origin, scope),
+                (argv, reply.bytes()),
+                now,
+            );
         });
-        // Canary: the parse stage writes an indexed database unbracketed.
-        #[cfg(inf_canary_entry_skips_bracket)]
-        {
-            let _ = (db, e.meta, proto);
-            execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
-        }
-        shared.observer.execute(
-            &shared.store,
-            crate::plane::RetainedStep::Command,
-            shared.cell,
-            (origin, scope),
-            (argv, reply.bytes()),
-            now,
-        );
         // QUIT and DEBUG are stage barriers; a staged command can neither
         // request a close nor a stall.
         debug_assert!(!conn_cx.close_requested.get(), "QUIT is a parse-stage barrier");
     }
-    stage.clear();
     stage_bytes.clear();
 }
 

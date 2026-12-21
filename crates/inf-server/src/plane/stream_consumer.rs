@@ -187,10 +187,11 @@ impl ConsumerStreams {
         }
     }
 
-    /// A nonterminal chunk's bytes were copied into `out`: the receiver's
-    /// bytes are cleared, its capacity kept, and the next step waits until
-    /// those bytes left `out`.
-    pub(super) fn copied(&mut self) {
+    /// A nonterminal chunk's bytes were copied into `out`, and the next step
+    /// waits until they left it: the receiver keeps its buffer where the
+    /// connection's account still charges it (`stays`), and frees it where
+    /// the charge moved with the bytes (ADR-0229 D8).
+    pub(super) fn copied(&mut self, stays: bool) {
         let EntryState::Landed { stream, sequence, result: Landed::Chunk { last: false } } =
             self.entry.state
         else {
@@ -198,6 +199,9 @@ impl ConsumerStreams {
             return;
         };
         self.entry.receiver.clear();
+        if !stays {
+            self.entry.receiver = Vec::new();
+        }
         self.entry.state = EntryState::Sending { stream, sequence };
     }
 
@@ -209,6 +213,9 @@ impl ConsumerStreams {
             return;
         };
         let next = next_sequence(sequence);
+        // Charged again as the bytes left: a receiver freed meanwhile is
+        // allocated before the next step is staged, as at the open.
+        self.entry.receiver.reserve_exact(REPLY_CHUNK_BYTES_MAX);
         self.entry.state = EntryState::Idle { stream, sequence: next };
     }
 
@@ -243,6 +250,11 @@ impl ConsumerStreams {
         );
         self.entry.state = EntryState::Free;
         self.entry.receiver = Vec::new();
+    }
+
+    /// The receiver's allocation, the simulator's walk.
+    pub(super) fn receiver_capacity(&self) -> usize {
+        self.entry.receiver.capacity()
     }
 
     /// The bytes the connection pays for its streams, counted in its state:
@@ -481,10 +493,8 @@ enum StreamEnd {
 pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
-    waiter: GateWait<'_, OwnedOutcome>,
-    proto: Protocol,
-    to: CellId,
-    entry: EntryTaken,
+    (waiter, proto, to, entry): (GateWait<'_, OwnedOutcome>, Protocol, CellId, EntryTaken),
+    grant: &mut Option<ReplyGrant>,
 ) -> Settled {
     let outcome = waiter.await;
     let OwnedOutcome::Stream { stream, length } = outcome else {
@@ -502,7 +512,7 @@ pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clon
     #[cfg(not(inf_canary_reply_early_bulk_header))]
     let _ = length;
     let opened = FetchStream::new(stream, to, entry).relay(RelayHead::None, proto);
-    relay(shared, key, opened).await
+    relay(shared, key, opened, grant).await
 }
 
 /// A stream an op opened, with the entry it took: the op that holds it
@@ -552,11 +562,13 @@ pub(super) struct Opened {
 /// Relays an opened stream at its connection's head (ADR-0229 D4, D5,
 /// D8): its chunks pulled one at a time into `out`, the head with the
 /// first, or a Cancel staged for a page that owes one. Its entry returns
-/// at the stream's terminal custody, on every path.
+/// at the stream's terminal custody, on every path; its last chunk spends
+/// `grant`, which is its caller's to give back otherwise.
 pub(super) async fn relay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
     opened: Opened,
+    grant: &mut Option<ReplyGrant>,
 ) -> Settled {
     let Opened { stream: FetchStream { stream, to, entry }, head, proto } = opened;
     let (head, want, line) = match head {
@@ -569,7 +581,7 @@ pub(super) async fn relay<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {
         return Settled::Vacant;
     }
-    let end = pull_stream(shared, key, (to, want), head).await;
+    let end = pull_stream(shared, key, (to, want), head, grant).await;
     let Some(sends) = shared.with_conn(key, |conn| {
         conn.streams.give_back(entry);
         conn.link_mut().is_some()
@@ -613,8 +625,9 @@ async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     key: ConnKey,
     (to, want): (CellId, StreamAction),
     mut head: Option<OwnedReply>,
+    grant: &mut Option<ReplyGrant>,
 ) -> StreamEnd {
-    let end = pull_steps(shared, key, (to, want), &mut head).await;
+    let end = pull_steps(shared, key, (to, want), &mut head, grant).await;
     // A head no chunk carried is never written: nothing of its page left.
     if let Some(head) = head {
         shared.recycle_reply_buf(head.into_bytes());
@@ -628,6 +641,7 @@ async fn pull_steps<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     key: ConnKey,
     (to, want): (CellId, StreamAction),
     head: &mut Option<OwnedReply>,
+    grant: &mut Option<ReplyGrant>,
 ) -> StreamEnd {
     let mut served = false;
     loop {
@@ -650,7 +664,7 @@ async fn pull_steps<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Landed::Chunk { last } => {
                 let lead = head.take();
                 let copied = shared.with_conn(key, |conn| {
-                    conn.copy_chunk(lead.as_ref().map(OwnedReply::bytes), last)
+                    conn.copy_chunk(grant, lead.as_ref().map(OwnedReply::bytes), last)
                 });
                 if let Some(lead) = lead {
                     shared.recycle_reply_buf(lead.into_bytes());

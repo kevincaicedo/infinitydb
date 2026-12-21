@@ -60,6 +60,63 @@ pub(super) enum PendingReply<'u> {
     Durable { seq: u64, reply: OwnedReply },
 }
 
+/// The replies a connection is owed, oldest first, each with the grant its
+/// command took before its first effect (ADR-0229 D8), so no command joins
+/// the window with its reply uncharged.
+#[allow(clippy::disallowed_types, reason = "container: A")]
+pub(super) struct Window<'u> {
+    owed: VecDeque<(PendingReply<'u>, ReplyGrant)>,
+    /// The grant of the command being dispatched, which its reply takes with
+    /// it into the window, or its confirm step.
+    grant: Option<ReplyGrant>,
+}
+
+impl<'u> Window<'u> {
+    #[allow(clippy::disallowed_types, reason = "container: A")]
+    fn new() -> Window<'u> {
+        Window { owed: VecDeque::new(), grant: None }
+    }
+
+    /// A window with a dispatched command's grant, over no connection.
+    #[cfg(test)]
+    pub(super) fn for_test() -> Window<'u> {
+        Window { grant: Some(ReplyGrant::unlinked(Wants::ONE)), ..Window::new() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_front(&mut self) -> Option<PendingReply<'u>> {
+        self.owed.pop_front().map(|(reply, _)| reply)
+    }
+
+    fn len(&self) -> usize {
+        self.owed.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.owed.is_empty()
+    }
+
+    /// The dispatched command's reply takes its turn, with its grant.
+    pub(super) fn push_back(&mut self, reply: PendingReply<'u>) {
+        debug_assert!(self.grant.is_some(), "a dispatched command holds its grant");
+        let grant = self.grant.take().unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE));
+        self.owed.push_back((reply, grant));
+    }
+
+    /// A local publisher's own frames follow their publish's reply, with the
+    /// charge they took as they were rendered.
+    pub(super) fn push_frames(&mut self, (frames, grant): (OwnedReply, ReplyGrant)) {
+        self.owed.push_back((PendingReply::Done(frames), grant));
+    }
+
+    /// A subscribe-family command's receipt and its grant, which its confirm
+    /// step spends; `None` where the barrier holds the command.
+    fn drained(&mut self, owned: &OwnedCmd) -> Option<Drained<'_>> {
+        let receipt = DrainedWindow::mint(owned, self.owed.is_empty())?;
+        Some(Drained { receipt, grant: self.grant.take()? })
+    }
+}
+
 /// A fan's legs out, oldest first (ADR-0177 D4): each holds one of its
 /// task's units, so settling the oldest gives one back.
 pub(super) trait LegWindow {
@@ -495,11 +552,11 @@ impl LegWindow for GatherLegs<'_> {
 /// What the pump found when it asked the connection for more work.
 pub(super) enum Popped {
     /// A command, its bytes held in the queue's account until the pump
-    /// executed it or staged its last op (ADR-0212 D7).
-    Cmd(HeldCmd),
-    /// A reply PARSE queued behind the replies owed before it: it takes
-    /// its place in the window as one executed at dispatch.
-    Reply(OwnedReply),
+    /// executed it or staged its last op (ADR-0212 D7), or a reply PARSE
+    /// queued behind the replies owed before it, which takes its place in
+    /// the window as one executed at dispatch; with its grant, or what its
+    /// connection's account has no room for (ADR-0229 D8).
+    Entry(Taken, Result<ReplyGrant, Wants>),
     /// Queue empty but replies are still pending — keep emitting.
     Empty,
     /// Queue empty and nothing pending: the pump parked itself inside the
@@ -534,14 +591,20 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         let next = conn.queue.pop_front();
         conn.resume_if_low(&shared.resume_owed, &shared.node);
         match next {
-            Some(Taken::Command(cmd)) => {
-                if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
+            Some(taken) => {
+                if let (Taken::Command(_), ConnSlot::Closing { .. } | ConnSlot::Draining { .. }) =
+                    (&taken, conn.slot())
+                {
                     let node = &shared.node;
                     node.closed_queue_commands.set(node.closed_queue_commands.get() + 1);
                 }
-                Popped::Cmd(cmd)
+                let granted = conn.reserve_or_hold(Wants::ONE, pending_empty);
+                if granted.is_err() {
+                    let node = &shared.node;
+                    node.conn_reply_holds.set(node.conn_reply_holds.get() + 1);
+                }
+                Popped::Entry(taken, granted)
             }
-            Some(Taken::Reply(reply)) => Popped::Reply(reply),
             None if pending_empty => quiesce(shared, key, conn, takes),
             None => Popped::Empty,
         }
@@ -631,30 +694,49 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
 }
 
 /// The barrier's receipt that a subscribe-family command runs at its place
-/// (ADR-0218 D1): its connection is owed no earlier reply. Minted over an
-/// empty window, which it borrows, so no reply joins the window while it
-/// lives, and only for a command the barrier's match holds. A registration
-/// enters the delivery lists, and a confirmation the output, only with one.
+/// (ADR-0218 D1), and the grant its confirmation spends (ADR-0229 D8).
 #[derive(Debug)]
 pub(crate) struct Drained<'w> {
-    window: core::marker::PhantomData<&'w mut ()>,
+    receipt: DrainedWindow<'w>,
+    grant: ReplyGrant,
 }
 
 impl<'w> Drained<'w> {
+    pub(super) fn split(self) -> (DrainedWindow<'w>, ReplyGrant) {
+        (self.receipt, self.grant)
+    }
+
+    /// A receipt for a registry with no pump above it.
+    #[cfg(test)]
+    pub(crate) fn over_no_window(grant: ReplyGrant) -> Drained<'static> {
+        Drained { receipt: DrainedWindow::over_no_window(), grant }
+    }
+}
+
+/// The barrier's receipt that its connection is owed no earlier reply.
+/// Minted over an empty window, which it borrows, so no reply joins the
+/// window while it lives, and only for a command the barrier's match holds.
+/// A registration enters the delivery lists, and a confirmation the output,
+/// only with one.
+#[derive(Debug)]
+pub(crate) struct DrainedWindow<'w> {
+    window: core::marker::PhantomData<&'w mut ()>,
+}
+
+impl<'w> DrainedWindow<'w> {
     /// `None` over a window that owes a reply, where the barrier holds the
     /// command, and for a command it does not hold.
-    fn mint(owned: &OwnedCmd, window: &'w mut [PendingReply<'_>]) -> Option<Drained<'w>> {
+    fn mint(owned: &OwnedCmd, window_empty: bool) -> Option<DrainedWindow<'w>> {
         // Canary: a receipt whatever the window owes.
-        let drained =
-            cfg!(inf_canary_push_no_barrier) || (is_conn_state(owned) && window.is_empty());
-        drained.then_some(Drained { window: core::marker::PhantomData })
+        let drained = cfg!(inf_canary_push_no_barrier) || (is_conn_state(owned) && window_empty);
+        drained.then_some(DrainedWindow { window: core::marker::PhantomData })
     }
 
     /// A receipt for a registry with no pump above it, or for a canary that
     /// moves a subscription outside the barrier.
     #[cfg(any(test, inf_canary_push_effective_at_dispatch, inf_canary_push_unsub_at_dispatch))]
-    pub(crate) fn over_no_window() -> Drained<'static> {
-        Drained { window: core::marker::PhantomData }
+    pub(crate) fn over_no_window() -> DrainedWindow<'static> {
+        DrainedWindow { window: core::marker::PhantomData }
     }
 }
 
@@ -718,13 +800,12 @@ enum FastDispatch {
 /// fabric-credit exhaustion. Guard order mirrors `dispatch_one`'s match
 /// arms exactly; every other shape falls back to it
 /// (`deasync_dispatch_matches_pump_semantics` pins the equivalence).
-#[allow(clippy::disallowed_types, reason = "container: A")]
 fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     owned: &OwnedCmd,
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> FastDispatch {
     let argc = owned.argc();
     if argc > ARGV_INLINE {
@@ -910,21 +991,14 @@ pub(super) async fn pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 /// empty with nothing pending; out-of-order completions
 /// park in the gate until their turn. Returns a draining slot's deltas once
 /// its queue is empty, or `None` when the slot is vacant.
-#[allow(clippy::disallowed_types, reason = "container: A")]
 async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
     units: &GateUnits,
 ) -> Option<SubNotes> {
     let shared = Rc::clone(shared);
-    let mut pending: VecDeque<PendingReply<'_>> = VecDeque::new();
-    // A command of the pump's whose bytes are still in the queue's account:
-    // held back by the conn-state barrier (`barrier`), or executed or staged,
-    // its release folded into the next pop's borrow, else the window's end.
-    // The two never coexist, since the pop that takes a command releases the
-    // one before it, so one slot keeps the task's stride.
-    let mut kept: Option<HeldCmd> = None;
-    let mut barrier = false;
+    let mut pending = Window::new();
+    let mut kept = Kept::None;
     // The connection's stream entry is out: a `STREAMED` op holds it from
     // its send to its stream's end, and the window dispatches nothing more
     // meanwhile (ADR-0229 D5, one entry a connection). The pump alone takes
@@ -933,41 +1007,22 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 && !entry_out {
-            let fresh = !barrier;
-            let cmd = match kept.take() {
-                Some(cmd) if barrier => {
-                    barrier = false;
-                    cmd
+            let cmd = match next_step(&shared, key, &mut pending, &mut kept) {
+                PumpStep::Dispatch(cmd) => cmd,
+                PumpStep::Filled => continue,
+                PumpStep::Emit => break,
+                PumpStep::Park => {
+                    park().await;
+                    continue;
                 }
-                done => match pop_or_quiesce(&shared, key, pending.is_empty(), done) {
-                    Popped::Cmd(cmd) => cmd,
-                    // No barrier: a conn-state command is read from commands.
-                    Popped::Reply(reply) => {
-                        pending.push_back(PendingReply::Done(reply));
-                        continue;
-                    }
-                    Popped::Empty => break,
-                    Popped::Park => {
-                        park().await;
-                        continue;
-                    }
-                    Popped::TakeWait => {
-                        shared.reader_waiters.wait(()).await;
-                        shared.reader_waiting.set(shared.reader_waiting.get() - 1);
-                        continue;
-                    }
-                    Popped::Retire(notes) => return Some(notes),
-                    Popped::Finished => return None,
-                },
+                PumpStep::TakeWait => {
+                    shared.reader_waiters.wait(()).await;
+                    shared.reader_waiting.set(shared.reader_waiting.get() - 1);
+                    continue;
+                }
+                PumpStep::Retire(notes) => return Some(notes),
+                PumpStep::Finished => return None,
             };
-            if is_conn_state(&cmd) && !pending.is_empty() {
-                if fresh {
-                    note_barrier_hold(&shared.node, &cmd);
-                }
-                kept = Some(cmd);
-                barrier = true;
-                break;
-            }
             // De-async fast path (ADR-0030 D4): hot arms dispatch without
             // constructing the `dispatch_one` future; rare shapes and
             // credit exhaustion fall back to the async path unchanged.
@@ -983,29 +1038,132 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
                 return None; // the slot is vacant
             }
-            entry_out = entry_taken(&shared, key, pending.back());
+            entry_out = entry_taken(&shared, key, pending.owed.back().map(|(newest, _)| newest));
+            debug_assert!(pending.grant.is_none(), "a dispatched command spent its grant");
             // Executed, or its last op staged: its bytes leave the queue's
             // account (ADR-0229 D7) at the next pop, before any await, and a
             // stopped reader at both low waters resumes. Its flat buffer then
             // recycles (waiters own their inputs via `ApplyArgs`/reply
             // slots — nothing borrows `cmd` past this point).
-            kept = Some(cmd);
+            kept = Kept::Done(cmd);
         }
-        if !barrier && let Some(cmd) = kept.take() {
+        if let Some(cmd) = kept.take_done() {
             release_done(&shared, key, cmd);
         }
 
         // ---- emit: resolve the front reply. Awaiting an already-parked
         // value completes on first poll; only a genuinely outstanding front
         // suspends the pump.
-        let Some(front) = pending.pop_front() else {
+        let Some((front, grant)) = pending.owed.pop_front() else {
             continue; // barrier held with pending drained: dispatch it now
         };
         // A streamed op's front returns its entry; a closing or draining
         // slot drops the reply and the pump goes on; only a vacant slot ends it.
         entry_out &= !front.holds_entry();
-        if !emit_front(&shared, key, front).await {
+        if !emit_front(&shared, key, front, grant).await {
             return None;
+        }
+    }
+}
+
+/// The pump's one slot between two reads of its queue. The pop that takes an
+/// entry releases the command before it, so the states never coexist.
+enum Kept {
+    None,
+    /// A command executed or staged, its bytes still in the queue's account:
+    /// its release is folded into the next pop's borrow, else the window's
+    /// end.
+    Done(HeldCmd),
+    /// A conn-state command behind the barrier, its receiver promised.
+    Barrier(HeldCmd, ReplyGrant),
+    /// An entry its connection's reply account had no room for (ADR-0229
+    /// D8): nothing of it is sent, executed or taken, it stays charged to the
+    /// queue, and nothing behind it is dispatched.
+    Held {
+        taken: Taken,
+        wants: Wants,
+    },
+}
+
+impl Kept {
+    fn take_done(&mut self) -> Option<HeldCmd> {
+        match core::mem::replace(self, Kept::None) {
+            Kept::Done(cmd) => Some(cmd),
+            other @ (Kept::None | Kept::Barrier(..) | Kept::Held { .. }) => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+/// What the pump does next, from its slot and its queue.
+enum PumpStep {
+    /// Dispatch this command: the window holds its grant.
+    Dispatch(HeldCmd),
+    /// A queued reply took its place in the window: read on.
+    Filled,
+    /// Nothing more is dispatched before an emit.
+    Emit,
+    /// The pump sleeps until it is woken by id: idle, or with a held entry
+    /// and nothing in its window.
+    Park,
+    TakeWait,
+    Retire(SubNotes),
+    Finished,
+}
+
+/// The pump's next entry in pipeline order: the one its slot keeps, a held
+/// one's reservation tried again, else the queue's oldest.
+fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    window: &mut Window<'_>,
+    kept: &mut Kept,
+) -> PumpStep {
+    let window_empty = window.is_empty();
+    let pop = |done| pop_or_quiesce(shared, key, window_empty, done);
+    let (popped, fresh) = match core::mem::replace(kept, Kept::None) {
+        Kept::Barrier(cmd, grant) => (Popped::Entry(Taken::Command(cmd), Ok(grant)), false),
+        Kept::Held { taken, wants } => {
+            let retried = shared.with_conn(key, |conn| conn.reserve_or_hold(wants, window_empty));
+            (retried.map_or(Popped::Finished, |granted| Popped::Entry(taken, granted)), true)
+        }
+        Kept::Done(cmd) => (pop(Some(cmd)), true),
+        Kept::None => (pop(None), true),
+    };
+    let (taken, granted) = match popped {
+        Popped::Entry(taken, granted) => (taken, granted),
+        Popped::Empty => return PumpStep::Emit,
+        Popped::Park => return PumpStep::Park,
+        Popped::TakeWait => return PumpStep::TakeWait,
+        Popped::Retire(notes) => return PumpStep::Retire(notes),
+        Popped::Finished => return PumpStep::Finished,
+    };
+    match (taken, granted) {
+        (taken, Err(wants)) => {
+            *kept = Kept::Held { taken, wants };
+            // Canaries: the held command stops the pump's emits.
+            let sleeps = window_empty
+                || cfg!(inf_canary_reply_wait_inside_dispatch)
+                || cfg!(inf_canary_reply_held_sleeps_in_window);
+            if sleeps { PumpStep::Park } else { PumpStep::Emit }
+        }
+        // No barrier: a conn-state command is read from commands.
+        (Taken::Reply(reply), Ok(grant)) => {
+            window.owed.push_back((PendingReply::Done(reply), grant));
+            PumpStep::Filled
+        }
+        (Taken::Command(cmd), Ok(grant)) if is_conn_state(&cmd) && !window_empty => {
+            if fresh {
+                note_barrier_hold(&shared.node, &cmd);
+            }
+            *kept = Kept::Barrier(cmd, grant);
+            PumpStep::Emit
+        }
+        (Taken::Command(cmd), Ok(grant)) => {
+            window.grant = Some(grant);
+            PumpStep::Dispatch(cmd)
         }
     }
 }
@@ -1033,22 +1191,32 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
     front: PendingReply<'_>,
+    grant: ReplyGrant,
 ) -> bool {
-    let reply = match settle_reply(shared, key, front).await {
-        Settled::Reply(reply) => reply,
-        Settled::Done => return true,
-        Settled::Close => {
-            close_after_reply(shared, key);
+    let mut grant = Some(grant);
+    let settled = settle_reply(shared, key, front, &mut grant).await;
+    let closes = matches!(settled, Settled::Close);
+    let vacant = match (settled, grant) {
+        (Settled::Reply(reply), Some(grant)) => {
+            let emitted = shared.with_conn(key, |conn| conn.emit(grant, &reply));
+            shared.recycle_reply_buf(reply.into_bytes());
+            return !matches!(emitted, Some(Emitted::Vacant) | None);
+        }
+        (Settled::Reply(_), None) => {
+            debug_assert!(false, "a reply is settled with its grant");
             return true;
         }
-        Settled::Vacant => return false,
+        // A stream that ended before its last chunk gives its grant back.
+        (Settled::Done | Settled::Close, Some(grant)) => {
+            shared.with_conn(key, |conn| conn.give_back(grant)).is_none()
+        }
+        (Settled::Done | Settled::Close, None) => false,
+        (Settled::Vacant, _) => true,
     };
-    let emitted = shared.with_conn(key, |conn| conn.emit(&reply)).unwrap_or(Emitted::Vacant);
-    shared.recycle_reply_buf(reply.into_bytes());
-    match emitted {
-        Emitted::Written | Emitted::Dropped => true,
-        Emitted::Vacant => false,
+    if closes && !vacant {
+        close_after_reply(shared, key);
     }
+    !vacant
 }
 
 /// How a reply slot settled at its connection's head.
@@ -1070,21 +1238,22 @@ pub(super) enum Settled {
 /// Resolves one reply slot, in pipeline order, at its connection's head: a
 /// parked remote outcome is awaited here, so only a genuinely outstanding
 /// front suspends the pump, and a streamed op's stream is pulled into `out`
-/// (ADR-0229 D4, D5).
+/// (ADR-0229 D4, D5), whose last chunk spends `grant`.
 pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
     front: PendingReply<'_>,
+    grant: &mut Option<ReplyGrant>,
 ) -> Settled {
     let reply = match front {
         PendingReply::Done(reply) => reply,
         PendingReply::Remote { waiter, proto } => render_outcome(shared, waiter.await, proto),
         PendingReply::Streamed { waiter, proto, to, entry } => {
-            return stream_front(shared, key, waiter, proto, to, entry).await;
+            return stream_front(shared, key, (waiter, proto, to, entry), grant).await;
         }
         #[cfg(feature = "query")]
         PendingReply::Opened(opened) => {
-            return super::stream_consumer::relay(shared, key, *opened).await;
+            return super::stream_consumer::relay(shared, key, *opened, grant).await;
         }
         PendingReply::Publish { waiter, proto, seq } => {
             let reply = render_outcome(shared, waiter.await, proto);
@@ -1189,13 +1358,12 @@ fn is_ns_ddl_sub(sub: Option<&[u8]>) -> bool {
 /// per key; RENAME/RENAMENX/COPY across two owners and keyspace-wide
 /// commands run as inline fabric programs (M1-S02). Returns `false` when
 /// the connection is gone.
-#[allow(clippy::disallowed_types, reason = "container: A")]
 async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     owned: &OwnedCmd,
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> bool {
     // Argv views live on the stack for the common arity; wide commands
     // (MSET…) fall back to `slices()` (M2.5 Phase H allocator lever).
@@ -1299,7 +1467,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                 return push_plants::effective_at_dispatch(shared, units, key, step, pending).await;
             }
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id)
-                && let Some(drained) = Drained::mint(owned, pending.make_contiguous())
+                && let Some(drained) = pending.drained(owned)
             {
                 return match verb {
                     // Canary: confirmed ahead of its deltas.
@@ -1323,7 +1491,9 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     // behind its deltas' acks.
                     #[cfg(inf_canary_push_unsub_at_dispatch)]
                     SubVerb::Unsubscribe => {
-                        push_plants::unsub_at_dispatch(shared, units, key, kind, &argv[1..]).await
+                        let names = &argv[1..];
+                        push_plants::unsub_at_dispatch(shared, units, key, kind, names, drained)
+                            .await
                     }
                     #[cfg(not(inf_canary_push_unsub_at_dispatch))]
                     SubVerb::Unsubscribe => {
@@ -1705,7 +1875,6 @@ fn unavailable_default_reply(proto: Protocol) -> OwnedReply {
 /// and the de-async fast path (ADR-0030 D4). Returns `false` when the
 /// connection is gone.
 #[allow(clippy::too_many_arguments)] // internal dispatch funnel
-#[allow(clippy::disallowed_types, reason = "container: A")]
 fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
@@ -1716,7 +1885,7 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     id: u64,
     db: u16,
     conn_ns: Option<NsId>,
-    pending: &mut VecDeque<PendingReply>,
+    pending: &mut Window<'_>,
 ) -> bool {
     let mut reply = OpenReply::new(shared.take_reply_buf());
     if is_conn_state(owned) {

@@ -424,10 +424,18 @@ fn the_head_waits_on_its_client_while_a_chunk_is_in_out() {
     assert_eq!(remote_head(&rig), HeadWait::Server, "its first outcome is the owner's to send");
     rig.freeze(1, false);
     rig.rounds(256);
-    assert_eq!(remote_head(&rig), HeadWait::Destination, "a chunk is in `out`, its client asleep");
+    assert_eq!(
+        remote_head(&rig),
+        HeadWait::Destination(Awaits::Chunk),
+        "a chunk is in `out`, its client asleep"
+    );
     rig.send(0, REMOTE, &frame(&[b"PING"]));
     rig.rounds(16);
-    assert_eq!(remote_head(&rig), HeadWait::Destination, "a command behind the head moves nothing");
+    assert_eq!(
+        remote_head(&rig),
+        HeadWait::Destination(Awaits::Chunk),
+        "a command behind the head moves nothing"
+    );
     rig.freeze(1, true);
     rig.hold_sends(0, REMOTE, false);
     rig.rounds(64);

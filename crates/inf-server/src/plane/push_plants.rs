@@ -16,7 +16,7 @@ pub(super) async fn effective_at_dispatch<
     units: &'u GateUnits,
     key: ConnKey,
     (verb, kind, names): (SubVerb, SubKind, &[&[u8]]),
-    pending: &mut impl Extend<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
     let Some((side, changes)) = shared.with_conn(key, |conn| {
@@ -49,7 +49,7 @@ pub(super) async fn effective_at_dispatch<
         }
     }
     flush_sub_deltas(shared, units, notes).await;
-    pending.extend([PendingReply::Done(frames.finish())]);
+    pending.push_back(PendingReply::Done(frames.finish()));
     true
 }
 
@@ -97,7 +97,9 @@ pub(super) async fn unsub_at_dispatch<
     key: ConnKey,
     kind: SubKind,
     names: &[&[u8]],
+    drained: Drained<'_>,
 ) -> bool {
+    let (_, grant) = drained.split();
     let names = (!names.is_empty()).then_some(names);
     let mut frames = OpenReply::new(shared.take_reply_buf());
     let Some((side, changes)) = shared.with_conn(key, |conn| {
@@ -114,5 +116,5 @@ pub(super) async fn unsub_at_dispatch<
     }
     flush_sub_deltas(shared, units, notes).await;
     let frames = frames.finish();
-    shared.with_conn(key, |conn| conn.emit(&frames)).is_some()
+    shared.with_conn(key, |conn| conn.emit(grant, &frames)).is_some()
 }

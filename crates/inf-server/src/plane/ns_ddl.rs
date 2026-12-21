@@ -211,7 +211,6 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// the connection is gone.
 #[allow(clippy::too_many_arguments)] // the pump dispatch context
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column ns_program")]
-#[allow(clippy::disallowed_types, reason = "container: A")]
 pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -223,7 +222,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     id: u64,
     db: u16,
     ns: NsId,
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> bool {
     // The registry is authoritative: a dropped namespace answers a typed
     // error before any routing.

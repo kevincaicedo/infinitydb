@@ -328,7 +328,7 @@ mod tests {
     /// `Ended` forms, with a reader and without one, answer alike, so a run-out moves no count.
     #[test]
     fn every_state_has_its_delivery() {
-        let link = || Link::new(3, 0);
+        let link = || Link::new(3, 0, crate::limits::conn_reply_receivers(1));
         let peer = || {
             let reader = Reader::new(ConnParser::new(ParserLimits::default()));
             ClosedBy::Peer { reader, taken_at: 0 }
@@ -362,12 +362,12 @@ mod tests {
     }
 
     /// A slab entry's bytes: what every admitted connection costs its cell (L5),
-    /// its queue, capped, with its byte account among them (ADR-0229 D7), and a stream's two
-    /// words, the link's chunk mark and the context's owner mark (ADR-0229 D5, D8), the word of a
-    /// reader that is open (ADR-0229 D7), and its output's count of what a send already took.
+    /// its queue, capped, with its byte account among them (ADR-0229 D7), its reply account, the
+    /// output's block list in it (ADR-0229 D8), the context's owner mark (ADR-0229 D5), and the
+    /// word of a reader that is open (ADR-0229 D7).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {
-        assert_eq!(size_of::<Conn>(), 416);
+        assert_eq!(size_of::<Conn>(), 504);
     }
 }

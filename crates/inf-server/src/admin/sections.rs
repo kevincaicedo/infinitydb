@@ -580,6 +580,10 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
+    // The most any connection's reply account was charged, and the commands
+    // held for want of room in one (ADR-0229 D8; cell scope).
+    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
     push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
