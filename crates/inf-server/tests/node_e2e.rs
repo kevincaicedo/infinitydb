@@ -11704,6 +11704,10 @@ mod ql_reply_limit;
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
 
+/// Clients that write their pipeline before they read, in a file of its own.
+#[path = "node_e2e/slow_reader.rs"]
+mod slow_reader;
+
 /// `timeout` and clients that do not read, in a file of its own.
 #[cfg(feature = "doc")]
 #[path = "node_e2e/timeout_unread.rs"]
