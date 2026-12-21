@@ -212,7 +212,8 @@ fn statement(seed: u64, engaged: &mut Engaged) {
         let work = ScanWork::MIN.get().get() + rng.below(160) as u32;
         let work = ScanWork::new(work).expect("at or past the least");
         let soft = SoftMark::new(1 + rng.below(4) as u32, QUARTERS);
-        let out = leg(&mut ks, at, items, ScanBudget { work, soft });
+        let out =
+            leg(&mut ks, at, items, ScanBudget { work, reading: LegWork::READING_UNCHARGED, soft });
         let expect_restart = match (at, issued) {
             (Some(raw), Some((instance, epoch))) => {
                 instance != out.live.0 || (raw.within.is_some() && epoch != out.live.1)

@@ -547,6 +547,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_no_access_path_as_resolution)',
     'cfg(inf_canary_ql_page_end_zero)',
     'cfg(inf_canary_ql_point_runs_here)',
+    'cfg(inf_canary_ql_reading_uncharged)',
     'cfg(inf_canary_ql_residual_uncharged)',
     'cfg(inf_canary_ql_round_rank_first)',
     'cfg(inf_canary_ql_rounds_reserve_fetch)',

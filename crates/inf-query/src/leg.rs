@@ -301,7 +301,7 @@ pub fn run_leg<S: LegSink>(
     let mut pager = match pager {
         Ok(pager) => pager,
         Err(PageError::BadResumeKey) => {
-            let work = LegWork::new(u64::from(QL_SCAN_QUOTA.get()));
+            let work = LegWork::new(u64::from(QL_SCAN_QUOTA.get()), LegWork::READING_UNCHARGED);
             return Spent { outcome: Err(LegError::BadResumeKey), work };
         }
     };
@@ -982,7 +982,8 @@ pub fn run_scan_leg<'a, S: ScanSink>(
     meter: &mut LegMeter,
     sink: S,
 ) -> Spent<S::Closed> {
-    let budget = ScanBudget { work: request.work, soft: QL_SCAN_SOFT };
+    let budget =
+        ScanBudget { work: request.work, reading: LegWork::READING_UNCHARGED, soft: QL_SCAN_SOFT };
     let meter = meter.entries();
     let mut leg = ScanLeg { sink, request, meter, held: 0, error: None, started: false };
     let (stop, work) = view.walk(from, budget, &mut leg);
@@ -1110,7 +1111,7 @@ pub fn run_scan_count_leg<'a>(
     work: ScanWork,
     meter: &mut LegMeter,
 ) -> Spent<ScanCount<'a>> {
-    let budget = ScanBudget { work, soft: QL_SCAN_SOFT };
+    let budget = ScanBudget { work, reading: LegWork::READING_UNCHARGED, soft: QL_SCAN_SOFT };
     let meter = meter.entries();
     let mut leg =
         ScanCountLeg { residual, meter, matched: 0, examined: 0, error: None, started: false };

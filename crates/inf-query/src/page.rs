@@ -184,7 +184,7 @@ impl RangePager {
         Ok(RangePager {
             cursor,
             hi: hi.clone(),
-            work: LegWork::new(u64::from(scan_quota.get())),
+            work: LegWork::new(u64::from(scan_quota.get()), LegWork::READING_UNCHARGED),
             examined: 0,
             shown: None,
             shown_key: Vec::new(),
