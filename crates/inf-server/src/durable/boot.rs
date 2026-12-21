@@ -131,7 +131,10 @@ impl<F: SegmentFs> DurableCell<F> {
                 Ok(file) => file,
                 Err(err) => self.fail_stop("boot segment open", &err.to_string()),
             };
-            let fd = file.raw_fd().expect("a tier with no descriptor arms no entry");
+            // A tier with no descriptor arms no entry, so none waits here.
+            let Some(fd) = file.raw_fd() else {
+                self.fail_stop("boot segment open", "the file has no descriptor");
+            };
             self.commit.hold_boot_segment(ticket, file);
             self.push_boot_sync(cx, fd, ticket);
             self.boot_run.entries[slot] = Some(RunEntry::Sync(ticket));

@@ -302,10 +302,8 @@ impl Rig {
                 DiskCall::Write { file: DiskFile::Segment, durable, .. },
                 Some(id),
                 CallResult::Ok,
-            ) => {
-                if !durable {
-                    self.uncovered.insert(id);
-                }
+            ) if !durable => {
+                self.uncovered.insert(id);
             }
             (DiskCall::Sync { file: DiskFile::Segment }, Some(id), CallResult::Ok) => {
                 self.uncovered.remove(&id);

@@ -1173,7 +1173,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// with a further segment: its handle closes, the entry stays unfolded.
     ///
     /// # Panics
-    /// On a ticket that is no boot entry still out.
+    /// On a ticket the ledger has folded or never minted.
     pub fn release_boot_handle(&mut self, ticket: FsyncTicket) {
         *self.boot_handle_mut(ticket) = HeldHandle::None;
     }
@@ -1189,8 +1189,8 @@ impl<File: SegmentFile> GroupCommit<File> {
 
     fn boot_handle_mut(&mut self, ticket: FsyncTicket) -> &mut HeldHandle<File> {
         let entry = self.pending_mut(ticket).expect("a boot entry that goes on is unfolded");
-        assert_eq!(entry.reason, SyncReason::BootBarrier, "only a boot entry goes on");
-        assert!(!entry.done, "a completed entry does not go on");
+        debug_assert_eq!(entry.reason, SyncReason::BootBarrier, "only a boot entry goes on");
+        debug_assert!(!entry.done, "a completed entry does not go on");
         &mut entry.held
     }
 

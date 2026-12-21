@@ -77,8 +77,9 @@ impl SegmentRun {
 }
 
 /// The run as the finish hands it out: its two oldest segments open, the rest
-/// as two ids, and the end of what the replay applied. It is made once and spent by the boot's barriers
-/// (`DurableCell::arm_boot_barriers` takes it by value).
+/// as two ids, and the end of what the replay applied. It is made once and
+/// spent by the boot's barriers (`DurableCell::arm_boot_barriers` takes it by
+/// value).
 #[derive(Debug)]
 pub struct Unattested<File> {
     replayed_end: Lsn,
