@@ -11699,6 +11699,14 @@ mod ql_reply_limit;
 mod ql_stream_cancel;
 
 // ---------------------------------------------------------------------
+// ADR-0229 D7 — a stopped connection whose kept bytes are refused closes,
+// and the commands read before its stop run.
+// ---------------------------------------------------------------------
+
+#[path = "node_e2e/stash_refused.rs"]
+mod stash_refused;
+
+// ---------------------------------------------------------------------
 // ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
 // ---------------------------------------------------------------------
 
