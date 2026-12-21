@@ -2025,6 +2025,10 @@ ordered_rows=(
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
   # So is a commit half whose diff walks an alias group past its bound, `Over`.
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_over_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
+  # A start and a writer take the wait their lock was given (CR-A240-05). Planted, each takes the
+  # box-wide lock's: 300 s, which its test's own bound meets, and 120 s.
+  "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock a_foreign_exclusive_holder_times_a_start_out"
+  "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock the_writers_deadline_frees_what_it_took ASK_WAITED_THE_DEFAULT:"
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"

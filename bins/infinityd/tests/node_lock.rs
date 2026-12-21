@@ -305,7 +305,7 @@ fn a_node_states_one_stop_deadline() {
 
 /// A nested start passes a draining writer: beside a live stand-in and a
 /// writer that holds the turnstile, the same thread's second start passes
-/// (its wait is a hang bound, under the writer's own deadline), and the
+/// (its wait is a hang bound, the writer's own deadline too), and the
 /// writer's lease follows both stand-ins' ends.
 #[test]
 fn a_nested_start_passes_a_draining_writer() {
@@ -438,6 +438,10 @@ fn the_writers_deadline_frees_what_it_took() {
     let mut stand_in = lock.stand_in().arg(STAND_IN_S).spawn().expect("a stand-in");
     let report = ChildRun::writer(&dir, Duration::from_millis(500), Duration::ZERO).finish();
     assert_eq!(field(&report, "outcome"), "timed-out", "{report}");
+    // nextest-clock: its own 500 ms, not the box-wide lock's wait: an order
+    let ask: u64 = field(&report, "ask_ms").parse().expect("the ask's wait");
+    // nextest-clock: an order between two waits, 240 times apart
+    assert!(ask < node::EXCLUSIVE_WAIT_S * 1000, "ASK_WAITED_THE_DEFAULT: {report}");
     let other = Arc::clone(&lock);
     let deadline = hang::Deadline::hang("the control's first start");
     std::thread::spawn(move || {
@@ -539,6 +543,10 @@ fn a_foreign_exclusive_holder_times_a_start_out() {
     }
     // nextest-clock: a lower bound on an elapsed time: load only lengthens it
     assert!(waited >= Duration::from_millis(500), "timed out early: {waited:?}");
+    // Its own 500 ms and not the box-wide lock's wait.
+    let default = Duration::from_secs(node::SHARED_WAIT_S);
+    // nextest-clock: an order between two waits, 600 times apart
+    assert!(waited < default, "START_WAITED_THE_DEFAULT: {waited:?}");
     assert!(free(&dir, "turnstile"), "the timed-out start released the turnstile");
     drop(foreign);
     assert_clean(&*lock);
@@ -674,7 +682,8 @@ fn ask<S: Scope>(lock: NodeLock<S>, hold: Duration) {
         Err(NodeError::TimedOut(_)) => {
             assert!(!lock.live().leased, "a timed-out ask cleared its flag");
             assert!(free(lock.dir(), "turnstile"), "a timed-out ask released the turnstile");
-            println!("{REPORT} outcome=timed-out");
+            let ask = began.elapsed().as_millis();
+            println!("{REPORT} outcome=timed-out ask_ms={ask}");
         }
         Err(other) => panic!("the writer's ask: {other}"),
     }
