@@ -45,8 +45,22 @@ impl Stash {
         self.0.bytes.len() - self.0.head
     }
 
-    fn append(&mut self, data: &[u8]) {
-        self.0.bytes.extend_from_slice(data);
+    /// `data` joins the tail. Returns the bytes its growth moved: the vector doubles, so a stash
+    /// moves under two bytes for each it keeps.
+    fn append(&mut self, data: &[u8]) -> u64 {
+        let bytes = &mut self.0.bytes;
+        let grows = bytes.capacity() - bytes.len() < data.len();
+        let moved = if grows { bytes.len() as u64 } else { 0 };
+        bytes.extend_from_slice(data);
+        moved
+    }
+
+    /// Canary: the read bytes leave the front at once, so every byte behind them moves.
+    #[cfg(inf_canary_stash_drain_per_slice)]
+    fn drain_front(&mut self) -> u64 {
+        let Kept { bytes, head } = &mut *self.0;
+        bytes.drain(..core::mem::take(head));
+        bytes.len() as u64
     }
 
     /// The oldest `length` bytes, which leave the stash as they are lent.
@@ -56,6 +70,14 @@ impl Stash {
         *head += length;
         &bytes[begin..*head]
     }
+}
+
+/// Where a received buffer's bytes went.
+pub(in crate::plane) enum Received<'r> {
+    /// To this parser, which the caller feeds: the reader is open.
+    Parse(&'r mut ConnParser),
+    /// To the stash, whose growth moved this many bytes.
+    Kept { moved_bytes: u64 },
 }
 
 /// Which of a Resuming reader's bytes a visit feeds next: its carry once, then its stash.
@@ -83,6 +105,9 @@ pub(in crate::plane) enum ResumeFeed<'r> {
 pub(in crate::plane) struct ResumeSpend {
     fed_bytes: u64,
     sliced: bool,
+    /// Canary: the bytes its slices moved.
+    #[cfg(inf_canary_stash_drain_per_slice)]
+    pub(in crate::plane) moved_bytes: u64,
 }
 
 impl ResumeSpend {
@@ -152,20 +177,24 @@ impl Reader {
         self.parser.set_limits(limits);
     }
 
-    /// The parser a received buffer is fed to, `None` at a reader that is not open: the buffer's
-    /// bytes joined its stash.
-    pub(in crate::plane) fn take(&mut self, data: &[u8]) -> Option<&mut ConnParser> {
+    /// A received buffer, by the input: to the parser at an open reader, else to the stash.
+    pub(in crate::plane) fn take(&mut self, data: &[u8]) -> Received<'_> {
         match &mut self.input {
-            Input::Open => Some(&mut self.parser),
+            Input::Open => Received::Parse(&mut self.parser),
             // Canary: a stopped reader's buffer is parsed and queued.
             #[cfg(inf_canary_stopped_reader_parses)]
-            Input::Stopped(_) => Some(&mut self.parser),
+            Input::Stopped(_) => Received::Parse(&mut self.parser),
+            // Canary: a stopped reader's buffer joins the parser's carry, unparsed.
+            #[cfg(inf_canary_stopped_feeds_carry)]
+            Input::Stopped(_) => {
+                drop(self.parser.feed(data));
+                Received::Kept { moved_bytes: 0 }
+            }
             // Canary: a buffer of a resuming reader is parsed before its stash.
             #[cfg(inf_canary_resume_after_inbox)]
-            Input::Resuming(_) => Some(&mut self.parser),
+            Input::Resuming(_) => Received::Parse(&mut self.parser),
             Input::Stopped(stash) | Input::Resuming(stash) => {
-                stash.append(data);
-                None
+                Received::Kept { moved_bytes: stash.append(data) }
             }
         }
     }
@@ -202,6 +231,10 @@ impl Reader {
         }
         if !spend.slice(slice) {
             return ResumeFeed::Cut;
+        }
+        #[cfg(inf_canary_stash_drain_per_slice)]
+        {
+            spend.moved_bytes += stash.drain_front();
         }
         ResumeFeed::Feed(parser, stash.slice(slice))
     }
@@ -256,11 +289,14 @@ mod tests {
         let length = 4 * buffer_bytes;
         let mut partial = format!("*2\r\n$4\r\nECHO\r\n${length}\r\n").into_bytes();
         partial.resize(buffer_bytes, b'x');
-        let parser = reader.take(&partial).expect("an open reader parses");
+        let Received::Parse(parser) = reader.take(&partial) else {
+            panic!("an open reader parses");
+        };
         assert!(parser.feed(&partial).next().is_none(), "engagement: a partial frame carried");
         assert!(reader.stop());
         for _ in 0..2 {
-            assert!(reader.take(&partial).is_none(), "a stopped reader keeps the buffer");
+            let kept = matches!(reader.take(&partial), Received::Kept { .. });
+            assert!(kept, "a stopped reader keeps the buffer");
         }
         assert!(reader.resume());
         let mut spend = ResumeSpend::default();

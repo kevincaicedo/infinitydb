@@ -1057,6 +1057,37 @@ fn idle_rows() -> Vec<IdleRow> {
             Judged::Idle { closed: true },
         ),
         row(
+            "a stopped reader",
+            |rig| on_conn(rig, |conn| assert!(conn.stop_reader().is_some())),
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a resuming reader",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                let shared = &rig.plane.shared;
+                on_conn(rig, |conn| conn.resume_if_low(&shared.resume_owed, &shared.node));
+                assert!(shared.resume_owed.get(), "engagement: the reader resumed");
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a half-closed slot's stopped reader after a take",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                half_closed(rig);
+                let shared = &rig.plane.shared;
+                shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
             "a closing slot",
             |rig| {
                 on_conn_at(rig, |conn, at| {

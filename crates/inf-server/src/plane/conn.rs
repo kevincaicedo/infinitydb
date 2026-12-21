@@ -9,7 +9,7 @@ use super::*;
 mod reader;
 mod slot;
 
-pub(super) use reader::{Reader, ResumeAt, ResumeFeed, ResumeSpend};
+pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend};
 pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, SlotMut, StepAt};
 use slot::{Slot, end_reader};
 
@@ -886,6 +886,12 @@ impl Conn {
                 reader.ran_out();
                 Some(link.fd)
             }
+            // Canary: a half-closed slot's reader that ran out arms its receive.
+            #[cfg(inf_canary_rearm_after_eof)]
+            SlotMut::Ended { link, by: ClosedBy::Peer { reader, .. } } => {
+                reader.ran_out();
+                Some(link.fd)
+            }
             other @ (SlotMut::Open { .. }
             | SlotMut::Ended { .. }
             | SlotMut::Closing { .. }
@@ -903,16 +909,21 @@ impl Conn {
 
     /// A held command's bytes leave the queue's account (ADR-0229 D7), which
     /// may resume its reader. The command returns for recycling.
-    pub(super) fn release_held(&mut self, held: HeldCmd, resume_owed: &Cell<bool>) -> OwnedCmd {
+    pub(super) fn release_held(
+        &mut self,
+        held: HeldCmd,
+        resume_owed: &Cell<bool>,
+        node: &NodeInfo,
+    ) -> OwnedCmd {
         let cmd = self.queue.release(held);
-        self.resume_if_low(resume_owed);
+        self.resume_if_low(resume_owed, node);
         cmd
     }
 
     /// The pump's pop or release that leaves the queue at both low waters
     /// resumes a stopped reader and owes the cell a resume pass: the one
     /// place either happens.
-    pub(super) fn resume_if_low(&mut self, resume_owed: &Cell<bool>) {
+    pub(super) fn resume_if_low(&mut self, resume_owed: &Cell<bool>, node: &NodeInfo) {
         // Canary: a stopped reader is never made Resuming.
         if self.queue.at_low_water()
             && !cfg!(inf_canary_reader_never_resumes)
@@ -921,6 +932,9 @@ impl Conn {
         {
             // Canary: the reader resumes and no pass is owed.
             resume_owed.set(!cfg!(inf_canary_resume_pass_unowed));
+            // A reader outside an active slot is one whose stream ended.
+            let ended = u64::from(!matches!(self.slot(), ConnSlot::Active { .. }));
+            node.closed_reader_resumes.set(node.closed_reader_resumes.get() + ended);
         }
     }
 
@@ -1042,6 +1056,10 @@ impl Conn {
     /// caller, which counts the move.
     fn closed(&mut self, at: StepAt<'_>, inbox_takes: u64) -> bool {
         self.step(at, |slot| match slot {
+            // Canary: `Closed` drops the reader with the bytes it holds.
+            #[cfg(inf_canary_reader_dropped_at_closed)]
+            ConnSlot::Closing { .. } => (ConnSlot::Draining { by: ClosedBy::Plane }, true),
+            #[cfg(not(inf_canary_reader_dropped_at_closed))]
             ConnSlot::Closing { by } => (ConnSlot::Draining { by: by.stamped(inbox_takes) }, true),
             other @ (ConnSlot::Active { .. }
             | ConnSlot::Flushing { .. }
@@ -1077,6 +1095,10 @@ impl Conn {
                 end_reader(&mut by);
                 (ConnSlot::Closing { by }, false)
             }
+            // Canary: a draining slot's `QUIT` keeps the reader and its bytes.
+            #[cfg(inf_canary_draining_reader_kept_at_quit)]
+            draining @ ConnSlot::Draining { .. } => (draining, false),
+            #[cfg(not(inf_canary_draining_reader_kept_at_quit))]
             ConnSlot::Draining { mut by } => {
                 end_reader(&mut by);
                 (ConnSlot::Draining { by }, false)

@@ -278,7 +278,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             #[cfg(inf_canary_stopped_reader_parses)]
             let untested = !reader.is_open();
             let commands = match reader.take(data) {
-                Some(parser) => {
+                Received::Parse(parser) => {
                     let mut into = ParseInto {
                         sink,
                         pump_busy,
@@ -290,9 +290,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     wake_pump = self.settle_feeds(cx, key, conn, fed.end);
                     fed.commands
                 }
-                None => {
+                Received::Kept { moved_bytes } => {
                     let kept = reader.stash_bytes() as u64;
                     node.conn_stash_bytes_max.set(node.conn_stash_bytes_max.get().max(kept));
+                    let moved = node.conn_stash_bytes_moved.get() + moved_bytes;
+                    node.conn_stash_bytes_moved.set(moved);
                     0
                 }
             };
@@ -372,6 +374,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.resume_passes.set(node.resume_passes.get() + 1);
         node.resume_laps.set(node.resume_laps.get() + u64::from(!cut));
         node.resume_pass_bytes_max.set(node.resume_pass_bytes_max.get().max(spend.fed_bytes()));
+        #[cfg(inf_canary_stash_drain_per_slice)]
+        node.conn_stash_bytes_moved.set(node.conn_stash_bytes_moved.get() + spend.moved_bytes);
     }
 
     /// The pass at one slot: its reader, if it is resuming, parses its carry
@@ -503,6 +507,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if cfg!(inf_canary_stop_drops_tail) && fed.end == FeedEnd::Stopped {
             *parser = ConnParser::new(parser.limits());
         }
+        let node = &self.shared.node;
+        let carry = parser.buffered() as u64;
+        node.conn_carry_bytes_max.set(node.conn_carry_bytes_max.get().max(carry));
         fed
     }
 

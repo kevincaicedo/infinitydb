@@ -455,10 +455,14 @@ pub struct NodeState {
     pub conn_recv_disarms: Cell<u64>,
     /// The cell's readers under ADR-0229 D7 (cell scope, `# Tripwires`):
     /// stops at a queue's high water, a resumed reader's among them
-    /// (`conn_stops`), and the most bytes a stopped connection's stash held
-    /// (`conn_stash_bytes_max`).
+    /// (`conn_stops`); the most bytes a stopped connection's stash held
+    /// (`conn_stash_bytes_max`), and the bytes the stashes' growth moved
+    /// (`conn_stash_bytes_moved`); the most bytes a parser's carry held
+    /// after a feed (`conn_carry_bytes_max`).
     pub conn_stops: Cell<u64>,
     pub conn_stash_bytes_max: Cell<u64>,
+    pub conn_stash_bytes_moved: Cell<u64>,
+    pub conn_carry_bytes_max: Cell<u64>,
     /// The cell's resume passes (ADR-0229 D7; cell scope, `# Tripwires`):
     /// all of them, those whose lap reached every slot, and the most bytes
     /// one fed, as its budget counts them.
@@ -492,9 +496,14 @@ pub struct NodeState {
     /// commands dequeued from a closing or draining slot; inbox entries a
     /// draining slot's parser parsed; `Peer` run-outs that found no take of
     /// the inbox since their stamp and waited; deliveries a flushing slot
-    /// answered with nothing written. Lifetime counters, statistics only.
+    /// answered with nothing written. With them, of the readers that hold
+    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
+    /// `QUIT`s a draining slot's pump dequeued ahead of them. Lifetime
+    /// counters, statistics only.
     pub closed_queue_commands: Cell<u64>,
     pub closed_reader_entries: Cell<u64>,
+    pub closed_reader_resumes: Cell<u64>,
+    pub draining_reader_quits: Cell<u64>,
     pub reader_take_waits: Cell<u64>,
     pub flushing_deliveries_dropped: Cell<u64>,
     /// Replies PARSE wrote while the pump owed the connection earlier ones

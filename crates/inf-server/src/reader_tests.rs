@@ -76,6 +76,7 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
     rig.accept(0, CLIENT);
     let arms = rig.recv_arms(0, CLIENT);
     rig.freeze(1, true);
+    assert_eq!(node(&rig).conn_stash_bytes_moved.get(), 0, "an open reader moves nothing");
     rig.send(0, CLIENT, &numbered(&head, 0..BEHIND_HEAD));
     rig.rounds(1);
     // The pump took its window of the queue the parse filled to its mark, less the head's entry.
@@ -89,6 +90,13 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
     rig.freeze(1, false);
     drained(&mut rig, CLIENT, arms, &numbered_replies(0..BEHIND_HEAD));
     assert_eq!(reader(&rig), (0, true));
+    // Growth alone moves a kept byte, under twice each, and no slice does.
+    let moved = node(&rig).conn_stash_bytes_moved.get();
+    assert!(moved > 0 && moved < 2 * kept, "stash-work: {moved} B moved to keep {kept} B");
+    // A stopped reader's later buffers are no carry's: a partial frame and a buffer at most.
+    let carry = node(&rig).conn_carry_bytes_max.get();
+    let bound = (frame(&[b"ECHO", b"2304"]).len() + 4096) as u64;
+    assert!(carry > 0 && carry <= bound, "carry-bound: {carry} B carried, past {bound} B");
 }
 
 /// The byte mark: the account passes the mark less one by one frame at most, whatever a receive
@@ -212,4 +220,167 @@ fn a_pass_stops_at_its_budget_and_goes_on_there() {
     assert!(peak <= bound, "resume-budget: a pass fed {peak} B, past {bound} B");
     let (passes, laps) = (counters.resume_passes.get(), counters.resume_laps.get());
     assert!(passes > laps, "engagement: the budget cut a pass: {passes} passes, {laps} laps");
+}
+
+/// How a client's stream ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End {
+    Eof,
+    Reset,
+}
+
+impl End {
+    fn deliver(self, rig: &Rig) {
+        match self {
+            End::Eof => rig.eof(0, CLIENT),
+            End::Reset => rig.reset(0, CLIENT),
+        }
+    }
+}
+
+/// Behind the head, `SET`s past the count's mark twice over: a reader that resumed stops again.
+const PAST_TWO_STOPS: usize = 3 * CONN_QUEUE_ENTRIES_HIGH_WATER + PENDING_REPLIES_MAX;
+
+fn sets(names: &[Vec<u8>]) -> Vec<u8> {
+    names.iter().flat_map(|name| frame(&[b"SET", name, b"v"])).collect()
+}
+
+/// A pipeline cell 1 holds, `behind` queued past its head: the reader stops, a tail kept.
+fn stopped(rig: &mut Rig, behind: &[u8]) {
+    let head = rig.key_on(1, "head");
+    rig.accept(0, CLIENT);
+    rig.freeze(1, true);
+    rig.send(0, CLIENT, &[frame(&[b"GET", &head]), behind.to_vec()].concat());
+    rig.rounds(1);
+    assert!(!reader(rig).1, "engagement: the reader stopped");
+}
+
+/// Rounds until the pump's pops made cell 0's reader resuming: the next PARSE owes it a pass.
+fn resuming(rig: &mut Rig) {
+    for _ in 0..ROUNDS_MAX {
+        if rig.cells[0].plane.shared.resume_owed.get() {
+            return;
+        }
+        rig.rounds(1);
+    }
+    panic!("engagement: no pop resumed the reader");
+}
+
+/// Rounds until the client's slot is vacant, its descriptor closed once.
+fn vacated(rig: &mut Rig) {
+    for _ in 0..ROUNDS_MAX {
+        if rig.cells[0].plane.connections() == 0 {
+            break;
+        }
+        rig.rounds(1);
+    }
+    assert_eq!(rig.cells[0].plane.connections(), 0, "reader-close: the slot is held");
+    assert_eq!(rig.closed(0), [CLIENT], "reader-close: one close");
+    // A flag a reader that ended left set is cleared by the pass that finds none.
+    rig.rounds(1);
+    assert!(!rig.cells[0].plane.shared.resume_owed.get(), "reader-close: a pass is owed");
+}
+
+/// How many of `names` exist, read by a second client.
+fn existing(rig: &mut Rig, names: &[Vec<u8>]) -> usize {
+    if rig.recv_arms(0, OTHER) == 0 {
+        rig.accept(0, OTHER);
+    }
+    let mut count = 0;
+    for batch in names.chunks(PENDING_REPLIES_MAX) {
+        let argv: Vec<&[u8]> =
+            core::iter::once(&b"EXISTS"[..]).chain(batch.iter().map(Vec::as_slice)).collect();
+        let before = rig.written(0, OTHER).len();
+        rig.send(0, OTHER, &frame(&argv));
+        rig.rounds(2);
+        let reply = String::from_utf8(rig.written(0, OTHER)[before..].to_vec()).expect("ascii");
+        let digits = reply.trim_start_matches(':').trim_end();
+        count += digits.parse::<usize>().expect("an integer reply");
+    }
+    count
+}
+
+/// An end of stream or a reset at a reader that is stopped, or that a pop just resumed: the reader
+/// moves whole with its slot, every byte read before the end runs (ADR-0123 A2), it stops and
+/// resumes as before, and nothing is pushed for its receive again (ADR-0196 A1.3).
+#[test]
+fn an_end_at_a_reader_that_keeps_bytes_runs_every_one_of_them() {
+    for end in [End::Eof, End::Reset] {
+        for resumed in [false, true] {
+            let at = format!("{end:?}, resumed {resumed}");
+            let mut rig = Rig::new(2);
+            let names = rig.keys_on(0, "end", PAST_TWO_STOPS);
+            stopped(&mut rig, &sets(&names));
+            let arms = rig.recv_arms(0, CLIENT);
+            if resumed {
+                rig.freeze(1, false);
+                resuming(&mut rig);
+            }
+            // The next reap dispatches the end ahead of PARSE and the pass.
+            assert!(!reader(&rig).1, "engagement: {at}: the end meets kept bytes");
+            end.deliver(&rig);
+            rig.rounds(1);
+            rig.freeze(1, false);
+            vacated(&mut rig);
+            if end == End::Eof {
+                let owed = [b"$-1\r\n".to_vec(), b"+OK\r\n".repeat(names.len())].concat();
+                assert!(rig.written(0, CLIENT) == owed, "reader-order: {at}");
+            }
+            assert_eq!(rig.recv_arms(0, CLIENT), arms, "armed-after-end: {at}");
+            let counters = node(&rig);
+            assert_eq!(counters.conn_recv_disarms.get(), 1, "disarmed-after-end: {at}");
+            // A reader that ended as it resumed may run its bytes inline, its pump parked.
+            if !resumed {
+                assert!(counters.conn_stops.get() > 1, "engagement: {at}: a second stop");
+                assert!(counters.closed_reader_resumes.get() > 0, "engagement: {at}: a resume");
+            }
+            assert_eq!(existing(&mut rig, &names), names.len(), "pre-eof-unrun: {at}");
+        }
+    }
+}
+
+/// A `QUIT` the pump dequeues while the reader is stopped, or just resumed by the pops before it,
+/// or that the pass reads from the kept bytes, on a slot that is active, half-closed or draining:
+/// every command before it ran and none behind it does (ADR-0123 A2 rule 3), the reader gone with
+/// what it kept. An active slot's receive, disarmed by the stop, is armed once for its end of
+/// stream (ADR-0196 A1.3); a reader whose stream ended pushes nothing.
+#[test]
+fn nothing_behind_a_quit_runs_whatever_the_readers_input() {
+    let behind = CONN_QUEUE_ENTRIES_HIGH_WATER;
+    // Past the window the pump took ahead of the held reply; the last entries before the low
+    // water; and past the queue the first parse filled.
+    let places = [("stopped", 300), ("resuming", behind - 10), ("kept", behind + 600)];
+    for (place, quit_at) in places {
+        for end in [None, Some(End::Eof), Some(End::Reset)] {
+            let at = format!("{place}, {end:?}");
+            let mut rig = Rig::new(2);
+            let names = rig.keys_on(0, "quit", PAST_TWO_STOPS);
+            let (before, after) = names.split_at(quit_at);
+            let pipeline = [sets(before), frame(&[b"QUIT"]), sets(after)].concat();
+            stopped(&mut rig, &pipeline);
+            let arms = rig.recv_arms(0, CLIENT);
+            if let Some(end) = end {
+                end.deliver(&rig);
+                // The reset's close, then its `Closed`: the slot drains before the peer answers.
+                rig.rounds(2);
+            }
+            rig.freeze(1, false);
+            vacated(&mut rig);
+            assert_eq!(rig.recv_arms(0, CLIENT) - arms, usize::from(end.is_none()), "arms: {at}");
+            let counters = node(&rig);
+            let (stops, passes) = (counters.conn_stops.get(), counters.resume_passes.get());
+            let fed = counters.resume_pass_bytes_max.get();
+            match place {
+                "stopped" => assert_eq!((stops, passes), (1, 0), "engagement: {at}"),
+                "resuming" => assert_eq!((passes, fed), (1, 0), "a pass finds no reader: {at}"),
+                _ => assert!(fed > 0, "engagement: {at}: the pass read the QUIT"),
+            }
+            if place != "kept" {
+                let quits = u64::from(end == Some(End::Reset));
+                assert_eq!(counters.draining_reader_quits.get(), quits, "engagement: {at}");
+            }
+            assert_eq!(existing(&mut rig, after), 0, "post-quit-ran: {at}");
+            assert_eq!(existing(&mut rig, before), before.len(), "pre-quit-unrun: {at}");
+        }
+    }
 }

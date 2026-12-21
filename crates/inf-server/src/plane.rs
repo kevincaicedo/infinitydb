@@ -129,8 +129,8 @@ mod table_lane;
 pub use conn::OwnedOutcome;
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, Emitted,
-    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, ResumeAt, ResumeFeed,
-    ResumeSpend, RunOut, SelfFrames, Sink, SlotMut, SweepClock,
+    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, Received, ResumeAt,
+    ResumeFeed, ResumeSpend, RunOut, SelfFrames, Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
