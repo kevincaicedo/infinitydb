@@ -2662,6 +2662,10 @@ ordered_rows=(
   # A `$key` point's leg goes to its key's owner wherever the connection landed (ADR-0237
   # D8.7). Planted, the point runs on the coordinator, and a key another cell owns reads absent.
   "inf_canary_ql_point_runs_here crate-test infinityd test:ql_page ql_page_point the point's pair"
+  # A leg's counter opens with its program's reading spent (ADR-0245 A1.2), on a scan leg and
+  # an index leg. Planted, it opens with nothing spent and a program is read for free.
+  "inf_canary_ql_reading_uncharged crate-test inf-query test:leg a_leg_charges_its_programs_reading_on_a_scan_leg a leg read its program for no unit"
+  "inf_canary_ql_reading_uncharged crate-test inf-query test:leg a_leg_charges_its_programs_reading_on_an_index_leg a leg read its program for no unit"
   # `judge` charges a record's residual steps to its leg's work (ADR-0245 D7.1, D7.2), on a
   # scan leg and an index leg. Planted, nothing is charged and a leg reads its quota of records.
   "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_a_scan_leg a scan leg consumed past its quota"
