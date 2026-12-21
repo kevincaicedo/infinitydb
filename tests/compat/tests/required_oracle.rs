@@ -71,7 +71,7 @@ fn oracle_stub_child() {
     let port = port.parse::<u16>().expect("port");
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("stub listener");
     let (mut stream, _) = listener.accept().expect("oracle client");
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(compat::harness::hang::HANG)).expect("timeout");
     let command = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
     let mut request = vec![0; command.len()];
     stream.read_exact(&mut request).expect("INFO");

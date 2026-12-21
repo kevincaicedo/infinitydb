@@ -43,6 +43,11 @@
 //! wait at the turnstile while its thread holds a node, until the writer's
 //! deadline, and the in-process refusals would not see across the copies.
 //!
+//! A node whose command states no `--shutdown-timeout-ms` takes
+//! `hang::STOP_DEADLINE_MS`, so a held drain exits naming its hold before its
+//! test's wait ends (ADR-0240 D2). The hang bound's helper sits beside this
+//! module in each target that includes it: `mod hang;` by `#[path]`.
+//!
 //! # The ways out the types refuse
 //!
 //! Each block below writes one way the binary's path, a command or a node's
@@ -393,6 +398,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::hang;
+
 /// A start's wait for both locks, in seconds: past it the start returns
 /// [`NodeError::TimedOut`], naming the lock. A hang bound: the legitimate
 /// wait is one writer's hold, under a minute.
@@ -403,7 +410,8 @@ pub const EXCLUSIVE_WAIT_S: u64 = 120;
 /// How long the writer holds both locks before its lease returns, in
 /// seconds: the kernel uncharges an ended node's locked memory within 0.3 s.
 pub const SETTLE_S: u64 = 1;
-/// Every lock wait polls its try at this interval.
+/// Every wait of this module polls its try at this interval.
+// nextest-clock: a poll's interval; each loop it paces has a deadline
 const POLL: Duration = Duration::from_millis(10);
 const LEAF: &str = "infinity-locked-memory";
 const TURNSTILE: &str = "turnstile";
@@ -461,7 +469,9 @@ impl NodeBinary {
 
     /// The only command that runs the binary: its starts take the box's lock.
     pub fn command(&self) -> NodeCommand<BoxWide> {
-        NodeCommand::under_lock(NodeLock::box_wide(), Program(self.path.clone()))
+        let mut command = NodeCommand::under_lock(NodeLock::box_wide(), Program(self.path.clone()));
+        command.stop = StopDeadline::Hang;
+        command
     }
 }
 
@@ -735,7 +745,19 @@ pub struct NodeCommand<S: Scope> {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     ulimit: Option<Ulimit>,
+    stop: StopDeadline,
 }
+
+/// The `--shutdown-timeout-ms` a start adds when its command states none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopDeadline {
+    /// `hang::STOP_DEADLINE_MS`: every node, unless its test says otherwise.
+    Hang,
+    /// None: the node stops at the binary's default, or is no node.
+    Unstated,
+}
+
+const STOP_FLAG: &str = "--shutdown-timeout-ms";
 
 /// The program a command runs: the node binary's path or `sleep`. Only the
 /// module builds one, so no code outside it can call `NodeCommand::under_lock`.
@@ -765,6 +787,7 @@ impl<S: Scope> NodeCommand<S> {
             stdout: None,
             stderr: None,
             ulimit: None,
+            stop: StopDeadline::Unstated,
         }
     }
 
@@ -808,7 +831,31 @@ impl<S: Scope> NodeCommand<S> {
     /// input is the locked `nodes` description, so the lock lives as long
     /// as the child, and the returned [`Node`] kills and reaps it on drop.
     /// A piped stderr is drained from the start ([`StderrDrain`]).
+    /// The node stops at `hang::STOP_DEADLINE_MS` unless the command states a
+    /// `--shutdown-timeout-ms` of its own.
     pub fn spawn(self) -> Result<Node, NodeError> {
+        self.stated_stop().started()
+    }
+
+    /// As [`NodeCommand::spawn`], with no `--shutdown-timeout-ms` added: the
+    /// node stops at the binary's default (ADR-0240 A1.5).
+    pub fn spawn_at_default_stop(self) -> Result<Node, NodeError> {
+        assert!(!self.states_stop(), "the command states a stop deadline of its own");
+        self.started()
+    }
+
+    fn states_stop(&self) -> bool {
+        self.args.iter().any(|arg| arg == STOP_FLAG)
+    }
+
+    fn stated_stop(self) -> Self {
+        if self.stop == StopDeadline::Unstated || self.states_stop() {
+            return self;
+        }
+        self.arg(STOP_FLAG).arg(hang::STOP_DEADLINE_MS.to_string())
+    }
+
+    fn started(self) -> Result<Node, NodeError> {
         let spawned = self.spawned();
         let (counted, mut command) = self.shared()?;
         let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
@@ -816,7 +863,8 @@ impl<S: Scope> NodeCommand<S> {
         // fd 0 is its only holder.
         drop(command);
         let stderr = child.stderr.take().map(StderrDrain::start);
-        Ok(Node { child, counted, stderr })
+        let said = stderr_file(&child);
+        Ok(Node { child, counted, stderr, said })
     }
 
     /// As [`NodeCommand::spawn`], for a child that exits by itself: waits
@@ -837,14 +885,16 @@ impl<S: Scope> NodeCommand<S> {
 
     /// Starts the command under the lease, taking no shared hold: its
     /// standard input is null. The returned [`LeasedNode`] borrows the lease.
+    /// Its stop deadline is [`NodeCommand::spawn`]'s.
     pub fn spawn_under(self, lease: &ExclusiveLease<S>) -> Result<LeasedNode<'_>, NodeError> {
         assert_eq!(lease.flag.0.id, self.lock.state.id, "a lease starts its own lock's commands");
         let spawned = self.spawned();
-        let Unlocked(mut command) = self.into_command();
+        let Unlocked(mut command) = self.stated_stop().into_command();
         command.stdin(Stdio::null());
         let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         let stderr = child.stderr.take().map(StderrDrain::start);
-        Ok(LeasedNode { child, stderr, lease: PhantomData })
+        let said = stderr_file(&child);
+        Ok(LeasedNode { child, stderr, said, lease: PhantomData })
     }
 
     /// The shared hold: counted, then the flag read (a leased process
@@ -925,11 +975,17 @@ macro_rules! child_methods {
         }
 
         pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-            self.child.try_wait()
+            let ended = self.child.try_wait()?;
+            if ended.is_some() {
+                say_ring_refusal(self.said.take());
+            }
+            Ok(ended)
         }
 
         pub fn wait(&mut self) -> io::Result<ExitStatus> {
-            self.child.wait()
+            let ended = self.child.wait()?;
+            say_ring_refusal(self.said.take());
+            Ok(ended)
         }
 
         pub fn kill(&mut self) -> io::Result<()> {
@@ -956,6 +1012,7 @@ pub struct Node {
     child: Child,
     counted: Counted,
     stderr: Option<StderrDrain>,
+    said: Option<PathBuf>,
 }
 
 impl Node {
@@ -979,6 +1036,7 @@ impl Drop for Node {
 pub struct LeasedNode<'lease> {
     child: Child,
     stderr: Option<StderrDrain>,
+    said: Option<PathBuf>,
     lease: PhantomData<&'lease ()>,
 }
 
@@ -1191,11 +1249,6 @@ fn now() -> Instant {
     Instant::now()
 }
 
-/// How long a node's drop waits for its killed child: a killed process
-/// reports its exit within milliseconds, unless a thread of it is traced
-/// and its tracer has not reaped it, which no wait of the parent can end.
-const REAP_BOUND: Duration = Duration::from_secs(20);
-
 /// The processes `/proc/locks` names on the file `path` (Linux), each with
 /// its lock's mode and command line: for a red that names who holds a lock.
 #[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
@@ -1223,13 +1276,16 @@ pub fn lock_takers(path: &Path) -> String {
     format!("{}: {found}", path.display())
 }
 
-/// Kills `child` and reaps it within [`REAP_BOUND`]; past it, says so and
-/// leaves the child unreaped, so no node's drop blocks without a bound.
+/// Kills `child` and reaps it within the hang bound; past it, says so and
+/// leaves the child unreaped, so no node's drop blocks without a bound. A
+/// killed process reports its exit within milliseconds, unless a thread of
+/// it is traced and its tracer has not reaped it, which no wait of the
+/// parent can end.
 #[allow(clippy::disallowed_methods, reason = "test-only: a polled reap under a deadline")]
 fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
-    let deadline = now() + REAP_BOUND;
-    while now() < deadline {
+    let deadline = hang::Deadline::hang("a killed node's reap");
+    while !deadline.passed() {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) => std::thread::sleep(POLL),
@@ -1238,7 +1294,7 @@ fn kill_and_reap(child: &mut Child) {
     eprintln!(
         "node: pid {} not reaped {} s after its kill: left unreaped",
         child.id(),
-        REAP_BOUND.as_secs()
+        hang::HANG.as_secs()
     );
 }
 
@@ -1255,27 +1311,84 @@ impl StderrDrain {
     pub fn start(mut pipe: ChildStderr) -> Self {
         let reader = std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes)
+            io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes).map(ring_refusal)
         });
         Self { reader }
     }
 
     /// Everything the child wrote, once every holder of the pipe's write
     /// end has closed it: the child's end. Read after the child is reaped;
-    /// a pipe still open [`REAP_BOUND`] later is named in place of its text,
+    /// a pipe still open past the hang bound is named in place of its text,
     /// so no read blocks without a bound.
     #[allow(clippy::disallowed_methods, reason = "test-only: a polled join under a deadline")]
     pub fn text(self) -> String {
-        let deadline = now() + REAP_BOUND;
+        let deadline = hang::Deadline::hang("a node's stderr after its end");
         while !self.reader.is_finished() {
-            if now() >= deadline {
-                return format!("(stderr: its pipe open {} s after the end)", REAP_BOUND.as_secs());
+            if deadline.passed() {
+                return format!("(stderr: its pipe open {} s after the end)", hang::HANG.as_secs());
             }
             std::thread::sleep(POLL);
         }
         let bytes = self.reader.join().expect("the stderr reader").expect("read stderr");
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+/// What the kernel refuses a node's ring with, as the binary says it.
+const RING_REFUSED: &str = "driver setup (ring create)";
+
+/// A child's standard error and, after a ring's refusal, what tells the page
+/// allocator's from a memory cgroup's (ADR-0240's attribution read): the
+/// Normal zone's free blocks by order, the failed compactions, and how often
+/// this process's cgroup and each ancestor refused a charge. Read as the
+/// child's pipe closes, its exit.
+fn ring_refusal(mut stderr: Vec<u8>) -> Vec<u8> {
+    if String::from_utf8_lossy(&stderr).contains(RING_REFUSED) {
+        stderr.extend_from_slice(attribution().as_bytes());
+    }
+    stderr
+}
+
+/// The file a test gave a child for its standard error, by `/proc` (Linux),
+/// for the attribution read at the child's end: none for a pipe or `null`.
+#[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
+fn stderr_file(child: &Child) -> Option<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/{}/fd/2", child.id())).ok()?;
+    path.is_file().then_some(path)
+}
+
+/// Prints the attribution read when the child that just ended left a ring's
+/// refusal in its standard error's file.
+#[allow(clippy::disallowed_methods, reason = "test-only: a red's text")]
+fn say_ring_refusal(said: Option<PathBuf>) {
+    let text = said.and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
+    if String::from_utf8_lossy(&text).contains(RING_REFUSED) {
+        eprint!("{}", attribution());
+    }
+}
+
+#[allow(clippy::disallowed_methods, reason = "test-only: /proc and cgroup reads for a red's text")]
+fn attribution() -> String {
+    let line_of = |path: &str, wanted: &str| {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let found: Vec<&str> = text.lines().filter(|line| line.contains(wanted)).collect();
+        if found.is_empty() { format!("no {wanted} in {path}") } else { found.join("; ") }
+    };
+    let mut text = format!(
+        "ring refused: buddyinfo {}\nring refused: vmstat {}\n",
+        line_of("/proc/buddyinfo", "Normal"),
+        line_of("/proc/vmstat", "compact_fail")
+    );
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let own = cgroup.lines().find_map(|line| line.strip_prefix("0::/")).unwrap_or_default();
+    let root = Path::new("/sys/fs/cgroup");
+    // The root cgroup has no `memory.events`: the walk ends below it.
+    for group in root.join(own).ancestors().take_while(|group| *group != root) {
+        let events = group.join("memory.events");
+        let refusals = line_of(&events.display().to_string(), "max ");
+        text.push_str(&format!("ring refused: {} {refusals}\n", group.display()));
+    }
+    text
 }
 
 /// One lock, polled every 10 ms until `wait` has passed since `began`: a
@@ -1303,6 +1416,7 @@ fn poll_lock(
             }
         }
         let waited = began.elapsed();
+        // nextest-clock: the lock's own deadline (ADR-0203 D1), a typed refusal past it
         if waited >= wait {
             return Err(NodeError::TimedOut(LockTimeout { lock: path.to_path_buf(), waited }));
         }

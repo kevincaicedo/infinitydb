@@ -3,7 +3,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use super::hang;
 
 pub fn resp(parts: &[&[u8]]) -> Vec<u8> {
     let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
@@ -21,18 +23,18 @@ pub struct Client(TcpStream);
 impl Client {
     pub fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
     pub fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             let reply = self.call_once(parts);
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 60 s");
+            deadline.check(|| "still -LOADING".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }

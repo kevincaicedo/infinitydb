@@ -41,6 +41,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -228,7 +230,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 // The drop prints the node's last lines.
@@ -245,7 +247,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up within 60 s");
+            deadline.check(|| "infinityd never came up within 60 s".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -260,7 +262,7 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(30))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
@@ -319,12 +321,12 @@ fn field(info: &str, name: &str) -> u64 {
 /// One connection per cell, keyed by the cell it landed on.
 fn connection_per_cell(port: u16) -> BTreeMap<u64, Client> {
     let mut cells = BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("a connection on each cell");
     while cells.len() < usize::from(CELLS) {
         let mut client = Client::connect(port);
         let cell = field(&client.info("server"), "cell");
         cells.entry(cell).or_insert(client);
-        assert!(Instant::now() < deadline, "only cells {:?} answered", cells.keys());
+        deadline.check(|| format!("only cells {:?} answered", cells.keys()));
     }
     cells
 }
@@ -383,10 +385,35 @@ fn densest_window(readings: &[Reading], window: Duration) -> (u64, Duration) {
     densest
 }
 
-// nextest-alone: 0.1-0.6 s. Engagement needs eight fill episodes on one cell
-// inside one 100 ms fill window, and the CPU that sibling test processes take
-// thins the burst (ADR-0207 D4). Alone, a run can still read `VACUOUS`: this
-// keeps the rate where `cargo test`, which ran this binary alone, had it.
+/// One burst of [`SETS`] writes to the owning cell, a reading of its fill
+/// episodes after each: the most episodes one fill window held.
+fn one_burst(writer: &mut Client, cells: &mut BTreeMap<u64, Client>, owner: u64) -> u64 {
+    let owner_conn = cells.get_mut(&owner).expect("owner");
+    let waits_before = field(&owner_conn.info("persistence"), "frame_waits_fill");
+    let value = vec![b'v'; VALUE_LEN];
+    let start = Instant::now();
+    // Reading 0 counts the episode before the burst: the owning cell answered
+    // another `INFO` between that episode's `+OK` and `waits_before`.
+    let mut readings = Vec::with_capacity(SETS + 1);
+    readings.push(Reading { from: start, read: start, waits: waits_before });
+    for i in 0..SETS {
+        let from = Instant::now();
+        writer.ok(&[b"SET", format!("{{tm}}k{i}").as_bytes(), &value]);
+        let waits = field(&owner_conn.info("persistence"), "frame_waits_fill");
+        readings.push(Reading { from, read: Instant::now(), waits });
+    }
+    let burst = start.elapsed();
+    let (densest, span) = densest_window(&readings, Duration::from_micros(FILL_WINDOW_US));
+    let episodes = readings.last().expect("a reading").waits - waits_before;
+    println!("owner cell {owner}: {episodes} fill episodes in {burst:?}");
+    println!("densest window: {densest} episodes in {span:?}");
+    densest
+}
+
+/// The burst repeats, under the hang bound, until one puts eight fill episodes
+/// on one cell inside one 100 ms fill window: the CPU other processes take
+/// thins a burst, and an engagement is reached, never timed (ADR-0240 A1.2).
+/// Every burst's timers are judged.
 #[test]
 fn a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell() {
     let server = Server::spawn(DataDir::create());
@@ -405,46 +432,35 @@ fn a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell() {
         .collect();
     assert_eq!(owners.len(), 1, "one cell owns the hash tag: {before:?} then {after:?}");
     let owner = owners[0];
-    let waits_before =
-        field(&cells.get_mut(&owner).expect("owner").info("persistence"), "frame_waits_fill");
-    let value = vec![b'v'; VALUE_LEN];
-    let start = Instant::now();
-    // Reading 0 counts the probe's episode: the owning cell answered
-    // another `INFO` between the probe's `+OK` and `waits_before`.
-    let mut readings = Vec::with_capacity(SETS + 1);
-    readings.push(Reading { from: start, read: start, waits: waits_before });
-    for i in 0..SETS {
-        let from = Instant::now();
-        writer.ok(&[b"SET", format!("{{tm}}k{i}").as_bytes(), &value]);
-        let owner_conn = cells.get_mut(&owner).expect("owner");
-        let waits = field(&owner_conn.info("persistence"), "frame_waits_fill");
-        readings.push(Reading { from, read: Instant::now(), waits });
-    }
-    let burst = start.elapsed();
-    let (densest, span) = densest_window(&readings, Duration::from_micros(FILL_WINDOW_US));
-    let persistence: BTreeMap<u64, String> =
-        cells.iter_mut().map(|(cell, conn)| (*cell, conn.info("persistence"))).collect();
-    let episodes = field(&persistence[&owner], "frame_waits_fill") - waits_before;
-    println!("owner cell {owner}: {episodes} fill episodes in {burst:?}");
-    println!("densest window: {densest} episodes in {span:?}");
+    let deadline = hang::Deadline::hang("eight fill episodes in one window");
+    let persistence = loop {
+        let densest = one_burst(&mut writer, &mut cells, owner);
+        let persistence: BTreeMap<u64, String> =
+            cells.iter_mut().map(|(cell, conn)| (*cell, conn.info("persistence"))).collect();
+        for (cell, info) in &persistence {
+            let armed = field(info, "timers_armed_max");
+            println!("cell {cell}: timers_armed_max {armed}");
+            assert!(
+                armed <= ROLES,
+                "cell {cell} held {armed} timers armed, above its {ROLES} roles"
+            );
+        }
+        if densest >= EPISODES_MIN {
+            break persistence;
+        }
+        deadline.check(|| {
+            format!(
+                "VACUOUS: {densest} fill episodes on cell {owner} inside one {FILL_WINDOW_US} µs \
+                 window (want {EPISODES_MIN})"
+            )
+        });
+    };
     println!("medium {MEDIUM}: {} KiB held", server.dir.footprint_bytes() >> 10);
-    for (cell, info) in &persistence {
-        println!("cell {cell}: timers_armed_max {}", field(info, "timers_armed_max"));
-    }
-    assert!(
-        densest >= EPISODES_MIN,
-        "VACUOUS: {densest} fill episodes on cell {owner} inside one {FILL_WINDOW_US} µs window \
-         (want {EPISODES_MIN}); {episodes} in the {burst:?} burst"
-    );
     let owner_armed = field(&persistence[&owner], "timers_armed_max");
     assert_eq!(
         owner_armed, OWNER_ARMED_MAX,
         "the owning cell held {owner_armed} timers armed at once: its everysec and fill owners"
     );
-    for (cell, info) in &persistence {
-        let armed = field(info, "timers_armed_max");
-        assert!(armed <= ROLES, "cell {cell} held {armed} timers armed, above its {ROLES} roles");
-    }
     for (cell, conn) in &mut cells {
         let (high_water, crossings) = timer_owners_row(&conn.info("caps"));
         assert_eq!((high_water, crossings), (ROLES, 0), "cell {cell}'s timer-owners row");
@@ -461,7 +477,9 @@ fn the_densest_window_counts_only_episodes_begun_inside_it() {
     let window = Duration::from_micros(FILL_WINDOW_US);
     let start = Instant::now();
     let at = |from_ms: u64, waits: u64| Reading {
+        // nextest-clock: a planted reading's time, no wait
         from: start + Duration::from_millis(from_ms),
+        // nextest-clock: a planted reading's time, no wait
         read: start + Duration::from_millis(from_ms + 1),
         waits,
     };
@@ -469,6 +487,7 @@ fn the_densest_window_counts_only_episodes_begun_inside_it() {
     assert_eq!(densest_window(&dense, window), (EPISODES_MIN, Duration::from_millis(81)));
     let spread: Vec<Reading> = (0..=EPISODES_MIN).map(|k| at(13 * k, k)).collect();
     assert_eq!(densest_window(&spread, window), (EPISODES_MIN - 1, Duration::from_millis(92)));
+    // nextest-clock: a planted reading's time, no wait
     let edge = [at(0, 0), Reading { read: start + window, ..at(99, EPISODES_MIN) }];
     assert_eq!(densest_window(&edge, window), (0, Duration::ZERO));
 }

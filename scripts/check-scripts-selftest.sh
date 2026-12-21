@@ -12431,6 +12431,7 @@ EOF
     cat >"$NC_DIR/bins/fxd/tests/tiered.rs" <<'EOF'
 //! Writes a namespace with MEM-BUDGET 8mb and TAIL-STALL-TIMEOUT 60000.
 
+// nextest-clock: provokes a stall the fixture's test would read
 const CREATE: [&[u8]; 4] = [b"MEM-BUDGET", b"8mb", b"TAIL-STALL-TIMEOUT", b"60000"];
 
 #[test]
@@ -12504,7 +12505,7 @@ NC_LONG=$'[[profile.default.overrides]]\nfilter = \'binary_id(fxd::tiered) & tes
 nc_tree
 expect green "nextest-config: the fixture workspace is green" ncfg "$NC_DIR"
 expect_output "nextest-config: the OK line counts each rule's population" \
-    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; no free-space read in 6 integration-test files and 3 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 8 test binaries read" \
+    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; 0 wait positions, 0 marked and the others hang.rs's, 0 marked Duration constants, 0 marked time fields, 0 subject bounds and 0 subject stop values, each alone, 0 stop values at STOP_DEADLINE_MS; stated stall values: 0 STALL_MS, 1 provoked, 1 files at the product's default, none other; no free-space read in 6 integration-test files and 3 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 8 test binaries read" \
     ncfg "$NC_DIR"
 # The config holds its listed keys only, in their listed shapes.
 nc_tree
@@ -12641,7 +12642,7 @@ nc_long '15 s' 15
 expect green "nextest-config: a long marker of 15 s at priority 15 is green" ncfg "$NC_DIR"
 nc_long '14 s' 14
 expect_red_because "nextest-config: a long marker under 15 s is red" \
-    "tiered.rs:10: a .nextest-long:. marker reads .<n> s., n an integer of 15 or more, not '14 s'" ncfg "$NC_DIR"
+    "tiered.rs:11: a .nextest-long:. marker reads .<n> s., n an integer of 15 or more, not '14 s'" ncfg "$NC_DIR"
 nc_long '60 s' 49
 expect green "nextest-config: a long marker over 49 s at priority 49 is green" ncfg "$NC_DIR"
 nc_long '60 s' 60
@@ -12653,7 +12654,7 @@ expect_red_because "nextest-config: a long override at a priority not its marker
 for nc_text in '20' '20.5 s' '020 s' '20 s, a storm'; do
     nc_long "$nc_text" 20
     expect_red_because "nextest-config: a long marker reading '$nc_text' is red" \
-        "tiered.rs:10: a .nextest-long:. marker reads .<n> s." ncfg "$NC_DIR"
+        "tiered.rs:11: a .nextest-long:. marker reads .<n> s." ncfg "$NC_DIR"
 done
 nc_tree
 nc_sub "$NC_DIR/bins/fxd/tests/tiered.rs" $'// nextest-long: 20 s\n' ''
@@ -12662,7 +12663,7 @@ expect_red_because "nextest-config: a long override no marker names is red (cana
 nc_tree
 nc_sub "$NC_CFG" $'\n'"$NC_LONG" ''
 expect_red_because "nextest-config: a long marker no override selects is red (canary)" \
-    "tiered.rs:10: .fxd::tiered. test .tiered_storm. is marked long, and no long override selects it" \
+    "tiered.rs:11: .fxd::tiered. test .tiered_storm. is marked long, and no long override selects it" \
     ncfg "$NC_DIR"
 nc_tree
 nc_sub "$NC_CFG" "'binary_id(fxd::tiered) & test(=tiered_storm)'" "'binary_id(fxd::tiered)'"
@@ -12729,6 +12730,167 @@ expect_red_because "nextest-config: a long test in an included file binds each b
 printf "\n[[profile.default.overrides]]\nfilter = 'binary_id(fxd::tiered) & test(=common::storm)'\npriority = 20\n" \
     >>"$NC_CFG"
 expect green "nextest-config: its long overrides name it by its module path in each binary" ncfg "$NC_DIR"
+# ADR-0240 D2: a test's wait takes hang.rs's bound. Each case is one more test
+# target, bins/fxd/tests/clock.rs, on the green fixture workspace.
+nc_clock() { # <label> <green, or the red after "clock.rs:"> <the file> [<a test of it run alone>]
+    nc_tree
+    printf '%s' "$3" >"$NC_DIR/bins/fxd/tests/clock.rs"
+    if [ -n "${4:-}" ]; then
+        nc_sub "$NC_CFG" "$NC_GROUP" "[[profile.default.overrides]]
+filter = 'binary_id(fxd::clock) & test(=$4)'
+threads-required = \"num-test-threads\"
+priority = 100
+
+$NC_GROUP"
+    fi
+    if [ "$2" = green ]; then
+        expect green "nextest-config: clock: $1" ncfg "$NC_DIR"
+    else
+        expect_red_because "nextest-config: clock: $1" "bins/fxd/tests/clock.rs:$2" ncfg "$NC_DIR"
+    fi
+}
+nc_clock "1: a Deadline's remainder on a socket is green" "green" 'let d = hang::Deadline::hang("reply");
+s.set_read_timeout(Some(d.left()));
+'
+nc_clock "2: a deadline built on Instant::now is red" "1: a deadline built" 'let d = Instant::now() + Duration::from_secs(10);
+'
+nc_clock "3: one split over two lines is red at the first" "1: a deadline built" 'let d = Instant::now()
+    + BOUND;
+'
+nc_clock "4: one on a name bound to Instant::now is red" "2: a deadline built" 'let start = Instant::now();
+let d = start + Duration::from_millis(500);
+'
+nc_clock "5: checked_add on such a name is red" "2: a deadline built" 'let start = Instant::now();
+let d = start.checked_add(std::time::Duration::from_secs(5));
+'
+nc_clock "6: a socket timeout of its own is red" "1: .set_read_timeout. takes no hang bound" 's.set_read_timeout(Some(Duration::from_secs(30)));
+'
+nc_clock "7: recv_timeout of its own is red" "1: .recv_timeout. takes no hang bound" 'rx.recv_timeout(Duration::from_secs(2));
+'
+nc_clock "8: a Duration constant is red" "1: a .Duration. constant" 'const REPLY: Duration = Duration::from_secs(30);
+'
+nc_clock "9: a Duration constant under a reasoned marker is green" "green" '// nextest-clock: a TTL sent on the wire, no bound
+const REPLY: Duration = Duration::from_secs(30);
+'
+nc_clock "10: a clock marker with no reason is red at its line" "1: .nextest-clock:. gives no reason" '// nextest-clock:
+const REPLY: Duration = Duration::from_secs(30);
+'
+nc_clock "11: a clock marker above no clock form is stale" "1: a .nextest-clock:. marker binds no clock form" '// nextest-clock: no clock here
+let x = 1;
+'
+nc_clock "12: a stated stop deadline is red" "1: .--shutdown-timeout-ms. is stated as" '.args(["--shutdown-timeout-ms", "10000"])
+'
+nc_clock "13: a marked stop deadline in a run-alone test is green" "green" '// nextest-alone: 10 s. The drain deadline is the subject.
+#[test]
+fn stop() {
+    // nextest-clock: the drain deadline is the subject
+    node.args(["--shutdown-timeout-ms", "10000"]);
+}
+' stop
+nc_clock "14: an unmarked subject bound is red" "1: a subject bound, with no" 'hang::Deadline::subject(Duration::from_millis(3500), "overrun");
+'
+nc_clock "15: clock forms in a comment and in a string are green" "green" '// Instant::now() + Duration::from_secs(10); s.set_read_timeout(Some(Duration::from_secs(30)))
+// const REPLY: Duration = Duration::from_secs(30);
+let text = "Instant::now() + Duration::from_secs(10); const REPLY: Duration = X; s.set_read_timeout(Some(T))";
+'
+nc_clock "21: a socket timeout by a name is red" "2: .set_read_timeout. takes no hang bound" 'let t = Duration::from_secs(30);
+s.set_read_timeout(Some(t));
+'
+nc_clock "22: an elapsed time under a bound of its own is red" "1: ..elapsed... compared with no hang bound" 'assert!(started.elapsed() < Duration::from_secs(10));
+'
+nc_clock "23: connect_timeout of its own is red" "1: .connect_timeout. takes no hang bound" 'TcpStream::connect_timeout(&addr, Duration::from_secs(5));
+'
+nc_clock "24: connect_timeout at a Deadline's remainder is green" "green" 'TcpStream::connect_timeout(&addr, d.left());
+'
+nc_clock "25: a deadline built on a function that returns Instant is red" "2: a deadline built" 'fn now() -> Instant { Instant::now() }
+let d = now() + reap;
+'
+nc_clock "26: a deadline built on a name with a named bound is red" "2: a deadline built" 'let t0 = Instant::now();
+let d = t0 + bound;
+'
+nc_clock "27: a stated stall value is red" "1: .TAIL-STALL-TIMEOUT. is stated as b.60000., not" 'c.ok(&[b"TAIL-STALL-TIMEOUT", b"60000"]);
+'
+nc_clock "28: a marked stop deadline in a test not run alone is red" "4: a subject bound not alone" '#[test]
+fn stop() {
+    // nextest-clock: the drain deadline is the subject
+    node.args(["--shutdown-timeout-ms", "10000"]);
+}
+'
+nc_clock "29: a marked poll's interval is green" "green" '// nextest-clock: a poll'\''s interval; the loop'\''s bound is a Deadline
+rx.recv_timeout(Duration::from_secs(2));
+'
+nc_clock "30: a stop deadline stated by a name is red" "1: .--shutdown-timeout-ms. is stated as &stop_deadline" 'Server::spawn(&dir, "2", &["--shutdown-timeout-ms", &stop_deadline]);
+'
+nc_clock "31: a stall value on the next line is red there" "2: .TAIL-STALL-TIMEOUT. is stated as" 'b"TAIL-STALL-TIMEOUT",
+TAIL_STALL_TIMEOUT_MS,
+'
+nc_clock "32: the helper's stall value is green" "green" '[b"TAIL-STALL-TIMEOUT", hang::STALL_MS.to_string().as_bytes()]
+'
+nc_clock "33: a stall value a caller picks is red" "2: .TAIL-STALL-TIMEOUT. is stated as ms.to_string" 'fn helper(c: &mut S, ms: u64) {
+    c.ok(&[b"TAIL-STALL-TIMEOUT", ms.to_string().as_bytes()]);
+}
+'
+nc_clock "34: a helper at the helper's stall value is green" "green" 'fn helper(c: &mut S, ms: u64) {
+    c.ok(&[b"TAIL-STALL-TIMEOUT", hang::STALL_MS.to_string().as_bytes()]);
+}
+'
+nc_clock "35: a provoked stall value needs no run-alone test" "green" '#[test]
+fn stalls() {
+    // nextest-clock: provokes -STALLED: the round outlasts 500 ms
+    c.ok(&[b"TAIL-STALL-TIMEOUT", b"60000"]);
+}
+'
+nc_clock "36: a stall marker that provokes nothing is red" "2: a stated stall value's marker begins .provokes." '// nextest-clock: the round'\''s bound is the subject
+c.ok(&[b"TAIL-STALL-TIMEOUT", b"60000"]);
+'
+nc_clock "37: a provoked literal inside a helper is green" "green" 'fn helper(c: &mut S) {
+    // nextest-clock: provokes -STALLED: the round outlasts 500 ms
+    c.ok(&[b"TAIL-STALL-TIMEOUT", b"60000"]);
+}
+'
+nc_clock "38: a time field read by name is red" "1: .tier_group_wait_ns_max. names a time" 'let w = info_field(&t, "tier_group_wait_ns_max");
+'
+nc_clock "39: a marked time field is green" "green" '// nextest-clock: printed beside the verdict
+let w = info_field(&t, "tier_group_wait_ns_max");
+'
+nc_clock "40: a time field in a comment, and an order's, are green" "green" '// "tiering_flush_round_p99_us"
+// nextest-clock: an order, no bound
+field(&report, "leased_at_ms");
+'
+nc_clock "41: an elapsed time's name under a bound is red" "2: .took., an elapsed time, is compared" 'let took = t0.elapsed();
+assert!(took < Duration::from_secs(10));
+'
+nc_clock "42: a marked lower bound on an elapsed time is green" "green" 'let took = t0.elapsed();
+// nextest-clock: a lower bound on an elapsed time
+assert!(took >= Duration::from_secs(10));
+'
+nc_clock "43: a namespace prefix read as a time field is red" "1: .tiering_ns. names a time" 'name.starts_with("tiering_ns");
+'
+nc_clock "44: a marked namespace prefix is green" "green" '// nextest-clock: a namespace prefix (ns), no time
+name.starts_with("tiering_ns");
+'
+nc_tree # 16: the helper at its path is the one file the rule leaves out
+mkdir -p "$NC_DIR/bins/infinityd/tests/support"
+printf 'let d = Instant::now() + HANG;\n' >"$NC_DIR/bins/infinityd/tests/support/hang.rs"
+printf '\n#[path = "../../infinityd/tests/support/hang.rs"]\nmod hang;\n' >>"$NC_DIR/bins/fxd/tests/tiered.rs"
+expect green "nextest-config: clock: 16: the helper at its own path is green" ncfg "$NC_DIR"
+nc_tree
+mkdir -p "$NC_DIR/bins/fxd/tests/support"
+cp bins/infinityd/tests/support/hang.rs "$NC_DIR/bins/fxd/tests/support/hang2.rs"
+printf '\n#[path = "support/hang2.rs"]\nmod hang2;\n' >>"$NC_DIR/bins/fxd/tests/tiered.rs"
+expect_red_because "nextest-config: clock: 17: a copy of the helper is red" \
+    "support/hang2.rs:[0-9]*: a .Duration. constant" ncfg "$NC_DIR"
+nc_tree
+printf 'let d = Instant::now() + Duration::from_secs(10);\n' >"$NC_DIR/crates/fx/tests/z.rs"
+expect_red_because "nextest-config: clock: 18: a deadline in a crate's test target is red" \
+    "crates/fx/tests/z.rs:1: a deadline built" ncfg "$NC_DIR"
+nc_tree
+printf 'let d = Instant::now() + Duration::from_secs(10);\n' >"$NC_DIR/crates/fx/src/lib.rs"
+expect green "nextest-config: clock: 19: a library no integration test compiles is not read" ncfg "$NC_DIR"
+nc_tree
+printf '// nextest-clock: a poll, in a file no integration test compiles\n' >"$NC_DIR/crates/fx/src/lib.rs"
+expect_red_because "nextest-config: clock: a marker in such a library is stale" \
+    "lib.rs:1: a .nextest-clock:. marker binds no clock form" ncfg "$NC_DIR"
 # A library's statics reach every test binary that links it: its package's,
 # and those of each workspace package that depends on it.
 nc_lib_lock() { # fx's library holds a grouped lock; the group override names <filter>
@@ -12798,6 +12960,8 @@ nc_spelled() { # <label> <comment line>: the line above a new test in b.rs is re
         "b.rs:8: a comment spelled like a marker" ncfg "$NC_DIR"
 }
 nc_spelled "without its colon" '// nextest-alone - 2 s. The verdict reads a live rate.'
+nc_spelled "of the clock rule in capitals (20)" '// Nextest-clock: reason'
+nc_spelled "of the clock rule with an underscore (20)" '//nextest_clock: reason'
 nc_spelled "in capitals" '// Nextest-Alone: 2 s. The verdict reads a live rate.'
 nc_spelled "with a space before its colon" '// nextest-alone : 2 s. The verdict reads a live rate.'
 nc_spelled "in a block comment" '/* nextest-alone: 2 s. The verdict reads a live rate. */'

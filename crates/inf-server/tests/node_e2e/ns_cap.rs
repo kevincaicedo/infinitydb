@@ -46,9 +46,9 @@ fn seed_tombstoned_meta(
 /// Waits until every cell has published a checkpoint at or past `epoch`.
 fn wait_all_published(node: &Node, control: &inf_server::ControlHandle, epoch: u64) {
     let board = control.ckpt_board();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("a published checkpoint epoch");
     while (0..node.cells).any(|cell| board.slot(cell).published() < epoch) {
-        assert!(Instant::now() < deadline, "the cells did not publish epoch {epoch} in 30 s");
+        deadline.check(|| format!("the cells did not publish epoch {epoch} in 30 s"));
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -181,9 +181,9 @@ fn a_durable_drop_at_the_cap_paces_once_then_is_accepted() {
     assert!(unpublished, "VACUOUS: every cell published the boot's stamp before the clocks held");
     let mut c = conn_on_cell(&node, 0);
     c.write_all(&cmd(&[b"INF.NS", b"DROP", b"victim"])).expect("write");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the DROP's pacing");
     while control.ddl_paced() == 0 {
-        assert!(Instant::now() < deadline, "the DROP at the cap never paced");
+        deadline.check(|| "the DROP at the cap never paced".to_owned());
         std::thread::sleep(Duration::from_millis(1));
     }
     node.clock_gates.iter().for_each(|gate| gate.open());

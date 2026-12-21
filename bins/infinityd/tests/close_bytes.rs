@@ -19,6 +19,8 @@
     reason = "test target: the node's stderr file and the signal commands, not cell code"
 )]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -28,15 +30,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// How long a write may take to become readable once the node runs: it is
-/// read in a few iterations, so the bound is slack by orders of magnitude;
-/// past it the write did not land. A hang bound, never the verdict.
-const LAND_DEADLINE: Duration = Duration::from_secs(30);
-
-/// A reply read's hang bound.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+use std::time::Duration;
 
 struct Server {
     child: Node,
@@ -77,7 +71,7 @@ impl Server {
             .spawn()
             .expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr, dir };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -93,7 +87,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            deadline.check(|| format!("infinityd never came up: {text}"));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -104,7 +98,7 @@ impl Server {
 
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         stream.set_nodelay(true).expect("nodelay");
         stream
     }
@@ -169,7 +163,7 @@ enum End {
 }
 
 /// Every byte the server sends until it closes, and how it closed. A read
-/// past [`READ_TIMEOUT`] is a hang: the server never closed.
+/// past [`hang::HANG`] is a hang: the server never closed.
 fn read_to_end(stream: &mut TcpStream, what: &str) -> (Vec<u8>, End) {
     let mut delivered = Vec::new();
     let mut chunk = vec![0u8; 1 << 16];
@@ -228,19 +222,16 @@ fn existing(server: &Server, ns: Option<&[u8]>, names: &[String]) -> usize {
     count
 }
 
-/// Polls until every one of `names` exists, or the land deadline passes.
+/// Polls until every one of `names` exists, or the hang bound passes.
 fn assert_all_land(server: &Server, ns: Option<&[u8]>, names: &[String], what: &str) {
-    let deadline = Instant::now() + LAND_DEADLINE;
+    let deadline = hang::Deadline::hang("the closed connection's writes");
     loop {
         let count = existing(server, ns, names);
         if count == names.len() {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: {count} of {} names were set {LAND_DEADLINE:?} after the close",
-            names.len()
-        );
+        deadline
+            .check(|| format!("{what}: {count} of {} names were set after the close", names.len()));
         std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -17,6 +17,9 @@
 // (`!` does not implement `BackendDriver`).
 #![cfg(any(target_os = "macos", all(target_os = "linux", feature = "uring")))]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::IntoRawFd;
@@ -123,14 +126,14 @@ impl Rig {
 
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
         stream
     }
 
     /// Pump the driver until `pred` matches a completion or time runs out;
     /// returns all completions harvested in the meantime.
     fn pump_until(&mut self, pred: impl Fn(&Completion) -> bool) -> Vec<Completion> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = hang::Deadline::hang("a completion");
         let mut seen = Vec::new();
         loop {
             self.out.clear();
@@ -146,7 +149,7 @@ impl Rig {
             if hit {
                 return seen;
             }
-            assert!(Instant::now() < deadline, "timed out; saw: {seen:?}");
+            deadline.check(|| format!("timed out; saw: {seen:?}"));
         }
     }
 
@@ -498,6 +501,7 @@ fn write_filter_disarms_after_a_late_send_drains_the_queue() {
     }
     let waited = started.elapsed();
     assert!(
+        // nextest-clock: a lower bound on an elapsed time: load only lengthens it
         waited >= Duration::from_millis(200),
         "three 100 ms parks returned after {waited:?}: the write filter is still armed"
     );
@@ -521,7 +525,7 @@ fn close_with_unread_input_is_a_fin_not_a_reset() {
     let mut rig = Rig::new(4);
     let mut client = rig.connect();
     let conn = rig.accept_one(&client);
-    client.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    client.set_read_timeout(Some(hang::HANG)).expect("timeout");
     client.write_all(&vec![0x2A; 64 << 10]).expect("pipeline");
     rig.driver.push(IoOp::RecvArm { fd: conn, token: recv_token(0) });
     let got = rig.pump_until(|c| matches!(c.result, CompletionResult::Recv { .. }));
@@ -667,11 +671,11 @@ fn events_through_closed(
     close: CompletionToken,
 ) -> Vec<(usize, Event)> {
     const ENTERS_AFTER_CLOSED: usize = 2;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("a Closed completion");
     let mut seen: Vec<(usize, Event)> = Vec::new();
     let mut enter = 0;
     while !seen.iter().any(|&(_, event)| event == Event::Closed) {
-        assert!(Instant::now() < deadline, "no Closed in 5 s: {seen:?}");
+        deadline.check(|| format!("no Closed in 5 s: {seen:?}"));
         let reaped = rig.reap_once();
         let events = events_of(&mut rig.pool, reaped, recv, close);
         seen.extend(events.into_iter().map(|event| (enter, event)));

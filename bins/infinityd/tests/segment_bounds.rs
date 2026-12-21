@@ -6,6 +6,8 @@
 #![cfg(target_os = "linux")]
 //! Real startup refusal for a sparse segment outside the log address range.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -13,7 +15,7 @@ use node::{Node, NodeBinary};
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Boot {
     child: Node,
@@ -51,12 +53,12 @@ fn oversized_segment_boot_refuses_without_panic_or_log_changes() {
         .spawn()
         .expect("spawn infinityd");
     let mut boot = Boot { child, root };
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = hang::Deadline::hang("the boot's refusal");
     let status = loop {
         if let Some(status) = boot.child.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "boot did not refuse oversized segment within 45 s");
+        deadline.check(|| "boot did not refuse oversized segment within 45 s".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     };
     let text = std::fs::read_to_string(stderr).unwrap();

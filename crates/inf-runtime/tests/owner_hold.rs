@@ -10,6 +10,9 @@
 //! frees its cell's memory over no file operation alone.
 #![cfg(all(target_os = "linux", feature = "uring"))]
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use inf_alloc::BufferPool;
 use inf_foundation::bounded::{Cap, CapCensus, CapFill};
@@ -86,9 +89,9 @@ fn no_child_starts() -> MutexGuard<'static, ()> {
 }
 
 fn freed_in_time(dir: &Path) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the freed directory");
     while !is_free(dir) {
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -149,14 +152,14 @@ fn rings_over(dir: &Path) -> Vec<RawFd> {
 /// A second descriptor of the one ring that has `dir` registered: it keeps the
 /// ring past its driver.
 fn ring_over(dir: &Path) -> OwnedFd {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("a ring over the directory");
     loop {
         if let [ring] = rings_over(dir)[..] {
             // SAFETY: the driver this thread holds keeps it open past the
             // borrow.
             return unsafe { BorrowedFd::borrow_raw(ring) }.try_clone_to_owned().expect("dup");
         }
-        assert!(Instant::now() < deadline, "no ring over {}", dir.display());
+        deadline.check(|| format!("no ring over {}", dir.display()));
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -175,11 +178,11 @@ impl Drop for Plane {
     fn drop(&mut self) {
         // A ring the kernel is busy with prints no entry: read again, until
         // the test's own are shown and two reads agree.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the plane's own rings");
         let mut rings = rings_over(&self.dir).len();
         loop {
             let again = rings_over(&self.dir).len();
-            if (again == rings && rings >= self.kept) || Instant::now() >= deadline {
+            if (again == rings && rings >= self.kept) || deadline.passed() {
                 break;
             }
             rings = again;

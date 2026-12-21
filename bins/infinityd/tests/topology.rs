@@ -24,6 +24,8 @@
 //! sleep-for-TCP.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -34,7 +36,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn unique() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -78,7 +80,7 @@ fn launch(dir: &Path, cells: u16) -> Launched {
 }
 
 fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if let Some(status) = launched.child.try_wait().expect("try_wait") {
             let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
@@ -90,7 +92,7 @@ fn wait_up(mut launched: Launched) -> Result<(Server, String), (i32, String)> {
         {
             return Ok((Server { _node: launched.child, port }, text));
         }
-        assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+        deadline.check(|| format!("infinityd never came up: {text}"));
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -124,18 +126,18 @@ struct Client(TcpStream);
 impl Client {
     fn connect(port: u16) -> Client {
         let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         Client(c)
     }
 
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             let reply = self.call_once(parts);
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 60 s");
+            deadline.check(|| "still loading after 60 s".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness, not cell code
             std::thread::sleep(Duration::from_millis(20));
         }

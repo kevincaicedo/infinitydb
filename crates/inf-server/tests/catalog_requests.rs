@@ -18,12 +18,14 @@
 //! word's samples after every step, and the operations a recording file
 //! system saw (`META.new` is created only to be renamed onto `META`).
 
+#[path = "../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 #[path = "../../../tests/crash-matrix/receipt.rs"]
 mod receipt;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use inf_foundation::fault::{self, FaultSpec, HoldGate};
 use inf_log::fs::{OpenedDir, SegmentFs, StdSegmentFile, StdSegmentFs, TierIoMode};
@@ -112,14 +114,14 @@ fn answered<R: Receipt>(
     control: &ControlHandle,
     mut requested: Requested<R>,
 ) -> Result<R, R::Refusal> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the writer's answer");
     loop {
         match requested.answer(control.catalog_word()) {
             Answer::Pending(again) => requested = again,
             Answer::Refused(refusal) => return Err(refusal),
             Answer::Accepted(receipt) => return Ok(receipt),
         }
-        assert!(Instant::now() < deadline, "the writer never answered");
+        deadline.check(|| "the writer never answered".to_owned());
         std::thread::yield_now();
     }
 }
@@ -265,9 +267,9 @@ fn two_senders(ddl: Ddl, tag: &str) {
     };
     let (control, mut inbox) = writer(&dir, seed.as_ref());
     let (sender, gate) = held_ddl(&control, &dir, ddl);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the DDL's request");
     while !gate.is_held() {
-        assert!(Instant::now() < deadline, "the DDL's sender never reached its send");
+        deadline.check(|| "the DDL's sender never reached its send".to_owned());
         std::thread::yield_now();
     }
     // The second sender: an export from a cell that lags the DDL (it still
@@ -277,7 +279,7 @@ fn two_senders(ddl: Ddl, tag: &str) {
     let mut words = vec![control.persisted_epoch()];
     gate.release();
     while control.persist_requests_sent() < 2 {
-        assert!(Instant::now() < deadline, "the DDL never sent its request");
+        deadline.check(|| "the DDL never sent its request".to_owned());
         std::thread::yield_now();
     }
     // The DDL waits; the writer has not yet run it.
@@ -336,9 +338,9 @@ fn an_answer_waits_for_its_own_meta_write() {
             inbox.drain(&RecordingFs::default(), &dir).expect("the META swap");
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the writer's META write");
     while !gate.is_held() {
-        assert!(Instant::now() < deadline, "the writer never began its META write");
+        deadline.check(|| "the writer never began its META write".to_owned());
         std::thread::yield_now();
     }
     let requested = match requested.answer(control.catalog_word()) {

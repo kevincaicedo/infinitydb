@@ -21,6 +21,8 @@
 //! them and no more.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -29,7 +31,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port()
@@ -65,7 +67,7 @@ fn spawn(dir: &Path, extra: &[&str]) -> Result<Server, (i32, String)> {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return Ok(Server { _node: child, port });
@@ -74,7 +76,7 @@ fn spawn(dir: &Path, extra: &[&str]) -> Result<Server, (i32, String)> {
             let text = std::fs::read_to_string(&stderr).unwrap_or_default();
             return Err((status.code().unwrap_or(-1), text));
         }
-        assert!(Instant::now() < deadline, "infinityd never came up");
+        deadline.check(|| "infinityd never came up".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -82,11 +84,11 @@ fn spawn(dir: &Path, extra: &[&str]) -> Result<Server, (i32, String)> {
 
 fn info_persistence(port: u16) -> String {
     let mut conn = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    conn.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    conn.set_read_timeout(Some(hang::HANG)).expect("timeout");
     conn.write_all(b"*2\r\n$4\r\nINFO\r\n$11\r\npersistence\r\n").expect("write");
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let started = Instant::now();
+    let deadline = hang::Deadline::hang("one INFO reply");
     loop {
         match conn.read(&mut chunk) {
             Ok(0) => break,
@@ -102,22 +104,23 @@ fn info_persistence(port: u16) -> String {
             }
             Err(_) => break,
         }
-        assert!(started.elapsed() < Duration::from_secs(10), "INFO never completed");
+        deadline.check(|| format!("{} bytes read", buf.len()));
     }
     String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// `INFO persistence` once `key` reads `expected` (the durable stats
 /// reach `NodeInfo` on the MAINTAIN slice — an INFO sent in the accept's
-/// own iteration can precede the first publish), or the last reading
-/// after 5 s so the assertion names the real value.
+/// own iteration can precede the first publish); a red names the last
+/// reading.
 fn info_when(port: u16, key: &str, expected: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = hang::Deadline::hang("INFO persistence's first publish");
     loop {
         let info = info_persistence(port);
-        if field(&info, key) == expected || Instant::now() >= deadline {
+        if field(&info, key) == expected {
             return info;
         }
+        deadline.check(|| format!("{key} is {}, not {expected}", field(&info, key)));
         #[allow(clippy::disallowed_methods)] // test harness, not cell code
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -150,6 +153,7 @@ fn a_fresh_data_directory_is_probed_once_and_the_model_is_identity_bound() {
         // since campaign K (2026-08-26): 250 µs unless `--flush-group-
         // window-us 0` — the one line of the `off` tier that is not the
         // pre-S42 boot byte-for-byte.
+        // nextest-clock: a configured value, no time the test measured
         assert_eq!(field(&info, "flush_group_window_us"), "250");
         assert!(!dir.join("io-properties.toml").exists(), "off never writes the file");
     }

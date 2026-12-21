@@ -20,6 +20,8 @@
 //! boot that serves cannot outlive its test.
 #![cfg(target_os = "linux")]
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -28,7 +30,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A launched node and its scratch directory; dropping it kills the child
 /// before the directory goes.
@@ -87,7 +89,7 @@ fn launch(tag: &str, flags: &[&str]) -> Booted {
 /// killed on return, whichever way it ended.
 fn boot(tag: &str, flags: &[&str]) -> Boot {
     let mut node = launch(tag, flags);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the boot's end or its serving");
     loop {
         let stderr = std::fs::read_to_string(&node.stderr).unwrap_or_default();
         if let Some(status) = node.child.try_wait().expect("try_wait") {
@@ -97,7 +99,7 @@ fn boot(tag: &str, flags: &[&str]) -> Boot {
         if announced_port(&stderr).is_some_and(serving) {
             return Boot { outcome: Outcome::Served, stderr };
         }
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             return Boot { outcome: Outcome::Stalled, stderr };
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -114,7 +116,7 @@ fn announced_port(stderr: &str) -> Option<u16> {
 /// One `DBSIZE` on a throwaway connection: an integer reply means ready.
 fn serving(port: u16) -> bool {
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else { return false };
-    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("timeout");
     if stream.write_all(b"*1\r\n$6\r\nDBSIZE\r\n").is_err() {
         return false;
     }

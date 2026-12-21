@@ -37,6 +37,8 @@
 // start through the node module the box's node lock keeps away (ADR-0203
 // D2); a node started outside the module it does not.
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
@@ -44,7 +46,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use node::{BoxWide, ExclusiveLease, LeasedNode, Node, NodeBinary, NodeLock, Ulimit};
 
@@ -113,7 +115,7 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         None => Started::Shared(command.spawn().expect("spawn infinityd under the node lock")),
         Some(lease) => Started::Leased(command.spawn_under(lease).expect("spawn infinityd")),
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("the node's boot");
     let served = loop {
         if node.try_exited() {
             break false;
@@ -121,12 +123,12 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
             break answers_dbsize(&mut stream);
         }
-        assert!(Instant::now() < deadline, "infinityd never accepted on {port}");
+        deadline.check(|| format!("infinityd never accepted on {port}"));
         std::thread::sleep(Duration::from_millis(1));
     };
     if !served {
         // A reset can precede the failing cell's stderr line; let it exit.
-        wait_for_exit(&mut node, deadline);
+        wait_for_exit(&mut node, &deadline);
     }
     let stderr = node.end();
     if !served {
@@ -140,7 +142,7 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
 
 /// `:0`, or `false` when the connection resets or closes first.
 fn answers_dbsize(stream: &mut TcpStream) -> bool {
-    stream.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
+    stream.set_read_timeout(Some(hang::HANG)).expect("read timeout");
     if stream.write_all(b"*1\r\n$6\r\nDBSIZE\r\n").is_err() {
         return false;
     }
@@ -148,8 +150,8 @@ fn answers_dbsize(stream: &mut TcpStream) -> bool {
     stream.read_exact(&mut reply).is_ok() && &reply == b":0\r\n"
 }
 
-fn wait_for_exit(node: &mut Started<'_>, deadline: Instant) {
-    while !node.try_exited() && Instant::now() < deadline {
+fn wait_for_exit(node: &mut Started<'_>, deadline: &hang::Deadline) {
+    while !node.try_exited() && !deadline.passed() {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -304,14 +306,15 @@ fn a_node_boots_under_the_default_memlock_limit() {
     // budget is held elsewhere: by a process of this user outside the lock,
     // or by a node that just ended, whose rings and registered buffers the
     // kernel uncharges only after the process is gone. Wait until it boots.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the user's pinned-memory budget");
     while let Boot::Exited(stderr) = boot("1", MEMLOCK_KIB, Some(&lease)) {
-        assert!(
-            Instant::now() < deadline,
-            "a one-cell node fails under {MEMLOCK_KIB} KiB: {}; the budget's holders: {}",
-            reason(&stderr),
-            holders(&lock)
-        );
+        deadline.check(|| {
+            format!(
+                "a one-cell node fails under {MEMLOCK_KIB} KiB: {}; the budget's holders: {}",
+                reason(&stderr),
+                holders(&lock)
+            )
+        });
     }
     // The holders under the lease with no node of this test running, read
     // once: a failure names only the holders it adds or changes, so a

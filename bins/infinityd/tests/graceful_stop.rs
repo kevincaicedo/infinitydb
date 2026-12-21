@@ -4,17 +4,19 @@
 //! exit code and the next boot replays every frame.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
+#[path = "support/hang.rs"]
+mod hang;
 #[path = "support/node.rs"]
 mod node;
 
-use node::{Node, NodeBinary};
+use node::{BoxWide, Node, NodeBinary, NodeCommand, NodeError};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// One spawning test at a time (batch 69): macOS sets `CLOEXEC` after
 /// `socket(2)`, so a sibling test's `posix_spawn` in that window inherits
@@ -53,6 +55,21 @@ impl Server {
     }
 
     fn spawn_mode(dir: &Path, cells: &str, extra: &[&str], durable: bool) -> Server {
+        Self::spawn_by(dir, cells, extra, durable, NodeCommand::spawn)
+    }
+
+    /// A durable node that stops at the binary's own `--shutdown-timeout-ms`.
+    fn spawn_at_default_stop(dir: &Path, cells: &str, extra: &[&str]) -> Server {
+        Self::spawn_by(dir, cells, extra, true, NodeCommand::spawn_at_default_stop)
+    }
+
+    fn spawn_by(
+        dir: &Path,
+        cells: &str,
+        extra: &[&str],
+        durable: bool,
+        start: fn(NodeCommand<BoxWide>) -> Result<Node, NodeError>,
+    ) -> Server {
         std::fs::create_dir_all(dir).expect("data dir");
         let stderr = dir.join(format!("stderr-{}-{}", std::process::id(), unique()));
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -65,14 +82,13 @@ impl Server {
         if durable {
             command = command.arg("--data-dir").arg(dir).args(["--device-probe", "off"]);
         }
-        let child = command
+        let command = command
             .args(extra)
             .stdout(Stdio::null())
-            .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
-            .spawn()
-            .expect("spawn infinityd");
+            .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")));
+        let child = start(command).expect("spawn infinityd");
         let mut server = Server { child, port: 0, stderr };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's boot");
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
                 panic!("infinityd exited during boot: {status} — {}", server.text());
@@ -87,7 +103,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {}", server.text());
+            deadline.check(|| format!("infinityd never came up: {}", server.text()));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -96,20 +112,20 @@ impl Server {
         std::fs::read_to_string(&self.stderr).unwrap_or_default()
     }
 
-    /// `SIGTERM`, then the exit status within `wait` — `None` if the
+    /// `SIGTERM`, then the exit status within the hang bound — `None` if the
     /// process outlived it (it is killed by `Drop`).
-    fn sigterm_and_wait(&mut self, wait: Duration) -> Option<std::process::ExitStatus> {
+    fn sigterm_and_wait(&mut self) -> Option<std::process::ExitStatus> {
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
             .expect("kill(1)");
         assert!(status.success(), "kill -TERM failed");
-        let deadline = Instant::now() + wait;
+        let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
         loop {
             if let Some(status) = self.child.try_wait().expect("try_wait") {
                 return Some(status);
             }
-            if Instant::now() >= deadline {
+            if deadline.passed() {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -133,31 +149,31 @@ impl Client {
     fn connect(port: u16) -> Client {
         // macOS answers a connect right behind a closed one on the same
         // pair with a transient `EADDRNOTAVAIL` (batch 69): retry briefly.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = hang::Deadline::hang("a connection");
         let c = loop {
             match TcpStream::connect(("127.0.0.1", port)) {
                 Ok(c) => break c,
-                Err(e) if Instant::now() < deadline => {
+                Err(e) if !deadline.passed() => {
                     let _ = e;
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => panic!("connect: {e:?}"),
             }
         };
-        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        c.set_read_timeout(Some(hang::HANG)).expect("timeout");
         c.set_nodelay(true).expect("nodelay");
         Client(c)
     }
 
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = hang::Deadline::hang("the node's loading");
         loop {
             self.0.write_all(&resp(parts)).expect("write");
             let reply = self.read_reply();
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            assert!(Instant::now() < deadline, "still loading after 60 s");
+            deadline.check(|| "still loading after 60 s".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -209,13 +225,13 @@ impl Client {
 /// since batch 70: the macOS accept hand-off, ADR-0128).
 fn per_cell_field(port: u16, cells: usize, section: &[u8], field: &str) -> Vec<(u16, String)> {
     let mut seen = std::collections::BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = hang::Deadline::hang("a connection on each cell");
     while seen.len() < cells {
         let mut c = Client::connect(port);
         let cell: u16 = c.info_field(b"server", "cell").parse().expect("cell id");
         let value = c.info_field(section, field);
         seen.insert(cell, value);
-        assert!(Instant::now() < deadline, "never reached every cell: {seen:?}");
+        deadline.check(|| format!("never reached every cell: {seen:?}"));
     }
     seen.into_iter().collect()
 }
@@ -250,7 +266,7 @@ fn cache_boot_setting_is_reported_by_every_cell_and_stays_immutable() {
             }
         }
         assert_eq!(seen.len(), 2, "cache setting did not reach every cell");
-        assert!(server.sigterm_and_wait(Duration::from_secs(10)).unwrap().success());
+        assert!(server.sigterm_and_wait().unwrap().success());
         drop(server);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -278,14 +294,14 @@ fn process_samples_refresh_in_memory_and_durable_nodes() {
             let seconds: f64 = client.info_field(b"cpu", name).parse().expect("CPU seconds");
             assert!(seconds.is_finite() && seconds >= 0.0, "{name}={seconds}");
         }
-        let status = server.sigterm_and_wait(Duration::from_secs(10)).expect("supervisor exits");
+        let status = server.sigterm_and_wait().expect("supervisor exits");
         assert!(status.success(), "{}", server.text());
     }
 }
 
 #[cfg(target_os = "linux")]
 fn wait_rss(client: &mut Client, floor: u64) -> u64 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the process sample");
     loop {
         let bytes = client.call(&[b"INFO", b"memory"]);
         let text = std::str::from_utf8(&bytes).expect("INFO is UTF-8");
@@ -302,7 +318,7 @@ fn wait_rss(client: &mut Client, floor: u64) -> u64 {
         if rss > floor {
             return rss;
         }
-        assert!(Instant::now() < deadline, "process sample failed to exceed {floor}: {text}");
+        deadline.check(|| format!("process sample failed to exceed {floor}: {text}"));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -325,9 +341,9 @@ fn sigterm_drains_and_exits_zero() {
         wire.extend_from_slice(&resp(&[b"SET", format!("k{i}").as_bytes(), b"v"]));
     }
     c.0.write_all(&wire).expect("pipeline");
-    let status = server.sigterm_and_wait(Duration::from_secs(20));
+    let status = server.sigterm_and_wait();
     let text = server.text();
-    let status = status.unwrap_or_else(|| panic!("still running 20 s after SIGTERM: {text}"));
+    let status = status.unwrap_or_else(|| panic!("still running after SIGTERM: {text}"));
     assert_eq!(status.code(), Some(0), "not a clean exit: {status} — {text}");
     assert!(text.contains("infinityd: clean stop"), "no clean-stop line: {text}");
     // A prefix of the pipeline's replies, every one `+OK`, then a clean
@@ -365,9 +381,9 @@ fn sigterm_keeps_every_acked_write_and_the_next_boot_replays_nothing() {
         assert_eq!(c.read_reply(), b"+OK\r\n");
     }
     drop(c);
-    let status = server.sigterm_and_wait(Duration::from_secs(20));
+    let status = server.sigterm_and_wait();
     let text = server.text();
-    let status = status.unwrap_or_else(|| panic!("still running 20 s after SIGTERM: {text}"));
+    let status = status.unwrap_or_else(|| panic!("still running after SIGTERM: {text}"));
     assert_eq!(status.code(), Some(0), "not a clean exit: {status} — {text}");
     drop(server);
 
@@ -401,7 +417,7 @@ fn shutdown_checkpoint_off_is_a_clean_exit_that_replays() {
         c.ok(&[b"SET", format!("k{i}").as_bytes(), b"v"]);
     }
     drop(c);
-    let status = server.sigterm_and_wait(Duration::from_secs(20)).expect("exited");
+    let status = server.sigterm_and_wait().expect("exited");
     assert_eq!(status.code(), Some(0), "{}", server.text());
     drop(server);
     let server = Server::spawn(&dir, "1", &[]);
@@ -484,8 +500,8 @@ impl Drop for HeldThread<'_> {
         let pid = i32::try_from(self.server.child.id()).expect("a pid fits an i32");
         // SAFETY: kill(2) of this test's own child.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+        let deadline = hang::Deadline::hang("the seized thread's reap");
+        while !deadline.passed() {
             let mut status = 0;
             // SAFETY: waitpid(2) on the seized thread into a stack int.
             let reaped =
@@ -528,9 +544,10 @@ impl<'server> HeldThread<'server> {
     }
 }
 
-/// The held leg's backstop: should the leg outlive `bound` (its own
-/// deadline is 12 s), the node is killed and this process exits naming the
-/// leg's witness, so no plant reads as a hang. Disarmed by its drop.
+/// The held leg's backstop: should the leg outlive two hang bounds, its
+/// boot's wait and its stop's, the node is killed and this process exits
+/// naming the leg's witness, so no plant reads as a hang. Disarmed by its
+/// drop.
 #[cfg(target_os = "linux")]
 struct Watchdog {
     disarm: Option<std::sync::mpsc::Sender<()>>,
@@ -540,14 +557,14 @@ struct Watchdog {
 impl Watchdog {
     /// Armed before the node starts, so it outlives the node's drop; `pid`
     /// holds the node's pid once spawned (0 before).
-    fn arm(pid: std::sync::Arc<AtomicU32>, bound: Duration) -> Watchdog {
+    fn arm(pid: std::sync::Arc<AtomicU32>) -> Watchdog {
         let (disarm, armed) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            if armed.recv_timeout(bound) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                eprintln!(
-                    "HELD_NODE_NO_EXIT: watchdog: the held leg outlived {} s",
-                    bound.as_secs()
-                );
+            let outlived = |_| {
+                armed.recv_timeout(hang::HANG) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            };
+            if (0..2).all(outlived) {
+                eprintln!("HELD_NODE_NO_EXIT: watchdog: the held leg outlived two hang bounds");
                 if let Ok(pid @ 1..) = i32::try_from(pid.load(Ordering::Relaxed)) {
                     // SAFETY: kill(2) of this test's own child.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -566,30 +583,24 @@ impl Drop for Watchdog {
     }
 }
 
-/// The held leg's stop deadline. Before its transport's rows the stop takes
-/// its checkpoint, whose begin marker waits for its frame's seal and an
-/// everysec sync, then its swap's barriers: a bound not measured. At 2 s the
-/// deadline fired inside that checkpoint, before the transport, in 2 of 50
-/// runs (one at 2.22 s); 5 s is margin over the unmeasured bound and the
-/// box's load.
-#[cfg(target_os = "linux")]
-const HELD_STOP_DEADLINE_MS: u64 = 5_000;
-
-/// A durable node whose `inf-control` thread is stopped alone: its stop
-/// takes its checkpoint and reaches the transport's rows, each cell's lane
-/// is never released by the held worker, so no cell reaches `Drained` and
-/// each cell's stop deadline fires: the node exits 1 with the timeout's text
-/// naming the transport within the deadline and 10 s, never 101 (a backing
-/// dropped before its retirement) or 134.
+/// A durable node whose `inf-control` thread is stopped alone, stopped at the
+/// shipped `--shutdown-timeout-ms`: its stop reaches the transport's rows,
+/// each cell's lane is never released by the held worker, so no cell reaches
+/// `Drained` and each cell's stop deadline fires: the node exits 1 with the
+/// timeout's text naming that default and the transport, never 101 (a backing
+/// dropped before its retirement) or 134. It takes no checkpoint, whose
+/// barriers the deadline would have to outlast, so a slow device moves the
+/// drain only toward this verdict (ADR-0240 A1.5).
 #[test]
 #[cfg(target_os = "linux")]
 fn a_held_control_thread_ends_the_stop_at_its_deadline() {
+    /// The binary's `--shutdown-timeout-ms` default, as the exit line says it.
+    const SHIPPED: &str = "stop drain timed out after 10000 ms";
     let _one_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = data_root("held-control");
     let node_pid = std::sync::Arc::new(AtomicU32::new(0));
-    let _watchdog = Watchdog::arm(std::sync::Arc::clone(&node_pid), Duration::from_secs(40));
-    let stop_deadline = HELD_STOP_DEADLINE_MS.to_string();
-    let mut server = Server::spawn(&dir, "2", &["--shutdown-timeout-ms", &stop_deadline]);
+    let _watchdog = Watchdog::arm(std::sync::Arc::clone(&node_pid));
+    let mut server = Server::spawn_at_default_stop(&dir, "2", &["--shutdown-checkpoint", "off"]);
     node_pid.store(server.child.id(), Ordering::Relaxed);
     let mut c = Client::connect(server.port);
     c.ok(&[b"INF.NS", b"CREATE", b"held", b"MODE", b"durable", b"FSYNC", b"everysec"]);
@@ -599,25 +610,22 @@ fn a_held_control_thread_ends_the_stop_at_its_deadline() {
     let held = HeldThread::seize(&mut server, tid);
     let status = Command::new("kill").args(["-TERM", &pid.to_string()]).status().expect("kill(1)");
     assert!(status.success(), "kill -TERM failed");
-    let bound = Duration::from_millis(HELD_STOP_DEADLINE_MS) + Duration::from_secs(10);
-    let deadline = Instant::now() + bound;
+    let deadline = hang::Deadline::hang("the held node's exit after SIGTERM");
     let status = loop {
         held.reap();
         if let Some(status) = held.server.child.try_wait().expect("try_wait") {
             break status;
         }
-        assert!(
-            Instant::now() < deadline,
-            "HELD_NODE_NO_EXIT: still running {} s after SIGTERM with its control thread held: {}",
-            bound.as_secs(),
-            held.server.text()
-        );
+        deadline.check(|| {
+            let text = held.server.text();
+            format!("HELD_NODE_NO_EXIT: still running with its control thread held: {text}")
+        });
         std::thread::sleep(Duration::from_millis(10));
     };
     drop(held);
     let text = server.text();
     assert_eq!(status.code(), Some(1), "HELD_NODE_EXIT: {status}, not 1 — {text}");
-    assert!(text.contains("stop drain timed out"), "HELD_NODE_EXIT: no timeout line: {text}");
+    assert!(text.contains(SHIPPED), "HELD_NODE_EXIT: no timeout line at the default: {text}");
     // The line names the wait that holds the stop, the transport's, and
     // that no cell drained.
     assert!(text.contains(", held by "), "the timeout line names no hold: {text}");
@@ -648,12 +656,12 @@ fn a_cell_failure_after_its_part_arrived_exits_one() {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = hang::Deadline::hang("the node's exit");
     let status = loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             break status;
         }
-        assert!(Instant::now() < deadline, "the node never exited with its cells unpinnable");
+        deadline.check(|| "the node never exited with its cells unpinnable".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     };
     let text = std::fs::read_to_string(&stderr).unwrap_or_default();

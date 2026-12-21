@@ -7,7 +7,6 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
 
 /// Wire-level framing failure: the byte stream cannot be valid RESP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,8 +175,8 @@ impl RespConn {
     pub fn connect(addr: &str) -> io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_read_timeout(Some(crate::harness::hang::HANG))?;
+        stream.set_write_timeout(Some(crate::harness::hang::HANG))?;
         Ok(Self { stream, buf: Vec::new(), consumed: 0 })
     }
 

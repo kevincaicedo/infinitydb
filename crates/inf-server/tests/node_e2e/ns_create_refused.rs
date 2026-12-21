@@ -110,9 +110,9 @@ fn a_reserved_address_limit_lowered_during_the_wait_rolls_the_create_back() {
     let sent = control.persist_requests_sent();
     let mut creator = conn_on_cell(&node, 0);
     creator.write_all(&create).expect("write");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the CREATE's request");
     while control.persist_requests_sent() == sent {
-        assert!(std::time::Instant::now() < deadline, "the CREATE never sent its request");
+        deadline.check(|| "the CREATE never sent its request".to_owned());
         std::thread::yield_now();
     }
     let mut admin = conn_on_cell(&node, 0);
@@ -138,7 +138,7 @@ fn a_reserved_address_limit_lowered_during_the_wait_rolls_the_create_back() {
     admin.write_all(&restore).expect("write");
     read_exactly(&mut admin, b"+OK\r\n");
     // The grant returns once every cell's receipt names the refused id.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = hang::Deadline::hang("the refused CREATE's grant");
     loop {
         creator.write_all(&create).expect("write");
         let reply = read_line(&mut creator);
@@ -150,7 +150,7 @@ fn a_reserved_address_limit_lowered_during_the_wait_rolls_the_create_back() {
             b"-TRYAGAIN tiered namespace capacity in use\r\n".to_vec(),
             "only a Retiring grant refuses it meanwhile"
         );
-        assert!(std::time::Instant::now() < deadline, "the refused CREATE's grant never returned");
+        deadline.check(|| "the refused CREATE's grant never returned".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(20));
     }
