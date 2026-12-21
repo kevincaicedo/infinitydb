@@ -422,7 +422,7 @@ fn probe<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let Some(cold) = tier.as_ref().and_then(|t| t.cold.clone()) else {
         return Probe::Fail(ERR_COLD_IO);
     };
-    let Some((fd, file, offset, frames, skip)) = t.plan_cold_read(addr, len) else {
+    let Some((fd, key, offset, frames, skip)) = t.plan_cold_read(addr, len) else {
         // The catalog raced a retirement; the slot must have been
         // repointed — re-resolve observes the new address.
         return Probe::Fail("__replan");
@@ -439,7 +439,7 @@ fn probe<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Probe::Fail(ERR_COLD_BUSY);
     }
     let offset = unaddressable_plant(offset);
-    match cold.enqueue(fd, file, offset, bytes, inf_runtime::ReadClass::Foreground, now_us) {
+    match cold.enqueue(fd, key, offset, bytes, inf_runtime::ReadClass::Foreground, now_us) {
         Ok(wait) => Probe::Cold(ColdPlan { wait, addr, frames, skip }),
         Err(ColdRefused::QueueFull) => Probe::Fail(ERR_COLD_BUSY),
         // Permanent (ADR-0167 D3): the one cold-read-failure reply, never
@@ -1192,7 +1192,7 @@ fn plan_key_fetch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Err(ERR_COLD_IO);
     };
     match t.plan_cold_prefix(addr, TieredTable::KEY_PREFIX_LEN) {
-        Some((fd, file, offset, frames, skip)) => {
+        Some((fd, key, offset, frames, skip)) => {
             let bytes = frames as usize * inf_log::TIER_FRAME_BYTES;
             // Same-clock stamp as `on_completion` (the `cold_read_p99_us` pair).
             let now_us = shared.now.get().as_micros();
@@ -1202,8 +1202,7 @@ fn plan_key_fetch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 return Ok(KeyFetch::Busy);
             }
             let offset = unaddressable_plant(offset);
-            match cold.enqueue(fd, file, offset, bytes, inf_runtime::ReadClass::Foreground, now_us)
-            {
+            match cold.enqueue(fd, key, offset, bytes, inf_runtime::ReadClass::Foreground, now_us) {
                 Ok(wait) => Ok(KeyFetch::Planned(ColdPlan { wait, addr, frames, skip })),
                 Err(ColdRefused::QueueFull) => Ok(KeyFetch::Busy),
                 // Permanent (ADR-0167 D3): the page fails typed, never BUSY.
@@ -1256,9 +1255,9 @@ async fn decode_key(plan: ColdPlan) -> Result<Option<Vec<u8>>, &'static str> {
 /// creation-mode fd — the reader owns the handle across the awaits, so
 /// a concurrent reclaim's unlink cannot invalidate the reads (POSIX
 /// keeps the inode; the S08 cancellation test's contract). Pins ride a
-/// synthetic high-bit `TierFileId` so extent reads never alias a tier
-/// file's retirement gate. A failed fetch answers its reply line: the blob
-/// read's, or the spent identity space's.
+/// synthetic high-bit file number under the namespace's lifetime, so extent
+/// reads never alias a tier file's retirement gate. A failed fetch answers
+/// its reply line: the blob read's, or the spent identity space's.
 async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
@@ -1273,7 +1272,6 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         tier.open_extent_reader(ns, ext.extent_id).map_err(|_| ERR_BLOB_READ)?
     };
     let fd = reader.raw_fd().ok_or(ERR_BLOB_READ)?;
-    let file = inf_runtime::TierFileId::new(0x8000_0000 | (ext.extent_id as u32 & 0x7FFF_FFFF));
     let total_frames = ext.len.div_ceil(inf_log::TIER_FRAME_DATA as u64);
     let window_frames_cap = (crate::tier_cell::COLD_POOL_BUF / inf_log::TIER_FRAME_BYTES) as u64;
     let mut out: Vec<u8> = Vec::with_capacity(ext.len as usize);
@@ -1285,11 +1283,15 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         let wait = {
             let tier = shared.tier.borrow();
             let cold = tier.as_ref().and_then(|t| t.cold.clone()).ok_or(ERR_BLOB_READ)?;
+            // Named a window, not held across the await: a word here is a
+            // word in every connection's task slot.
+            let extent = 0x8000_0000 | (ext.extent_id as u32 & 0x7FFF_FFFF);
+            let key = crate::tier_cell::pin_key(ns, extent);
             // Same-clock stamp as `on_completion` (the `cold_read_p99_us`
             // pair).
             let asked = cold.enqueue(
                 fd,
-                file,
+                key,
                 inf_log::blob::extent_frame_offset(first),
                 frames as usize * inf_log::TIER_FRAME_BYTES,
                 inf_runtime::ReadClass::Foreground,

@@ -1306,6 +1306,23 @@ do
     expect red "deny-list: planted '$snippet'" env INF_CHECK_ROOT="$root" $DENY
 done
 
+# libc's clocks, each by its call and by the import or the binding that names
+# it; the time types beside them are no clock.
+for snippet in 'pub fn t() { let _ = unsafe { libc::clock_gettime(1, &mut spec) }; }' \
+    'use libc::clock_gettime;' \
+    'pub fn t() { let _ = unsafe { libc::gettimeofday(&mut value, zone) }; }' \
+    'use libc::gettimeofday;' \
+    'pub fn t() { let _ = unsafe { libc::time(core::ptr::null_mut()) }; }' \
+    'use libc::time;' \
+    'pub const T: unsafe extern "C" fn(*mut i64) -> i64 = libc::time'
+do
+    root=$(fixture planted <<<"$snippet")
+    expect_red_because "deny-list: libc's clock in '$snippet'" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:1:" env INF_CHECK_ROOT="$root" $DENY
+done
+root=$(fixture planted <<<'pub fn t(a: libc::timespec, b: libc::timeval, c: libc::time_t) {}')
+expect green "deny-list: libc's time types are not a clock" env INF_CHECK_ROOT="$root" $DENY
+
 # ADR-0209 D4: every spelling of the environment pattern is red in production
 # code, and a denylist-allow marker with a reason admits none of them.
 for call in 'std::env::var("X")' 'std::env::var_os("X")' 'std::env::vars()' \

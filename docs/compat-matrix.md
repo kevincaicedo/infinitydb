@@ -316,8 +316,8 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 
 ### `INF.IDX`
 
-- InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; the program needs the node control plane, which the planeless compat candidate lacks (infinityd's index_ddl test pins the live replies)
-- InfinityDB extension (M4.5-S10): the node's fold of every cell's rows
+- InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; the program needs the node control plane, which the planeless compat candidate lacks (infinityd's index_ddl test pins the live replies). `CREATE`, `DROP` and `REBUILD` answer `+OK` or one error line, the same bytes in RESP2 and RESP3
+- InfinityDB extension (M4.5-S10): the node's fold of every cell's rows, arrays of bulk strings and integers, the same bytes in RESP2 and RESP3 (no RESP3 map). An element a cell, in cell order: `[cell, rows, reclaim]`. A row is 14 names, each before its value: `name`, `ns`, `id`, `generation`, `state`, `cell_state`, `entries`, `bytes`, `served`, `kept`, `parked`, `parked_by`, `mark`, `waiting_log`; `name`, `state`, `cell_state` and `parked` are bulk strings, the others integers. `reclaim` is `entries` and `chunks`, each before its integer
 - InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's tree detached into its reclaim queue and freed by MAINTAIN after the reply
 - InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree truncated in place and walked again
 - InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases are not supported`, a product boundary with no expiry

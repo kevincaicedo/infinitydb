@@ -5,7 +5,9 @@
 # this grep is the only enforcement for the rest).
 # M4.5-S36 (ADR-0088): no ambient clocks or randomness either — L7's
 # injected-time rule was enforced by convention until the device budget
-# became the first clock consumer added since it was written.
+# became the first clock consumer added since it was written. libc's three
+# clocks are read here by text too: clippy.toml's entries for them resolve but
+# have no plant (ADR-0106 D7).
 # ADR-0209 D4: no process environment either. A read takes std's
 # process-wide lock and scans the whole block, and its value is ambient
 # input. ENV_PATTERN is the second reader of clippy.toml's std::env entries,
@@ -51,7 +53,7 @@ cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
 STRIP="$SCRIPT_DIR/strip-test-modules.awk"
 
 # One ERE; awk dynamic-regex safe (no backslash escapes).
-PATTERN='tokio::|async_std::|std::sync::Mutex|std::sync::RwLock|std::sync::Condvar|std::sync::mpsc|thread::sleep|thread::spawn|thread::Builder|thread::park|Instant::now|SystemTime::now|rand::'
+PATTERN='tokio::|async_std::|std::sync::Mutex|std::sync::RwLock|std::sync::Condvar|std::sync::mpsc|thread::sleep|thread::spawn|thread::Builder|thread::park|Instant::now|SystemTime::now|clock_gettime|gettimeofday|libc::time([^A-Za-z0-9_]|$)|rand::'
 # `env::var` covers var_os, vars and vars_os; `getenv` covers secure_getenv;
 # `setenv` covers unsetenv. A hit is red with or without a marker.
 ENV_PATTERN='env::var|env::set_var|env::remove_var|env::temp_dir|env::home_dir|getenv|setenv|putenv|clearenv'

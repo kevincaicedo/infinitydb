@@ -29,9 +29,9 @@ use inf_runtime::limits::{
 };
 use inf_runtime::{
     BackendDriver, Capabilities, CellLoop, CellPlane, ColdReadConfig, ColdReadiness, ColdReads,
-    ColdReceipt, Completion, GroupClass, IoOp, LoopConfig, LoopCx, ParkCeiling, ParkCeilingTooLong,
-    ReadClass, Reserved, SubmitStats, TierFileId, TimerNotice, TimerOutcome, TimerOwner, TimerSet,
-    Wait,
+    ColdReceipt, Completion, GroupClass, IoOp, LifetimeId, LoopConfig, LoopCx, ParkCeiling,
+    ParkCeilingTooLong, PinKey, ReadClass, Reserved, SubmitStats, TierFileId, TimerNotice,
+    TimerOutcome, TimerOwner, TimerSet, Wait,
 };
 
 #[path = "support/tasks.rs"]
@@ -963,7 +963,7 @@ fn a_ready_cold_window_keeps_the_loop_from_parking() {
         config,
         &census,
     );
-    let file = TierFileId::new(9);
+    let file = PinKey::new(LifetimeId::new(16), TierFileId::new(9));
     let waits: Vec<_> = (0..members)
         .map(|_| cold.enqueue(-1, file, 0, 64, ReadClass::Foreground, 0).expect("the class's room"))
         .collect();
@@ -1101,6 +1101,7 @@ fn every_lend_of_an_iteration_shares_one_turn() {
     let waits: Vec<_> = (0..2 * members)
         .map(|n| {
             let file = TierFileId::new(9 + u32::try_from(n / members).expect("two files"));
+            let file = PinKey::new(LifetimeId::new(16), file);
             cold.enqueue(-1, file, 0, 64, ReadClass::Foreground, 0).expect("the class's room")
         })
         .collect();

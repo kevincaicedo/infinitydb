@@ -21,7 +21,7 @@ use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_runtime::limits::COLD_DELIVERIES_PER_TURN;
 use inf_runtime::{
     BackendDriver, ColdDone, ColdReadConfig, ColdReads, ColdReceipt, ColdRefused, ColdTurn,
-    ColdWait, PairIssuer, RawFd, ReadClass, TierFileId, Wait,
+    ColdWait, LifetimeId, PairIssuer, PinKey, RawFd, ReadClass, TierFileId, Wait,
 };
 
 use super::{
@@ -206,7 +206,7 @@ impl Fixture {
         let file = &self.files[request.file];
         let asked = self.cold.enqueue(
             file.fd,
-            file.id,
+            PinKey::new(LifetimeId::new(super::NS.0), file.id),
             request.offset,
             request.len,
             request.class,

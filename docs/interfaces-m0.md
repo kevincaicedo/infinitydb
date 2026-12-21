@@ -456,9 +456,12 @@ impl Arena {
 > and returns `ColdReceipt`, not `()`; and `enqueue` takes the tiered
 > lifetime its pin key names. The three notes above summarize it. Built:
 > the two limits, `record_completion`'s signature, the `before_execute`
-> delivery with its park veto, the stored readiness and the identity pairs
-> with `ColdRefused::IdentityExhausted`. Not yet built: `enqueue`'s
-> lifetime argument, the preparation budget in `drain` and
+> delivery with its park veto, the stored readiness, the identity pairs
+> with `ColdRefused::IdentityExhausted`, and the lifetime in the pin key:
+> `enqueue` and `inflight_on` take a `PinKey`, made of a `LifetimeId` (the
+> namespace's `NsId`) and a `TierFileId` by its one constructor, and
+> `ColdDone::key` answers it where `ColdDone::file` answered the number.
+> Not yet built: the preparation budget in `drain` and
 > `drain_budgeted`, `ColdWait`'s cancellation notice, the retry timer and
 > the fixed storage.
 
