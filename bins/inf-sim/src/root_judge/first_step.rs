@@ -6,11 +6,12 @@
 //! its trace between two marker lines for a replay outside this
 //! repository. No seed is counted by either.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use inf_foundation::rng::SplitMix64;
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
+use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_server::{SimDisk, StallConfig};
 
 use super::trace::{
@@ -529,4 +530,94 @@ fn an_armed_run_is_the_unarmed_run() {
         let armed = left_by(seed, Some(TraceWriter::new("node", seed)));
         assert_eq!(left_by(seed, None), armed, "seed {seed:#x}");
     }
+}
+
+/// A second life's checkpoint unlinks every file of the first, and a kill
+/// follows: no record reads at the third boot and none is lost. The
+/// tail's end stays at the last write, in `kept`, at each barrier and at
+/// the third life's image, until the next write moves it.
+#[test]
+fn a_tail_a_checkpoint_retired_whole_keeps_its_end() {
+    for seed in [0xC0_FFEE, 0xC0_FFEF] {
+        let mut rig = Rig::new("node", seed);
+        for command in [Command::Set, Command::Del, Command::Set] {
+            assert_eq!(rig.command(command, Some(0)), ReplyClass::Ok);
+        }
+        rig.kill();
+        rig.boot();
+        rig.use_section();
+        assert_eq!(rig.command(Command::Checkpoint, None), ReplyClass::Ok);
+        rig.kill();
+        rig.boot();
+        rig.use_section();
+        assert_eq!(rig.command(Command::Checkpoint, None), ReplyClass::Ok);
+        assert_eq!(rig.command(Command::Set, Some(1)), ReplyClass::Ok);
+        let (_, lines, _) = rig.finish();
+        let boot = lines.iter().rposition(|line| line.name() == "boot").expect("three boots");
+        assert!(lines[..boot].iter().any(|line| line.name() == "segment-unlink"), "retired");
+        let mut ends = Vec::new();
+        for line in &lines[boot..] {
+            match line {
+                Observation::Kept { tail_end, holes, .. } => {
+                    assert!(holes.is_empty(), "a retired place is no hole: {line:?}");
+                    ends.push(*tail_end);
+                }
+                Observation::TailWrite { end, .. }
+                | Observation::TailSync { end, .. }
+                | Observation::ObjectClose { end, .. } => ends.push(*end),
+                _ => {}
+            }
+        }
+        let next = ends.iter().position(|&end| end == 4).expect("the fourth write");
+        assert!(next > 3 && ends[..next].iter().all(|&end| end == 3), "{seed:#x}: {ends:?}");
+    }
+}
+
+/// A catalog's swap through the node: a line each, with the sections the
+/// catalog names and the ones it holds dropped. Returns the lines and
+/// `META`'s bytes.
+pub(super) fn catalogs(ddl: &[(&[u8], &[u8])]) -> (Vec<String>, Vec<u8>) {
+    let mut rig = Rig::new("node", 0xC0_FFEE);
+    for &(verb, name) in ddl {
+        let argv: [&[u8]; 7] = [b"INF.NS", verb, name, b"MODE", b"durable", b"FSYNC", b"always"];
+        let words = if verb == b"DROP" { 3 } else { argv.len() };
+        assert_eq!(rig.call(&argv[..words]), b"+OK\r\n", "{verb:?}");
+    }
+    let meta = rig.disk.contents(Path::new("node/META")).expect("a catalog");
+    let (_, lines, _) = rig.finish();
+    let swaps = lines.iter().filter(|line| line.name() == "meta-swap");
+    (swaps.map(Observation::fields).collect(), meta)
+}
+
+/// The lines of one swap of `meta`, its staged file under a barrier or
+/// under none, and the calls owed a line they lack.
+fn swapped(meta: &[u8], barrier: bool) -> (Vec<String>, u64) {
+    let (disk, dir) = (SimDisk::new(), Path::new("node"));
+    disk.create_dir_all(dir).expect("the data directory");
+    let mut writer = TraceWriter::new("node", 7);
+    writer.boot(&disk, dir, 1);
+    let mut staged = disk.create_meta(&dir.join("META.new")).expect("the staged catalog");
+    staged.write_at(0, meta).expect("its bytes");
+    if barrier {
+        staged.sync_data().expect("its barrier");
+    }
+    disk.rename(&dir.join("META.new"), &dir.join("META")).expect("the swap");
+    let _ = writer.finish();
+    let swaps = writer.lines().iter().filter(|line| line.name() == "meta-swap");
+    (swaps.map(Observation::fields).collect(), writer.counts().calls_unreadable)
+}
+
+/// A swap's line is what `META` holds durable: a file under no barrier
+/// names nothing, and a catalog with a name or a dropped id the client has
+/// no number for is owed its line.
+#[test]
+fn a_catalogs_swap_is_read_from_what_its_barrier_covered() {
+    let (lines, dropped) = catalogs(&[(b"CREATE", b"s1"), (b"CREATE", b"s2"), (b"DROP", b"s1")]);
+    assert_eq!(lines, ["ok 0 -", "ok 0,1 -", "ok 0,1,2 -", "ok 0,2 1"]);
+    let (_, named) = catalogs(&[(b"CREATE", b"s1")]);
+    assert_eq!(swapped(&named, true), (vec!["ok 0,1 -".to_owned()], 0));
+    assert_eq!(swapped(&named, false), (vec!["ok - -".to_owned()], 0), "under no barrier");
+    assert_eq!(swapped(&dropped, true), (vec![], 1), "a dropped id no catalog named");
+    let (_, unknown) = catalogs(&[(b"CREATE", b"other")]);
+    assert_eq!(swapped(&unknown, true), (vec![], 1), "a name of no section");
 }

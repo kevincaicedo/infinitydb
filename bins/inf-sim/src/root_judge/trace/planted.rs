@@ -429,3 +429,129 @@ fn an_act_the_node_ignores_is_followed_by_a_rest() {
         writer.tick(0);
     }
 }
+
+/// A file a checkpoint retired, unlinked or recycled, holds no hole: its
+/// places are behind every live start. The tail's ends stay at its last
+/// place, at a later boot and at the next life's write of no record.
+#[test]
+fn a_retired_files_places_are_no_holes_and_hold_the_end_up() {
+    for (recycled, third) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (disk, mut writer, mut files) = planted(2);
+        for place in 0..2_u32 {
+            set(&mut writer, place);
+            let (at, value) = (u64::from(place) * BLOCK, value_bytes(place + 1));
+            files[0].write_at(at, &frame(0, at, &key_bytes(place), &value)).expect("a place");
+        }
+        files[0].sync_data().expect("their barrier");
+        if third {
+            set(&mut writer, 2);
+            files[1].write_at(0, &frame(1, 0, b"k2", b"3")).expect("place 3");
+            files[1].sync_data().expect("its barrier");
+        }
+        writer.step(READY);
+        if recycled {
+            disk.rename(&segment(0), &segment(2)).expect("recycled");
+        } else {
+            disk.remove_file(&segment(0)).expect("unlinked");
+        }
+        let (end, listing) = (2 + u32::from(third), if recycled { "1,2" } else { "1" });
+        assert_eq!(kept_at_a_boot(&disk, &mut writer), format!("kept - {end} {listing}"));
+        let from = writer.lines().len();
+        let (marker, at) = (RecordView::CkptBegin { ns: NsId(0), ckpt_id: 1 }, u64::from(third));
+        files[1].write_at(at * BLOCK, &frame_of(1, at * BLOCK, &marker)).expect("a marker");
+        files[1].sync_data().expect("its barrier");
+        writer.step(READY);
+        let lines: Vec<_> = writer.lines()[from..].iter().map(Observation::fields).collect();
+        assert_eq!(lines[..2], [format!("1 {end} ok -"), format!("1 {end} ok")]);
+    }
+}
+
+/// A file unlinked with a record under no barrier retires none of it: the
+/// record is a hole at the next boot, and no barrier's end passes it.
+#[test]
+fn a_record_unlinked_under_no_barrier_is_a_hole() {
+    let (disk, mut writer, mut files) = planted(2);
+    set(&mut writer, 0);
+    files[0].write_at(0, &frame(0, 0, b"k0", b"1")).expect("place 1");
+    set(&mut writer, 1);
+    files[1].write_at(0, &frame(1, 0, b"k1", b"2")).expect("place 2");
+    writer.step(READY);
+    disk.remove_file(&segment(0)).expect("unlinked");
+    files[1].sync_data().expect("the second file's barrier");
+    assert_eq!(kept_at_a_boot(&disk, &mut writer), "kept - 2 1 1");
+}
+
+/// A catalog's swap a cut took leaves its section no id: the next life's
+/// section is given that id, and a record under it is that section's.
+#[test]
+fn an_id_a_cut_took_from_a_section_is_the_next_ones() {
+    use crate::root_judge::first_step::catalogs;
+    let [first, second] = [b"s1", b"s2"].map(|name| catalogs(&[(b"CREATE", name)]).1);
+    let (staged, meta) = (Path::new("node/META.new"), Path::new("node/META"));
+    let mut taken = 0;
+    for seed in 0..64 {
+        let (disk, mut writer, _files) = planted(1);
+        let swap = |bytes: &[u8]| {
+            let mut file = disk.create_meta(staged).expect("a staged catalog");
+            file.write_at(0, bytes).expect("its bytes");
+            file.sync_data().expect("its barrier");
+            disk.rename(staged, meta).expect("the swap");
+        };
+        swap(&first);
+        writer.step(READY);
+        writer.node_gone();
+        writer.power(Some(seed));
+        disk.power_cut(seed);
+        if disk.contents(meta).is_some() || disk.contents(staged).is_some() {
+            continue;
+        }
+        taken += 1;
+        writer.boot(&disk, Path::new("node"), 1);
+        swap(&second);
+        writer.step(READY);
+        let id = writer.section_ns[&2];
+        writer.cmd(Command::Set, Some(2), Some(0));
+        let record = RecordView::StringPostImage { ns: NsId(id), key: b"k0", value: b"1" };
+        let mut file = disk.open_write(&segment(0)).expect("the tail reopened");
+        file.write_at(0, &frame_of(0, 0, &record)).expect("place 1");
+        holds(&mut writer, &["meta-swap ok 0,1 -", "meta-swap ok 0,2 -", "tail-write 0 1 ok 1"]);
+    }
+    assert!(taken > 0, "no seed's cut took the swap");
+}
+
+/// The engine's read behind the writer's meets the fault armed for it: a
+/// read-back leaves the disk to the code under test.
+#[test]
+fn a_read_behind_a_read_back_is_the_engines() {
+    let (disk, mut writer, mut files) = planted(1);
+    set(&mut writer, 0);
+    files[0].write_at(0, &frame(0, 0, b"k0", b"1")).expect("place 1");
+    writer.step(READY);
+    disk.inject(&segment(0), DeviceFault::ReadEio, 1).expect("armed for the engine");
+    files[0].read_at(0, &mut [0; 8]).expect_err("the engine's read meets it");
+    assert_eq!((disk.faults_fired(), disk.clear_faults()), (1, 0));
+}
+
+/// A frame of another address at a record's offset is not that record.
+#[test]
+fn a_frame_of_another_address_is_not_the_record_placed_there() {
+    let (disk, mut writer, mut files) = planted(1);
+    set(&mut writer, 0);
+    set(&mut writer, 1);
+    let first = frame(0, 0, b"k0", b"1");
+    files[0].write_at(0, &first).expect("place 1");
+    files[0].write_at(BLOCK, &frame(0, BLOCK, b"k1", b"2")).expect("place 2");
+    files[0].sync_data().expect("their barrier");
+    writer.rot(0, LostFile::Tail, 1);
+    files[0].write_at(BLOCK, &first).expect("the first block's bytes over the second");
+    writer.disk.as_mut().expect("a booted writer").1.skip();
+    assert_eq!(kept_at_a_boot(&disk, &mut writer), "kept - 1 0");
+}
+
+/// Two nodes' calls are one log's: a boot beside a live node ends the run.
+#[test]
+#[should_panic(expected = "a node booted beside a live one")]
+fn a_boot_beside_a_live_node_ends_the_run() {
+    let (disk, mut writer, _files) = planted(0);
+    writer.boot(&disk, Path::new("node"), 1);
+}

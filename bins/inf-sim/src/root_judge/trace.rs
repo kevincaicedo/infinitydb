@@ -673,12 +673,14 @@ struct TailRead {
     placed: BTreeMap<Lsn, Placed>,
     /// The last record of the tail's durable prefix.
     durable_to: Option<Lsn>,
+    /// The last place in a file that lost its name ([`Self::retired`]).
+    retired_to: u32,
 }
 
 impl TailRead {
     /// The place of the tail's last record.
     fn written_end(&self) -> u32 {
-        self.placed.last_key_value().map_or(0, |(_, placed)| placed.place)
+        self.placed.last_key_value().map_or(self.retired_to, |(_, placed)| placed.place)
     }
 
     /// The place of the last record behind which, in every file, no record
@@ -693,13 +695,28 @@ impl TailRead {
             }
             self.durable_to = Some(lsn);
         }
-        self.durable_to.and_then(|lsn| self.placed.get(&lsn)).map_or(0, |placed| placed.place)
+        let last = self.durable_to.and_then(|lsn| self.placed.get(&lsn));
+        last.map_or(self.retired_to, |placed| placed.place)
     }
 
     /// Drops `segment`'s records `gone` accepts: their bytes are no longer
     /// in the file. The durable prefix is walked again from its start.
     fn forget(&mut self, segment: u32, gone: impl Fn(&Lsn, &Placed) -> bool) {
         self.placed.retain(|lsn, placed| lsn.segment.0 != segment || !gone(lsn, placed));
+        self.durable_to = None;
+    }
+
+    /// `segment`'s file lost its name, unlinked or recycled: its durable
+    /// records are behind every live start, so none is a hole at a later
+    /// boot and the tail's ends are no lower than theirs. A record under no
+    /// barrier stays placed, and a boot names it.
+    fn retired(&mut self, segment: u32) {
+        self.durable_end();
+        let durable = self.durable_to;
+        let gone = |lsn: &Lsn| lsn.segment.0 == segment && Some(*lsn) <= durable;
+        let last = self.placed.iter().filter(|(lsn, _)| gone(lsn)).map(|(_, held)| held.place);
+        self.retired_to = last.max().map_or(self.retired_to, |last| last.max(self.retired_to));
+        self.placed.retain(|lsn, _| !gone(lsn));
         self.durable_to = None;
     }
 
@@ -1046,7 +1063,8 @@ impl TraceWriter {
     /// stays placed, named at each boot. Every other record that no longer
     /// reads was taken, by a cut or a lost block: it is placed no more, so
     /// the written and the durable end are what reads, and the next write at
-    /// its offset is read as any write below the end last read. A frame a
+    /// its offset is read as any write below the end last read. A place in a
+    /// file that lost its name is no hole, and holds the end up. A frame a
     /// write of `calls` reached is that write's to place.
     fn tail_kept(&mut self, disk: &SimDisk, calls: &[LoggedCall]) -> (u32, Vec<u32>) {
         let mut files = BTreeMap::new();
@@ -1061,7 +1079,8 @@ impl TraceWriter {
         };
         let placed = self.tail.placed.iter().map(|(&lsn, &placed)| (lsn, placed));
         let (kept, gone): (Vec<_>, Vec<_>) = placed.partition(reads);
-        let end = kept.iter().map(|(_, placed)| placed.place).max().unwrap_or(0);
+        let read = kept.iter().map(|(_, placed)| placed.place);
+        let end = read.fold(self.tail.retired_to, u32::max);
         let mut holes = Vec::new();
         for (lsn, placed) in gone {
             let copy = kept.iter().any(|(_, other)| other.place == placed.place);
@@ -1442,6 +1461,14 @@ impl TraceWriter {
         self.push(Observation::SegmentCreate { id, result });
     }
 
+    /// A segment's name taken from a file, unlinked or renamed away.
+    fn segment_unlinked(&mut self, id: u32, result: Outcome) {
+        if result == Outcome::Ok {
+            self.tail.retired(id);
+        }
+        self.push(Observation::SegmentUnlink { id, result });
+    }
+
     /// A tail write's line, with the places it brought into the file. A
     /// write the disk logged durable is its own barrier, so that line
     /// follows. No line is written, and one is owed, for a write through an
@@ -1667,7 +1694,7 @@ impl TraceWriter {
             });
             let Ok((info, _)) = read else { return };
             let below = self.tail.placed.range(..info.begin_lsn).next_back();
-            end = below.map_or(0, |(_, placed)| placed.place);
+            end = below.map_or(self.tail.retired_to, |(_, placed)| placed.place);
         }
         let (object, section) = (ObjectKind::Image, None);
         self.push(Observation::ObjectClose { object, name, section, result, end, places });
@@ -1703,7 +1730,7 @@ impl TraceWriter {
     ) {
         let (source, held) = (call.source.as_deref(), result == Outcome::Ok);
         if let Some(id) = source.and_then(segment_of) {
-            self.push(Observation::SegmentUnlink { id, result });
+            self.segment_unlinked(id, result);
         }
         match DiskFile::of(&call.path) {
             Some(DiskFile::Segment) => {
@@ -1764,6 +1791,8 @@ impl TraceWriter {
         let mut names = Vec::new();
         for spec in &catalog.entries {
             let Some(section) = section_of_name(&spec.name) else { return };
+            // An id names one section: a swap a cut took gave it to another.
+            self.section_ns.retain(|_, id| *id != spec.id.0);
             self.section_ns.insert(section, spec.id.0);
             self.ns_section.insert(spec.id.0, section);
             names.push(section);
@@ -1781,7 +1810,7 @@ impl TraceWriter {
         match file {
             DiskFile::Segment => {
                 if let Some(id) = segment_of(&call.path) {
-                    self.push(Observation::SegmentUnlink { id, result });
+                    self.segment_unlinked(id, result);
                 }
             }
             DiskFile::Checkpoint | DiskFile::CheckpointStaging => {
@@ -2595,6 +2624,30 @@ mod tests {
         let fresh = frame_at(&bytes, offsets[2]).expect("the third frame");
         assert_eq!(cursor.frame_at(&bytes, offsets[2]), Some(fresh.clone()));
         assert_eq!(words(&fresh), ["create:s=0:start=1"]);
+    }
+
+    /// A write under what a barrier landed changes the fold ahead of a
+    /// frame written past it: its words are the file's, not the old fold's.
+    #[test]
+    fn a_frame_lands_with_the_fold_of_the_bytes_now_ahead_of_it() {
+        let create = |section| Edit::Create { section, start: 1, namespace: 16, partition: 0 };
+        let (_disk, mut writer, mut root) = rooted();
+        let mut ends = vec![0];
+        for edit in [own(1), create(0), create(5)] {
+            let at = ends[ends.len() - 1];
+            ends.push(at + send(&mut root, at, 1, &[edit]));
+        }
+        root.sync_data().expect("the barrier");
+        writer.tick(0);
+        send(&mut root, ends[3], 1, &[create(1)]);
+        send(&mut root, ends[1], 1, &[create(1)]);
+        root.sync_data().expect("the barrier");
+        writer.tick(0);
+        let landed = writer.lines().iter().filter(|line| line.name() == "landed");
+        let last: Vec<_> = landed.map(Observation::fields).skip(3).collect();
+        let (past, under) = (ends[3], ends[1]);
+        let wanted = [format!("{past} sync create"), format!("{under} sync create:s=1:start=1")];
+        assert_eq!(last, wanted);
     }
 
     /// Past the text's cap a root's lines are counted and read back from no
