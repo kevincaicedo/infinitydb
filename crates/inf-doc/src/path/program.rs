@@ -203,13 +203,27 @@ impl PathProgram {
         let mut at = 3;
         while at < self.bytes.len() {
             let (op, next) = read_op(&self.bytes, at);
-            if !matches!(op, Op::Child(_) | Op::Index(_)) {
+            // The plant: a wildcard is classed as one value.
+            let planted = cfg!(inf_canary_single_takes_any) && matches!(op, Op::ChildAny);
+            if !planted && !matches!(op, Op::Child(_) | Op::Index(_)) {
                 return None;
             }
             at = next;
         }
         Some(SimpleSteps { bytes: &self.bytes, at: 3 })
     }
+
+    /// The program's one-value read, where every selector is a `Child` or an
+    /// `Index`, so it names at most one value. Read off the bytes at each
+    /// call: a bit beside them would widen a path cache slot.
+    pub fn single(&self) -> Option<SinglePath<'_>> {
+        self.simple_steps().map(|steps| SinglePath { steps })
+    }
+}
+
+/// A program that names at most one value ([`PathProgram::single`]).
+pub struct SinglePath<'a> {
+    pub(super) steps: SimpleSteps<'a>,
 }
 
 impl<'a> Iterator for SimpleSteps<'a> {
@@ -224,6 +238,8 @@ impl<'a> Iterator for SimpleSteps<'a> {
         Some(match op {
             Op::Child(key) => SimpleStep::Child(key),
             Op::Index(index) => SimpleStep::Index(index),
+            // The plant's reading of the wildcard it let in.
+            Op::ChildAny if cfg!(inf_canary_single_takes_any) => SimpleStep::Index(0),
             Op::Root | Op::ChildAny | Op::Slice(_) | Op::Union(_) | Op::Descend | Op::Filter(_) => {
                 unreachable!("simple_steps prevalidated the whole program")
             }

@@ -3335,6 +3335,13 @@ ordered_rows=(
   # The crash matrix's index carriers read the same count at their end, one keyspace each. Planted,
   # one carrier's store takes a removal start of 0 and rewrites a held document before its read.
   "inf_canary_sim_removal_lowered crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing removal-degraded:"
+  # A path of `Child` and `Index` steps names at most one value, so index maintenance reads it by
+  # the evaluator's own searches with no match set (ADR-0043 D1). Planted, a wildcard is classed
+  # as one value and read as `[0]`: the evaluator's other matches are missing.
+  "inf_canary_single_takes_any crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is the evaluator's"
+  # The one-value read charges what the evaluator charges (ADR-0217 D6). Planted, it spends
+  # nothing: the value it answers is the evaluator's, so only what is left of the meter shows it.
+  "inf_canary_single_uncharged crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is charged as the evaluator's"
   # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
   # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
   # every slot retired reads it, `Full` where `Exhausted`.

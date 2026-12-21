@@ -35,7 +35,7 @@ pub use filter::{
     FilterAst, FilterCmp, FilterFold, FilterLiteral, FilterNode, FilterPathAst, FilterSegment,
 };
 pub(crate) use program::SimpleStep;
-pub use program::{CompiledPath, FilterPath, PathProgram, PathStep, PathSteps};
+pub use program::{CompiledPath, FilterPath, PathProgram, PathStep, PathSteps, SinglePath};
 
 /// Hard ceiling on path text and program bytes (u16-shaped lengths in
 /// the S10 cache and delta accounting; ADR-0217 D12). Config lowers via
