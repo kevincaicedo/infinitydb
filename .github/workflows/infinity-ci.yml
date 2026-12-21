@@ -568,22 +568,28 @@ jobs:
 
       - name: workflow YAML lint
         # A syntactically invalid workflow is otherwise only discovered when
-        # its schedule fires, so every workflow is parsed here.
+        # its schedule fires, so every workflow is parsed here, under either
+        # suffix GitHub reads; a run that finds none is red.
         run: |
           python3 - <<'PY'
           import pathlib, sys, yaml
+          files = sorted(p for p in pathlib.Path(".github/workflows").iterdir()
+                         if p.suffix in (".yml", ".yaml"))
           bad = 0
-          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+          for p in files:
               try:
-                  yaml.safe_load(p.read_text())
+                  yaml.safe_load(p.read_text(encoding="utf-8"))
                   print(f"ok   {p}")
               except yaml.YAMLError as e:
                   print(f"::error file={p}::invalid workflow YAML: {e}")
-                  bad = 1
-          sys.exit(bad)
+                  bad += 1
+          if not files:
+              print("::error::no workflow under .github/workflows")
+          print(f"workflow YAML: {len(files)} files parsed, {bad} invalid")
+          sys.exit(1 if bad or not files else 0)
           PY
 
       - name: website staleness gate (the committed site must match a fresh build)
         # website/build.py renders website/site from website/src and the
         # generated docs/compat-matrix.md; --check fails on any drift.
-        run: python3 website/build.py --check
+        run: python3 -I website/build.py --check
