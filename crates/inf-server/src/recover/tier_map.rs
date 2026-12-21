@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
 use inf_log::manifest::TierNsManifest;
+use inf_runtime::lines::say;
 use inf_store::limits::{RECOVER_PROBE_CHARGE_BYTES, SETTLE_READ_CHARGE_BYTES};
 use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
 
@@ -257,11 +258,11 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     }
                     self.stats.dropped_ns_swept += 1;
                     self.stats.dropped_files_swept += removed;
-                    eprintln!(
+                    say(format!(
                         "cell {}: swept dropped namespace {} residue \
                          ({removed} files)",
                         self.cell, ns.0
-                    );
+                    ));
                     next_dropped(walk, at)
                 }
             }

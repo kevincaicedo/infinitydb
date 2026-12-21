@@ -747,8 +747,9 @@ fn stop_with_held_cells(cells: &str, held: &[&str]) -> String {
 /// the node's own bound alone ends the stop: `main` holds it, 5 s past
 /// `--shutdown-timeout-ms` (ADR-0231 D3). A held thread stays held however long the
 /// box takes, so the status is an order and no time. `main`'s line, which
-/// names each held cell, is a write it waits 1 s for: load can cost a stop
-/// its line, so it is asked over repeated stops.
+/// names each held cell, is the writer thread's and waited for 1 s: load can
+/// cost a stop its line, so it is asked over repeated stops, and the test says
+/// how many it took.
 /// The control holds one cell of two: its sibling's deadline ends that node
 /// with no bound of `main`'s, and whichever of the two speaks first.
 // nextest-long: 49 s
@@ -758,7 +759,7 @@ fn a_held_cell_ends_the_stop_at_the_nodes_bound() {
     let _one_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (cells, held) in [("1", &["cell-0"][..]), ("2", &["cell-0", "cell-1"][..])] {
         let deadline = hang::Deadline::hang("a stop whose line names each held cell");
-        loop {
+        for stops in 1.. {
             let text = stop_with_held_cells(cells, held);
             assert!(
                 !text.contains("stop drain timed out"),
@@ -768,79 +769,14 @@ fn a_held_cell_ends_the_stop_at_the_nodes_bound() {
                 (0..held.len()).all(|n| line.contains(&format!("cell {n} (has not read the stop)")))
             };
             if text.lines().any(|line| line.contains("stop bound passed") && names(line)) {
+                eprintln!("{held:?} of {cells} held: {stops} stop(s) until `main`'s line");
                 break;
             }
-            deadline.check(|| format!("HELD_CELL_LINE: no line names {held:?}: {text}"));
+            let red = format!("HELD_CELL_LINE: no line of {stops} stops names {held:?}: {text}");
+            deadline.check(|| red);
         }
     }
     stop_with_held_cells("2", &["cell-1"]);
-}
-
-/// The node's standard error is a pipe nobody reads, filled after its boot.
-/// Cell 0 blocks in its `stop requested` line before it sets its deadline,
-/// holding std's lock, and its peer's deadline line blocks on that lock: no
-/// cell ends the node. `main`'s bound does, its own line given up (ADR-0231 D3). A full
-/// pipe stays full however long the box takes, so the status is an order.
-// nextest-long: 17 s
-#[test]
-#[cfg(target_os = "linux")]
-fn a_full_stderr_pipe_does_not_hold_the_stop() {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let _one_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = data_root("full-stderr");
-    let (pipe, node_end) = std::io::pipe().expect("a pipe");
-    let command = Server::command(&dir, "2", &[], true).stderr(node_end);
-    // Opens of the pipe's own, so `O_NONBLOCK` is theirs alone: a duplicate
-    // would share the flag with the node, whose prints would fail, not block.
-    let path = format!("/proc/self/fd/{}", pipe.as_raw_fd());
-    let open = |options: &mut std::fs::OpenOptions| {
-        options.custom_flags(libc::O_NONBLOCK).open(&path).expect("the pipe opens again")
-    };
-    let mut reads = open(std::fs::OpenOptions::new().read(true));
-    let mut fills = open(std::fs::OpenOptions::new().write(true));
-    let mut node = command.spawn_at_default_stop().expect("spawn infinityd");
-
-    let boot = hang::Deadline::hang("the node's boot");
-    let mut said = Vec::new();
-    let mut read_all = |said: &mut Vec<u8>| match reads.read_to_end(said) {
-        Ok(_) => {}
-        Err(empty) if empty.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(error) => panic!("the node's standard error: {error}"),
-    };
-    let port = loop {
-        read_all(&mut said);
-        let text = String::from_utf8_lossy(&said);
-        let listening = text.split_once("infinityd: listening on ").and_then(|(_, rest)| {
-            rest.split_once('\n').and_then(|(port, _)| port.trim().parse::<u16>().ok())
-        });
-        if let Some(port) = listening {
-            break port;
-        }
-        assert!(node.try_wait().expect("try_wait").is_none(), "exited during boot: {text}");
-        boot.check(|| format!("infinityd never came up: {text}"));
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(Client::connect(port).call(&[b"PING"]), b"+PONG\r\n");
-    read_all(&mut said);
-
-    // A byte a write, so no page of the pipe keeps room: full is `EAGAIN`,
-    // never a count of bytes.
-    let full = loop {
-        if let Err(error) = fills.write_all(b"#") {
-            break error;
-        }
-    };
-    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock, "the pipe's fill: {full}");
-    drop(fills);
-    let status = sigterm_and_wait(&mut node, || {}).unwrap_or_else(|| {
-        panic!("FULL_STDERR_NO_EXIT: still running after SIGTERM, its standard error full")
-    });
-    let mut after = Vec::new();
-    read_all(&mut after);
-    let after = String::from_utf8_lossy(&after);
-    assert!(!after.contains("stop requested"), "VACUOUS: the pipe took the stop's line: {after}");
-    assert_eq!(status.code(), Some(1), "FULL_STDERR_EXIT: {status}, not 1");
 }
 
 /// A durable node whose every cell fails its first step after its

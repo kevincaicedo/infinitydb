@@ -1282,12 +1282,6 @@ pub const OWNER_WRITES_POLL_MS: u64 = 2;
 /// destructor, with a line naming each cell not ended and its last report.
 pub const STOP_GRACE_MS: u64 = 5_000;
 
-/// Milliseconds the supervisor waits for its last line to be written, or until
-/// the node's bound where that is later (ADR-0231 D3): standard error can be a
-/// pipe nobody reads. Owner: the binary's supervisor. Crossing: the line is
-/// given up and the exit status kept.
-pub const STOP_LINE_WAIT_MS: u64 = 1_000;
-
 /// Bytes read of `/proc/locks` to name who holds the data directory's lock
 /// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
 pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;

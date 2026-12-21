@@ -9,16 +9,17 @@
 //! [`supervise`] takes the cells' spawns and returns `!`: no statement of
 //! `main` stands between a spawn and the poll, and one after it is
 //! unreachable code. No step of it waits on a cell, on a destructor, or on a
-//! lock a cell can hold but the allocator's.
+//! lock a cell can hold but the allocator's: its last line is the writer
+//! thread's (`inf_runtime::lines`), waited for and given up.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use inf_foundation::CellId;
-use inf_server::limits::{STOP_GRACE_MS, STOP_LINE_WAIT_MS};
+use inf_runtime::lines::{self, LINE_WAIT};
+use inf_server::limits::STOP_GRACE_MS;
 use inf_server::{ProcessSampler, StopPhase};
 
 use crate::CleanStop;
@@ -52,26 +53,33 @@ pub(crate) fn supervise<R: Fn(CellId) -> Option<StopPhase>>(
     let timeout = Duration::from_millis(stop.timeout_ms);
     let mut watch = Watch::Watching;
     let mut polls: u64 = 0;
+    let mut left: Vec<CellId> = Vec::with_capacity(cells.len());
     loop {
-        // No join: a finished thread's join still waits for its thread-local
-        // destructors, and its value says nothing its type does not.
+        // One reading of the threads is the verdict and the list: a cell that
+        // ends after it is still named. No join: a finished thread's join still
+        // waits for its thread-local destructors, and its value says nothing
+        // its type does not.
+        left.clear();
+        left.extend(
+            (0..).zip(&cells).filter(|(_, thread)| !thread.is_finished()).map(|(n, _)| CellId(n)),
+        );
         let poll = Poll {
-            cells_ended: cells.iter().all(JoinHandle::is_finished),
+            cells_ended: left.is_empty(),
             stop_asked: stop.asked.load(Ordering::Acquire),
             now: now(),
         };
-        let line_wait = poll.now + Duration::from_millis(STOP_LINE_WAIT_MS);
         match watch.step(poll, timeout) {
             Next::Keep(next) => watch = next,
             Next::Clean { bound } => {
+                // What is left of the node's bound: a loaded box loses no line.
+                let within =
+                    bound.map_or(LINE_WAIT, |bound| bound.saturating_duration_since(poll.now));
                 let line = format!("infinityd: clean stop ({} cells)", cells.len());
-                let until = bound.map_or(line_wait, |bound| bound.max(line_wait));
-                end_node(0, line, until);
+                lines::end(0, line, within.max(LINE_WAIT));
             }
-            Next::BoundPassed => {
-                let left = (0..).zip(&cells).filter(|(_, thread)| !thread.is_finished());
-                let left = left.map(|(cell, _)| (cell, (stop.last_report)(CellId(cell))));
-                end_node(1, bound_line(stop.timeout_ms, left), line_wait);
+            Next::BoundPassed { waited } => {
+                let left = left.iter().map(|&cell| (cell, (stop.last_report)(cell)));
+                lines::end(1, bound_line(stop.timeout_ms, waited, left), LINE_WAIT);
             }
         }
         if watch == Watch::Watching && polls.is_multiple_of(SAMPLE_POLLS) {
@@ -83,15 +91,15 @@ pub(crate) fn supervise<R: Fn(CellId) -> Option<StopPhase>>(
     }
 }
 
-/// Where the supervisor is. Ended is no state: [`end_node`] does not return.
+/// Where the supervisor is. Ended is no state: [`lines::end`] does not return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Watch {
     /// No stop read.
     Watching,
-    /// The stop was read. `bound` is the node's: the timeout and the grace
-    /// from that read, `None` where the instant overflows, a stop the
-    /// operator gave no end.
-    Stopping { bound: Option<Instant> },
+    /// The stop was read at `asked`. `bound` is the node's: the timeout and
+    /// the grace from that read, `None` where the instant overflows, a stop
+    /// the operator gave no end.
+    Stopping { asked: Instant, bound: Option<Instant> },
 }
 
 /// What one poll reads.
@@ -110,8 +118,11 @@ enum Next {
     Clean {
         bound: Option<Instant>,
     },
-    /// The bound passed with a cell's thread alive.
-    BoundPassed,
+    /// The bound passed with a cell's thread alive, `waited` after the stop
+    /// was read.
+    BoundPassed {
+        waited: Duration,
+    },
 }
 
 impl Watch {
@@ -122,33 +133,41 @@ impl Watch {
             Watch::Watching if poll.stop_asked => {
                 let grace = Duration::from_millis(STOP_GRACE_MS);
                 let due = poll.now.checked_add(timeout);
-                Watch::Stopping { bound: due.and_then(|due| due.checked_add(grace)) }
+                let bound = due.and_then(|due| due.checked_add(grace));
+                Watch::Stopping { asked: poll.now, bound }
             }
             Watch::Watching | Watch::Stopping { .. } => self,
         };
-        let bound = match watch {
-            Watch::Watching => None,
-            Watch::Stopping { bound } => bound,
+        let (asked, bound) = match watch {
+            Watch::Watching => (poll.now, None),
+            Watch::Stopping { asked, bound } => (asked, bound),
         };
         if poll.cells_ended {
             return Next::Clean { bound };
         }
         // Canary `inf_canary_stop_bound_never`: the bound ends nothing.
         if bound.is_some_and(|bound| poll.now > bound) && !cfg!(inf_canary_stop_bound_never) {
-            return Next::BoundPassed;
+            return Next::BoundPassed { waited: poll.now.duration_since(asked) };
         }
         Next::Keep(watch)
     }
 }
 
-/// The line of a node its bound ends: each cell not ended, with its last
-/// report. A cell's hold is not in it: a cell that still runs names its own.
-fn bound_line(timeout_ms: u64, left: impl Iterator<Item = (u16, Option<StopPhase>)>) -> String {
+/// The line of a node its bound ends: the time it waited, and each cell not
+/// ended with its last report. A cell's hold is not in it: a cell that still
+/// runs names its own.
+fn bound_line(
+    timeout_ms: u64,
+    waited: Duration,
+    left: impl Iterator<Item = (CellId, Option<StopPhase>)>,
+) -> String {
+    let waited_ms = waited.as_millis();
     let mut line = format!(
-        "infinityd: stop bound passed: {timeout_ms} ms and {STOP_GRACE_MS} ms of grace; not ended:"
+        "infinityd: stop bound passed: {waited_ms} ms from the stop, over {timeout_ms} ms and \
+         {STOP_GRACE_MS} ms of grace; not ended:"
     );
     let mut separator = "";
-    for (cell, last) in left {
+    for (CellId(cell), last) in left {
         let _ = match last {
             None => write!(line, "{separator} cell {cell} (has not read the stop)"),
             Some(phase) => write!(line, "{separator} cell {cell} (last reported {phase:?})"),
@@ -156,31 +175,6 @@ fn bound_line(timeout_ms: u64, left: impl Iterator<Item = (u16, Option<StopPhase
         separator = ",";
     }
     line
-}
-
-/// Ends the node with `status`, whatever its other threads do. `line` is
-/// written by a thread of its own, since standard error can be a pipe nobody
-/// reads, under a lock a blocked thread holds: it is waited for until `until`,
-/// then given up. A refused thread loses the line, never the exit.
-fn end_node(status: i32, mut line: String, until: Instant) -> ! {
-    line.push('\n');
-    let print = move || {
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    };
-    // Canary: the line is written here, so a full pipe holds the exit.
-    if cfg!(inf_canary_stop_line_on_main) {
-        print();
-        inf_runtime::signal::end_process(status);
-    }
-    let (said, heard) = std::sync::mpsc::sync_channel(1);
-    let spawned = std::thread::Builder::new().name("stop-line".to_owned()).spawn(move || {
-        print();
-        let _ = said.send(());
-    });
-    if spawned.is_ok() {
-        let _ = heard.recv_timeout(until.saturating_duration_since(now()));
-    }
-    inf_runtime::signal::end_process(status)
 }
 
 fn now() -> Instant {
@@ -211,7 +205,7 @@ mod tests {
     fn every_state_has_one_end() {
         let asked = now();
         let bound = Some(asked + TIMEOUT + GRACE);
-        let stopping = Watch::Stopping { bound };
+        let stopping = Watch::Stopping { asked, bound };
         let past = TIMEOUT + GRACE + ONE;
 
         // Watching: nothing; the stop read; an end with and without it.
@@ -230,7 +224,8 @@ mod tests {
             let alive = poll(asked, after, true, false);
             assert_eq!(stopping.step(alive, TIMEOUT), Next::Keep(stopping), "{after:?}");
         }
-        assert_eq!(stopping.step(poll(asked, past, true, false), TIMEOUT), Next::BoundPassed);
+        let passed = Next::BoundPassed { waited: past };
+        assert_eq!(stopping.step(poll(asked, past, true, false), TIMEOUT), passed);
         // An end wins over the bound in the same poll.
         for after in [Duration::ZERO, past] {
             let ended = poll(asked, after, true, true);
@@ -239,9 +234,9 @@ mod tests {
 
         // A timeout of 0 has the grace; one past the clock's range has no
         // bound, and its stop still ends with its cells.
-        let grace_alone = Watch::Stopping { bound: Some(asked + GRACE) };
+        let grace_alone = Watch::Stopping { asked, bound: Some(asked + GRACE) };
         assert_eq!(Watch::Watching.step(read, Duration::ZERO), Next::Keep(grace_alone));
-        let unbounded = Watch::Stopping { bound: None };
+        let unbounded = Watch::Stopping { asked, bound: None };
         assert_eq!(Watch::Watching.step(read, Duration::MAX), Next::Keep(unbounded));
         let alive = poll(asked, past, true, false);
         assert_eq!(unbounded.step(alive, Duration::MAX), Next::Keep(unbounded));
@@ -253,12 +248,12 @@ mod tests {
     /// cell's own words, so a reader can tell who spoke.
     #[test]
     fn the_bounds_line_names_each_cell_left() {
-        let left = [(0, None), (3, Some(StopPhase::Drained))];
-        let line = bound_line(10_000, left.into_iter());
+        let left = [(CellId(0), None), (CellId(3), Some(StopPhase::Drained))];
+        let line = bound_line(10_000, Duration::from_millis(15_043), left.into_iter());
         assert_eq!(
             line,
-            "infinityd: stop bound passed: 10000 ms and 5000 ms of grace; not ended: cell 0 (has \
-             not read the stop), cell 3 (last reported Drained)"
+            "infinityd: stop bound passed: 15043 ms from the stop, over 10000 ms and 5000 ms of \
+             grace; not ended: cell 0 (has not read the stop), cell 3 (last reported Drained)"
         );
         assert!(!line.contains("stop drain timed out"));
         assert!(!line.contains("held by"));

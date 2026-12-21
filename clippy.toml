@@ -26,6 +26,11 @@ disallowed-types = [
     { path = "std::collections::VecDeque", reason = "cell code holds no growable std container: use `inf_foundation::bounded::{CappedDeque, CappedSlab, CappedMap}` over a `limits` const (ADR-0163 D2)" },
 ]
 disallowed-methods = [
+    # One thread writes the node's standard error and every exit waits for its
+    # last line (inf_runtime::lines). The writer's handle is the one allow; an
+    # exit has none. The print macros are each crate root's deny.
+    { path = "std::io::stderr", reason = "a write to standard error fails or waits on its caller: hand the line to inf_runtime::lines::say" },
+    { path = "std::process::exit", reason = "an exit leaves its queued line behind: end the node by inf_runtime::lines::end" },
     # ADR-0222 D3: a data directory's lock is each ring's entry of its one
     # description, so what drops a lock, or drops or frees the entry, compiles
     # only under a statement allow whose reason reads `hold: <whose>`, and the

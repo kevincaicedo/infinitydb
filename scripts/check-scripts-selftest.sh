@@ -5477,7 +5477,7 @@ dir=$(builds_lane builds-alone "$(test_row inf_canary_a_waits)" \
     "inf_canary_b_alone crate-test fake test:suite the_alone_row from-inf_canary_b_alone" \
     "$(test_row inf_canary_c_hold)" "$(test_row inf_canary_d)" "$(test_row inf_canary_e)")
 printf '%s\n' '[[profile.default.overrides]]' "filter = 'binary_id(fake::suite) & test(=the_alone_row)'" \
-    'threads-required = "num-test-threads"' 'priority = 100' >>"$dir/.config/nextest.toml"
+    'threads-required = "num-test-threads"' 'priority = -100' >>"$dir/.config/nextest.toml"
 echo '== canary inf_canary_b_alone: its rows run alone*' >"$dir/release-on"
 expect_output "builds: a run-alone test's row among cfgs built ahead is caught with them" "sim-canaries: 5 canaries caught" builds_run "$dir" 3 4
 cp "$work/log" "$dir/run.log"
@@ -5494,7 +5494,7 @@ expect red "builds: the run-alone test's cfg is never built ahead" grep -q '^== 
 dir=$(builds_lane builds-alone-spaced "$(test_row inf_canary_a)" \
     "inf_canary_b_alone crate-test fake test:suite the_alone_row from-inf_canary_b_alone" "$(test_row inf_canary_c)")
 printf '%s\n' '[[ profile.default.overrides ]]' "filter = 'binary_id(fake::suite) & test(=the_alone_row)'" \
-    'threads-required = "num-test-threads"' 'priority = 100' >>"$dir/.config/nextest.toml"
+    'threads-required = "num-test-threads"' 'priority = -100' >>"$dir/.config/nextest.toml"
 expect_output "builds: a run-alone override under a spaced header: the three cfgs are caught" "sim-canaries: 3 canaries caught" builds_run "$dir" 3 4
 cp "$work/log" "$dir/run.log"
 expect green "builds: a run-alone override under a spaced header runs its cfg alone" grep -qx '== canary inf_canary_b_alone: its rows run alone (a test .config/nextest.toml runs alone): every build ahead ends, and none starts until they are judged' "$dir/run.log"
@@ -5504,7 +5504,7 @@ dir=$(builds_lane builds-alone-package "$(test_row inf_canary_a_waits)" \
     "inf_canary_b_alone crate-test fake test:suite the_alone_row from-inf_canary_b_alone" "$(test_row inf_canary_b_alone)" \
     "$(test_row inf_canary_c_hold)" "$(test_row inf_canary_d)" "$(test_row inf_canary_e)")
 printf '%s\n' '[[profile.default.overrides]]' "filter = 'package(fake) & test(=mod::the_alone_row)'" \
-    'threads-required = "num-test-threads"' 'priority = 100' >>"$dir/.config/nextest.toml"
+    'threads-required = "num-test-threads"' 'priority = -100' >>"$dir/.config/nextest.toml"
 echo '== canary inf_canary_b_alone: its rows run alone*' >"$dir/release-on"
 expect_output "builds: a cfg of a run-alone row and a plain one, named by package and path: six caught" "sim-canaries: 6 canaries caught" builds_run "$dir" 3 4
 cp "$work/log" "$dir/run.log"
@@ -5518,7 +5518,7 @@ expect green "builds: both rows of that cfg ran with every build begun also ende
 rm -f -- "${dir:?}/.config/nextest.toml"
 expect_red_because "builds: at K > 1 a missing nextest config is a scope failure" "nextest-config SCOPE ERROR: .config/nextest.toml is missing" builds_run "$dir" 3 4
 printf '%s\n' '[[profile.default.overrides]]' "filter = 'test(=the_alone_row)'" 'threads-required = "num-test-threads"' \
-    'priority = 100' >"$dir/.config/nextest.toml"
+    'priority = -100' >"$dir/.config/nextest.toml"
 expect_red_because "builds: a run-alone filter of another shape is a scope failure" "run-alone override 1's filter 'test(=the_alone_row)' is in none of the forms" builds_run "$dir" 3 4
 # K's knobs and the pool: K is 1 to 4 and at most J, J as cargo reads
 # CARGO_BUILD_JOBS; the pool holds J - K tokens and no command the lane runs
@@ -7503,7 +7503,8 @@ ls_gate() { # <maximum> <backing sites>
 LS_ATTR='#![cfg_attr(
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
-)]'
+)]
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]'
 LS_DENY='#![cfg_attr(
     not(test),
     deny(
@@ -7564,6 +7565,26 @@ root=$(ls_root ls-clean)
 expect green "lint-scopes: clean roots, empty table" ls_run "$root"
 printf 'pub fn f() {}\n' >"$root/crates/fake/src/lib.rs"
 expect red "lint-scopes: a crate root without the D1 attribute" ls_run "$root"
+# One thread writes the node's lines: every root denies the print macros but the
+# four tools' own, and no fifth crate is exempt.
+printf '%s\n' "$LS_ATTR" | grep -v print_stderr >"$root/crates/fake/src/lib.rs"
+expect_red_because "lint-scopes: a crate root without the print deny" \
+    "crates/fake/src/lib.rs: crate root lacks the print deny" ls_run "$root"
+printf '%s\n' "$LS_ATTR" | sed 's/, clippy::print_stdout//' >"$root/crates/fake/src/lib.rs"
+expect_red_because "lint-scopes: a crate root that denies one print lint of the two" \
+    "crates/fake/src/lib.rs: crate root lacks the print deny" ls_run "$root"
+printf '%s\n' "$LS_ATTR" >"$root/crates/fake/src/lib.rs"
+mkdir -p "$root/bins/inf/src"
+printf '[package]\nname = "inf"\n' >"$root/bins/inf/Cargo.toml"
+{ printf '%s\n' "$LS_ATTR" | grep -v print_stderr; echo 'fn main() {}'; } >"$root/bins/inf/src/main.rs"
+expect green "lint-scopes: a tool's root is exempt from the print deny" ls_run "$root"
+rm -rf "$root/bins/inf"
+cp "$LINTSCOPES" "$work/lint-scopes.kept"
+sed -i.bak 's|^PRINT_EXEMPT = ("bins/inf", |&"crates/fake", |' "$LINTSCOPES"
+rm -f "$LINTSCOPES.bak"
+expect_red_because "lint-scopes: a fifth crate exempt from the print deny" \
+    "5 crates exempt from the print deny, over 4" ls_run "$root"
+cp "$work/lint-scopes.kept" "$LINTSCOPES"
 root=$(ls_root ls-audit)
 ls_case() {
     local want=$1 label=$2 body=$3
@@ -7675,6 +7696,22 @@ ls_api_diag std::fs::read 2
 expect red "lint-scopes: clock function cannot hide a filesystem call" ls_api_run
 ls_api_diag std::thread::sleep 2
 expect red "lint-scopes: clock function cannot hide a blocking sleep" ls_api_run
+# One thread writes standard error: its handle is a `control-thread:` allow's,
+# and an exit, which leaves the queued line behind, is no allow's.
+ls_case green "standard error's handle fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "control-thread: the one writer")]
+    let _ = std::io::stderr();
+}'
+ls_api_diag std::io::stderr 2
+expect green "lint-scopes: standard error's handle under control-thread" ls_api_run
+ls_api_diag std::process::exit 2
+expect red "lint-scopes: a control-thread allow cannot hide an exit" ls_api_run
+ls_case green "a boot statement over standard error's handle fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "boot: fixture")]
+    let _ = std::io::stderr();
+}'
+ls_api_diag std::io::stderr 2
+expect red "lint-scopes: a boot allow cannot hide standard error's handle" ls_api_run
 # ADR-0209 D3: the process environment has no allow class in cell code,
 # so neither a boot: statement nor a clock: function sanctions a read of it.
 ls_case green "boot statement over an environment read fixture" 'pub fn f() {
@@ -12480,12 +12517,12 @@ leak-timeout = { period = "100ms", result = "fail" }
 [[profile.default.overrides]]
 filter = 'binary_id(fxd::boot)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
 [[profile.default.overrides]]
 filter = 'binary_id(fx::a) & test(=a_alone)'
 threads-required = "num-test-threads"
-priority = 100
+priority = -100
 
 [[profile.default.overrides]]
 filter = 'binary_id(fx::a)'
@@ -12530,7 +12567,7 @@ NC_LONG=$'[[profile.default.overrides]]\nfilter = \'binary_id(fxd::tiered) & tes
 nc_tree
 expect green "nextest-config: the fixture workspace is green" ncfg "$NC_DIR"
 expect_output "nextest-config: the OK line counts each rule's population" \
-    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; 0 wait positions, 0 marked and the others hang.rs's, 0 marked Duration constants, 0 marked time fields, 0 subject bounds and 0 subject stop values, each alone, 0 stop values at STOP_DEADLINE_MS; stated stall values: 0 STALL_MS, 1 provoked, 1 files at the product's default, none other; no free-space read in 6 integration-test files and 3 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 8 test binaries read" \
+    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority -100, last (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; 0 wait positions, 0 marked and the others hang.rs's, 0 marked Duration constants, 0 marked time fields, 0 subject bounds and 0 subject stop values, each alone, 0 stop values at STOP_DEADLINE_MS; stated stall values: 0 STALL_MS, 1 provoked, 1 files at the product's default, none other; no free-space read in 6 integration-test files and 3 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 8 test binaries read" \
     ncfg "$NC_DIR"
 # The config holds its listed keys only, in their listed shapes.
 nc_tree
@@ -12558,9 +12595,9 @@ expect_red_because "nextest-config: a version floor that is a bare string is red
     "nextest-version. is not" ncfg "$NC_DIR"
 # The overrides: their two shapes, their priorities, their order.
 nc_tree
-nc_sub "$NC_CFG" 'priority = 100' 'priority = 50'
-expect_red_because "nextest-config: a run-alone override without priority 100 is red (canary)" \
-    "a run-alone override sets priority 100, not 50" ncfg "$NC_DIR"
+nc_sub "$NC_CFG" 'priority = -100' 'priority = 50'
+expect_red_because "nextest-config: a run-alone override without priority -100 is red (canary)" \
+    "a run-alone override sets priority -100, not 50" ncfg "$NC_DIR"
 nc_tree
 nc_sub "$NC_CFG" 'priority = 50' 'priority = 100'
 expect_red_because "nextest-config: a group's override without priority 50 is red (canary)" \
@@ -12651,7 +12688,7 @@ expect_red_because "nextest-config: a run-alone marker above no test, below the 
 nc_tree
 printf 'mod inner {\n    // nextest-alone: 0.5 s. a test in an inline module\n    #[test]\n    fn deep() {}\n}\n' \
     >>"$NC_DIR/crates/fx/tests/b.rs"
-nc_sub "$NC_CFG" $'\n'"$NC_GROUP" $'\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::b) & test(=inner::deep)\'\nthreads-required = "num-test-threads"\npriority = 100\n\n'"$NC_GROUP"
+nc_sub "$NC_CFG" $'\n'"$NC_GROUP" $'\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::b) & test(=inner::deep)\'\nthreads-required = "num-test-threads"\npriority = -100\n\n'"$NC_GROUP"
 expect green "nextest-config: a run-alone test in an inline module is named by its module path" ncfg "$NC_DIR"
 nc_tree
 nc_sub "$NC_DIR/bins/fxd/tests/boot.rs" $'#![allow(\n    clippy::disallowed_methods,\n' $'#![allow(\n    clippy::disallowed_methods,\n    clippy::disallowed_types,\n'
@@ -12708,7 +12745,7 @@ expect_red_because "nextest-config: a long override with a test group is a group
 nc_tree
 nc_sub "$NC_CFG" 'priority = 20' $'priority = 20\nthreads-required = "num-test-threads"'
 expect_red_because "nextest-config: a long override with every slot is a run-alone one, red at its priority" \
-    "override 4: a run-alone override sets priority 100, not 20" ncfg "$NC_DIR"
+    "override 4: a run-alone override sets priority -100, not 20" ncfg "$NC_DIR"
 nc_tree
 nc_sub "$NC_DIR/bins/fxd/tests/boot.rs" $'#[test]\nfn boots()' $'// nextest-long: 20 s\n#[test]\nfn boots()'
 printf "\n[[profile.default.overrides]]\nfilter = 'binary_id(fxd::boot) & test(=boots)'\npriority = 20\n" >>"$NC_CFG"
@@ -12728,7 +12765,7 @@ expect_red_because "nextest-config: two long overrides on one test are red" \
 nc_tree
 printf '\n// nextest-alone: 2 s. Reads a live rate.\n#[test]\nfn b_alone() {}\n\n// nextest-long: 30 s\n#[test]\nfn b_long() {}\n' \
     >>"$NC_DIR/crates/fx/tests/b.rs"
-nc_sub "$NC_CFG" $'\n'"$NC_GROUP" $'\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::b) & test(=b_alone)\'\nthreads-required = "num-test-threads"\npriority = 100\n\n'"$NC_GROUP"
+nc_sub "$NC_CFG" $'\n'"$NC_GROUP" $'\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::b) & test(=b_alone)\'\nthreads-required = "num-test-threads"\npriority = -100\n\n'"$NC_GROUP"
 printf "\n[[profile.default.overrides]]\nfilter = 'binary_id(fx::b) & test(=b_long)'\npriority = 30\n" >>"$NC_CFG"
 expect green "nextest-config: a long test beside a run-alone test in one binary is green" ncfg "$NC_DIR"
 nc_tree
@@ -12764,7 +12801,7 @@ nc_clock() { # <label> <green, or the red after "clock.rs:"> <the file> [<a test
         nc_sub "$NC_CFG" "$NC_GROUP" "[[profile.default.overrides]]
 filter = 'binary_id(fxd::clock) & test(=$4)'
 threads-required = \"num-test-threads\"
-priority = 100
+priority = -100
 
 $NC_GROUP"
     fi
@@ -13191,7 +13228,7 @@ printf '\n// nextest-alone: 2 s. A test in an included module.\n#[test]\nfn deep
     >>"$NC_DIR/crates/fx/tests/support/mod.rs"
 expect_red_because "nextest-config: a run-alone test in an included file binds each binary under its path" \
     "test .support::deep. is marked to run alone" ncfg "$NC_DIR"
-nc_sub "$NC_CFG" $'\n'"$NC_GROUP" $'\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::a) & test(=support::deep)\'\nthreads-required = "num-test-threads"\npriority = 100\n\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::b) & test(=support::deep)\'\nthreads-required = "num-test-threads"\npriority = 100\n\n'"$NC_GROUP"
+nc_sub "$NC_CFG" $'\n'"$NC_GROUP" $'\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::a) & test(=support::deep)\'\nthreads-required = "num-test-threads"\npriority = -100\n\n[[profile.default.overrides]]\nfilter = \'binary_id(fx::b) & test(=support::deep)\'\nthreads-required = "num-test-threads"\npriority = -100\n\n'"$NC_GROUP"
 expect green "nextest-config: its overrides name it by its module path in each binary" ncfg "$NC_DIR"
 nc_tree
 printf 'const CREATE: [&[u8]; 2] = [b"MEM-BUDGET", b"8mb"];\n' >>"$NC_DIR/crates/fx/tests/b.rs"

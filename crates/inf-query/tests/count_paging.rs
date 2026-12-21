@@ -21,8 +21,8 @@ use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::access::{AccessStep, RangeEdge};
 use inf_query::page::{PageError, PagePosition, RangePager, ScanEnd, Seek};
 
-/// The production pager, its quota nonzero by type: a zero here is the
-/// test's own bug, so it panics as the pager's asserts did.
+/// The production pager with no program read, its quota nonzero by type: a
+/// zero here is the test's own bug, so it panics as the pager's asserts did.
 fn new_pager(
     lo: &RangeEdge,
     hi: &RangeEdge,
@@ -31,7 +31,8 @@ fn new_pager(
     scan_quota: u32,
 ) -> Result<RangePager, PageError> {
     let quota = core::num::NonZeroU32::new(scan_quota).expect("a test asks for work");
-    RangePager::new(lo, hi, resume, key_type, quota)
+    let unread = inf_store::LegWork::READING_UNCHARGED;
+    RangePager::new(lo, hi, resume, key_type, quota, unread)
 }
 use inf_query::partiql::{CatalogView, CompiledStatement, compile};
 use proptest::prelude::*;

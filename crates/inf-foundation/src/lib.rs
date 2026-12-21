@@ -13,6 +13,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 // The supported targets are 64-bit (io_uring / kqueue hosts). `bound:`
 // proofs across the workspace (ADR-0144 D2/D3) rest on it: a sum of a

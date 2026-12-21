@@ -9,9 +9,10 @@
 //!
 //! A page is bounded by work units, not matches: an entry examined is a
 //! unit, and so are its residual's steps at the scale, which the leg's
-//! judge debits from the pager's one counter, so neither a selective nor a
-//! costly residual makes one page unbounded work (L6; ADR-0245 D3, D7). A
-//! position is a pair, never a tree position: cursors re-seek, so
+//! judge debits from the pager's one counter, and the leg's reading of its
+//! program, which the counter opens with; so neither a selective, a costly
+//! nor a long residual makes one page unbounded work (L6; ADR-0245 D3, D7,
+//! A1.2). A position is a pair, never a tree position: cursors re-seek, so
 //! rebalancing cannot break them. The pager knows no `LIMIT` and counts no
 //! match: a leg holds both, so the pager ends only at the range's end or
 //! its quota ([`ScanEnd`]).
@@ -123,8 +124,9 @@ impl Peeked {
 pub struct RangePager {
     cursor: OrderedCursor,
     hi: RangeEdge,
-    /// The leg's one work counter: an entry examined is a unit, and the
-    /// leg's judge debits its residual's units here (ADR-0245 D3).
+    /// The leg's one work counter: it opens with the leg's reading of its
+    /// program spent, an entry examined is a unit, and the leg's judge debits
+    /// its residual's units here (ADR-0245 D3, A1.2).
     work: LegWork,
     /// Entries examined, which a count leg replies: the units' entries.
     examined: u32,
@@ -145,8 +147,9 @@ impl RangePager {
     /// another statement over the same index, so a pair below `lo` seeds
     /// from `lo`: one clamp at the seek is a lower-edge check on every
     /// candidate (ADR-0245 D3 step 2). `scan_quota` bounds this page's work
-    /// in units, its entries examined and its residual's, nonzero by type,
-    /// so no page is zero work.
+    /// in units, `reading` its program's, its entries examined and its
+    /// residual's, nonzero by type, so no page is zero work; a leg that is not
+    /// charged its reading passes [`LegWork::READING_UNCHARGED`].
     ///
     /// # Errors
     /// [`PageError::BadResumeKey`] for a resume key the key type refuses.
@@ -156,6 +159,7 @@ impl RangePager {
         resume: Option<(&PagePosition, Seek)>,
         key_type: IndexKeyType,
         scan_quota: NonZeroU32,
+        reading: u64,
     ) -> Result<RangePager, PageError> {
         if let Some((r, _)) = resume
             && !edge_len_ok(r.key.len(), key_type)
@@ -184,7 +188,7 @@ impl RangePager {
         Ok(RangePager {
             cursor,
             hi: hi.clone(),
-            work: LegWork::new(u64::from(scan_quota.get())),
+            work: LegWork::new(u64::from(scan_quota.get()), reading),
             examined: 0,
             shown: None,
             shown_key: Vec::new(),
@@ -285,8 +289,8 @@ impl RangePager {
         self.examined
     }
 
-    /// The leg's work counter: its entries examined and its residual's
-    /// units.
+    /// The leg's work counter: its program's reading, its entries examined
+    /// and its residual's units.
     #[must_use]
     pub fn work(&self) -> &LegWork {
         &self.work

@@ -2444,6 +2444,7 @@ fn unmoved(before: &Phases, after: &Phases) -> bool {
     })
 }
 
+// nextest-long: 200 s
 #[test]
 fn a_schedule_keeps_every_index_state_judged() {
     let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };

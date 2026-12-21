@@ -401,6 +401,8 @@ fn stats_section(
     // M4.5-S40: stop-and-copy index grows on this cell's flat stores
     // (a foreground latency step per doubling; the S40 timeline's event).
     push(text, &format!("index_grows:{}", stats.index_grows));
+    // Node scope: the supervisor's sample of the process's one queue.
+    push(text, &format!("stderr_lines_unwritten:{}", process_sample(node).stderr_lines_unwritten));
     // M3-S10: per-cell path-program cache (extension fields).
     #[cfg(feature = "doc")]
     {

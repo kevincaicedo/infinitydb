@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use inf_log::fs::sim::{CallResult, DiskCall, DiskPhase, SimDisk};
+use inf_log::fs::sim::{CallCursor, CallResult, DiskCall, DiskPhase, SimDisk};
 
 /// The two create points.
 const POINTS: [&str; 2] = [inf_log::fault::TIER_CREATE_FAIL, inf_log::fault::TIER_CREATE_POST_FAIL];
@@ -37,9 +37,9 @@ struct PathState {
     failed_points: Vec<&'static str>,
 }
 
-#[derive(Default)]
 pub(crate) struct CreateClause {
-    next: usize,
+    /// The clause's place in the disk's call log.
+    cursor: CallCursor,
     paths: BTreeMap<PathBuf, PathState>,
     /// Each namespace directory's last failed create's path, until a create
     /// in it succeeds.
@@ -56,6 +56,19 @@ pub(crate) struct CreateClause {
 }
 
 impl CreateClause {
+    /// A clause that reads the disk's log from its oldest entry.
+    pub(crate) fn new(disk: &SimDisk) -> CreateClause {
+        CreateClause {
+            cursor: disk.call_cursor_oldest(),
+            paths: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+            created_after: Vec::new(),
+            held: Vec::new(),
+            failed_creates: 0,
+            residue_unlink_retries: 0,
+        }
+    }
+
     /// The harness held `point`'s residue's unlink across a MAINTAIN.
     pub(crate) fn held(&mut self, point: &'static str) {
         if !self.held.contains(&point) {
@@ -64,14 +77,13 @@ impl CreateClause {
     }
 
     /// Every cell of the life has recovered: judged from the next entry.
-    pub(crate) fn recovered(&mut self, disk: &SimDisk) {
-        self.next = disk.logged_calls(0).len();
+    pub(crate) fn recovered(&mut self) {
+        self.cursor.skip();
     }
 
     /// Reads the entries logged since the last call; returns each breach.
-    pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<String> {
-        let entries = disk.logged_calls(self.next);
-        self.next += entries.len();
+    pub(crate) fn judge(&mut self) -> Vec<String> {
+        let entries = self.cursor.take();
         let mut breaches = Vec::new();
         for entry in entries {
             match entry.call {
@@ -95,7 +107,13 @@ impl CreateClause {
                         }
                     }
                 }
-                DiskCall::CheckpointCreate { .. }
+                DiskCall::SegmentCreate { .. }
+                | DiskCall::Write { .. }
+                | DiskCall::Sync { .. }
+                | DiskCall::DirectorySync
+                | DiskCall::Rename
+                | DiskCall::Remove { .. }
+                | DiskCall::CheckpointCreate { .. }
                 | DiskCall::ManifestRename
                 | DiskCall::FinalClose
                 | DiskCall::RemoveTier => {}

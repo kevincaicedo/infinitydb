@@ -416,24 +416,37 @@ fn a_next_past_a_group_is_the_legs_error() {
     assert!(last.is_ok(), "the group's last slot");
 }
 
-/// A one-cell `.SCAN` statement over `json` alone, its first page: the
-/// reply, and the token intervals the cell's legs pushed
-/// (`scan_pace_pushed_intervals`).
+/// A one-cell `.SCAN` statement over `json` alone, the page of the leg that
+/// judges the record whole: the reply, and the token intervals that page's
+/// leg pushed (`scan_pace_pushed_intervals`). A leg from the null has spent
+/// its reading, its group and its slot before the record, so it leaves one
+/// that costs the cap to the next leg, a cursor with nothing read beside it.
 fn pushed_by(json: &str, statement: &str) -> (Vec<u8>, u64) {
     let (mut rig, _) = rig_of(1, 0);
     write(&rig, 0, b"doc:costly", json, None);
-    let reply = page(&mut rig, statement.as_bytes(), None);
-    (reply, rig.cells[0].plane.shared.scan.gauges().pushed_intervals)
+    let pushed = |rig: &Rig| rig.cells[0].plane.shared.scan.gauges().pushed_intervals;
+    let (mut token, mut before) = (None, 0);
+    for _ in 0..2 {
+        let reply = page(&mut rig, statement.as_bytes(), token.as_deref());
+        let unread = [&b"*0\r\n"[..], b"*2\r\n:0\r\n:0\r\n"];
+        let left = reply.starts_with(b"*2\r\n$").then(|| split(&reply));
+        match left {
+            Some((Some(cursor), body)) if unread.contains(&body) => token = Some(cursor),
+            Some(_) | None => return (reply, pushed(&rig) - before),
+        }
+        before = pushed(&rig);
+    }
+    panic!("a leg at its start left the record a second time");
 }
 
 /// A scan leg's units reach its cell's pace from its real walk, on its
-/// error as on its answer (ADR-0241 A2.1; ADR-0245 D7.1, D7.6). On one
+/// error as on its answer (ADR-0241 A2.1; ADR-0245 D7.1, D7.6, A1.3). On one
 /// cell, a record whose `[*]` walk passes the fuel cap answers the
-/// statement's error on a documents leg and a `COUNT(*)` leg: the leg is
-/// charged its group, its slot, the cap and the walk's meter charges, past
-/// `QL_SCAN_QUOTA`. A record whose lookup passes a quota of units in keys,
-/// `QL_RESIDUAL_STEPS_PER_WORK` keys a unit, before its array is served,
-/// its meter part past the quota. Each pushes the
+/// statement's error on a documents leg and a `COUNT(*)` leg, at its start:
+/// the leg is charged its program's reading, its group, its slot, the cap and
+/// the walk's meter charges, past `QL_SCAN_QUOTA`. A record whose lookup
+/// passes a quota of units in keys, `QL_RESIDUAL_STEPS_PER_WORK` keys a unit,
+/// before its array is served, its meter part past the quota. Each pushes the
 /// cell's next token. Control: the array alone, a leg within its quota, no
 /// push. Planted (`scan_pace_overrun_undebited`), nothing is pushed; a scan
 /// leg's error arm that returns no units leaves both errors unpushed.
@@ -461,4 +474,23 @@ fn a_scan_legs_units_past_its_quota_push_its_cells_token() {
     let (_, body) = split(&reply);
     assert_eq!(keys_of(body), vec![b"doc:costly".to_vec()], "the record is served");
     assert!(pushed > 0, "a leg whose meter part passes its quota pushes the next token");
+}
+
+/// A leg's reading of its program reaches its cell's pace (ADR-0245 A1.3): under `a[*].b =
+/// 1001`, whose reading is four units, a record of `n` objects takes 4n + 3 steps, two a unit,
+/// beside its group and its slot. At 1,020 objects the leg spends its quota to the unit and
+/// pushes nothing; at 1,021 it passes the quota by its reading alone and pushes one interval.
+#[test]
+fn a_scan_legs_reading_is_among_the_units_its_cells_pace_debits() {
+    let statement = "SELECT COUNT(*) FROM docs.SCAN WHERE a[*].b = 1001";
+    let record = |objects: u64| {
+        let objects: Vec<String> = (0..objects).map(|n| format!(r#"{{"b":{n}}}"#)).collect();
+        format!(r#"{{"a":[{}]}}"#, objects.join(","))
+    };
+    for (objects, intervals) in [(1_020, 0), (1_021, 1)] {
+        let (reply, pushed) = pushed_by(&record(objects), statement);
+        let (_, body) = split(&reply);
+        assert_eq!(body, b"*2\r\n:1\r\n:1\r\n", "{objects} objects: the record's one match");
+        assert_eq!(pushed, intervals, "{objects} objects: the intervals its leg pushed");
+    }
 }

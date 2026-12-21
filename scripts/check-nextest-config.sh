@@ -14,7 +14,7 @@
 #            `leak-timeout = { period = "100ms", result = "fail" }` and its
 #            overrides only; an override is `filter`, `priority` and one of
 #            three shapes: `threads-required = "num-test-threads"` (a run-alone
-#            one, priority 100), `test-group` (a group's, priority 50) or
+#            one, priority -100), `test-group` (a group's, priority 50) or
 #            nothing more (a long one, below). Each value is a string but the
 #            priority, an integer, and every run-alone override comes before
 #            every group's (nextest takes each setting from the first override
@@ -46,12 +46,13 @@
 #            alone nor in a group, may carry `nextest-long: <n> s` on the
 #            comments above its `#[test]`, n an integer of 15 or more: its
 #            time. A long override selects each marked test at priority n, 49
-#            at most, under a group's 50: each chain starts once the run-alone
-#            tests end and the long tests take the other slots, the longest
-#            first. It selects nothing unmarked and no test another override
-#            selects, so the first match never gives a test two shapes. A start
-#            order changes no verdict, so no rule here reads a test's time: a
-#            missing or stale marker costs seconds, and review holds it.
+#            at most, under a group's 50: each chain starts with the line and
+#            the long tests take the other slots, the longest first; the
+#            run-alone tests start once all of them ended. It selects nothing
+#            unmarked and no test another override selects, so the first match
+#            never gives a test two shapes. A long test's start order changes
+#            no verdict, so no rule here reads a test's time: a missing or
+#            stale marker costs seconds, and review holds it.
 #   install  a `cargo install` of cargo-nextest in .github/workflows names
 #            `--locked` and `--version` with the floor of `nextest-version`, and
 #            each job that runs `cargo nextest` has one (a comment is none).
@@ -113,7 +114,7 @@
 #            or `hang::HANG`, a stated value `hang::STOP_DEADLINE_MS` or
 #            `hang::STALL_MS` (ADR-0240 D2). Whether a marked bound is the
 #            test's subject is review's: no text scan decides it. Review's too,
-#            as the scan does not read them (CR-A240-06): a deadline from
+#            as the scan does not read them (ADR-0240 D2): a deadline from
 #            `SystemTime`, from an `Instant` held in a field, a parameter or a
 #            tuple, or by `checked_sub`, `.add(` or `.lt(`; `park_timeout`; a
 #            `poll(` imported by name, or given a name; a counted loop whose
@@ -160,9 +161,11 @@ from source_files import WalkError, git_listing, listing, present
 
 NAME = "nextest-config"
 CONFIG = Path(".config/nextest.toml")
-ALONE_PRIORITY = 100
+# A run-alone test starts once every other test has ended (ADR-0207 A1): at a line's start its clock
+# reads the disk still writing what the line has linked.
+ALONE_PRIORITY = -100
 GROUP_PRIORITY = 50
-# A long test starts after the run-alone tests and with the groups' chains.
+# A long test starts at the line's start, with the groups' chains.
 LONG_PRIORITY_MAX = GROUP_PRIORITY - 1
 LONG_MIN_S = 15
 LONG_SECONDS = re.compile(r"([1-9][0-9]*) s")
@@ -1124,7 +1127,7 @@ in_process = sum(1 for lock in locks if lock[2] == "in-process")
 print(
     f"{NAME} OK: nextest-version {floor}; {len(groups)} groups of one thread "
     f"({', '.join(sorted(groups)) or 'none'}), {len(group_at)} group overrides at priority "
-    f"{GROUP_PRIORITY}; {len(expected)} run alone at priority {ALONE_PRIORITY}, first "
+    f"{GROUP_PRIORITY}; {len(expected)} run alone at priority {ALONE_PRIORITY}, last "
     f"({', '.join(alone_names) or 'none'}); {len(expected_long)} long, each at its marker's "
     f"seconds, {LONG_PRIORITY_MAX} at most; {len(locks)} static locks, {len(locks) - in_process} "
     f"grouped and {in_process} in-process; {budget_files} test files name MEM-BUDGET, {stated} "

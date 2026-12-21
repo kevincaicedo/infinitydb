@@ -294,10 +294,14 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
 - Results page through opaque cursors (wire format: S11). Pages are
   bounded by the server's page budget in **work units**, `QL_SCAN_QUOTA`
   (2,048) a leg, not entries matched: an entry or record examined, a
-  group loaded, and a filter's steps among them, a unit for every
-  `QL_RESIDUAL_STEPS_PER_WORK` steps (ADR-0245 D7.1), so
-  neither a selective filter nor a costly one can make one page
-  unbounded.
+  group loaded, a filter's steps, a unit for every
+  `QL_RESIDUAL_STEPS_PER_WORK` steps (ADR-0245 D7.1), and the leg's
+  reading of the filter itself, a unit, one a path, one a constant and
+  one for every `QL_READING_BYTES_PER_WORK`, 48 as built, bytes of its
+  program (ADR-0245 A1.1). So neither a selective filter, a costly one nor a
+  long one can make one page unbounded, and a page under a longer filter
+  reads fewer entries. An index `COUNT(*)` page is bounded by the entries
+  it examines alone.
 - `LIMIT n` caps the **total** matched documents across pages (SQL
   semantics). The page budget is a server bound; `LIMIT` is a statement
   bound.

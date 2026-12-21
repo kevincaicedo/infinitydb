@@ -22,6 +22,7 @@ use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
+use inf_runtime::lines::say;
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
 
@@ -420,12 +421,12 @@ impl<F: SegmentFs> CkptCell<F> {
         debug_assert_eq!(self.io_mode, CkptIoMode::Direct);
         self.io_mode = CkptIoMode::Buffered;
         self.io_mode_downgrades += 1;
-        eprintln!(
+        say(format!(
             "cell {}: checkpoint staging downgraded to buffered I/O — O_DIRECT {what} refused \
              (EINVAL) after the boot probe passed; v3 blocks stay aligned, retrying at once \
              (INFO ckpt_io_mode:buffered, ckpt_io_mode_downgrades:{})",
             self.cell, self.io_mode_downgrades
-        );
+        ));
         self.abort(what, "EINVAL under O_DIRECT");
         self.backoff_slices = 0;
     }
@@ -658,7 +659,7 @@ impl<F: SegmentFs> CkptCell<F> {
             CkptPhase::Begun { id, begin_lsn } => (*id, Some(*begin_lsn)),
             CkptPhase::Stream(st) => (st.id, Some(st.begin_lsn)),
         };
-        eprintln!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell);
+        say(format!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell));
         self.phase = CkptPhase::Idle; // drops the stream + fd first
         self.block_wait.ended();
         let _ = self.fs.remove_file(&self.dir.join(ick_staging_file_name(id)));
@@ -755,12 +756,12 @@ fn probe_direct<F: SegmentFs>(fs: &F, dir: &Path, cell: u16) -> io::Result<CkptI
         }
         Err(err) if refused(&err) => {
             let _ = fs.remove_file(&probe);
-            eprintln!(
+            say(format!(
                 "cell {cell}: checkpoint staging falls back to buffered I/O — O_DIRECT refused \
                  on {} ({err}); v3 blocks stay aligned, the page-cache lump ADR-0088 D3 removes \
                  is back for this cell (INFO ckpt_io_mode:buffered)",
                 dir.display()
-            );
+            ));
             Ok(CkptIoMode::Buffered)
         }
         Err(err) => {
@@ -1064,11 +1065,11 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// A barrier behind the gate failed: the covered image is staged, renamed
     /// and synced anew after its back-off.
     fn staged_anew(&mut self, image: CoveredImage, errno: i32) -> Option<AbandonedImage> {
-        eprintln!(
+        say(format!(
             "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit kept, staged \
              anew after backoff)",
             self.cell
-        );
+        ));
         self.phase = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
         None
     }
@@ -1076,11 +1077,11 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// The machine is idle again, and the `.ick` joins the unlink queue: no
     /// MANIFEST can name it.
     fn abandon(&mut self, image: AbandonedImage, why: &str) -> AbandonedImage {
-        eprintln!(
+        say(format!(
             "cell {}: checkpoint {} abandoned at {why} (old recovery unit kept)",
             self.cell,
             image.id()
-        );
+        ));
         self.stats.abandoned += 1;
         self.gc_queue.push(self.ckpt_dir.join(ick_file_name(image.id())));
         self.phase = SwapPhase::Idle;
@@ -1143,10 +1144,10 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// A step of the swap failed with no barrier asked: counted, and tried
     /// again at `phase` after its back-off.
     fn step_failed(&mut self, what: &str, err: &io::Error, phase: SwapPhase<F::File>) -> u32 {
-        eprintln!(
+        say(format!(
             "cell {}: {what} failed ({err}; old recovery unit kept, retrying after backoff)",
             self.cell
-        );
+        ));
         self.stats.aborted += 1;
         self.phase = phase;
         1
