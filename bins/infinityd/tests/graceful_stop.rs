@@ -654,9 +654,11 @@ fn a_quiet_stop_at_the_shipped_default_exits_zero() {
 /// timeout's text naming that default and the transport, never 101 (a backing
 /// dropped before its retirement) or 134. It takes no checkpoint, whose
 /// barriers the deadline would have to outlast, so a slow device moves the
-/// drain only toward this verdict (ADR-0240 A1.5). A cell that reads the stop
-/// 5 s after `main` loses its line to the node's bound, so the stop repeats
-/// until a cell's deadline ends one; any status but 1 is red at once.
+/// drain only toward this verdict (ADR-0240 A1.5). A stop can lose that text
+/// to the node's bound: a cell read the stop 5 s after `main`, or the thread
+/// was stopped inside a print of its own, holding standard error's lock. So
+/// the stop repeats until a cell's deadline ends one; any status but 1 is red
+/// at once.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_held_control_thread_ends_the_stop_at_its_deadline() {
@@ -749,6 +751,7 @@ fn stop_with_held_cells(cells: &str, held: &[&str]) -> String {
 /// its line, so it is asked over repeated stops.
 /// The control holds one cell of two: its sibling's deadline ends that node
 /// with no bound of `main`'s, and whichever of the two speaks first.
+// nextest-long: 49 s
 #[test]
 #[cfg(target_os = "linux")]
 fn a_held_cell_ends_the_stop_at_the_nodes_bound() {
@@ -778,6 +781,7 @@ fn a_held_cell_ends_the_stop_at_the_nodes_bound() {
 /// holding std's lock, and its peer's deadline line blocks on that lock: no
 /// cell ends the node. `main`'s bound does, its own line given up (ADR-0231 D3). A full
 /// pipe stays full however long the box takes, so the status is an order.
+// nextest-long: 17 s
 #[test]
 #[cfg(target_os = "linux")]
 fn a_full_stderr_pipe_does_not_hold_the_stop() {
