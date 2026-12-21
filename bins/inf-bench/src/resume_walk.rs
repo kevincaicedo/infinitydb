@@ -80,6 +80,25 @@ struct Leg {
     generator: f64,
 }
 
+impl Leg {
+    /// The leg's sample as the run keeps it: every reading, the verdict's or not.
+    fn line(&self) -> String {
+        format!(
+            "{} iterations {} p50_us {} p99_us {} p999_us {} passes {} laps {} queue_bytes_max {} \
+             generator {:.2}",
+            self.arm.name(),
+            self.samples,
+            self.p50_us,
+            self.p99_us,
+            self.p999_us,
+            self.passes,
+            self.laps,
+            self.queue_bytes_max,
+            self.generator
+        )
+    }
+}
+
 struct Options {
     base: String,
     candidate: String,
@@ -134,7 +153,7 @@ fn run(args: &[String]) -> Result<u8, String> {
     for round in 0..options.rounds {
         for at in 0..ARMS.len() {
             let leg = leg(&options, ARMS[(round + at) % ARMS.len()])?;
-            println!("resume-walk: round {round} {leg:?}");
+            println!("resume-walk: round {round} {}", leg.line());
             legs.push(leg);
         }
     }
