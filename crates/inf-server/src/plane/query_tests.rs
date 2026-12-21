@@ -1349,6 +1349,40 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     assert!(!out, "the connection's stream entry is free");
 }
 
+/// Whether a stream entry of cell 0's connections is out.
+fn entry_out(rig: &Rig) -> bool {
+    let mut out = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    out
+}
+
+/// A page holds its connection's stream entry from before its first leg (ADR-0229 D5), so its
+/// fetch never waits for one inside dispatch; every end of the page gives it back: its rows, a
+/// statement refused before a leg, and a leg's error.
+#[test]
+fn a_page_holds_its_stream_entry_from_its_first_leg_to_its_end() {
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "small");
+    write_doc(&rig, 1, &key, r#"{"v":100}"#, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let statement: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"];
+    rig.freeze(2, true);
+    let before = rig.written(0, CONN).len();
+    rig.send(0, CONN, &crate::plane::wire_rig::frame(&statement));
+    rig.rounds(16);
+    assert_eq!(rig.written(0, CONN).len(), before, "engagement: the first round is out");
+    assert!(entry_out(&rig), "entry-late: the page's first leg left before its stream entry");
+    rig.freeze(2, false);
+    rig.rounds(16);
+    let page = rig.written(0, CONN)[before..].to_vec();
+    assert!(page.starts_with(b"*2\r\n"), "the page's rows");
+    assert!(!entry_out(&rig), "entry-kept: a page of rows kept its entry");
+    let _ = wire_call(&mut rig, CONN, &[b"INF.QL", b"SELECT"], b"\r\n");
+    assert!(!entry_out(&rig), "entry-kept: a refused statement kept its entry");
+}
+
 /// A memory namespace `name` under the id `id`.
 fn memory_ns(id: u32, name: &[u8]) -> NsSpec {
     NsSpec {

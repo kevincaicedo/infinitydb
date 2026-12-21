@@ -2876,5 +2876,9 @@ mod numsub_tests;
 mod reply_account_tests;
 
 #[cfg(all(test, feature = "doc"))]
+#[path = "stream_budget_tests.rs"]
+mod stream_budget_tests;
+
+#[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]
 mod stream_thread_tests;

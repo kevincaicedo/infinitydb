@@ -1,0 +1,237 @@
+//! A connection's stream budget at the wire (ADR-0229 D5, D8): a pipeline of remote `JSON.GET`s
+//! opens one stream for each of its receivers, a stream behind the head pulls its first chunk
+//! early, and a close with streams open in every entry state leaves no producer slot in use and
+//! no connection slot occupied. The judge of what is open is the owner's own table.
+
+use super::wire_rig::{Rig, frame};
+use super::*;
+
+/// The client that pipelines, on cell 0.
+const CLIENT: RawFd = 100;
+
+/// A client of cell 1, the documents' owner, which writes them and reads one there.
+const LOCAL: RawFd = 101;
+
+/// The budget and the account's receivers on a node of up to 32 cells.
+const N: usize = 32;
+
+/// Rounds a reply may take before the test calls it stalled: 4 KiB leave a round.
+const ROUNDS_MAX: usize = 8_192;
+
+/// A document of about 90 KiB, two chunks, and its reply.
+fn document() -> (Vec<u8>, Vec<u8>) {
+    let items: Vec<String> =
+        (0..2_000).map(|i| format!("{{\"id\":{i},\"n\":\"{i:030}\"}}")).collect();
+    let doc = format!("[{}]", items.join(",")).into_bytes();
+    let reply = [format!("${}\r\n", doc.len()).as_bytes(), &doc, b"\r\n"].concat();
+    assert!(reply.len() > inf_fabric::limits::REPLY_CHUNK_BYTES_MAX, "a stream's reply");
+    (doc, reply)
+}
+
+/// The document under a key of cell 1, its owner, and its reply.
+fn stored(rig: &mut Rig) -> (Vec<u8>, Vec<u8>) {
+    let key = rig.key_on(1, "doc");
+    let (doc, reply) = document();
+    rig.accept(1, LOCAL);
+    for piece in frame(&[b"JSON.SET", &key, b"$", &doc]).chunks(4_096) {
+        rig.send(1, LOCAL, piece);
+        rig.rounds(1);
+    }
+    rig.rounds(2);
+    assert_eq!(rig.written(1, LOCAL), b"+OK\r\n");
+    (key, reply)
+}
+
+/// The owner's streams in use, and those it opened.
+fn streams(rig: &Rig) -> (usize, u64) {
+    let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!(diagnosed, 0, "no step of the consumer's is out of order");
+    (in_use as usize, opened)
+}
+
+/// Runs the node until `fd` of cell 0 has read `want`, and nothing more.
+fn read_whole(rig: &mut Rig, fd: RawFd, want: &[u8]) {
+    let mut rounds = 0;
+    while rig.written(0, fd).len() < want.len() {
+        assert!(rounds < ROUNDS_MAX, "stream-stalled: a reading client is unanswered");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    rig.rounds(4);
+    assert!(rig.written(0, fd) == want, "stream-order: every reply once, in order");
+}
+
+/// The budget at N: of 33 remote `JSON.GET`s written before a byte is read, 32 are open at their
+/// owner, each on a receiver of its connection's account, and the last waits unexecuted; once the
+/// client reads, every reply comes, in order.
+#[test]
+fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    let mut pipeline = frame(&[b"JSON.GET", &key]).repeat(N + 1);
+    pipeline.extend(frame(&[b"PING"]));
+    rig.send(0, CLIENT, &pipeline);
+    let mut most = 0;
+    for _ in 0..256 {
+        rig.rounds(1);
+        most = most.max(streams(&rig).0);
+        let walked = rig.cells[0].plane.conn_reply_bytes_for_sim();
+        let charged = rig.cells[0].plane.shared.node.conn_reply_bytes_max.get();
+        assert!(walked <= charged, "reply-uncharged: {walked} B held, {charged} B charged");
+        assert!(charged <= (N * inf_fabric::limits::REPLY_CHUNK_BYTES_MAX) as u64, "reply-bound");
+    }
+    assert_eq!(most, N, "budget-engaged: the streams open at the most, {} asked", N + 1);
+    rig.hold_sends(0, CLIENT, false);
+    let mut want = reply.repeat(N + 1);
+    want.extend_from_slice(b"+PONG\r\n");
+    read_whole(&mut rig, CLIENT, &want);
+    assert_eq!(streams(&rig), (0, N as u64 + 1), "every stream ended at its last chunk");
+}
+
+/// A stream behind the head is opened where its `StreamReady` is read: its first chunk is pulled
+/// while the head's owner has not answered.
+#[test]
+fn a_stream_behind_an_unanswered_head_pulls_its_first_chunk() {
+    let mut rig = Rig::new(3);
+    let (key, reply) = stored(&mut rig);
+    let far = rig.key_on(2, "far");
+    rig.accept(0, CLIENT);
+    rig.freeze(2, true);
+    let pipeline = [frame(&[b"GET", &far]), frame(&[b"JSON.GET", &key])].concat();
+    rig.send(0, CLIENT, &pipeline);
+    rig.rounds(64);
+    assert_eq!(streams(&rig).0, 1, "engagement: a stream open behind the head");
+    assert_eq!(rig.written(0, CLIENT), b"", "engagement: the head is unanswered");
+    let served = rig.cells[1].plane.shared.observer.get().chunks.len();
+    assert!(served > 0, "first-chunk: a stream behind the head pulled nothing");
+    rig.freeze(2, false);
+    read_whole(&mut rig, CLIENT, &[b"$-1\r\n", &reply[..]].concat());
+}
+
+/// Where the entries of a connection's streams stand when it closes.
+#[derive(Clone, Copy, Debug)]
+enum At {
+    /// The owner is frozen before it answers: every entry Reserved.
+    Reserved,
+    /// Open, one step out and its owner frozen: one entry Pulling, the others Idle, their steps
+    /// owed behind the pair's one progress credit.
+    Pulling,
+    /// Nothing read: the head's chunk in `out`, the others with a chunk landed or a step owed.
+    Sending,
+}
+
+/// How a connection closes.
+#[derive(Clone, Copy, Debug)]
+enum By {
+    Reset,
+    Kill,
+    Timeout,
+}
+
+/// Who sets `timeout` and kills, on cell 0.
+const OPERATOR: RawFd = 102;
+
+/// `argv` by the operator.
+fn operate(rig: &mut Rig, argv: &[&[u8]]) {
+    rig.send(0, OPERATOR, &frame(argv));
+    rig.rounds(8);
+}
+
+/// A connection closed with its streams in every entry state: its queue runs to its end, each
+/// stream is cancelled at its producer, no result is a stray, and its slot retires with its
+/// budget whole.
+#[test]
+fn a_close_at_each_entry_state_leaves_no_stream_open() {
+    for at in [At::Reserved, At::Pulling, At::Sending] {
+        for by in [By::Reset, By::Kill, By::Timeout] {
+            // A head whose owner has not answered is the server's wait: `timeout` exempts it.
+            if !matches!((at, by), (At::Reserved, By::Timeout)) {
+                close_at(at, by);
+            }
+        }
+    }
+}
+
+fn close_at(at: At, by: By) {
+    let mut rig = Rig::new(2);
+    let (key, _) = stored(&mut rig);
+    rig.accept(0, OPERATOR);
+    if matches!(by, By::Timeout) {
+        operate(&mut rig, &[b"CONFIG", b"SET", b"timeout", b"2"]);
+    }
+    rig.accept(0, CLIENT);
+    let asked = N + 1;
+    rig.hold_sends(0, CLIENT, true);
+    if matches!(at, At::Reserved) {
+        rig.freeze(1, true);
+    }
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]).repeat(asked));
+    if matches!(at, At::Pulling) {
+        while streams(&rig).0 < N {
+            rig.rounds(1);
+        }
+        rig.freeze(1, true);
+    }
+    rig.rounds(64);
+    if !matches!(at, At::Reserved) {
+        assert_eq!(streams(&rig).0, N, "budget-engaged: {at:?} {by:?}");
+    }
+    close_by(&mut rig, by);
+    rig.rounds(16);
+    rig.freeze(1, false);
+    rig.hold_sends(0, CLIENT, false);
+    rig.rounds(512);
+    let (in_use, opened) = streams(&rig);
+    assert_eq!((in_use, opened), (0, asked as u64), "stream-leaked: {at:?} {by:?}");
+    assert_eq!(rig.cells[0].plane.reply_stray_results(), 0, "stray: {at:?} {by:?}");
+    let mut left = 0;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        left += usize::from(conn.streams.out());
+    });
+    assert_eq!(left, 0, "budget-kept: a slot stayed with an entry out, {at:?} {by:?}");
+    let draining = rig.cells[0].plane.shared.conns.borrow().draining();
+    assert_eq!(draining, 0, "slot-kept: the closed connection's slot, {at:?} {by:?}");
+}
+
+fn close_by(rig: &mut Rig, by: By) {
+    match by {
+        By::Reset => rig.reset(0, CLIENT),
+        By::Kill => operate(rig, &[b"CLIENT", b"KILL", b"TYPE", b"normal", b"SKIPME", b"yes"]),
+        By::Timeout => {
+            // The sweep reads the clock's steps, each under its stall rule.
+            for _ in 0..64 {
+                rig.clock.advance(inf_foundation::time::Nanos::from_millis(100));
+                rig.rounds(1);
+            }
+        }
+    }
+}
+
+/// 32 clients that do not read fill a producer cell's 1,024 stream slots: the next client's
+/// `JSON.GET` answers the typed refusal, the cell counts it, and that client's connection goes on
+/// (ADR-0229 D4, D11).
+#[test]
+fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
+    const LATE: RawFd = 300;
+    let mut rig = Rig::new(2);
+    let (key, _) = stored(&mut rig);
+    let slots = crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize;
+    for client in 0..slots / N {
+        let fd = 200 + client as RawFd;
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &frame(&[b"JSON.GET", &key]).repeat(N));
+        rig.rounds(8);
+    }
+    rig.rounds(64);
+    assert_eq!(streams(&rig).0, slots, "refusal-engaged: 32 clients hold every slot");
+    rig.accept(0, LATE);
+    let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    let pipeline = [frame(&[b"JSON.GET", &key]), frame(&[b"PING"])].concat();
+    rig.send(0, LATE, &pipeline);
+    rig.rounds(16);
+    let want = format!("-{refusal}\r\n+PONG\r\n");
+    assert_eq!(String::from_utf8_lossy(&rig.written(0, LATE)), want, "refusal: typed, and open");
+}
