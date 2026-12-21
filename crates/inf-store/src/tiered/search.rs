@@ -15,9 +15,10 @@
 //! hash, and is asked for by the exact pair.
 //!
 //! The types hold the two halves of that rule outside this crate:
-//! [`ColdCandidate`] compares with nothing and gives no record's address, and
-//! [`KeySearch::read`], which takes the key its bytes name, is the one way
-//! past it — to the key's address, or into the search's exclusions.
+//! [`ColdCandidate`] compares with nothing and gives an address to plan a read
+//! from alone ([`ColdCandidate::at`]), and [`KeySearch::read`], which takes the
+//! key its bytes name, is the one way past it — to the key's address, or into
+//! the search's exclusions.
 
 use inf_foundation::LogicalAddr;
 

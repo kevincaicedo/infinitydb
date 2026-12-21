@@ -1100,7 +1100,14 @@ pub fn render() -> String {
     push("the remaining typed `-BUSY` emitters are the document exact late");
     push("admission and the tiered cold-read queue cap, both counted");
     push("(`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,");
-    push("not designed behaviour. A durable write whose record can never fit the");
+    push("not designed behaviour. One more is a tiered command's: when other clients");
+    push("or compaction move its key's record inside every wait of it, past 32 restarts");
+    push("it answers `BUSY the key kept changing under this command's cold reads —");
+    push("retry`, with nothing of that key changed. More than 32 clients that rewrite");
+    push("one blob key at the same moment reach it, by a plain `SET` too; an inline");
+    push("value is in RAM from the first of them, and the rest wait for nothing.");
+    push("`tiering_write_replans` counts the restarts of writes and deletes. A durable");
+    push("write whose record can never fit the");
     push("staging domain, plain or tiered, refuses up front with typed");
     push("`ERR write exceeds durable log staging capacity` — non-retryable by");
     push("design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is");

@@ -1302,7 +1302,8 @@ expiry (the `EXPIRE` family and `SET` expiry options are refused, and `TTL`
 answers -1), no JSON documents and no secondary indexes. Their errors are
 typed: `DISKFULL` when the namespace's disk budget or the device is full,
 `STALLED` when a write waited longer than `TAIL-STALL-TIMEOUT` for flush
-progress, and `BUSY` when the cold-read queue is full.
+progress, and `BUSY` when the cold-read queue is full or when the key's record
+moved under a command's waits more than 32 times.
 
 ## JSON documents
 

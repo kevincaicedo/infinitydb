@@ -159,7 +159,13 @@ impl Rig {
     /// `argv` to its reply; `held(n)` runs while the command's `n`-th cold
     /// read is out, before its bytes land. A command that asks for more than
     /// [`READS_MAX`] reads does not end.
-    fn run(&self, argv: &[&[u8]], mut held: impl FnMut(usize)) -> String {
+    fn run(&self, argv: &[&[u8]], held: impl FnMut(usize)) -> String {
+        self.run_spoiled(argv, usize::MAX, held)
+    }
+
+    /// [`run`](Self::run) whose read `spoiled` lands with a bit flipped in its
+    /// first frame, which then fails its check.
+    fn run_spoiled(&self, argv: &[&[u8]], spoiled: usize, mut held: impl FnMut(usize)) -> String {
         let shared = &self.plane.shared;
         let origin = ExecOrigin::Conn(0, 0);
         let mut command =
@@ -179,6 +185,7 @@ impl Rig {
             };
             let mut bytes = vec![0u8; buf.len() as usize];
             self.disk.driver_read_at(fd, offset, &mut bytes).expect("a sim read");
+            bytes[0] ^= u8::from(read == spoiled);
             crate::log_bytes::landing::land_read(&buf, &bytes);
             assert_eq!(
                 cold.record_completion(token, Ok(()), 0),
@@ -198,6 +205,35 @@ impl Rig {
         assert_eq!(self.reply(argv), "+OK\r\n", "the setup's write");
     }
 
+    /// Every record so far leaves RAM.
+    fn chill(&self) {
+        let end = self.tail();
+        self.flush();
+        self.demote_below(end);
+    }
+
+    /// Rewrites `key`'s record at `at`, of `len` bytes, in the table alone, as
+    /// another client's write does: while a read is held, that client's own
+    /// command would wait for a read too. Returns the record's new address.
+    fn rewrite_at(&self, key: &[u8], at: LogicalAddr, len: usize, value: &[u8]) -> LogicalAddr {
+        self.table(|table| {
+            let hash = table.hash_key(key);
+            assert!(table.contains_pair(hash, at), "VACUOUS: no record of the key at {at:?}");
+            let now = table.update(key, value, hash, at, record_len(key, len), 0).expect("room");
+            assert_ne!(now, at, "VACUOUS: the record did not move");
+            now
+        })
+    }
+
+    /// The table's counts of begun-again writes and deletes, and of failed
+    /// cold reads.
+    fn counts(&self) -> (u64, u64) {
+        self.table(|table| {
+            let counters = table.space().counters();
+            (counters.write_replans, counters.cold_read_errors)
+        })
+    }
+
     /// The slots of the pair's hashes, RAM and cold: its records.
     fn records_of(&self, pair: &Pair) -> usize {
         self.table(|table| {
@@ -211,6 +247,11 @@ impl Rig {
             slots.len()
         })
     }
+}
+
+/// The bytes of `key`'s record around a value of `len`.
+fn record_len(key: &[u8], len: usize) -> usize {
+    TieredTable::RECORD_HEADER_LEN + key.len() + len
 }
 
 fn bulk(value: &[u8]) -> String {
@@ -541,6 +582,194 @@ fn a_delete_begins_again_when_its_record_moves_inside_the_twins_read() {
         assert_eq!((reply, reads), (want, 1), "{what}: the twin is read once");
         let replans = rig.table(|table| table.space().counters().write_replans);
         assert_eq!(replans, 1, "{what}: counted in tiering_write_replans");
+        assert_eq!(rig.reply(&[b"GET", key]), "$-1\r\n", "{what}: deleted");
+    }
+}
+
+/// A record of two read windows moves between them: what a write or a delete
+/// acts on is the record that stands then, in RAM or cold again, and never the
+/// address whose first window named the key.
+#[test]
+fn a_long_record_that_moves_between_its_windows_is_not_written_at_its_old_address() {
+    let (old, new) = (vec![b'o'; LONG_BYTES], vec![b'n'; LONG_BYTES]);
+    let grown = [new.as_slice(), b"!"].concat();
+    let key: &[u8] = b"long";
+    let rows: [(&[&[u8]], String, String); 3] = [
+        (&[b"APPEND", key, b"!"], format!(":{}\r\n", grown.len()), bulk(&grown)),
+        (&[b"GETSET", key, b"set"], bulk(&new), bulk(b"set")),
+        (&[b"GETDEL", key], bulk(&new), "$-1\r\n".to_owned()),
+    ];
+    for (argv, want, after) in &rows {
+        for cold_again in [false, true] {
+            let what = format!("{}, cold again: {cold_again}", String::from_utf8_lossy(argv[0]));
+            let rig = Rig::new(LONG_THRESHOLD);
+            let at = rig.tail();
+            rig.ok(&[b"SET", key, &old]);
+            rig.chill();
+            let mut reads = 0;
+            let reply = rig.run(argv, |read| {
+                reads = read + 1;
+                if read == 1 {
+                    rig.rewrite_at(key, at, LONG_BYTES, &new);
+                    if cold_again {
+                        rig.chill();
+                    }
+                }
+            });
+            assert_eq!(
+                (seen(&reply), reads),
+                (seen(want), if cold_again { 4 } else { 2 }),
+                "{what}"
+            );
+            assert_eq!(&rig.reply(&[b"GET", key]), after, "{what}: the value after");
+        }
+    }
+}
+
+/// A record passed over stays passed over: the key behind its neighbour moves
+/// inside its own read, and the search that begins again reads it next.
+#[test]
+fn a_search_that_begins_again_reads_no_neighbour_twice() {
+    for kind in KINDS {
+        let rig = Rig::new(BLOB_THRESHOLD);
+        let pair = pair(&rig, kind);
+        rig.ok(&[b"SET", &pair.front, b"n"]);
+        let at = rig.tail();
+        rig.ok(&[b"SET", &pair.behind, b"old"]);
+        rig.chill();
+        assert!(neighbour_first(&rig, &pair), "VACUOUS: the two keys have two slots");
+        let mut reads = 0;
+        let reply = rig.run(&[b"GET", &pair.behind], |read| {
+            reads = read + 1;
+            if read == 1 {
+                rig.rewrite_at(&pair.behind, at, b"old".len(), b"moved");
+                rig.chill();
+            }
+        });
+        assert_eq!((reply, reads), (bulk(b"moved"), 3), "one {kind:?}");
+    }
+}
+
+/// A frame that fails its check ends the command typed and counted, in either
+/// window of a record that stands. One of a record that moved says nothing.
+#[test]
+fn a_spoiled_window_is_a_read_error_only_of_a_record_that_stands() {
+    let (old, new) = (vec![b'o'; LONG_BYTES], vec![b'n'; LONG_BYTES]);
+    let key: &[u8] = b"long";
+    for (spoiled, moves) in [(0, false), (1, false), (0, true), (1, true)] {
+        let what = format!("window {spoiled}, the record moves: {moves}");
+        let rig = Rig::new(LONG_THRESHOLD);
+        let at = rig.tail();
+        rig.ok(&[b"SET", key, &old]);
+        rig.chill();
+        let mut reads = 0;
+        let reply = rig.run_spoiled(&[b"GET", key], spoiled, |read| {
+            reads = read + 1;
+            if moves && read == spoiled {
+                rig.rewrite_at(key, at, LONG_BYTES, &new);
+            }
+        });
+        let want = if moves { bulk(&new) } else { format!("-{ERR_COLD_IO}\r\n") };
+        assert_eq!((seen(&reply), reads), (seen(&want), spoiled + 1), "{what}");
+        assert_eq!(rig.counts(), (0, u64::from(!moves)), "{what}: the failed read counted");
+    }
+}
+
+/// The key's blob record moves inside each read of its extent, `moves` times
+/// or at every one: a write and a delete begin again on the record that
+/// stands, each time counted, and past [`KEY_RESTARTS_MAX`] answer the typed
+/// retry with nothing changed.
+#[test]
+fn a_blob_that_moves_inside_its_extents_read_is_begun_again_a_bounded_number_of_times() {
+    let new = vec![b'n'; BLOB_BYTES];
+    let grown = [new.as_slice(), b"!"].concat();
+    let key: &[u8] = b"hot";
+    let busy = format!("-{ERR_KEY_KEPT_CHANGING}\r\n");
+    let rows: [(&[&[u8]], String, String); 4] = [
+        (&[b"APPEND", key, b"!"], format!(":{}\r\n", grown.len()), bulk(&grown)),
+        (&[b"GETSET", key, b"set"], bulk(&new), bulk(b"set")),
+        (&[b"DEL", key], ":1\r\n".to_owned(), "$-1\r\n".to_owned()),
+        (&[b"GETDEL", key], bulk(&new), "$-1\r\n".to_owned()),
+    ];
+    for (argv, want, after) in &rows {
+        for moves in [1, KEY_RESTARTS_MAX as usize, usize::MAX] {
+            let ends = moves <= KEY_RESTARTS_MAX as usize;
+            let what = format!("{}, {moves} moves", String::from_utf8_lossy(argv[0]));
+            let rig = Rig::new(BLOB_THRESHOLD);
+            let mut at = rig.tail();
+            rig.ok(&[b"SET", key, &vec![b'o'; BLOB_BYTES]]);
+            let sealed = sealed_extent(&rig, &new);
+            let mut reads = 0;
+            let reply = rig.run(argv, |read| {
+                reads = read + 1;
+                if read < moves {
+                    at = rig.table(|table| {
+                        let hash = table.hash_key(key);
+                        let len = record_len(key, inf_store::EXTENT_REF_LEN);
+                        table.update_extent(key, hash, &sealed, at, len, 0).expect("room")
+                    });
+                }
+            });
+            let begun = moves.min(MOVED_READS);
+            let want = if ends { want } else { &busy };
+            assert_eq!(
+                (seen(&reply), reads),
+                (seen(want), begun + usize::from(ends)),
+                "{what}: one read of the extent a turn"
+            );
+            assert_eq!(rig.counts(), (begun as u64, 0), "{what}: each counted");
+            let after = if ends { after } else { &bulk(&new) };
+            assert_eq!(&rig.reply(&[b"GET", key]), after, "{what}: the value after");
+        }
+    }
+}
+
+/// A sealed extent of the rig's namespace that holds `value`.
+fn sealed_extent(rig: &Rig, value: &[u8]) -> inf_log::blob::SealedExtent {
+    let id = rig.table(TieredTable::allocate_extent_id);
+    let tier = rig.plane.shared.tier.borrow();
+    let tier = tier.as_ref().expect("tier state");
+    let ns = tier.ns(NS).expect("the namespace's");
+    let mut writer = inf_log::blob::ExtentWriter::create(
+        tier.fs(),
+        &ns.dir,
+        inf_log::blob::ExtentId(id),
+        tier.cell_index(),
+        NS,
+        value.len() as u64,
+        ns.io_mode,
+    )
+    .expect("an extent");
+    writer.append_chunk(value).expect("its bytes");
+    writer.finish().expect("sealed")
+}
+
+/// The reconciler settles the winner's ticket while a delete reads the same
+/// twin: the delete begins again, once and counted, with no twin left to read.
+#[test]
+fn a_delete_whose_ticket_is_settled_inside_the_twins_read_begins_again() {
+    let key: &[u8] = b"twin";
+    for (verb, want) in [(b"DEL".as_slice(), ":1\r\n".to_owned()), (b"GETDEL", bulk(b"2222"))] {
+        let what = String::from_utf8_lossy(verb);
+        let rig = Rig::new(BLOB_THRESHOLD);
+        let at = rig.tail();
+        rig.ok(&[b"SET", key, b"1111"]);
+        let twin =
+            rig.table(|table| table.space().bytes(at, record_len(key, b"1111".len())).to_vec());
+        assert_eq!(TieredTable::decode_record(&twin).key, key, "VACUOUS: not the twin's bytes");
+        rig.chill();
+        rig.table(|table| table.set_shadow_enabled(true));
+        rig.ok(&[b"SET", key, b"2222"]);
+        let mut reads = 0;
+        let reply = rig.run(&[verb, key], |read| {
+            reads = read + 1;
+            rig.table(|table| {
+                let verdict = table.resolve_shadow(table.hash_key(key), at, &twin);
+                assert_eq!(verdict, inf_store::ShadowVerdict::SameKey, "VACUOUS: not settled");
+            });
+        });
+        assert_eq!((reply, reads), (want, 1), "{what}: the twin is read once");
+        assert_eq!(rig.counts(), (1, 0), "{what}: one restart, counted");
         assert_eq!(rig.reply(&[b"GET", key]), "$-1\r\n", "{what}: deleted");
     }
 }

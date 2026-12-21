@@ -908,11 +908,13 @@ pub const GATED_TASKS: Cap = Cap::entries::<1>("gated-tasks", CapFill::Assembly)
 /// Restarts of one key's loop inside one tiered command: a cold read, or a
 /// wait, during which another command or MAINTAIN moved or deleted the very
 /// record the command had chosen, so it begins again. Three loops count their
-/// own: the resolve's reads, a write's attempts, a delete's. A wait for
+/// own: the resolve's reads, a write's attempts, a delete's. The resolve runs
+/// whole, its own bound with it, inside each turn of the other two. A wait for
 /// staging room is no restart. Unit: restarts of one loop for one key. Owner:
 /// the command. Crossing: refuse — `BUSY`, with nothing of that key staged,
-/// for the client to retry; a write's and a delete's are counted in
-/// `tiering_write_replans`.
+/// for the client to retry. A write's and a delete's restarts are counted in
+/// `tiering_write_replans`; the resolve's are not, and its refusal is one of
+/// `tiering_cold_read_errors`.
 pub const KEY_RESTARTS_MAX: u8 = 32;
 
 /// Tiered namespaces whose compaction one cell runs at once (ADR-0177 D2's

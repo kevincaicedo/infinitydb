@@ -22,18 +22,16 @@
 //!   ticket set open on a real node (a boot pairs cold slots with their one RAM sibling before
 //!   serving; the reconciler would otherwise resolve them within its first rounds) so `DEL` meets a
 //!   winner carrying several tickets (review of 2026-08-30, F-L07-01, batch 23)
-//! - `cold_enqueue_full` — `plane::tiered::probe` + `plane::tiered::fetch_key` — the `ColdReads`
-//!   enqueue refuses `QueueFull` (the BUSY leg the review of 2026-08-30, C2′/F-L06-02/F-L06-04,
-//!   found
-//!   untestable deterministically): every read command answers the typed `BUSY cold-read queue
-//!   saturated` — `GET`, `MGET`, `EXISTS`/`TOUCH`, and a `SCAN` page alike — never a nil, a `:0`,
-//!   or
-//!   a silently shorter page
-//! - `cold_enqueue_unaddressable` — `plane::tiered::probe` + `plane::tiered::plan_key_fetch` — the
-//!   planned cold-read position is replaced with `i64::MAX + 1` right before `ColdReads::enqueue`,
-//!   so the real refusal runs: `enqueue` answers the permanent `Unrepresentable` (ADR-0167 D3),
-//!   and a cold `GET` and a `SCAN` page over cold keys answer the cold I/O error once, never
-//!   `BUSY`; the refused read changes no cold-read state
+//! - `cold_enqueue_full` — `plane::tiered::read_window` + `plane::tiered::plan_key_fetch` — the
+//!   `ColdReads` enqueue refuses `QueueFull` (the BUSY leg the review of 2026-08-30,
+//!   C2′/F-L06-02/F-L06-04, found untestable deterministically): every read command
+//!   answers the typed `BUSY cold-read queue saturated` — `GET`, `MGET`, `EXISTS`/`TOUCH`, and a
+//!   `SCAN` page alike — never a nil, a `:0`, or a silently shorter page
+//! - `cold_enqueue_unaddressable` — `plane::tiered::read_window` +
+//!   `plane::tiered::plan_key_fetch` — the planned cold-read position is replaced with
+//!   `i64::MAX + 1` right before `ColdReads::enqueue`, so the real refusal runs: `enqueue` answers
+//!   the permanent `Unrepresentable` (ADR-0167 D3), and a cold `GET` and a `SCAN` page over cold
+//!   keys answer the cold I/O error once, never `BUSY`; the refused read changes no cold-read state
 //! - `ns_drop_before_meta` — `plane::ns_ddl::program_ns_drop` (after the name resolves and
 //!   the units are reserved, just before the catalog request) — the DDL stops with nothing
 //!   applied and nothing durable changed: every cell, the origin included, still serves the

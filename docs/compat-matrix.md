@@ -352,7 +352,14 @@ surface (no durable log). Mainstream Redis clients do not auto-retry
 the remaining typed `-BUSY` emitters are the document exact late
 admission and the tiered cold-read queue cap, both counted
 (`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,
-not designed behaviour. A durable write whose record can never fit the
+not designed behaviour. One more is a tiered command's: when other clients
+or compaction move its key's record inside every wait of it, past 32 restarts
+it answers `BUSY the key kept changing under this command's cold reads —
+retry`, with nothing of that key changed. More than 32 clients that rewrite
+one blob key at the same moment reach it, by a plain `SET` too; an inline
+value is in RAM from the first of them, and the rest wait for nothing.
+`tiering_write_replans` counts the restarts of writes and deletes. A durable
+write whose record can never fit the
 staging domain, plain or tiered, refuses up front with typed
 `ERR write exceeds durable log staging capacity` — non-retryable by
 design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is
