@@ -477,10 +477,12 @@ pub struct NodeState {
     /// one past `maxclients` is.
     pub conn_queue_refused: Cell<u64>,
     /// The cell's resume passes (ADR-0229 D7; cell scope, `# Tripwires`):
-    /// all of them, those whose lap reached every slot, and the most bytes
-    /// one fed, as its budget counts them.
+    /// all of them, those whose lap reached every slot, the slots they
+    /// visited, each at most once a pass, and the most bytes one fed, as its
+    /// budget counts them.
     pub resume_passes: Cell<u64>,
     pub resume_laps: Cell<u64>,
+    pub resume_visits: Cell<u64>,
     pub resume_pass_bytes_max: Cell<u64>,
     /// Parks the cell took with a resume pass owed and no stall holding it,
     /// derived never: a park waits for the next event, and the client with

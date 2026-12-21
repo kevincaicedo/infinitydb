@@ -499,6 +499,7 @@ fn push_readers(text: &mut String, node: &NodeInfo) {
     push(text, &format!("conn_queue_refused:{}", node.conn_queue_refused.get()));
     push(text, &format!("resume_passes:{}", node.resume_passes.get()));
     push(text, &format!("resume_laps:{}", node.resume_laps.get()));
+    push(text, &format!("resume_visits:{}", node.resume_visits.get()));
     push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
     push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
     push(text, &format!("resume_park_vetoes:{}", node.resume_park_vetoes.get()));
