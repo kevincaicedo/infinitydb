@@ -288,8 +288,10 @@ pub(super) struct Early<'a> {
     kept: &'a Kept,
     client: MiniClient,
     sent: bool,
-    /// Whether, at some step since it was sent, one cell read the index
-    /// `Ready` and another did not.
+    /// The cells that read the index `Ready` at the last step's end.
+    ready: usize,
+    /// Whether a cell flipped it to `Ready` since the cursor was sent, or one
+    /// had and another had not.
     flipping: bool,
     /// The rest at the first step of the bracket every cell served the index
     /// at, `None` before one.
@@ -303,6 +305,7 @@ impl Carried {
             kept,
             client: MiniClient::connect(node, 1),
             sent: false,
+            ready: 0,
             flipping: false,
             before: None,
         };
@@ -467,14 +470,14 @@ impl Kept {
     }
 }
 
-/// Whether one cell reads `index` as `Ready` and another does not.
-fn flips(node: &Node, ns: NsId, index: &Index) -> bool {
-    let ready = |cell: usize| {
-        let ks = node.plane(cell).keyspace();
+/// The cells that read `index` as `Ready`.
+fn ready_cells(node: &Node, ns: NsId, index: &Index) -> usize {
+    let ready = |cell: &usize| {
+        let ks = node.plane(*cell).keyspace();
         let spec = ks.idx_registry().get(ns, index.name.as_bytes());
         spec.is_some_and(|spec| spec.state == IndexState::Ready)
     };
-    (1..usize::from(CELLS)).any(|cell| ready(cell) != ready(0))
+    (0..usize::from(CELLS)).filter(ready).count()
 }
 
 impl Early<'_> {
@@ -496,7 +499,11 @@ impl Early<'_> {
         (ns, read): (NsId, &BTreeMap<Vec<u8>, (IndexId, u64)>),
     ) -> bool {
         if let Reads::Index { index, probe, on, .. } = &self.kept.reads {
-            self.flipping |= flips(node, ns, index);
+            // Two cells may flip in one step, so an edge counts as well as a
+            // step's end between them.
+            let ready = ready_cells(node, ns, index);
+            self.flipping |= ready != self.ready || (1..usize::from(CELLS)).contains(&ready);
+            self.ready = ready;
             if self.before.is_none() && served(node, ns, index) {
                 self.before = Some(rest_of(run, node, ns, (index, probe, on)));
             }

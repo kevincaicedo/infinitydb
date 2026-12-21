@@ -37,8 +37,8 @@ pub(crate) enum Class {
     /// A cursor sent to the boot after a power cut, before its index serves:
     /// the boot read the index at the cursor's generation.
     BootKept,
-    /// The same, while one cell reads the index `Ready` and another does not:
-    /// the cell not there refuses its leg, which answers as a moved binding's.
+    /// The same, as the cells flip the index to `Ready` one after another: a
+    /// cell not there refuses its leg, which answers as a moved binding's.
     BootFlipping,
     /// The boot's index of that name is at another generation.
     BootMoved,

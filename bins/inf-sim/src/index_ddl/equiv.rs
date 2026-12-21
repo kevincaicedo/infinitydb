@@ -6,9 +6,9 @@
 //! of writes, path verbs, deadlines and renames; check 1, and a page of three
 //! statements whose cursors the life keeps ([`carried`]); a drawn rebuild, or
 //! a drop and its re-creation, under a second storm; one power cut at a drawn
-//! stage ([`stage`]); the rebuild window; check 2; a third storm; check 3. One seed in four runs the
-//! eviction arm instead: a memory namespace under a budget its corpus is
-//! past, no cut, ending at check 1. A check stands at three points because a
+//! stage ([`stage`]); the rebuild window; check 2; a third storm; check 3. One
+//! seed in four runs the eviction arm instead: a memory namespace under a
+//! budget its corpus is past, no cut, ending at check 1. A check stands at three points because a
 //! rebuild or a boot's walk repairs a wrong tree: check 1 sees the first
 //! storm's fault, check 3 the last's.
 //!
