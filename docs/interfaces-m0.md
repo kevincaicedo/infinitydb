@@ -1322,7 +1322,7 @@ sentence as "typed error on every command").
 /// {slot:24, gen:32} (the completion-token model); local commands execute
 /// synchronously (L6 fast path); remote-key commands run on a
 /// per-connection ordered pump future (FabricGate replies, WaitList credit
-/// backpressure, RecvDisarm past 1024 queued). Cross-cell = whole-argv
+/// backpressure, parse stopped and RecvDisarm at 1024 queued or 1 MiB). Cross-cell = whole-argv
 /// Op::Apply returning raw RESP bytes; DEL/EXISTS split per key (typed Int).
 pub struct ServerPlane<O: PlaneObserver + 'static = NoopObserver>;
 impl ServerPlane<O> {

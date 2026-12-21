@@ -6,13 +6,13 @@ use super::*;
 
 /// A connection slot's state. `out` and the descriptor live only in
 /// `Active` and `Flushing`, so a `Closing` or `Draining` slot has nothing
-/// to send; a parser lives only in `Active` and in a [`ClosedBy::Peer`], so
+/// to send; a reader lives only in `Active` and in a [`ClosedBy::Peer`], so
 /// a state that must not parse has nothing to feed. The queue, the context
 /// and the pump are the slab entry's ([`Conn`]): every occupied state runs
 /// the queue to its end.
 pub(in crate::plane) enum ConnSlot {
     /// Serving: received bytes parse, replies are sent.
-    Active { link: Link, parser: ConnParser, recv: RecvArm },
+    Active { link: Link, reader: Reader },
     /// A close of the flush shape: still sending what the commands read
     /// before the plane's mark or the peer's end of stream owe.
     Flushing { link: Link, stream: PeerStream },
@@ -26,23 +26,23 @@ pub(in crate::plane) enum ConnSlot {
 
 /// A flushing slot's stream: `Open` while the peer may still send (the
 /// plane marked the slot), `Ended` once its end of stream was read. A
-/// parser in `Flushing` implies an ended stream, and the end of stream
-/// outlives the parser's end, so a delivery's count reads it.
+/// reader in `Flushing` implies an ended stream, and the end of stream
+/// outlives the reader's end, so a delivery's count reads it.
 pub(in crate::plane) enum PeerStream {
     Open,
     Ended { by: ClosedBy },
 }
 
-/// Whether a closing slot still holds a parser (ADR-0196 D2, A1.1): `Peer`
-/// keeps it for the bytes read before the end of stream or before
-/// `Closed`; `Plane` parses nothing.
+/// Whether a closing slot still holds a reader (ADR-0196 D2, A1.1): `Peer`
+/// keeps it, its stash with it, for the bytes read before the end of stream
+/// or before `Closed`; `Plane` parses nothing.
 pub(in crate::plane) enum ClosedBy {
     /// `taken_at` is the cell's inbox take count when the slot entered its
     /// `Peer` state: once a take has completed since, every entry a receive
     /// returned before then has been parsed. Compared with `!=` only: a
     /// wrap back to it makes one run-out wait one more take.
     Peer {
-        parser: ConnParser,
+        reader: Reader,
         taken_at: u64,
     },
     Plane,
@@ -53,34 +53,26 @@ impl ClosedBy {
     /// entry into a `Peer` state stamps it.
     pub(super) fn stamped(self, inbox_takes: u64) -> ClosedBy {
         match self {
-            ClosedBy::Peer { parser, taken_at: _ } => {
-                ClosedBy::Peer { parser, taken_at: inbox_takes }
+            ClosedBy::Peer { reader, taken_at: _ } => {
+                ClosedBy::Peer { reader, taken_at: inbox_takes }
             }
             ClosedBy::Plane => ClosedBy::Plane,
         }
     }
 
-    pub(super) fn buffered(&self) -> usize {
+    pub(super) fn state_bytes(&self) -> usize {
         match self {
-            ClosedBy::Peer { parser, .. } => parser.buffered(),
+            ClosedBy::Peer { reader, .. } => reader.state_bytes(),
             ClosedBy::Plane => 0,
         }
     }
 }
 
-/// The one way a `Peer` parser ends (ADR-0196 D3): its partial frame and
-/// any unparsed bytes are dropped, and the selector parses nothing more.
+/// The one way a `Peer` reader ends (ADR-0196 D3): its partial frame, its
+/// stash and any unparsed bytes are dropped, and the selector parses
+/// nothing more.
 pub(super) fn end_reader(by: &mut ClosedBy) {
     *by = ClosedBy::Plane;
-}
-
-/// An active slot's receive arm: `Disarmed` at the queue's high water,
-/// `RearmDue` once the pump drains to the low water, re-armed by RESPOND.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::plane) enum RecvArm {
-    Armed,
-    Disarmed,
-    RearmDue,
 }
 
 /// What a delivery does at a slot. Each of its variants says whether a `PUBLISH` counts the
@@ -159,8 +151,7 @@ pub(super) struct Slot {
 pub(in crate::plane) enum SlotMut<'a> {
     Active {
         link: &'a mut Link,
-        parser: &'a mut ConnParser,
-        recv: &'a mut RecvArm,
+        reader: &'a mut Reader,
     },
     /// `Flushing` `Open`.
     Open {
@@ -189,12 +180,26 @@ impl<'a> SlotMut<'a> {
             SlotMut::Closing { .. } | SlotMut::Draining { .. } => None,
         }
     }
+
+    /// The reader of a slot that parses.
+    pub(in crate::plane) fn reader(self) -> Option<&'a mut Reader> {
+        match self {
+            SlotMut::Active { reader, .. }
+            | SlotMut::Ended { by: ClosedBy::Peer { reader, .. }, .. }
+            | SlotMut::Closing { by: ClosedBy::Peer { reader, .. } }
+            | SlotMut::Draining { by: ClosedBy::Peer { reader, .. } } => Some(reader),
+            SlotMut::Open { .. }
+            | SlotMut::Ended { by: ClosedBy::Plane, .. }
+            | SlotMut::Closing { by: ClosedBy::Plane }
+            | SlotMut::Draining { by: ClosedBy::Plane } => None,
+        }
+    }
 }
 
 impl Slot {
     /// An admitted connection's state: the one constructor.
     pub(super) fn admitted(link: Link, parser: ConnParser) -> Slot {
-        Slot { state: ConnSlot::Active { link, parser, recv: RecvArm::Armed } }
+        Slot { state: ConnSlot::Active { link, reader: Reader::new(parser) } }
     }
 
     pub(super) fn read(&self) -> &ConnSlot {
@@ -203,7 +208,7 @@ impl Slot {
 
     pub(super) fn parts(&mut self) -> SlotMut<'_> {
         match &mut self.state {
-            ConnSlot::Active { link, parser, recv } => SlotMut::Active { link, parser, recv },
+            ConnSlot::Active { link, reader } => SlotMut::Active { link, reader },
             ConnSlot::Flushing { link, stream: PeerStream::Open } => SlotMut::Open { link },
             ConnSlot::Flushing { link, stream: PeerStream::Ended { by } } => {
                 SlotMut::Ended { link, by }
@@ -325,8 +330,8 @@ mod tests {
     fn every_state_has_its_delivery() {
         let link = || Link::new(3, 0);
         let peer = || {
-            let parser = ConnParser::new(ParserLimits::default());
-            ClosedBy::Peer { parser, taken_at: 0 }
+            let reader = Reader::new(ConnParser::new(ParserLimits::default()));
+            ClosedBy::Peer { reader, taken_at: 0 }
         };
         let ended = |by| ConnSlot::Flushing { link: link(), stream: PeerStream::Ended { by } };
         let active = Slot::admitted(link(), ConnParser::new(ParserLimits::default())).state;
@@ -357,11 +362,12 @@ mod tests {
     }
 
     /// A slab entry's bytes: what every admitted connection costs its cell (L5),
-    /// its queue's byte account among them (ADR-0212 D7), and a stream's two
-    /// words, the link's chunk mark and the context's owner mark (ADR-0229 D5, D8).
+    /// its queue, capped, with its byte account among them (ADR-0229 D7), and a stream's two
+    /// words, the link's chunk mark and the context's owner mark (ADR-0229 D5, D8), and the word
+    /// of a reader that is open (ADR-0229 D7).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {
-        assert_eq!(size_of::<Conn>(), 376);
+        assert_eq!(size_of::<Conn>(), 408);
     }
 }

@@ -530,9 +530,9 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let takes = shared.inbox_takes.get();
     let mut released = None;
     let popped = shared.with_conn(key, |conn| {
-        released = done.map(|held| conn.release_held(held));
+        released = done.map(|held| conn.release_held(held, &shared.resume_owed, &shared.node));
         let next = conn.queue.pop_front();
-        conn.rearm_if_low();
+        conn.resume_if_low(&shared.resume_owed, &shared.node);
         match next {
             Some(Taken::Command(cmd)) => {
                 if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
@@ -559,7 +559,8 @@ fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     key: ConnKey,
     done: HeldCmd,
 ) {
-    if let Some(cmd) = shared.with_conn(key, |conn| conn.release_held(done)) {
+    let release = |conn: &mut Conn| conn.release_held(done, &shared.resume_owed, &shared.node);
+    if let Some(cmd) = shared.with_conn(key, release) {
         shared.recycle_cmd_buf(cmd.into_buf());
     }
 }
@@ -984,8 +985,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             }
             entry_out = entry_taken(&shared, key, pending.back());
             // Executed, or its last op staged: its bytes leave the queue's
-            // account (ADR-0212 D7) at the next pop, before any await, and a
-            // receive at both low waters re-arms. Its flat buffer then
+            // account (ADR-0229 D7) at the next pop, before any await, and a
+            // stopped reader at both low waters resumes. Its flat buffer then
             // recycles (waiters own their inputs via `ApplyArgs`/reply
             // slots — nothing borrows `cmd` past this point).
             kept = Some(cmd);
@@ -1784,6 +1785,12 @@ pub(super) fn close_after_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone
     key: ConnKey,
 ) {
     shared.with_conn(key, |conn| {
+        if let ConnSlot::Draining { by: ClosedBy::Peer { reader, taken_at: _ } } = conn.slot()
+            && !reader.is_open()
+        {
+            let node = &shared.node;
+            node.draining_reader_quits.set(node.draining_reader_quits.get() + 1);
+        }
         // Canary: the pump's `QUIT` keeps the queue behind it.
         #[cfg(not(inf_canary_quit_keeps_queue))]
         for entry in conn.queue.drain() {

@@ -32,44 +32,113 @@ enum ReplyRoute<'a> {
     Owed,
 }
 
-/// One entry's parse: the slot's sink, whether the pump owed the connection
-/// a reply when the entry began, and the entries the buffer queues.
+/// One connection's feeds: the slot's sink, whether the pump owed the
+/// connection a reply when they began, and the queue they defer to.
 struct ParseInto<'a> {
     sink: Sink<'a>,
     pump_busy: bool,
-    deferred: Vec<Queued>,
+    queue: &'a mut ConnQueue,
+    /// Canary: the feed runs no admit test ([`untested`], `false` in a plain build).
+    untested: bool,
 }
 
 impl ParseInto<'_> {
+    /// Whether a frame parsed now defers: the pump owes the connection a
+    /// reply, or a command of these feeds deferred. A parked pump's queue
+    /// was empty when they began.
+    fn defers(&self) -> bool {
+        self.pump_busy || !self.queue.is_empty()
+    }
+
+    /// The reader's admit test, before each frame (ADR-0229 D7): a frame
+    /// that would defer behind a queue at a high water is not read.
+    fn stops(&mut self) -> bool {
+        if NO_TEST_PLANTED && self.untested {
+            return false;
+        }
+        self.defers() && self.queue.at_high_water()
+    }
+
     /// The reply route, read by the three writes PARSE makes (an inline
     /// command, `-LOADING`, a protocol error): `Owed` while the pump owes
-    /// the connection a reply or a command of this buffer deferred, else
-    /// the sink. Returns it beside the queue the entry fills.
-    fn route(&mut self) -> (ReplyRoute<'_>, &mut Vec<Queued>) {
-        let owed = self.pump_busy || !self.deferred.is_empty();
+    /// the connection a reply or a command of these feeds deferred, else
+    /// the sink. Returns it beside the queue the feeds fill.
+    fn route(&mut self) -> (ReplyRoute<'_>, &mut ConnQueue) {
+        let owed = self.defers();
         let route = match &mut self.sink {
             Sink::Out(out) | Sink::Dropped(out) if !owed => ReplyRoute::Out(out),
             Sink::Out(_) | Sink::Dropped(_) | Sink::Owed => ReplyRoute::Owed,
         };
-        (route, &mut self.deferred)
+        (route, self.queue)
     }
 
     /// Canary: the reply is written into the lent output whatever the route.
     #[cfg(inf_canary_parse_reply_around_queue)]
-    fn around_queue(&mut self) -> (ReplyRoute<'_>, &mut Vec<Queued>) {
+    fn around_queue(&mut self) -> (ReplyRoute<'_>, &mut ConnQueue) {
         let route = match &mut self.sink {
             Sink::Out(out) | Sink::Dropped(out) => ReplyRoute::Out(out),
             Sink::Owed => ReplyRoute::Owed,
         };
-        (route, &mut self.deferred)
+        (route, self.queue)
     }
 }
 
-/// What one buffer's parse did: its commands, and whether a `QUIT` or a
-/// protocol error stopped it (the slot is then marked).
-struct BufferParsed {
+/// Whether the build plants a feed with no admit test.
+const NO_TEST_PLANTED: bool = cfg!(any(
+    inf_canary_stopped_reader_parses,
+    inf_canary_closing_parse_unadmitted,
+    inf_canary_active_parse_unadmitted,
+    inf_canary_resume_carry_untested
+));
+
+/// Canaries: the feeds with no admit test, a stopped reader's buffer, a reader's whose stream
+/// ended, an active slot's buffer, and the pass's first, its carry.
+fn untested(stopped: bool, ended: bool, pass: bool) -> bool {
+    (cfg!(inf_canary_stopped_reader_parses) && stopped)
+        || (cfg!(inf_canary_closing_parse_unadmitted) && ended)
+        || (cfg!(inf_canary_active_parse_unadmitted) && !ended && !pass)
+        || (cfg!(inf_canary_resume_carry_untested) && pass)
+}
+
+/// The bytes a reader that is not open kept of a buffer.
+fn note_kept(node: &NodeInfo, stash_bytes: usize, moved_bytes: u64) {
+    node.conn_stash_bytes_max.set(node.conn_stash_bytes_max.get().max(stash_bytes as u64));
+    node.conn_stash_bytes_moved.set(node.conn_stash_bytes_moved.get() + moved_bytes);
+}
+
+/// A buffer a stash refused, so its connection closes.
+fn note_refused(node: &NodeInfo, refusal: StashRefusal) {
+    let count = match refusal {
+        StashRefusal::PastBound => &node.conn_stash_closes,
+        StashRefusal::Allocator => &node.conn_stash_alloc_refused,
+    };
+    count.set(count.get() + 1);
+}
+
+/// What one feed did: its commands, and where it ended.
+struct Fed {
     commands: u32,
-    stop: bool,
+    end: FeedEnd,
+}
+
+/// Where a feed ended. The parser's carry keeps what it did not read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeedEnd {
+    /// Its bytes ran out, a partial frame carried.
+    RanOut,
+    /// The queue admitted no frame: the reader stops.
+    Stopped,
+    /// A `QUIT` or a protocol error: the slot is marked.
+    Marked,
+}
+
+/// What the resume pass did at one slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    /// The slot's reader stopped, ran out or ended, or none was resuming.
+    Done,
+    /// The pass met its budget there, the reader still Resuming.
+    Cut,
 }
 
 /// Whether a parsed command lets the buffer go on.
@@ -208,13 +277,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One inbox entry, by PARSE's one match on its slot: the four states
-    /// that hold a parser (Active, and Flushing, Closing and Draining
+    /// that hold a reader (Active, and Flushing, Closing and Draining
     /// `Peer`) parse it by one function, the rest release it (ADR-0196 D1,
-    /// D2, A1.1). A closing or draining parser's inline replies render into
-    /// a recycled buffer, discarded at the entry's end: the slot holds no
-    /// `out`. Returns the commands parsed.
+    /// D2, A1.1). A reader that is not open keeps the buffer's bytes in its
+    /// stash instead (ADR-0229 D7). A closing or draining reader's inline
+    /// replies render into a recycled buffer, discarded at the entry's end:
+    /// the slot holds no `out`. Returns the commands parsed.
     fn parse_entry(
-        &self,
+        &mut self,
         cx: &mut LoopCx<'_>,
         key: ConnKey,
         buf: BufferId,
@@ -224,47 +294,48 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // The parked pump to wake once the deferred commands are queued.
         let mut wake_pump: Option<TaskId> = None;
         let mut dropped_out: Option<ReplyStream> = None;
+        let mut refused = false;
+        let node = &self.shared.node;
         let (commands, draining) = {
             let mut conns = self.shared.conns.borrow_mut();
             let Some(conn) = conns.get_mut(key) else { return 0 };
+            conn.touch_link(cx.now);
+            let ended = !matches!(conn.slot(), ConnSlot::Active { .. });
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
-            let Some(target) = conn.parse_sink(&mut dropped_out, cx.now, make_sink) else {
+            let Some(target) = conn.parse_target(&mut dropped_out, make_sink) else {
                 return 0;
             };
-            let ParseTarget { parser, cx: conn_cx, sink, pump_busy, draining } = target;
-            let mut into = ParseInto { sink, pump_busy, deferred: Vec::new() };
+            let ParseTarget { reader, cx: conn_cx, queue, sink, pump_busy, draining } = target;
             let data = &cx.pool.bytes(buf)[..len as usize];
-            let parsed = self.parse_buffer(key, parser, conn_cx, &mut into, data, staging);
-            let ParseInto { deferred, .. } = into;
-            if parsed.stop && conn.mark(self.shared.step_at(key)) {
-                self.shared.mark_rearms.borrow_mut().push(key);
-            }
-            let queued = !deferred.is_empty();
-            let node = &self.shared.node;
-            if let Some(fd) = conn.enqueue(deferred) {
-                cx.push(IoOp::RecvDisarm { fd });
-                node.conn_recv_disarms.set(node.conn_recv_disarms.get() + 1);
-            }
-            node.conn_queue_bytes_max.set(node.conn_queue_bytes_max.get().max(conn.queue.bytes()));
-            // A command queued for a parked pump wakes it; the flag
-            // clears in this step, and the pump reads its queue in the
-            // poll the wake queues.
-            #[cfg(not(inf_canary_parked_pump_not_woken))]
-            if queued {
-                wake_pump = conn.take_parked_pump();
-            }
-            // Canary: the command is queued and its parked pump is never
-            // woken, so the client waits for a reply nothing makes.
-            #[cfg(inf_canary_parked_pump_not_woken)]
-            let _ = (queued, &mut wake_pump);
-            (parsed.commands, draining)
+            let untested = untested(!reader.is_open(), ended, false);
+            let stash_bound = cx.pool.capacity() * cx.pool.buf_size();
+            let commands = match reader.take(data, stash_bound) {
+                Received::Parse(parser) => {
+                    let mut into = ParseInto { sink, pump_busy, queue, untested };
+                    let fed = self.feed_parser(key, parser, conn_cx, &mut into, data, staging);
+                    wake_pump = self.settle_feeds(cx, key, conn, fed.end);
+                    fed.commands
+                }
+                Received::Kept { moved_bytes } => {
+                    note_kept(node, reader.stash_bytes(), moved_bytes);
+                    0
+                }
+                Received::Refused(refusal) => {
+                    note_refused(node, refusal);
+                    refused = true;
+                    0
+                }
+            };
+            (commands, draining)
         };
         if let Some(out) = dropped_out {
             self.shared.recycle_reply_buf(out.into_vec());
         }
         if draining {
-            let node = &self.shared.node;
             node.closed_reader_entries.set(node.closed_reader_entries.get() + 1);
+        }
+        if refused {
+            self.close_on_stash(cx, key);
         }
         if let Some(pump) = wake_pump {
             let _ = cx.executor.wake(pump);
@@ -272,12 +343,144 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         commands
     }
 
-    /// One received buffer through the slot's parser, the one function
-    /// every parsing state runs (L13): inline commands execute into `out`,
-    /// deferred ones queue behind the first that must defer, and a `QUIT`
-    /// or a protocol error ends the buffer (Redis discards what follows
-    /// either).
-    fn parse_buffer(
+    /// The slot's step once its feeds returned, the last at `end`: a stop
+    /// disarms the receive and a `QUIT` or a protocol error marks the slot.
+    /// Returns the parked pump to wake for the commands they queued: the
+    /// flag clears in this step, and the pump reads its queue in the poll
+    /// the wake queues.
+    fn settle_feeds(
+        &self,
+        cx: &mut LoopCx<'_>,
+        key: ConnKey,
+        conn: &mut Conn,
+        end: FeedEnd,
+    ) -> Option<TaskId> {
+        let node = &self.shared.node;
+        match end {
+            FeedEnd::RanOut => {}
+            FeedEnd::Stopped => {
+                node.conn_stops.set(node.conn_stops.get() + 1);
+                if let Some(fd) = conn.stop_reader() {
+                    cx.push(IoOp::RecvDisarm { fd });
+                    node.conn_recv_disarms.set(node.conn_recv_disarms.get() + 1);
+                }
+            }
+            FeedEnd::Marked => {
+                if conn.mark(self.shared.step_at(key)) {
+                    self.shared.mark_rearms.borrow_mut().push(key);
+                }
+            }
+        }
+        node.conn_queue_bytes_max.set(node.conn_queue_bytes_max.get().max(conn.queue.bytes()));
+        // Canary: the command is queued and its parked pump is never woken,
+        // so the client waits for a reply nothing makes.
+        if conn.queue.is_empty() || cfg!(inf_canary_parked_pump_not_woken) {
+            return None;
+        }
+        conn.take_parked_pump()
+    }
+
+    /// PARSE's resume pass, owed by the pump's pop that resumed a reader or
+    /// by a pass its budget cut (ADR-0229 D7): one lap of the slab from the
+    /// cursor, each resuming reader fed its carry, then its stash, before the
+    /// inbox hands it a later byte. At [`crate::limits::CONN_RESUME_PASS_BYTES`]
+    /// the cursor stays on the reader it cut and the next PARSE goes on there,
+    /// so a reader waits at most the passes the ones ahead of it take.
+    fn resume_pass(&self, cx: &mut LoopCx<'_>, staging: &mut Staging<'_>) {
+        let indices = self.shared.conns.borrow().indices();
+        let begin = self.shared.resume_cursor.get();
+        let mut spend = ResumeSpend::default();
+        let mut cut = false;
+        for step in 0..indices {
+            let index = (begin + step) % indices;
+            if self.resume_slot(cx, index, &mut spend, staging) == Visit::Cut {
+                self.shared.resume_cursor.set(index);
+                // Canary: a pass its budget cut leaves the next one unowed.
+                self.shared.resume_owed.set(!cfg!(inf_canary_resume_budget_unowed));
+                cut = true;
+                break;
+            }
+        }
+        let node = &self.shared.node;
+        node.resume_passes.set(node.resume_passes.get() + 1);
+        node.resume_laps.set(node.resume_laps.get() + u64::from(!cut));
+        node.resume_pass_bytes_max.set(node.resume_pass_bytes_max.get().max(spend.fed_bytes()));
+    }
+
+    /// The pass at one slot: its reader, if it is resuming, parses its carry
+    /// and then its stash a receive buffer at a time, until the queue stops
+    /// it, a frame marks the slot, the pass meets its budget, or its bytes
+    /// run out and the receive is armed again.
+    fn resume_slot(
+        &self,
+        cx: &mut LoopCx<'_>,
+        index: usize,
+        spend: &mut ResumeSpend,
+        staging: &mut Staging<'_>,
+    ) -> Visit {
+        let mut dropped_out: Option<ReplyStream> = None;
+        let mut commands = 0;
+        let (visit, wake_pump) = {
+            let mut conns = self.shared.conns.borrow_mut();
+            let Some(key) = conns.key_at(index) else { return Visit::Done };
+            let Some(conn) = conns.get_mut(key) else { return Visit::Done };
+            if !conn.is_resuming() {
+                return Visit::Done;
+            }
+            let ended = !matches!(conn.slot(), ConnSlot::Active { .. });
+            let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
+            let Some(target) = conn.parse_target(&mut dropped_out, make_sink) else {
+                return Visit::Done;
+            };
+            let ParseTarget { reader, cx: conn_cx, queue, sink, pump_busy, draining: _ } = target;
+            let mut into =
+                ParseInto { sink, pump_busy, queue, untested: untested(false, ended, true) };
+            let mut at = ResumeAt::Carry;
+            let (visit, end) = loop {
+                match reader.next_feed(&mut at, spend, cx.pool.buf_size()) {
+                    ResumeFeed::Cut => break (Visit::Cut, FeedEnd::RanOut),
+                    ResumeFeed::RanOut => {
+                        if let Some(fd) = conn.open_reader() {
+                            cx.push(IoOp::RecvArm {
+                                fd,
+                                token: Self::token(TokenClass::Recv, key),
+                            });
+                        }
+                        break (Visit::Done, FeedEnd::RanOut);
+                    }
+                    ResumeFeed::Feed(parser, data) => {
+                        cx.note_feed();
+                        let fed = self.feed_parser(key, parser, conn_cx, &mut into, data, staging);
+                        #[cfg(inf_canary_resume_carry_untested)]
+                        {
+                            into.untested = false;
+                        }
+                        commands += fed.commands;
+                        if fed.end != FeedEnd::RanOut {
+                            break (Visit::Done, fed.end);
+                        }
+                    }
+                }
+            };
+            (visit, self.settle_feeds(cx, key, conn, end))
+        };
+        if let Some(out) = dropped_out {
+            self.shared.recycle_reply_buf(out.into_vec());
+        }
+        if let Some(pump) = wake_pump {
+            let _ = cx.executor.wake(pump);
+        }
+        cx.charge(GroupClass::Foreground, commands);
+        visit
+    }
+
+    /// One feed of a slot's parser, the one function every parsing state and
+    /// the resume pass run (L13), the admit test before each frame: inline
+    /// commands execute into `out`, deferred ones queue behind the first
+    /// that must defer, and a `QUIT` or a protocol error ends the feed
+    /// (Redis discards what follows either). The iterator's drop keeps the
+    /// bytes a stop left unread in the parser's carry.
+    fn feed_parser(
         &self,
         key: ConnKey,
         parser: &mut ConnParser,
@@ -285,31 +488,39 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         into: &mut ParseInto<'_>,
         data: &[u8],
         staging: &mut Staging<'_>,
-    ) -> BufferParsed {
+    ) -> Fed {
         let origin = ExecOrigin::Conn(key.slot, key.generation);
-        let mut parsed = BufferParsed { commands: 0, stop: false };
+        let mut fed = Fed { commands: 0, end: FeedEnd::RanOut };
         let mut iter = parser.feed(data);
-        while let Some(next) = iter.next() {
-            match next {
-                Parsed::Command(argv) | Parsed::Inline(argv) => {
-                    parsed.commands += 1;
+        loop {
+            // Canary: the test runs once a feed, after its last frame.
+            if into.stops() && !cfg!(inf_canary_reader_admits_per_buffer) {
+                fed.end = FeedEnd::Stopped;
+                break;
+            }
+            // Matched where it is returned: a binding first moves each frame's argument views
+            // once more.
+            match iter.next() {
+                None => break,
+                Some(Parsed::Command(argv) | Parsed::Inline(argv)) => {
+                    fed.commands += 1;
                     if self.run_parsed(&argv, conn_cx, into, origin, staging) == Flow::Quit {
-                        parsed.stop = true;
+                        fed.end = FeedEnd::Marked;
                         break;
                     }
                 }
-                Parsed::Incomplete => {}
-                Parsed::ProtocolError(e) => {
+                Some(Parsed::Incomplete) => {}
+                Some(Parsed::ProtocolError(e)) => {
                     // Display, not Debug: the Redis phrasing the compat
                     // harness diffs.
                     let error = format!("ERR Protocol error: {e}");
                     self.parse_reply(conn_cx, into, origin, staging, &error);
-                    parsed.stop = true;
+                    fed.end = FeedEnd::Marked;
                     break;
                 }
             }
         }
-        // End of buffer: the staged batch executes with its record
+        // End of the feed: the staged batch executes with its record
         // lines prefetched across the whole batch.
         match into.route() {
             (ReplyRoute::Out(out), _) => staging.flush(&self.shared, origin, conn_cx, out),
@@ -320,7 +531,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             }
         }
         drop(iter);
-        parsed
+        if cfg!(inf_canary_reader_admits_per_buffer) && fed.end == FeedEnd::RanOut && into.stops() {
+            fed.end = FeedEnd::Stopped;
+        }
+        // Canary: a stop drops the bytes it left unread.
+        if cfg!(inf_canary_stop_drops_tail) && fed.end == FeedEnd::Stopped {
+            *parser = ConnParser::new(parser.limits());
+        }
+        let node = &self.shared.node;
+        let carry = parser.buffered() as u64;
+        node.conn_carry_bytes_max.set(node.conn_carry_bytes_max.get().max(carry));
+        fed
     }
 
     /// One parsed command: refused while loading, deferred to the pump,
@@ -344,11 +565,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             );
             return Flow::Next;
         }
-        let (route, deferred) = into.route();
+        let (route, queue) = into.route();
         let out = match route {
             ReplyRoute::Out(out) => out,
             ReplyRoute::Owed => {
-                deferred.push(Queued::Command(OwnedCmd::from_argv_into(
+                queue.push(Queued::Command(OwnedCmd::from_argv_into(
                     argv,
                     self.shared.take_cmd_buf(),
                 )));
@@ -362,8 +583,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // Pump replies emit after the fast-path replies already in
             // `out` — flush so the staged batch keeps its pipeline position.
             staging.flush(&self.shared, origin, conn_cx, out);
-            deferred
-                .push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
+            queue.push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
             return Flow::Next;
         }
         if staging.enabled && parse_stageable(meta, argv) {
@@ -392,9 +612,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             return;
         }
         #[cfg(inf_canary_parse_reply_around_queue)]
-        let (route, deferred) = into.around_queue();
+        let (route, queue) = into.around_queue();
         #[cfg(not(inf_canary_parse_reply_around_queue))]
-        let (route, deferred) = into.route();
+        let (route, queue) = into.route();
         match route {
             ReplyRoute::Out(out) => {
                 staging.flush(&self.shared, origin, conn_cx, out);
@@ -403,7 +623,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             ReplyRoute::Owed => {
                 let mut reply = OpenReply::new(self.shared.take_reply_buf());
                 RespWriter::new(reply.reply(), conn_cx.proto).error(error);
-                deferred.push(Queued::Reply(reply.finish()));
+                queue.push(Queued::Reply(reply.finish()));
                 let node = &self.shared.node;
                 node.parse_replies_queued.set(node.parse_replies_queued.get() + 1);
             }
@@ -948,59 +1168,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     }
 
     fn before_park(&mut self) -> bool {
-        // Boot replay pending: keep polling (M2-S15) — parking would gate
-        // recovery throughput on the park timeout. Throttled (test-only)
-        // boots do park; the park timeout bounds their step cadence.
-        if let Some(boot) = &self.boot
-            && boot.cfg.recover.throttle_bytes_per_sec.is_none()
-        {
-            return true;
+        let vetoed = self.park_vetoed();
+        // Read beside the decision, whatever made it: a park over an owed pass.
+        if !vetoed && self.resume_due() {
+            let node = &self.shared.node;
+            node.resume_owed_parks.set(node.resume_owed_parks.get() + 1);
         }
-        // A registered checkpoint waiter keeps the cell unparked while its
-        // sweep is part-way (ADR-0159 A1.4), and while its own slot
-        // published since the start of its last completed sweep
-        // (`interfaces-m2.md`, "Cells never fold the whole board"): the
-        // cell publishes after its sweep step in a MAINTAIN, so the
-        // observation that satisfies its own waiter is the next turn's. At
-        // most `2 * ceil(N / 64)` unparked turns per own publication. The
-        // two O(1) tests go first; the waitlist test stops at its first
-        // live waiter.
-        if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
-            return true;
-        }
-        // A parked loop never holds ready cold work (ADR-0181 R2, R6):
-        // members a turn's allowance left, or a drain that may issue now,
-        // wait for the next turn, not for a park's timeout, park flags or
-        // none.
-        let tier = self.shared.tier.borrow();
-        let cold = tier.as_ref().and_then(|t| t.cold.as_ref());
-        if cold.is_some_and(|cold| cold.holds_ready_work()) {
-            return true;
-        }
-        drop(tier);
-        let Some(flags) = &self.park_flags else { return false };
-        let me = usize::from(self.shared.cell.0);
-        flags[me].store(true, Ordering::Relaxed);
-        // Pairs with the producer's ring → fence → parked-flag load: either
-        // this final check sees the doorbell, or the producer sees the flag
-        // and wakes us. A doubly-missed wake degrades to the park timeout,
-        // never a hang.
-        fence(Ordering::SeqCst);
-        if self.shared.fabric.borrow().doorbell_pending() {
-            flags[me].store(false, Ordering::Relaxed);
-            return true;
-        }
-        // The retirement worker's wakes pair the same way (ADR-0156 D3): it
-        // publishes a result, or releases a stopping cell's lane, then
-        // fences and reads the flag, so either it wakes this cell or this
-        // check sees the result or the release, on the tier's part or on
-        // the part this cell still holds.
-        let tier = self.shared.tier.borrow_mut().as_mut().is_some_and(|t| t.retire_wake_pending());
-        if tier || self.held_part.as_mut().is_some_and(|part| part.wake_pending()) {
-            flags[me].store(false, Ordering::Relaxed);
-            return true;
-        }
-        false
+        vetoed
     }
 
     fn fabric_in(&mut self, cx: &mut LoopCx<'_>) {
@@ -1101,11 +1275,23 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             stage: &mut stage,
             bytes: &mut stage_bytes,
         };
+        // A resuming reader's kept bytes parse before the inbox, whose
+        // entries of it were received later.
+        #[cfg(not(inf_canary_resume_after_inbox))]
+        if self.shared.resume_owed.replace(false) {
+            self.resume_pass(cx, &mut staging);
+        }
         let inbox = core::mem::take(&mut self.inbox);
         for (key, buf, len) in inbox {
             let commands = self.parse_entry(cx, key, buf, len, &mut staging);
             cx.pool.release(buf);
             cx.charge(GroupClass::Foreground, commands);
+        }
+        // Canary: the pass runs after the inbox, whose buffers of a resuming
+        // reader were parsed before its kept bytes.
+        #[cfg(inf_canary_resume_after_inbox)]
+        if self.shared.resume_owed.replace(false) {
+            self.resume_pass(cx, &mut staging);
         }
         debug_assert!(stage.is_empty(), "parse stage flushed before buffer release");
         self.parse_stage = stage;
@@ -1251,16 +1437,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let keys = self.shared.conns.borrow().keys();
         for key in keys {
             let close = self.shared.with_conn(key, |conn| {
-                match conn.arm_due_receive() {
-                    DueArm::Arm(fd) => {
-                        cx.push(IoOp::RecvArm { fd, token: Self::token(TokenClass::Recv, key) });
-                    }
-                    DueArm::Withdrawn => {
-                        let node = &self.shared.node;
-                        node.conn_rearms_withdrawn.set(node.conn_rearms_withdrawn.get() + 1);
-                    }
-                    DueArm::NotDue => {}
-                }
                 let pump = conn.pump;
                 match conn.slot_parts() {
                     SlotMut::Active { link, .. }
@@ -1307,6 +1483,78 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
 /// The MAINTAIN phases, one method per concern (`maintain` reads as the
 /// phase list).
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, F> {
+    /// Whether the next PARSE runs an owed resume pass: no stall holds it.
+    fn resume_due(&self) -> bool {
+        self.shared.resume_owed.get() && self.shared.now.get() >= self.shared.stall_until.get()
+    }
+
+    /// Whether work the loop does not see keeps the cell from parking.
+    fn park_vetoed(&mut self) -> bool {
+        // Boot replay pending: keep polling (M2-S15) — parking would gate
+        // recovery throughput on the park timeout. Throttled (test-only)
+        // boots do park; the park timeout bounds their step cadence.
+        if let Some(boot) = &self.boot
+            && boot.cfg.recover.throttle_bytes_per_sec.is_none()
+        {
+            return true;
+        }
+        // A resume pass is owed (ADR-0229 D7): the next PARSE runs it, so the
+        // cell does not park on it. Under a `DEBUG SLEEP` stall PARSE takes
+        // nothing, and the pass's wake is the stall's end, as the held
+        // inbox's is: vetoing there would spin the cell for the stall.
+        // Canaries: the veto dropped, so the pass waits out a park; and the
+        // veto under a stall too.
+        let spins = cfg!(inf_canary_park_veto_while_stalled) && self.shared.resume_owed.get();
+        if (self.resume_due() && !cfg!(inf_canary_park_veto_dropped)) || spins {
+            return true;
+        }
+        // A registered checkpoint waiter keeps the cell unparked while its
+        // sweep is part-way (ADR-0159 A1.4), and while its own slot
+        // published since the start of its last completed sweep
+        // (`interfaces-m2.md`, "Cells never fold the whole board"): the
+        // cell publishes after its sweep step in a MAINTAIN, so the
+        // observation that satisfies its own waiter is the next turn's. At
+        // most `2 * ceil(N / 64)` unparked turns per own publication. The
+        // two O(1) tests go first; the waitlist test stops at its first
+        // live waiter.
+        if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
+            return true;
+        }
+        // A parked loop never holds ready cold work (ADR-0181 R2, R6):
+        // members a turn's allowance left, or a drain that may issue now,
+        // wait for the next turn, not for a park's timeout, park flags or
+        // none.
+        let tier = self.shared.tier.borrow();
+        let cold = tier.as_ref().and_then(|t| t.cold.as_ref());
+        if cold.is_some_and(|cold| cold.holds_ready_work()) {
+            return true;
+        }
+        drop(tier);
+        let Some(flags) = &self.park_flags else { return false };
+        let me = usize::from(self.shared.cell.0);
+        flags[me].store(true, Ordering::Relaxed);
+        // Pairs with the producer's ring → fence → parked-flag load: either
+        // this final check sees the doorbell, or the producer sees the flag
+        // and wakes us. A doubly-missed wake degrades to the park timeout,
+        // never a hang.
+        fence(Ordering::SeqCst);
+        if self.shared.fabric.borrow().doorbell_pending() {
+            flags[me].store(false, Ordering::Relaxed);
+            return true;
+        }
+        // The retirement worker's wakes pair the same way (ADR-0156 D3): it
+        // publishes a result, or releases a stopping cell's lane, then
+        // fences and reads the flag, so either it wakes this cell or this
+        // check sees the result or the release, on the tier's part or on
+        // the part this cell still holds.
+        let tier = self.shared.tier.borrow_mut().as_mut().is_some_and(|t| t.retire_wake_pending());
+        if tier || self.held_part.as_mut().is_some_and(|part| part.wake_pending()) {
+            flags[me].store(false, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// One MAINTAIN concern of `maintain`, in phase order:
     ///  node memory board (M3-S25): publish this cell's gauges on
     /// a coarse cadence so every cell's INFO renders fresh node-wide
@@ -1579,17 +1827,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 // together; frames parsed under the old bound keep their
                 // size and still go out.
                 self.shared.fabric.borrow_mut().set_frame_bound(limits.max_frame_bytes);
-                self.shared.conns.borrow_mut().for_each_mut(|conn| match conn.slot_parts() {
-                    SlotMut::Active { parser, .. }
-                    | SlotMut::Ended { by: ClosedBy::Peer { parser, .. }, .. }
-                    | SlotMut::Closing { by: ClosedBy::Peer { parser, .. } }
-                    | SlotMut::Draining { by: ClosedBy::Peer { parser, .. } } => {
-                        parser.set_limits(limits);
+                self.shared.conns.borrow_mut().for_each_mut(|conn| {
+                    if let Some(reader) = conn.slot_parts().reader() {
+                        reader.set_limits(limits);
                     }
-                    SlotMut::Open { .. }
-                    | SlotMut::Ended { by: ClosedBy::Plane, .. }
-                    | SlotMut::Closing { by: ClosedBy::Plane }
-                    | SlotMut::Draining { by: ClosedBy::Plane } => {}
                 });
             }
         }

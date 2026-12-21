@@ -102,6 +102,9 @@ struct SimConn {
     eof_posted: bool,
     /// The plane disarmed this fd's receive at least once.
     disarmed: bool,
+    /// Buffers the net still delivers though the receive is disarmed: those
+    /// it completed before the disarm landed ([`CellNet::late_buffers`]).
+    late: u32,
     /// The plane re-armed this fd's receive after a disarm while the client
     /// had already sent its FIN.
     rearmed_after_fin: bool,
@@ -109,6 +112,9 @@ struct SimConn {
     sends_after_eof: u64,
     /// Reaps that posted a chunk of this fd and its EOF together.
     shared_reaps: u64,
+    /// The stream's end, an EOF or a reset's error, was posted after the
+    /// receive disarmed ([`CellNet::set_end_after_disarm`]).
+    ended_after_disarm: bool,
     /// The EOF was posted after `rearmed_after_fin`.
     ended_after_rearm: bool,
     /// The net posted a chunk of this fd after its EOF (`net-data-after-eof`).
@@ -217,6 +223,13 @@ pub struct CellNet {
     /// The close legs' capability: a closed client's last chunk and its EOF
     /// are posted in one reap ([`CellNet::set_eof_with_data`]).
     eof_with_data: bool,
+    /// Buffers a disarmed receive still delivers
+    /// ([`CellNet::deliver_after_disarm`]), and those it delivered so far.
+    late_buffers: u32,
+    late_delivered: u64,
+    /// A closed client's end follows its late buffers to a disarmed receive
+    /// ([`CellNet::set_end_after_disarm`]).
+    end_after_disarm: bool,
     /// `Send`s answered `ECONNRESET` because their client was reset.
     reset_send_errors: u64,
     /// The net's own invariants that a reap broke, each with its check and
@@ -274,6 +287,9 @@ impl CellNet {
             plant_fired: false,
             delivery: Delivery::Chunked,
             eof_with_data: false,
+            late_buffers: 0,
+            late_delivered: 0,
+            end_after_disarm: false,
             reset_send_errors: 0,
             violations: Violations::new(),
         }))
@@ -288,6 +304,32 @@ impl CellNet {
     /// at the burst's end ([`Self::restore_delivery`]).
     pub fn deliver_whole(&mut self) -> Delivery {
         core::mem::replace(&mut self.delivery, Delivery::Whole)
+    }
+
+    /// Deliver up to `buffers` more buffers of a connection after its
+    /// receive disarms, one a reap: what a kernel completed before the
+    /// cancel landed. A re-arm takes the rest of the count away.
+    pub fn deliver_after_disarm(&mut self, buffers: u32) {
+        self.late_buffers = buffers;
+    }
+
+    /// From now on a closed client's end, its EOF or its reset's error,
+    /// follows its last late buffer: what a kernel completed before the
+    /// cancel landed holds the end too.
+    pub fn set_end_after_disarm(&mut self, on: bool) {
+        self.end_after_disarm = on;
+    }
+
+    /// Ends posted to a disarmed receive, over every fd.
+    #[must_use]
+    pub fn ends_after_disarm(&self) -> u64 {
+        self.conns.values().filter(|c| c.ended_after_disarm).count() as u64
+    }
+
+    /// Buffers delivered to a disarmed receive so far.
+    #[must_use]
+    pub fn late_delivered(&self) -> u64 {
+        self.late_delivered
     }
 
     /// Deliver as `delivery` from now on: what [`Self::deliver_whole`]
@@ -1036,6 +1078,7 @@ fn arm_recv(fd: RawFd, conn: &mut SimConn, token: CompletionToken, violations: &
     }
     conn.recv_armed = true;
     conn.recv_token = Some(token);
+    conn.late = 0;
 }
 
 /// Takes a `Send` for a connection the server has not closed: its bytes
@@ -1058,6 +1101,13 @@ fn take_send(
     CompletionResult::Sent { buf }
 }
 
+/// The end of a stream ends its receive, armed or disarmed.
+fn end_receive(conn: &mut SimConn) {
+    conn.ended_after_disarm = !conn.recv_armed;
+    conn.recv_armed = false;
+    conn.late = 0;
+}
+
 /// Posts a closed client's end once the server has taken its bytes: the
 /// receive error of a reset, or the EOF, a zero-length receive with a leased
 /// buffer (the contract), which a dry pool leaves for a later reap.
@@ -1068,13 +1118,13 @@ fn post_end(
     out: &mut Vec<Completion>,
 ) {
     if conn.client_reset {
-        conn.recv_armed = false;
+        end_receive(conn);
         let result = CompletionResult::Error { errno: libc::ECONNRESET, buf: None };
         out.push(Completion { token, result });
         return;
     }
     let Some(buf) = pool.try_lease(LeaseKind::Recv) else { return };
-    conn.recv_armed = false;
+    end_receive(conn);
     conn.eof_posted = true;
     conn.ended_after_rearm = conn.rearmed_after_fin;
     out.push(Completion { token, result: CompletionResult::Recv { buf, len: 0 } });
@@ -1237,9 +1287,11 @@ impl BackendDriver for SimDriver {
                     }
                 }
                 IoOp::RecvDisarm { fd } => {
+                    let late = net.late_buffers;
                     if let Some(conn) = net.conns.get_mut(&fd) {
                         conn.recv_armed = false;
                         conn.disarmed = true;
+                        conn.late = late;
                     }
                 }
                 IoOp::Send { fd, buf, len, token } => {
@@ -1471,19 +1523,32 @@ impl BackendDriver for SimDriver {
         // frames exercise the parser's accumulator on every run.
         let fds: Vec<RawFd> = net.conns.keys().copied().collect();
         for fd in fds {
-            let CellNet { conns, rng, plant, plant_fired, delivery, eof_with_data, .. } = &mut *net;
+            let CellNet {
+                conns,
+                rng,
+                plant,
+                plant_fired,
+                delivery,
+                eof_with_data,
+                late_delivered,
+                end_after_disarm,
+                ..
+            } = &mut *net;
             let Some(conn) = conns.get_mut(&fd) else { continue };
-            if !conn.recv_armed || conn.server_closed || conn.suppressed {
+            // A disarm lands as a cancel: the buffers completed before it
+            // still arrive, and an end of stream among them if the leg asks.
+            let late = !conn.recv_armed && conn.late > 0;
+            if !(conn.recv_armed || late) || conn.server_closed || conn.suppressed {
                 continue;
             }
-            let token = conn.recv_token.expect("armed implies token");
+            let token = conn.recv_token.expect("an armed receive has a token");
             if conn.to_server.is_empty() {
-                if conn.client_closed {
+                if conn.client_closed && (!late || *end_after_disarm) {
                     post_end(conn, token, pool, out);
                 }
                 continue;
             }
-            if *eof_with_data && conn.client_closed {
+            if *eof_with_data && conn.client_closed && !late {
                 post_with_end(conn, token, pool, out);
                 continue;
             }
@@ -1504,6 +1569,10 @@ impl BackendDriver for SimDriver {
                 bytes[i] = b;
             }
             conn.data_after_eof |= conn.eof_posted;
+            if late {
+                conn.late -= 1;
+                *late_delivered += 1;
+            }
             out.push(Completion {
                 token,
                 result: CompletionResult::Recv { buf, len: chunk as u32 },

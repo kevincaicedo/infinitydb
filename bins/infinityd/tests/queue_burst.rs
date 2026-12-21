@@ -1,0 +1,175 @@
+//! A pipeline past its connection's queue mark, at the binary on its real ring (ADR-0229 D7): the
+//! cell stops parsing before the command its queue does not admit, so the queue holds at most the
+//! mark less one and one frame; what arrived after the stop is kept and parsed once the queue
+//! drained; and the client reads one reply a command, in order. The client writes from one thread
+//! without reading and reads from another.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: harness deadlines and a data directory, not cell code"
+)]
+#![allow(clippy::disallowed_types, reason = "test target: the node's stderr file, not cell code")]
+
+#[path = "support/hang.rs"]
+mod hang;
+#[path = "support/node.rs"]
+mod node;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER;
+use node::{Node, NodeBinary};
+
+/// `SET`s of values at the byte mark: from the first key the other cell holds the pump owes a
+/// reply, and each later `SET` crosses the mark alone, a stop and a resume a command.
+const LARGE: Burst = Burst { sets: 48, value_bytes: 1 << 20 };
+/// `SET`s smaller than a receive buffer: a parse that ran a buffer past the mark, or parsed one
+/// that came after the stop, would queue more than the mark and one frame. A `SET` and its `ECHO`
+/// average past 1 KiB an entry, so the queue meets its bytes' mark before its count's.
+const SMALL: Burst = Burst { sets: 10_000, value_bytes: 2500 };
+/// Bursts a run sends until one meets the mark: whether one does is the race of two cells.
+const BURSTS_MAX: usize = 16;
+
+/// `SET`s, each followed by an `ECHO` of its number, their keys spread over both cells.
+#[derive(Clone, Copy)]
+struct Burst {
+    sets: usize,
+    value_bytes: usize,
+}
+
+struct Server {
+    child: Node,
+    port: u16,
+    dir: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A node of two cells on a data directory of its own.
+fn spawn(name: &str) -> Server {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/e2e-queue-burst")
+        .join(format!("{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("data dir");
+    let stderr = dir.join("stderr");
+    let child = NodeBinary::built()
+        .command()
+        .args(["--port", "0", "--cells", "2", "--device-probe", "off", "--data-dir"])
+        .arg(dir.join("data"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
+        .spawn()
+        .expect("spawn infinityd");
+    let mut server = Server { child, port: 0, dir };
+    let deadline = hang::Deadline::hang("the node's boot");
+    loop {
+        let text = std::fs::read_to_string(&stderr).unwrap_or_default();
+        if let Some(status) = server.child.try_wait().expect("try_wait") {
+            panic!("infinityd exited during boot: {status}: {text}");
+        }
+        let port = text.lines().find_map(|line| line.strip_prefix("infinityd: listening on "));
+        if let Some(port) = port.and_then(|port| port.trim().parse().ok())
+            && text.contains("control: recovery complete")
+        {
+            server.port = port;
+            return server;
+        }
+        deadline.check(|| format!("infinityd never came up: {text}"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn frame(argv: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = format!("*{}\r\n", argv.len()).into_bytes();
+    for arg in argv {
+        bytes.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+        bytes.extend_from_slice(arg);
+        bytes.extend_from_slice(b"\r\n");
+    }
+    bytes
+}
+
+fn key(number: usize) -> Vec<u8> {
+    format!("burst:{number:05}").into_bytes()
+}
+
+/// The cell's own counter `name`, read by `INFO` on `stream`'s connection.
+fn counter(stream: &mut TcpStream, name: &str) -> u64 {
+    stream.write_all(&frame(&[b"INFO", b"tripwires"])).expect("write INFO");
+    let mut text = Vec::new();
+    let mut byte = [0u8; 1];
+    while !text.ends_with(b"\r\n") {
+        stream.read_exact(&mut byte).expect("INFO's header");
+        text.push(byte[0]);
+    }
+    let header = String::from_utf8(text).expect("a header line");
+    let length: usize = header.trim_start_matches('$').trim().parse().expect("a bulk length");
+    let mut body = vec![0u8; length + 2];
+    stream.read_exact(&mut body).expect("INFO's body");
+    let body = String::from_utf8(body).expect("INFO is text");
+    let line = body.lines().find_map(|line| line.strip_prefix(&format!("{name}:")));
+    line.unwrap_or_else(|| panic!("INFO has no {name}: {body}")).trim().parse().expect("a count")
+}
+
+/// Bursts on one connection until its queue met the mark: each burst's replies, one a command, in
+/// order, and the queue's bound.
+fn bounded_kept_and_answered_in_order(name: &str, burst: Burst) {
+    let Burst { sets, value_bytes } = burst;
+    let server = spawn(name);
+    let mut reader = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+    reader.set_read_timeout(Some(hang::HANG)).expect("timeout");
+    let mut expected = Vec::new();
+    for number in 0..sets {
+        let digits = number.to_string();
+        expected.extend_from_slice(format!("+OK\r\n${}\r\n{digits}\r\n", digits.len()).as_bytes());
+    }
+    // A frame's flat bytes: an argument count, three end offsets and the arguments.
+    let flat = 4 + 4 * 3 + b"SET".len() + key(0).len() + value_bytes;
+    let bound = CONN_QUEUE_BYTES_HIGH_WATER - 1 + flat as u64;
+    let met = (0..BURSTS_MAX).any(|_| {
+        let mut writer = reader.try_clone().expect("a second handle");
+        let sender = std::thread::spawn(move || {
+            let value = vec![b'v'; value_bytes];
+            for number in 0..sets {
+                writer.write_all(&frame(&[b"SET", &key(number), &value])).expect("write SET");
+                let echo = frame(&[b"ECHO", number.to_string().as_bytes()]);
+                writer.write_all(&echo).expect("write ECHO");
+            }
+        });
+        let mut replies = vec![0u8; expected.len()];
+        reader.read_exact(&mut replies).expect("one reply a command");
+        sender.join().expect("the sender");
+        assert!(replies == expected, "one reply a command, in order");
+        let peak = counter(&mut reader, "conn_queue_bytes_max");
+        assert!(peak <= bound, "queue-bound: {peak} B, past the mark and one frame, {bound} B");
+        peak >= CONN_QUEUE_BYTES_HIGH_WATER
+    });
+    assert!(met, "engagement: no burst's queue met its mark");
+    assert!(counter(&mut reader, "conn_stops") > 0, "engagement: the reader stopped");
+    assert!(counter(&mut reader, "resume_laps") > 0, "engagement: a resume pass ran whole");
+    reader.write_all(&frame(&[b"DBSIZE"])).expect("write DBSIZE");
+    let mut size = format!(":{sets}\r\n").into_bytes();
+    let whole = size.clone();
+    reader.read_exact(&mut size).expect("DBSIZE's reply");
+    assert_eq!(size, whole, "every SET ran");
+}
+
+#[test]
+fn a_burst_past_the_mark_is_bounded_kept_and_answered_in_order() {
+    bounded_kept_and_answered_in_order("large", LARGE);
+}
+
+#[test]
+fn a_burst_of_frames_under_a_buffer_stops_within_one_of_the_mark() {
+    bounded_kept_and_answered_in_order("small", SMALL);
+}

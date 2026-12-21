@@ -688,22 +688,26 @@ fn half_closed_subscriber_not_counted() {
     }
 }
 
-/// The mark of an active slot whose receive is disarmed, as the high water
-/// leaves it, pushes one `RecvArm` (ADR-0196 A1.3), so the marked slot reads
-/// its end of stream; the end of stream then ends its stream.
+/// The mark of an active slot whose reader is stopped, its receive disarmed at the queue's high
+/// water, pushes one `RecvArm` (ADR-0196 A1.3), so the marked slot reads its end of stream; the
+/// end of stream then ends its stream. The mark is a `QUIT` the pump dequeues behind a remote
+/// head, so nothing behind it runs, the bytes the reader kept included.
 #[test]
 fn mark_rearms_a_disarmed_receive() {
-    let mut node = Node::new(1);
+    let mut node = Node::new(2);
+    let head = node.key_on(1, "mark");
     node.accept(0, CLIENT);
     let arms = node.recv_arms(0, CLIENT);
-    node.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        if let SlotMut::Active { recv, .. } = conn.slot_parts() {
-            *recv = RecvArm::Disarmed;
-        }
-    });
     node.hold_sends(0, CLIENT, true);
-    node.send(0, CLIENT, &frame(&[b"QUIT"]));
-    node.rounds(2);
+    let mut pipeline = [frame(&[b"GET", &head]), frame(&[b"QUIT"])].concat();
+    let ping = frame(&[b"PING"]);
+    (0..2 * crate::limits::CONN_QUEUE_ENTRIES_HIGH_WATER)
+        .for_each(|_| pipeline.extend_from_slice(&ping));
+    node.send(0, CLIENT, &pipeline);
+    node.rounds(6);
+    let counters = &node.cells[0].plane.shared.node;
+    assert_eq!(counters.conn_recv_disarms.get(), 1, "engagement: the pipeline disarms");
+    assert!(counters.conn_stash_bytes_max.get() > 0, "engagement: the stopped reader kept bytes");
     assert_eq!(client_slot(&node, 0, stream_of), "open", "engagement: the QUIT marked the slot");
     assert_eq!(
         node.recv_arms(0, CLIENT),
@@ -715,7 +719,7 @@ fn mark_rearms_a_disarmed_receive() {
     assert_eq!(client_slot(&node, 0, stream_of), "ended", "the end of stream ends the stream");
     node.hold_sends(0, CLIENT, false);
     node.rounds(4);
-    assert_eq!(written_text(&node, 0), "+OK\r\n", "the QUIT's +OK, then the close");
+    assert_eq!(written_text(&node, 0), "$-1\r\n+OK\r\n", "the QUIT's +OK, then the close");
     assert!(node.closed(0).contains(&CLIENT), "the marked slot closes once its +OK is sent");
 }
 
@@ -927,7 +931,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a command queued",
             |rig| {
                 on_conn(rig, |conn| {
-                    conn.queue.extend(vec![Queued::Command(OwnedCmd::from_staged(Vec::new()))]);
+                    conn.queue.push(Queued::Command(OwnedCmd::from_staged(Vec::new())));
                 });
             },
             1_000,
@@ -1052,6 +1056,37 @@ fn idle_rows() -> Vec<IdleRow> {
             1_000,
             SECOND_MS,
             Judged::Idle { closed: true },
+        ),
+        row(
+            "a stopped reader",
+            |rig| on_conn(rig, |conn| assert!(conn.stop_reader().is_some())),
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a resuming reader",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                let shared = &rig.plane.shared;
+                on_conn(rig, |conn| conn.resume_if_low(&shared.resume_owed, &shared.node));
+                assert!(shared.resume_owed.get(), "engagement: the reader resumed");
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a half-closed slot's stopped reader after a take",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                half_closed(rig);
+                let shared = &rig.plane.shared;
+                shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
         ),
         row(
             "a closing slot",

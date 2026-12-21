@@ -139,6 +139,10 @@ pub struct IterStats {
     pub submitted: u64,
     /// Whether the iteration began by parking (idle).
     pub parked: bool,
+    /// Whether it did work, the loop's own reading: the next entries poll
+    /// `spin_iters` times before one parks, and an iteration without work
+    /// spends one.
+    pub had_work: bool,
     /// Active wall time (excludes park).
     pub active: Nanos,
 }
@@ -190,6 +194,12 @@ impl LoopCx<'_> {
     /// Report fabric messages moved (feeds `fabric_msgs_per_batch`).
     pub fn note_fabric(&mut self, msgs: u64) {
         self.fabric_msgs += msgs;
+    }
+
+    /// Report a feed of kept bytes to a parser: work for the idle decision,
+    /// though it completed no command.
+    pub fn note_feed(&mut self) {
+        self.turn.note_feed();
     }
 
     /// The loop's timer set at this turn's time: arm, cancel, close, read,
@@ -418,6 +428,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
         self.turn.begin_iteration();
 
         let commands;
+        let had_work;
         let fabric_msgs;
         let polled;
         {
@@ -498,9 +509,10 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             // ---- step 10: IDLE policy for the next iteration. A task
             // woken after run_ready (steps 5–8) is work too: parking on
             // top of it would delay it a full park timeout.
-            let had_work = reaped > 0
+            had_work = reaped > 0
                 || entries > 0
                 || commands > 0
+                || cx.turn.fed()
                 || fabric_msgs > 0
                 || fabric_pending
                 || !cx.ops.is_empty()
@@ -524,7 +536,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             self.fabric_total += fabric_msgs;
         }
 
-        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, active })
+        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, had_work, active })
     }
 
     /// The serve mark, once, as the first iteration begins: the census its
@@ -788,11 +800,20 @@ mod turn {
         /// iteration bears (the first is 1), so no lend spends what the
         /// construction put there.
         cold_built_at: u64,
+        /// The iteration that last fed a parser kept bytes, 0 before any: a
+        /// mark compared for equality, so no iteration resets it.
+        fed_at: u64,
     }
 
     impl TurnLedger {
         pub(super) fn new(sched: GroupScheduler) -> TurnLedger {
-            TurnLedger { sched, iterations: 0, cold: ColdTurn::begin(), cold_built_at: 0 }
+            TurnLedger {
+                sched,
+                iterations: 0,
+                cold: ColdTurn::begin(),
+                cold_built_at: 0,
+                fed_at: 0,
+            }
         }
 
         /// An iteration begins: the groups refill and the epoch advances,
@@ -803,6 +824,16 @@ mod turn {
             // Canary: the loop builds a turn as each iteration begins.
             #[cfg(inf_canary_cold_turn_eager)]
             let _ = self.cold_turn();
+        }
+
+        /// This iteration fed a parser kept bytes.
+        pub(super) fn note_feed(&mut self) {
+            self.fed_at = self.iterations;
+        }
+
+        /// Whether this iteration fed a parser kept bytes.
+        pub(super) fn fed(&self) -> bool {
+            self.fed_at == self.iterations
         }
 
         /// Iterations begun.
