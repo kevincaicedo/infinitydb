@@ -601,6 +601,31 @@ fn a_peer_scan_leg_past_the_parked_cap_answers_busy() {
     assert_eq!(after.parked_bytes, 0, "a walked leg's bytes leave the gauge");
 }
 
+/// A scan leg's program is read inside its pace's walk alone: bytes that are
+/// no program are refused where a token walks them, park unread behind it,
+/// are refused at their turn's fire, and at a full parked set answer `Busy`,
+/// so a leg the pace has not started costs its cell no reading.
+#[test]
+fn a_scan_legs_program_is_read_by_its_walk_alone() {
+    use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
+    let (mut rig, _) = scan_rig(1);
+    let shared = Rc::clone(&rig.cells[1].plane.shared);
+    let unread: &[u8] = b"no program";
+    assert_eq!(scan_leg(&rig, unread, None, (2_048, 1)), None, "refused by its walk");
+    for token in 0..QL_SCAN_PARKED_MAX as u64 {
+        assert_eq!(scan_staged(&rig, unread, 2 + token), (0, None), "parked unread {token}");
+    }
+    let (_, busy) = scan_staged(&rig, unread, 99);
+    assert!(busy.is_some(), "a full parked set answers before the program is read");
+    let legs = shared.scan.gauges().legs;
+    for _ in 0..=QL_SCAN_PARKED_MAX {
+        rig.clock.advance(QL_SCAN_TOKEN_INTERVAL);
+        rig.rounds(1);
+    }
+    let after = shared.scan.gauges();
+    assert_eq!((after.legs - legs, after.parked_bytes), (0, 0), "refused at their turns");
+}
+
 /// `n` documents `{"v":i}` on keys cell 1 owns.
 fn scan_rig(n: usize) -> (Rig, Vec<Vec<u8>>) {
     let rig = Rig::new(2);
