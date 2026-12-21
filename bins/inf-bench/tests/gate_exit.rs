@@ -126,6 +126,13 @@ impl Fixture {
         std::fs::read_to_string(dir.path().join("report.md")).unwrap()
     }
 
+    /// The report `output` wrote. `gate-run` makes `out` as it writes the report, so a run that
+    /// ends ahead of it has its reason on stderr alone.
+    fn report_of(&self, output: &Output) -> String {
+        assert!(self.0.join("out").is_dir(), "gate-run ended ahead of its report: {output:?}");
+        self.report()
+    }
+
     fn assert_failed(&self, output: &Output, reason: &str) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -369,7 +376,7 @@ fn m2_only_always_probes_and_enforces_measured_dispositions() {
                 .env("INF_GATE_TEST_PROBE", mode)
                 .output()
                 .unwrap();
-            let report = fixture.report();
+            let report = fixture.report_of(&output);
             let valid = output.status.success();
             let read = disposition(&report, valid)
                 .unwrap_or_else(|err| panic!("{mode}: {err}\n{report}\n{output:?}"));

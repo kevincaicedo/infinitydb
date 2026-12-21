@@ -78,6 +78,10 @@ priority = 50
 # most. A start order changes no verdict.
 
 [[profile.default.overrides]]
+filter = 'binary_id(inf-store::index_maint_schedule) & test(=a_schedule_keeps_every_index_state_judged)'
+priority = 49
+
+[[profile.default.overrides]]
 filter = 'binary_id(inf-sim::tier_turn) & test(=a_1mb_namespace_beside_a_thief_waits_within_the_turns_bound)'
 priority = 49
 
