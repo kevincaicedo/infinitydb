@@ -11,7 +11,8 @@
 //! An edit's words are what the fold gives of it, not its bytes: the
 //! section a `create`, a `ckpt` or a `drop` changed, the start it left, the
 //! names a `ckpt` added to the section and took from it, the row a
-//! `counted` added. An edit that changes nothing prints its kind alone.
+//! `counted` added. An edit that changes nothing prints its kind alone, and
+//! so does each edit of a frame behind a cut: no fold takes it.
 //! Numbers print as the bytes hold them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -189,8 +190,7 @@ impl RootFold {
     /// frame the fold refuses prints each edit's kind alone.
     #[must_use]
     pub fn lines(&self, frame: &Frame) -> Vec<EditLine> {
-        let kinds = || frame.edits.iter().map(|edit| EditLine::Kind(edit.kind())).collect();
-        self.clone().land(frame).unwrap_or_else(|_| kinds())
+        self.clone().land(frame).unwrap_or_else(|_| kinds(frame))
     }
 
     /// One edit's effect, and its words. The edit is of a kind [`folded`]
@@ -263,12 +263,12 @@ impl RootFold {
             return None;
         };
         let was = (*at, *low, objects.clone());
-        objects.retain(|object| !drops.contains(object));
+        // A list ascends strictly: the reader held it.
+        objects.retain(|object| drops.binary_search(object).is_err());
         objects.extend(adds.iter().copied());
         (*at, *low) = (start, floor.max(*low));
         let now = objects.clone();
-        let gone: Vec<Object> = was.2.iter().chain(drops).copied().collect();
-        self.drop_unnamed(&gone);
+        self.drop_unnamed(was.2.iter().chain(drops).copied().collect());
         if (start, floor.max(was.1), &now) == (was.0, was.1, &was.2) {
             return None;
         }
@@ -280,22 +280,27 @@ impl RootFold {
     /// edit's own list join the dropped names.
     fn end(&mut self, section: u64, drops: &[Object]) -> Option<SectionChange> {
         let Some(Section::Live { objects, .. }) = self.sections.get(&section) else { return None };
-        let gone: Vec<Object> = objects.iter().chain(drops).copied().collect();
+        let gone: BTreeSet<Object> = objects.iter().chain(drops).copied().collect();
         self.sections.insert(section, Section::Ended);
-        self.drop_unnamed(&gone);
+        self.drop_unnamed(gone);
         Some(SectionChange { section, ..Default::default() })
     }
 
     /// Adds to the dropped names each of `gone` that no live section names.
-    fn drop_unnamed(&mut self, gone: &[Object]) {
-        let named = |object: &Object| {
-            self.sections.values().any(|section| match section {
-                Section::Live { objects, .. } => objects.contains(object),
-                Section::Ended => false,
-            })
-        };
-        let unnamed: Vec<Object> = gone.iter().filter(|object| !named(object)).copied().collect();
-        self.dropped.extend(unnamed);
+    /// A section costs the shorter of the two sets, so the pass is bounded
+    /// by the names the fold holds and not by their product with `gone`.
+    fn drop_unnamed(&mut self, mut gone: BTreeSet<Object>) {
+        for section in self.sections.values() {
+            let Section::Live { objects, .. } = section else { continue };
+            if objects.len() < gone.len() {
+                objects.iter().for_each(|object| {
+                    gone.remove(object);
+                });
+            } else {
+                gone.retain(|object| !objects.contains(object));
+            }
+        }
+        self.dropped.extend(gone);
     }
 
     /// The fold's own step at each landing: of the `counted` rows it keeps
@@ -344,12 +349,18 @@ fn folded(edit: &Edit) -> bool {
     }
 }
 
+/// The words of a frame no fold takes: each edit's kind alone.
+fn kinds(frame: &Frame) -> Vec<EditLine> {
+    frame.edits.iter().map(|edit| EditLine::Kind(edit.kind())).collect()
+}
+
 /// A whole frame with its edits' words.
 pub type FrameLines = (Frame, Vec<EditLine>);
 
 /// A root file as a boot finds it: the fold of the frames the cut keeps,
-/// each kept frame and each frame behind the cut with its edits' words,
-/// and the read's verdict. A refused read keeps what folded ahead of it.
+/// each kept frame with its edits' words, each frame behind the cut with
+/// its edits' kinds alone, and the read's verdict. A refused read keeps
+/// what folded ahead of it.
 #[derive(Clone, Debug)]
 pub struct RootRead {
     pub fold: RootFold,
@@ -369,7 +380,8 @@ pub fn read_root(bytes: &[u8]) -> RootRead {
         Ok(())
     });
     let behind = verdict.as_ref().map_or(&[][..], |scan| scan.beyond.as_slice());
-    let beyond = behind.iter().map(|frame| (frame.clone(), fold.lines(frame))).collect();
+    // Bytes no reader folds: the model's edit past a hole changes no fact.
+    let beyond = behind.iter().map(|frame| (frame.clone(), kinds(frame))).collect();
     RootRead { fold, kept, beyond, verdict }
 }
 
@@ -830,6 +842,34 @@ mod tests {
         assert_eq!(dropped, ["1.0.i", "1.1.i"]);
     }
 
+    /// What the fold keeps of an edit and no word prints: an `own`'s nonce
+    /// and key hash; a section's namespace, partition and floor, which no
+    /// `ckpt` lowers and which alone is a change; a name one `ckpt` drops
+    /// and adds, which stays; the names a `drop` lists that no edit added.
+    #[test]
+    fn the_fold_keeps_each_field_an_edit_states() {
+        let mut fold = RootFold::default();
+        fold.land(&frame(1, vec![own(1)])).expect("a birth");
+        assert_eq!((fold.nonce[15], fold.key_hash), (15, 0x1122_3344_5566_7788));
+        let ckpt = |floor, adds, drops| Edit::Ckpt { section: 2, start: 3, floor, adds, drops };
+        let (kept, listed) = (image(1, 0), image(1, 1));
+        let batch = vec![
+            Edit::Create { section: 2, start: 3, namespace: 16, partition: 5 },
+            ckpt(9, vec![kept], vec![]),
+            ckpt(12, vec![], vec![]),
+            ckpt(7, vec![kept], vec![kept]),
+        ];
+        let lines = fold.land(&frame(1, batch)).expect("a batch");
+        assert_eq!(words(&lines[2..]), "ckpt:s=2:start=3 ckpt", "a floor raised, then a lower one");
+        let objects = BTreeSet::from([kept]);
+        let live = Section::Live { start: 3, floor: 12, namespace: 16, partition: 5, objects };
+        assert_eq!(fold.sections.get(&2), Some(&live));
+        assert!(fold.dropped.is_empty(), "a section names it still");
+        let drop = Edit::Drop { section: 2, end: 4, drops: vec![listed] };
+        fold.land(&frame(1, vec![drop])).expect("a drop");
+        assert_eq!(fold.dropped, BTreeSet::from([kept, listed]));
+    }
+
     /// The rows the fold keeps: the last whose end is below every live
     /// section's start and those after it, one row an end. A row whose end
     /// is a start is not below it.
@@ -846,6 +886,27 @@ mod tests {
         assert_eq!(words(&lines), wanted);
         let rows: Vec<(u32, u64)> = fold.counted.iter().map(|row| (row.epoch, row.end)).collect();
         assert_eq!(rows, [(1, 4), (2, 5), (4, 7)]);
+        // The start moves: the row it passed is forgotten at that landing.
+        let ckpt = Edit::Ckpt { section: 0, start: 8, floor: 0, adds: vec![], drops: vec![] };
+        fold.land(&frame(1, vec![ckpt])).expect("a ckpt");
+        assert_eq!(fold.counted, [CountedRow { epoch: 4, end: 7 }]);
+    }
+
+    /// Two whole frames past a hole that neither states durable: the cut
+    /// drops them, no fold takes them, and each edit prints its kind alone.
+    #[test]
+    fn a_frame_behind_the_cut_prints_its_kinds_alone() {
+        let mut file = encode_frame(0, 1, &[own(1)]).expect("a birth");
+        let hole = file.len() as u64;
+        file.extend([0xAB; 40]);
+        let create = Edit::Create { section: 0, start: 1, namespace: 16, partition: 0 };
+        file.extend(encode_frame(hole, 1, &[create, Edit::Yield { epoch: 1 }]).expect("a frame"));
+        file.extend(encode_frame(hole, 1, &[Edit::Segment { upto: 5 }]).expect("a frame"));
+        let read = read_root(&file);
+        assert_eq!(read.verdict.map(|scan| (scan.end_bytes, scan.beyond.len())), Ok((hole, 2)));
+        let beyond: Vec<String> = read.beyond.iter().map(|(_, lines)| words(lines)).collect();
+        assert_eq!(beyond, ["create yield", "segment"]);
+        assert!(read.fold.sections.is_empty(), "the fold is the kept frames'");
     }
 
     /// A file of two lives, read whole; cut at a torn frame; and the frame
@@ -871,6 +932,15 @@ mod tests {
         let (found, lines) = frame_at(&file, batch_at).expect("the batch");
         assert_eq!((found.at, words(&lines).as_str()), (batch_at, words(&read.kept[1].1).as_str()));
         assert_eq!(frame_at(&file, batch_at + 1), None);
+        // Behind a frame the fold refuses, the words are the fold's ahead of it.
+        let hold = encode_frame(batch_at, 1, &[Edit::Hold { id: 1, from: 2 }]).expect("a hold");
+        let refused = [&file[..OWN_FRAME.len()], &hold, &file[OWN_FRAME.len()..own_at as usize]];
+        let next = batch_at + hold.len() as u64;
+        let ckpt = Edit::Ckpt { section: 0, start: 2, floor: 0, adds: vec![], drops: vec![] };
+        let ckpt = encode_frame(next, 1, &[ckpt]).expect("a ckpt");
+        let refused = [&refused.concat()[..], &ckpt].concat();
+        let last = (refused.len() - ckpt.len()) as u64;
+        assert_eq!(words(&frame_at(&refused, last).expect("the ckpt").1), "ckpt");
         assert_eq!(frame_at(&file, u64::MAX), None);
     }
 }

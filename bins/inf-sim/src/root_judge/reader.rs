@@ -974,7 +974,13 @@ mod tests {
             assert_eq!(refused(&one(6, &lease_of(class)), 0), bad);
         }
         whole(&one(9, &drop_of(4)), 0);
-        whole(&one(6, &lease_of(3)), 0);
+        for (code, wanted) in
+            [(1, LeaseClass::Reader), (2, LeaseClass::Copier), (3, LeaseClass::Fork)]
+        {
+            let read = &whole(&one(6, &lease_of(code)), 0).edits[0];
+            let Edit::Lease { class, .. } = read else { panic!("a lease: {read:?}") };
+            assert_eq!((*class, class.code()), (wanted, code));
+        }
     }
 
     /// Equal items and descending ones, of objects by kind and then by
@@ -999,6 +1005,15 @@ mod tests {
         assert_eq!(refused(&one(6, &sections(4, 4)), 0), unsorted);
         assert_eq!(refused(&one(6, &sections(5, 4)), 0), unsorted);
         whole(&one(6, &sections(4, 5)), 0);
+        // A `ckpt`'s two lists, each held: the adds, then the drops.
+        let list = |names: [u8; 2]| {
+            let item = |name: u8| [1, name, 0, 0, 0, 0, 0, 0, 0];
+            [&[2, 0, 0, 0][..], &item(names[0]), &item(names[1])].concat()
+        };
+        let ckpt = |adds, drops| [&[0; 24][..], &list(adds), &list(drops)].concat();
+        assert_eq!(refused(&one(4, &ckpt([6, 5], [5, 6])), 0), unsorted, "the adds");
+        assert_eq!(refused(&one(4, &ckpt([5, 6], [6, 6])), 0), unsorted, "the drops");
+        whole(&one(4, &ckpt([5, 6], [5, 6])), 0);
     }
 
     /// Bytes behind the last edit, and an `own` with a second edit.
@@ -1027,6 +1042,9 @@ mod tests {
         let edits = [raw_edit(1, &[0; 32]), raw_edit(17, &[]), raw_edit(16, &[])].concat();
         let tag = RootDecodeError::BadTag { edit: 1, tag: 17 };
         assert_eq!(refused(&raw_frame(1, 0, 2, &edits), 0), tag);
+        let edits = [raw_edit(1, &[0; 32]), raw_edit(16, &[]).repeat(2)].concat();
+        let behind = RootDecodeError::Trailing { extra: 5 };
+        assert_eq!(refused(&raw_frame(1, 0, 2, &edits), 0), behind, "ahead of an own's company");
     }
 
     /// A frame at its own offset: `durable` is the offset.
@@ -1102,6 +1120,12 @@ mod tests {
         let stating = |durable| raw_frame(1, durable, 1, &raw_edit(16, &[]));
         let two_on = [&hole[..], &[0xAB], &stating(at + 1)].concat();
         assert_eq!(scanned(&two_on), lost(no_magic, at + 2, StatedBy::Whole), "one past the hole");
+        let mut spans = [&b"IRF1"[..], &[60, 0, 0, 0], &[0; 20]].concat();
+        spans.extend_from_slice(&at_offset(&[&hole[..], &spans].concat()));
+        let inside = [&hole[..], &spans, &[0; 11]].concat();
+        let begun_at = at + 1 + offset(FRAME_HEADER_BYTES);
+        let trusted = "a head's `len` over a begun frame is not trusted";
+        assert_eq!(scanned(&inside), lost(no_magic, begun_at, StatedBy::Begun), "{trusted}");
         let below = [&hole[..], &stating(at)].concat();
         assert_eq!(scanned(&below), cut(no_magic, vec![whole(&stating(at), at + 1)]));
     }
@@ -1202,6 +1226,12 @@ mod tests {
         let behind = |count: u32| [&file[..], &[0xAB], &head.repeat(width(count))].concat();
         let cut = scanned(&behind(ROOT_JUDGE_BEHIND_READS_MAX)).expect("at the bound");
         assert_eq!((cut.frames, cut.end_bytes, cut.beyond.len()), (1, at, 0));
+        // A begun frame past the bound's reads is met: its head is no read.
+        let full = behind(ROOT_JUDGE_BEHIND_READS_MAX);
+        let stated_at = offset(full.len());
+        let failed = FailedFrame::NoMagic;
+        let lost = RootRefusal::LostBlock { at, failed, stated_at, by: StatedBy::Begun };
+        assert_eq!(scanned(&[&full[..], &at_offset(&full)].concat()), Err(lost));
         let past = scanned(&behind(ROOT_JUDGE_BEHIND_READS_MAX + 1));
         assert_eq!(past, Err(RootRefusal::BehindPastBound { at }));
     }
