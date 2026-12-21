@@ -95,7 +95,8 @@ const _: () = assert!(
 /// A1.1): a leg validates, decodes and builds its program before its first
 /// group or entry, on bytes a client's statement sized, and pays for it from
 /// the same counter as its walk. At this value the price probe's worst
-/// shapes read within a unit's 167 ns allowance on the dev tier. Owner: an `INF.QL` leg. Crossing: none; a term.
+/// shapes read within a unit's 167 ns allowance on the dev tier. Owner: an
+/// `INF.QL` leg. Crossing: none; a term.
 pub const QL_READING_BYTES_PER_WORK: NonZeroU64 = NonZeroU64::MIN.saturating_add(48 - 1);
 
 /// The work units a leg's reading of its residual costs (ADR-0245 A1.1):
