@@ -2,6 +2,7 @@
 //! here (reduced command quota in debug); the nightly fleet runs every line
 //! at full scenario size via the CLI.
 
+use inf_sim::index_ddl::equiv::run_equiv_single;
 use inf_sim::{
     BackfillScenario, BootStormScenario, CombinedScenario, DurableScenario, RecoveryScenario,
     Scenario, SidecarScenario, TieredScenario, run_backfill_scenario, run_boot_storm_scenario,
@@ -122,6 +123,16 @@ fn corpus_seeds_replay_green() {
         }
         if name == "m45-sidecar" {
             let report = run_sidecar_scenario(&SidecarScenario::m45_sidecar(seed));
+            assert!(
+                report.ok(),
+                "corpus seed {line} regressed: violations={:?}",
+                report.violations
+            );
+            ran += 1;
+            continue;
+        }
+        if name == "m45-index-equiv" {
+            let report = run_equiv_single(seed);
             assert!(
                 report.ok(),
                 "corpus seed {line} regressed: violations={:?}",

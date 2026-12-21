@@ -66,3 +66,11 @@ m2-ns-drop-window 0xd0a50003
 m2-ns-drop-window 0xd0a50004
 m2-ns-drop-window 0xd0a50000
 m2-ns-drop-window 0xd0a50001
+# m45-index-equiv, one seed a stage its power cut lands inside: idle, storm,
+# walk, ckpt, tail, lost.
+m45-index-equiv 0xA
+m45-index-equiv 0x4
+m45-index-equiv 0x0
+m45-index-equiv 0x2
+m45-index-equiv 0x7
+m45-index-equiv 0x3
