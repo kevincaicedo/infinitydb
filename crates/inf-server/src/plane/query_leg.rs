@@ -153,8 +153,8 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     shared.query.tap_leg(&leg);
     let mut frame = shared.query.leg_frame.borrow_mut();
     let answer = match leg {
-        // A scan leg meets its cell's pace (ADR-0241 D6) before its program
-        // is read: the reading is the walk's work, under the pace's token.
+        // A scan leg meets its cell's pace before its program is read: the
+        // reading is the walk's work, under the pace's token.
         QueryLeg::Scan { program, at, work, items } => {
             let ask = ScanAsk { at, work, items };
             let now = shared.now.get();
@@ -392,8 +392,8 @@ fn scan_checked(program: &[u8], ask: &ScanAsk, _paced: &Paced<'_>) -> Option<Sca
 /// A scan leg's reply (ADR-0237 A2.2, A2.3): its walk from `at` on this
 /// cell's table of the program's namespace, inside its pace's walk; with
 /// the units the leg spent, on its answer and on its error alike, which the
-/// pace debits (ADR-0245 D7.6). A restart or a missing store walks nothing,
-/// and `None` is a leg off its rows.
+/// pace debits. A restart or a missing store walks nothing, and `None` is a
+/// leg off its rows.
 fn scan_answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     (program, ask): (&[u8], ScanAsk),

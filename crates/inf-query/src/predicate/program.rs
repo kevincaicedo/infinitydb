@@ -634,8 +634,8 @@ fn validate_paths(
         Ok(())
     });
     // Path programs are canonical bytes, so byte equality is semantic
-    // equality: a duplicate entry is non-canonical (D2.2), and one before the
-    // entry that refused `read` is the first error.
+    // equality: a duplicate entry is non-canonical, and one before the entry
+    // that refused `read` is the first error.
     if let Some(id) = first_repeat(paths.len(), |id| paths[id].1.as_bytes()) {
         return verr(PredicateErrorKind::NotCanonical, paths[id].0);
     }
@@ -652,8 +652,8 @@ fn validate_path(bytes: &[u8], at: &mut usize) -> Result<(usize, PathProgram), P
     let Ok(program) = PathProgram::from_bytes(&bytes[start..end]) else {
         return verr(PredicateErrorKind::BadPath, start);
     };
-    // Legacy mode is reply-shaping surface; inside a predicate it
-    // would only give one path two spellings (ADR-0079 D1).
+    // Legacy mode is reply-shaping surface; inside a predicate it would only
+    // give one path two spellings.
     if program.is_legacy() {
         return verr(PredicateErrorKind::BadPath, start);
     }
@@ -676,8 +676,8 @@ fn validate_constants(bytes: &[u8], at: &mut usize) -> Result<ConstantSpans, Pre
         Ok(())
     });
     // Constant encodings are bijective (minimal varints, canonical f64
-    // bits), so byte equality is value equality (D2.2); a duplicate before
-    // the entry that refused `read` is the first error.
+    // bits), so byte equality is value equality; a duplicate before the entry
+    // that refused `read` is the first error.
     let span = |id: usize| constants[id].0;
     if let Some(id) = first_repeat(constants.len(), |id| &bytes[span(id).0..span(id).1]) {
         return verr(PredicateErrorKind::NotCanonical, span(id).0);
