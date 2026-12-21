@@ -1455,8 +1455,9 @@ fn cell_main(
 
     node.process_board.replace(Some(std::sync::Arc::clone(&wiring.process_board)));
     // The cell's one clock, which the loop and the recovery take below, and
-    // its anchor: everything downstream converts through it (L7:
-    // EXPIREAT/EXAT stay deterministic under DST, which injects its own).
+    // its anchor: everything downstream converts through it (L7: the simulator
+    // injects its own clock and sets no anchor, so a simulated node keeps `(0,
+    // 0)`).
     let clock = CellClock::start();
     let wall_anchor = clock.wall_anchor();
     node.wall_anchor.set(wall_anchor);
