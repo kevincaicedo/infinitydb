@@ -487,8 +487,9 @@ one seam, every test's work on the command's meter.
 - **No bytes form (type):** `0x08 k`, the filter op, is written by the
   encoder alone; `PathProgram::from_bytes` refuses it, and `FilterPath` has
   no `as_bytes`, `from_bytes` or byte equality. Replay, the index catalog
-  and a predicate's paths decode through `from_bytes`, so none holds a
-  filter.
+  and an arriving predicate's paths decode through `from_bytes`, and a
+  compiled predicate's are `PathProgram`s, which no constructor gives a
+  filter, so none holds one.
 - **One implementor:** `NodeFilter::test` has one implementor outside
   tests, `inf_query::filter::VmFilters`: each filter folded into a
   `Predicate` through the AND/OR builder PartiQL shares, `encode`d, run by

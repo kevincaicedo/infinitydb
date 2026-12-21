@@ -230,9 +230,14 @@ pub enum PredicateBuildError {
 /// — the fabric/replay entry). Equality/hash are byte equality; `Rc`
 /// makes a cache-hit clone allocation-free without an atomic refcount
 /// (cell-local, the ADR-0043 D1 argument `PathProgram` also uses).
+///
+/// It carries its path pool as the programs its construction proved, so the
+/// one validation a path meets is the one that admitted it: `decode` and
+/// the VM read them here and never from the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PredicateProgram {
     bytes: Rc<[u8]>,
+    paths: Rc<[PathProgram]>,
 }
 
 impl PredicateProgram {
@@ -242,8 +247,16 @@ impl PredicateProgram {
         &self.bytes
     }
 
+    /// The path pool, by the ids the ops refer to it with.
+    #[inline]
+    pub(crate) fn paths(&self) -> &[PathProgram] {
+        &self.paths
+    }
+
     pub fn heap_bytes(&self) -> usize {
-        inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
+        let own = inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
+            .saturating_add(inf_foundation::rc_allocation_bytes(self.paths.as_ref()));
+        self.paths.iter().fold(own, |bytes, path| bytes.saturating_add(path.heap_bytes()))
     }
 
     pub(crate) fn shares_allocation(&self, other: &Self) -> bool {
@@ -252,8 +265,8 @@ impl PredicateProgram {
 
     /// Validate foreign bytes (fabric arrival, fuzz) into a program.
     pub fn from_bytes(bytes: &[u8]) -> Result<PredicateProgram, PredicateError> {
-        validate(bytes)?;
-        Ok(PredicateProgram { bytes: Rc::from(bytes) })
+        let paths = validate(bytes)?;
+        Ok(PredicateProgram { bytes: Rc::from(bytes), paths })
     }
 
     /// Decode back to the expression tree (tests, EXPLAIN, the
@@ -261,9 +274,9 @@ impl PredicateProgram {
     pub fn decode(&self) -> Predicate {
         let bytes: &[u8] = &self.bytes;
         let mut at = 2; // version, flags
-        let paths = decode_paths(bytes, &mut at);
+        skip_paths(bytes, &mut at);
         let constants = decode_constants(bytes, &mut at);
-        decode_expr(self, at, &paths, &constants)
+        decode_expr(self, at, &self.paths, &constants)
     }
 }
 
@@ -332,6 +345,8 @@ impl<const CAP: usize> Pool<CAP> {
 #[derive(Default)]
 struct Pools {
     paths: Pool<PATHS_MAX>,
+    /// The path pool's entries as the programs they are, by their ids.
+    programs: Vec<PathProgram>,
     constants: Pool<CONSTANTS_MAX>,
 }
 
@@ -340,7 +355,12 @@ impl Pools {
         if path.is_legacy() {
             return Err(PredicateBuildError::LegacyPath);
         }
-        self.paths.intern(path.as_bytes()).ok_or(PredicateBuildError::TooManyPaths)
+        let id = self.paths.intern(path.as_bytes()).ok_or(PredicateBuildError::TooManyPaths)?;
+        // A new entry's id is the count of those before it.
+        if id == self.programs.len() as u64 {
+            self.programs.push(path.clone());
+        }
+        Ok(id)
     }
 
     fn constant_id(&mut self, encoded: Vec<u8>) -> Result<u64, PredicateBuildError> {
@@ -429,7 +449,7 @@ pub fn encode(root: &Predicate) -> Result<PredicateProgram, PredicateBuildError>
             | Predicate::Exists { .. }) => encode_leaf(leaf, &mut pools, &mut expr)?,
         }
     }
-    assemble(&pools, &expr)
+    assemble(pools, &expr)
 }
 
 fn encode_leaf(
@@ -490,7 +510,7 @@ fn emit_ref(id: u64, out: &mut Vec<u8>) {
     varint::encode_u64(id, out);
 }
 
-fn assemble(pools: &Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBuildError> {
+fn assemble(pools: Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBuildError> {
     let mut out = Vec::with_capacity(expr.len().saturating_add(64));
     out.push(PROGRAM_VERSION);
     out.push(0); // flags: must-be-zero in v1
@@ -508,7 +528,7 @@ fn assemble(pools: &Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBui
         return Err(PredicateBuildError::ProgramTooLong);
     }
     debug_assert!(validate(&out).is_ok(), "encoder output validates: {:?}", validate(&out));
-    Ok(PredicateProgram { bytes: Rc::from(out) })
+    Ok(PredicateProgram { bytes: Rc::from(out), paths: Rc::from(pools.programs) })
 }
 
 // ---------------------------------------------------------------------
@@ -519,7 +539,9 @@ fn verr<T>(kind: PredicateErrorKind, offset: usize) -> Result<T, PredicateError>
     Err(PredicateError { offset, kind })
 }
 
-fn validate(bytes: &[u8]) -> Result<(), PredicateError> {
+/// Every rule in the bytes' order, and the path pool as the programs its
+/// validation proved.
+fn validate(bytes: &[u8]) -> Result<Rc<[PathProgram]>, PredicateError> {
     if bytes.len() < 2 {
         return verr(PredicateErrorKind::Truncated, bytes.len());
     }
@@ -535,7 +557,8 @@ fn validate(bytes: &[u8]) -> Result<(), PredicateError> {
     let mut at = 2;
     let paths = validate_paths(bytes, &mut at)?;
     let constants = validate_constants(bytes, &mut at)?;
-    validate_expr(bytes, at, paths.len(), &constants)
+    validate_expr(bytes, at, paths.len(), &constants)?;
+    Ok(paths.into_iter().map(|(_, path)| path).collect())
 }
 
 #[allow(
@@ -1031,14 +1054,11 @@ pub(crate) fn read_op(program: &PredicateProgram, at: usize) -> (Op<'_>, usize) 
     (op, next)
 }
 
-pub(crate) fn decode_paths(bytes: &[u8], at: &mut usize) -> Vec<PathProgram> {
-    let count = trusted_varint(bytes, at);
-    let mut paths = Vec::with_capacity(pool_capacity(count, PATHS_MAX));
-    for _ in 0..count {
-        let program = trusted_region(bytes, at).and_then(|span| PathProgram::from_bytes(span).ok());
-        paths.push(program.expect("validated path program"));
+/// Moves the cursor past the path pool, whose entries the program carries.
+pub(crate) fn skip_paths(bytes: &[u8], at: &mut usize) {
+    for _ in 0..trusted_varint(bytes, at) {
+        trusted_region(bytes, at).expect("validated path entry");
     }
-    paths
 }
 
 /// A pool's capacity hint: its count, never more than the pool's cap.
@@ -1654,7 +1674,8 @@ mod tests {
             let program =
                 PredicateProgram::from_bytes(encoded.as_bytes()).expect("exact cap validates");
             let mut at = 2;
-            assert_eq!(decode_paths(program.as_bytes(), &mut at).len(), path_count);
+            assert_eq!(program.paths().len(), path_count);
+            skip_paths(program.as_bytes(), &mut at);
             assert_eq!(decode_constants(program.as_bytes(), &mut at).len(), constant_count);
             assert_eq!(program.decode(), predicate);
         }
@@ -2046,10 +2067,14 @@ mod tests {
 
     proptest! {
         /// The pools' lookup is not observable: `encode` returns the linear
-        /// reference's bytes, or its error, for any predicate.
+        /// reference's bytes, or its error, for any predicate, and carries
+        /// the paths a validation of those bytes reads.
         #[test]
         fn encode_answers_as_the_linear_reference(predicate in arb_pooled_predicate()) {
             prop_assert_eq!(encoded_bytes(&predicate), Reference::encode(&predicate));
+            if let Ok(program) = encode(&predicate) {
+                prop_assert_eq!(PredicateProgram::from_bytes(program.as_bytes()), Ok(program));
+            }
         }
     }
 
@@ -2393,6 +2418,7 @@ mod tests {
             let program = encode(&predicate).expect("generated predicates are within bounds");
             let back = PredicateProgram::from_bytes(program.as_bytes())
                 .expect("encoder output validates");
+            prop_assert_eq!(&back, &program, "the paths each carries are its bytes' own");
             let decoded = back.decode();
             prop_assert_eq!(&decoded, &predicate);
             let re = encode(&decoded).expect("decoded tree re-encodes");

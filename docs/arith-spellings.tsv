@@ -24,7 +24,7 @@ saturating	3	crates/inf-log/src/reader.rs
 saturating	3	crates/inf-query/src/access.rs
 saturating	1	crates/inf-query/src/leg.rs
 saturating	10	crates/inf-query/src/partiql/cache.rs
-saturating	5	crates/inf-query/src/predicate/program.rs
+saturating	7	crates/inf-query/src/predicate/program.rs
 saturating	2	crates/inf-server/src/process_info/stat.rs
 saturating	7	crates/inf-store/src/catalog.rs
 saturating	1	crates/inf-wire/src/parser.rs
