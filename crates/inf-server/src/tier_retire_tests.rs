@@ -277,7 +277,8 @@ fn a_failed_close_is_retried_by_its_unlink_alone() {
     assert_eq!(rig.consume(0), 1);
     assert_eq!(rig.consumed[0].1, RetireOutcome::Unlinked);
     let closes = disk
-        .logged_calls(0)
+        .call_cursor_oldest()
+        .peek()
         .iter()
         .filter(|call| call.call == inf_log::fs::sim::DiskCall::FinalClose)
         .count();

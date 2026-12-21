@@ -87,6 +87,7 @@ pub mod recovery;
 pub mod reply_retained;
 pub mod request_bytes;
 pub mod resp;
+pub mod root_judge;
 pub mod scan_pace;
 pub mod sidecar;
 pub mod state;

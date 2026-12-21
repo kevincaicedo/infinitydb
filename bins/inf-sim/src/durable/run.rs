@@ -7,6 +7,36 @@ use crate::driver::{Clause, Violations};
 
 // ---- the run ---------------------------------------------------------------
 
+/// Moves into the report the checkpoint staging creates and the renames
+/// onto a `MANIFEST` the disk logged since the last call: the calls the
+/// report's reader takes. The disk releases what every cursor has passed
+/// once a step, so the run reads its log as it goes; an entry past the
+/// log's own bound is counted, not kept.
+fn keep_walk_calls(cursor: &mut inf_log::fs::sim::CallCursor, report: &mut DurableReport) {
+    use inf_log::fs::sim::DiskCall;
+    for entry in cursor.take() {
+        match entry.call {
+            DiskCall::CheckpointCreate { .. } | DiskCall::ManifestRename => {
+                if report.disk_calls.len() < inf_log::limits::SIM_DISK_CALLS_UNREAD_MAX {
+                    report.disk_calls.push(entry);
+                } else {
+                    report.disk_calls_unlogged += 1;
+                }
+            }
+            DiskCall::FinalClose
+            | DiskCall::UnlinkTier
+            | DiskCall::CreateTier { .. }
+            | DiskCall::RemoveTier
+            | DiskCall::SegmentCreate { .. }
+            | DiskCall::Write { .. }
+            | DiskCall::Sync { .. }
+            | DiskCall::DirectorySync
+            | DiskCall::Rename
+            | DiskCall::Remove { .. } => {}
+        }
+    }
+}
+
 /// Runs one seeded durable scenario: boot → DDL → seeded traffic → power
 /// cut mid-run → reboot (optionally cut again mid-recovery) → recover →
 /// audit every ledger key against the §8.2 admissible-state rule.
@@ -15,6 +45,7 @@ use crate::driver::{Clause, Violations};
 fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableReport {
     let clock = Rc::new(VirtualClock::new(Nanos(1)));
     let disk = build_disk(scenario.seed, scenario.stall.as_ref());
+    let mut walk_calls = disk.call_cursor_oldest();
     if let Some(allowed) = scenario.ckpt_direct_refused_after {
         disk.refuse_direct_writes_after(allowed);
     }
@@ -369,6 +400,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         let mut commits = CommitOracle::new(scenario.seed, scenario.cells);
         for _ in 0..prelude_cut {
             report.scheduler_steps += 1;
+            keep_walk_calls(&mut walk_calls, &mut report);
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
                 fail(&mut report, Clause::here(), format!("prelude phase: {err}"));
                 return finish(report, &observer, &clock);
@@ -457,6 +489,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         while !node.ready() {
             steps += 1;
             report.scheduler_steps += 1;
+            keep_walk_calls(&mut walk_calls, &mut report);
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
                 // A taxonomy refusal at the transition boot is a finding
                 // here, not a legal outcome: the transition must never
@@ -618,6 +651,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut step_stats = StepStats::read(&node);
     for step in 0..cut_step {
         report.scheduler_steps += 1;
+        keep_walk_calls(&mut walk_calls, &mut report);
         if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
             fail(&mut report, Clause::here(), format!("traffic phase: {err}"));
             return finish(report, &observer, &clock);
@@ -829,6 +863,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             }
             steps += 1;
             report.scheduler_steps += 1;
+            keep_walk_calls(&mut walk_calls, &mut report);
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
                 fail(&mut report, Clause::here(), format!("clean stop: {err}"));
                 return finish(report, &observer, &clock);
@@ -905,8 +940,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
 
     // ---- POWER CUT ----------------------------------------------------
     let cut_time = clock.now();
-    report.disk_calls = disk.logged_calls(0);
-    report.disk_calls_unlogged = disk.calls_unlogged();
+    keep_walk_calls(&mut walk_calls, &mut report);
+    drop(walk_calls);
+    report.disk_calls_unlogged += disk.calls_unlogged();
     if let Some(leg) = scenario.epoch_marks {
         epoch_marks_scrape(scenario, leg, &node, &mut report);
     }
