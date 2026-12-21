@@ -328,6 +328,7 @@ impl Arena {
 > terms: the handle window's opens in the TierRead share, and its closes in
 > the Close share. Not built: the engine commit that builds the op takes
 > this note back to the built form, with the fields S1's record fixes.
+> ADR-0226 is ADR-0247 from 2026-12-20, which carries this change.
 >
 > **Amended at M4.5-S34 under the same discipline (ADR-0086 D1):**
 > `IoOp::LogWrite`'s `fsync_token: Option<CompletionToken>` became
