@@ -48,10 +48,11 @@
 #            time. A long override selects each marked test at priority n, 49
 #            at most, under a group's 50: each chain starts with the line and
 #            the long tests take the other slots, the longest first; the
-#            run-alone tests start once all of them ended. It selects nothing unmarked and no test another override
-#            selects, so the first match never gives a test two shapes. A start
-#            order changes no verdict, so no rule here reads a test's time: a
-#            missing or stale marker costs seconds, and review holds it.
+#            run-alone tests start once all of them ended. It selects nothing
+#            unmarked and no test another override selects, so the first match
+#            never gives a test two shapes. A long test's start order changes
+#            no verdict, so no rule here reads a test's time: a missing or
+#            stale marker costs seconds, and review holds it.
 #   install  a `cargo install` of cargo-nextest in .github/workflows names
 #            `--locked` and `--version` with the floor of `nextest-version`, and
 #            each job that runs `cargo nextest` has one (a comment is none).
