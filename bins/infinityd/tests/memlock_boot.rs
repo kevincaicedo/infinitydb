@@ -79,15 +79,6 @@ impl Started<'_> {
         };
         status.expect("try_wait").is_some()
     }
-
-    /// Kills and reaps the child; returns its stderr, drained from its start.
-    fn end(&mut self) -> String {
-        let stderr = match self {
-            Started::Shared(node) => node.end_with_stderr(),
-            Started::Leased(node) => node.end_with_stderr(),
-        };
-        stderr.expect("piped stderr")
-    }
 }
 
 /// How one boot ended, with everything the node wrote to stderr.
@@ -98,19 +89,25 @@ enum Boot {
 
 /// Boots `infinityd` under a `memlock_kib` limit: shared through the node
 /// lock, or under `lease`. Served means `DBSIZE` answered: it scatters to
-/// every cell, so every cell's setup is done.
+/// every cell, so every cell's setup is done. A line is out some time after it
+/// is said, so a node that served is killed once its boot's lines are out.
 fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) -> Boot {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .expect("probe bind")
         .local_addr()
         .expect("probe address")
         .port();
+    // One file for every boot of this process: they run one at a time.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/e2e-memlock-boot");
+    std::fs::create_dir_all(&dir).expect("the test's directory");
+    let said = dir.join(format!("stderr-{}", std::process::id()));
+    let text = || String::from_utf8_lossy(&std::fs::read(&said).unwrap_or_default()).into_owned();
     let command = NodeBinary::built_or("INF_MEMLOCK_BOOT_BIN")
         .command()
         .ulimit(Ulimit::LockedKib(memlock_kib))
         .args(["--port", &port.to_string(), "--cells", cells])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::from(std::fs::File::create(&said).expect("the boot's stderr file")));
     let mut node = match lease {
         None => Started::Shared(command.spawn().expect("spawn infinityd under the node lock")),
         Some(lease) => Started::Leased(command.spawn_under(lease).expect("spawn infinityd")),
@@ -129,14 +126,23 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
     if !served {
         // A reset can precede the failing cell's stderr line; let it exit.
         wait_for_exit(&mut node, &deadline);
+        return Boot::Exited(text());
     }
-    let stderr = node.end();
-    if !served {
-        return Boot::Exited(stderr);
+    // `capabilities` is said before `listening on`, by the same cell; the
+    // caller reads the first, and the assertion below the second.
+    let listening = format!("listening on {port}\n");
+    while !(text().contains("infinityd: capabilities ") && text().contains(&listening)) {
+        if node.try_exited() {
+            break;
+        }
+        deadline.check(|| format!("the boot's lines never came out: {}", text()));
+        std::thread::sleep(Duration::from_millis(1));
     }
+    drop(node);
+    let stderr = text();
     // The answer came from this boot's node, not a process that took the
     // port between the probe bind and the boot.
-    assert!(stderr.contains(&format!("listening on {port}\n")), "another server: {stderr}");
+    assert!(stderr.contains(&listening), "another server: {stderr}");
     Boot::Served(stderr)
 }
 
