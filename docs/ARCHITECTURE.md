@@ -491,7 +491,7 @@ a readiness-based backend. Only `inf-runtime` names io_uring or kqueue.
 kernels that reject them. It has 512 submission entries and 1,024 completion
 entries, the largest shape whose two kernel blocks are at most 32 KiB each: a
 kernel may refuse a larger block while its free memory is in small pieces, and a
-refused ring ends the boot (ADR-0179 A1.1). `RingEntries` holds the bound, and a
+refused ring ends the boot. `RingEntries` holds the bound, and a
 larger shape does not compile. A turn that queues more submissions enters the
 kernel once for each 512 of them, and reaps the completion queue before each
 enter. On kernels that support it (6.0 and later) the ring uses multishot
