@@ -11,8 +11,8 @@
 //! replays nothing. A cell still draining past `--shutdown-timeout-ms` ends
 //! the node, exit 1, with its phase and its wait named; a node whose cells
 //! cannot is ended 5 s later by `main`, exit 1, with those cells named
-//! (ADR-0231 D3). A second signal terminates at once, but not as a
-//! container's PID 1, where the kernel drops it.
+//! (ADR-0231 D3). A second one of the same signal terminates at once, but not
+//! as a container's PID 1, where the kernel drops it.
 //! `--route-local-only` is the cross-cell penalty A/B leg (§6 gate): the
 //! router treats every key as local to the accepting cell.
 #![forbid(unsafe_code)]
@@ -21,6 +21,8 @@
     not(test),
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
+// One thread writes the node's lines: `inf_runtime::lines`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 use std::os::fd::IntoRawFd;
 use std::rc::Rc;
@@ -33,6 +35,7 @@ use inf_fabric::{CellFabric, Mesh, MeshConfig};
 use inf_foundation::time::{Clock, StdClock};
 use inf_foundation::{CellId, KeyHasher};
 use inf_runtime::limits::PARK_CEILING_MAX;
+use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_runtime::net::{bound_port, listen_reuseport, pin_current_thread};
 use inf_runtime::{BackendDriver, CellLoop, EndsOnPanic, LoopConfig, ParkCeiling};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
@@ -174,8 +177,9 @@ struct Args {
     /// (and there a multiple of 4096), or the node refuses to start before it
     /// listens, naming the least legal segment (ADR-0221 D3).
     log_staging_mib: u32,
-    /// The graceful stop's bound per cell (ADR-0124 D3; Redis's
-    /// `shutdown-timeout` is 10 s). Past it the node exits 1.
+    /// The graceful stop's bound (ADR-0231 D3; Redis's `shutdown-timeout` is
+    /// 10 s). A cell still draining past it ends the node, exit 1; past it and
+    /// `STOP_GRACE_MS` `main` does, for cells that cannot.
     shutdown_timeout_ms: u64,
     /// Take a checkpoint on a graceful stop (ADR-0124 D2 step 3; the
     /// next boot then replays nothing). `off` = final sync only.
@@ -498,11 +502,10 @@ fn parse_args() -> Result<Args, String> {
                 };
             }
             "--version" | "-V" => {
-                println!("{}", version_line());
-                std::process::exit(0);
+                lines::print(&version_line());
             }
             "--help" | "-h" => {
-                println!(
+                lines::print(&format!(
                     "infinityd [--port 6379] [--cells 4] [--maxclients 10000] \
                      [--buffers 4096] [--buf-size 4096] \
                      [--pin-start CORE] [--pin-stride 2] [--route-local-only] [--data-dir PATH] \
@@ -522,8 +525,7 @@ fn parse_args() -> Result<Args, String> {
                      [--parse-batch-prefetch|--no-parse-batch-prefetch] \
                      [--deasync-dispatch|--no-deasync-dispatch] [--version]",
                     inf_server::limits::SHUTDOWN_TIMEOUT_MS_DEFAULT
-                );
-                std::process::exit(0);
+                ));
             }
             other => return Err(format!("unknown flag {other}")),
         }
@@ -743,11 +745,11 @@ fn probe_now(
     why: &str,
 ) -> Result<ResolvedIoProperties, String> {
     use inf_server::{IoProperties, IoProvenance};
-    eprintln!(
+    say(format!(
         "infinityd: io-properties {why}: probing the device under {} ({probe_seconds} s per row, \
          256 MiB scratch) — once per data directory (ADR-0091 D1)",
         dir.display()
-    );
+    ));
     let opts = inf_probe::ProbeOptions { seconds_per_row: probe_seconds };
     let (path, report) = inf_probe::run_and_write(dir, opts).map_err(|e| {
         format!(
@@ -757,7 +759,7 @@ fn probe_now(
         )
     })?;
     for line in report.row_lines() {
-        eprintln!("infinityd: probe: {line}");
+        say(format!("infinityd: probe: {line}"));
     }
     let props = IoProperties::load(dir)
         .map_err(|e| format!("{e} (the probe wrote a file this binary cannot read)"))?
@@ -794,7 +796,7 @@ fn check_block_size(props: &inf_server::IoProperties) -> Result<(), String> {
     Ok(())
 }
 
-/// The boot's refusal of a log geometry (ADR-0191 D3): one stderr line
+/// The boot's refusal of a log geometry (ADR-0191 D3): one line
 /// naming both flags, the type's sentence and the move that makes the pair
 /// legal, then exit 2, the usage-error contract of the boot flags. It runs
 /// before any cell, pool or mesh exists and before the node listens.
@@ -819,8 +821,11 @@ fn refuse_log_geometry(refused: inf_server::LogGeometryError, least: u64) -> ! {
             format!("give --frames-in-flight auto or a value in 1..={max}")
         }
     };
-    eprintln!("infinityd: --segment-bytes/--log-staging-mib: {refused}; {fix}");
-    std::process::exit(2);
+    lines::end(
+        2,
+        format!("infinityd: --segment-bytes/--log-staging-mib: {refused}; {fix}"),
+        LINE_LATE,
+    );
 }
 
 fn short_uuid(uuid: &str) -> String {
@@ -843,21 +848,24 @@ fn version_line() -> String {
 }
 
 fn main() {
+    // Before any line: what follows says its lines to `inf-lines`. The refusal
+    // is this thread's own to write, as no other is there to.
+    if let Err(e) = lines::start() {
+        lines::end(1, format!("infinityd: standard error's thread: {e}"), LINE_LATE);
+    }
     // The uring driver's selections ride the parse: decoded here, on the main
     // thread, before any cell thread exists (ADR-0209 D2).
     let mut args = match parse_args().map(with_uring_selections) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("infinityd: {e}");
-            std::process::exit(2);
+            lines::end(2, format!("infinityd: {e}"), LINE_LATE);
         }
     };
     // The graceful stop (ADR-0124 D1): one flag every cell polls.
     let stop = match inf_runtime::signal::install_stop_flag() {
         Ok(flag) => flag,
         Err(e) => {
-            eprintln!("infinityd: signal handler: {e}");
-            std::process::exit(1);
+            lines::end(1, format!("infinityd: signal handler: {e}"), LINE_LATE);
         }
     };
     // The node identity (ADR-0124 D5): one value for the process life.
@@ -932,8 +940,7 @@ fn main() {
     // connections between two keyspaces, silently. Refuse before any cell
     // binds; port 0 is kernel-assigned and never probed.
     if let Err(e) = inf_runtime::net::probe_port_unowned(args.port) {
-        eprintln!("infinityd: {e}");
-        std::process::exit(1);
+        lines::end(1, format!("infinityd: {e}"), LINE_LATE);
     }
 
     // The key-hash secret (ADR-0232 D2): a data directory's persisted
@@ -948,11 +955,10 @@ fn main() {
                 let binding = match inf_server::verify_key_hash_binding(dir, hasher) {
                     Ok(binding) => binding,
                     Err(e) => {
-                        eprintln!("infinityd: {e}");
-                        std::process::exit(1);
+                        lines::end(1, format!("infinityd: {e}"), LINE_LATE);
                     }
                 };
-                eprintln!(
+                say(format!(
                     "infinityd: key-hash secret: {} ({}; id {}; {} manifest(s) bound, {} shard(s) \
                      unpublished)",
                     inf_server::KEY_HASH_FILE,
@@ -964,12 +970,11 @@ fn main() {
                     hasher.identity(),
                     binding.manifests_bound,
                     binding.shards_unpublished
-                );
+                ));
                 hasher
             }
             Err(e) => {
-                eprintln!("infinityd: {e}");
-                std::process::exit(1);
+                lines::end(1, format!("infinityd: {e}"), LINE_LATE);
             }
         },
         None => match os_entropy() {
@@ -978,8 +983,11 @@ fn main() {
                 u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes")),
             ),
             Err(e) => {
-                eprintln!("infinityd: no entropy for the key-hash secret: {e} (fail-stop)");
-                std::process::exit(1);
+                lines::end(
+                    1,
+                    format!("infinityd: no entropy for the key-hash secret: {e} (fail-stop)"),
+                    LINE_LATE,
+                );
             }
         },
     };
@@ -992,7 +1000,7 @@ fn main() {
     // (reopening at another count silently loses acked durable data).
     if let Some(dir) = &args.data_dir {
         match inf_server::resolve_topology(dir, args.cells.get()) {
-            Ok(source) => eprintln!(
+            Ok(source) => say(format!(
                 "infinityd: topology: {} cells ({}; {})",
                 args.cells.get(),
                 match source {
@@ -1002,10 +1010,9 @@ fn main() {
                         "derived from the shard set and stamped — ADR-0095 D3",
                 },
                 inf_server::TOPOLOGY_FILE,
-            ),
+            )),
             Err(e) => {
-                eprintln!("infinityd: {e}");
-                std::process::exit(1);
+                lines::end(1, format!("infinityd: {e}"), LINE_LATE);
             }
         }
     }
@@ -1018,8 +1025,11 @@ fn main() {
         let catalog = match inf_server::load_catalog(&dir) {
             Ok(catalog) => catalog,
             Err(e) => {
-                eprintln!("infinityd: catalog load failed (fail-stop): {e}");
-                std::process::exit(1);
+                lines::end(
+                    1,
+                    format!("infinityd: catalog load failed (fail-stop): {e}"),
+                    LINE_LATE,
+                );
             }
         };
         #[allow(
@@ -1042,8 +1052,7 @@ fn main() {
         ) {
             Ok(started) => started,
             Err(refused) => {
-                eprintln!("infinityd: boot refused: {refused}");
-                std::process::exit(1);
+                lines::end(1, format!("infinityd: boot refused: {refused}"), LINE_LATE);
             }
         };
         // Device-model lifecycle (M4.5-S42, ADR-0091 D1): the file, the
@@ -1053,11 +1062,10 @@ fn main() {
         let resolved = match resolve_io_properties(&dir, args.device_probe, args.probe_seconds) {
             Ok(resolved) => resolved,
             Err(e) => {
-                eprintln!("infinityd: {e}");
-                std::process::exit(1);
+                lines::end(1, format!("infinityd: {e}"), LINE_LATE);
             }
         };
-        eprintln!("infinityd: io-properties: {}", resolved.note);
+        say(format!("infinityd: io-properties: {}", resolved.note));
         let (mut io, provenance) = (resolved.props, resolved.provenance);
         // Barrier class (M4.5-S34, ADR-0086 D7): the probe file decides,
         // the flag overrides.
@@ -1076,7 +1084,7 @@ fn main() {
         // just decided, before the staging ring is sized — the resolver
         // takes the class, the config takes the resolver's answer.
         let frames_in_flight = args.frames_in_flight.resolve(io.io_mode);
-        eprintln!(
+        say(format!(
             "infinityd: log barrier class {class} (source: {source}; fua_max_frame_bytes {}; \
              probed p50 fua {} µs / flush {} µs); frames in flight {} ({}) × {} MiB staging",
             io.fua_max_frame_bytes,
@@ -1085,9 +1093,9 @@ fn main() {
             frames_in_flight,
             args.frames_in_flight.source(io.io_mode),
             args.log_staging_mib
-        );
+        ));
         if io.io_mode == inf_server::SegmentIoMode::Direct {
-            eprintln!(
+            say(format!(
                 "infinityd: segment recycling {} (ADR-0090)",
                 match args.segment_recycle_slots {
                     0 => "off".to_owned(),
@@ -1097,7 +1105,7 @@ fn main() {
                         args.recycle_wait
                     ),
                 }
-            );
+            ));
         }
         // Device model (M4.5-S36, ADR-0088 D6): the probe file's schema-2
         // rows, the flag overriding the write rate, absence named loudly
@@ -1106,15 +1114,15 @@ fn main() {
             io.device.write_bytes_per_s = mbps << 20;
         }
         if io.device.is_absent() {
-            eprintln!(
+            say(format!(
                 "infinityd: device model absent (io-properties schema {}): background I/O is \
                  unbudgeted and frame sealing unpaced — run `inf probe-device` to enable the \
                  device budget (ADR-0088)",
                 io.probe_schema
-            );
+            ));
         } else {
             let share = io.device.share(args.cells.get());
-            eprintln!(
+            say(format!(
                 "infinityd: device model probed (schema {}): write {} MiB/s, {} ops/s (qd4 \
                  barriers {}/s); per-cell share write {} MiB/s",
                 io.probe_schema,
@@ -1122,9 +1130,9 @@ fn main() {
                 io.device.write_ops_per_s,
                 io.write_ops_per_s_4k_qd4,
                 share.write_bytes_per_s >> 20,
-            );
+            ));
         }
-        eprintln!(
+        say(format!(
             "infinityd: checkpoint cap replay term {} MiB/s per cell ({}; ADR-0088 D4 as amended)",
             replay_bytes_per_s_per_cell(
                 io.device.read_bytes_per_s,
@@ -1136,28 +1144,30 @@ fn main() {
                 io.read_bytes_per_s_256k_qd1,
                 args.cells.get()
             )
-        );
+        ));
         // The seal pacer (ADR-0088 D2b) is an explicit arm: off unless asked.
         let seal_barriers_per_s = match args.seal_pace {
             None => 0,
             Some(None) => {
                 if io.write_ops_per_s_4k_qd4 == 0 {
-                    eprintln!(
+                    lines::end(
+                        1,
                         "infinityd: --seal-pace probe needs a schema-2 io-properties.toml with \
                          write_ops_per_s_4k_qd4 (run `inf probe-device`)"
+                            .to_owned(),
+                        LINE_LATE,
                     );
-                    std::process::exit(1);
                 }
                 io.write_ops_per_s_4k_qd4
             }
             Some(Some(n)) => n,
         };
         if seal_barriers_per_s > 0 {
-            eprintln!(
+            say(format!(
                 "infinityd: seal pace {} barriers/s per device → {} per cell (ADR-0088 D2b arm)",
                 seal_barriers_per_s,
                 seal_barriers_per_s / u64::from(args.cells.get())
-            );
+            ));
         }
         // ADR-0191 D3: the log's geometry is judged here, where the class
         // is known, before any cell, pool or mesh exists and before the
@@ -1187,22 +1197,21 @@ fn main() {
     // control writer's quota paid the boot restamp; this binary makes no
     // direct requests, so the host drops it. Each cell's tier-file
     // transport part stays with the spawns until its thread exists; no exit
-    // from here drops one (`exit_failed`, `process::exit` and `end_process`
-    // run no destructor).
+    // from here drops one (`lines::end` runs no destructor).
     let (boot, mut cell_issuers, mut cell_parts) = match boot {
         Some((boot, issuers, parts)) => (Some(boot), issuers.cells.into_iter(), parts.into_iter()),
         None => (None, Vec::new().into_iter(), Vec::new().into_iter()),
     };
 
-    eprintln!("{}", version_line());
-    eprintln!(
+    say(version_line());
+    say(format!(
         "infinityd: {} cells, port {}, backend {}, route {}, accept-handoff {}",
         args.cells.get(),
         args.port,
         backend_name(),
         if args.route_local_only { "local-only" } else { "natural" },
         if args.accept_handoff { "on" } else { "off" }
-    );
+    ));
     let mut cache_boot = inf_server::CacheBootGroup::new(args.cells.non_zero());
     let reports = std::sync::Arc::clone(&wiring);
     let watched = supervise::Stop {
@@ -1214,8 +1223,11 @@ fn main() {
     // unissued boot permit fails the group before `supervise` waits on a cell.
     let cells = fabrics.into_iter().enumerate().map(move |(i, fabric)| {
         let Some(cache_permit) = cache_boot.next() else {
-            eprintln!("infinityd: fabric exceeds the validated boot topology");
-            std::process::exit(1);
+            lines::end(
+                1,
+                "infinityd: fabric exceeds the validated boot topology".to_owned(),
+                LINE_LATE,
+            );
         };
         let args = args.clone();
         let boot = boot.clone();
@@ -1277,8 +1289,8 @@ struct NodeWiring {
     process_board: std::sync::Arc<inf_server::ProcessBoard>,
     quiet_cells: std::sync::atomic::AtomicU16,
     drained_cells: std::sync::atomic::AtomicU16,
-    /// Where each cell stands in the stop, by cell id: that cell writes its
-    /// own, the supervisor alone reads them.
+    /// Where each cell stands in the stop, by cell id: that cell alone writes
+    /// its own and reads it back, the supervisor reads them all.
     stop_reports: Box<[inf_server::StopReport]>,
     /// Every cell's driver exists (`cell_main`): the ring's mandatory
     /// RLIMIT_MEMLOCK charge precedes any cell's optional registration.
@@ -1353,17 +1365,13 @@ struct CleanStop(());
 /// then exit 1, which runs no destructor, so no part or backing the cell
 /// holds drops before its retirement (ADR-0157 D3).
 fn exit_failed(cell: u16, error: &dyn std::fmt::Display) -> ! {
-    eprintln!("infinityd: cell {cell} failed: {error}");
-    std::process::exit(1);
+    lines::end(1, format!("infinityd: cell {cell} failed: {error}"), LINE_LATE);
 }
 
-/// Ends the process for a cell that panicked: the default hook has printed the
-/// panic. The line is written as far as it can be: a second panic here would
-/// abort, with another status.
+/// Ends the process for a cell that panicked: the hook has said the panic.
+/// Nothing here panics: a second panic would abort, with another status.
 fn exit_panicked(cell: CellId) -> ! {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "infinityd: cell {} panicked — fail-stop", cell.0);
-    std::process::exit(101);
+    lines::end(101, format!("infinityd: cell {} panicked — fail-stop", cell.0), LINE_LATE);
 }
 
 /// A fallible step of `cell_main`: its value, else [`exit_failed`] with its
@@ -1428,9 +1436,9 @@ fn cell_main(
     #[cfg(not(target_os = "linux"))]
     let _ = wake_fd;
     if cell == 0 {
-        eprintln!("infinityd: capabilities {:?}", driver.capabilities());
+        say(format!("infinityd: capabilities {:?}", driver.capabilities()));
         #[cfg(target_os = "linux")]
-        eprintln!("infinityd: uring selections {}", args.uring);
+        say(format!("infinityd: uring selections {}", args.uring));
     }
     // The listener publishes the cell, so it binds after the ring and pool
     // are reserved: a boot that fails above refuses a connection instead of
@@ -1438,7 +1446,7 @@ fn cell_main(
     mark(10); // setup:listen
     let listener = or_exit!(cell, listen_reuseport(args.port));
     if cell == 0 {
-        eprintln!("infinityd: listening on {}", or_exit!(cell, bound_port(&listener)));
+        say(format!("infinityd: listening on {}", or_exit!(cell, bound_port(&listener))));
     }
 
     node.process_board.replace(Some(std::sync::Arc::clone(&wiring.process_board)));
@@ -1595,9 +1603,9 @@ fn cell_main(
     plane.set_deasync_dispatch(args.deasync_dispatch);
     #[cfg(feature = "bench-diagnostics")]
     if args.blind_overwrite_ceiling {
-        eprintln!(
+        say(format!(
             "infinityd: BLIND-OVERWRITE CEILING ARM (bench-diagnostics) — unsound, never serve"
-        );
+        ));
         plane.set_blind_overwrite_ceiling(true);
     }
     #[cfg(target_os = "linux")]
@@ -1643,14 +1651,16 @@ fn cell_main(
         if let Some(err) = plane.take_boot_error() {
             // §8.4 fail-stop: recovery refused — the whole node stops,
             // immediately (a half-recovered node must never serve).
-            eprintln!("infinityd: cell {cell} boot failed (fail-stop): {err}");
-            std::process::exit(1);
+            lines::end(
+                1,
+                format!("infinityd: cell {cell} boot failed (fail-stop): {err}"),
+                LINE_LATE,
+            );
         }
         if deadline.is_none() && wiring.stop.load(std::sync::atomic::Ordering::Acquire) {
-            // Before the line below, which can block this cell for good.
             report.store(plane.stop_phase());
             if cell == 0 {
-                eprintln!("infinityd: stop requested — draining {} cells", args.cells.get());
+                say(format!("infinityd: stop requested — draining {} cells", args.cells.get()));
             }
             plane.request_stop();
             #[allow(

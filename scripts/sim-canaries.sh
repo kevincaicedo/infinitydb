@@ -1743,6 +1743,8 @@ ordered_rows=(
   # counts it until then. Planted, the slot vacates first, and the stop passes with deltas in
   # flight.
   "inf_canary_draining_vacates_before_acks crate-test inf-server lib the_stop_waits_for_a_draining_slots_acks quiet-before-acks"
+  # An exit waits for its line. Planted, it leaves the line in the queue.
+  "inf_canary_end_unwaited crate-test infinityd test:stderr_lines a_refused_swap_ends_the_node_whatever_its_standard_error FAILSTOP_LINE_LOST:"
   # Every numbered-db write entry opens the index bracket (ADR-0139 A1.1 row 3). Planted, the
   # inline lane and the parse stage write unbracketed: the store refuses the inline lane's
   # JSON.SET `NoBracket` at its admit (ADR-0223 D13), and the census leg names the entry.
@@ -2016,6 +2018,13 @@ ordered_rows=(
   "inf_canary_leg_serves_expired crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, past its deadline at the read"
   # The same plant across four cells: a crossing leg serves its cell's expired block at P1.
   "inf_canary_leg_serves_expired m45-ql-ttl ql-serve:"
+  # A line not written stays in the count. Planted, a failed write counts as written.
+  "inf_canary_line_lost_uncounted crate-test inf-runtime lib lines::tests::each_error_costs_one_line_and_counts_it LINE_LOST_UNCOUNTED:"
+  # One thread writes standard error, and a line that cannot be written costs the node that line.
+  # Planted, the thread that says a line writes it and ends where the write fails, as `eprintln!`
+  # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
+  "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
+  "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -3260,9 +3269,6 @@ ordered_rows=(
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
-  # The node's last line is a thread's of its own (ADR-0231 D3). Planted, `main` writes it, and a
-  # full standard error nobody reads holds the exit.
-  "inf_canary_stop_line_on_main crate-test infinityd test:graceful_stop a_full_stderr_pipe_does_not_hold_the_stop FULL_STDERR_NO_EXIT:"
   # A drain that never ends is ended by the node itself, at its stated deadline and naming the
   # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
   "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"

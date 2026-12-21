@@ -178,7 +178,8 @@ pub static DECLARED: &[Declared] = &[
              against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's \
              publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the \
              worst wheel debt across every store) and two pub/sub sums, the same fold under \
-             `pubsub_sums_scope`; `# Tiering` and `# Tripwires` are this \
+             `pubsub_sums_scope`, and the node's `stderr_lines_unwritten` (lines said and not \
+             written to standard error); `# Tiering` and `# Tripwires` are this \
              cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` \
              is this cell's slice except the values it renders from node state, among them \
              `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` \

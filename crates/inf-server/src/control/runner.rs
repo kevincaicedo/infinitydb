@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use inf_log::fs::SegmentFs;
+use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::NsCatalog;
 
 use super::ControlBootRefused;
@@ -41,10 +42,10 @@ where
     let ControlParts { handle, rx, wake, writer, issuers, mut worker, parts } = parts;
     let booked = writer.tombstones.len();
     if booked > DROPPED_NS_MAX {
-        eprintln!(
+        say(format!(
             "control: {booked} drop tombstones at boot, over the cap of {DROPPED_NS_MAX}: a \
              durable CREATE or DROP waits until the book drains below it (ceiling {booked})"
-        );
+        ));
     }
     if let Some(cell_wake) = cell_wake {
         worker.set_cell_wake(cell_wake);
@@ -65,9 +66,12 @@ where
                 control_main(&fs, &data_dir, &board, &mut inbox, cells, &mut loop_state);
             }));
             if body.is_err() {
-                // The default hook already printed the panic.
-                eprintln!("infinityd: control thread panicked — fail-stop");
-                std::process::exit(101);
+                // The hook has said the panic.
+                lines::end(
+                    101,
+                    "infinityd: control thread panicked — fail-stop".to_owned(),
+                    LINE_LATE,
+                );
             }
         })
         .expect("spawn control thread");
@@ -181,10 +185,10 @@ fn control_main<F: SegmentFs>(
             reason = "clock: control-thread boot narration, never oracle input (ADR-0015 D3)"
         )]
         let boot_ms = boot_started.elapsed().as_millis();
-        eprintln!(
+        say(format!(
             "control: recovery complete — {} cells serving ({boot_ms} ms)",
             board.cell_count()
-        );
+        ));
         inbox.booting = false;
         while !worker.iterate(inbox, fs, &mut handle) {}
         // Channel closed = node shutdown; nothing to flush (every
@@ -219,7 +223,7 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
              (foreign log or corruption — ADR-0103 D4)"
         ),
     };
-    eprintln!(
+    say(format!(
         "control: cell {cell} recovered ({segs} segments, {total} bytes, {} \
          records{torn}{recycled}{unknown}; phases ms: start {:.1}, ckpt {:.1} \
          [{} B], replay {:.1} [{} B], audit {:.1} [{} B], finish {:.1}, \
@@ -234,7 +238,7 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
         bytes[2],
         ms(4),
         ns.iter().sum::<u64>() as f64 / 1e6,
-    );
+    ));
 }
 
 /// The boot's aggregate progress line (segments/bytes/ETA) and, after 5 s,
@@ -251,13 +255,13 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
     } else {
         0.0
     };
-    eprintln!(
+    say(format!(
         "control: recovery {}/{} cells ready, {done}/{total} bytes ({:.1}%), eta \
              {eta:.0}s",
         board.ready_cells(),
         board.cell_count(),
         if total > 0 { done as f64 * 100.0 / total as f64 } else { 100.0 },
-    );
+    ));
     // Stuck-cell narration (M2.5-S01): after 5 s, name each
     // not-ready cell and the phase it published before its
     // current step — the ADR-0022 D7 wedge signature was a
@@ -267,11 +271,11 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
             let slot = board.slot(cell);
             if !slot.ready() {
                 let (done, total) = slot.bytes();
-                eprintln!(
+                say(format!(
                     "control: cell {cell} not ready — in {} ({done}/{total} bytes) for \
                          {elapsed:.0}s",
                     CellRecoverySlot::phase_name(slot.phase()),
-                );
+                ));
             }
         }
     }

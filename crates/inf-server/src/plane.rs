@@ -53,6 +53,7 @@ use inf_foundation::time::Nanos;
 use inf_log::DocLineage;
 use inf_log::fs::{SegmentFs, StdSegmentFs};
 use inf_log::{FsyncClass, MutationEffect, SegmentRotor};
+use inf_runtime::lines::{self, LINE_LATE};
 use inf_runtime::{CellExecutor, ExecutorLayout, GroupClass, TaskId, park};
 use inf_runtime::{
     CellPlane, Completion, CompletionResult, CompletionToken, Delivery, FabricAdmission,
@@ -186,8 +187,11 @@ use tasks::{PeerPumps, PlaneTasks};
 /// [`EXIT_DURABLE_FAILSTOP`](crate::EXIT_DURABLE_FAILSTOP), the stderr line
 /// naming the arm; the boot serves `META`'s value on every cell.
 fn ddl_fail_stop(arm: &str, detail: &str) -> ! {
-    eprintln!("namespace DDL {arm} failed (fail-stop): {detail}");
-    std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
+    lines::end(
+        crate::EXIT_DURABLE_FAILSTOP,
+        format!("namespace DDL {arm} failed (fail-stop): {detail}"),
+        LINE_LATE,
+    );
 }
 pub(crate) use timers::DurableTimers;
 use timers::ServerTimers;

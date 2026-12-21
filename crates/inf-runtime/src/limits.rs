@@ -25,6 +25,40 @@ pub const TIMER_DELIVERIES_PER_TURN: u32 = 64;
 /// `--park-us` above it at argument parsing, before any cell starts.
 pub const PARK_CEILING_MAX: core::time::Duration = core::time::Duration::from_millis(100);
 
+/// Lines that wait for standard error's one writer (`lines`): 1,024, whatever
+/// says them, 48 KiB of slots a node. Unit: lines per node. Owner: the queue
+/// `lines::start` makes. Crossing: `lines::say` loses the line, which stays in
+/// `INFO`'s `stderr_lines_unwritten`; an exit's own line is tried again until
+/// its wait ends. No caller waits for room.
+pub const LINES_QUEUED_MAX: usize = 1_024;
+
+/// Bytes the queue holds for one line of `lines::say`, its newline in them:
+/// 4,096, a pipe's atomic write, so 4 MiB is the most the queue holds. Unit:
+/// bytes per line, spare capacity counted. Owner: `lines::say`. Crossing: the
+/// line is cut at a character, `…` in the place of the rest. The line of a
+/// thread that ends the node, or panics, is not cut: one a dying thread.
+pub const LINE_BYTES_MAX: usize = 4_096;
+
+/// Milliseconds an exit waits for one write to standard error that does not
+/// return, a full pipe nobody reads: 3,000, past the 2 s the kernel can hold a
+/// thread at its return from a write (its group over `memory.high`). That
+/// write's bytes are out, and the line behind it is only late. Unit:
+/// milliseconds per write. Owner: `lines::end`. Crossing: the line is given up
+/// and the exit status kept.
+pub const LINE_HELD_MS: u64 = 3_000;
+
+/// Milliseconds of an exit's whole wait past the node's own bound on a stop
+/// (ADR-0231 D3). Unit: milliseconds per exit. Owner: `lines::end`. Crossing:
+/// the line is given up and the exit status kept.
+pub const LINE_WAIT_MS: u64 = 1_000;
+
+/// Milliseconds an exit waits for a line that no write holds, one that is only
+/// late: 10,000, five of the 2 s a throttled writer was held. Unit:
+/// milliseconds per exit. Owner: `lines::end`, for a fail-stop, a refused boot
+/// and the panic hook; a clean stop passes what is left of the node's bound.
+/// Crossing: the line is given up and the exit status kept.
+pub const LINE_LATE_MS: u64 = 10_000;
+
 /// Identity pairs one cold-read host issues in its lifetime (ADR-0181 R4): 2^55. Pair `n` is
 /// the logical id `2n` and the device id `2n + 1`, each a word index of the 56-bit `TierRead`
 /// token payload, so the payload holds 2^55 pairs. Owner: the host's
