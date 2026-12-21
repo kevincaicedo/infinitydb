@@ -85,8 +85,9 @@ fn round_trip(frame: &RootFrame<'_>, bytes: &[u8]) {
     let batch = RootBatch::new(&edits).expect("a whole frame's edits are a batch");
     let buffer = BUFFER.take().unwrap_or_else(|| RootFrameBuffer::reserve().expect("one buffer"));
     let mut builder = buffer.begin(frame.durable(), frame.epoch(), &RootContent::of(&batch));
-    // The frame's own bytes choose the slice: each room holds every unit.
-    let room_bytes = ROOT_BUILD_UNIT_BYTES_MAX + (bytes.len() as u32 % 251);
+    // The frame's checksum chooses the slice, 37 to 100 B: each room holds
+    // every unit, and a frame of a few edits is cut.
+    let room_bytes = ROOT_BUILD_UNIT_BYTES_MAX + u32::from(bytes[8]) % 64;
     let lease = loop {
         match builder.append(&batch, room_bytes).expect("the batch the content holds") {
             RootBuild::More { builder: open, bytes } => {

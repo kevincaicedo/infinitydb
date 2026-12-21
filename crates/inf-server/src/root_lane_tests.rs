@@ -56,7 +56,9 @@ impl Plain {
 struct PlainFix {
     /// Each batch told whole in its frame, in the order told.
     joined: Vec<Plain>,
-    /// Each call behind a batch's first slice: where the frame stood in it.
+    /// Each batch stated, in the order asked.
+    stated: Vec<Plain>,
+    /// Each slice behind a batch's first byte: where the frame stood in it.
     resumed: Vec<(u32, u32)>,
     /// The plant of a fix that breaks its contract: behind its first slice
     /// a `drop` is handed with one object fewer.
@@ -67,13 +69,18 @@ impl RootFix<Plain> for PlainFix {
     fn batch<R>(
         &mut self,
         descriptor: &Plain,
-        cursor: RootCursor,
+        ask: RootAsk,
         take: impl FnOnce(&RootBatch<'_>) -> R,
     ) -> R {
-        if cursor != RootCursor::START {
-            self.resumed.push((cursor.edit(), cursor.item()));
-        }
-        let moved = self.moves && cursor != RootCursor::START;
+        let resumed = match ask {
+            RootAsk::State => {
+                self.stated.push(*descriptor);
+                None
+            }
+            RootAsk::Slice(cursor) => (cursor != RootCursor::START).then_some(cursor),
+        };
+        self.resumed.extend(resumed.map(|cursor| (cursor.edit(), cursor.item())));
+        let moved = self.moves && resumed.is_some();
         let refs: Vec<ObjectRef> = match *descriptor {
             Plain::Drop(objects) => (0..objects - u32::from(moved))
                 .map(|name| ObjectRef {
@@ -507,6 +514,38 @@ const TABLE: &[Row] = &[
             same("pushed by the second", rig.hands.ops.len(), 1)?;
         }
         Ok(())
+    }),
+    ("Building: a batch is stated at each fix that reads it, and never at a slice", || {
+        let mut rig = Rig::new();
+        // The two pass the byte row together: the second is read at the first
+        // frame's fix, left, and stated again at its own.
+        let (first, second) = (Plain::Drop(400_000), Plain::Drop(100_000));
+        for plain in [first, second] {
+            rig.command(plain).map_err(|refused| format!("{refused:?}"))?;
+        }
+        rig.step();
+        same("the first fix", rig.fix.stated.clone(), vec![first, second])?;
+        for frames in 1..=2 {
+            while rig.lane.kind() != Kind::FrameSent {
+                rig.step();
+            }
+            rig.land();
+            same("landed", rig.hands.folded.len(), frames)?;
+        }
+        same("the second fix", rig.fix.stated.clone(), vec![first, second, second])
+    }),
+    ("Building: a batch with no room for its first unit is stated once", || {
+        // 25 + 9 × 7,278 leaves 9 B of a slice, and a `segment` is 13.
+        let mut rig = Rig::new();
+        let (drop, segment) = (Plain::Drop(7_278), Plain::Segments(1));
+        for plain in [drop, segment] {
+            rig.command(plain).map_err(|refused| format!("{refused:?}"))?;
+        }
+        rig.step();
+        same("the first slice", (rig.lane.kind(), rig.fix.joined.len()), (Kind::Building, 1))?;
+        rig.step();
+        same("the second", rig.lane.kind(), Kind::FrameSent)?;
+        same("stated", rig.fix.stated.clone(), vec![drop, segment])
     }),
     ("Building, a whole frame its fold refuses: the assert, and no byte of it written", || {
         let mut rig = Rig::new();

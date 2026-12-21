@@ -365,8 +365,10 @@ impl RootFrameBuilder {
             Err(why) => return Err(self.unbuilt(why)),
         };
         let appended = self.bytes.get(from..self.length).unwrap_or(&[]);
-        // The plant starts the sum over at each slice.
-        let carried = if cfg!(inf_canary_root_build_sum_restarts) { 0 } else { self.crc };
+        // The plant starts the sum over at each slice behind the frame's first.
+        let restarts =
+            cfg!(inf_canary_root_build_sum_restarts) && from > ROOT_FRAME_HEADER_BYTES as usize;
+        let carried = if restarts { 0 } else { self.crc };
         self.crc = crc32c_update(carried, appended);
         // A slice's bytes are inside the frame's, a `u32`.
         let bytes = u32::try_from(appended.len()).unwrap_or(u32::MAX);

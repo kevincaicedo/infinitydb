@@ -641,6 +641,23 @@ fn a_build_takes_the_batches_its_content_was_fixed_with() {
         let build = begun(&content).append(&batch(&edits), F);
         assert_eq!(why(build), Some(PastFrame::NotAsFixed), "{} FILES WERE BUILT", files.len());
     }
+    // The content's bytes in more edits than its count: a drop of 3 files and
+    // four segments are 52 B each.
+    let (listed, four) = (drop_of_files(&files[..3]), [segment(1); 4]);
+    assert_eq!(batch(&listed).frame_bytes(), batch(&four).frame_bytes());
+    let build = begun(&RootContent::of(&batch(&listed))).append(&batch(&four), F);
+    assert_eq!(why(build), Some(PastFrame::NotAsFixed), "FOUR EDITS UNDER A COUNT OF ONE");
+    // A batch cut between two edits, then handed with one fewer or one more.
+    let content = RootContent::of(&batch(&three));
+    for edits in [&four[..2], &four[..]] {
+        let RootBuild::More { builder, bytes: 13 } =
+            begun(&content).append(&batch(&three), 25).unwrap()
+        else {
+            panic!("a room of 25 holds one segment")
+        };
+        let build = builder.append(&batch(edits), F);
+        assert_eq!(why(build), Some(PastFrame::NotAsFixed), "{} EDITS WERE BUILT ON", edits.len());
+    }
     // A list past the list's row, and a frame past the byte row, are no batch.
     let past = tier_files(ROOT_LIST_ITEMS_MAX + 1);
     assert_eq!(ObjectList::new(&past).unwrap_err(), ListRefused::PastBound { count: past.len() });

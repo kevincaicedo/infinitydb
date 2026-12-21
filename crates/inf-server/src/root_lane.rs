@@ -95,24 +95,37 @@ use ring::{CommandRing, Commanded};
 use crate::ckpt::ckpt_token;
 use crate::limits::{ROOT_BUILD_BYTES_SLICE, ROOT_EDITS_IN_FLIGHT, ROOT_LANE_OPS_MAX};
 
+/// What the lane asks a fix's batch for. The two are apart because no
+/// cursor tells them apart: a build stands at [`RootCursor::START`] in a
+/// batch whose first unit its slice had no room for, and in one whose first
+/// edit's head alone is written.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum RootAsk {
+    /// A frame's content is being fixed: the batch is stated here, the one
+    /// stamp point. One that does not join is stated again at the next
+    /// frame's fix, and that value replaces this one.
+    State,
+    /// A slice of the frame's build, which stands at the cursor: the value
+    /// stated last.
+    Slice(RootCursor),
+}
+
 /// The cell's side of a fix: the edits a descriptor commands, built when
 /// the frame's content is fixed and never held commanded.
 pub(crate) trait RootFix<D> {
     /// Hands the batch `descriptor` commands to `take`, once. A batch is
-    /// one value from the step that fixes its frame's content to its
-    /// [`joined`](Self::joined): its fields and its lists are stated at
-    /// that step, the one stamp point, and every later call hands that
-    /// same value, never one read again at a build slice. `cursor` is
-    /// where the frame being built stands in it: the start when the content
-    /// is fixed and at the first slice, then where the slice before ended.
-    /// Another value handed at a slice stops the node
-    /// ([`RootStop::Unbuilt`]) where the encoder can see it: in the batch's
-    /// count, its bytes, or the tag or a list's count of the edit the build
-    /// stands in. A batch left for the next frame is stated again there.
+    /// one value from its [`State`](RootAsk::State) to its
+    /// [`joined`](Self::joined): every [`Slice`](RootAsk::Slice) hands the
+    /// value stated, never one read again. Another value handed at a slice
+    /// stops the node ([`RootStop::Unbuilt`]) where the encoder can see it:
+    /// in the batch's count, its bytes, or the tag or a list's count of the
+    /// edit the build stands in. A moved name, position or clock it cannot
+    /// see: the frame is sealed over it, and the judge refuses it only where
+    /// the edit no longer reads or stands out of its place.
     fn batch<R>(
         &mut self,
         descriptor: &D,
-        cursor: RootCursor,
+        ask: RootAsk,
         take: impl FnOnce(&RootBatch<'_>) -> R,
     ) -> R;
 
@@ -735,7 +748,7 @@ impl<D> LaneCore<D> {
     /// nothing is commanded.
     fn content(&self, fix: &mut impl RootFix<D>) -> Option<(RootContent, u32, RootSeq)> {
         let head = self.ring.get(0)?;
-        let mut content = fix.batch(&head.descriptor, RootCursor::START, RootContent::of);
+        let mut content = fix.batch(&head.descriptor, RootAsk::State, RootContent::of);
         let (mut batches, mut through) = (1u32, head.through);
         if head.framing == RootFraming::Alone {
             return Some((content, batches, through));
@@ -743,7 +756,7 @@ impl<D> LaneCore<D> {
         while let Some(next) = self.ring.get(batches as usize) {
             let take = |batch: &RootBatch<'_>| joins(&mut content, batch);
             let alone = next.framing == RootFraming::Alone;
-            if alone || !fix.batch(&next.descriptor, RootCursor::START, take) {
+            if alone || !fix.batch(&next.descriptor, RootAsk::State, take) {
                 break;
             }
             (batches, through) = (batches + 1, next.through);
@@ -764,8 +777,8 @@ impl<D> LaneCore<D> {
         let mut room_bytes = ROOT_BUILD_BYTES_SLICE;
         while built < batches {
             let Some(Commanded { descriptor, .. }) = self.ring.get(built as usize) else { break };
-            let cursor = builder.cursor();
-            match fix.batch(descriptor, cursor, |batch| builder.append(batch, room_bytes)) {
+            let ask = RootAsk::Slice(builder.cursor());
+            match fix.batch(descriptor, ask, |batch| builder.append(batch, room_bytes)) {
                 Ok(RootBuild::More { builder, bytes: _ }) => {
                     return State::Building(Building { builder, batches, built, through });
                 }
