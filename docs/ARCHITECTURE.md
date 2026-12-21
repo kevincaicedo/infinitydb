@@ -1690,7 +1690,8 @@ plus scripts for the rules a compiler cannot see: the crate dependency table,
 the cell denylist and clock ban, fault-point and `fsync` fail-stop rules,
 the panic policy and the inventory of release assertions, `SAFETY.md`
 inventories and unsafe crate roots, test-only features kept out of shipping
-builds, file length and line width, and lint ratchets. It compiles every
+builds, file length and line width, and lint ratchets. It also compares the
+committed website byte for byte with a fresh render. It compiles every
 fuzz target too. Each fuzz crate is a workspace of its own, so its fuzzing
 features never reach a shipping build and the root workspace's clippy and
 tests never compile it; a script checks every target on the pinned toolchain
@@ -1702,7 +1703,10 @@ fail on exit 126 or 127 (a command that could not run); the Python fixtures
 it runs for the dependency table, the `SAFETY.md` inventories and the
 documentation artifacts do not check those codes. `just check` also tests
 the slim `inf-server` library build, and CI builds it and checks that its
-symbols contain no document or query code.
+symbols contain no document or query code. CI runs the lines of `just check`
+on every pull request; the self-test compares the workflows with the recipe,
+and a line that only one of them runs is red without a row that gives the
+reason.
 
 ### Exit gates
 
