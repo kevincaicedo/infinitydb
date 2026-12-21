@@ -78,10 +78,15 @@ mod frame_walk;
 mod hand_over;
 mod section_walk;
 mod tier_map;
+mod unattested;
+
 use frame_walk::cursor::FrameCursor;
 use frame_walk::{WalkEnd, YieldKind};
 use hand_over::{HandOverStage, ResumeFrom};
 use tier_map::{MapThen, TierMapWalk};
+use unattested::AttestedEnd;
+pub use unattested::Unattested;
+pub(crate) use unattested::UnsyncedRest;
 
 /// The recovery pipeline's phases as the outside sees them (M4.5-S39d):
 /// what each [`Recovery::step`] is about to do, typed so the driver can
@@ -708,7 +713,9 @@ pub fn open_cell_log<F: SegmentFs + Clone>(
 ) -> io::Result<(SegmentRotor<F>, RecoverStats, Option<RecoveredManifest>)> {
     let mut recovery = Recovery::unpinned(fs, cell, cfg, anchor, now, std::rc::Rc::clone(census));
     while recovery.step(ks, u64::MAX)? == RecoveryProgress::Working {}
-    Ok(recovery.finish())
+    let RecoveredLog { rotor, unattested, stats, seed } = recovery.finish();
+    unattested::sync_inline(unattested, &rotor)?;
+    Ok((rotor, stats, seed))
 }
 
 use crate::readahead::{ReadAheadFile, ReadAheadFs};
@@ -884,6 +891,8 @@ pub struct Recovery<F: SegmentFs> {
     /// continuity state (epoch monotone; seq +1 within an epoch, 1 at an
     /// epoch step; covered_lsn nondecreasing within an epoch).
     prev_stamp: Option<FrameStamp>,
+    /// The greatest watermark the applied frames carry (ADR-0243 D6).
+    attested_end: AttestedEnd,
     /// A v2 frame was replayed: a later v1 frame in the prefix is a named
     /// refusal (append order makes it unreachable — ADR-0031 D2).
     saw_v2: bool,
@@ -904,7 +913,7 @@ pub struct Recovery<F: SegmentFs> {
     /// Index of the resume segment, fixed in the Finish phase: the hole's
     /// segment when it holds data, else the last data-bearing segment.
     last_data: usize,
-    finished: Option<(SegmentRotor<F>, Option<RecoveredManifest>)>,
+    finished: Option<Finished<F>>,
     /// Recovered tiered namespaces during replay (ADR-0174): each one's
     /// boot replay machine, holding its pipeline and the creation-mode
     /// handles, plus the extent sweep seed — every tiered namespace of the
@@ -1105,6 +1114,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             barrier_dirs: None,
             ick_credited: 0,
             prev_stamp: None,
+            attested_end: AttestedEnd::default(),
             saw_v2: false,
             residue_stop: false,
             max_prefix_epoch: 0,
@@ -1375,9 +1385,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// # Panics
     /// If recovery has not reported [`RecoveryProgress::Complete`].
     #[must_use]
-    pub fn finish(self) -> (SegmentRotor<F>, RecoverStats, Option<RecoveredManifest>) {
-        let (rotor, seed) = self.finished.expect("recovery complete before finish()");
-        (rotor, self.stats, seed)
+    pub fn finish(self) -> RecoveredLog<F> {
+        let Finished { rotor, unattested, seed } =
+            self.finished.expect("recovery complete before finish()");
+        RecoveredLog { rotor, unattested, stats: self.stats, seed }
     }
 
     fn step_start(&mut self, ks: &mut Keyspace) -> io::Result<RecoveryProgress> {
@@ -1618,7 +1629,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 } else {
                     SegmentRotor::create_fresh(fs, self.log_dir.clone(), self.cfg.geometry)
                 };
-                self.finished = Some((rotor.map_err(io_invalid)?, None));
+                let rotor = rotor.map_err(io_invalid)?;
+                self.finished =
+                    Some(Finished { rotor, unattested: Unattested::none(), seed: None });
                 self.phase = Phase::Complete;
                 Ok(())
             }
@@ -1859,6 +1872,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         self.saw_v2 = true;
         self.max_prefix_epoch = self.max_prefix_epoch.max(stamp.epoch);
         self.prev_stamp = Some(stamp);
+        self.attested_end.raise(stamp);
         Ok(StampVerdict::Replay)
     }
 
@@ -2219,13 +2233,36 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             .manifest
             .as_ref()
             .map(|m| RecoveredManifest { ckpt_id: m.ckpt_id, begin_lsn: m.begin_lsn });
-        self.finished = Some((rotor, seed));
+        // The rotor's active segment is the one the log resumes in: the run
+        // is what lies ahead of it with data no applied stamp covers.
+        let ends = self.ends.iter().map(|(end, _)| *end);
+        let unattested = unattested::of_replay(&self.segments, ends, self.attested_end, &rotor)?;
+        self.finished = Some(Finished { rotor, unattested, seed });
         self.phase = Phase::Complete;
         let phases = &mut self.stats.phases;
         phases.replay_bytes = self.bytes_consumed.saturating_sub(phases.ckpt_bytes);
         phases.replay_frames = self.stats.frames;
         Ok(())
     }
+}
+
+/// What a finished recovery holds until [`Recovery::finish`] takes it.
+struct Finished<F: SegmentFs> {
+    rotor: SegmentRotor<F>,
+    unattested: Unattested<F::File>,
+    seed: Option<RecoveredManifest>,
+}
+
+/// A recovered cell log: what [`Recovery::finish`] hands the durable plane.
+pub struct RecoveredLog<F: SegmentFs> {
+    /// The rotor, open at the resume point under the resumed life's epoch.
+    pub rotor: SegmentRotor<F>,
+    /// The replayed segments whose bytes no barrier is known to have covered:
+    /// the boot's barriers spend it.
+    pub unattested: Unattested<F::File>,
+    pub stats: RecoverStats,
+    /// The published manifest's checkpoint and begin, if one was read.
+    pub seed: Option<RecoveredManifest>,
 }
 
 /// Where the log resumes after replay (the finish's evidence verdict).

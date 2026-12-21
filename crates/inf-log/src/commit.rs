@@ -92,9 +92,9 @@
 //!
 //! **The ledger's classes.** Every entry's reason belongs to one
 //! [`LedgerClass`], and each class holds at most its budget unfolded
-//! (`crate::limits`): boot 5, the rotation's seal 1, prealloc barriers 2
+//! (`crate::limits`): boot 7, the rotation's seal 1, prealloc barriers 2
 //! and zero-fill barriers 2, extent 16 (the extent-seal window, below, is
-//! that class's count), write-through 16 and discretionary 2 — 44 in all,
+//! that class's count), write-through 16 and discretionary 2 — 46 in all,
 //! the ledger's cap, so the ledger is never full on its own. A class is
 //! read before its entry exists: a rotation whose previous seal has not
 //! folded holds its frame ([`Hold::SealUnfolded`]: the seal holds the old
@@ -180,11 +180,11 @@ pub enum SyncReason {
     /// primed. Only fires when a slot remains reserved for the LOG step's
     /// linked sync (`flush_bound ≥ 2`).
     Completion,
-    /// Boot-metadata barrier (M2.5-S01): a driver-ridden fdatasync on a
-    /// boot directory handle or the fresh segment fd, registered at the
-    /// head of the ledger so the done-prefix rule fences every durable
-    /// ack behind boot-metadata durability; these barriers do not hold
-    /// boot-ready.
+    /// A boot barrier: a driver-ridden fdatasync on a boot directory handle,
+    /// a replayed segment no stamp attests or the active segment,
+    /// registered at the head of the ledger so the done-prefix rule fences
+    /// every durable ack behind what the boot read being durable; these
+    /// barriers do not hold boot-ready.
     BootBarrier,
     /// Prealloc-metadata barrier (M2.5-S01): the deferred next-segment
     /// prealloc's log-dir fdatasync, registered **coverage-neutral** at
@@ -215,8 +215,8 @@ pub enum SyncReason {
 /// its frame, the other two skip a MAINTAIN tick).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LedgerClass {
-    /// Boot-metadata barriers: the boot directories' and the fresh
-    /// segment's, all registered before the first frame.
+    /// The boot's barriers: its directories', the un-attested segments' and
+    /// the active segment's, all registered before the first frame.
     Boot,
     /// A rotation's seal: one unfolded at a time.
     Seal,
@@ -524,9 +524,10 @@ enum HeldHandle<File> {
     /// Deferred-seal write handle: dropped when the covering sync
     /// completes — seal durability and handle drop coincide (ADR-0013 D4).
     Seal(SealHandoff<File>),
-    /// Boot-barrier directory handle (M2.5-S01): the fd the barrier
-    /// fdatasync targets must stay open until its `Synced` arrives.
-    Dir(File),
+    /// A boot or prealloc barrier's handle, a directory's or an
+    /// un-attested segment's: the fd its fdatasync targets stays open until
+    /// its `Synced` arrives.
+    Barrier(File),
     /// Sealed blob extent's file handle (ADR-0061 D3): held open until
     /// the barrier's `Synced` — the token was constructed deferred, so
     /// this fdatasync is the extent's durability act.
@@ -1143,28 +1144,54 @@ impl<File: SegmentFile> GroupCommit<File> {
         ticket
     }
 
-    /// Register one boot-metadata barrier (M2.5-S01): a driver-ridden
-    /// fdatasync on a boot directory handle (`held = Some`) or the active
-    /// segment fd (`held = None`, the rotor owns it). `floor` is the
-    /// append cursor at enable time — at or below everything a future
-    /// frame or sync will cover, so the done-prefix rule fences every
-    /// durable ack behind the barriers. Covers zero log bytes: nothing
-    /// was promised yet.
+    /// Registers one boot barrier: a driver-ridden fdatasync on a boot
+    /// directory handle or an un-attested segment (`held = Some`) or on the
+    /// active segment (`held = None`, the rotor owns it). `covers` is at or
+    /// below everything a future frame or sync will cover, so the
+    /// done-prefix rule fences every durable ack behind the barriers. The
+    /// watermark takes it at this entry's own fold, so only the last of the
+    /// boot's entries may cover a byte (ADR-0243 D2). No byte of this life
+    /// is promised by it.
     ///
     /// # Panics
     /// If any frame was queued or any fsync completed first — barriers
     /// belong at the head of the ledger, before durable traffic exists.
     pub fn register_boot_barrier(
         &mut self,
-        floor: Lsn,
+        covers: Lsn,
         held: Option<File>,
         now: Nanos,
     ) -> FsyncTicket {
         assert_eq!(self.stats.frames_queued, 0, "boot barriers register before any frame");
         assert!(self.durable_up_to.is_none(), "boot barriers register before any completion");
         self.stats.fsyncs_boot_barrier += 1;
-        let held = held.map_or(HeldHandle::None, HeldHandle::Dir);
-        self.push_pending(floor, 0, now, SyncReason::BootBarrier, held)
+        let held = held.map_or(HeldHandle::None, HeldHandle::Barrier);
+        self.push_pending(covers, 0, now, SyncReason::BootBarrier, held)
+    }
+
+    /// The sync under boot entry `ticket` returned and the entry goes on
+    /// with a further segment: its handle closes, the entry stays unfolded.
+    ///
+    /// # Panics
+    /// On a ticket that is no boot entry still out.
+    pub fn release_boot_handle(&mut self, ticket: FsyncTicket) {
+        *self.boot_handle_mut(ticket) = HeldHandle::None;
+    }
+
+    /// Boot entry `ticket` syncs `segment` next: the ledger holds the file
+    /// until that sync's `Synced`.
+    ///
+    /// # Panics
+    /// As [`Self::release_boot_handle`].
+    pub fn hold_boot_segment(&mut self, ticket: FsyncTicket, segment: File) {
+        *self.boot_handle_mut(ticket) = HeldHandle::Barrier(segment);
+    }
+
+    fn boot_handle_mut(&mut self, ticket: FsyncTicket) -> &mut HeldHandle<File> {
+        let entry = self.pending_mut(ticket).expect("a boot entry that goes on is unfolded");
+        assert_eq!(entry.reason, SyncReason::BootBarrier, "only a boot entry goes on");
+        assert!(!entry.done, "a completed entry does not go on");
+        &mut entry.held
     }
 
     /// Register one deferred-prealloc metadata barrier (M2.5-S01): a
@@ -1183,7 +1210,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             covers_bytes,
             now,
             SyncReason::PreallocBarrier,
-            HeldHandle::Dir(dir),
+            HeldHandle::Barrier(dir),
         )
     }
 
@@ -3039,8 +3066,8 @@ mod tests {
 
     /// Every class at its budget at once, through the registrations the
     /// plane makes, behind one undone boot barrier at a FLUSH bound of 2:
-    /// 5 boot, 1 seal, 2 prealloc, 2 zero-fill, 16 extent, 16
-    /// write-through and 2 discretionary entries, 44 in all — the ledger's
+    /// 7 boot, 1 seal, 2 prealloc, 2 zero-fill, 16 extent, 16
+    /// write-through and 2 discretionary entries, 46 in all — the ledger's
     /// cap, which then admits no more. The discretionary edge: the first
     /// and second linked syncs are planned, the third is refused (`Plain`,
     /// and no standalone is due).
@@ -3111,9 +3138,9 @@ mod tests {
     }
 
     /// The ledger's cap admits the classes' budgets together: a holder of
-    /// its `Cap` takes the 43rd and the 44th entry (the budgets' sum, every
-    /// class at its budget) and refuses the 45th. Under the cap-minus-one
-    /// plant it refuses the 44th, by this test's own token.
+    /// its `Cap` takes the 45th and the 46th entry (the budgets' sum, every
+    /// class at its budget) and refuses the 47th. Under the cap-minus-one
+    /// plant it refuses the 46th, by this test's own token.
     #[test]
     fn the_ledger_cap_admits_every_class_at_its_budget() {
         let plans: u32 = LedgerClass::ALL.iter().map(|class| class.budget()).sum();
@@ -3128,7 +3155,7 @@ mod tests {
             };
             slot.publish(0);
         }
-        assert!(matches!(ledger.reserve(), Reserved::Full), "the 45th entry is refused");
+        assert!(matches!(ledger.reserve(), Reserved::Full), "the 47th entry is refused");
     }
 
     /// Every reason has a class in `ALL`, and the classes' order is the

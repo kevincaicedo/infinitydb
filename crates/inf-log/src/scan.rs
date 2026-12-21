@@ -47,9 +47,9 @@ pub fn create_cell_dirs<F: SegmentFs>(fs: &F, shard_dir: &Path) -> io::Result<Ce
 
 /// The boot barriers' directory handles (M2.5-S01): the log, checkpoint
 /// and shard directories and the shard's parent when it exists — at most
-/// [`BOOT_DIRS_MAX`] by its fields, so these barriers and the fresh
-/// segment's own make the ledger's boot class at most its budget
-/// (`LEDGER_BOOT_ENTRIES`) by type.
+/// [`BOOT_DIRS_MAX`] by its fields, so these barriers, the un-attested
+/// segments' two and the active segment's make the ledger's boot class at
+/// most its budget (`LEDGER_BOOT_ENTRIES`) by type.
 pub struct BootDirs<File> {
     log: File,
     ckpt: File,

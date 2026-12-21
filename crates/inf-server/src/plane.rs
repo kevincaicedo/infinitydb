@@ -1392,7 +1392,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 let fs = boot.fs;
                 let barrier_dirs = boot.rec.take_boot_barrier_dirs();
                 let recovered_tiers = boot.rec.take_recovered_tiers();
-                let (rotor, stats, seed) = boot.rec.finish();
+                let crate::recover::RecoveredLog { rotor, unattested, stats, seed } =
+                    boot.rec.finish();
                 match self.enable_durable(fs, &boot.cfg, boot.cell_id, rotor, seed) {
                     Ok(()) => {
                         // Recovered tiered namespaces' plane half
@@ -1409,7 +1410,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                         // done-prefix rule; ready flips now, without
                         // waiting on the device.
                         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
-                            cell.arm_boot_barriers(cx, barrier_dirs);
+                            cell.arm_boot_barriers(cx, barrier_dirs, unattested);
                             // The durable plane exists from here: its tick
                             // starts, once (ADR-0154 D4).
                             cell.arm_everysec(cx);

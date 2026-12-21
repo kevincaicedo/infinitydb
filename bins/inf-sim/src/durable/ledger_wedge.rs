@@ -35,7 +35,7 @@
 //!   counters read;
 //! - the hold counter's wiring: the main leg counts a seal hold, the control
 //!   none (`wedge-hold-uncounted`);
-//! - the ledger's unfolded entries stay within its cap of 44 (a wiring read:
+//! - the ledger's unfolded entries stay within its cap of 46 (a wiring read:
 //!   no construction here passes it; its evidence is the ledger's own edge
 //!   test, token `ledger-edge-short`), token `wedge-ledger-over`.
 //!

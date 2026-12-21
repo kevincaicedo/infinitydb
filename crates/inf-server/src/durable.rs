@@ -27,10 +27,10 @@ use inf_foundation::limits::DEQUE_BACKING_BYTES_MAX;
 use inf_foundation::time::Nanos;
 use inf_log::fs::SegmentFs;
 use inf_log::{
-    BootDirs, Due, FRAME_ALIGN, FillSource, FrameBarrier, FrameBuilder, FrameId, FramePlan,
-    FsyncClass, FsyncTicket, GroupCommit, Hold, IdxSidecarMeta, LedgerClass, LogGeometry, Lsn,
-    MutationEffect, NsId, RecordView, SealPlan, SealedDisposal, SegmentRotor, StagingRing,
-    SyncAsker, ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
+    Due, FRAME_ALIGN, FillSource, FrameBarrier, FrameBuilder, FrameId, FramePlan, FsyncClass,
+    FsyncTicket, GroupCommit, Hold, IdxSidecarMeta, LedgerClass, LogGeometry, Lsn, MutationEffect,
+    NsId, RecordView, SealPlan, SealedDisposal, SegmentRotor, StagingRing, SyncAsker,
+    ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
 };
 use inf_runtime::lines::{self, LINE_LATE};
 use inf_runtime::{
@@ -51,6 +51,7 @@ use crate::log_bytes;
 
 pub(crate) mod ack_class;
 mod admission;
+mod boot;
 mod ckpt;
 mod extent_window;
 #[cfg(inf_canary_stage_past_footer)]
@@ -744,6 +745,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// The zero-fill barrier's ticket while in flight: its `Synced` makes
     /// the next segment ready.
     zero_fill_ticket: Option<FsyncTicket>,
+    /// The un-attested segments whose boot syncs are out or owed.
+    boot_run: boot::BootRun,
     /// Tripwire state (ADR-0086 D7): the probed reference and the number
     /// of consecutive everysec windows over 3× it.
     fua_p50_us_probed: u64,
@@ -907,6 +910,7 @@ impl<F: SegmentFs> DurableCell<F> {
             sentinel_window: AlignedBox::new(FRAME_ALIGN as usize),
             sentinel_builder: FrameBuilder::with_capacity(FRAME_ALIGN as usize),
             zero_fill_ticket: None,
+            boot_run: boot::BootRun::default(),
             fua_p50_us_probed,
             fua_degraded_windows: 0,
             fua_tick_count_prev: 0,
@@ -951,32 +955,6 @@ impl<F: SegmentFs> DurableCell<F> {
             fsyncs_last_sec: 0,
             acks_last_sec: 0,
             failed: false,
-        }
-    }
-
-    /// Arm the boot-metadata barriers (M2.5-S01): one driver-ridden
-    /// fdatasync per boot directory handle plus one on the active segment
-    /// fd, registered at the head of the commit ledger so the done-prefix
-    /// rule fences every durable ack (and the manifest's watermark guard)
-    /// behind boot-metadata durability. Boot-ready never waits on them —
-    /// that is the fix for the ADR-0022 D7 wedge: the old blocking
-    /// dir-fsyncs could stall a reactor thread for minutes behind foreign
-    /// journal writeback. Barrier failure surfaces as an fsync-error CQE
-    /// → fail-stop (§8.4), same as any durability sync.
-    pub fn arm_boot_barriers(&mut self, cx: &mut LoopCx<'_>, dirs: Option<BootDirs<F::File>>) {
-        let floor = self.rotor.append_cursor();
-        for handle in dirs.into_iter().flat_map(BootDirs::into_handles) {
-            // Fd-less tiers (MemFs) have process-KILL physics — completed
-            // writes survive by construction, so they carry no barriers.
-            let Some(fd) = inf_log::fs::SegmentFile::raw_fd(&handle) else { continue };
-            let ticket = self.commit.register_boot_barrier(floor, Some(handle), cx.now);
-            self.budget.charge(IoClass::LogFrame, 0, 1); // ledger-class barrier (ADR-0088 D7)
-            cx.push(IoOp::Fdatasync { fd, token: fsync_token(ticket) });
-        }
-        if let Some(fd) = self.rotor.active_raw_fd() {
-            let ticket = self.commit.register_boot_barrier(floor, None, cx.now);
-            self.budget.charge(IoClass::LogFrame, 0, 1); // ledger-class barrier (ADR-0088 D7)
-            cx.push(IoOp::Fdatasync { fd, token: fsync_token(ticket) });
         }
     }
 
@@ -1091,6 +1069,7 @@ impl<F: SegmentFs> DurableCell<F> {
         // in a slice that makes no offer.
         self.ckpt.block_wait.observed(cx.now);
         self.write_through_wanted = write_through_wanted;
+        self.sync_boot_run(cx);
         // The rotation class's prealloc budget, read before the file
         // exists: at the budget the prealloc skips the tick.
         if self.rotor.next_ready().is_none() && !self.commit.class_has_room(LedgerClass::Prealloc) {
@@ -1612,6 +1591,9 @@ impl<F: SegmentFs> DurableCell<F> {
             // pre-zeroed and ready (ADR-0086 D4).
             self.zero_fill_ticket = None;
             self.rotor.note_zero_fill_synced();
+        }
+        if self.boot_run_goes_on(ticket) {
+            return;
         }
         let watermark = self.commit.on_fsync_complete(ticket, cx.now);
         // Canary: the fold hands its freed units out at once.
