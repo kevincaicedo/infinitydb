@@ -1060,10 +1060,10 @@ fn live_instance(ks: &mut Keyspace) -> u64 {
     ks.with_scan(NS, T0, |view| view.live_instance().get()).expect("the store exists")
 }
 
-/// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4): over documents of
-/// `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent `work` 17 at a
-/// record's slot pays the record whole, so it moves and spends at most the
-/// quota. Planted (`ql_unpaid_at_start`), it is handed what its work has
+/// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4, A1.3): over
+/// documents of `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent
+/// `work` 17 at a record's slot pays the record whole, so it moves and spends
+/// at most the quota and its program's reading. Planted (`ql_unpaid_at_start`), it is handed what its work has
 /// left, stops before the record, and answers its own position.
 fn a_leg_at_its_start_pays_its_record(vm: &inf_query::predicate::PredicateVm) {
     let whole = u64::from(QUOTA) - 2;
@@ -1092,7 +1092,8 @@ fn a_leg_at_its_start_pays_its_record(vm: &inf_query::predicate::PredicateVm) {
     let (pks, next, work) = scan_docs(&mut ks, Some(at_record), Some(vm), (17, 100));
     assert_ne!(next, Some(at_record), "a leg sent 17 answers its own position");
     assert_eq!(pks, record, "a leg at its start pays its record whole");
-    assert!(work.spent() <= u64::from(QUOTA), "a leg at its start spent {}", work.spent());
+    let whole = u64::from(QUOTA) + work.reading();
+    assert!(work.spent() <= whole, "a leg at its start spent {} of {whole}", work.spent());
 }
 
 /// Every boundary leg over `docs`, each from a home's boundary under the

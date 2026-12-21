@@ -20,6 +20,7 @@
 //! Every residual a leg runs is judged in one place, [`judge`], which takes
 //! the leg's one work counter and charges it the record's steps at the
 //! scale (ADR-0245 D7): a rows leg's is its pager's, a scan leg's its walk's.
+//! The counter opens with the leg's reading of its program spent (A1.2).
 //! A record the leg cannot pay from what it has left is left whole for the
 //! next leg; one no leg can pay, its whole cap spent, is the statement's
 //! error. A point, a stub's fetch and an index count leg judge under the
@@ -212,14 +213,22 @@ enum Record {
 }
 
 /// A charged leg's answer and its work counter at its end: the units it
-/// spent, its walk's or its pager's and its residual's, on its answer and
-/// on its error alike (ADR-0245 D7.6). The cell that ran a `.SCAN` leg
+/// spent, its program's reading, its walk's or its pager's and its
+/// residual's, on its answer and on its error alike (ADR-0245 D7.6, A1.2). The cell that ran a `.SCAN` leg
 /// paces its next leg by them (ADR-0241 D6); they cross no wire.
 #[must_use]
 #[derive(Debug)]
 pub struct Spent<T> {
     pub outcome: Result<T, LegError>,
     pub work: LegWork,
+}
+
+/// The work units a charged leg's reading of its program costs, spent before
+/// its first group or entry (ADR-0245 A1.1): its residual's, and none with no
+/// residual.
+#[must_use]
+pub fn reading_of(residual: Option<&PredicateVm>) -> u64 {
+    residual.map_or(0, |vm| vm.program().reading_units())
 }
 
 /// Whose work a [`judge`] charges (ADR-0245 D7.2): a charged leg's one
@@ -281,7 +290,7 @@ impl LegCharge<'_> {
 /// Runs one leg on `view`'s tree into `sink`. `meter` is the command's,
 /// one a leg. On `Ok` the sink was closed, and its answer is returned; on
 /// an error it is dropped unclosed. Either way the leg's work counter comes
-/// back with its units, its entries and its residual's.
+/// back with its units, its program's reading, its entries and its residual's.
 ///
 /// # Errors
 /// [`LegError`]: the statement's typed error, or `Found` for the gate.
@@ -297,11 +306,12 @@ pub fn run_leg<S: LegSink>(
         (position, r.seek)
     });
     let resume_at = resume.as_ref().map(|(position, seek)| (position, *seek));
-    let pager = RangePager::new(request.lo, request.hi, resume_at, view.key_type(), QL_SCAN_QUOTA);
-    let mut pager = match pager {
+    let reading = reading_of(request.residual);
+    let (lo, hi, key_type) = (request.lo, request.hi, view.key_type());
+    let mut pager = match RangePager::new(lo, hi, resume_at, key_type, QL_SCAN_QUOTA, reading) {
         Ok(pager) => pager,
         Err(PageError::BadResumeKey) => {
-            let work = LegWork::new(u64::from(QL_SCAN_QUOTA.get()), LegWork::READING_UNCHARGED);
+            let work = LegWork::new(u64::from(QL_SCAN_QUOTA.get()), reading);
             return Spent { outcome: Err(LegError::BadResumeKey), work };
         }
     };
@@ -313,9 +323,10 @@ pub fn run_leg<S: LegSink>(
     let mut leg = Leg::new(sink);
     let end = rows(view, request, meter, (&mut pager, &mut leg), within);
     let work = pager.work().clone();
-    // ADR-0245 I1; the cap's plant pays a record at its start past the quota.
+    // ADR-0245 I1, a rows leg's first record at its start; the cap's plant
+    // pays that record past the quota and the reading.
     debug_assert!(
-        cfg!(inf_canary_ql_fuel_cap_built) || within_work(&work, false),
+        cfg!(inf_canary_ql_fuel_cap_built) || within_work(&work, true),
         "a rows leg past its work"
     );
     Spent { outcome: end.map(|end| leg.ended(end)), work }
@@ -371,17 +382,19 @@ fn rows<S: LegSink>(
     }
 }
 
-/// ADR-0245 I1: a charged leg spends at most the work it was sent, or the
-/// quota if it paid a record at its start, but for one record's late units,
-/// its meter part (D7.6).
+/// ADR-0245 I1: a charged leg spends at most its counter's limit, or the
+/// quota and its program's reading if it paid a record at its start, which is
+/// judged under the whole cap whatever the reading left; but for one record's
+/// late units, its meter part (D7.6, A1.3).
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "bound: a leg's limit is a u32 quota and a debit's late part at most the \
+    reason = "bound: a leg's limit is a u32 quota, or its reading and a group's work, a reading \
+              under the quota (const-asserted in `limits`), and a debit's late part at most the \
               command's meter, 2^22: far under u64"
 )]
 fn within_work(work: &LegWork, paid_at_start: bool) -> bool {
-    let quota = u64::from(QL_SCAN_QUOTA.get());
-    let bound = if paid_at_start { work.limit().max(quota) } else { work.limit() };
+    let whole = u64::from(QL_SCAN_QUOTA.get()) + work.reading();
+    let bound = if paid_at_start { work.limit().max(whole) } else { work.limit() };
     work.spent() <= bound + work.late()
 }
 
@@ -466,9 +479,11 @@ pub fn run_count_leg(
         .resume
         .map(|(key, pk)| PagePosition { key: key.to_vec(), entry_ref: view.entry_ref_of(pk) });
     let resume_at = resume.as_ref().map(|position| (position, Seek::After));
-    let mut pager =
-        RangePager::new(request.lo, request.hi, resume_at, view.key_type(), request.bound)
-            .map_err(|PageError::BadResumeKey| LegError::BadResumeKey)?;
+    // Its bound counts entries, exact by its reader's check, so its reading is
+    // not charged (ADR-0245 A1.2).
+    let (lo, hi, uncharged) = (request.lo, request.hi, LegWork::READING_UNCHARGED);
+    let pager = RangePager::new(lo, hi, resume_at, view.key_type(), request.bound, uncharged);
+    let mut pager = pager.map_err(|PageError::BadResumeKey| LegError::BadResumeKey)?;
     let mut leg = CountLeg {
         end: CountLegEnd::Exhausted,
         matched: 0,
@@ -982,8 +997,8 @@ pub fn run_scan_leg<'a, S: ScanSink>(
     meter: &mut LegMeter,
     sink: S,
 ) -> Spent<S::Closed> {
-    let budget =
-        ScanBudget { work: request.work, reading: LegWork::READING_UNCHARGED, soft: QL_SCAN_SOFT };
+    let reading = reading_of(request.residual);
+    let budget = ScanBudget { work: request.work, reading, soft: QL_SCAN_SOFT };
     let meter = meter.entries();
     let mut leg = ScanLeg { sink, request, meter, held: 0, error: None, started: false };
     let (stop, work) = view.walk(from, budget, &mut leg);
@@ -1007,8 +1022,8 @@ pub fn run_scan_leg<'a, S: ScanSink>(
 
 /// ADR-0245 I1 at a scan leg's end. Two plants break it on purpose, so the
 /// leg's test must be what sees them: the cap read as its old value pays a
-/// record at its start past the quota, and the start flag at a boundary
-/// pays one past what the leg was sent.
+/// record at its start past the quota and the reading, and the start flag at
+/// a boundary pays one past what the leg was sent.
 fn scan_within_work(work: &LegWork, started: bool) -> bool {
     cfg!(inf_canary_ql_fuel_cap_built)
         || cfg!(inf_canary_scan_start_flag_at_boundary)
@@ -1090,17 +1105,17 @@ impl<'a> ScanVisitor<'a> for ScanCountLeg<'_, '_> {
         }
     }
 
-    /// A count leg is bounded by work alone, its residual's units among it,
-    /// which the walk's own soft mark reads (ADR-0245 D5).
+    /// A count leg is bounded by work alone, its reading and its residual's
+    /// units among it, which the walk's own soft mark reads (ADR-0245 D5).
     fn soft_reached(&self, _: SoftMark) -> bool {
         false
     }
 }
 
 /// Runs one `.SCAN` `COUNT(*)` leg on `view`'s table from `from` under
-/// `work`: it buffers nothing and is bounded by work alone, its residual's
-/// units among it; with its work counter, the units it spent, on its
-/// answer and its error alike.
+/// `work`: it buffers nothing and is bounded by work alone, its program's
+/// reading and its residual's units among it; with its work counter, the
+/// units it spent, on its answer and its error alike.
 ///
 /// # Errors
 /// The residual's [`LegError::Predicate`].
@@ -1111,7 +1126,7 @@ pub fn run_scan_count_leg<'a>(
     work: ScanWork,
     meter: &mut LegMeter,
 ) -> Spent<ScanCount<'a>> {
-    let budget = ScanBudget { work, reading: LegWork::READING_UNCHARGED, soft: QL_SCAN_SOFT };
+    let budget = ScanBudget { work, reading: reading_of(residual), soft: QL_SCAN_SOFT };
     let meter = meter.entries();
     let mut leg =
         ScanCountLeg { residual, meter, matched: 0, examined: 0, error: None, started: false };
