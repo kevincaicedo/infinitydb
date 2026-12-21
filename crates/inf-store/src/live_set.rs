@@ -91,8 +91,10 @@ impl FileLiveSet {
 /// One tiered namespace's live-set bookkeeping on one cell (L1).
 pub struct LiveSet {
     /// Address-ordered (equivalently: id-ordered — both monotone in
-    /// flush order). Small (one entry per ~1 GiB tier file); deaths
-    /// binary-search it.
+    /// flush order). One entry per tier file. A file seals at each ring wrap
+    /// or at 1 GiB, whichever comes first. With no `DISK-BUDGET`, the default,
+    /// nothing bounds the count at write; a manifest that names more than 2²⁰
+    /// files of one namespace is refused at decode. Deaths binary-search it.
     files: Vec<FileLiveSet>,
     /// Dead spans at or above `coverage_end` — records that died before
     /// their range filed. Keyed by span start; non-overlapping (a record

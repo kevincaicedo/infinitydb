@@ -107,9 +107,10 @@ const DRY_STEPS_PER_MEMBER: u32 = 2;
 const NS_DRY_STEP_LIMIT: u32 = 8;
 /// Replay displacement-register bound (ADR-0059 D9): one displacing
 /// mutation stages at most `RELOC_ORIGIN_CAP + 1` markers, so a longer
-/// run inside one pairing is corrupt input, not load. Public so the
-/// plane checks the run it is about to stage against the bound recovery
-/// enforces (ADR-0093 A11) instead of restating it.
+/// run inside one pairing is corrupt input, not load. Public for the plane
+/// (ADR-0093 A11): the delete run checks its run against it and the twin
+/// scratch is sized from it; the write admission (`staged_worst`) restates it
+/// as the literal `4 * marker`.
 pub const DISPLACE_REGISTER_CAP: usize = 4;
 
 /// Per-cell pressure configuration (pushed from the typed CONFIG store
@@ -402,12 +403,11 @@ impl Drop for Keyspace {
 }
 
 impl Keyspace {
-    /// `cfg.evict_seed` seeds the per-db eviction streams (vary it per cell
-    /// — L7: all randomness is injected).
-    /// An uncataloged keyspace (ADR-0189 D4): a model's, a planeless
-    /// tier's or a test's, whose namespace mutators take no receipt. Its
-    /// hold table's capped containers register on `census`, the cell's
-    /// (ADR-0163 D2).
+    /// `cfg.evict_seed` seeds the per-db eviction streams. No caller varies it
+    /// per cell: it is 0 in every shipped and simulated construction. An
+    /// uncataloged keyspace (ADR-0189 D4): a model's, a planeless tier's or a
+    /// test's, whose namespace mutators take no receipt. Its hold table's
+    /// capped containers register on `census`, the cell's (ADR-0163 D2).
     ///
     /// No server hosts it, so its hold table has no owner records and no
     /// remote stream exists (ADR-0229 D9).
@@ -898,10 +898,11 @@ impl Keyspace {
 
     /// Recomputes the cached pressure flags — global and per-namespace
     /// (ADR-0068 D5: the per-ns flags cache at the same touch points).
-    /// Called after mutations (cheap: a few loads per materialized store;
-    /// the global half short-circuits when no limit is set). Per-ns
-    /// comparisons include the namespace's index-tree bytes (ADR-0216
-    /// D12 — index growth tightens the document budget).
+    /// Called after mutations. The per-namespace half folds each budgeted
+    /// named store's `used_bytes()` and index memory on every call; the global
+    /// half short-circuits when no limit is set. Per-ns comparisons include
+    /// the namespace's index-tree bytes (ADR-0216 D12 — index growth tightens
+    /// the document budget).
     #[inline]
     pub fn refresh_pressure(&mut self) {
         self.over_limit =
@@ -1712,8 +1713,10 @@ impl Keyspace {
     /// the advance token a walker moves its cursor with.
     ///
     /// # Errors
-    /// Arena/bounds failures from the store and the typed replay refusals
-    /// of a tiered namespace (recovery fail-stop).
+    /// Arena/bounds failures from the store and the typed replay refusals of a
+    /// tiered namespace (recovery fail-stop), except on the `ExpireAt` arm:
+    /// `replay_expire_at` discards `expire`'s result, so an arena write
+    /// failure there is answered `Applied`.
     pub fn apply_record(
         &mut self,
         rec: &LogRecordView<'_>,
@@ -2152,14 +2155,10 @@ fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
     };
 }
 
-/// This cell's share of a per-namespace `MAXMEMORY` (ADR-0068 D2): the
-/// node-wide budget divides by the symmetric cell count exactly like the
-/// node `maxmemory`. `0` means "no budget" (the inheritance leg), so a
-/// budget smaller than the cell count floors at 1 byte per cell — a
-/// nonsense-tiny budget stays a budget, never accidentally unlimited.
 /// Install every declaration of `ns` into a store's attach block — the
 /// ADR-0139 D1 sync helper shared by materialization, DDL, and the seed
-/// resync. The registry validated each program at its trust boundary.
+/// resync. Each program was validated before it reached the registry: by
+/// `Keyspace::idx_create` at DDL and by the catalog decoder at boot.
 #[cfg(feature = "doc")]
 fn install_ns_attaches(
     indexes: &IndexRegistry,
@@ -2189,6 +2188,11 @@ fn validate_program_gate(_bytes: &[u8]) -> Result<(), IndexError> {
     Err(IndexError::InvalidProgram("indexes require the document engine (doc feature)"))
 }
 
+/// This cell's share of a per-namespace `MAXMEMORY` (ADR-0068 D2): the
+/// node-wide budget divides by the symmetric cell count exactly like the
+/// node `maxmemory`. `0` means "no budget" (the inheritance leg), so a
+/// budget smaller than the cell count floors at 1 byte per cell — a
+/// nonsense-tiny budget stays a budget, never accidentally unlimited.
 fn ns_budget_share(maxmemory: Option<u64>, shares: u64) -> u64 {
     maxmemory.map_or(0, |bytes| (bytes / shares.max(1)).max(1))
 }

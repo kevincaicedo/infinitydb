@@ -642,10 +642,11 @@ impl IndexRegistry {
         removed
     }
 
-    /// One catalog-state transition, ADR-0075 D3-checked. A rebuild
-    /// (`Ready → Backfilling`) must arrive with its generation already
-    /// bumped by the caller — asserted, because a same-generation rebuild
-    /// would let stale cursors and sidecars bind the new contents.
+    /// One catalog-state transition, checked by `can_transition` (ADR-0075
+    /// D3). The rebuild edge (`Ready → Backfilling`) is not one of them:
+    /// [`rebuild`](Self::rebuild) takes it with a new generation and refuses
+    /// one at or below the current, because a same-generation rebuild would
+    /// let stale cursors and sidecars bind the new contents.
     ///
     /// # Errors
     /// `Unknown` / the explicit `InvalidTransition`.
