@@ -1,7 +1,7 @@
 //! One RESP connection of a binary test: a command out, its whole reply in.
 #![allow(dead_code, reason = "test-only: each target uses the calls it needs")]
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -64,16 +64,9 @@ impl Client {
 
     /// Fills `bytes` from the reply to `parts`; a node that never answers is
     /// red at the hang bound, by the command it left waiting.
+    #[track_caller]
     fn read(&mut self, bytes: &mut [u8], parts: &[&[u8]]) {
-        if let Err(err) = self.0.read_exact(bytes) {
-            let command = String::from_utf8_lossy(parts[0]);
-            assert!(
-                err.kind() != ErrorKind::WouldBlock,
-                "no reply within {:?} to {command}",
-                hang::HANG
-            );
-            panic!("read of {command}'s reply: {err}");
-        }
+        hang::reply(Some(parts[0]), || self.0.read_exact(bytes));
     }
 
     pub fn ok(&mut self, parts: &[&[u8]]) {

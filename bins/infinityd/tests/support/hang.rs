@@ -4,7 +4,7 @@
 //! time. Included by `#[path]` from each test target that waits; never copied.
 #![allow(dead_code, reason = "a target that includes the helper uses a part of it")]
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -82,6 +82,31 @@ impl Deadline {
             );
         }
     }
+}
+
+/// Runs one read of a reply its peer owes, on a socket whose read timeout is
+/// [`HANG`]: a reply that never comes is red there, by `command` when the
+/// reader has it and at the line that asked (each reader between carries
+/// `#[track_caller]`), and it leaves the line every other wait leaves.
+#[track_caller]
+#[allow(clippy::disallowed_methods, reason = "test-only: a wait's wall-clock start")]
+pub fn reply<T>(command: Option<&[u8]>, read: impl FnOnce() -> std::io::Result<T>) -> T {
+    let _waits = Deadline { start: Instant::now(), bound: HANG, what: "a reply" };
+    match read() {
+        Ok(read) => read,
+        Err(err) => {
+            let command = command.map_or("the command sent here".into(), String::from_utf8_lossy);
+            let never = matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+            assert!(!never, "no reply within {HANG:?} to {command}");
+            panic!("the reply to {command}: {err}");
+        }
+    }
+}
+
+/// [`reply`] that fills `bytes`.
+#[track_caller]
+pub fn read_reply(from: &mut impl Read, bytes: &mut [u8]) {
+    reply(None, || from.read_exact(bytes));
 }
 
 /// Where a nextest run records its hangs: a file of its own, made by the first.
