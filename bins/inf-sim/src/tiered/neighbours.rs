@@ -17,6 +17,9 @@ use crate::driver::Clause;
 
 /// The pairs' hashtag as [`fill_batch`] takes it: the filler shares their cell.
 const TAG: &str = "shadow-collide";
+/// The phase's first filler batch: phase 7c fills the same cell under the same
+/// tag from batch 0, and each key here is new.
+const FIRST_BATCH: u64 = 1 << 20;
 /// Filler batches one cooling writes at most: 64 × 32 × 2 KiB on one cell,
 /// above the namespace's memory budget.
 const FILL_BATCHES_MAX: u64 = 64;
@@ -92,7 +95,7 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
     let owner = support::owner_cell(cx.scenario.cells, &inside[0].first);
     let client = MiniClient::connect(node, owner);
     let mut phase =
-        Phase { cx, node, owner, client, model: BTreeMap::new(), batches: 0, values: 0 };
+        Phase { cx, node, owner, client, model: BTreeMap::new(), batches: FIRST_BATCH, values: 0 };
     phase.expect(&[b"INF.NS", b"USE", NS_NAME], b"+OK\r\n")?;
     let before = phase.dbsize()?;
     for pair in inside.iter().chain(&rest) {
@@ -107,7 +110,7 @@ pub(super) fn phase_7f(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClien
     let halves = [phase.inside_the_read(&inside), phase.at_rest(&rest)];
     halves.into_iter().collect::<Verdict>()?;
     phase.read_back()?;
-    let live = phase.model.len() as u64 + phase.batches * late::FILL_KEYS;
+    let live = phase.model.len() as u64 + (phase.batches - FIRST_BATCH) * late::FILL_KEYS;
     let counted = phase.dbsize()? - before;
     if counted != live {
         bail!(phase, "NEIGHBOUR VIOLATION: DBSIZE counts {counted} keys of the phase, not {live}");
