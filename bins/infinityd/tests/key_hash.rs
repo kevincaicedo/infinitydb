@@ -159,7 +159,7 @@ impl Client {
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            deadline.check(|| "still loading after 60 s".to_owned());
+            deadline.check(|| "still loading".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness, not cell code
             std::thread::sleep(Duration::from_millis(20));
         }

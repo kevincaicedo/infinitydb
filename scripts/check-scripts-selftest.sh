@@ -12869,6 +12869,11 @@ nc_clock "43: a namespace prefix read as a time field is red" "1: .tiering_ns. n
 nc_clock "44: a marked namespace prefix is green" "green" '// nextest-clock: a namespace prefix (ns), no time
 name.starts_with("tiering_ns");
 '
+nc_clock "45: a literal wait of a libc poll is red" "1: .libc::poll. waits a literal" 'libc::poll(&mut poll, 1, 5_000);
+'
+nc_clock "46: a libc poll at the hang bound, or that waits none, is green" "green" 'libc::poll(&mut poll, 1, hang_ms);
+libc::poll(&mut poll, 1, 0);
+'
 nc_tree # 16: the helper at its path is the one file the rule leaves out
 mkdir -p "$NC_DIR/bins/infinityd/tests/support"
 printf 'let d = Instant::now() + HANG;\n' >"$NC_DIR/bins/infinityd/tests/support/hang.rs"

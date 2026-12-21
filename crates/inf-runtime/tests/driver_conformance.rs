@@ -675,7 +675,7 @@ fn events_through_closed(
     let mut seen: Vec<(usize, Event)> = Vec::new();
     let mut enter = 0;
     while !seen.iter().any(|&(_, event)| event == Event::Closed) {
-        deadline.check(|| format!("no Closed in 5 s: {seen:?}"));
+        deadline.check(|| format!("no Closed: {seen:?}"));
         let reaped = rig.reap_once();
         let events = events_of(&mut rig.pool, reaped, recv, close);
         seen.extend(events.into_iter().map(|event| (enter, event)));
@@ -768,14 +768,15 @@ fn close_with_receive_posts_no_recv_after_closed() {
     drop(client);
 }
 
-/// Waits, at most 5 s, until `fd` has bytes to read: the client's write
+/// Waits, at most the hang bound, until `fd` has bytes to read: the client's write
 /// is in the server's socket before the test arms a receive.
 #[cfg(all(target_os = "linux", feature = "uring"))]
 fn wait_readable(fd: i32) {
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let hang_ms = i32::try_from(hang::HANG.as_millis()).expect("the hang bound in ms");
     // SAFETY: `poll` is one valid, initialized pollfd that outlives the call.
-    let ready = unsafe { libc::poll(&mut poll, 1, 5_000) };
-    assert_eq!(ready, 1, "the client's bytes reached the server's socket in 5 s");
+    let ready = unsafe { libc::poll(&mut poll, 1, hang_ms) };
+    assert_eq!(ready, 1, "the client's bytes reached the server's socket");
     assert_ne!(poll.revents & libc::POLLIN, 0, "readable: {:#x}", poll.revents);
 }
 

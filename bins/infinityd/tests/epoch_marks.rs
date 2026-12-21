@@ -236,7 +236,7 @@ fn a_burst_in_one_everysec_period_holds_few_marks_and_reclaims_every_death() {
             break;
         }
         assert!(reclaimed < KEYS as u64, "{reclaimed} extents reclaimed for {KEYS} deaths");
-        deadline.check(|| format!("{reclaimed} of {KEYS} extents reclaimed after 20 s"));
+        deadline.check(|| format!("{reclaimed} of {KEYS} extents reclaimed"));
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(server);

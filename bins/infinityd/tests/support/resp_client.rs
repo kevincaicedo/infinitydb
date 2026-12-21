@@ -1,7 +1,7 @@
 //! One RESP connection of a binary test: a command out, its whole reply in.
 #![allow(dead_code, reason = "test-only: each target uses the calls it needs")]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ impl Client {
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            self.read(&mut byte, parts);
             reply.push(byte[0]);
             if reply.ends_with(b"\r\n") {
                 break;
@@ -56,10 +56,24 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("bulk");
+            self.read(&mut payload, parts);
             reply.extend_from_slice(&payload);
         }
         reply
+    }
+
+    /// Fills `bytes` from the reply to `parts`; a node that never answers is
+    /// red at the hang bound, by the command it left waiting.
+    fn read(&mut self, bytes: &mut [u8], parts: &[&[u8]]) {
+        if let Err(err) = self.0.read_exact(bytes) {
+            let command = String::from_utf8_lossy(parts[0]);
+            assert!(
+                err.kind() != ErrorKind::WouldBlock,
+                "no reply within {:?} to {command}",
+                hang::HANG
+            );
+            panic!("read of {command}'s reply: {err}");
+        }
     }
 
     pub fn ok(&mut self, parts: &[&[u8]]) {

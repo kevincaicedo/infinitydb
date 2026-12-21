@@ -247,7 +247,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            deadline.check(|| "infinityd never came up within 60 s".to_owned());
+            deadline.check(|| "infinityd never came up".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }

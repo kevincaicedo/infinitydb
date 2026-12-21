@@ -80,7 +80,8 @@
 #            `connect_timeout(`, the right side of a `+` or `.checked_add(` on
 #            `Instant::now()`, on a name a `let` binds to it or on a call of a
 #            function of the file that returns `Instant`, and the right side of
-#            a comparison with `.elapsed()`. Red too unless marked: a `const`
+#            a comparison with `.elapsed()`. Red too unless marked: a literal
+#            but 0 as the milliseconds of a `libc::poll(`, a `const`
 #            or `static` of type `Duration`, a `Deadline::subject(`, and the
 #            value after a `--shutdown-timeout-ms` or `TAIL-STALL-TIMEOUT`
 #            literal of its own, on its line or the next, in any form (a
@@ -830,6 +831,7 @@ for path in scanned:
 # ---- D2: a test's waits take one hang bound ------------------------------------
 HELPER = Path("bins/infinityd/tests/support/hang.rs")
 HANG_ARGUMENT = re.compile(r"[&*]*(?:(?:\w+::)*HANG|[\w.:&\[\]()]+\.left\(\))")
+POLL_CALL = re.compile(r"\blibc::poll\s*\(")
 WAIT_CALL = re.compile(r"\b(?:set_read_timeout|set_write_timeout|recv_timeout|wait_timeout|connect_timeout)\s*\(")
 INSTANT_NOW = r"(?:\w+::)*Instant::now\(\)"
 INSTANT_FN = re.compile(r"\bfn\s+(\w+)\s*\([^)]*\)\s*->\s*(?:\w+::)*Instant\b")
@@ -895,6 +897,11 @@ def clock_sites(here):
         clock.positions += 1
         if not given or not hang_bound(given[-1]):
             sites.append(((call.start(),), "wait", f"`{call.group().rstrip('( ')}` takes no hang bound"))
+    for call in POLL_CALL.finditer(code):
+        clock.positions += 1
+        given = arguments(code, call.end())
+        if given and re.fullmatch(r"\s*-?[0-9_]*[1-9][0-9_]*\s*", given[-1]):
+            sites.append(((call.start(),), "wait", "`libc::poll` waits a literal's milliseconds"))
     starts = [name for name in INSTANT_FN.findall(code)]
     made = "|".join([INSTANT_NOW] + [rf"\b{name}\([^()]*\)" for name in starts])
     named = set(re.findall(LET + rf"(?:{made})\s*;", code))

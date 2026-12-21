@@ -173,7 +173,7 @@ impl Client {
             if !reply.starts_with(b"-LOADING") {
                 return reply;
             }
-            deadline.check(|| "still loading after 120 s".to_owned());
+            deadline.check(|| "still loading".to_owned());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -414,7 +414,7 @@ fn run_arm(fsync: &str, leg: Leg) {
         if info.contains("loading:0") {
             break info;
         }
-        deadline.check(|| format!("still loading after 120 s: {info}"));
+        deadline.check(|| format!("still loading: {info}"));
         std::thread::sleep(Duration::from_millis(20));
     };
     let field = |name: &str| -> u64 {

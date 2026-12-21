@@ -40,10 +40,10 @@ pub(crate) struct ServerGuard {
 ///
 /// On Linux it runs `setpriv --pdeathsig KILL -- <bin>`, which execs the
 /// server in its own pid: a harness killed outright runs no drop, and the
-/// signal ends its server. A harness that dies between the fork and
-/// `setpriv`'s `prctl` sends none, a window of microseconds. macOS has no
-/// parent-death signal: there the server runs as named, and a harness killed
-/// outright leaves it running.
+/// signal ends its server. A harness that dies before `setpriv` reaches its
+/// `prctl` sends none: under a millisecond after the spawn returns on a quiet
+/// box, longer on a busy one. macOS has no parent-death signal: there the
+/// server runs as named, and a harness killed outright leaves it running.
 pub(crate) struct ServerCommand {
     command: Command,
     bin: String,
@@ -1308,6 +1308,17 @@ mod tests {
             Err(_) => true,
             Ok(text) => text.rsplit_once(')').is_some_and(|(_, rest)| rest.trim().starts_with('Z')),
         };
+        // The signal is armed once `setpriv` has become the server, an order the
+        // plant waits for: a harness killed before it orphans the server still.
+        let comm = stat.replace("/stat", "/comm");
+        let spawned = Instant::now();
+        while std::fs::read_to_string(&comm).is_ok_and(|name| name.trim() != "sleep") {
+            assert!(
+                spawned.elapsed() < Duration::from_secs(HANG_S),
+                "setpriv never ran it: {comm}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!ended(), "VACUOUS: the server ended before its harness");
         harness.kill().expect("kill the harness");
         let killed = Instant::now();

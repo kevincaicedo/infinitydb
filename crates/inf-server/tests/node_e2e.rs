@@ -528,7 +528,7 @@ impl Node {
                 self.stop();
                 return Err(refusal);
             }
-            deadline.check(|| "recovery did not finish in 60 s".to_owned());
+            deadline.check(|| "recovery did not finish".to_owned());
             #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1200,7 +1200,7 @@ impl Node {
                     !node.handles.any_finished(),
                     "a cell thread exited during recovery (fail-stop — see stderr)"
                 );
-                deadline.check(|| "recovery did not finish in 30s".to_owned());
+                deadline.check(|| "recovery did not finish".to_owned());
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1266,7 +1266,7 @@ impl Node {
             })
             .collect();
         format!(
-            "the node did not drain in 30 s: {} of {} cells drained; {}; stop checkpoint {}",
+            "the node did not drain: {} of {} cells drained; {}; stop checkpoint {}",
             self.drained.load(Ordering::Acquire),
             self.cells,
             phases.join(", "),
@@ -1332,7 +1332,7 @@ impl Node {
             }
             let deadline = hang::Deadline::hang("the control thread's drain");
             while sentinel.exists() {
-                deadline.check(|| "control thread did not drain in 30s".to_owned());
+                deadline.check(|| "control thread did not drain".to_owned());
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }

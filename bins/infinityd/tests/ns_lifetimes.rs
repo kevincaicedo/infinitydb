@@ -77,9 +77,10 @@ struct Server {
 }
 
 impl Server {
-    /// `SIGTERM` (the graceful stop), then the exit status; the process is
-    /// killed by `Drop` if it outlives 60 s.
-    fn stop(&mut self) -> std::process::ExitStatus {
+    /// `SIGTERM` (the graceful stop), then the exit status and the node's
+    /// standard error, read before a caller removes the directory it is in;
+    /// the process is killed by `Drop` if it outlives the hang bound.
+    fn stop(&mut self) -> (std::process::ExitStatus, String) {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
@@ -87,11 +88,12 @@ impl Server {
         assert!(sent.success(), "kill -TERM failed");
         let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
         loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
-            }
+            let ended = self.child.try_wait().expect("try_wait");
             let text = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-            deadline.check(|| format!("still running 60 s after SIGTERM: {text}"));
+            if let Some(status) = ended {
+                return (status, text);
+            }
+            deadline.check(|| format!("still running after SIGTERM: {text}"));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -202,9 +204,9 @@ fn the_sixty_fifth_tiered_create_is_refused_at_the_limit() {
         replies.push(line(&mut c, &parts));
     }
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the node stopped gracefully: {status}");
+    assert!(status.success(), "the node stopped gracefully: {status}: {text}");
     let refused: Vec<(usize, &String)> =
         replies[..LIFETIMES_MAX].iter().enumerate().filter(|(_, r)| *r != "+OK\r\n").collect();
     assert!(refused.is_empty(), "a CREATE below the limit was refused: {refused:?}");
@@ -248,9 +250,9 @@ fn a_tiered_create_refused_after_its_catalog_swap_is_not_served_after_a_cut() {
     let after_cut = line(&mut c, &[b"INF.NS", b"USE", b"refused"]);
     let uncapped = line(&mut c, &create(b"uncapped"));
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the rebooted node stopped gracefully: {status}");
+    assert!(status.success(), "the rebooted node stopped gracefully: {status}: {text}");
     assert_eq!(
         refusal, "-ERR MEM-BUDGET + MAINTAIN-SLICE has no representable ring reservation\r\n",
         "engagement: the capped node refused the CREATE at its ring reservation"
@@ -298,9 +300,9 @@ fn a_refused_create_spends_no_namespace_id_at_the_binary() {
     assert_eq!(line(&mut c, &create(b"b")), "+OK\r\n");
     let next = ns_id(&mut c, b"b");
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the node stopped gracefully: {status}");
+    assert!(status.success(), "the node stopped gracefully: {status}: {text}");
     assert_eq!(
         next,
         accepted + 1,
@@ -384,7 +386,8 @@ fn boot_refused(dir: &Path) -> (std::process::ExitStatus, String) {
 fn a_boot_serves_at_most_sixty_four_live_tiered_definitions() {
     let dir = data_root("boot-boundary");
     let mut fresh = start(&dir);
-    assert!(fresh.stop().success(), "the fresh node stopped gracefully");
+    let (status, text) = fresh.stop();
+    assert!(status.success(), "the fresh node stopped gracefully: {status}: {text}");
     for live in [63, LIFETIMES_MAX as u32] {
         let last = seed_tiered_catalog(&dir, live);
         let mut server = start(&dir);
@@ -395,11 +398,11 @@ fn a_boot_serves_at_most_sixty_four_live_tiered_definitions() {
             [b"INF.NS", b"CREATE", b"one-more", b"MODE", b"durable", b"MEM-BUDGET", b"3mb"];
         let created = line(&mut c, &parts);
         drop(c);
-        let status = server.stop();
+        let (status, text) = server.stop();
         assert_eq!(used, "+OK\r\n", "{live} live tiered definitions serve their last, {last}");
         let room = if live == 63 { "+OK\r\n" } else { "-ERR tiered namespace limit reached\r\n" };
         assert_eq!(created, room, "the booted book holds {live} grants, the tombstones none");
-        assert!(status.success(), "the node of {live} stopped gracefully: {status}");
+        assert!(status.success(), "the node of {live} stopped gracefully: {status}: {text}");
     }
     seed_tiered_catalog(&dir, LIFETIMES_MAX as u32 + 1);
     let (status, stderr) = boot_refused(&dir);
@@ -542,9 +545,9 @@ fn a_dropped_namespaces_lifetime_returns_once_the_worker_retired_its_files() {
     let left = tier_files(&dir, id);
     let jobs = info_field(&mut c, b"tripwires", "retire_worker_jobs") - jobs_before;
     drop(c);
-    let status = server.stop();
+    let (status, text) = server.stop();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(status.success(), "the node stopped gracefully: {status}");
+    assert!(status.success(), "the node stopped gracefully: {status}: {text}");
     assert_eq!(left, 0, "the dropped namespace's tier files are gone ({files} before the DROP)");
     assert!(jobs >= files as u64, "the worker ran {jobs} jobs for {files} tier files");
 }

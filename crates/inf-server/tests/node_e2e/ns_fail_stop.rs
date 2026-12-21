@@ -52,7 +52,7 @@ fn run_child(child: &str, dir: &std::path::Path) -> (Option<i32>, String) {
         }
         if deadline.passed() {
             process.kill().ok();
-            panic!("{child} did not exit within 120 s: no fail-stop happened");
+            panic!("{child} did not exit within the hang bound: no fail-stop happened");
         }
         std::thread::sleep(Duration::from_millis(10));
     };

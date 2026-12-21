@@ -948,9 +948,6 @@ rows=(
   # every log fdatasync from the stop's arming. The quiet cell's stranded due
   # holds its drain, and the clean-stop liveness verdict names the term.
   "inf_canary_due_outlives_coverage m2-stop-tick BarrierOwed"
-  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline,
-  # on injected time. Planted, 11 s of injected wait join the drain.
-  "inf_canary_quiet_drain_slow m2-clean-stop STOP-DEFAULT"
   # The stop-tick shape's vacuity plants: the hold never armed, and a hold
   # lifted 1 ms after it engages, before a tick can meet a held barrier. The
   # stop's final sync is no tick and counts none.
@@ -2702,6 +2699,9 @@ ordered_rows=(
   # A queued index is in no plan: a write measures the holders and the one building index
   # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
   "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
+  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline,
+  # on injected time. Planted, 11 s of injected wait join the drain.
+  "inf_canary_quiet_drain_slow m2-clean-stop STOP-DEFAULT"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"

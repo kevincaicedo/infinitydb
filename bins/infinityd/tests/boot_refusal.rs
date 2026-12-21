@@ -62,8 +62,9 @@ struct Server {
 
 impl Server {
     /// `SIGTERM` (the graceful stop, with its stop checkpoint), then the
-    /// exit status; the process is killed by `Drop` if it outlives 30 s.
-    fn stop(&mut self) -> std::process::ExitStatus {
+    /// exit status and the node's standard error; the process is killed by
+    /// `Drop` if it outlives the hang bound.
+    fn stop(&mut self) -> (std::process::ExitStatus, String) {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
@@ -71,11 +72,12 @@ impl Server {
         assert!(sent.success(), "kill -TERM failed");
         let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
         loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
-            }
+            let ended = self.child.try_wait().expect("try_wait");
             let text = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-            deadline.check(|| format!("still running 30 s after SIGTERM: {text}"));
+            if let Some(status) = ended {
+                return (status, text);
+            }
+            deadline.check(|| format!("still running after SIGTERM: {text}"));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -287,8 +289,8 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
             c.ok(&[b"SET", format!("k:{i}").as_bytes(), b"v"]);
         }
         drop(c);
-        let status = server.stop();
-        assert_eq!(status.code(), Some(0), "a graceful stop exits 0");
+        let (status, text) = server.stop();
+        assert_eq!(status.code(), Some(0), "a graceful stop exits 0: {text}");
     }
     let shard = dir.join("shard-0");
     let begin = read_manifest(&inf_server::StdSegmentFs, &shard)

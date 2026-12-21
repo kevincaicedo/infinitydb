@@ -48,7 +48,7 @@ fn wait_all_published(node: &Node, control: &inf_server::ControlHandle, epoch: u
     let board = control.ckpt_board();
     let deadline = hang::Deadline::hang("a published checkpoint epoch");
     while (0..node.cells).any(|cell| board.slot(cell).published() < epoch) {
-        deadline.check(|| format!("the cells did not publish epoch {epoch} in 30 s"));
+        deadline.check(|| format!("the cells did not publish epoch {epoch}"));
         std::thread::sleep(Duration::from_millis(1));
     }
 }

@@ -162,7 +162,7 @@ fn start_node(
     // Serve only once recovery finished (fresh dirs finish immediately).
     let deadline = hang::Deadline::hang("the node's recovery");
     while !control.recovery_board().all_ready() {
-        deadline.check(|| "recovery did not finish in 30s".to_owned());
+        deadline.check(|| "recovery did not finish".to_owned());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(Duration::from_millis(1));
     }

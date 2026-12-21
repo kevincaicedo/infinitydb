@@ -58,7 +58,7 @@ fn oversized_segment_boot_refuses_without_panic_or_log_changes() {
         if let Some(status) = boot.child.try_wait().unwrap() {
             break status;
         }
-        deadline.check(|| "boot did not refuse oversized segment within 45 s".to_owned());
+        deadline.check(|| "boot did not refuse oversized segment".to_owned());
         std::thread::sleep(Duration::from_millis(20));
     };
     let text = std::fs::read_to_string(stderr).unwrap();
