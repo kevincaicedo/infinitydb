@@ -412,6 +412,7 @@ fn a_read_back_is_not_the_engines_read() {
     writer.step(READY);
     holds(&mut writer, &["tail-write 0 1 ok 1"]);
     assert_eq!((disk.faults_fired(), disk.clear_faults()), (0, 1), "the fault is still armed");
+    // fsync-fail-stop-allow: a planted dead disk; the test asserts the failure and ends.
     assert!(files[0].sync_data().is_err(), "the disk is still dead");
 }
 
