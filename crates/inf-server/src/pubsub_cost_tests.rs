@@ -150,8 +150,8 @@ fn read_whole(rig: &mut Rig, client: &mut Client, length: usize) -> String {
     read
 }
 
-/// `SUBSCRIBE` or `UNSUBSCRIBE` of `names` in commands of 1,000, checking each confirmation; `held` is the count
-/// before the first.
+/// `SUBSCRIBE` or `UNSUBSCRIBE` of `names` in commands of 1,000, checking each confirmation; `held`
+/// is the count before the first.
 fn run(rig: &mut Rig, client: &mut Client, does: SubVerb, names: &[Vec<u8>], held: usize) {
     let verb = match does {
         SubVerb::Subscribe => "SUBSCRIBE",
