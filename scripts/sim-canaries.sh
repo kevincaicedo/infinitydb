@@ -3319,7 +3319,7 @@ ordered_rows=(
   # stop, and no cell's own deadline ever does.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   # ADR-0229 D7: a stopped reader's parser is fed nothing. Planted, its buffers join the carry.
-  "inf_canary_stopped_feeds_carry crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order carry-bound"
+  "inf_canary_stopped_feeds_carry m0-capacity reader-bytes --close-leg half-close-stopped"
   # ADR-0229 D7: a stopped reader keeps a buffer unparsed. Planted, it is parsed and queued.
   "inf_canary_stopped_reader_parses m45-request-bytes queue.bound"
   # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
