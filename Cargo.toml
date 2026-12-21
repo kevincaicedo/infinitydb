@@ -907,6 +907,15 @@ todo = "deny"
 [profile.dev.package.inf-doc]
 opt-level = 1
 
+# Test and dev builds carry line tables, not full debug info: a backtrace and a
+# panic keep file and line, a debugger loses the locals
+# (`CARGO_PROFILE_DEV_DEBUG=full` brings them back for one build). One cold build
+# of inf-server's tests wrote 2,055 MB at full and 944 MB so, and took 119 s of
+# CPU against 90 (one pair, full first). A whole check links some 12 GB at full,
+# which its first tests then wait behind.
+[profile.dev]
+debug = "line-tables-only"
+
 # Benchmarks and profiling need symbols; keep debug info in release.
 [profile.release]
 lto = "thin"
