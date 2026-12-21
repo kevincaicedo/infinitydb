@@ -3133,8 +3133,8 @@ ordered_rows=(
   "inf_canary_scan_pace_no_cap crate-test inf-server lib a_peer_scan_leg_past_the_parked_cap_answers_busy the 65th: Busy"
   "inf_canary_scan_pace_no_token crate-test inf-server lib a_cell_starts_one_scan_leg_a_token_oldest_first one leg a token"
   # At the wire (the storm's `live` leg, ADR-0241 D6): planted, no leg parks, and 63 drains
-  # begun together meet in one loop iteration on the scanned cell, its p99.9 past 2 ms.
-  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-red --leg live --drains 63"
+  # begun together walk the scanned cell as fast as it runs them, its tokens past the pace's.
+  "inf_canary_scan_pace_no_token binary scan-storm scan-storm-rate --leg live --drains 63"
   # A walk's units past its quota push the next token (ADR-0241 A2.1), and a fire
   # that finds the token pushed re-arms for it. Planted, nothing is pushed, or nothing re-armed.
   "inf_canary_scan_pace_no_token_fire_no_rearm crate-test inf-server lib a_leg_past_its_quota_pushes_the_next_token re-arms for the next"

@@ -20,6 +20,15 @@
 //! its scanned cell reach p99.9's rank count, else the leg is `VACUOUS`;
 //! session 0 first sweeps offered rates 10⁴ × 2ᵏ, the load-response curve,
 //! printed and deciding nothing.
+//! A gated leg is held to the pace's own rate too, on every cell: a leg takes
+//! one token and each interval it pushes is one more, and a cell that spent
+//! over 1 % more than one token an interval of 2 ms, over the time from before
+//! its first scrape to after its last, is `scan-storm-rate:`, read before the
+//! bar and beside any `VACUOUS` or `INVALID`: p99.9 can stay under the bar
+//! with the pace gone. `fuel`'s and `price`'s drains stay on one cell the
+//! whole window, so those two hold the pace: under 90 % of it they are
+//! `VACUOUS`. `live`'s leave each cell within the window, and its rate is no
+//! evidence for the pace there.
 //! Every window prints the box: its load average, and its other processes'
 //! CPU (`/proc/stat` less the node's and this generator's), past 2 cores on
 //! `--reference-box` an invalid window; a window under 10 s, too short for
@@ -31,10 +40,11 @@
 //!
 //! `inf-bench scan-storm --base <plain> --candidate <planted> --leg <leg>`
 //! runs one leg at its canary size on each node, for a planted binary row:
-//! `scan-storm-red:` a gated leg's scanned cell over the bar on the
-//! candidate alone; `scan-storm-vacuous:` the `meter` leg's pushed
-//! intervals 0 on the candidate where the base's push once a leg, the
-//! candidate starting more legs. Exit 0 within, 1 caught, 2 no verdict.
+//! `scan-storm-rate:` a gated leg's cell over the pace's tokens on the
+//! candidate alone; `scan-storm-red:` its scanned cell over the bar on the
+//! candidate alone, each printed when both are; `scan-storm-vacuous:` the
+//! `meter` leg's pushed intervals 0 on the candidate where the base's push
+//! once a leg, the candidate starting more legs. Exit 0 within, 1 caught, 2 no verdict.
 //! Every request's hang bound is 64 s: a request past it fails the run.
 
 use std::collections::BTreeMap;
@@ -94,11 +104,24 @@ const FOREIGN_CORES_MAX: f64 = 2.0;
 /// two a process read, (24 + 4) × 10 ms, are 0.028 cores over it, 1.4 % of
 /// `FOREIGN_CORES_MAX`, and 0.35 cores over `expired`'s 0.8 s.
 const BOX_SECONDS_MIN: f64 = 10.0;
+/// The scan pace's token interval, as `inf-server` builds it (ADR-0241 D6):
+/// a cell starts one leg an interval. No row of `MIRRORS` holds it: the rate
+/// it sets does, both ways. A shorter one on the node reads over
+/// `PACE_SLACK_PERCENT`, one over 2.2 ms under `PACE_HELD_PERCENT`.
+const PACE_INTERVAL: Duration = Duration::from_millis(2);
+/// The most a cell's tokens may pass the pace's, percent: the share ADR-0241
+/// D6 leaves has 1.4 % to spare. Past it the leg is `scan-storm-rate:`.
+const PACE_SLACK_PERCENT: u128 = 1;
+/// The least of the pace's tokens the scanned cell of `fuel` and `price`
+/// spends in a session, percent. Under it the cell was not held at its pace,
+/// so its rate is no reading: `VACUOUS`.
+const PACE_HELD_PERCENT: u128 = 90;
 /// A leg's work quota and the residual's scale, as `inf_query::limits`
 /// builds them (ADR-0241 D7 with A2.2). This generator links no engine
 /// crate but `inf-foundation`, so a value it mirrors is held on the node at
-/// setup by its row of `MIRRORS`; these two are read through `CAP` and the
-/// meter's hop count, ⌊(2²² − their product) ÷ 2¹⁶⌋, both set by it.
+/// setup by its row of `MIRRORS`, but for `PACE_INTERVAL`, held by the rate;
+/// these two are read through `CAP` and the meter's hop count,
+/// ⌊(2²² − their product) ÷ 2¹⁶⌋, both set by it.
 const QUOTA: u64 = 2_048;
 const SCALE: u64 = 2;
 const CAP: u64 = (QUOTA - 2) * SCALE;
@@ -270,9 +293,21 @@ struct CellRead {
     expired_active: u64,
 }
 
+impl CellRead {
+    /// The tokens the cell's pace spent: one a leg, and one an interval a
+    /// leg pushed, which no other leg gets (ADR-0241 A2.1).
+    fn tokens(&self) -> u64 {
+        self.legs + self.pushes
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct LegRead {
     cells: Vec<CellRead>,
+    /// From before the first scrape's first request to after the last one's
+    /// last reply: every token a cell's counters moved by was spent inside
+    /// it, but the one of a leg started just before.
+    scraped: Duration,
     /// The drains begun together, 0 without a scan: in lockstep over one
     /// table one leg in this many is cold.
     drains: u64,
@@ -422,6 +457,22 @@ impl LegRead {
         (0..self.cells.len()).max_by_key(|&c| self.cells[c].legs).unwrap_or(0)
     }
 
+    /// The cell whose pace spent the most tokens.
+    fn paced_cell(&self) -> usize {
+        (0..self.cells.len()).max_by_key(|&c| self.cells[c].tokens()).unwrap_or(0)
+    }
+
+    /// The pace's tokens over the scraped time, `percent` of them: one an
+    /// interval, rounded down.
+    fn pace_tokens(&self, percent: u128) -> u128 {
+        percent * self.scraped.as_nanos() / (100 * PACE_INTERVAL.as_nanos())
+    }
+
+    /// The most tokens a cell may spend: the pace's and its slack.
+    fn tokens_max(&self) -> u128 {
+        self.pace_tokens(100 + PACE_SLACK_PERCENT)
+    }
+
     fn legs_total(&self) -> u64 {
         self.cells.iter().map(|c| c.legs).sum()
     }
@@ -438,6 +489,20 @@ impl LegRead {
             "cold legs {} of the rank count {}",
             self.cold_legs(cell),
             self.cells[cell].window.rank_count()
+        )
+    }
+
+    /// A cell's tokens beside the most the pace admits: what every line of
+    /// the rate's term says.
+    fn tokens_beside_pace(&self, cell: usize) -> String {
+        let cell = &self.cells[cell];
+        format!(
+            "{} tokens ({} legs, {} pushed intervals), the pace's at most {} in {:.3} s",
+            cell.tokens(),
+            cell.legs,
+            cell.pushes,
+            self.tokens_max(),
+            self.scraped.as_secs_f64()
         )
     }
 }
@@ -949,13 +1014,20 @@ fn leg_invalid(leg: Leg, read: &LegRead, tier: Tier) -> Vec<String> {
     invalid(leg.statement().is_some(), &read.foreground, cells, read.judged_host(leg), tier)
 }
 
-/// Every cell's loop snapshot and its counters, in cell order.
-type CellsAt = (Vec<Snapshot>, Vec<BTreeMap<String, String>>);
+/// Every cell's loop snapshot and its counters, in cell order, and the
+/// instants before the scrape's first request and after its last reply.
+struct CellsAt {
+    loops: Vec<Snapshot>,
+    infos: Vec<BTreeMap<String, String>>,
+    begun: Instant,
+    ended: Instant,
+}
 
 fn snapshot(scraper: &mut LoopScraper) -> Result<CellsAt, String> {
-    let snaps = scraper.fresh()?;
+    let begun = Instant::now();
+    let loops = scraper.fresh()?;
     let infos = scraper.info(&SECTIONS)?;
-    Ok((snaps, infos))
+    Ok(CellsAt { loops, infos, begun, ended: Instant::now() })
 }
 
 /// Every cell's parked bytes 0: the next leg may begin.
@@ -1051,10 +1123,13 @@ fn run_leg(
     };
     wait_quiet(scraper)?;
     let cells = (0..usize::from(CELLS))
-        .map(|c| cell_read((&before.0[c], &before.1[c]), (&after.0[c], &after.1[c])))
+        .map(|c| {
+            cell_read((&before.loops[c], &before.infos[c]), (&after.loops[c], &after.infos[c]))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(LegRead {
         cells,
+        scraped: after.ended.duration_since(before.begun),
         drains: begun,
         pages: tally.pages,
         scanned: tally.scanned,
@@ -1106,24 +1181,41 @@ fn vacuous(leg: Leg, read: &LegRead) -> Vec<String> {
     out
 }
 
-/// A gated leg's engagement in a session: a paced leg
-/// is one loop iteration, so p99.9 ranks a leg's hold only when the scanned
-/// cell's legs reach its rank count, ⌊n ÷ 1,000⌋ + 1; under it the leg is
-/// `VACUOUS`. Never a canary arm's: a canary's base is its plant's control.
-fn unengaged(leg: Leg, read: &LegRead) -> Option<String> {
+/// A gated leg's engagement in a session, each reason it is `VACUOUS`. A
+/// paced leg is one loop iteration, so p99.9 ranks a leg's hold only when the
+/// scanned cell's legs reach its rank count, ⌊n ÷ 1,000⌋ + 1. `fuel`'s and
+/// `price`'s drains stay on one cell the whole window, so its rate is the
+/// pace's reading only when its tokens reach `PACE_HELD_PERCENT` of the
+/// pace's; `live`'s leave a cell within the window. Never a canary arm's: a
+/// canary's base is its plant's control.
+fn unengaged(leg: Leg, read: &LegRead) -> Vec<String> {
+    let mut out = Vec::new();
     if !leg.gated() {
-        return None;
+        return out;
     }
     let at = read.scanned_cell();
-    let (legs, rank) = (read.cells[at].legs, read.cells[at].window.rank_count());
-    (legs < rank).then(|| {
-        format!("cell {at} scan_legs {legs} under the rank count {rank}: p99.9 ranks no leg")
-    })
+    let cell = &read.cells[at];
+    let (legs, rank) = (cell.legs, cell.window.rank_count());
+    if legs < rank {
+        out.push(format!(
+            "cell {at} scan_legs {legs} under the rank count {rank}: p99.9 ranks no leg"
+        ));
+    }
+    let (tokens, held) = (cell.tokens(), read.pace_tokens(PACE_HELD_PERCENT));
+    if leg != Leg::Live && u128::from(tokens) < held {
+        out.push(format!(
+            "cell {at} spent {tokens} tokens, under {held}, {PACE_HELD_PERCENT} % of the pace's \
+             over {:.3} s: not held at its pace",
+            read.scraped.as_secs_f64()
+        ));
+    }
+    out
 }
 
 /// The leg's line, its scanned cell's and its worst cell's readings, and
-/// the box; a gated leg's carries its cold legs beside the rank count,
-/// `expired`'s its legs beside it and the wheel's reaps beside the drains'.
+/// the box; a gated leg's carries its cold legs beside the rank count and its
+/// most tokens a cell beside the pace's, `expired`'s its legs beside the rank
+/// count and the wheel's reaps beside the drains'.
 fn leg_line(who: &str, leg: Leg, read: &LegRead) -> String {
     let at = read.scanned_cell();
     let worst = (0..read.cells.len()).max_by_key(|&c| read.cells[c].window.p999_us).unwrap_or(0);
@@ -1153,7 +1245,9 @@ fn leg_line(who: &str, leg: Leg, read: &LegRead) -> String {
         f.skipped_pipeline_full
     );
     if leg.gated() {
-        let _ = write!(line, "; {}", read.cold_beside_rank(at));
+        let paced = read.paced_cell();
+        let (cold, tokens) = (read.cold_beside_rank(at), read.tokens_beside_pace(paced));
+        let _ = write!(line, "; {cold}; cell {paced}: {tokens}");
     }
     if leg == Leg::Expired {
         let rank = s.window.rank_count();
@@ -1176,6 +1270,17 @@ fn over_bar(read: &LegRead) -> (Vec<usize>, Vec<usize>) {
     let over: Vec<usize> =
         (0..read.cells.len()).filter(|&c| read.cells[c].window.p999_us >= BAR_US).collect();
     over.into_iter().partition(|&c| read.cells[c].legs > 0)
+}
+
+/// A gated leg's cells that spent more tokens than the pace admits over the
+/// scraped time: legs the pace did not hold back. A count, so neither a slow
+/// scrape, which only raises the bound, nor a generator behind crosses it.
+/// `meter`'s last leg pushes its intervals past the window's end, so its
+/// count is no rate; `expired`'s drains end within it.
+fn over_pace(leg: Leg, read: &LegRead) -> Vec<usize> {
+    let most = read.tokens_max();
+    let over = |&c: &usize| leg.gated() && u128::from(read.cells[c].tokens()) > most;
+    (0..read.cells.len()).filter(over).collect()
 }
 
 /// `meter`'s print: never the AC's evidence (ADR-0245 D7.6's deviation).
@@ -1252,8 +1357,10 @@ fn canary_arms(
     arm_lines(Side::Base, leg, &base, lines);
     let candidate = run(Side::Candidate)?;
     arm_lines(Side::Candidate, leg, &candidate, lines);
-    let (line, code) = canary_verdict(leg, &base, &candidate);
-    lines.note(line);
+    let (verdict, code) = canary_verdict(leg, &base, &candidate);
+    for line in verdict {
+        lines.note(line);
+    }
     Ok(code)
 }
 
@@ -1301,20 +1408,25 @@ fn arm_lines(side: Side, leg: Leg, read: &LegRead, lines: &mut Lines) {
     }
 }
 
-/// The verdict over both arms: an invalid base gives none, and a
-/// candidate's within from an invalid window is no reading either.
-fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (String, u8) {
-    let (line, code) = if !leg_invalid(leg, base, Tier::Dev).is_empty() {
-        (format!("NO VERDICT: the base's {} leg is invalid", leg.name()), 2)
-    } else if leg == Leg::Meter {
-        meter_verdict(base, candidate)
+/// The verdict over both arms, a line a red the candidate earns: an invalid
+/// base gives none, and a candidate's within from an invalid window is no
+/// reading either.
+fn canary_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
+    if !leg_invalid(leg, base, Tier::Dev).is_empty() {
+        return (vec![format!("NO VERDICT: the base's {} leg is invalid", leg.name())], 2);
+    }
+    let (lines, code) = if leg == Leg::Meter {
+        let (line, code) = meter_verdict(base, candidate);
+        (vec![line], code)
     } else {
-        bar_verdict(leg, base, candidate)
+        gated_verdict(leg, base, candidate)
     };
     if code == 0 && !leg_invalid(leg, candidate, Tier::Dev).is_empty() {
-        (format!("NO VERDICT: the candidate's {} leg is invalid: {line}", leg.name()), 2)
+        let within = lines.join("; ");
+        let why = format!("the candidate's {} leg is invalid: {within}", leg.name());
+        (vec![format!("NO VERDICT: {why}")], 2)
     } else {
-        (line, code)
+        (lines, code)
     }
 }
 
@@ -1338,10 +1450,18 @@ fn meter_verdict(base: &LegRead, candidate: &LegRead) -> (String, u8) {
     }
 }
 
-/// A gated leg's plant: the candidate's scanned cell over the bar, engaged
-/// (its iterations at or over it reach the rank count), the base's green.
-fn bar_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (String, u8) {
+/// A gated leg's plant, over a base green by both terms: the candidate's
+/// cell of the most tokens over the pace's, and its scanned cell over the
+/// bar, engaged (its iterations at or over it reach the rank count). It
+/// prints the line of each it earns, the rate's first.
+fn gated_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
     let (red, unreached) = over_bar(base);
+    let over_bar_or_pace =
+        !red.is_empty() || !unreached.is_empty() || !over_pace(leg, base).is_empty();
+    if over_bar_or_pace || !vacuous(leg, base).is_empty() {
+        let why = format!("the base's {} leg is red, over its pace or vacuous", leg.name());
+        return (vec![format!("NO VERDICT: {why}")], 2);
+    }
     let at = candidate.scanned_cell();
     let cell = &candidate.cells[at].window;
     let counts = format!(
@@ -1350,20 +1470,32 @@ fn bar_verdict(leg: Leg, base: &LegRead, candidate: &LegRead) -> (String, u8) {
         cell.samples,
         candidate.cold_beside_rank(at)
     );
-    if !red.is_empty() || !unreached.is_empty() || !vacuous(leg, base).is_empty() {
-        (format!("NO VERDICT: the base's {} leg is red or vacuous", leg.name()), 2)
-    } else if cell.engaged() {
+    let mut out = Vec::new();
+    if !over_pace(leg, candidate).is_empty() {
+        let (over, beside) = (candidate.paced_cell(), base.paced_cell());
+        out.push(format!(
+            "scan-storm-rate: leg {} cell {over}: {}; the base's cell {beside}: {}",
+            leg.name(),
+            candidate.tokens_beside_pace(over),
+            base.tokens_beside_pace(beside)
+        ));
+    }
+    if cell.engaged() {
         let base_p999 = base.cells[base.scanned_cell()].window.p999_us;
-        let why = format!(
-            "leg {} cell {at}: p99.9 {} us at or over {BAR_US} us, {counts}; the base's p99.9 \
-             {base_p999} us",
+        out.push(format!(
+            "scan-storm-red: leg {} cell {at}: p99.9 {} us at or over {BAR_US} us, {counts}; the \
+             base's p99.9 {base_p999} us",
             leg.name(),
             cell.p999_us
-        );
-        (format!("scan-storm-red: {why}"), 1)
-    } else {
+        ));
+    }
+    if out.is_empty() {
         let why = format!("the candidate's cell {at} p99.9 {} us, {counts}", cell.p999_us);
-        (format!("scan-storm: within: {why}"), 0)
+        let paced = candidate.paced_cell();
+        let tokens = candidate.tokens_beside_pace(paced);
+        (vec![format!("scan-storm: within: {why}; cell {paced}: {tokens}")], 0)
+    } else {
+        (out, 1)
     }
 }
 
@@ -1464,13 +1596,18 @@ fn judge_leg(
     worst: &mut u64,
 ) {
     lines.note(leg_line(&format!("session {session}"), leg, read));
-    let unengaged = unengaged(leg, read);
-    for why in vacuous(leg, read).into_iter().chain(unengaged) {
+    // The rate's reds before any VACUOUS: a cell with no pace parks no leg,
+    // so its waits read 0 beside its red.
+    for line in rate_lines(session, leg, read) {
+        lines.fail(line);
+    }
+    for why in vacuous(leg, read).into_iter().chain(unengaged(leg, read)) {
         lines.fail(format!("scan-storm session {session} leg {} VACUOUS: {why}", leg.name()));
     }
     // A scanned cell's red beside an INVALID stands: the INVALID says so,
     // and only an INVALID alone is repeated.
-    let red_beside = leg.gated() && !over_bar(read).0.is_empty();
+    let red_beside =
+        !over_pace(leg, read).is_empty() || (leg.gated() && !over_bar(read).0.is_empty());
     for why in leg_invalid(leg, read, tier) {
         let stands = if red_beside { "; a scanned cell's red beside it stands" } else { "" };
         lines.fail(format!(
@@ -1503,8 +1640,17 @@ fn judge_leg(
     *worst = (*worst).max(read.cells.iter().map(|c| c.window.p999_us).max().unwrap_or(0));
 }
 
-/// A gated leg's failures: each scanned cell over the bar, and each cell
-/// over it that no drain reached.
+/// A gated leg's failures by the pace: each cell over its tokens.
+fn rate_lines(session: usize, leg: Leg, read: &LegRead) -> Vec<String> {
+    let red = |c: usize| {
+        let tokens = read.tokens_beside_pace(c);
+        format!("scan-storm-rate: session {session} leg {} cell {c}: {tokens}", leg.name())
+    };
+    over_pace(leg, read).into_iter().map(red).collect()
+}
+
+/// A gated leg's failures by the bar: each scanned cell over it, and each
+/// cell over it that no drain reached.
 fn red_lines(session: usize, leg: Leg, read: &LegRead) -> Vec<String> {
     let (red, unreached) = over_bar(read);
     let mut out = Vec::new();
@@ -1753,7 +1899,15 @@ mod tests {
     }
 
     fn read(cells: Vec<CellRead>, pages: u64, scanned: u64) -> LegRead {
-        LegRead { cells, drains: 8, pages, scanned, foreground: kept(), host: host(2.0, 0.25) }
+        LegRead {
+            cells,
+            scraped: Duration::from_secs(31),
+            drains: 8,
+            pages,
+            scanned,
+            foreground: kept(),
+            host: host(2.0, 0.25),
+        }
     }
 
     /// A canary over two arms already read: every line it printed, in order,
@@ -1834,12 +1988,137 @@ mod tests {
         assert!(judged(6_000, 5_999_000).is_empty());
         assert_eq!(judged(7_464, 7_991_000).len(), 1, "7,464 legs under 7,992");
         assert!(
-            unengaged(Leg::Meter, &live(0)).is_none()
-                && unengaged(Leg::Expired, &live(0)).is_none()
+            unengaged(Leg::Meter, &live(0)).is_empty()
+                && unengaged(Leg::Expired, &live(0)).is_empty()
         );
         let mut base = live(0);
         base.cells[0] = cell(&[(300, 6_000_000)], 6_000, 0);
         assert_eq!(canary_of(Leg::Live, &base, &live(101)).1, 1, "a canary's base");
+    }
+
+    /// A live leg whose cell `at` spent `legs` tokens on its legs and `pushes`
+    /// on the intervals they pushed, over a scrape of 31.0 s: the pace's
+    /// 15,500, at most 15,655.
+    fn paced(at: usize, legs: u64, pushes: u64) -> LegRead {
+        let mut leg = live(0);
+        (leg.cells[at].legs, leg.cells[at].pushes) = (legs, pushes);
+        leg
+    }
+
+    /// A session's failures of one leg, in the order it printed them.
+    fn session_fails(leg: Leg, read: &LegRead) -> Vec<String> {
+        let mut m = Measurements::new();
+        judge_leg((0, Tier::Dev), leg, read, &mut Lines(&mut m), &mut 0);
+        m.failures().to_vec()
+    }
+
+    /// The pace's red: 15,655 tokens over 31.0 s are within and 15,656 are
+    /// red, spent on legs alone or on legs and the intervals they pushed, on
+    /// any cell. An honest `price` cell of 15,493 legs and 8 pushes is within:
+    /// the foreground's 30 s would hold it to 15,150.
+    #[test]
+    fn a_cell_past_the_pace_is_red_by_its_legs_and_its_pushes() {
+        for (within, over) in [((15_655, 0), (15_656, 0)), ((7_828, 7_827), (7_828, 7_828))] {
+            for at in [0, 3] {
+                let read = paced(at, within.0, within.1);
+                let (lines, code) = canary_of(Leg::Live, &live(0), &read);
+                assert_eq!(code, 0, "{lines:?}");
+                assert!(session_fails(Leg::Live, &read).is_empty());
+                let read = paced(at, over.0, over.1);
+                let (lines, code) = canary_of(Leg::Live, &live(0), &read);
+                assert_eq!(code, 1, "{lines:?}");
+                let red = format!(
+                    "cell {at}: 15656 tokens ({} legs, {} pushed intervals), the pace's at most \
+                     15655 in 31.000 s",
+                    over.0, over.1
+                );
+                let beside = "the base's cell 0: 6000 tokens (6000 legs, 0 pushed intervals), \
+                              the pace's at most 15655 in 31.000 s";
+                let caught = format!("scan-storm-rate: leg live {red}; {beside}");
+                assert_eq!(lines.last(), Some(&caught));
+                let stated = format!("scan-storm-rate: session 0 leg live {red}");
+                assert_eq!(session_fails(Leg::Live, &read), vec![stated]);
+            }
+        }
+        let mut honest = paced(0, 15_493, 8);
+        (honest.pages, honest.scanned) = (15_944, 15_936);
+        assert!(session_fails(Leg::Price, &honest).is_empty(), "an honest price leg");
+    }
+
+    /// The planted row's arms as a node read them: a base of 13,753 legs, a
+    /// candidate of 179,558 whose generator fell behind, under the bar. The
+    /// rate's red stands beside the arm's `INVALID` and its `VACUOUS` waits. A
+    /// candidate over the bar too prints both lines, the rate's first; a base
+    /// one token over its bound gives no verdict.
+    #[test]
+    fn a_cell_with_no_pace_is_caught_under_the_bar() {
+        let base = paced(0, 13_753, 0);
+        let mut planted = paced(0, 179_558, 0);
+        planted.cells[0].waits = 0;
+        (planted.foreground.sent, planted.foreground.offered) = (270_493, 299_995);
+        let (lines, code) = canary_of(Leg::Live, &base, &planted);
+        assert_eq!(code, 1, "{lines:?}");
+        assert!(lines.last().is_some_and(|l| {
+            l.starts_with("scan-storm-rate: leg live cell 0: 179558 tokens (179558 legs, ")
+        }));
+        for beside in ["candidate leg live INVALID: ", "candidate leg live VACUOUS: "] {
+            let beside = format!("scan-storm: {beside}");
+            assert!(lines.iter().any(|l| l.starts_with(&beside)), "{lines:?}");
+        }
+        let mut both = live(101);
+        both.cells[0].legs = 179_558;
+        let (lines, code) = canary_of(Leg::Live, &base, &both);
+        assert_eq!(code, 1, "{lines:?}");
+        let tokens: Vec<_> = lines[2..].iter().map(|l| l.split(':').next()).collect();
+        assert_eq!(tokens, vec![Some("scan-storm-rate"), Some("scan-storm-red")]);
+        let (lines, code) = canary_of(Leg::Live, &paced(0, 15_656, 0), &planted);
+        assert_eq!(code, 2, "{lines:?}");
+        assert!(lines.last().is_some_and(|l| l.starts_with("NO VERDICT: the base's live leg")));
+    }
+
+    /// In a session the rate's red comes first, ahead of its cell's `VACUOUS`
+    /// waits, and an `INVALID` beside it says it stands, with no cell over the
+    /// bar; the bar's red follows them.
+    #[test]
+    fn a_sessions_rate_red_is_first_and_stands_beside_an_invalid() {
+        let mut leg = live(101);
+        (leg.cells[0].legs, leg.cells[0].waits) = (179_558, 0);
+        leg.foreground = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
+        let fails = session_fails(Leg::Live, &leg);
+        assert_eq!(fails.len(), 4, "{fails:?}");
+        assert!(fails[0].starts_with("scan-storm-rate: session 0 leg live cell 0: 179558 tokens"));
+        assert!(fails[1].contains(" VACUOUS: scan_paced_waits 0 on cell 0"), "{fails:?}");
+        assert!(fails[2].contains(" INVALID: "), "{fails:?}");
+        assert!(fails[3].starts_with("scan-storm-red: "), "{fails:?}");
+        let mut under_bar = paced(0, 179_558, 0);
+        under_bar.foreground = leg.foreground;
+        let fails = session_fails(Leg::Live, &under_bar);
+        assert_eq!(fails.len(), 2, "{fails:?}");
+        assert!(fails[1].ends_with("; a scanned cell's red beside it stands"), "{fails:?}");
+    }
+
+    /// The pace held: `price`'s and `fuel`'s cell at 13,950 of 31.0 s's 15,500
+    /// tokens is judged and at 13,949 is `VACUOUS`; `live`, whose drains leave
+    /// a cell within the window, is held to no floor. `meter`'s last leg
+    /// pushes past the window's end: 16 legs and 16,128 pushes are no rate.
+    #[test]
+    fn a_cell_not_held_at_its_pace_is_vacuous() {
+        let held = |tokens| {
+            let mut leg = paced(0, tokens, 0);
+            (leg.pages, leg.scanned) = (tokens, tokens);
+            leg
+        };
+        for leg in [Leg::Price, Leg::Fuel] {
+            assert!(session_fails(leg, &held(13_950)).is_empty());
+            let why = format!(
+                "scan-storm session 0 leg {} VACUOUS: cell 0 spent 13949 tokens, under 13950, 90 \
+                 % of the pace's over 31.000 s: not held at its pace",
+                leg.name()
+            );
+            assert_eq!(session_fails(leg, &held(13_949)), vec![why]);
+        }
+        assert!(session_fails(Leg::Live, &paced(0, 7_472, 0)).is_empty());
+        assert!(session_fails(Leg::Meter, &paced(0, 16, 16_128)).is_empty());
     }
 
     /// An arm's lines are printed as it ends: a candidate arm that fails
@@ -1944,7 +2223,10 @@ mod tests {
         skipping.foreground = skipped;
         let line = leg_line("base", Leg::Live, &skipping);
         assert!(
-            line.contains("skipped 1; cold legs 750 of the rank count 101; box load"),
+            line.contains(
+                "skipped 1; cold legs 750 of the rank count 101; cell 0: 6000 tokens (6000 legs, \
+                 0 pushed intervals), the pace's at most 15655 in 31.000 s; box load"
+            ),
             "{line}"
         );
         let tripped = [window(&[(300, 1_000)]), window(&[(500, 1_000)])];

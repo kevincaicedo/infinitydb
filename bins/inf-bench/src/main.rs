@@ -134,10 +134,12 @@ USAGE:
     inf-bench scan-storm --base PATH --candidate PATH --leg live|fuel|price|meter
                    [--drains 8] [--data-root DIR]
                    (one .SCAN storm leg at its canary size on each node, 8 cells, a
-                    foreground of 10^4 ops/s: `scan-storm-red:` the candidate's scanned
-                    cell's loop p99.9 at or over 2 ms, the base's under; `scan-storm-
-                    vacuous:` the meter leg's pushed intervals 0 where the base's push
-                    once a leg. Exit 0 within, 1 caught, 2 no verdict; Linux only.
+                    foreground of 10^4 ops/s: `scan-storm-rate:` a cell of the candidate's
+                    over the scan pace's tokens by more than 1 %, the base's under;
+                    `scan-storm-red:` its scanned cell's loop p99.9 at or over 2 ms, the
+                    base's under; `scan-storm-vacuous:` the meter leg's pushed intervals 0
+                    where the base's push once a leg. Exit 0 within, 1 caught, 2 no
+                    verdict; Linux only.
                     The whole row is `gate-run m4.5 --only-s14`)
     inf-bench zipfian [--keyspace N] [--ops N] [--warmup N] [--theta F] [--seed N]
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
