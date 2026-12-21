@@ -1284,6 +1284,13 @@ fn advance_child_any<'a>(
     let Some(value) = value else { return Ok(None) };
     let ord = *next_ord;
     *next_ord += 1;
+    // The plant: `[*]` steps over an array's last element.
+    if cfg!(inf_canary_eval_drops_last_element)
+        && let MatchValue::Arr(array) = frame.node
+        && array.len(meter)? == u64::from(*next_ord)
+    {
+        return Ok(None);
+    }
     Ok(Some(child_item(frame, program, value, ord)))
 }
 

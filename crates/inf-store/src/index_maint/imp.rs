@@ -23,7 +23,7 @@ use super::attach::{
 };
 use super::meter::{
     EvalStop, HoldersCharged, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys,
-    count_owed, eval_keys,
+    count_owed, eval_keys, skips_delete,
 };
 use super::verdict::{Role, Site, Verdict, verdict};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
@@ -2383,7 +2383,8 @@ impl<'c> BracketDiff<'_, 'c> {
             index.counters().alias_kept += 1;
             return true;
         }
-        let found = index.tree_mut().remove(candidate.key_in(self.bytes), view);
+        let found = skips_delete(index.strict(), index.counters().maint_removes)
+            || index.tree_mut().remove(candidate.key_in(self.bytes), view);
         index.counters().maint_removes += 1;
         if index.strict() && self.mode == MaintMode::Strict {
             debug_assert!(found, "Strict: a converged remove finds its entry");

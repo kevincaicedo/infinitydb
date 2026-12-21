@@ -1779,6 +1779,10 @@ ordered_rows=(
   # An `always` write whose verdict is an error reply leaves at once, not gated (ADR-0177 D6).
   # Planted, the error waits as a verdict for the next record's `seq`, and so for the hold.
   "inf_canary_error_reply_gated m0-capacity error-held --close-leg gated-error"
+  # An index holds every match of its path. Planted, the engine's evaluator steps over an array's
+  # last element: maintenance and the walk agree with each other, and the truth's own evaluator
+  # derives the row the trees lack.
+  "inf_canary_eval_drops_last_element m45-backfill db0-tree:"
   # ADR-0154 D4, read by the timers whatever syncs the log: the everysec owner is armed at
   # every step between hold episodes. Planted, the tick runs once and the cell holds none
   # armed from its first delivery on; the DURABILITY row's audit reads the same plant.
@@ -2099,6 +2103,9 @@ ordered_rows=(
   # life's census reads the count 0. Planted, the room reads short at every pass, and the
   # namespaces with shadow reads owed are paced.
   "inf_canary_maint_room_short m4-tiered maint-paced"
+  # A write takes its document's old row out of a converged tree (ADR-0139 D2). Planted, the
+  # bracket keeps every second one: a served tree holds rows of no document.
+  "inf_canary_maint_skips_delete m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
   # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
   # the active one, whose name a cut can take.
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
