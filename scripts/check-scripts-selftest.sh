@@ -1322,8 +1322,21 @@ do
     expect_red_because "deny-list: libc's clock in '$snippet'" \
         "DENY-LISTED in cell code: crates/fake/src/lib.rs:1:" env INF_CHECK_ROOT="$root" $DENY
 done
+# `time` with no `libc::` before it: a group, a glob, a renamed crate, a path over two lines.
+for snippet in 'use libc::{c_int, time};' 'use libc::{time as now};' \
+    $'use libc::*;\npub fn t() -> i64 { return time(at) }' \
+    $'use libc as c;\npub fn t() -> i64 { c::time(at) }' \
+    $'pub fn t() -> i64 { libc::\n    time(at) }'
+do
+    root=$(fixture planted <<<"$snippet")
+    expect_red_because "deny-list: libc's time in '$snippet'" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:" env INF_CHECK_ROOT="$root" $DENY
+done
 root=$(fixture planted <<<'pub fn t(a: libc::timespec, b: libc::timeval, c: libc::time_t) {}')
 expect green "deny-list: libc's time types are not a clock" env INF_CHECK_ROOT="$root" $DENY
+root=$(fixture planted <<<$'use libc::{c_int, time_t};\nimpl T { pub fn time(&self) -> u64 { self.at.time() } }')
+expect green "deny-list: a method named time in a file that names libc is not a clock" \
+    env INF_CHECK_ROOT="$root" $DENY
 
 # ADR-0209 D4: every spelling of the environment pattern is red in production
 # code, and a denylist-allow marker with a reason admits none of them.

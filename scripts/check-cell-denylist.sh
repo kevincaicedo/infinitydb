@@ -7,7 +7,10 @@
 # injected-time rule was enforced by convention until the device budget
 # became the first clock consumer added since it was written. libc's three
 # clocks are read here by text too: clippy.toml's entries for them resolve but
-# have no plant (ADR-0106 D7).
+# have no plant (ADR-0106 D7). `time` is a common word, so it is read as libc's
+# in its path, in a one-line import group, and as a bare call in a file that
+# names libc, which is how a glob, a renamed crate, a group over lines or a
+# path over lines calls it.
 # ADR-0209 D4: no process environment either. A read takes std's
 # process-wide lock and scans the whole block, and its value is ambient
 # input. ENV_PATTERN is the second reader of clippy.toml's std::env entries,
@@ -53,7 +56,7 @@ cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
 STRIP="$SCRIPT_DIR/strip-test-modules.awk"
 
 # One ERE; awk dynamic-regex safe (no backslash escapes).
-PATTERN='tokio::|async_std::|std::sync::Mutex|std::sync::RwLock|std::sync::Condvar|std::sync::mpsc|thread::sleep|thread::spawn|thread::Builder|thread::park|Instant::now|SystemTime::now|clock_gettime|gettimeofday|libc::time([^A-Za-z0-9_]|$)|rand::'
+PATTERN='tokio::|async_std::|std::sync::Mutex|std::sync::RwLock|std::sync::Condvar|std::sync::mpsc|thread::sleep|thread::spawn|thread::Builder|thread::park|Instant::now|SystemTime::now|clock_gettime|gettimeofday|libc::([{]([^}]*[^A-Za-z0-9_])?)?time([^A-Za-z0-9_]|$)|rand::'
 # `env::var` covers var_os, vars and vars_os; `getenv` covers secure_getenv;
 # `setenv` covers unsetenv. A hit is red with or without a marker.
 ENV_PATTERN='env::var|env::set_var|env::remove_var|env::temp_dir|env::home_dir|getenv|setenv|putenv|clearenv'
@@ -123,6 +126,10 @@ $f"*) continue ;; esac
             -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" '
             function reason(s) { sub("^.*" marker ":[[:space:]]*", "", s); return s }
             function trimmed(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+            function calls_time(s) {
+                gsub(/(^|[^A-Za-z0-9_])fn[[:space:]]+time[[:space:]]*[(]/, "", s)
+                return s ~ /(^|[^A-Za-z0-9_.])time[[:space:]]*[(]/
+            }
             function judge(n, s,    code, withreason) {
                 code = (s !~ /^[[:space:]]*\/\//)
                 withreason = marker ":[[:space:]]*[^[:space:]]"
@@ -131,7 +138,7 @@ $f"*) continue ;; esac
                 } else if (code && (s ~ holdpat || (uring && s ~ /(^|[^A-Za-z0-9_])Fixed([^A-Za-z0-9_]|$)/))) {
                     if (release == 1 && trimmed(s) == releaseline) { print "H " n ": " reason(s) }
                     else { print "V " n ": " s "   <-- the data directory hold: no " marker " marker admits it but one release" }
-                } else if (code && s ~ pat) {
+                } else if (code && (s ~ pat || (libc && calls_time(s)))) {
                     if (s ~ withreason) { print "A " n ": " reason(s) }
                     else if (prev ~ withreason) { print "A " n ": " reason(prev) }
                     else if (s ~ marker || prev ~ marker) { print "V " n ": " s "   <-- " marker " marker without a reason" }
@@ -141,6 +148,7 @@ $f"*) continue ;; esac
             }
             { text[NR] = $0 }
             $0 !~ /^[[:space:]]*\/\// && /io_uring/ { uring = 1 }
+            $0 !~ /^[[:space:]]*\/\// && /(^|[^A-Za-z0-9_])libc([^A-Za-z0-9_]|$)/ { libc = 1 }
             END { for (n = 1; n <= NR; n++) judge(n, text[n]) }')
         [ -n "$out" ] || continue
         while IFS= read -r row; do
