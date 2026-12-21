@@ -1,8 +1,8 @@
-//! `m45-index-equiv`: four typed indexes against the documents they index,
+//! `m45-index-equiv`: five typed indexes against the documents they index,
 //! one life a seed on two cells. The truth is [`crate::index_truth`]'s: its
 //! own evaluator over what the store holds, values never encoded.
 //!
-//! A life: the corpus, two indexes declared before it and two after; a storm
+//! A life: the corpus, two indexes declared before it and three after; a storm
 //! of writes, path verbs, deadlines and renames; check 1, and a page of three
 //! statements whose cursors the life keeps ([`carried`]); a drawn rebuild, or
 //! a drop and its re-creation, under a second storm; one power cut at a drawn
@@ -40,10 +40,11 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Clock;
 use inf_store::{AttachState, IndexKeyType, NsId};
 
-use carried::{Carried, CutTally};
+use carried::{Carried, Count, CutTally};
 use stage::STAGES;
 
 use super::{DdlScenario, LIMIT_LINES, MiniClient, Node, Run, STEPS_MAX, key_of, meta, ns_id};
+use crate::document::corpus_documents;
 use crate::driver::{Clause, Violations};
 use crate::durable::TraceObserver;
 use crate::index_truth::{Met, Row, Typed, difference, tree_rows, truth};
@@ -70,6 +71,9 @@ const REST_STEPS: u32 = 64;
 /// Seeds of a shard past which each of its own counts must have been met: a
 /// shard of 40 misses the eviction arm's quarter about once in 10⁵.
 const SHARD_SEEDS_JUDGED: u64 = 40;
+/// The same for the counts of a cut and its cursors: the rarest, a stale
+/// cursor, is met about once in 13 seeds, so none in 200 about once in 10⁶.
+const CUT_SEEDS_JUDGED: u64 = 200;
 /// Draws of a stage past which a shard must have landed a cut inside it.
 const STAGE_DRAWS_JUDGED: u64 = 8;
 /// The string half the draws are, so an equality on it spans pages.
@@ -86,8 +90,8 @@ struct Index {
     points_only: bool,
 }
 
-/// The first two are declared before the corpus, the last two after it.
-static INDEXES: [Index; 4] = [
+/// The first two are declared before the corpus, the others after it.
+static INDEXES: [Index; 5] = [
     Index {
         name: "i",
         path: "$.i",
@@ -119,6 +123,15 @@ static INDEXES: [Index; 4] = [
         key_type: IndexKeyType::Bool,
         type_name: "bool",
         points_only: false,
+    },
+    // Every string directly in a fuzz corpus document's array or object.
+    Index {
+        name: "x",
+        path: "$.blob[*]",
+        spelled: "blob[*]",
+        key_type: IndexKeyType::Utf8,
+        type_name: "string",
+        points_only: true,
     },
 ];
 
@@ -243,8 +256,18 @@ fn drawn_members(rng: &mut SplitMix64) -> Vec<String> {
 
 /// A document no index holds the most of: its pad is the bulk, so half the
 /// corpus outweighs what a storm's first deadlines add to a cell's tables.
+/// One in five carries a document of the `json_parse` fuzz corpus whole, and
+/// one in sixteen names `i` twice.
 fn drawn_document(rng: &mut SplitMix64) -> Vec<u8> {
     let mut members = drawn_members(rng);
+    if below(rng, 5) == 0 {
+        let corpus = corpus_documents();
+        let text = &corpus[below(rng, corpus.len())].canonical_text;
+        members.push(format!(r#""blob":{}"#, String::from_utf8_lossy(text)));
+    }
+    if below(rng, 16) == 0 {
+        members.push(format!(r#""i":{}"#, drawn_i(rng)));
+    }
     members.push(format!(r#""pad":"{}""#, "p".repeat(below(rng, PAD_BYTES_MAX))));
     format!("{{{}}}", members.join(",")).into_bytes()
 }
@@ -332,7 +355,7 @@ const MIX: [Mix; 10] = [
     Mix {
         share: 5,
         draw: |rng| {
-            let path = ["$.i", "$.o.f", "$.o", "$.t[0]", "$.t2[1]"][below(rng, 5)];
+            let path = ["$.i", "$.o.f", "$.o", "$.t[0]", "$.t2[1]", "$.blob"][below(rng, 6)];
             argv(&[b"JSON.DEL", &drawn_key(rng), path.as_bytes()])
         },
         errors: &[],
@@ -643,7 +666,7 @@ fn all_served(node: &Node, ns: NsId) -> bool {
     node.control.ddl_holder().is_none() && INDEXES.iter().all(|index| served(node, ns, index))
 }
 
-/// The namespace, its corpus and its four indexes, two each side of the
+/// The namespace, its corpus and its indexes, two of them before the
 /// corpus.
 fn setup(run: &mut Run<'_>, node: &mut Node, arm: Arm) -> Option<(NsId, Clients)> {
     let mut c0 = MiniClient::connect(node, 0);
@@ -667,7 +690,7 @@ fn setup(run: &mut Run<'_>, node: &mut Node, arm: Arm) -> Option<(NsId, Clients)
     let ns = ns_id(node, NS)?;
     let mut clients = connect(run, node);
     for (at, index) in INDEXES.iter().enumerate() {
-        if at == INDEXES.len() / 2 {
+        if at == 2 {
             load(run, node, &mut clients.writers[0])?;
         }
         let reply = run.call(node, &mut clients.ddl, &words(&create_argv(index)));
@@ -964,10 +987,13 @@ fn rest(run: &mut Run<'_>, node: &mut Node, ns: NsId, row: &'static str) -> bool
     run.until(node, row, settled) && (0..REST_STEPS).all(|_| run.step(node))
 }
 
+/// Each index's rows over the node's cells, in order.
+type Truths = [Vec<Row>; INDEXES.len()];
+
 /// What a check read of the node at rest: each index's rows, and each key's
 /// text.
 struct Quiet {
-    truths: [Vec<Row>; 4],
+    truths: Truths,
     texts: Texts,
 }
 
@@ -983,6 +1009,9 @@ fn check(
     life.tally.checks += 1;
     let (truths, documents) = trees_hold(run, node, life, (ns, row));
     let texts = texts(run, node, &mut clients.writers[1], (documents, life.filler, row))?;
+    if run.red() {
+        return None;
+    }
     let quiet = Quiet { truths, texts };
     carried.at_rest(run, node, clients, life, (ns, &quiet, true));
     if run.red() {
@@ -1021,9 +1050,9 @@ fn trees_hold(
     node: &Node,
     life: &mut Life,
     (ns, row): (NsId, &'static str),
-) -> ([Vec<Row>; 4], u64) {
+) -> (Truths, u64) {
     let now = run.clock.now();
-    let mut truths: [Vec<Row>; 4] = Default::default();
+    let mut truths = Truths::default();
     let (mut documents, mut compared) = (0, 0);
     for (index, truths) in INDEXES.iter().zip(&mut truths) {
         documents = 0;
@@ -1044,6 +1073,9 @@ fn trees_hold(
             compared += u64::from(!empty);
             life.tally.trees_empty += u64::from(empty);
             life.tally.met(truth.met);
+            if index.name == "x" {
+                life.tally.cut.add(Count::CorpusRows, truth.rows.len() as u64);
+            }
             documents += truth.docs;
             if tree != truth.rows {
                 let parts = difference(&truth.rows, &tree);
@@ -1417,13 +1449,18 @@ fn over_the_cut(
     run.power_off(node, "equiv-boot");
     let mut node = run.start("equiv-boot")?;
     rebuild_window(run, &mut node, life, (ns, carried));
-    if run.red() || !run.until(&mut node, "equiv-boot", Node::ready) {
+    // A red of the window goes on to the check, whose trees say what stood
+    // behind a wrong page.
+    if !run.until(&mut node, "equiv-boot", Node::ready) {
         return None;
     }
+    let loaded = |cell| node.plane(cell).keyspace().idx_sidecar_info().loaded;
+    let loaded: u64 = (0..usize::from(CELLS)).map(|cell| u64::from(loaded(cell))).sum();
+    life.tally.cut.add(Count::SidecarsLoaded, loaded);
     let mut clients = connect(run, &mut node);
     carried.of_no_index(run, &mut node, &mut clients, life, ns);
     redeclare(run, &mut node, ns, &mut clients);
-    (!run.red() && rest(run, &mut node, ns, "check 2")).then_some((node, clients))
+    rest(run, &mut node, ns, "check 2").then_some((node, clients))
 }
 
 /// One life of the scenario.
@@ -1533,10 +1570,13 @@ impl crate::driver::Fold for EquivFold {
         let over = over.map(|(count, seeds)| {
             format!("VACUOUS {count}: {seeds} seeds of {} short", self.seeds)
         });
-        let owed = self.tally.of_a_shard().into_iter().chain(self.tally.cut.of_a_shard());
-        let owed = owed
-            .filter(|&(_, met)| met == 0 && self.seeds >= SHARD_SEEDS_JUDGED)
-            .map(|(count, _)| format!("VACUOUS {count}: none in {} seeds", self.seeds));
+        let of_the_life = self.tally.of_a_shard().map(|count| (SHARD_SEEDS_JUDGED, count));
+        let of_the_cut = self.tally.cut.of_a_shard().map(|count| (CUT_SEEDS_JUDGED, count));
+        let owed = of_the_life
+            .into_iter()
+            .chain(of_the_cut)
+            .filter(|&(judged, (_, met))| met == 0 && self.seeds >= judged)
+            .map(|(_, (count, _))| format!("VACUOUS {count}: none in {} seeds", self.seeds));
         let stages = STAGES.iter().zip(self.tally.drawn.iter().zip(self.tally.landed));
         let missed = stages
             .filter(|&(_, (&drawn, landed))| drawn >= STAGE_DRAWS_JUDGED && landed == 0)

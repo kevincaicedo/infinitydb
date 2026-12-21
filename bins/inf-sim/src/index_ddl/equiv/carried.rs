@@ -44,9 +44,13 @@ pub(super) enum Count {
     /// A `.SCAN` token whose stamp its cell's rebuilt table repeats: the run
     /// alone refuses it.
     StampsRepeated,
+    /// Copies a boot took from a published checkpoint, its tail replayed.
+    SidecarsLoaded,
+    /// Rows of the index over the fuzz corpus's documents, at the checks.
+    CorpusRows,
 }
 
-const COUNTS: [(Count, &str); 9] = [
+const COUNTS: [(Count, &str); 11] = [
     (Count::CursorsKept, "cursors_kept"),
     (Count::EarlyRefused, "early_refused"),
     (Count::EarlyPaged, "early_paged"),
@@ -56,6 +60,8 @@ const COUNTS: [(Count, &str); 9] = [
     (Count::StaleCursors, "stale_cursors"),
     (Count::ScansRestarted, "scans_restarted"),
     (Count::StampsRepeated, "stamps_repeated"),
+    (Count::SidecarsLoaded, "sidecars_loaded"),
+    (Count::CorpusRows, "corpus_rows"),
 ];
 
 const _: () = {
