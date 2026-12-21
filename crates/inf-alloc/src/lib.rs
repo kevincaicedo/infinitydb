@@ -26,6 +26,8 @@ pub mod buffer_pool;
 #[allow(unsafe_code)]
 mod counting_allocator;
 #[allow(unsafe_code)]
+pub mod pages;
+#[allow(unsafe_code)]
 pub mod region;
 
 pub use aligned::{AlignedBox, AlignedBufId, AlignedLeak, AlignedPool, TIER_READ_ALIGN};

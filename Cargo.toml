@@ -615,6 +615,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_release_early)',
     'cfg(inf_canary_release_missing)',
     'cfg(inf_canary_release_moves_occupant)',
+    'cfg(inf_canary_release_pages_none)',
+    'cfg(inf_canary_release_pages_outward)',
     'cfg(inf_canary_removal_meter_refuses)',
     'cfg(inf_canary_reorder_wedge_zero)',
     'cfg(inf_canary_replay_at_namespace)',

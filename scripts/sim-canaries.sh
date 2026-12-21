@@ -2817,6 +2817,11 @@ ordered_rows=(
   # written (ADR-0194 D1's second note). Planted, it moves the occupant out as a take does and
   # drops it off its slot, at another address than the one the slab lent.
   "inf_canary_release_moves_occupant crate-test inf-foundation lib release_drops_the_occupant_where_it_lies release-moved"
+  # A loan's whole pages go back to the kernel and no byte beside it moves (the connection queue's
+  # reserve, ADR-0229 D7). Planted, the call is not made; or the range is rounded outward, over
+  # the neighbours' bytes in its first and last page.
+  "inf_canary_release_pages_none crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves pages-kept:"
+  "inf_canary_release_pages_outward crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves neighbour-moved:"
   # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
   # as a command's and refuses past the ceiling, and a delta the log holds
   # fails at boot.
