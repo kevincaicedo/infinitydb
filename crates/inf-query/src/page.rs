@@ -167,6 +167,13 @@ impl RangePager {
             return Err(PageError::BadResumeKey);
         }
         let cursor = match resume {
+            // The plant: a resume starts past the pair's key, so that key's
+            // other documents are lost.
+            Some((r, _))
+                if cfg!(inf_canary_ql_resume_skips_key) && lo.admits_from_below(&r.key) =>
+            {
+                OrderedCursor::from_key(&r.key, false)
+            }
             // The plant: every seek is strictly after, so a cell above the
             // resume bound's skips its entry at the pair.
             Some((r, Seek::At | Seek::Within)) if lo.admits_from_below(&r.key) => {

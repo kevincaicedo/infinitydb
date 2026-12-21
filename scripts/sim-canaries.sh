@@ -2741,6 +2741,10 @@ ordered_rows=(
   # At the wire (the storm's `price` leg, ADR-0241 D6 with A2.1): planted, a leg judges its
   # cell's records uncharged in one loop iteration, and the scanned cell's p99.9 passes 2 ms.
   "inf_canary_ql_residual_uncharged binary scan-storm scan-storm-red --leg price"
+  # An index cursor stands on a (key, document) pair, so its rest opens with the key's other
+  # documents. Planted, a resume starts past the key, and a cursor kept over a power cut loses
+  # them.
+  "inf_canary_ql_resume_skips_key m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
@@ -2755,6 +2759,10 @@ ordered_rows=(
   # every conjunct residual: the golden's rejection line, and the wire's, answer a page.
   "inf_canary_ql_scan_inferred crate-test inf-query test:partiql_suite partiql_suite_matches_golden golden mismatch"
   "inf_canary_ql_scan_inferred crate-test infinityd test:ql_page ql_page_scan_consent is refused without consent"
+  # A `.SCAN` token is void in every run but its own (ADR-0231 D5): a boot's stamps start again,
+  # so the table it rebuilds repeats the old one's. Planted, the run is not compared, and a
+  # token kept over a power cut pages the new table.
+  "inf_canary_ql_scan_run_ignored m45-index-equiv cut-scan: --sweep 96 --seed 0xD5EE0000"
   # Only an index served by every cell answers a page. Planted, the compiler and each leg's two
   # gates take an index in any state: a boot's walk serves what it has not walked.
   "inf_canary_ql_serves_unready m45-index-equiv equiv-unready: --sweep 96 --seed 0xD5EE0000"
