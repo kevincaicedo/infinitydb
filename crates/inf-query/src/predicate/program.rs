@@ -27,6 +27,7 @@ use super::{
     BOOL_ARITY_MAX, CONSTANTS_MAX, IN_MEMBERS_MAX, NESTING_DEPTH_MAX, OPS_MAX, PATHS_MAX,
     PROGRAM_BYTES_CEILING,
 };
+use crate::limits::reading_units;
 
 pub(crate) const PROGRAM_VERSION: u8 = 1;
 
@@ -233,11 +234,13 @@ pub enum PredicateBuildError {
 ///
 /// It carries its path pool as the programs its construction proved, so the
 /// one validation a path meets is the one that admitted it: `decode` and
-/// the VM read them here and never from the bytes.
+/// the VM read them here and never from the bytes. Its constant pool's count
+/// is kept beside them, for its reading's units.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PredicateProgram {
     bytes: Rc<[u8]>,
     paths: Rc<[PathProgram]>,
+    constants: usize,
 }
 
 impl PredicateProgram {
@@ -253,6 +256,13 @@ impl PredicateProgram {
         &self.paths
     }
 
+    /// The work units a leg's reading of this program costs (ADR-0245 A1.1),
+    /// from the counts its construction read: no pool is parsed for them.
+    #[must_use]
+    pub fn reading_units(&self) -> u64 {
+        reading_units(self.paths.len(), self.constants, self.bytes.len())
+    }
+
     pub fn heap_bytes(&self) -> usize {
         let own = inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
             .saturating_add(inf_foundation::rc_allocation_bytes(self.paths.as_ref()));
@@ -265,8 +275,8 @@ impl PredicateProgram {
 
     /// Validate foreign bytes (fabric arrival, fuzz) into a program.
     pub fn from_bytes(bytes: &[u8]) -> Result<PredicateProgram, PredicateError> {
-        let paths = validate(bytes)?;
-        Ok(PredicateProgram { bytes: Rc::from(bytes), paths })
+        let (paths, constants) = validate(bytes)?;
+        Ok(PredicateProgram { bytes: Rc::from(bytes), paths, constants })
     }
 
     /// Decode back to the expression tree (tests, EXPLAIN, the
@@ -528,7 +538,8 @@ fn assemble(pools: Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBuil
         return Err(PredicateBuildError::ProgramTooLong);
     }
     debug_assert!(validate(&out).is_ok(), "encoder output validates: {:?}", validate(&out));
-    Ok(PredicateProgram { bytes: Rc::from(out), paths: Rc::from(pools.programs) })
+    let (paths, constants) = (Rc::from(pools.programs), pools.constants.entries.len());
+    Ok(PredicateProgram { bytes: Rc::from(out), paths, constants })
 }
 
 // ---------------------------------------------------------------------
@@ -540,8 +551,8 @@ fn verr<T>(kind: PredicateErrorKind, offset: usize) -> Result<T, PredicateError>
 }
 
 /// Every rule in the bytes' order, and the path pool as the programs its
-/// validation proved.
-fn validate(bytes: &[u8]) -> Result<Rc<[PathProgram]>, PredicateError> {
+/// validation proved, with the constant pool's count.
+fn validate(bytes: &[u8]) -> Result<(Rc<[PathProgram]>, usize), PredicateError> {
     if bytes.len() < 2 {
         return verr(PredicateErrorKind::Truncated, bytes.len());
     }
@@ -558,7 +569,7 @@ fn validate(bytes: &[u8]) -> Result<Rc<[PathProgram]>, PredicateError> {
     let paths = validate_paths(bytes, &mut at)?;
     let constants = validate_constants(bytes, &mut at)?;
     validate_expr(bytes, at, paths.len(), &constants)?;
-    Ok(paths.into_iter().map(|(_, path)| path).collect())
+    Ok((paths.into_iter().map(|(_, path)| path).collect(), constants.len()))
 }
 
 #[allow(
