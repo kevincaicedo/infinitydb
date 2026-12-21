@@ -1580,9 +1580,8 @@ async fn gather_mget<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     argv: &[&[u8]],
 ) -> PendingReply<'u> {
     // Gather: every position resolves independently, replies
-    // reassemble into one array in argv order (the §6.2 "pipelined,
-    // not serialized" shape; per-destination BatchOp coalescing is
-    // the M1-S17 story).
+    // reassemble into one array in argv order (pipelined, not serialized: one
+    // fabric op per remote key; per-destination coalescing is not built).
     let mut legs = GatherLegs::new(proto);
     for k in &argv[1..] {
         let get: [&[u8]; 2] = [b"GET", k];

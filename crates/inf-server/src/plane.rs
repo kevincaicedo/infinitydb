@@ -609,13 +609,15 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     table: Cell<&'static inf_wire::TableIndex>,
     /// Fabric-apply staged prefetch (M2.5 Phase H, ADR-0005 shape): FABRIC-IN
     /// stages drained applies, prefetches the whole batch's store lines, then
-    /// executes. Off by default until its binding A/B (`--fabric-apply-prefetch`).
+    /// executes. `ServerPlane::new` leaves it off; `infinityd` turns it on by
+    /// default (ADR-0030), and the simulator runs with it off.
     apply_prefetch: Cell<bool>,
     /// Parse-batch staged prefetch (M2.5 Phase H, the ADR-0029 second lever —
     /// the same ADR-0005 shape on the client parse loop's local fast path):
     /// PARSE stages fast-path commands (flat copy + hash + probe-line
-    /// prefetch), then executes the batch in parse order. Off by default
-    /// until its binding A/B (`--parse-batch-prefetch`).
+    /// prefetch), then executes the batch in parse order. `ServerPlane::new`
+    /// leaves it off; `infinityd` turns it on by default (ADR-0033), and in
+    /// the simulator only the index-build scenario's parse-stage entry does.
     parse_prefetch: Cell<bool>,
     /// Commands the parse stage executed, cumulative per boot, population
     /// this cell: the engagement count of a test that drives that entry.
@@ -1303,7 +1305,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let anchor = self.shared.wall_anchor();
         self.boot = Some(BootRecovery {
             // Loop-resident boots defer boot-metadata fsyncs into driver
-            // barriers (M2.5-S01): ready never blocks on the device.
+            // barriers (M2.5-S01), so those do not hold ready; blocking syncs
+            // remain on the boot path (the checkpoint cell's direct-I/O probe,
+            // a dropped namespace's residue sweep, a tiered replay's file
+            // creates).
             rec: Recovery::new(
                 fs.clone(),
                 cell_id,
@@ -1579,8 +1584,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// tier row), spawn compaction read chains, drain the dropped
     /// namespaces' owners, and drain queued cold-read intents into
     /// `IoOp::TierRead`s — once per reactor iteration (the S10 admission
-    /// rule). Zero-cost when no tiered namespace was ever created: one
-    /// `None` check.
+    /// rule). A cell that is not durable pays one `None` check. A durable cell
+    /// always holds a `TierCell`: with no tiered namespace it takes the
+    /// directory pass, reads its held positions and returns.
     fn tier_maintain(&mut self, cx: &mut LoopCx<'_>) {
         use crate::tier_cell::TaskRoom;
         /// The plane's flush admission: a short borrow of the durable
@@ -2179,7 +2185,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.blind_overwrite_ceiling.set(on);
     }
 
-    /// Live connections (tests, stats).
     /// Begins the graceful stop (ADR-0124 D2); idempotent. From the next
     /// MAINTAIN on, accepts are closed unanswered, every connection
     /// flushes and closes, a durable cell takes its stop checkpoint and

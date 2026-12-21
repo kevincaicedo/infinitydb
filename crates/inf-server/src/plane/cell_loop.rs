@@ -1191,10 +1191,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // owned-staging copies dominated the cross-cell profile). Only the
         // replies wait: the fabric is mutably borrowed by `drain`, so their
         // bytes land in the reusable scratch and ship the moment it ends.
-        // With `--fabric-apply-prefetch` (M2.5 Phase H), applies instead
-        // stage (one small copy) so the whole pack's store lines prefetch
-        // before any op executes — the ADR-0005 pipeline on the batch the
-        // fabric naturally provides; order per source pair is unchanged.
+        // With `--fabric-apply-prefetch` (M2.5 Phase H), applies instead stage
+        // (a flat copy of each apply's arguments, whatever their size) so the
+        // whole pack's store lines prefetch before any op executes — the
+        // ADR-0005 pipeline on the batch the fabric naturally provides; order
+        // per source pair is unchanged.
         self.reply_scratch.discard();
         self.staged_replies.clear();
         let apply_prefetch = self.shared.apply_prefetch.get();

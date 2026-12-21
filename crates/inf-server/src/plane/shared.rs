@@ -738,11 +738,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let mut est = 64usize.saturating_add(arg_reserve);
         let store = ks.ns_store(ns);
         // Per-key reserve mirrors `stage_durable_effects` by effect class
-        // (M4.5-S27, ADR-0083 D2). The estimate stays an upper bound —
-        // `stage()` treats a post-admission refusal as an invariant
-        // violation — but classes whose post-image provably excludes the
-        // current image must not charge it: with the old blanket
-        // `+image`, a DEL of a near-capacity value could never be
+        // (M4.5-S27, ADR-0083 D2). `stage()` treats a post-admission refusal
+        // as an invariant violation, so the estimate must bound the staged
+        // bytes; the read-modify default below does not for `INCRBYFLOAT`,
+        // whose stored text can be longer than the current image and its
+        // arguments (`1e308` stores 309 bytes). Classes whose post-image
+        // provably excludes the current image must not charge it: with the old
+        // blanket `+image`, a DEL of a near-capacity value could never be
         // admitted (a park livelock), and a replace-SET was double-billed.
         for key in extract_keys_slices(meta, argv) {
             let per_key = match meta.id {
@@ -772,7 +774,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                     key.len() + 96 + image.max(offset)
                 }
                 // Read-modify default (APPEND, INCR-family, COPY, expiry
-                // rewrites, doc writes): post ≤ current image + arguments.
+                // rewrites, doc writes): charges the current image and the
+                // arguments, which the stored text of an `INCRBYFLOAT` result
+                // can exceed (`1e308` stores 309 bytes).
                 _ => {
                     let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
                     key.len() + 96 + image

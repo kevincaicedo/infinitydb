@@ -1836,8 +1836,9 @@ mod tests {
     /// M4-S03/S13 degenerate-case contract, as an operator sees it: on a
     /// memory-mode node the section renders in full and **every**
     /// `tiering_*` field is identically zero, with no per-namespace line
-    /// at all. This is the shape `inf-bench`'s m4 rows assert as a
-    /// release blocker; breaking it here breaks the gate there.
+    /// at all. `inf-bench`'s m4 tripwire reads only the fields its own list
+    /// names, so a field outside that list, such as `tiering_write_replans`,
+    /// breaks this test and not the gate.
     #[test]
     fn info_tiering_is_all_zero_without_a_tiered_namespace() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");

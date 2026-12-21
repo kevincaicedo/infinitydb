@@ -5,10 +5,10 @@
 //! file to the control thread's worker (ADR-0156 D1–D4), and the
 //! disk-admission cadence (ADR-0063 D2).
 //!
-//! Ownership: one [`TierCell`] per cell, inside the plane's `Shared`
-//! (L1 — no cross-cell state). A node that never creates a tiered
-//! namespace constructs `None` of this — the ADR-0062 D8 / S03
-//! zero-cost posture is structural, not conditional.
+//! Ownership: one [`TierCell`] per durable cell, inside the plane's `Shared`
+//! (L1 — no cross-cell state): a durable cell holds one whether or not a
+//! tiered namespace exists (`ServerPlane::enable_durable`), and a cell that is
+//! not durable holds `None`.
 //!
 //! Lifetimes (ADR-0148 D2, D3): the cell holds one tiered namespace owner
 //! a grant position, at most 64, each named by its position and id. The
@@ -312,9 +312,11 @@ impl<F: SegmentFs> TierNs<F> {
         let raw = addr.to_raw();
         let locate =
             |base: u64, readable: ReadableLen| raw >= base && raw < base + readable.bytes();
-        // Sealed catalog first (ascending by base; linear scan — a cell
-        // holds tens to hundreds of files and this runs per cold miss,
-        // not per command).
+        // Sealed catalog first (ascending by base; linear scan, once per cold
+        // miss and once per cold slot of a `SCAN` page). The file count is not
+        // a small constant: with no `DISK-BUDGET`, the default, nothing bounds
+        // it at write, and a manifest that names more than 2²⁰ files of one
+        // namespace is refused at decode.
         for meta in self.flush.sealed() {
             let readable = ReadableLen::sealed(meta);
             if locate(meta.base.to_raw(), readable) {

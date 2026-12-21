@@ -1,6 +1,10 @@
 //! `INFO` — the section renderers. Scope trap (documented, measured):
-//! the Memory section is a node fold, Tiering/Persistence/Tripwires/Caps
-//! are cell-scope; a reader multiplies by cells before comparing to RSS.
+//! the Memory section is a node fold when the node has a memory board, and
+//! says so in `memory_scope`; Tiering, Tripwires and Caps are cell-scope;
+//! Persistence is cell-scope except the values it renders from node state,
+//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones` and
+//! the `recover_node_tier_` fields. A reader multiplies the cell-scope fields
+//! by cells before comparing to RSS.
 
 use super::*;
 use inf_foundation::bounded::{CapFill, CensusPhase};
@@ -1474,16 +1478,15 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
 
 /// `INFO tiering` — this cell's slice of the M4 tiered-storage surface.
 ///
-/// Two shapes, deliberately: cell-aggregate `tiering_*` fields (the
-/// §3.3 degenerate-case contract — on a node with no durable-tiered
-/// namespace **every one of them is identically zero**, which the
-/// `inf-bench` m4 rows assert as a release blocker), and one
-/// `tiering_ns<id>:` line per tiered namespace carrying the watermarks,
-/// the budget, the M4-S13 write counters, and the M4-S16 write
-/// amplification. Per-namespace is not a nicety: a blended node-wide
-/// number hides a runaway tiered namespace behind a quiet one, which is
-/// why the ratio is per namespace and the only aggregate of it is a
-/// maximum.
+/// Two shapes, deliberately: cell-aggregate `tiering_*` fields (the §3.3
+/// degenerate-case contract: the `inf-bench` m4 rows assert, as a release
+/// blocker, that the fields their list names read zero on a node with no
+/// durable-tiered namespace), and one `tiering_ns<id>:` line per tiered
+/// namespace carrying the watermarks, the budget, the M4-S13 write counters,
+/// and the M4-S16 write amplification. Per-namespace is not a nicety: a
+/// blended node-wide number hides a runaway tiered namespace behind a quiet
+/// one, which is why the ratio is per namespace and the only aggregate of it
+/// is a maximum.
 fn tiering_section(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // M4-S03: tiering code-path counters (this cell's slice), one group
     // of lines per story; each helper reads the counters it renders.

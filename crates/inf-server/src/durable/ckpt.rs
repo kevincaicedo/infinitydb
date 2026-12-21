@@ -862,9 +862,10 @@ impl<F: SegmentFs> DurableCell<F> {
 
     /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0221 D15, D16), from
     /// MAINTAIN — never the hot path, **never a device barrier on the
-    /// loop**, and **never a large unlink on the loop** (freeing a
-    /// truncated file's pages is O(size) in the kernel — a measured
-    /// multi-ms stall):
+    /// loop**, and **no large unlink on the loop from this slice** (freeing a
+    /// truncated file's pages is O(size) in the kernel — a measured multi-ms
+    /// stall); a checkpoint abort still removes its partial `.ick.new` inline
+    /// on the cell thread:
     ///
     /// 1. **Swap machine**: `.ick` dir-fsync → the image's end durable →
     ///    `MANIFEST.new` stage+fdatasync → rename → shard dir-fsync →
