@@ -271,54 +271,71 @@ impl PredicateProgram {
 // Encode (the only writer — canonical by construction)
 // ---------------------------------------------------------------------
 
+/// Entries up to which a pool's lookup is a scan. At this size and under it a
+/// search costs a build more than the scan does (`encode` alone, one pinned
+/// core), and a predicate past it is rare.
+const POOL_SCAN_MAX: usize = 48;
+
 /// One interning pool of at most `CAP` entries, in first-occurrence order:
 /// an entry's index is the id the program carries. Entries are canonical
 /// encoded bytes, and every encoding here is bijective (minimal varints,
 /// canonical f64 bits, validated path programs), so byte equality is
 /// semantic equality — the same argument the validator's duplicate rule
 /// stands on.
+#[derive(Default)]
 struct Pool<const CAP: usize> {
     entries: Vec<Vec<u8>>,
-    /// The ids of `entries`, by their entries' byte order, so a lookup is a
-    /// binary search: a command builds up to `PATH_FILTERS_MAX` filters for
-    /// each of its paths, and a scan costs a build of n distinct entries
-    /// n²/2 compares. Inline, so a small predicate allocates nothing for it.
-    ids_by_bytes: [u16; CAP],
+    /// Empty until a lookup past `POOL_SCAN_MAX` entries; from then every
+    /// entry's id, by the entries' byte order, for a binary search. A scan
+    /// costs a predicate of n distinct entries n²/2 compares, and a command
+    /// builds a predicate for each filter of each of its paths.
+    ids_by_bytes: Vec<u16>,
 }
 
 impl<const CAP: usize> Pool<CAP> {
-    fn new() -> Pool<CAP> {
-        Pool { entries: Vec::new(), ids_by_bytes: [0; CAP] }
-    }
-
     /// The id of `bytes`, entered if new; `None` when a new entry finds the
     /// pool full.
     fn intern(&mut self, bytes: impl AsRef<[u8]> + Into<Vec<u8>>) -> Option<u64> {
+        if self.entries.len() <= POOL_SCAN_MAX {
+            return match self.entries.iter().position(|entry| entry == bytes.as_ref()) {
+                Some(id) => Some(id as u64),
+                None => self.enter(bytes.into()).map(u64::from),
+            };
+        }
+        let entries = &self.entries;
+        if self.ids_by_bytes.is_empty() {
+            self.ids_by_bytes = (0..).take(entries.len()).collect();
+            self.ids_by_bytes.sort_unstable_by_key(|&id| &entries[usize::from(id)]);
+        }
+        let found = self
+            .ids_by_bytes
+            .binary_search_by(|&id| entries[usize::from(id)].as_slice().cmp(bytes.as_ref()));
+        match found {
+            Ok(rank) => Some(u64::from(self.ids_by_bytes[rank])),
+            Err(rank) => {
+                let id = self.enter(bytes.into())?;
+                self.ids_by_bytes.insert(rank, id);
+                Some(u64::from(id))
+            }
+        }
+    }
+
+    /// The id of a new entry, or `None` at the cap.
+    fn enter(&mut self, bytes: Vec<u8>) -> Option<u16> {
         let count = self.entries.len();
-        let rank = match self.ids_by_bytes[..count]
-            .binary_search_by(|&id| self.entries[usize::from(id)].as_slice().cmp(bytes.as_ref()))
-        {
-            Ok(rank) => return Some(u64::from(self.ids_by_bytes[rank])),
-            Err(rank) => rank,
-        };
         let id = u16::try_from(count).ok().filter(|_| count < CAP)?;
-        self.ids_by_bytes[rank..=count].rotate_right(1);
-        self.ids_by_bytes[rank] = id;
-        self.entries.push(bytes.into());
-        Some(u64::from(id))
+        self.entries.push(bytes);
+        Some(id)
     }
 }
 
+#[derive(Default)]
 struct Pools {
     paths: Pool<PATHS_MAX>,
     constants: Pool<CONSTANTS_MAX>,
 }
 
 impl Pools {
-    fn new() -> Pools {
-        Pools { paths: Pool::new(), constants: Pool::new() }
-    }
-
     fn path_id(&mut self, path: &PathProgram) -> Result<u64, PredicateBuildError> {
         if path.is_legacy() {
             return Err(PredicateBuildError::LegacyPath);
@@ -374,7 +391,7 @@ fn utf8_constant_bytes(s: &str, out: &mut Vec<u8>) {
               most a small const plus one"
 )]
 pub fn encode(root: &Predicate) -> Result<PredicateProgram, PredicateBuildError> {
-    let mut pools = Pools::new();
+    let mut pools = Pools::default();
     let mut expr = Vec::with_capacity(32);
     let mut ops: usize = 0;
     let mut work: Vec<(&Predicate, usize)> = vec![(root, 1)];
@@ -1832,16 +1849,18 @@ mod tests {
         encode(predicate).map(|program| program.as_bytes().to_vec())
     }
 
-    /// Each pool one short of its cap, at it and one past it, its entries
-    /// new in ascending, descending and scrambled byte order, then every
-    /// entry again: a full pool finds what it holds and refuses only what it
-    /// does not.
+    /// Each pool about its scan's bound and about its cap, its entries new in
+    /// ascending, descending and scrambled order, then every entry again: a
+    /// pool finds what it holds, and refuses only a new entry past its cap.
     #[test]
-    fn a_full_pool_finds_its_entries_and_refuses_only_a_new_one() {
+    fn a_pool_finds_its_entries_and_refuses_only_a_new_one_past_its_cap() {
+        let counts = |cap: usize| {
+            [POOL_SCAN_MAX, POOL_SCAN_MAX + 1, POOL_SCAN_MAX + 2, cap - 1, cap, cap + 1]
+        };
         // Each step is prime to 521, itself past both caps: i ↦ i·step mod
         // 521 never repeats.
         for step in [1, 520, 191] {
-            for count in PATHS_MAX - 1..=PATHS_MAX + 1 {
+            for count in counts(PATHS_MAX) {
                 let leaves: Vec<Predicate> =
                     (1..=count).map(|i| exists(&format!("$.k{:03}", i * step % 521))).collect();
                 let twice = and_of([leaves.clone(), leaves].concat());
@@ -1850,7 +1869,7 @@ mod tests {
                 let refused = bytes == Err(PredicateBuildError::TooManyPaths);
                 assert_eq!(refused, count > PATHS_MAX, "{count} paths, step {step}: {bytes:?}");
             }
-            for count in CONSTANTS_MAX - 1..=CONSTANTS_MAX + 1 {
+            for count in counts(CONSTANTS_MAX) {
                 let constants: Vec<Constant> =
                     (1..=count).map(|i| Constant::I64((i * step % 521) as i64)).collect();
                 let lists: Vec<Predicate> = constants
