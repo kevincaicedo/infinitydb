@@ -74,6 +74,7 @@ fn whole_pages(start: *mut u8, bytes: usize, host: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types, reason = "test-only: the kernel's table of this process's pages")]
 mod tests {
     use super::*;
 
