@@ -34,6 +34,18 @@ pub(crate) enum Class {
     MovedServing,
     /// `INF.NS DROP` sent.
     NsDropped,
+    /// A cursor sent to the boot after a power cut, before its index serves:
+    /// the boot read the index at the cursor's generation.
+    BootKept,
+    /// The same, while one cell reads the index `Ready` and another does not:
+    /// the cell not there refuses its leg, which answers as a moved binding's.
+    BootFlipping,
+    /// The boot's index of that name is at another generation.
+    BootMoved,
+    /// A cursor whose index the boot did not read.
+    BootGone,
+    /// A `.SCAN` cursor of another run of the node.
+    RunEnded,
 }
 
 /// The lines each class allows: the one table.
@@ -44,6 +56,11 @@ const ALLOWED: &[(Class, &[Line])] = &[
     (Class::DroppedPath, &[Line::Stale, Line::NoPath, Line::NotReady("dropping")]),
     (Class::MovedServing, &[Line::Stale]),
     (Class::NsDropped, &[Line::Stale, Line::UnknownNs]),
+    (Class::BootKept, &[Line::NotReady("backfilling")]),
+    (Class::BootFlipping, &[Line::Stale, Line::NotReady("backfilling")]),
+    (Class::BootMoved, &[Line::Stale, Line::NotReady("backfilling")]),
+    (Class::BootGone, &[Line::Stale, Line::UnknownIndex]),
+    (Class::RunEnded, &[Line::ScanRestarted]),
 ];
 
 /// A `.SCAN` statement's lines, in any class.
@@ -114,6 +131,13 @@ mod tests {
         let restarted = line_of(b"-ERR scan restarted, re-issue the statement\r\n", "qs", "x");
         assert!(allowed(&[Class::Quiet], true, restarted.expect("a line")));
         assert!(!allowed(&[Class::Quiet], false, restarted.expect("a line")));
+        assert!(allowed(&[Class::BootKept], false, line));
+        assert!(!allowed(&[Class::BootKept], false, Line::Stale));
+        assert!(allowed(&[Class::BootMoved], false, Line::Stale));
+        assert!(allowed(&[Class::BootGone], false, unknown));
+        assert!(!allowed(&[Class::BootGone], false, line));
+        assert!(allowed(&[Class::RunEnded], false, Line::ScanRestarted));
+        assert!(!allowed(&[Class::RunEnded], false, Line::ScanBusy));
         assert_eq!(line_of(b"-ERR invalid cursor\r\n", "qs", "by_p"), None);
     }
 }

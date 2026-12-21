@@ -3,9 +3,10 @@
 //! own evaluator over what the store holds, values never encoded.
 //!
 //! A life: the corpus, two indexes declared before it and two after; a storm
-//! of writes, path verbs, deadlines and renames; check 1; a drawn rebuild, or
-//! a drop and its re-creation, under a second storm; one power cut; the
-//! rebuild window; check 2; a third storm; check 3. One seed in four runs the
+//! of writes, path verbs, deadlines and renames; check 1, and a page of three
+//! statements whose cursors the life keeps ([`carried`]); a drawn rebuild, or
+//! a drop and its re-creation, under a second storm; one power cut at a drawn
+//! stage ([`stage`]); the rebuild window; check 2; a third storm; check 3. One seed in four runs the
 //! eviction arm instead: a memory namespace under a budget its corpus is
 //! past, no cut, ending at check 1. A check stands at three points because a
 //! rebuild or a boot's walk repairs a wrong tree: check 1 sees the first
@@ -22,17 +23,25 @@
 //! - `equiv-unready`: no page answers a statement at no step of whose bracket
 //!   every cell served the index, under the DDL and from the boot's first step;
 //! - `equiv-reply`: a write answers no error its row of [`MIX`] does not
-//!   name.
+//!   name;
+//! - `cut-cursor`, `cut-scan`: a cursor kept over the cut answers its exact
+//!   rest or a line of its class ([`carried`]).
 //!
 //! A stall is a violation, and an engagement under its least count is
 //! `VACUOUS <count>:` on a single life; a sweep's shard allows one short seed
 //! a count.
+
+mod carried;
+mod stage;
 
 use std::collections::BTreeMap;
 
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Clock;
 use inf_store::{AttachState, IndexKeyType, NsId};
+
+use carried::{Carried, CutTally};
+use stage::STAGES;
 
 use super::{DdlScenario, LIMIT_LINES, MiniClient, Node, Run, STEPS_MAX, key_of, meta, ns_id};
 use crate::driver::{Clause, Violations};
@@ -44,10 +53,10 @@ const NS: &[u8] = b"ex";
 const CELLS: u16 = 2;
 /// Keys of the pool, each a document of the corpus.
 const DOCS: u64 = 200;
-/// A document's pad, below this: a leg's reply is 64 KiB of items, so at 2 KB
-/// a document a wide range ends a leg on its bytes, a third of a page in, and
-/// a page is merged under a bound its legs set.
-const PAD_BYTES_MAX: usize = 4_000;
+/// A document's pad, below this: a leg's reply is 64 KiB of items, so at 3 KB
+/// a document a wide range ends a leg on its bytes, a quarter of a page in,
+/// and a page is merged under a bound its legs set.
+const PAD_BYTES_MAX: usize = 6_000;
 const STEP_NS_MAX: u64 = 2_000_000;
 /// Commands of the first storm, and of the second and the third.
 const STORM_COMMANDS: u32 = 300;
@@ -61,6 +70,10 @@ const REST_STEPS: u32 = 64;
 /// Seeds of a shard past which each of its own counts must have been met: a
 /// shard of 40 misses the eviction arm's quarter about once in 10⁵.
 const SHARD_SEEDS_JUDGED: u64 = 40;
+/// Draws of a stage past which a shard must have landed a cut inside it.
+const STAGE_DRAWS_JUDGED: u64 = 8;
+/// The string half the draws are, so an equality on it spans pages.
+const COMMON_STRING: &str = "common";
 
 /// One index under test: its name, its path, how a statement spells it, its
 /// type and the type's name, and whether only equality is an access step.
@@ -195,10 +208,11 @@ fn drawn_f(rng: &mut SplitMix64) -> String {
 
 fn drawn_string(rng: &mut SplitMix64) -> String {
     let edges = string_edges();
-    if below(rng, 4) == 0 {
-        return json_string(&edges[below(rng, edges.len())]);
+    match below(rng, 8) {
+        0 | 1 => json_string(&edges[below(rng, edges.len())]),
+        2..=5 => json_string(COMMON_STRING),
+        _ => json_string(&format!("s{}", below(rng, 30))),
     }
-    json_string(&format!("s{}", below(rng, 30)))
 }
 
 /// The members of a document, each a `(name, value)` of its text: absent
@@ -374,13 +388,22 @@ enum Act {
     Recreate,
 }
 
-/// Where the power cut lands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cut {
-    /// The second storm and its DDL answered.
+/// Where a storm stops for the power cut.
+#[derive(Clone, Copy)]
+enum Cut<'a> {
+    /// The storm and its DDL answered.
     Answered,
     /// This many steps after the DDL was sent, or at the storm's end.
     Within(u64),
+    /// The first step that holds this of the node, or at the storm's end.
+    At(&'a dyn Fn(&Node) -> bool),
+}
+
+/// How a storm stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stormed {
+    ToCut,
+    ToEnd,
 }
 
 /// What the lives met, each count named by its own field.
@@ -408,6 +431,11 @@ pub struct EquivTally {
     pub inexact: u64,
     pub sparse: u64,
     pub too_long: u64,
+    /// What the cuts and the cursors kept over them met.
+    pub cut: CutTally,
+    /// The cuts drawn at each stage, and those that landed inside it.
+    pub drawn: [u64; STAGES.len()],
+    pub landed: [u64; STAGES.len()],
 }
 
 impl EquivTally {
@@ -459,7 +487,12 @@ impl EquivTally {
     }
 
     fn line(&self) -> String {
-        let fields = self.printed().map(|(name, count)| format!("{name}={count}"));
+        let counts = self.printed().into_iter().chain(self.cut.printed());
+        let mut fields: Vec<String> =
+            counts.map(|(name, count)| format!("{name}={count}")).collect();
+        for ((_, name), (landed, drawn)) in STAGES.iter().zip(self.landed.iter().zip(self.drawn)) {
+            fields.push(format!("cut_{name}={landed}/{drawn}"));
+        }
         fields.join(" ")
     }
 
@@ -484,7 +517,14 @@ impl EquivTally {
             inexact,
             sparse,
             too_long,
+            cut,
+            drawn,
+            landed,
         } = self;
+        cut.absorb(&life.cut);
+        for (sums, ones) in [(drawn, life.drawn), (landed, life.landed)] {
+            sums.iter_mut().zip(ones).for_each(|(sum, one)| *sum += one);
+        }
         for (sum, one) in [
             (checks, life.checks),
             (trees_compared, life.trees_compared),
@@ -535,6 +575,9 @@ impl EquivReport {
 #[derive(Default)]
 struct Life {
     tally: EquivTally,
+    /// Documents past the pool, which no index holds and no storm writes: a
+    /// walk stage's ([`stage::FILLER`]), else none.
+    filler: u64,
     shortfalls: BTreeMap<&'static str, Vec<String>>,
 }
 
@@ -656,12 +699,22 @@ fn budget_of_half(node: &Node, ns: NsId) -> u64 {
     (held - documents / 2) / 15 * 16
 }
 
-/// Every key of the pool with a drawn document, pipelined.
+/// Every key of the pool with a drawn document.
 fn load(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient) -> Option<()> {
     let sets: Vec<Vec<Vec<u8>>> = (0..DOCS)
         .map(|i| argv(&[b"JSON.SET", &key_of(i), b"$", &drawn_document(&mut run.rng)]))
         .collect();
-    let replies = pipelined(run, node, client, &sets)?;
+    loaded(run, node, client, &sets)
+}
+
+/// `sets` pipelined, each answered `+OK`.
+fn loaded(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    client: &mut MiniClient,
+    sets: &[Vec<Vec<u8>>],
+) -> Option<()> {
+    let replies = pipelined(run, node, client, sets)?;
     let refused = replies.iter().find(|reply| *reply != b"+OK\r\n");
     if let Some(reply) = refused {
         violation(run, "equiv-setup", format!("the corpus answered {:?}", lossy(reply)));
@@ -745,14 +798,14 @@ impl Moving {
 }
 
 /// `commands` writes over four connections, one outstanding on each, beside
-/// `moving`; answers whether the storm ran to `cut` or to its end.
+/// `moving`, to `cut` or to the storm's end; `None` is a red.
 fn storm(
     run: &mut Run<'_>,
     node: &mut Node,
     clients: &mut Clients,
     life: &mut Life,
-    (commands, mut moving, cut): (u32, Moving, Cut),
-) -> bool {
+    (commands, mut moving, cut): (u32, Moving, Cut<'_>),
+) -> Option<Stormed> {
     let mut left = commands;
     let mut waiting: [Option<usize>; 4] = [None; 4];
     let moves = !moving.commands.is_empty();
@@ -770,15 +823,20 @@ fn storm(
         }
         moving.poll(run, node, &mut clients.ddl);
         let ended = left == 0 && waiting.iter().all(Option::is_none) && moving.done();
-        let at_cut = matches!(cut, Cut::Within(steps) if moving.steps > steps);
+        let at_cut = match cut {
+            Cut::Answered => false,
+            Cut::Within(steps) => moving.steps > steps,
+            Cut::At(reached) => reached(node),
+        };
         if ended || at_cut || run.red() {
-            return !run.red();
+            let end = if at_cut { Stormed::ToCut } else { Stormed::ToEnd };
+            return (!run.red()).then_some(end);
         }
         if let Some(standing) = &mut standing {
             standing.send(node, moving.ns);
         }
         if !run.step(node) {
-            return false;
+            return None;
         }
         if let Some(standing) = &mut standing {
             standing.paged(run, node, moving.ns, life);
@@ -793,7 +851,7 @@ fn storm(
         }
     }
     violation(run, "equiv-stall", format!("a storm of {commands} stalled, {left} unsent"));
-    false
+    None
 }
 
 fn drawn_row(rng: &mut SplitMix64) -> usize {
@@ -882,7 +940,7 @@ fn settled_storm(
 ) -> bool {
     let before = deaths(node, ns);
     let still = Moving::of(Act::None, ns, &INDEXES[0]);
-    if !storm(run, node, clients, life, (commands, still, Cut::Answered)) {
+    if storm(run, node, clients, life, (commands, still, Cut::Answered)).is_none() {
         return false;
     }
     let rested = rest(run, node, ns, row);
@@ -906,27 +964,41 @@ fn rest(run: &mut Run<'_>, node: &mut Node, ns: NsId, row: &'static str) -> bool
     run.until(node, row, settled) && (0..REST_STEPS).all(|_| run.step(node))
 }
 
-/// Trees, documents and probes at one quiet point.
+/// What a check read of the node at rest: each index's rows, and each key's
+/// text.
+struct Quiet {
+    truths: [Vec<Row>; 4],
+    texts: Texts,
+}
+
+/// Trees, documents, the cursors kept over the cut and probes at one quiet
+/// point; `None` is a red.
 fn check(
     run: &mut Run<'_>,
     node: &mut Node,
     clients: &mut Clients,
     life: &mut Life,
-    (ns, row): (NsId, &'static str),
-) {
+    (ns, row, carried): (NsId, &'static str, &Carried),
+) -> Option<Quiet> {
     life.tally.checks += 1;
     let (truths, documents) = trees_hold(run, node, life, (ns, row));
-    let Some(texts) = texts(run, node, &mut clients.writers[1], (documents, row)) else { return };
+    let texts = texts(run, node, &mut clients.writers[1], (documents, life.filler, row))?;
+    let quiet = Quiet { truths, texts };
+    carried.at_rest(run, node, clients, life, (ns, &quiet, true));
+    if run.red() {
+        return None;
+    }
+    let Quiet { truths, texts } = &quiet;
     let before = life.tally;
     if !cfg!(inf_canary_equiv_vacuous) {
-        for (index, held) in INDEXES.iter().zip(&truths) {
+        for (index, held) in INDEXES.iter().zip(truths) {
             for nth in 0..3 {
                 let probe = drawn_probe(&mut run.rng, index, held, nth);
                 life.tally.probes_at_an_edge += u64::from(probe.at_an_edge);
                 life.tally.probes_sent += 1;
-                run_probe(run, node, clients, life, &Asked { index, held, texts: &texts, probe });
+                run_probe(run, node, clients, life, &Asked { index, held, texts, probe });
                 if run.red() {
-                    return;
+                    return None;
                 }
             }
         }
@@ -939,6 +1011,7 @@ fn check(
     run.trace.extend_from_slice(&run.report.scheduler_steps.to_le_bytes());
     let rows = inf_foundation::hash64(format!("{truths:?}").as_bytes(), 0);
     run.trace.extend_from_slice(&rows.to_le_bytes());
+    Some(quiet)
 }
 
 /// `equiv-tree` over every cell and index; answers the node's rows of each
@@ -993,35 +1066,54 @@ type Item = (Vec<u8>, Vec<u8>);
 type Texts = BTreeMap<u64, Item>;
 
 /// `equiv-docs`, one `EXISTS` a key (a named namespace answers no command
-/// whose keys span cells), then each key's text as `JSON.GET` answers it, by
-/// its reference.
+/// whose keys span cells), then each key of the pool's text as `JSON.GET`
+/// answers it, by its reference.
 fn texts(
     run: &mut Run<'_>,
     node: &mut Node,
     client: &mut MiniClient,
-    (documents, row): (u64, &'static str),
+    (documents, filler, row): (u64, u64, &'static str),
 ) -> Option<Texts> {
-    let of_each_key = |verb: &[u8]| -> Vec<Vec<Vec<u8>>> {
-        (0..DOCS).map(|i| argv(&[verb, &key_of(i)])).collect()
+    let of_each_key = |verb: &[u8], keys: u64| -> Vec<Vec<Vec<u8>>> {
+        (0..keys).map(|i| argv(&[verb, &key_of(i)])).collect()
     };
-    let exists = pipelined(run, node, client, &of_each_key(b"EXISTS"))?;
+    let keys = DOCS + filler;
+    let exists = pipelined(run, node, client, &of_each_key(b"EXISTS", keys))?;
     let live = exists.iter().filter(|reply| *reply == b":1\r\n").count() as u64;
     let absent = exists.iter().filter(|reply| *reply == b":0\r\n").count() as u64;
-    if live != documents || live + absent != DOCS {
+    if live != documents || live + absent != keys {
         let text = format!("{row}: {documents} scanned, EXISTS answers {live} and {absent} absent");
         violation(run, "equiv-docs", text);
     }
-    let texts = pipelined(run, node, client, &of_each_key(b"JSON.GET"))?;
+    let texts = pipelined(run, node, client, &of_each_key(b"JSON.GET", DOCS))?;
     let hasher = node.plane(0).keyspace().hasher();
     let keyed = (0..DOCS).map(key_of).zip(texts);
     Some(keyed.map(|(key, reply)| (hasher.hash(&key), (key, reply))).collect())
 }
 
 /// A statement's range: `[lo, hi)`, or `lo` alone.
+#[derive(Clone)]
 struct Probe {
     lo: Typed,
     hi: Option<Typed>,
     at_an_edge: bool,
+}
+
+impl Probe {
+    fn reads(&self, value: &Typed) -> bool {
+        // An `f64` literal −0.0 is 0.0's key.
+        let zeroed = |value: &Typed| match value {
+            Typed::F64(f) if *f == 0.0 => Typed::F64(0.0),
+            Typed::Bool(_) | Typed::I64(_) | Typed::F64(_) | Typed::Utf8(_) | Typed::Unread(_) => {
+                value.clone()
+            }
+        };
+        let lo = zeroed(&self.lo);
+        match &self.hi {
+            None => *value == lo,
+            Some(hi) => lo <= *value && *value < zeroed(hi),
+        }
+    }
 }
 
 /// Where a probe's value is drawn from: half edges and half held values is
@@ -1099,24 +1191,19 @@ impl Asked<'_> {
         format!("SELECT * FROM ex.{name} WHERE {condition}")
     }
 
-    /// The truth's rows in the range, as items: each document's key and text.
-    fn items(&self) -> Vec<Item> {
-        // An `f64` literal −0.0 is 0.0's key.
-        let zeroed = |value: &Typed| match value {
-            Typed::F64(f) if *f == 0.0 => Typed::F64(0.0),
-            Typed::Bool(_) | Typed::I64(_) | Typed::F64(_) | Typed::Utf8(_) | Typed::Unread(_) => {
-                value.clone()
-            }
-        };
-        let lo = zeroed(&self.probe.lo);
-        let hi = self.probe.hi.as_ref().map(zeroed);
-        let within = |value: &Typed| match &hi {
-            None => *value == lo,
-            Some(hi) => lo <= *value && value < hi,
-        };
-        let rows = self.held.iter().filter(|(value, _)| within(value));
+    /// The truth's rows in the range.
+    fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.held.iter().filter(|(value, _)| self.probe.reads(value))
+    }
+
+    /// Those rows as items: each document's key, and its text as a page
+    /// carries it.
+    fn wanted(&self) -> Vec<Item> {
         let absent = || (b"(no key of the pool)".to_vec(), Vec::new());
-        rows.map(|(_, at)| self.texts.get(at).cloned().unwrap_or_else(absent)).collect()
+        self.rows()
+            .map(|(_, at)| self.texts.get(at).cloned().unwrap_or_else(absent))
+            .map(|(key, reply)| (key, bulk_text(&reply).unwrap_or(reply)))
+            .collect()
     }
 }
 
@@ -1160,11 +1247,7 @@ fn run_probe(
     life.tally.pages += u64::from(pages);
     life.tally.multi_page += u64::from(pages > 1);
     life.tally.items_served += items.len() as u64;
-    let wanted: Vec<Item> = asked
-        .items()
-        .into_iter()
-        .map(|(key, reply)| (key, bulk_text(&reply).unwrap_or(reply)))
-        .collect();
+    let wanted = asked.wanted();
     if items != wanted {
         let at = items.iter().zip(&wanted).take_while(|(a, b)| a == b).count();
         let pair = |items: &[Item]| items.get(at).map(|(key, text)| (lossy(key), lossy(text)));
@@ -1187,21 +1270,32 @@ fn bulk_text(reply: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The boot after the cut, a statement on each index the cut kept standing
-/// from its first step to its first page. A copy once served stays served:
-/// no DDL runs here.
-fn rebuild_window(run: &mut Run<'_>, node: &mut Node, ns: NsId, life: &mut Life) {
+/// from its first step to its first page, and beside them each cursor kept
+/// over the cut, to its first answer. A copy once served stays served: no DDL
+/// runs here.
+fn rebuild_window(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    life: &mut Life,
+    (ns, carried): (NsId, &Carried),
+) {
     let Some(book) = meta(&run.disk) else {
         return violation(run, "equiv-window", "META unreadable at the cut".to_owned());
     };
-    let kept = |index: &&Index| book.index.entries.iter().any(|e| e.name == index.name.as_bytes());
+    let read: BTreeMap<_, _> =
+        book.index.entries.into_iter().map(|e| (e.name, (e.id, e.generation))).collect();
+    let kept = |index: &&Index| read.contains_key(index.name.as_bytes());
     let mut open: Vec<Standing<'_>> =
         INDEXES.iter().filter(kept).map(|index| Standing::on(node, index)).collect();
+    let mut early = carried.early(node);
     for _ in 0..STEPS_MAX {
         open.iter_mut().for_each(|standing| standing.send(node, ns));
-        if open.is_empty() || !run.step(node) {
+        early.iter_mut().for_each(|cursor| cursor.send(node));
+        if (open.is_empty() && early.is_empty()) || !run.step(node) {
             return;
         }
         open.retain_mut(|standing| !standing.paged(run, node, ns, life));
+        early.retain_mut(|cursor| !cursor.answered(run, node, life, (ns, &read)));
     }
     violation(run, "equiv-stall", "a statement of the rebuild window has no page".to_owned());
 }
@@ -1275,16 +1369,6 @@ fn redeclare(run: &mut Run<'_>, node: &mut Node, ns: NsId, clients: &mut Clients
     }
 }
 
-/// The act and where the cut lands, drawn a life.
-fn drawn_act(rng: &mut SplitMix64) -> (Act, Cut) {
-    let act = [Act::None, Act::Rebuild, Act::Recreate][below(rng, 3)];
-    let cut = match below(rng, 4) {
-        0 => Cut::Answered,
-        _ => Cut::Within(rng.next_u64() % CUT_STEPS),
-    };
-    (act, cut)
-}
-
 fn run_life(run: &mut Run<'_>, mut node: Node, life: &mut Life) {
     let evicts = evicts(run);
     let Some((ns, mut clients)) = setup(run, &mut node, Arm::of(run.scenario.seed)) else { return };
@@ -1292,34 +1376,54 @@ fn run_life(run: &mut Run<'_>, mut node: Node, life: &mut Life) {
     if !settled_storm(run, &mut node, &mut clients, life, storm_a) {
         return;
     }
-    check(run, &mut node, &mut clients, life, (ns, "check 1"));
+    let none = Carried::default();
+    let one = check(run, &mut node, &mut clients, life, (ns, "check 1", &none));
+    let Some(quiet) = one.filter(|_| !run.red()) else { return };
+    let carried = carried::first_pages(run, &mut node, &mut clients, life, (ns, &quiet));
     if evicts || run.red() {
+        return carried.at_rest(run, &mut node, &mut clients, life, (ns, &quiet, false));
+    }
+    let Some((mut node, mut clients)) = over_the_cut(run, node, clients, life, (ns, &carried))
+    else {
+        return;
+    };
+    if check(run, &mut node, &mut clients, life, (ns, "check 2", &carried)).is_none() {
         return;
     }
-    let (act, cut) = drawn_act(&mut run.rng);
-    let moved = &INDEXES[below(&mut run.rng, INDEXES.len())];
-    let storm_b = (SHORT_STORM_COMMANDS, Moving::of(act, ns, moved), cut);
-    if !storm(run, &mut node, &mut clients, life, storm_b) {
-        return;
-    }
-    drop(clients);
-    run.power_off(node, "equiv-boot");
-    let Some(mut node) = run.start("equiv-boot") else { return };
-    rebuild_window(run, &mut node, ns, life);
-    if run.red() || !run.until(&mut node, "equiv-boot", Node::ready) {
-        return;
-    }
-    let mut clients = connect(run, &mut node);
-    redeclare(run, &mut node, ns, &mut clients);
-    if run.red() || !rest(run, &mut node, ns, "check 2") {
-        return;
-    }
-    check(run, &mut node, &mut clients, life, (ns, "check 2"));
     let storm_c = (SHORT_STORM_COMMANDS, ns, "check 3");
     if run.red() || !settled_storm(run, &mut node, &mut clients, life, storm_c) {
         return;
     }
-    check(run, &mut node, &mut clients, life, (ns, "check 3"));
+    check(run, &mut node, &mut clients, life, (ns, "check 3", &none));
+}
+
+/// The second storm to the cut's stage, the cut, the boot and its rebuild
+/// window, to the second check's rest.
+fn over_the_cut(
+    run: &mut Run<'_>,
+    mut node: Node,
+    mut clients: Clients,
+    life: &mut Life,
+    (ns, carried): (NsId, &Carried),
+) -> Option<(Node, Clients)> {
+    let at = stage::drawn(&mut run.rng);
+    let (stage, label) = STAGES[at];
+    let landed = stage::run_to(run, &mut node, &mut clients, life, (stage, ns))?;
+    life.tally.drawn[at] += 1;
+    life.tally.landed[at] += u64::from(landed);
+    run.trace.extend_from_slice(label.as_bytes());
+    run.trace.push(u8::from(landed));
+    drop(clients);
+    run.power_off(node, "equiv-boot");
+    let mut node = run.start("equiv-boot")?;
+    rebuild_window(run, &mut node, life, (ns, carried));
+    if run.red() || !run.until(&mut node, "equiv-boot", Node::ready) {
+        return None;
+    }
+    let mut clients = connect(run, &mut node);
+    carried.of_no_index(run, &mut node, &mut clients, life, ns);
+    redeclare(run, &mut node, ns, &mut clients);
+    (!run.red() && rest(run, &mut node, ns, "check 2")).then_some((node, clients))
 }
 
 /// One life of the scenario.
@@ -1429,17 +1533,21 @@ impl crate::driver::Fold for EquivFold {
         let over = over.map(|(count, seeds)| {
             format!("VACUOUS {count}: {seeds} seeds of {} short", self.seeds)
         });
-        let owed = self.tally.of_a_shard().into_iter();
+        let owed = self.tally.of_a_shard().into_iter().chain(self.tally.cut.of_a_shard());
         let owed = owed
             .filter(|&(_, met)| met == 0 && self.seeds >= SHARD_SEEDS_JUDGED)
             .map(|(count, _)| format!("VACUOUS {count}: none in {} seeds", self.seeds));
-        over.chain(owed).collect()
+        let stages = STAGES.iter().zip(self.tally.drawn.iter().zip(self.tally.landed));
+        let missed = stages
+            .filter(|&(_, (&drawn, landed))| drawn >= STAGE_DRAWS_JUDGED && landed == 0)
+            .map(|((_, name), (drawn, _))| format!("VACUOUS cut_{name}: none of {drawn} landed"));
+        over.chain(owed).chain(missed).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arm, EquivFold, EquivReport, EquivTally, SHARD_SEEDS_JUDGED};
+    use super::{Arm, CutTally, EquivFold, EquivReport, EquivTally, SHARD_SEEDS_JUDGED};
     use crate::driver::Fold;
 
     fn report(short: &[&'static str], tally: EquivTally) -> EquivReport {
@@ -1471,6 +1579,7 @@ mod tests {
             zeros: 1,
             expired: 1,
             evicted: 1,
+            cut: CutTally::once(),
             ..EquivTally::default()
         };
         let mut fold = EquivFold::default();
