@@ -1438,8 +1438,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             return;
         }
         self.push_mark_rearms(cx);
-        let keys = self.shared.conns.borrow().keys();
-        for key in keys {
+        // By index, never over a list of the keys: a list made and freed each iteration leaves the
+        // heap's top written, where the next accept's queue is reserved (ADR-0229 D7).
+        let indices = self.shared.conns.borrow().indices();
+        for index in 0..indices {
+            let Some(key) = self.shared.conns.borrow().key_at(index) else { continue };
             let close = self.shared.with_conn(key, |conn| {
                 let pump = conn.pump;
                 match conn.slot_parts() {

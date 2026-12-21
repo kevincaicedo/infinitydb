@@ -624,8 +624,7 @@ impl Conn {
     }
 
     /// The entry's bytes and the heap's it holds, but its queue's reserve
-    /// (`conn_queue_reserved_bytes`), which is resident only where entries
-    /// reached it.
+    /// (`conn_queue_reserved_bytes`), whose resident pages it does not count.
     pub(super) fn state_bytes(&self) -> usize {
         let slot = match self.slot() {
             ConnSlot::Active { link, reader } => link.bytes() + reader.state_bytes(),
@@ -1384,15 +1383,6 @@ impl<T> ConnSlab<T> {
             return None;
         }
         self.slots.get_mut(key.slot as usize).and_then(Option::as_mut)
-    }
-
-    pub(super) fn keys(&self) -> Vec<ConnKey> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.is_some())
-            .map(|(slot, _)| ConnKey { slot: slot as u32, generation: self.gens[slot] })
-            .collect()
     }
 
     /// Every live connection, in slot order (the config sweep).

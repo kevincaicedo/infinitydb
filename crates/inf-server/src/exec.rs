@@ -468,10 +468,10 @@ pub struct NodeState {
     pub conn_stash_alloc_refused: Cell<u64>,
     pub conn_carry_bytes_max: Cell<u64>,
     /// The bytes reserved for the occupied slots' queues, 32 KiB a slot at
-    /// its admission (ADR-0229 D7). Most of an idle one's are not resident,
-    /// as a queue takes a page when its entries reach it, so
-    /// `conn_state_bytes`, which the resident attribution sums, leaves
-    /// them out.
+    /// its admission (ADR-0229 D7). Not resident bytes: an idle queue holds
+    /// the page its block begins in, and those the heap had written there
+    /// before it, so `conn_state_bytes`, which the resident attribution
+    /// sums, leaves them out.
     pub conn_queue_reserved_bytes: Cell<u64>,
     /// Accepts refused because their queue could not be built, answered as
     /// one past `maxclients` is.
