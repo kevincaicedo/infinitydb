@@ -178,6 +178,7 @@ fn a_close_runs_a_held_queue_to_its_end() {
 fn a_full_account_leaves_no_command_staged_for_the_next_connection() {
     for room in [0usize, 1, 31] {
         let mut rig = Rig::new(1);
+        rig.cells[0].plane.shared.parse_prefetch.set(true);
         rig.accept(0, CLIENT);
         let reply = set_value(&mut rig, 0, CLIENT, b"big", b'x');
         send_whole(&mut rig, 0, CLIENT, &frame(&[b"SET", b"k", b"small"]));
@@ -187,9 +188,12 @@ fn a_full_account_leaves_no_command_staged_for_the_next_connection() {
         let filled = 32 - room;
         rig.send(0, CLIENT, &frame(&[b"GET", b"big"]).repeat(filled));
         rig.rounds(2);
+        let staged = rig.cells[0].plane.parse_stage_commands();
         rig.send(0, CLIENT, &frame(&[b"GET", b"k"]).repeat(204));
         rig.send(0, OTHER, &frame(&[b"PING"]).repeat(3));
         (0..8).for_each(|_| round_within(&mut rig, 1));
+        let staged = rig.cells[0].plane.parse_stage_commands() - staged;
+        assert!(staged >= room as u64, "VACUOUS room {room}: {staged} commands were staged");
         let theirs = rig.written(0, OTHER);
         assert_eq!(theirs, b"+PONG\r\n".repeat(3), "room {room}: another connection's bytes");
         rig.hold_sends(0, CLIENT, false);
