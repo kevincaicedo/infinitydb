@@ -412,11 +412,13 @@ fn a_refused_write_changes_nothing() {
 
 // ---- a match's value --------------------------------------------------------
 
-/// 65,536 arrivals at a 1,000,000-element array, its length taken at each.
+/// 256 arrivals at a 1,000,000-element array, its length taken at each: the
+/// fifth spends the meter, and without it all of them answer in seconds, not
+/// in a hang bound.
 #[test]
 fn an_array_length_reached_many_times_is_refused() {
     let json = nest(4, &array(1_000_000, "0"));
-    let path = arrivals_path(4, 4, "");
+    let path = arrivals_path(2, 4, "");
     refused_row("array-length", &json, &[b"JSON.ARRLEN", b"d", path.as_bytes()]);
 }
 
@@ -424,7 +426,7 @@ fn an_array_length_reached_many_times_is_refused() {
 #[test]
 fn an_array_scan_reached_many_times_is_refused() {
     let json = nest(4, &array(1_000_000, "0"));
-    let path = arrivals_path(4, 4, "");
+    let path = arrivals_path(2, 4, "");
     refused_row("array-scan", &json, &[b"JSON.ARRINDEX", b"d", path.as_bytes(), b"1"]);
 }
 
@@ -432,7 +434,7 @@ fn an_array_scan_reached_many_times_is_refused() {
 #[test]
 fn an_object_length_reached_many_times_is_refused() {
     let json = nest(4, &object(500_000, "k", "0"));
-    let path = arrivals_path(4, 4, "");
+    let path = arrivals_path(2, 4, "");
     refused_row("object-length", &json, &[b"JSON.OBJLEN", b"d", path.as_bytes()]);
 }
 
