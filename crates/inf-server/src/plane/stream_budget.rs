@@ -18,8 +18,6 @@ use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{ReleaseCause, StreamAction, StreamId, StreamResult};
 use inf_foundation::CellId;
 
-use crate::fault::REPLY_RECEIVER_REFUSED;
-
 /// A connection's N entries (ADR-0229 D5, D8), boxed so a connection slot
 /// pays a pointer, the list of its free ones and the count of the others.
 #[derive(Debug)]
@@ -52,8 +50,8 @@ impl EntryIndex {
     }
 
     #[cfg(test)]
-    pub(super) fn for_test(at: usize) -> EntryIndex {
-        EntryIndex::of(at).expect("a test's index")
+    pub(super) fn for_test(at: u32) -> EntryIndex {
+        EntryIndex(NonZeroU32::MIN.saturating_add(at))
     }
 }
 
@@ -436,7 +434,7 @@ impl StreamBudget {
 
 /// Reserves `receiver` to one chunk; false where the allocator refuses.
 fn reserve_receiver(receiver: &mut Vec<u8>) -> bool {
-    !inf_foundation::fault::fire(REPLY_RECEIVER_REFUSED)
+    !inf_foundation::fault::fire(crate::fault::REPLY_RECEIVER_REFUSED)
         && receiver.try_reserve_exact(REPLY_CHUNK_BYTES_MAX).is_ok()
 }
 
@@ -475,3 +473,37 @@ fn next_sequence(sequence: u64) -> u64 {
 #[cfg(test)]
 #[path = "stream_entry_tests.rs"]
 mod stream_entry_tests;
+
+#[cfg(test)]
+mod refused_receiver {
+    use core::num::NonZeroU64;
+
+    use inf_fabric::{FabricToken, ReleaseCause, StreamAction, StreamId, StreamResult};
+    use inf_foundation::CellId;
+    use inf_foundation::fault::{self, FaultSpec};
+
+    use super::{Landed, Stands, StreamBudget};
+
+    /// A receiver whose memory is refused at the open: the stream owes a
+    /// Cancel in place of its first chunk, its end is read as a cap's, and
+    /// the entry returns with nothing allocated (ADR-0229 D4).
+    #[test]
+    fn its_stream_is_cancelled_and_reads_as_ended_by_a_cap() {
+        let mut streams = StreamBudget::new(2);
+        let empty = streams.bytes();
+        let stream = StreamId { request_token: FabricToken(7), owner_generation: NonZeroU64::MIN };
+        let taken = streams.take().expect("an entry is free");
+        fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(1));
+        let entry = streams.open(taken, stream, CellId(1), true);
+        fault::disarm_all();
+        assert_eq!(streams.bytes(), empty, "nothing was reserved");
+        let step = streams.owed_step(entry.index(), true).expect("a step is owed");
+        assert_eq!((step.sequence, step.action), (0, StreamAction::Cancel));
+        streams.staged(entry.index());
+        assert!(streams.deliver(entry.index(), (stream, 0), StreamResult::Cancelled));
+        let capacity = Landed::Released(ReleaseCause::Capacity);
+        assert_eq!(streams.stands(&entry), Some(Stands::Landed(capacity)));
+        streams.close(entry);
+        assert_eq!((streams.out(), streams.bytes()), (0, empty));
+    }
+}

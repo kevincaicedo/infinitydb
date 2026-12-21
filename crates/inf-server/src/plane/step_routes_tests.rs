@@ -43,7 +43,7 @@ fn conn(slot: u32) -> ConnKey {
 /// The entry of a connection's step: its index is its own, so a route that
 /// loses it reads apart.
 fn route(slot: u32) -> StepRoute {
-    StepRoute { conn: conn(slot), entry: EntryIndex::for_test(slot as usize + 3) }
+    StepRoute { conn: conn(slot), entry: EntryIndex::for_test(slot + 3) }
 }
 
 /// A stream's first Next.

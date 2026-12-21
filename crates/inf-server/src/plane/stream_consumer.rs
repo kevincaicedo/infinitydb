@@ -147,8 +147,8 @@ fn first_outcome_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     Opener { conn: key, entry }: Opener,
     wakes: &mut StreamWakes,
 ) -> bool {
-    let (outcome, opened) = match outcome {
-        Outcome::StreamReady { stream, length: StreamLength::Measured(length) } => {
+    let (outcome, opened) =
+        if let Outcome::StreamReady { stream, length: StreamLength::Measured(length) } = outcome {
             let opened = shared.with_conn(key, |conn| {
                 let sends = conn.link_mut().is_some();
                 conn.streams.open(entry, stream, from, sends)
@@ -161,19 +161,10 @@ fn first_outcome_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             let route = StepRoute { conn: key, entry: entry.index() };
             wakes.opened.push((from, route));
             (OwnedOutcome::Stream { entry, length }, Some(route))
-        }
-        whole @ (Outcome::Bytes(_)
-        | Outcome::ErrorReply(_)
-        | Outcome::Ok
-        | Outcome::Int(_)
-        | Outcome::Nil
-        | Outcome::Bool(_)
-        | Outcome::Err(_)
-        | Outcome::StreamReady { length: StreamLength::Unmeasured, .. }) => {
+        } else {
             let _ = shared.with_conn(key, |conn| conn.streams.give_back(entry));
-            (owned_outcome(shared, whole), None)
-        }
-    };
+            (owned_outcome(shared, outcome), None)
+        };
     let orphaned = FabricGate::complete(&shared.gate, token, outcome, now) == Delivery::Orphan;
     if orphaned {
         let pump = shared.with_conn(key, |conn| {
