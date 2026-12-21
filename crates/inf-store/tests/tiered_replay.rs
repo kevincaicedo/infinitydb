@@ -2683,7 +2683,7 @@ fn a_failed_settle_read_refuses_typed_and_changes_nothing() {
         |section| {
             let mut guard = parts.borrow_mut();
             let table = guard.0.tiered_store_mut(NS).expect("materialized");
-            apply_ref_section(table, &section, tier.flushed).expect("refs");
+            apply_ref_section(table, &section).expect("refs");
             Ok(())
         },
         |_| Ok(()),

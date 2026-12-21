@@ -228,7 +228,7 @@ pub fn load_checkpoint(
         |section| {
             let mut guard = parts.borrow_mut();
             let table = guard.0.tiered_store_mut(ns).expect("materialized");
-            apply_ref_section(table, &section, manifested_flushed).expect("refs inside the unit");
+            apply_ref_section(table, &section).expect("refs inside the unit");
             Ok(())
         },
         |section| {

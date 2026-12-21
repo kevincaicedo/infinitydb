@@ -1045,8 +1045,6 @@ rows=(
   # budget, one unit at a time. Planted, it asks its budget only between
   # namespaces: a namespace's files and whole listing run in one step.
   "inf_canary_recover_map_whole crate-test inf-server test:recover_replay_steps the_start_of_a_boot_at_size_is_mapped_under_the_step_judge JUDGE"
-  # Planted, a reseal verifies every retained frame in one unit.
-  "inf_canary_recover_reseal_whole crate-test inf-server test:recover_replay_steps the_start_of_a_boot_at_size_is_mapped_under_the_step_judge JUDGE"
   # ADR-0202 D3: a listed name the stream returns again after its removal
   # is that earlier removal. Planted, the second removal refuses the boot.
   "inf_canary_recover_listing_repeat_refused crate-test inf-server test:recover_replay_steps the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal REPEAT: the boot refused"

@@ -336,8 +336,12 @@ fn unified_recovery_round_trips_all_classes() {
     // Publish the recovery unit: one manifest names {ckpt, segments,
     // tier files, watermark} (ADR-0057 D5). Flushed only advanced since
     // the walk began, so every ref is covered (asserted at decode too).
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     let tier_section = rig.table.tier_manifest(NS.0, &rig.flush);
-    assert!(tier_section.flushed >= w, "publication covers the walk watermark");
+    assert!(
+        tier_section.files.last().is_some_and(|file| file.end() >= w),
+        "the unit names every address below the walk's watermark"
+    );
     write_manifest(
         &rig.fs,
         Path::new(SHARD),
@@ -390,10 +394,10 @@ fn unified_recovery_round_trips_all_classes() {
     .expect("tier recovery");
     assert_eq!(
         recovered.table.space().life_origin().to_raw(),
-        tier.flushed,
-        "new life at the watermark"
+        tier.files.last().map_or(0, inf_log::manifest::TierFileRange::end),
+        "new life at the named files' greatest end"
     );
-    assert!(recovered.stats.files_sealed + recovered.stats.files_resealed > 0);
+    assert!(recovered.stats.files_sealed > 0);
 
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);

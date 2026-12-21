@@ -2,22 +2,21 @@
 //! checkpoint loads, every tombstoned namespace's leftover `cold/` is swept
 //! (a tombstone outlives its residue, so a boot finishes the teardown an
 //! acked `DROP` owed) and every tiered namespace of the catalog is mapped — its
-//! manifested files probed, an unsealed one resealed, its handles held and
-//! its `cold/` listed — then built into the table and the boot pipeline
+//! named files probed, each sealed and its range its own (ADR-0247 D4), its
+//! handles held and its `cold/` listed — then built into the table and the boot pipeline
 //! replay demotes through.
 //!
 //! Each runs under the step budget, in units at fixed prices: a boot file
-//! operation (an open, a truncate, a removal, a listing's open and each
-//! batch it reads), a tier block read (a probe's two, a reseal's header and
-//! each frame it verifies), a barrier (a reseal's seal, a sweep's directory
-//! sync) with the tier bytes it covers, and a RAM unit (a listed name
+//! operation (an open, a removal, a listing's open and each
+//! batch it reads), a tier block read (a probe's two), a barrier (a sweep's
+//! directory sync), and a RAM unit (a listed name
 //! handled, a catalog file built). A step yields once its charge reaches
 //! the budget, at the next unit, and the next step resumes at the walk's
 //! cursor: an index into a list nothing appends to once the walk began,
 //! the held listing — the filesystem keeps its position in the open
 //! directory, valid across steps because while a cell recovers its recovery
 //! is the directory's only writer and removes only names the stream already
-//! returned (ADR-0202 D3) — and a reseal's held handle at its next frame. A
+//! returned (ADR-0202 D3). A
 //! listed name removed twice is that name's own earlier removal, never a
 //! refusal.
 
@@ -110,7 +109,7 @@ fn charge(budget: &mut StepBudget, work: MapWork) {
         .file_ops
         .saturating_mul(BOOT_FILE_OP_CHARGE_BYTES)
         .saturating_add(work.tier_reads.saturating_mul(SETTLE_READ_CHARGE_BYTES))
-        .saturating_add(tier_write_charge(work.tier_bytes, work.barriers))
+        .saturating_add(tier_write_charge(0, work.barriers))
         .saturating_add(work.ram_units.saturating_mul(RECOVER_PROBE_CHARGE_BYTES));
     budget.charge(bytes);
 }
@@ -175,8 +174,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         mut walk: Box<TierMapWalk<F>>,
         budget: &mut StepBudget,
     ) -> io::Result<RecoveryProgress> {
-        // Bound: each turn runs one unit (a reseal's frame reads at most
-        // what the budget left buys, at least one), or moves to the next
+        // Bound: each turn runs one unit, or moves to the next
         // namespace; a step with work to do completes a unit at any budget.
         loop {
             // The planted canary asks only between namespaces: a namespace's
@@ -333,17 +331,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     ) -> io::Result<MapStage<F>> {
         let &(ns, _, section) =
             walk.tiered.get(at).ok_or_else(|| io_msg("a map past its list".into()))?;
-        // The planted canary verifies a reseal's every frame in one unit.
-        let frames = if cfg!(inf_canary_recover_reseal_whole) {
-            u64::MAX
-        } else if map.resealing() {
-            (budget.left() / SETTLE_READ_CHARGE_BYTES).max(1)
-        } else {
-            1
-        };
         let empty = TierNsManifest { ns: ns.0, flushed: 0, files: Vec::new() };
         let tier = self.section(section).unwrap_or(&empty);
-        let ended = match map.step(tier, frames)? {
+        let ended = match map.step(tier)? {
             MapStep::Ran(work) => {
                 charge(budget, work);
                 return Ok(MapStage::Live { at, map });

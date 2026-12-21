@@ -571,7 +571,7 @@ impl Booting {
             IckReaderConfig::default(),
             |record| node.borrow_mut().apply(&record).map_err(|e| format!("image: {e}")),
             |section| {
-                apply_ref_section(node.borrow_mut().table_mut(), &section, flushed)
+                apply_ref_section(node.borrow_mut().table_mut(), &section)
                     .map_err(|e| format!("refs: {e}"))
             },
             |section| {
