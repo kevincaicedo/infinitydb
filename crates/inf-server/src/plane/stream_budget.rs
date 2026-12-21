@@ -102,6 +102,7 @@ enum Phase {
 enum Course {
     Serve,
     /// Its page broke after it opened: the stream is cancelled unread.
+    #[cfg(feature = "query")]
     Cancel,
     /// Its receiver's memory was refused: cancelled, and read as a stream a
     /// cap ended (ADR-0229 D4).
@@ -424,9 +425,12 @@ impl StreamBudget {
     }
 
     /// The bytes the connection pays for its streams, counted in its state:
-    /// the entries and their receivers.
+    /// the entries and their receivers. With no entry out no receiver is
+    /// allocated, so the sweep reads no entry of an idle connection.
     pub(super) fn bytes(&self) -> usize {
-        size_of_val::<[Entry]>(&self.entries) + self.receivers_capacity()
+        let receivers = if self.out == 0 { 0 } else { self.receivers_capacity() };
+        debug_assert!(self.out > 0 || self.receivers_capacity() == 0, "freed with its entry");
+        size_of_val::<[Entry]>(&self.entries) + receivers
     }
 }
 

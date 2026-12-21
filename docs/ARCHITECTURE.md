@@ -1531,6 +1531,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Segment size | 256 MiB | below two of the largest frame the staging ring can seal, the recycle wait's bound and one 4 KiB block: the node refuses to start |
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
 | Output buffer | A client's replies: 2 MiB, or 64 KiB a cell above 32 cells | later commands wait unexecuted until it reads |
+| Streamed replies | 32 open a connection, or one a cell above 32 cells; 1,024 at the cell that serves them | later commands of the connection wait; at a full cell a new reply takes the place of one whose reader pulled nothing for 10 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
 | Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |
 | Document depth / body size / reply | 128 containers / 16,777,192 bytes / 128 MiB | typed error; nothing changes |

@@ -69,7 +69,7 @@ fn the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return() {
     let empty = streams.bytes();
     let (one, other) = (opened(&mut streams, 1 << 16), opened(&mut streams, 2 << 16));
     let open = streams.bytes();
-    assert!(open >= empty + 2 * REPLY_CHUNK_BYTES_MAX, "receivers are counted from the open");
+    assert!(open >= empty + 2 * REPLY_CHUNK_BYTES_MAX, "the receiver is counted from the open");
     assert_eq!(stage(&mut streams, &one), (0, StreamAction::Next));
     assert_eq!(streams.stands(&one), Some(Stands::Out));
     let bytes = vec![b'x'; REPLY_CHUNK_BYTES_MAX];

@@ -13,7 +13,7 @@
 //!    them than the account holds.
 //! 2. **Timeout.** Two clients pipeline as in the first schedule, one reading nothing and one a
 //!    little every 100 ms, a send of each waiting on its read; then `timeout 2`, and ten seconds.
-//! 3. **Streams.** Three clients pipeline one `JSON.GET` more than a connection may have streams
+//! 3. **Streams.** Three clients pipeline more `JSON.GET`s than a connection may have streams
 //!    open, of documents of two other cells that stream, and a small `GET`: one reads in draws,
 //!    one reads nothing until the others end, and one is reset with its streams open, at a step
 //!    the seed draws. Every cell stalls as the seed draws.
@@ -77,11 +77,12 @@ const WINDOW_BYTES: usize = 8_192;
 const DOC_TEXT_BYTES: usize = 1 << 20;
 const MESSAGES: usize = 40;
 const MESSAGE_BYTES: usize = 100_000;
-/// A document of two chunks, and how many `JSON.GET`s of one a client pipelines past the streams it
-/// may have open: a gate unit each, whatever the node's cells (ADR-0177 D4).
+/// A document of two chunks, the streams a client may have open, a gate unit each whatever the
+/// node's cells (ADR-0177 D4), and the `JSON.GET`s it pipelines: past them by more than a first
+/// read of its request may leave behind, since a pump at its head's stream reads no further.
 const WIDE_TEXT_BYTES: usize = 90 << 10;
 const STREAMS_OPEN: usize = 32;
-const STREAMS_ASKED: usize = STREAMS_OPEN + 1;
+const STREAMS_ASKED: usize = STREAMS_OPEN + 16;
 /// F6's bar in steps of 1 ms, and the slow reader's period.
 const TIMEOUT_STEPS: u64 = 10_000;
 const SLOW_READ_STEPS: u64 = 100;

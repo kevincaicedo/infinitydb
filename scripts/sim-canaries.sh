@@ -2938,8 +2938,7 @@ ordered_rows=(
   "inf_canary_reply_eviction_phase_skipped m45-reply-retained unengaged-held-eviction"
   # A slot retires with its stream budget whole (ADR-0229 D5). Planted, a closing slot's pump
   # leaves its streams behind it, and the slot is vacated with an entry out.
-  "inf_canary_reply_exit_before_cancel crate-test inf-server lib a_close_at_each_entry_state_leaves_no_stream_open a slot retires with its stream budget whole"
-  "inf_canary_reply_exit_before_cancel m45-reply-account a slot retires with its stream budget whole"
+  "inf_canary_reply_exit_before_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream a slot retires with its stream budget whole"
   # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0229
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
