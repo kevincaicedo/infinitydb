@@ -37,6 +37,8 @@ use crate::exec::Argv;
 use inf_runtime::ColdRefused;
 use inf_store::{LogicalAddr, TieredLookup, TieredTable};
 use inf_wire::{Domain, Refusal};
+#[cfg(test)]
+mod identity_tests;
 mod write;
 
 use write::{

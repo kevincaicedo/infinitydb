@@ -1,0 +1,456 @@
+//! A tiered command waits on a cold read, and other owners run meanwhile.
+//! What it asks the index afterwards is whether the record it read is still
+//! the key's. Each test runs the plane's own command over a simulated disk,
+//! holds a read in the driver's place, and moves records under it.
+//!
+//! The oracle is the reply a client is owed: the last value it wrote, or the
+//! absence after its delete.
+
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use inf_fabric::{Mesh, MeshConfig};
+use inf_log::fs::sim::SimDisk;
+use inf_log::{LogGeometry, SegmentConfig, SegmentRotor, StagingConfig};
+
+use super::*;
+use crate::tier_cell::TierCell;
+
+const NS: NsId = NsId(16);
+/// Cold reads one command may issue here before it counts as endless. The
+/// longest right answer takes three (a neighbour, the key, its blob), and a
+/// write that gives up after its 32 restarts takes 99.
+const READS_MAX: usize = 128;
+const BLOB_BYTES: usize = 6_000;
+/// The rig's `BLOB-THRESHOLD`: `BLOB_BYTES` is a blob, `LONG_BYTES` under the
+/// second one is a record of two read windows.
+const BLOB_THRESHOLD: u32 = 4 << 10;
+const LONG_THRESHOLD: u32 = 32 << 10;
+const LONG_BYTES: usize = 20_000;
+
+struct Rig {
+    plane: ServerPlane<NoopObserver, SimDisk>,
+    disk: SimDisk,
+    /// Drops the lent grants' lane at the rig's end.
+    lend_back: Box<dyn FnMut(&mut TierCell<SimDisk>)>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(tier) = self.plane.shared.tier.borrow_mut().as_mut() {
+            (self.lend_back)(tier);
+        }
+    }
+}
+
+impl Rig {
+    /// One cell with one tiered namespace: durable, no reconciler running.
+    fn new(blob_threshold_bytes: u32) -> Rig {
+        let spec = inf_store::TierSpec {
+            blob_threshold_bytes,
+            ..inf_store::TierSpec::for_budget(4 << 20)
+        };
+        let ns = inf_store::NsSpec {
+            id: NS,
+            name: b"tiered".to_vec(),
+            mode: NsMode::Durable,
+            fsync: Some(FsyncClass::Always),
+            policy: None,
+            maxmemory: None,
+            tier: Some(spec),
+            path_entries_max: None,
+        };
+        let fabric = Mesh::new(1, MeshConfig::default()).into_iter().next().expect("one cell");
+        let seed =
+            KeyspaceSeed::Uncataloged { cfg: inf_store::StoreConfig::default(), specs: vec![ns] };
+        let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let (mut plane, _serve_mark, _timer_set, _executor) = ServerPlane::new(
+            CellId(0),
+            1,
+            -1,
+            seed,
+            fabric,
+            Rc::new(node),
+            admission,
+            NoopObserver,
+            false,
+        )
+        .expect("the plane");
+        let disk = SimDisk::new();
+        let log = std::path::PathBuf::from("/data/shard-0/log");
+        disk.create_dir_all(&log).expect("the log directory");
+        disk.create_dir_all("/data/shard-0/ckpt".as_ref()).expect("the checkpoint directory");
+        let geometry = LogGeometry::new(
+            StagingConfig::with_capacity(64 << 10),
+            SegmentConfig { segment_bytes: 1 << 20, ..Default::default() },
+        )
+        .expect("a legal geometry");
+        let rotor =
+            SegmentRotor::create_fresh_deferred(disk.clone(), log, geometry).expect("a segment");
+        let cfg = crate::DurableConfig {
+            data_dir: "/data".into(),
+            geometry,
+            ckpt: inf_log::CkptConfig::default(),
+            recover: Default::default(),
+            flush_bound: 1,
+            fua_p50_us_probed: 0,
+            device: Default::default(),
+            fill: Default::default(),
+            group: Default::default(),
+            ack_wakes_per_turn: crate::limits::ACK_WAKES_PER_TURN,
+        };
+        plane.enable_durable(disk.clone(), &cfg, 0, rotor, None).expect("the durable cell");
+        let mut lender = TierCell::standalone(
+            disk.clone(),
+            0,
+            "/data/shard-0".into(),
+            Rc::clone(&plane.shared.census),
+        );
+        {
+            let mut tier = plane.shared.tier.borrow_mut();
+            let tier = tier.as_mut().expect("enable_durable built tier state");
+            tier.swap_grants(&mut lender);
+            tier.create_ns(NS, &spec);
+        }
+        Rig { plane, disk, lend_back: Box::new(move |tier| tier.swap_grants(&mut lender)) }
+    }
+
+    fn table<R>(&self, read: impl FnOnce(&mut TieredTable) -> R) -> R {
+        let mut ks = self.plane.shared.store.borrow_mut();
+        read(ks.tiered_store_mut(NS).expect("the tiered table"))
+    }
+
+    fn tail(&self) -> LogicalAddr {
+        self.table(|table| table.space().tail())
+    }
+
+    /// Seals and flushes every record written so far. All of them stay in RAM.
+    fn flush(&self) {
+        let end = self.tail();
+        self.flush_to(end);
+        // Only full frames are claimed durable while a file is open, and a
+        // round's end is claimed whole: a second round fills the first's frame.
+        for filler in 0..2u8 {
+            let key = [b"filler:".as_slice(), &end.to_raw().to_le_bytes(), &[filler]].concat();
+            self.ok(&[b"SET", &key, &[filler; 3_000]]);
+        }
+        self.flush_to(self.tail());
+        self.table(|table| {
+            let flushed = table.space().flushed();
+            assert!(flushed >= end, "VACUOUS: on the disk up to {flushed:?}, not {end:?}");
+        });
+    }
+
+    fn flush_to(&self, to: LogicalAddr) {
+        self.table(|table| table.space_mut().advance_ro_boundary(to));
+        let mut tier = self.plane.shared.tier.borrow_mut();
+        let mut ks = self.plane.shared.store.borrow_mut();
+        tier.as_mut().expect("tier state").flush_sealed(&mut ks);
+    }
+
+    /// Releases the RAM below `to`: the flushed records there are cold.
+    fn demote_below(&self, to: LogicalAddr) {
+        self.table(|table| table.space_mut().advance_head(to));
+    }
+
+    /// `argv` to its reply; `held(n)` runs while the command's `n`-th cold
+    /// read is out, before its bytes land. A command that asks for more than
+    /// [`READS_MAX`] reads does not end.
+    fn run(&self, argv: &[&[u8]], mut held: impl FnMut(usize)) -> String {
+        let shared = &self.plane.shared;
+        let meta = lookup(argv[0]).expect("a registered command");
+        let class = Some(FsyncClass::Always);
+        let mut command = pin!(run_command(shared, NS, meta, argv, Protocol::Resp2, class));
+        let mut cx = Context::from_waker(Waker::noop());
+        let cold = shared.tier.borrow().as_ref().and_then(|t| t.cold.clone()).expect("an engine");
+        for read in 0..=READS_MAX {
+            if let Poll::Ready(outcome) = command.as_mut().poll(&mut cx) {
+                let (TierWrite::Done(reply) | TierWrite::Staged { reply, .. }) = outcome;
+                return String::from_utf8_lossy(reply.bytes()).into_owned();
+            }
+            let mut ops = Vec::new();
+            cold.drain(|op| ops.push(op));
+            assert_eq!(ops.len(), 1, "the command waits on one cold read");
+            held(read);
+            let Some(IoOp::TierRead { fd, offset, buf, token }) = ops.pop() else {
+                panic!("a cold read drains as a tier read")
+            };
+            let mut bytes = vec![0u8; buf.len() as usize];
+            self.disk.driver_read_at(fd, offset, &mut bytes).expect("a sim read");
+            crate::log_bytes::land_read(&buf, &bytes);
+            assert_eq!(
+                cold.record_completion(token, Ok(()), 0),
+                inf_runtime::ColdReceipt::Recorded
+            );
+            let mut turn = inf_runtime::ColdTurn::begin();
+            let _ = cold.deliver_ready(turn.delivery(), 0);
+        }
+        format!("no reply after {READS_MAX} cold reads")
+    }
+
+    fn reply(&self, argv: &[&[u8]]) -> String {
+        self.run(argv, |_| {})
+    }
+
+    fn ok(&self, argv: &[&[u8]]) {
+        assert_eq!(self.reply(argv), "+OK\r\n", "the setup's write");
+    }
+
+    /// The slots of `key`'s hash, RAM and cold: the records of its pair.
+    fn records_of_the_pair(&self, key: &[u8]) -> usize {
+        self.table(|table| {
+            let hash = table.hash_key(key);
+            let mut slots = Vec::new();
+            let _ = table.scan_slots(0, usize::MAX, |h, addr| {
+                if h == hash {
+                    slots.push(addr);
+                }
+            });
+            slots.len()
+        })
+    }
+}
+
+fn bulk(value: &[u8]) -> String {
+    format!("${}\r\n{}\r\n", value.len(), String::from_utf8_lossy(value))
+}
+
+/// A reply cut to its first bytes, for a failure's line.
+fn seen(reply: &str) -> String {
+    format!("{:?} ({} bytes)", reply.chars().take(40).collect::<String>(), reply.len())
+}
+
+/// Two keys of one hash: `front` is written first, so its slot is probed
+/// first, and every later write of a key keeps its slot.
+struct Pair {
+    front: [u8; 48],
+    behind: [u8; 48],
+}
+
+fn pair(rig: &Rig) -> Pair {
+    let (front, behind) = inf_store::forced_collision_pair(7);
+    rig.table(|table| {
+        assert_eq!(table.hash_key(&front), table.hash_key(&behind), "VACUOUS: no collision");
+    });
+    Pair { front, behind }
+}
+
+/// One command on a cold key of a cold pair, nothing moving: `words` with the
+/// key after the first, the reply it is owed and the value a `GET` finds.
+struct AtRest<'a> {
+    what: &'a str,
+    value: &'a [u8],
+    words: &'a [&'a [u8]],
+    want: String,
+    after: String,
+}
+
+/// Runs each row on the key in front of its neighbour and on the key behind.
+fn at_rest(rows: &[AtRest<'_>]) {
+    let mut failed = Vec::new();
+    for row in rows {
+        for behind in [false, true] {
+            let rig = Rig::new(BLOB_THRESHOLD);
+            let pair = pair(&rig);
+            rig.ok(&[b"SET", &pair.front, row.value]);
+            rig.ok(&[b"SET", &pair.behind, row.value]);
+            let end = rig.tail();
+            rig.flush();
+            rig.demote_below(end);
+            let (key, other) =
+                if behind { (&pair.behind, &pair.front) } else { (&pair.front, &pair.behind) };
+            let mut argv: Vec<&[u8]> = vec![row.words[0], key];
+            argv.extend(&row.words[1..]);
+            let what = format!("{}, behind its neighbour: {behind}", row.what);
+            let (reply, after) = (rig.reply(&argv), rig.reply(&[b"GET", key]));
+            if (&reply, &after) != (&row.want, &row.after) {
+                failed.push(format!("{what}: {}, then GET {}", seen(&reply), seen(&after)));
+            }
+            assert_eq!(rig.reply(&[b"GET", other]), bulk(row.value), "{what}: the neighbour");
+        }
+    }
+    assert!(failed.is_empty(), "a cold key took its neighbour for itself:\n{}", failed.join("\n"));
+}
+
+/// Both keys cold and nothing moving: either is deleted at once.
+#[test]
+fn a_cold_key_behind_its_neighbour_is_deleted() {
+    let blob = vec![b'b'; BLOB_BYTES];
+    let small: &[u8] = b"small";
+    let gone = || "$-1\r\n".to_owned();
+    at_rest(&[
+        AtRest {
+            what: "DEL",
+            value: small,
+            words: &[b"DEL"],
+            want: ":1\r\n".into(),
+            after: gone(),
+        },
+        AtRest {
+            what: "GETDEL",
+            value: small,
+            words: &[b"GETDEL"],
+            want: bulk(small),
+            after: gone(),
+        },
+        AtRest {
+            what: "GETDEL of a blob",
+            value: &blob,
+            words: &[b"GETDEL"],
+            want: bulk(&blob),
+            after: gone(),
+        },
+    ]);
+}
+
+/// Both keys cold blobs and nothing moving: a write that reads the old value
+/// lands on either.
+#[test]
+fn a_cold_blob_behind_its_neighbour_is_rewritten() {
+    let blob = vec![b'b'; BLOB_BYTES];
+    let grown = [blob.as_slice(), b"!"].concat();
+    at_rest(&[
+        AtRest {
+            what: "APPEND to a blob",
+            value: &blob,
+            words: &[b"APPEND", b"!"],
+            want: format!(":{}\r\n", grown.len()),
+            after: bulk(&grown),
+        },
+        AtRest {
+            what: "GETSET of a blob",
+            value: &blob,
+            words: &[b"GETSET", b"new"],
+            want: bulk(&blob),
+            after: bulk(b"new"),
+        },
+        AtRest {
+            what: "SET of a blob",
+            value: &blob,
+            words: &[b"SET", b"new"],
+            want: "+OK\r\n".into(),
+            after: bulk(b"new"),
+        },
+    ]);
+}
+
+/// A cold key and its neighbour in RAM, whose slot is probed first. Returns
+/// the pair and the tail below which the neighbour lies too.
+fn cold_key_warm_neighbour(rig: &Rig, value: &[u8]) -> (Pair, LogicalAddr) {
+    let pair = pair(rig);
+    rig.ok(&[b"SET", &pair.front, b"n"]);
+    rig.ok(&[b"SET", &pair.behind, value]);
+    let key_end = rig.tail();
+    // Another length: the neighbour moves to the tail, its slot stays first.
+    rig.ok(&[b"SET", &pair.front, b"neighbour"]);
+    let neighbour_end = rig.tail();
+    rig.flush();
+    rig.demote_below(key_end);
+    (pair, neighbour_end)
+}
+
+/// Whether the cold slot `lookup` offers first for `key` is another's.
+fn neighbour_first(rig: &Rig, pair: &Pair) -> bool {
+    rig.table(|table| {
+        let hash = table.hash_key(&pair.behind);
+        let (front, behind) =
+            (table.lookup(&pair.front, hash, &[]), table.lookup(&pair.behind, hash, &[]));
+        matches!(front, TieredLookup::Cold(_)) && front == behind
+    })
+}
+
+/// The key is cold and its neighbour in RAM. While the key's bytes are read
+/// the neighbour goes cold, and its slot is probed first: the key's record
+/// has not moved, so its value is the answer and its slot the one written.
+#[test]
+fn a_neighbour_that_goes_cold_inside_the_read_hides_no_key() {
+    let blob = vec![b'b'; BLOB_BYTES];
+    let small: &[u8] = b"small";
+    let gone = || "$-1\r\n".to_owned();
+    type Row<'a> = (&'a str, &'a [u8], &'a [&'a [u8]], String, String, usize);
+    // What it is, the value, the command, its reply, the value after, the pair's records after.
+    let rows: [Row<'_>; 9] = [
+        ("GET", small, &[b"GET", b"K"], bulk(small), bulk(small), 2),
+        ("GET of a blob", &blob, &[b"GET", b"K"], bulk(&blob), bulk(&blob), 2),
+        ("MGET", small, &[b"MGET", b"K"], format!("*1\r\n{}", bulk(small)), bulk(small), 2),
+        ("EXISTS", small, &[b"EXISTS", b"K"], ":1\r\n".into(), bulk(small), 2),
+        ("DEL", small, &[b"DEL", b"K"], ":1\r\n".into(), gone(), 1),
+        ("GETDEL of a blob", &blob, &[b"GETDEL", b"K"], bulk(&blob), gone(), 1),
+        ("SET", small, &[b"SET", b"K", b"new"], "+OK\r\n".into(), bulk(b"new"), 2),
+        ("SETNX", small, &[b"SETNX", b"K", b"new"], ":0\r\n".into(), bulk(small), 2),
+        ("APPEND", small, &[b"APPEND", b"K", b"!"], ":6\r\n".into(), bulk(b"small!"), 2),
+    ];
+    let mut failed = Vec::new();
+    for (what, value, words, want, after, records) in rows {
+        let rig = Rig::new(BLOB_THRESHOLD);
+        let (pair, neighbour_end) = cold_key_warm_neighbour(&rig, value);
+        assert!(!neighbour_first(&rig, &pair), "VACUOUS: {what}: the neighbour is cold already");
+        let argv: Vec<&[u8]> =
+            words.iter().map(|&word| if word == b"K" { &pair.behind[..] } else { word }).collect();
+        let mut hidden = false;
+        let reply = rig.run(&argv, |read| {
+            if read == 0 {
+                rig.demote_below(neighbour_end);
+                hidden = neighbour_first(&rig, &pair);
+            }
+        });
+        assert!(hidden, "VACUOUS: {what}: no cold neighbour stands first inside the read");
+        let (value, held) =
+            (rig.reply(&[b"GET", &pair.behind]), rig.records_of_the_pair(&pair.behind));
+        if (&reply, &value, held) != (&want, &after, records) {
+            failed.push(format!(
+                "{what}: {}, then GET {}, {held} records of the pair",
+                seen(&reply),
+                seen(&value)
+            ));
+        }
+        assert_eq!(rig.reply(&[b"GET", &pair.front]), bulk(b"neighbour"), "{what}: the neighbour");
+    }
+    assert!(failed.is_empty(), "the key was hidden:\n{}", failed.join("\n"));
+}
+
+/// A record longer than one read window: a neighbour that goes cold between
+/// its windows moved nothing, so the record is read once.
+#[test]
+fn a_long_record_is_read_once_when_a_neighbour_goes_cold_between_its_windows() {
+    let long = vec![b'l'; LONG_BYTES];
+    let rig = Rig::new(LONG_THRESHOLD);
+    let (pair, neighbour_end) = cold_key_warm_neighbour(&rig, &long);
+    let (mut reads, mut hidden) = (0, false);
+    let reply = rig.run(&[b"GET", &pair.behind], |read| {
+        reads = read + 1;
+        if read == 1 {
+            rig.demote_below(neighbour_end);
+            hidden = neighbour_first(&rig, &pair);
+        }
+    });
+    assert!(hidden, "VACUOUS: no cold neighbour stands first between the windows");
+    assert_eq!(reply, bulk(&long));
+    assert_eq!(reads, 2, "two windows hold the record");
+}
+
+/// `GETDEL` reads its value, then waits for the read of a cold twin. A write
+/// of the key at the same length meanwhile keeps the record's address: the
+/// value it answers is the one its delete ends.
+#[test]
+fn getdel_answers_the_value_its_delete_ends() {
+    let rig = Rig::new(BLOB_THRESHOLD);
+    let key: &[u8] = b"twin";
+    rig.ok(&[b"SET", key, b"1111"]);
+    let end = rig.tail();
+    rig.flush();
+    rig.demote_below(end);
+    rig.table(|table| table.set_shadow_enabled(true));
+    rig.ok(&[b"SET", key, b"2222"]);
+    assert_eq!(rig.table(|table| table.shadow_unverified()), 1, "VACUOUS: no cold twin to read");
+    let mut rewritten = false;
+    let reply = rig.run(&[b"GETDEL", key], |read| {
+        assert_eq!(read, 0, "the twin's read alone");
+        let tail = rig.tail();
+        rig.ok(&[b"SET", key, b"3333"]);
+        rewritten = rig.tail() == tail;
+    });
+    assert!(rewritten, "VACUOUS: the write did not keep the record's address");
+    assert_eq!(reply, bulk(b"3333"), "an acknowledged value was deleted unread");
+    assert_eq!(rig.reply(&[b"GET", key]), "$-1\r\n", "deleted");
+}
