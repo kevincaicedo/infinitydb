@@ -280,8 +280,9 @@ struct ConnOut {
     /// in-run half of the skew self-check.
     hot_draws: u64,
     total_draws: u64,
-    /// Running `hash64` over the op stream (kind byte + key index) — the
-    /// reproducibility artifact the AC asserts on.
+    /// Running `hash64` over the op stream this connection sent (kind byte +
+    /// key index), folded into the row's reported `stream_checksum`; the
+    /// in-process reproducibility check, a separate closure, does not read it.
     checksum: u64,
 }
 
@@ -650,9 +651,10 @@ fn validate_zipf(zipf: &Zipf, seed: u64, samples: u64) -> Result<String, String>
     Ok(line)
 }
 
-/// In-process reproducibility assert (the S22 AC): two independently
-/// constructed generators over the same seed must produce byte-identical
-/// op streams. Runs the first workload's first-connection stream twice.
+/// In-process reproducibility check: one closure regenerates a simplified copy
+/// of the first workload's first-connection stream twice (reads and the zipf
+/// branch only) and compares the two checksums. It does not compare the stream
+/// the run sent.
 fn verify_seed(spec: &RowSpec, zipf: &Zipf, ops: u64) -> Result<String, String> {
     let stream_checksum = || -> u64 {
         let key_spec = key_shape_spec(spec);

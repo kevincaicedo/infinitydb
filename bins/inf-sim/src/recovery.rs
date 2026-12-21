@@ -1601,9 +1601,12 @@ impl Run {
             Op::SetShadow(_) => unreachable!("rewritten to Set above"),
             Op::SetBlob(value) => {
                 // M4-S17 (ADR-0061 D3): extent bytes → fdatasync →
-                // sealed token → only then the referencing record. The
-                // cut physics are real — an unfsynced extent would tear,
-                // and only the token proves it cannot be referenced.
+                // sealed token → only then the referencing record. The cut
+                // physics are real — an unfsynced extent would tear. The order
+                // is this code's: `finish` syncs before it returns the token,
+                // and the `StringSetExtent` effect below holds a namespace,
+                // the key and three integers, not the token, so the token
+                // proves nothing about the reference.
                 let extent_id = ExtentId(life.table.allocate_extent_id());
                 let mut w = ExtentWriter::create(
                     &self.disk,

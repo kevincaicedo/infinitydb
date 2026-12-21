@@ -11,11 +11,10 @@
 //!   tree an insert reaches holds its share, before the record changes) — the reservation
 //!   refuses: the write fails with a typed `Reserve`, every tree the admit reserved is given back
 //!   whole, and document, index and accounting are all unchanged (ADR-0139 D5)
-//! - `idx_apply_trip` — `CellIndexes::apply_diff` (the bracket commit-half, after the mutation
+//! - `idx_apply_trip` — `CellIndexes::apply` (the bracket commit-half, after the mutation
 //!   staged) — a mid-diff invariant trip: the index marks `degraded` (counted), the document
-//!   mutation
-//!   stands, and serving refuses typed until rebuild (ADR-0072 D7.2 — wrong results are never
-//!   served)
+//!   mutation stands, and serving refuses typed until rebuild (ADR-0072 D7.2 — wrong results
+//!   are never served)
 //! - `idx_backfill_trip` — `CellIndexes::walk_doc` (the M4.5-S05 walk, ADR-0216 D18) — a
 //!   walked document the tree has no headroom for: the index marks `degraded` (counted), the build
 //!   parks — the cell never reports ready for an unservable tree; rebuild resets

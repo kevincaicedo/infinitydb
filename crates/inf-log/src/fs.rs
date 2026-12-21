@@ -13,11 +13,11 @@
 //!
 //! [`StdSegmentFs`] is the boot/dev tier (`std::fs` is permitted here by
 //! §3.3, and only here). Its preallocation uses `set_len` — ftruncate
-//! semantics, which on Linux extends without reserving blocks. Real
-//! `fallocate` reservation arrives with the io_uring file ops (M2-S05,
-//! `IORING_OP_FALLOCATE`); until then StdSegmentFs ENOSPC surfacing is
-//! best-effort and the discipline is proven against [`mem::MemFs`] fault
-//! injection. Recorded limitation (see the M2 ledger).
+//! semantics, which on Linux extends without reserving blocks. No production
+//! path reserves blocks with `fallocate`: the io_uring file ops do not carry
+//! it, and write-through segments do not use it (ADR-0086 D4). StdSegmentFs
+//! ENOSPC surfacing is best-effort and the discipline is proven against
+//! [`mem::MemFs`] fault injection.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -75,7 +75,9 @@ pub enum SegmentIoMode {
 /// quota'd filesystem (the reference box's `/tmp usrquota`) reports the
 /// same operator condition with a different errno, and
 /// `ErrorKind::FilesystemQuotaExceeded` is unstable, so the raw errno is
-/// the stable test. Every site classifies through here — never inline.
+/// the stable test. The segment rotor, the blob writer, the plane's blob write
+/// and the seam tier flush classify through here. The server's tier round
+/// tests `errno == ENOSPC` inline, so an `EDQUOT` round write does not latch.
 #[must_use]
 pub fn is_storage_exhausted(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
@@ -83,9 +85,11 @@ pub fn is_storage_exhausted(e: &io::Error) -> bool {
 }
 
 /// A read loop's cursor after `read_at` reported `n` bytes into the
-/// `cap - done` bytes it was handed. The one refusal, for every reader, of
-/// a file that reports more than that slice: a broken fs seam must not
-/// pass unwritten buffer bytes off as read.
+/// `cap - done` bytes it was handed. The refusal of a file that reports more
+/// than that slice, for the readers that call it (the segment reader, the
+/// checkpoint reader, the blob reader and META); the tail scanner, the settle
+/// read and the tier-file reads add the reported count unchecked: a broken fs
+/// seam must not pass unwritten buffer bytes off as read.
 ///
 /// # Errors
 /// `InvalidData` naming the over-report.

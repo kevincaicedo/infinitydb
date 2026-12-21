@@ -1065,9 +1065,9 @@ impl DurableScenario {
         // frame. (`m2_durable`'s odd-seed arming would land in the
         // prelude, whose counters the cut never scrapes.)
         scenario.fill = if seed.is_multiple_of(4) { m2_fill_config() } else { Default::default() };
-        // The lift regime on a quarter of the seeds (≡ 2, 6 mod 8: both
-        // barrier orders, checkpoints on — the sidecar-commit arm needs
-        // a published checkpoint before the lifted tail).
+        // The lift regime on a quarter of the seeds (≡ 2 mod 4: even seeds, so
+        // the FLUSH → FUA order only; checkpoints on — the sidecar-commit arm
+        // needs a published checkpoint before the lifted tail).
         scenario.lift_regime = seed % 4 == 2;
         // The lift regime's documents reach 6 KiB, past the 4 KiB ring a
         // 16 KiB `Direct` segment holds (ADR-0221 D3).

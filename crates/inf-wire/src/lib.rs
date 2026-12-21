@@ -1,7 +1,9 @@
 //! `inf-wire` — RESP2/RESP3 protocol engine (master plan §20, milestone
-//! M0-E4): the command parser (SWAR/SIMD primitives from `inf-simd`,
-//! zero-copy over wire buffers, bounded resumable state), the reply
-//! serializer, and perfect-hash command dispatch with key specs.
+//! M0-E4): the command parser (`inf-simd`'s SWAR integer parse and its scalar
+//! CRLF scan; a received buffer parsed in place while the connection's
+//! accumulator is empty, a frame that spans reads copied into the accumulator,
+//! bounded state), the reply serializer, and perfect-hash command dispatch
+//! with key specs.
 //!
 //! Boundary law (§3.3): this crate never sees a socket or a record — it
 //! transforms byte slices. Fully safe; the SIMD lives in `inf-simd`.

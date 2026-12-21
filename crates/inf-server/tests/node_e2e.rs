@@ -741,10 +741,6 @@ impl Node {
         )
     }
 
-    /// M4.5-S27: a durable node with a deliberately tiny staging domain —
-    /// the pressure-regime injector (ADR-0083 D3): headroom below one
-    /// pipelined burst makes admission pressure deterministic on any
-    /// device, no degraded drive required.
     /// M4.5-S34 (ADR-0086): a durable node whose log segments are
     /// `Direct` — v3 frames, driver zero-fill, write-through `always`
     /// frames once pre-zeroed. Real `O_DIRECT` on the test directory.
@@ -779,6 +775,10 @@ impl Node {
         )
     }
 
+    /// M4.5-S27: a durable node with a deliberately tiny staging domain —
+    /// the pressure-regime injector (ADR-0083 D3): headroom below one
+    /// pipelined burst makes admission pressure deterministic on any
+    /// device, no degraded drive required.
     fn start_durable_small_staging(
         cells: u16,
         data_dir: &std::path::Path,
@@ -4225,9 +4225,12 @@ fn read_get(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 // ---- the paced-checkpoint fixture ----
 
-/// One `INFO` integer field from this connection's cell. Scope caveats
-/// apply: `Memory` is a node fold, `Tiering`/`Persistence` are
-/// cell-scope — multiply by cells before comparing to node totals.
+/// One `INFO` integer field from this connection's cell. Scope caveats apply:
+/// `Memory` is a node fold; `Tiering` is cell-scope, and `Persistence` is
+/// cell-scope except the values it renders from node state (among them
+/// `loading` and the `loading_*` fields, `ns_drop_tombstones`, the
+/// `recover_node_tier_` fields) — multiply the cell-scope fields by cells
+/// before comparing to node totals.
 fn scrape_u64(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
     info_text(c, section)
         .lines()
@@ -6262,7 +6265,10 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
         }
     };
     assert!(info_u64(&info, "manifests_published") >= 1, "manifest published: {info}");
-    assert!(info_u64(&info, "segments_truncated") >= 2, "both sealed segments deleted: {info}");
+    assert!(
+        info_u64(&info, "segments_truncated") >= 2,
+        "both sealed segments truncated from the manifest: {info}"
+    );
 
     // Writes stopped: let the in-flight (paced — ADR-0221 D11) cycle drain,
     // then every sample must hold the steady-state bound — interval

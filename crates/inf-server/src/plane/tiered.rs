@@ -1311,8 +1311,10 @@ fn blob_max(
     Some(ks.tiered_store(ns)?.blob_config().max_bytes)
 }
 
-/// Redis's INCRBYFLOAT rendering: up to 17 significant digits, no
-/// trailing zeros, never scientific notation.
+/// INCRBYFLOAT rendering on a tiered namespace: 17 decimal places with
+/// trailing zeros trimmed, never scientific notation. It differs from the
+/// memory namespace's and Redis's rendering (`10.5 + 0.1` prints
+/// `10.59999999999999964`, not `10.6`).
 fn format_float(f: f64) -> Vec<u8> {
     let mut text = format!("{f:.17}");
     if text.contains('.') {

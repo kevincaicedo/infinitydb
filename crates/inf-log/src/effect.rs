@@ -54,10 +54,10 @@ pub enum MutationEffect<'a> {
     /// Canonical full-document post-image.
     DocFull { ns: NsId, key: &'a [u8], lineage: DocLineage, version: u32, idoc: &'a [u8] },
     /// A string key now holds a value stored out of line in a blob
-    /// extent (M4-S17, ADR-0061 D2/D3). Constructed only from a
-    /// [`SealedExtent`](crate::SealedExtent) — the extent's fdatasync
-    /// preceded this effect's existence, so "extent durable before the
-    /// referencing ack" holds by construction.
+    /// extent (M4-S17, ADR-0061 D2/D3). Nothing in the type ties it to a
+    /// [`SealedExtent`](crate::SealedExtent): "extent durable before the
+    /// referencing ack" is kept by the extent's barrier in the commit ledger,
+    /// registered before this record stages, not by this type.
     StringSetExtent { ns: NsId, key: &'a [u8], extent_id: u64, offset: u64, len: u64 },
     /// Cold-displacement marker (ADR-0057 D4, staged by M4-S26 command
     /// wiring): names one logical address an un-superseded recovery unit

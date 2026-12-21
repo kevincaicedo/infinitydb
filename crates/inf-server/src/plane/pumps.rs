@@ -393,7 +393,10 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
             drop(done);
             match extracted {
                 Some(piece) => chunk.extend_from_slice(&piece),
-                None => break 'chain, // frame CRC failure: foreground reads surface it typed
+                // Frame CRC failure: the chain ends here. A foreground read
+                // surfaces it typed when the failure is in the record's first
+                // window; in a later window it retries without a bound.
+                None => break 'chain,
             }
             if need == 0 || chunk.len() >= need {
                 break;

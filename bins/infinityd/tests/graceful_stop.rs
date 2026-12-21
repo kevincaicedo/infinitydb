@@ -48,8 +48,9 @@ struct Server {
 
 impl Server {
     /// `--port 0` gives every cell its own kernel-assigned port and only
-    /// cell 0's is announced, so a multi-cell node takes a probed free
-    /// port (the compat harness's pattern).
+    /// cell 0's is announced, so a multi-cell node takes a probed free port.
+    /// The compat harness does otherwise: it reserves ports below the
+    /// ephemeral floor and pairs readiness by identity.
     fn spawn(dir: &Path, cells: &str, extra: &[&str]) -> Server {
         Self::spawn_mode(dir, cells, extra, true)
     }
@@ -228,9 +229,11 @@ impl Client {
     }
 }
 
-/// `INFO` is cell-scoped for `# Persistence`: connect until every cell
-/// of the node has answered, and return `field` per cell (every tier
-/// since batch 70: the macOS accept hand-off, ADR-0128).
+/// `# Persistence` renders this cell's values except those it takes from node
+/// state (among them `loading` and the `loading_*` fields,
+/// `ns_drop_tombstones`, the `recover_node_tier_` fields): connect until every
+/// cell of the node has answered, and return `field` per cell (every tier: the
+/// macOS accept hand-off, ADR-0128).
 fn per_cell_field(port: u16, cells: usize, section: &[u8], field: &str) -> Vec<(u16, String)> {
     let mut seen = std::collections::BTreeMap::new();
     let deadline = hang::Deadline::hang("a connection on each cell");

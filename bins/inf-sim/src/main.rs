@@ -975,8 +975,8 @@ fn main() {
     // ADR-0103 (review of 2026-08-30, C14): the namespace-creation window
     // — a held catalog swap, probes attempting `USE`/`SET` inside it, a
     // cut, and the audit that an acked write never vanishes and no tail
-    // record is skipped for a namespace nothing explains. Sweep mode
-    // mirrors m4-cold's shape.
+    // record is skipped for a namespace nothing explains. Sweep mode iterates
+    // the shard's seeds.
     if scenario_name == "m2-ns-create-window" {
         let run_one = |seed: u64| inf_sim::run_ns_create_window_scenario(seed);
         if let Some(sweep) = &sweep {

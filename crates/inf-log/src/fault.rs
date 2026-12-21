@@ -39,11 +39,11 @@
 //! - `tier_footer_torn` — `TierWriter::seal` — crash between data durability and footer durability:
 //!   the file recovers as *unsealed* at the manifested watermark, the seal is redone by rule
 //! - `tier_dir_open_fail` — `TierFlush::create_file_queued` (the reactor drive's directory holds)
-//!   and `TierFlush::create_file` (the seam drive's create) — typed I/O error (`EMFILE` physics)
-//!   before the new file exists: on the reactor drive before its header write is staged, so the
-//!   round keeps only ops whose handles the pipeline owns and the creation retries next slice; on
-//!   the seam drive the create refuses with no file left behind — at boot, the demote step's typed
-//!   refusal (ADR-0174 D5)
+//!   and `TierFlush::create_file` (the seam drive's create) — an I/O error with no errno
+//!   (`io::Error::other`), standing in for descriptor exhaustion, before the new file exists: on
+//!   the reactor drive before its header write is staged, so the round keeps only ops whose
+//!   handles the pipeline owns and the creation retries next slice; on the seam drive the create
+//!   refuses with no file left behind — at boot, the demote step's typed refusal (ADR-0174 D5)
 //! - `tier_create_fail` — `SimDisk::create_tier`, before the file exists — typed I/O error with no
 //!   file made: the shape of a `create_new` refused with no file (`EMFILE`, inode `ENOSPC`,
 //!   `EACCES`). The create's residue is still owned and unlinked (`NotFound` answers it), since

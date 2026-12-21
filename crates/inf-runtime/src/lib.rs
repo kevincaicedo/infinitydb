@@ -4,18 +4,20 @@
 //! scheduler groups, and the 10-step reactor loop.
 //!
 //! This is the only crate allowed to name io_uring/kqueue symbols (§3.3).
-//! `unsafe` is confined to three audited areas — backend FFI, the waker
-//! vtable, and type-erased task storage — see `SAFETY.md`.
+//! `unsafe` is confined to the modules this root allows — `affinity`, `cold`,
+//! `driver`, `executor`, `hold`, `net`, `kqueue`, `uring` and the planted
+//! `fence` — and to `signal`, a whole-file allow; see `SAFETY.md`.
 //!
 //! Backends: `UringDriver` (Linux, `--features uring`, the performance
 //! tier), [`KqueueDriver`] (macOS, correctness-only dev tier), and the
 //! simulator driver implemented in `inf-sim` (M0-S20) against
 //! [`BackendDriver`].
 
-// §17.3 as amended (ADR-0121, batch 44): "parts of `inf-runtime`" is a
-// root `deny(unsafe_code)` with the backend/affinity/executor modules as
-// named `allow`s (SAFETY.md); the reactor, scheduler, timer, token,
-// budget and gate modules are safe and stay so.
+// `inf-runtime` is a root `deny(unsafe_code)` (ADR-0121) with the `affinity`,
+// `cold`, `driver`, `executor`, `hold`, `net`, `kqueue`, `uring` and planted
+// `fence` modules as named `allow`s and `signal` as a whole-file allow
+// (SAFETY.md); the reactor, scheduler, timer, token, budget and gate modules
+// are safe and stay so.
 #![deny(unsafe_code)]
 // ADR-0144 D1: a production `match` names every variant of its enum.
 #![cfg_attr(

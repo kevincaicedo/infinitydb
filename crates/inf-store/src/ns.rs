@@ -516,7 +516,7 @@ impl NsRegistry {
     }
 
     /// Lookup by id — the replay/selection path (records name namespaces by
-    /// id). Linear scan: registries hold few entries.
+    /// id). Linear scan; the registry has no entry cap.
     pub fn get_by_id(&self, id: NsId) -> Option<&NsSpec> {
         self.named.iter().find(|s| s.id == id)
     }

@@ -3,13 +3,13 @@
 //! power-cut reboots of populated dirs — with two oracles aimed at the
 //! ADR-0022 D7 wedge class:
 //!
-//! 1. **The ready path is fsync-free.** [`inf_log::fs::sim::SimDisk::sync_dir_calls`] must
-//!    not move between boot start and `RecoveryBoard::all_ready`: a
-//!    blocking metadata sync on a reactor thread is exactly the mechanism
-//!    that wedged cell 2 for minutes behind entangled journal writeback.
-//!    Reverting the S01 fix (synchronous `create_cell_dirs` /
-//!    `create_prealloc` on the boot path) turns this oracle red — the
-//!    planted-bug demonstration lives in the test suite.
+//! 1. **No blocking `sync_dir` on the ready path.**
+//!    [`inf_log::fs::sim::SimDisk::sync_dir_calls`] must not move between boot start and
+//!    `RecoveryBoard::all_ready`: a blocking metadata sync on a reactor thread is exactly
+//!    the mechanism that wedged cell 2 for minutes behind entangled journal writeback. A
+//!    synchronous `create_cell_dirs` / `create_prealloc` on the boot path is what this
+//!    oracle exists to catch. No run plants one: the test suite calls `create_cell_dirs`
+//!    directly and does not run this scenario on a planted boot path.
 //! 2. **Barriers still gate durability.** After every boot, an `always`
 //!    write must round-trip (its ack is fenced behind the boot barriers
 //!    by ledger order), and after a power-cut reboot the previously acked
@@ -111,7 +111,7 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
         }
         let data_dir = PathBuf::from(format!("storm-{dir_epoch}"));
 
-        // ---- boot + the fsync-free-ready oracle window -----------------
+        // ---- boot + the blocking-`sync_dir` oracle window --------------
         let syncs_before = disk.sync_dir_calls();
         let mut node = match boot(&base, data_dir, &disk, &clock, &observer) {
             Ok(node) => node,

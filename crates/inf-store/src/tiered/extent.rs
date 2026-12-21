@@ -61,10 +61,11 @@ impl TieredTable {
     }
 
     /// Inserts an extent-referencing record for an absent key (ADR-0061
-    /// D2/D3): the value lives out of line, the record carries the
-    /// 24-byte reference, and the `SealedExtent` token proves the
-    /// extent's fdatasync already ran — an unfsynced extent is
-    /// unrepresentable here by construction.
+    /// D2/D3): the value lives out of line, the record carries the 24-byte
+    /// reference, and the method takes a `SealedExtent` token. The token does
+    /// not prove the extent's fdatasync ran: the plane's blob write takes it
+    /// from `finish_deferred`, before any sync, and the barrier it registers
+    /// with the commit ledger keeps the ack behind that sync.
     ///
     /// # Errors
     /// Space refusals and bounds violations, typed.

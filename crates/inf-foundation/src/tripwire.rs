@@ -13,11 +13,14 @@ pub const CQES_PER_REAP: &str = "cqes_per_reap";
 pub const CMDS_PER_ITER: &str = "cmds_per_iter";
 /// Fabric messages moved per published batch.
 pub const FABRIC_MSGS_PER_BATCH: &str = "fabric_msgs_per_batch";
-/// p99.9 of reactor-loop iteration wall time, microseconds (gate: < 500).
+/// p99.9 of reactor-loop iteration active time, microseconds (gate: < 500):
+/// timed from the driver's return, so the driver entry is excluded.
 pub const LOOP_ITER_P999_US: &str = "loop_iter_p999_us";
 
-/// Memory attribution domains (L5). `sum(domains)` vs RSS divergence > 10%
-/// fails CI (master plan §7.1).
+/// Memory attribution domains (L5). `sum(domains)` folds
+/// [`ATTRIBUTION_DOMAINS`]: a Linux test fails when its growth over one
+/// document load differs from RSS's by more than 10%, and the gate campaigns'
+/// attribution rows compare the same sum with RSS.
 pub const RECORDS_LIVE_BYTES: &str = "records_live_bytes";
 pub const RECORDS_SLACK_BYTES: &str = "records_slack_bytes";
 pub const INDEX_BYTES: &str = "index_bytes";

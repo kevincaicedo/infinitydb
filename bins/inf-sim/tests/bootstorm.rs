@@ -1,7 +1,7 @@
 //! M2.5-S01 boot-storm scenario tests: determinism, a CI seed slice, and
-//! the planted-bug demonstration — the oracle observable (blocking
-//! `sync_dir` calls on the ready path) goes red against the pre-S01
-//! synchronous boot path, so reverting the fix is caught by the scenario.
+//! a demonstration of the oracle's observable: calling `create_cell_dirs`
+//! directly moves the blocking `sync_dir` count, and the deferred variant does
+//! not. The scenario is not run on a planted boot path.
 
 use inf_sim::{BootStormScenario, run_boot_storm_scenario};
 
@@ -30,11 +30,10 @@ fn boot_storm_ci_slice_is_green() {
 fn oracle_catches_the_synchronous_boot_path() {
     // The planted-bug discipline (M2.5-S01 AC): the pre-fix boot path ran
     // `create_cell_dirs` — four blocking dir-fsyncs — on the reactor
-    // thread before ready. Drive exactly that path against a SimDisk and
-    // assert the storm oracle's observable moves: a revert of the
-    // deferred boot (`begin_recovery` without `deferred_boot_sync`) makes
-    // `run_boot_storm_scenario` report a nonzero blocking-sync delta and
-    // fail. The deferred variant leaves the observable untouched.
+    // thread before ready. This test calls `create_cell_dirs` against a
+    // SimDisk and asserts that it moves the blocking `sync_dir` count the
+    // storm oracle reads, and that the deferred variant leaves the count
+    // untouched; it does not run `run_boot_storm_scenario` on a reverted boot.
     use inf_server::SimDisk;
 
     let disk = SimDisk::new();

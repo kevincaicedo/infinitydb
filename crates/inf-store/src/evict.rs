@@ -203,8 +203,10 @@ pub(crate) struct EvictState {
     pub hand: usize,
     /// CMS, live only under an LFU policy.
     pub cms: Option<Cms>,
-    /// SplitMix64 state (Morris rolls, random-policy slot rolls). Seeded by
-    /// `Keyspace` from the injected node seed (L7).
+    /// SplitMix64 state (Morris rolls, random-policy slot rolls). Seeded from
+    /// `StoreConfig::evict_seed`, which `Keyspace` mixes with the db or
+    /// namespace id; the configured seed is 0 in every shipped and simulated
+    /// construction.
     pub rng: u64,
     /// Last CMS decay instant (injected clock ms).
     pub last_decay_ms: u64,

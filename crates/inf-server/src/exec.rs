@@ -5,12 +5,15 @@
 //! Every command enters through the `inf-wire` registry (lookup → arity →
 //! key spec); no handler bypasses the metadata path (kernel rule). Reply
 //! bytes aim to be byte-identical to Redis 7.x/8.x — the compat-diff
-//! harness (`tests/compat`) is the oracle; documented deviations:
+//! harness (`tests/compat`) is the oracle. The generated compatibility matrix
+//! lists the deviations recorded for each command, among them the
 //! `HELLO`/`INFO`/`COMMAND`/`CLIENT LIST`/`LOLWUT`/`DEBUG OBJECT` payloads,
-//! keys > 255 B / values > 16 MiB − 1 / TTLs > ~34.8 y (record format v0
-//! bounds), `SELECT` limited to db 0 until namespaces v1 (M1-E4),
-//! `RANDOMKEY` two-level random, and `INCRBYFLOAT` f64 (Redis: long double)
-//! precision tails.
+//! values over 16 MiB − 1 and deadlines past ~34.8 y (record format v0
+//! bounds), and `RANDOMKEY`'s two-level draw. The record format also bounds
+//! keys at 255 B (`MAX_KEY_LEN`): a command that would store a longer key is
+//! refused with an error, and the matrix does not record that bound.
+//! `INCRBYFLOAT` computes in f64 (Redis: long double), and a tiered namespace
+//! renders 17 decimal places with trailing zeros trimmed.
 //!
 //! Wall-clock commands (`EXPIREAT`/`EXAT`/`EXPIRETIME` …) convert through
 //! the node's injected wall anchor ([`NodeInfo::wall_anchor`]) — internal
@@ -371,9 +374,10 @@ pub struct NodeState {
     pub fabric_rtt_p50_ns: Cell<u64>,
     pub cell: Cell<u16>,
     pub cells: Cell<u16>,
-    /// Wall-clock anchor `(internal_ms, unix_ms)` taken at one instant by
-    /// the assembly layer (bins read the system clock ONCE at boot; the sim
-    /// injects any anchor). `(0, 0)` ⇒ wall time == internal time.
+    /// Wall-clock anchor `(internal_ms, unix_ms)` set by the assembly layer:
+    /// `infinityd` reads the system clock once for each cell, beside the cell
+    /// clock's origin, and pairs that origin, internal ms 0, with its Unix
+    /// time; the simulator sets none. `(0, 0)` ⇒ wall time == internal time.
     pub wall_anchor: Cell<(u64, u64)>,
     /// Injected RNG state (SplitMix64 stream; RANDOMKEY) — seeded by the
     /// assembly layer, deterministic under DST (L7).
@@ -1251,8 +1255,7 @@ pub fn execute(
         }
         CommandId::Flushall => {
             let mut w = RespWriter::new(out, cx.proto);
-            // A durable flush needs per-key Delete records (S10/S11 makes
-            // truncation cheap); refuse loudly until then (ADR-0015).
+            // A durable flush is not built: refuse (ADR-0015).
             if ks.ns_iter().any(|s| s.mode == inf_store::NsMode::Durable) {
                 return w.error("ERR FLUSHALL on a node with durable namespaces is not supported");
             }
@@ -1349,7 +1352,9 @@ pub fn execute(
             }
         }
     }
-    // Mutations refresh the cached pressure flag (no-op without a limit).
+    // Mutations refresh the cached pressure flags: the global half is a no-op
+    // without a limit, and the per-namespace half walks every named store on
+    // every write.
     if meta.flags.contains(CmdFlags::WRITE) {
         ks.refresh_pressure();
     }
@@ -2083,8 +2088,9 @@ fn scan(
             return w.error("ERR syntax error");
         }
     }
-    // Only strings exist until M3: a non-string TYPE filter yields nothing
-    // (cursor still advances — Redis shape).
+    // The TYPE filter compares its argument with `string` and reads no
+    // record's type: `TYPE string` returns every key, documents included, and
+    // any other type yields nothing (the cursor still advances — Redis shape).
     let type_excludes = type_filter.is_some_and(|t| !t.eq_ignore_ascii_case(b"string"));
     let mut hits: Vec<Vec<u8>> = Vec::new();
     let next = store.scan(cursor, count, now, |key| {
@@ -3206,11 +3212,12 @@ mod tests {
         }
     }
 
-    /// Review of 2026-08-30 (H2 / F-L13-06, F-L17-11, ADR-0098): `MSET` is
-    /// atomic — an over-bound pair anywhere refuses the whole command with
-    /// zero mutation, so an error reply implies nothing changed (the
-    /// premise the durable emission gate stands on). Pre-fix, the first
-    /// pair applied before the second pair's bounds check fired.
+    /// ADR-0098: on one cell's memory store an over-bound pair anywhere
+    /// refuses the whole `MSET` with zero mutation, so an error reply implies
+    /// nothing changed there (the premise the durable emission gate stands
+    /// on). A cross-cell `MSET` skips the bounds pre-pass and a tiered `MSET`
+    /// judges only its pairs' sizes first, then applies pair by pair; this
+    /// test covers neither.
     #[test]
     fn mset_bounds_failure_applies_nothing() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");

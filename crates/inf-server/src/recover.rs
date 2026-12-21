@@ -51,9 +51,10 @@
 //! plane drives it in bounded MAINTAIN steps so the cell answers
 //! `-LOADING` while it replays (L6: boot is a budgeted task, not a
 //! stop-the-world phase). `open_cell_log` is the same machine run to
-//! completion in one call (tests, benches, MemFs tiers) — one code path,
-//! so the S13 determinism sweep and the S14 taxonomy suite prove the
-//! stepped machine too.
+//! completion in one call (tests, benches, MemFs tiers) — one code path. The
+//! determinism sweep and the taxonomy suite run it in one step (a `u64::MAX`
+//! budget), so they exercise no yield; the stepped drive is exercised by the
+//! server's step tests and the sliced end-to-end tests.
 
 use std::io;
 use std::path::PathBuf;
@@ -869,12 +870,11 @@ pub struct Recovery<F: SegmentFs> {
     /// throttle currency. `bytes_done` additionally credits skipped
     /// prealloc slack, which is bookkeeping, not I/O.
     bytes_consumed: u64,
-    /// M2.5-S01: loop-resident boots defer every boot-metadata fsync off
-    /// the ready path — dir creation and the fresh segment happen
-    /// unsynced, and the open dir handles below become driver-ridden
-    /// boot barriers at the head of the group-commit ledger. The
-    /// synchronous tier (`open_cell_log`) keeps blocking syncs: it has
-    /// no driver to ride.
+    /// M2.5-S01: loop-resident boots defer the syncs of directory creation and
+    /// the fresh segment — both happen unsynced, and the open dir handles
+    /// below become driver-ridden boot barriers at the head of the
+    /// group-commit ledger. The synchronous tier (`open_cell_log`) keeps
+    /// blocking syncs: it has no driver to ride.
     defer_boot_sync: bool,
     barrier_dirs: Option<BootDirs<F::File>>,
     /// Checkpoint bytes already credited to `bytes_done` (section blocks);
@@ -1125,11 +1125,12 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
     }
 
-    /// Switch this machine to deferred boot-metadata durability
-    /// (M2.5-S01): no blocking fsync runs on the ready path; the caller
-    /// takes [`take_boot_barrier_dirs`](Self::take_boot_barrier_dirs)
-    /// after `Complete` and registers the barriers. Loop-resident boots
-    /// only — a synchronous run-to-completion has no driver for barriers.
+    /// Switch this machine to deferred boot-metadata durability (M2.5-S01):
+    /// directory creation and the fresh segment run unsynced, and their syncs
+    /// become driver barriers; the caller takes
+    /// [`take_boot_barrier_dirs`](Self::take_boot_barrier_dirs) after
+    /// `Complete` and registers the barriers. Loop-resident boots only — a
+    /// synchronous run-to-completion has no driver for barriers.
     #[must_use]
     pub fn deferred_boot_sync(mut self) -> Self {
         self.defer_boot_sync = true;

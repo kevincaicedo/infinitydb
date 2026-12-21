@@ -136,11 +136,12 @@ fn resume_point(
 /// lands after its traffic drained, its frames are sub-sector, and the
 /// rotor's immediate prealloc left an empty next segment — so recovery
 /// legally resumes *there* at offset 0 and the transition never touches
-/// packed data. This writes what the sim's own sector-granular cut writes
-/// for a frame that spans sectors: the first sector of the next frame,
-/// zeros behind it. Recovery then truncates at the last whole frame,
-/// removes the empty next segment and reopens the packed tail under the
-/// `Direct` rotor (ADR-0086 D4 as amended). Returns the planted cells.
+/// packed data. This pokes one sector's worth of the next frame at the packed
+/// end, zeros behind it. It is not what the sim's cut writes: the plant starts
+/// at the unaligned packed end, and `SimDisk::power_cut` splits on absolute
+/// sector boundaries. Recovery then truncates at the last whole frame, removes
+/// the empty next segment and reopens the packed tail under the `Direct` rotor
+/// (ADR-0086 D4 as amended). Returns the planted cells.
 pub(crate) fn plant_torn_tail(
     disk: &SimDisk,
     data_dir: &Path,
