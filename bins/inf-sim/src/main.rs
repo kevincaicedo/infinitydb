@@ -1128,7 +1128,7 @@ fn main() {
             "inf-sim: sim_seconds={:.6} published={} delivered={} audits={} flushes={} \
              scan_walks={} replays_skipped={} plant_fired={} accept_resumes={} \
              fabric_skip_streak_max={} refused_clients={} idle_closed={} idle_survived={} \
-             shadow_checked={} shadow_unmodeled={:?}",
+             unread_closed={} unread_sipped={} shadow_checked={} shadow_unmodeled={:?}",
             report.sim_seconds,
             report.published,
             report.delivered,
@@ -1142,6 +1142,8 @@ fn main() {
             report.refused_clients,
             report.idle_closed,
             report.idle_survived,
+            report.unread_closed,
+            report.unread_sipped,
             report.shadow_checked,
             report.shadow_unmodeled
         );

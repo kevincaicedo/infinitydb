@@ -126,6 +126,8 @@ mod stream_producer;
 pub(crate) use stream_producer::{StreamMark, WholeOpen};
 mod table_lane;
 
+#[cfg(test)]
+use conn::HeadWait;
 pub use conn::OwnedOutcome;
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,

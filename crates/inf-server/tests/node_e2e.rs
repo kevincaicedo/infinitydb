@@ -11698,6 +11698,11 @@ mod ql_reply_limit;
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
 
+/// `timeout` and clients that do not read, in a file of its own.
+#[cfg(feature = "doc")]
+#[path = "node_e2e/timeout_unread.rs"]
+mod timeout_unread;
+
 // ---------------------------------------------------------------------
 // ADR-0229 D7 — a stopped connection whose kept bytes are refused closes,
 // and the commands read before its stop run.

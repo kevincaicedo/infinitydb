@@ -2895,6 +2895,10 @@ ordered_rows=(
   # In m45-reply-retained (K39): one DEL of six held 256 KiB documents over a 1 MiB cap;
   # planted, the high water passes the cap and one charge.
   "inf_canary_reply_del_cap_once m45-reply-retained retained.bound"
+  # `timeout` judges a connection whose head waits on its client's read (ADR-0229 D10): a reply
+  # of another cell past what the client's socket holds, a send of it in flight. Planted, that
+  # wait reads as the server's, and the client that reads nothing is still open at its deadline.
+  "inf_canary_reply_destination_exempt m0-admission unread-kept"
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
@@ -2958,6 +2962,9 @@ ordered_rows=(
   # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
   # inside the frame.
   "inf_canary_reply_push_splits_frame crate-test inf-server lib a_push_mid_stream_follows_the_frame the frame is whole"
+  # And whatever is queued behind that head exempts nothing (ADR-0229 D10). Planted, a queued
+  # command does, and the client with a `PING` behind the reply it does not read is kept.
+  "inf_canary_reply_queue_exempts m0-admission unread-queue-kept"
   # A reference is charged at least what its hold occupies (ADR-0229 D9 rule 1, I3): a const
   # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
   # halved and the twin reads it under the census's resident stride.

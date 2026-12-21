@@ -701,7 +701,8 @@ async fn landed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 
 /// Waits for the copied chunk's bytes to leave `out`, or for the slot to
 /// stop sending: RESPOND wakes the pump by id when they left, and `Closed`
-/// wakes a pump whose entry is out. False for a vacant slot.
+/// wakes a pump whose entry is out. The head is at `Destination` meanwhile
+/// ([`Conn::stream_sent`]). False for a vacant slot.
 async fn sent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,

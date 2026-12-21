@@ -1444,17 +1444,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         for index in 0..indices {
             let Some(key) = self.shared.conns.borrow().key_at(index) else { continue };
             let close = self.shared.with_conn(key, |conn| {
-                let pump = conn.pump;
-                match conn.slot_parts() {
+                let chunk_sent = match conn.slot_parts() {
                     SlotMut::Active { link, .. }
                     | SlotMut::Open { link }
-                    | SlotMut::Ended { link, .. } => {
-                        // A stream's copied chunk left `out`: its pump stages
-                        // the stream's next step (ADR-0229 D8).
-                        if Self::send_out(cx, key, link) {
-                            let _ = cx.executor.wake(pump);
-                        }
-                    }
+                    | SlotMut::Ended { link, .. } => Self::send_out(cx, key, link),
                     SlotMut::Closing { .. } | SlotMut::Draining { .. } => {
                         // Canary: a closing slot is sent bytes from a copy of
                         // its descriptor.
@@ -1467,6 +1460,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         }
                         return None;
                     }
+                };
+                // A stream's copied chunk left `out`: its pump stages the
+                // stream's next step (ADR-0229 D8).
+                if chunk_sent {
+                    let _ = cx.executor.wake(conn.take_pump());
                 }
                 // A flushing slot closes once every reply it owed is sent.
                 conn.flush_end(self.shared.step_at(key))

@@ -122,6 +122,28 @@ struct SimConn {
     ended_after_rearm: bool,
     /// The net posted a chunk of this fd after its EOF (`net-data-after-eof`).
     data_after_eof: bool,
+    /// The bytes its client's socket holds unread, `None` for a client that
+    /// reads all it is sent ([`CellNet::set_read_window`]).
+    read_window: Option<usize>,
+    /// The `Send` in flight that the window has no room for.
+    held_send: Option<HeldSend>,
+}
+
+/// A `Send` whose bytes wait on its client's read, its buffer leased.
+#[derive(Clone, Copy, Debug)]
+struct HeldSend {
+    buf: inf_alloc::BufferId,
+    len: u32,
+    token: CompletionToken,
+}
+
+impl SimConn {
+    /// Whether the client's socket holds `len` more bytes, or is gone and
+    /// answers at once.
+    fn takes(&self, len: u32) -> bool {
+        let held = self.to_client.len() + len as usize;
+        self.client_reset || self.read_window.is_none_or(|window| held <= window)
+    }
 }
 
 /// How a net holds receive and cancel completions ([`CellNet::hold_receives`]).
@@ -250,6 +272,8 @@ pub struct CellNet {
     end_after_disarm: bool,
     /// `Send`s answered `ECONNRESET` because their client was reset.
     reset_send_errors: u64,
+    /// The fds with a `Send` held for its client's read, in the order held.
+    held_sends: Vec<RawFd>,
     /// The net's own invariants that a reap broke, each with its check and
     /// clause: `net-data-after-eof`, `recv-armed-after-eof` and
     /// `bytes-after-close`.
@@ -312,6 +336,7 @@ impl CellNet {
             receive_bursts: 0,
             end_after_disarm: false,
             reset_send_errors: 0,
+            held_sends: Vec::new(),
             violations: Violations::new(),
         }))
     }
@@ -402,6 +427,29 @@ impl CellNet {
             Some(conn) => core::mem::take(&mut conn.to_client),
             None => Vec::new(),
         }
+    }
+
+    /// Client side: from now on its socket holds at most `bytes` it has not
+    /// read, and a `Send` past them stays in flight until it reads or the
+    /// server closes, as a kernel's does once both socket buffers are full.
+    /// `bytes` is at least a send buffer, or no send would ever complete.
+    pub fn set_read_window(&mut self, fd: RawFd, bytes: usize) {
+        if let Some(conn) = self.conns.get_mut(&fd) {
+            conn.read_window = Some(bytes);
+        }
+    }
+
+    /// Client side: read at most `bytes` of what it was sent.
+    pub fn client_recv_some(&mut self, fd: RawFd, bytes: usize) -> Vec<u8> {
+        self.conns.get_mut(&fd).map_or_else(Vec::new, |conn| {
+            let taken = bytes.min(conn.to_client.len());
+            conn.to_client.drain(..taken).collect()
+        })
+    }
+
+    /// Whether a `Send` on `fd` is in flight, waiting on its client's read.
+    pub fn send_held(&self, fd: RawFd) -> bool {
+        self.conns.get(&fd).is_some_and(|conn| conn.held_send.is_some())
     }
 
     /// Client side: half-close (FIN). The server reaps EOF and closes.
@@ -1141,6 +1189,22 @@ fn take_send(
 }
 
 impl CellNet {
+    /// Completes each held `Send` its client has read room for.
+    fn release_held_sends(&mut self, pool: &BufferPool, out: &mut Vec<Completion>) {
+        let CellNet { conns, held_sends, reset_send_errors, .. } = self;
+        held_sends.retain(|fd| {
+            let Some(conn) = conns.get_mut(fd) else { return false };
+            let Some(HeldSend { buf, len, token }) = conn.held_send else { return false };
+            if !conn.takes(len) {
+                return true;
+            }
+            conn.held_send = None;
+            let result = take_send(conn, pool, buf, len, reset_send_errors);
+            out.push(Completion { token, result });
+            false
+        });
+    }
+
     /// Deliver one seeded chunk per armed connection per reap (BTreeMap
     /// order = deterministic). Chunk boundaries are random so spanning
     /// frames exercise the parser's accumulator on every run. Under a hold
@@ -1411,6 +1475,10 @@ impl BackendDriver for SimDriver {
             }
         }
 
+        if !net.held_sends.is_empty() {
+            net.release_held_sends(pool, out);
+        }
+
         // Reused backing storage: the drain below may push deferred
         // syncs, which needs `self` free of the `ops` borrow.
         let mut ops = core::mem::take(&mut self.ops);
@@ -1447,9 +1515,15 @@ impl BackendDriver for SimDriver {
                     }
                 }
                 IoOp::Send { fd, buf, len, token } => {
-                    let CellNet { conns, reset_send_errors, violations, .. } = &mut *net;
+                    let CellNet { conns, reset_send_errors, held_sends, violations, .. } =
+                        &mut *net;
                     let result =
                         match conns.get_mut(&fd) {
+                            Some(conn) if !conn.server_closed && !conn.takes(len) => {
+                                conn.held_send = Some(HeldSend { buf, len, token });
+                                held_sends.push(fd);
+                                continue;
+                            }
                             Some(conn) if !conn.server_closed => {
                                 take_send(conn, pool, buf, len, reset_send_errors)
                             }
@@ -1470,6 +1544,13 @@ impl BackendDriver for SimDriver {
                     if let Some(conn) = net.conns.get_mut(&fd) {
                         conn.server_closed = true;
                         conn.recv_armed = false;
+                        // A close cancels the send in flight on its fd, which
+                        // completes before the close does.
+                        if let Some(HeldSend { buf, token, .. }) = conn.held_send.take() {
+                            let result =
+                                CompletionResult::Error { errno: libc::ECANCELED, buf: Some(buf) };
+                            out.push(Completion { token, result });
+                        }
                     }
                     out.push(Completion { token, result: CompletionResult::Closed });
                     // An fd returned: an exhaustion-parked arm resumes
@@ -1750,6 +1831,52 @@ mod close_capability_tests {
         assert_eq!(received(&out), [ping.len() as u32, 0], "the chunk, then the end, in one reap");
         assert_eq!(net.borrow().eof_shared_reaps(), 1);
         assert!(net.borrow().eof_posted(fd));
+    }
+
+    /// A client's read window keeps a `Send` past it in flight, its bytes unread, until the client
+    /// reads room for it; a close cancels the one in flight before it completes, its buffer back.
+    #[test]
+    fn a_send_past_its_clients_window_waits_for_its_read_or_the_close() {
+        let net = CellNet::new(0, 1, Plant::None);
+        let mut driver = SimDriver::new(Rc::clone(&net));
+        let mut pool = BufferPool::new(4, 1024);
+        let fd = net.borrow_mut().connect();
+        net.borrow_mut().set_read_window(fd, 1_024);
+        let token = CompletionToken::new(TokenClass::Send, 1, 0);
+        let reap = |driver: &mut SimDriver, pool: &mut BufferPool, sends: usize| {
+            for _ in 0..sends {
+                let buf = pool.try_lease(LeaseKind::Send).expect("a send buffer");
+                driver.push(IoOp::Send { fd, buf, len: 600, token });
+            }
+            let mut out = Vec::new();
+            driver.submit_and_reap(pool, Wait::Poll, &mut out).expect("reap");
+            out.into_iter().map(|completion| completion.result).collect::<Vec<_>>()
+        };
+        let sent = |results: &[CompletionResult]| {
+            results.iter().filter(|r| matches!(r, CompletionResult::Sent { .. })).count()
+        };
+        assert_eq!(sent(&reap(&mut driver, &mut pool, 1)), 1, "the window has room for the first");
+        assert!(reap(&mut driver, &mut pool, 1).is_empty(), "the second is in flight");
+        assert!(net.borrow().send_held(fd), "it waits on the client's read");
+        assert_eq!(net.borrow_mut().client_recv_some(fd, 100).len(), 100);
+        assert!(reap(&mut driver, &mut pool, 0).is_empty(), "100 bytes read make no room for 600");
+        assert_eq!(net.borrow_mut().client_recv_some(fd, 1_024).len(), 500, "the first's bytes");
+        assert_eq!(sent(&reap(&mut driver, &mut pool, 0)), 1, "read, the second completes");
+        assert!(!net.borrow().send_held(fd));
+        assert!(reap(&mut driver, &mut pool, 1).is_empty(), "the third is in flight");
+        driver.push(IoOp::Close { fd, token });
+        let closed = reap(&mut driver, &mut pool, 0);
+        assert!(
+            matches!(
+                closed[..],
+                [
+                    CompletionResult::Error { errno: libc::ECANCELED, buf: Some(_) },
+                    CompletionResult::Closed
+                ]
+            ),
+            "the close cancels it, then completes: {closed:?}"
+        );
+        assert!(!net.borrow().send_held(fd));
     }
 
     /// A net that holds its receives posts several buffers of one connection in a reap after reaps
