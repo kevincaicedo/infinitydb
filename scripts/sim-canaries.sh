@@ -2972,7 +2972,7 @@ ordered_rows=(
   # allocates (ADR-0229 D4, D8). Planted, the open reserves nothing and the first chunk grows it.
   "inf_canary_reply_next_before_reservation crate-test inf-server lib the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return the receiver is counted from the open"
   # A reply's byte moves only as its block grows, at most twice (ADR-0229 D8). Planted, the output is
-  # one buffer that grows a chunk at a time, and a burst moves each byte 38 times.
+  # one buffer grown a chunk at a time and cut back at each send, and a burst moves each byte 648 times.
   "inf_canary_reply_one_buffer crate-test inf-wire lib a_pipeline_moves_a_byte_at_most_twice moved past twice"
   # A stream's own bytes revoked by a writer's cap rule leave their entry in that step (ADR-0229
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked

@@ -315,6 +315,14 @@ impl ReplyBlocks {
                 self.last.bytes.clear();
                 self.sent = 0;
             }
+            // Canary: the one buffer is cut back at each send, the rest moved down.
+            None if cfg!(inf_canary_reply_one_buffer) => {
+                self.last.bytes.drain(..core::mem::take(&mut self.sent));
+                let unsent = self.last.bytes.len();
+                #[cfg(test)]
+                tests::note_moved(unsent);
+                self.last.bytes.shrink_to(unsent.next_multiple_of(REPLY_BLOCK_BYTES));
+            }
             Some(_) | None => {}
         }
     }
@@ -1411,7 +1419,8 @@ mod tests {
     }
 
     /// A pipeline answered whole before its first send: a byte moves only as its block grows, so
-    /// at most twice, and none at a send. One buffer grown a chunk at a time moves each 38 times.
+    /// at most twice, and none at a send. One buffer grown a chunk at a time and cut back at each
+    /// send moves each 648 times.
     #[test]
     fn a_pipeline_moves_a_byte_at_most_twice() {
         let (mut blocks, begin) = (ReplyBlocks::new(), moved());
@@ -1423,9 +1432,10 @@ mod tests {
             sent += send(&mut blocks);
         }
         assert_eq!(sent, 5_000_000);
-        assert_eq!(moved() - begin, moved_whole, "a send moved a byte");
+        let moved = moved() - begin;
         assert!(moved_whole > 0, "VACUOUS: no block grew");
-        assert!(moved_whole <= 2 * sent, "moved past twice: {moved_whole} of {sent}");
+        assert!(moved <= 2 * sent, "moved past twice: {moved} of {sent}");
+        assert_eq!(moved, moved_whole, "a send moved a byte");
     }
 
     /// A paced pipeline, replies of 1 B to a chunk: a backlog stays under two chunks while each
