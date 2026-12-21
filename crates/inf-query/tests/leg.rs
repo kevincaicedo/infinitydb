@@ -1089,8 +1089,9 @@ fn one_home(shape: (usize, usize, usize)) -> (Keyspace, ScanRaw, Vec<Vec<u8>>) {
 /// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4, A1.3): over
 /// documents of `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent
 /// `work` 17 at a record's slot pays the record whole, so it moves and spends
-/// at most the quota and its program's reading. Planted (`ql_unpaid_at_start`), it is handed what its work has
-/// left, stops before the record, and answers its own position.
+/// at most the quota and its program's reading. Planted
+/// (`ql_unpaid_at_start`), it is handed what its work has left, stops before
+/// the record, and answers its own position.
 fn a_leg_at_its_start_pays_its_record(vm: &inf_query::predicate::PredicateVm) {
     let whole = u64::from(QUOTA) - 2;
     let shape = shape_of(vm, true, whole, units_of);

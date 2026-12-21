@@ -214,8 +214,9 @@ enum Record {
 
 /// A charged leg's answer and its work counter at its end: the units it
 /// spent, its program's reading, its walk's or its pager's and its
-/// residual's, on its answer and on its error alike (ADR-0245 D7.6, A1.2). The cell that ran a `.SCAN` leg
-/// paces its next leg by them (ADR-0241 D6); they cross no wire.
+/// residual's, on its answer and on its error alike (ADR-0245 D7.6, A1.2).
+/// The cell that ran a `.SCAN` leg paces its next leg by them (ADR-0241 D6);
+/// they cross no wire.
 #[must_use]
 #[derive(Debug)]
 pub struct Spent<T> {
