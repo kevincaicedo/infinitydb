@@ -481,7 +481,9 @@ fn remove_unheld_death_entries(
             index.counters().alias_kept += 1;
             continue;
         }
-        let found = index.tree_mut().remove(key_of(e), view);
+        // The plant: a death keeps every second row it should take.
+        let kept = cfg!(inf_canary_death_skips_delete) && index.counters().maint_removes % 2 == 1;
+        let found = kept || index.tree_mut().remove(key_of(e), view);
         index.counters().maint_removes += 1;
         if found && !weighed {
             offered.offer(key_of(e).len());

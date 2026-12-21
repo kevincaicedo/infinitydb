@@ -1724,6 +1724,9 @@ ordered_rows=(
   # A run of deaths spends one budget, read after each death (ADR-0223 D15). Planted, the
   # budget is never read, and the gate's 512 victims die each at half of it.
   "inf_canary_death_run_unbounded crate-test inf-store test:index_maint_meter a_run_of_deaths_stops_at_its_budget 512 deaths under a half budget"
+  # A document's rows leave its trees with it, at an expiry, an eviction or a delete. Planted, a
+  # death keeps every second row, which no bracket's plant reaches.
+  "inf_canary_death_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
   # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
   "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
@@ -1808,6 +1811,9 @@ ordered_rows=(
   # A replayed reference finds its extent's parked death by id (ADR-0220 D20: registering takes
   # the id off the queues). Planted, it walks every parked death, k²/2 looks for k overwrites.
   "inf_canary_extent_park_walk crate-test inf-store lib a_revival_finds_its_parked_death_without_a_walk a revival walked the parked deaths"
+  # A negative `f64` sorts below a smaller one (ADR-0074 D2). Planted, its key keeps its
+  # magnitude's order, and every oracle that shares the encoder agrees with the tree.
+  "inf_canary_f64_key_order m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
   # or item is at another position than the record it named. Planted, such a page passes.
   "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
@@ -2649,6 +2655,9 @@ ordered_rows=(
   # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
   # neither, so the old cursor of a rebuilt or re-created index pages once the index serves again.
   "inf_canary_ql_cursor_binding_ignored m45-ql-ddl ql-cursor-moved:"
+  # Only an index served by every cell answers a page. Planted, the compiler and each leg's two
+  # gates take an index in any state: a boot's walk serves what it has not walked.
+  "inf_canary_ql_serves_unready m45-index-equiv equiv-unready: --sweep 96 --seed 0xD5EE0000"
   # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
   # count, since a green life prints the clause's name in the scenario's.
   "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"

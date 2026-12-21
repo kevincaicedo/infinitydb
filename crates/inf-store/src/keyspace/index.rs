@@ -870,6 +870,9 @@ impl Keyspace {
         use crate::index_read::Finding;
         self.indexes
             .validate_binding(ns, binding.id, binding.generation)
+            .map(|_| ())
+            // The plant: a leg reads a copy whose walk has not ended.
+            .or_else(|e| if cfg!(inf_canary_ql_serves_unready) { Ok(()) } else { Err(e) })
             .map_err(Refused::Binding)?;
         let (out, (finding, reaps)) = {
             let Some(store) = self.existing_store(ns) else { return Ok(None) };

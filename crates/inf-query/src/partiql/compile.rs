@@ -191,7 +191,8 @@ fn match_one_ready_index<'c, C: CatalogView>(
         if !matched {
             continue;
         }
-        if spec.state == IndexState::Ready {
+        // The plant: an index in any state is an access step.
+        if spec.state == IndexState::Ready || cfg!(inf_canary_ql_serves_unready) {
             ready.push(spec);
         } else {
             not_ready.push(spec);
@@ -235,7 +236,7 @@ fn resolve_named_index<C: CatalogView>(
     let Some(spec) = catalog.index_by_name(ns, index) else {
         return err(0, QlErrorKind::UnknownIndex(name_string(index)));
     };
-    if spec.state != IndexState::Ready {
+    if spec.state != IndexState::Ready && !cfg!(inf_canary_ql_serves_unready) {
         return err(
             0,
             QlErrorKind::IndexNotReady { name: name_string(&spec.name), state: spec.state.name() },
