@@ -72,10 +72,10 @@ pub(crate) fn supervise<R: Fn(CellId) -> Option<StopPhase>>(
             Next::Keep(next) => watch = next,
             Next::Clean { bound } => {
                 // What is left of the node's bound: a loaded box loses no line.
-                let left =
+                let within =
                     bound.map_or(LINE_WAIT, |bound| bound.saturating_duration_since(poll.now));
                 let line = format!("infinityd: clean stop ({} cells)", cells.len());
-                lines::end(0, line, left.max(LINE_WAIT));
+                lines::end(0, line, within.max(LINE_WAIT));
             }
             Next::BoundPassed { waited } => {
                 let left = left.iter().map(|&cell| (cell, (stop.last_report)(cell)));
