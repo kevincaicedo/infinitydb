@@ -670,6 +670,7 @@ impl Conn {
     /// The connection's account promises a command its receivers, or gives
     /// its wants back; a slot that cannot send reserves nothing and grants
     /// at once, so its queue runs to its end (ADR-0229 D8, D10).
+    #[inline]
     pub(super) fn reserve(&mut self, wants: Wants) -> Result<ReplyGrant, Wants> {
         let Some(link) = self.slot.parts().link() else {
             // Canary: a closing slot keeps its charges, and its run-out waits on them.
@@ -685,6 +686,7 @@ impl Conn {
 
     /// [`Conn::reserve`] for the pump, which sleeps on a refusal when its
     /// window is empty, in the same borrow.
+    #[inline]
     pub(super) fn reserve_or_hold(
         &mut self,
         wants: Wants,
@@ -808,13 +810,15 @@ impl Conn {
     pub(super) fn emit(&mut self, grant: ReplyGrant, reply: &OwnedReply) -> Emitted {
         match self.slot.parts().link() {
             Some(link) => {
-                link.replies.settle(grant, reply);
+                let grew = link.replies.settle(grant, reply);
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 for held in core::mem::take(&mut link.held_push) {
                     link.replies
                         .push(|out| RespWriter::new(out, self.cx.proto).encoded(held.bytes()));
                 }
-                link.note_charge(&self.cx.node);
+                if grew {
+                    link.note_charge(&self.cx.node);
+                }
                 Emitted::Written
             }
             None => Emitted::Dropped,

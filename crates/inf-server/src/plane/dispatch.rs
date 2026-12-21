@@ -1122,25 +1122,44 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     kept: &mut Kept,
 ) -> PumpStep {
     let window_empty = window.is_empty();
-    let pop = |done| pop_or_quiesce(shared, key, window_empty, done);
-    let (popped, fresh) = match core::mem::replace(kept, Kept::None) {
-        Kept::Barrier(cmd, grant) => (Popped::Entry(Taken::Command(cmd), Ok(grant)), false),
-        Kept::Held { taken, wants } => {
-            let retried = shared.with_conn(key, |conn| conn.reserve_or_hold(wants, window_empty));
-            (retried.map_or(Popped::Finished, |granted| Popped::Entry(taken, granted)), true)
+    let done = match core::mem::replace(kept, Kept::None) {
+        Kept::None => None,
+        Kept::Done(cmd) => Some(cmd),
+        Kept::Barrier(cmd, grant) => {
+            return admit(shared, window, kept, (Taken::Command(cmd), Ok(grant)), false);
         }
-        Kept::Done(cmd) => (pop(Some(cmd)), true),
-        Kept::None => (pop(None), true),
+        Kept::Held { taken, wants } => {
+            let retry = |conn: &mut Conn| conn.reserve_or_hold(wants, window_empty);
+            let Some(granted) = shared.with_conn(key, retry) else { return PumpStep::Finished };
+            return admit(shared, window, kept, (taken, granted), true);
+        }
     };
-    let (taken, granted) = match popped {
-        Popped::Entry(taken, granted) => (taken, granted),
-        Popped::Empty => return PumpStep::Emit,
-        Popped::Park => return PumpStep::Park,
-        Popped::TakeWait => return PumpStep::TakeWait,
-        Popped::Retire(notes) => return PumpStep::Retire(notes),
-        Popped::Finished => return PumpStep::Finished,
-    };
-    match (taken, granted) {
+    match pop_or_quiesce(shared, key, window_empty, done) {
+        Popped::Entry(Taken::Command(cmd), Ok(grant)) if window_empty || !is_conn_state(&cmd) => {
+            window.grant = Some(grant);
+            PumpStep::Dispatch(cmd)
+        }
+        Popped::Entry(taken, granted) => admit(shared, window, kept, (taken, granted), true),
+        Popped::Empty => PumpStep::Emit,
+        Popped::Park => PumpStep::Park,
+        Popped::TakeWait => PumpStep::TakeWait,
+        Popped::Retire(notes) => PumpStep::Retire(notes),
+        Popped::Finished => PumpStep::Finished,
+    }
+}
+
+/// Where an entry goes with its grant, or with the wants its connection's
+/// account has no room for; `fresh` where the pump reads it the first time.
+#[inline(never)]
+fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    window: &mut Window<'_>,
+    kept: &mut Kept,
+    entry: (Taken, Result<ReplyGrant, Wants>),
+    fresh: bool,
+) -> PumpStep {
+    let window_empty = window.is_empty();
+    match entry {
         (taken, Err(wants)) => {
             *kept = Kept::Held { taken, wants };
             // Canaries: the held command stops the pump's emits.

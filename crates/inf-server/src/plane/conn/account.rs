@@ -170,23 +170,18 @@ impl ConnReplyBytes {
         if cfg!(inf_canary_reply_receiver_unreserved) {
             return Ok(ReplyGrant { charge: Charge::Receivers(0) });
         }
-        if !self.fits(wants) {
-            return Err(wants);
+        // An empty block is freed only where it is in the way.
+        if !self.fits_beside(wants, self.out.capacity()) {
+            if !self.fits(wants) {
+                return Err(wants);
+            }
+            self.out.free_empty();
         }
-        self.promise(wants.receivers);
+        self.reserved += wants.receivers;
         // Canary: the promise is a buffer, allocated and freed a command.
         #[cfg(inf_canary_reply_reserve_allocates)]
         drop(core::hint::black_box(vec![0u8; REPLY_CHUNK_BYTES_MAX]));
         Ok(ReplyGrant { charge: Charge::Receivers(wants.receivers) })
-    }
-
-    /// Receivers join the charge, and an empty block in their way is freed.
-    #[inline]
-    fn promise(&mut self, receivers: u32) {
-        self.reserved += receivers;
-        if self.charged() > self.receivers as usize * REPLY_CHUNK_BYTES_MAX {
-            self.out.free_empty();
-        }
     }
 
     /// The grant's charge leaves the account; `waited` is the capacity of
@@ -212,8 +207,12 @@ impl ConnReplyBytes {
     }
 
     /// A command's reply enters `out` as its receivers leave, in one step.
-    pub(in crate::plane) fn settle(&mut self, grant: ReplyGrant, reply: &OwnedReply) {
+    /// Whether `out` holds more than it did: only then can the charge be
+    /// more than it was, which its caller notes.
+    #[inline]
+    pub(in crate::plane) fn settle(&mut self, grant: ReplyGrant, reply: &OwnedReply) -> bool {
         let (chunks, promised) = (self.chunks(), matches!(grant.charge, Charge::Receivers(1..)));
+        let held = self.out.capacity();
         self.release(grant, reply.capacity());
         self.out.emit(reply);
         let eager = reply.bytes().len() > REPLY_CHUNK_BYTES_MAX;
@@ -221,6 +220,7 @@ impl ConnReplyBytes {
             eager || !promised || self.chunks() <= chunks,
             "a reply of at most a chunk took more than its receiver"
         );
+        self.out.capacity() > held
     }
 
     /// A command's reply rendered in place as its receivers leave: `f` is
@@ -362,8 +362,10 @@ impl ConnReplyBytes {
         if self.chunk_left.is_some() {
             return false;
         }
-        let receivers = core::mem::take(&mut self.chunk_receivers);
-        self.promise(receivers);
+        self.reserved += core::mem::take(&mut self.chunk_receivers);
+        if self.charged() > self.receivers as usize * REPLY_CHUNK_BYTES_MAX {
+            self.out.free_empty();
+        }
         true
     }
 

@@ -83,30 +83,37 @@ impl ReplyBuf {
         OwnedReply { bytes, outcome }
     }
 
-    /// Appends `bytes`, the buffer grown by [`grown_capacity`]'s rule alone.
+    /// Appends `bytes`, the buffer grown by [`grown_capacity`]'s rule alone:
+    /// no append reaches the allocator's own. Two paths, so the append with
+    /// room tests it once.
     #[inline]
     fn put(&mut self, bytes: &[u8]) {
-        self.room(bytes.len());
-        self.bytes.extend_from_slice(bytes);
+        if self.bytes.spare_capacity_mut().len() >= bytes.len() {
+            self.bytes.extend_from_slice(bytes);
+        } else {
+            self.put_grown(bytes);
+        }
     }
 
     #[inline]
     fn put_byte(&mut self, byte: u8) {
-        self.room(1);
-        self.bytes.push(byte);
+        self.put(&[byte]);
     }
 
-    /// Room for `length_bytes` more, so the append after it never grows the
-    /// buffer by the allocator's own rule.
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn put_grown(&mut self, bytes: &[u8]) {
+        self.grow(bytes.len());
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Room for `length_bytes` more, for an insert that is no append.
     fn room(&mut self, length_bytes: usize) {
         if self.bytes.spare_capacity_mut().len() < length_bytes {
             self.grow(length_bytes);
         }
     }
 
-    #[cold]
-    #[inline(never)]
     fn grow(&mut self, length_bytes: usize) {
         #[cfg(test)]
         tests::note_moved(self.bytes.len());
