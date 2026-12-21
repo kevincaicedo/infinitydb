@@ -522,8 +522,8 @@ pub struct ColdReadCounters {
     pub pool_dry: u64,
     /// Enqueue refusals on a full class FIFO (typed backpressure).
     pub queue_full: u64,
-    /// High-water mark of queued intents across both classes (the
-    /// overflow-depth tripwire input).
+    /// High-water mark of queued intents across both classes. The simulator's
+    /// cold legs check it; no tripwire reads it.
     pub queue_depth_high_water: u32,
     /// `Maintain` reads the device budget deferred at drain (M4.5-S36,
     /// ADR-0088 D5) — per drain, not per intent; the intents stay queued.
