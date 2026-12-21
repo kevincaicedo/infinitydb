@@ -52,12 +52,30 @@ impl Plain {
     }
 }
 
-struct PlainFix;
+#[derive(Default)]
+struct PlainFix {
+    /// Each batch told whole in its frame, in the order told.
+    joined: Vec<Plain>,
+    /// Each call behind a batch's first slice: where the frame stood in it.
+    resumed: Vec<(u32, u32)>,
+    /// The plant of a fix that breaks its contract: behind its first slice
+    /// a `drop` is handed with one object fewer.
+    moves: bool,
+}
 
 impl RootFix<Plain> for PlainFix {
-    fn batch<R>(&mut self, descriptor: &Plain, take: impl FnOnce(&RootBatch<'_>) -> R) -> R {
+    fn batch<R>(
+        &mut self,
+        descriptor: &Plain,
+        cursor: RootCursor,
+        take: impl FnOnce(&RootBatch<'_>) -> R,
+    ) -> R {
+        if cursor != RootCursor::START {
+            self.resumed.push((cursor.edit(), cursor.item()));
+        }
+        let moved = self.moves && cursor != RootCursor::START;
         let refs: Vec<ObjectRef> = match *descriptor {
-            Plain::Drop(objects) => (0..objects)
+            Plain::Drop(objects) => (0..objects - u32::from(moved))
                 .map(|name| ObjectRef {
                     kind: ObjectKind::TierFile,
                     name: ObjectName::new(EPOCH, name),
@@ -82,6 +100,10 @@ impl RootFix<Plain> for PlainFix {
             }],
         };
         take(&RootBatch::new(&edits).expect("a batch inside both rows"))
+    }
+
+    fn joined(&mut self, descriptor: &Plain) {
+        self.joined.push(*descriptor);
     }
 }
 
@@ -152,6 +174,7 @@ impl<D> RootLane<D> {
 
 struct Rig {
     lane: RootLane<Plain>,
+    fix: PlainFix,
     hands: Hands,
     budget: DeviceBudget,
     now: Nanos,
@@ -165,6 +188,7 @@ impl Rig {
         let slices = [ClassSlice { bytes: 0, ops: 0 }; IoClass::COUNT];
         Rig {
             lane: RootLane::new(ROOT, end, EPOCH, &census).expect("a lane"),
+            fix: PlainFix::default(),
             hands: Hands::default(),
             budget: DeviceBudget::new(DeviceModel::ABSENT, slices, 0, Nanos::ZERO),
             now: Nanos(5_000),
@@ -196,7 +220,18 @@ impl Rig {
             charge: &mut charge,
             hands: &mut self.hands,
         };
-        self.lane.step(&mut slice, &mut PlainFix);
+        self.lane.step(&mut slice, &mut self.fix);
+    }
+
+    /// A step that ends the process: the stop it names.
+    fn step_stops(&mut self) -> Result<RootStop, String> {
+        match catch_unwind(AssertUnwindSafe(|| self.step())) {
+            Ok(()) => Err(format!("no stop: {:?}", self.lane.kind())),
+            Err(payload) => payload
+                .downcast::<RootStop>()
+                .map(|stop| *stop)
+                .map_err(|other| format!("another panic: {:?}", other.downcast_ref::<String>())),
+        }
     }
 
     fn after(&mut self, nanos: u64) {
@@ -351,9 +386,12 @@ const TABLE: &[Row] = &[
         for _ in 0..3 {
             rig.command(Plain::Drop(8_000)).map_err(|refused| format!("{refused:?}"))?;
         }
-        for slice in ["first", "second"] {
+        // 216,075 B of edits are three slices of 64 KiB and a fourth: the first
+        // `drop` ends in the second, the second in the third.
+        for (slice, joined) in [("first", 0), ("second", 1), ("third", 2)] {
             rig.step();
             same(slice, (rig.lane.kind(), rig.hands.ops.len()), (Kind::Building, 0))?;
+            same("told whole", rig.fix.joined.len(), joined)?;
             same("the veto", rig.lane.vetoes_park(), true)?;
             same("settle", rig.lane.settle(), Settled::Waits)?;
         }
@@ -361,7 +399,41 @@ const TABLE: &[Row] = &[
         let bytes = 28 + 3 * Plain::Drop(8_000).bytes();
         same("state", rig.lane.kind(), Kind::FrameSent)?;
         same("ops", rig.hands.ops.clone(), vec![frame(&rig, 0, bytes)])?;
+        same("each batch told whole, once", rig.fix.joined.clone(), vec![Plain::Drop(8_000); 3])?;
+        // Each slice resumes where the one before ended, between two items.
+        same("resumed", rig.fix.resumed.clone(), vec![(0, 7_279), (0, 6_558), (0, 5_837)])?;
         same("charge", rig.charged(), (u64::from(bytes), 2))
+    }),
+    ("Building: a slice is 64 KiB of edits to the byte, and an item past it is the next", || {
+        // 25 + 9 × 7,279 is 65,536.
+        for (objects, pushed) in [(7_279, 1), (7_280, 0)] {
+            let mut rig = Rig::new();
+            rig.command(Plain::Drop(objects)).map_err(|refused| format!("{refused:?}"))?;
+            rig.step();
+            same("pushed in the first slice", rig.hands.ops.len(), pushed)?;
+            rig.step();
+            same("pushed by the second", rig.hands.ops.len(), 1)?;
+        }
+        // A frame of the byte row less 8 B: 64 slices of at most 64 KiB and the 405 B left.
+        let mut rig = Rig::new();
+        rig.command(Plain::Drop(466_027)).map_err(|refused| format!("{refused:?}"))?;
+        for _ in 0..64 {
+            rig.step();
+        }
+        same("64 slices", (rig.lane.kind(), rig.hands.ops.len()), (Kind::Building, 0))?;
+        rig.step();
+        same("ops", rig.hands.ops.clone(), vec![frame(&rig, 0, ROOT_FRAME_BYTES_MAX - 8)])
+    }),
+    ("Building, a batch that is not the one its content was fixed with: the node stops", || {
+        let mut rig = Rig::new();
+        rig.fix.moves = true;
+        rig.command(Plain::Drop(8_000)).map_err(|refused| format!("{refused:?}"))?;
+        rig.step();
+        same("the first slice", rig.lane.kind(), Kind::Building)?;
+        let stop = RootStop::Unbuilt { offset_bytes: 0, why: PastFrame::NotAsFixed };
+        same("the stop", rig.step_stops(), Ok(stop))?;
+        same("no byte of the frame is written", rig.hands.ops.len(), 0)?;
+        same("the lane", rig.lane.kind(), Kind::Stopped)
     }),
     ("Building: a batch commanded meanwhile goes in the next frame", || {
         let mut rig = Rig::new();
@@ -370,6 +442,7 @@ const TABLE: &[Row] = &[
         }
         rig.step();
         let late = rig.command(Plain::Segments(1)).map_err(|refused| format!("{refused:?}"))?;
+        rig.step();
         rig.step();
         same("the frame's content was fixed", durable_through(rig.land()), Some((2, None)))?;
         same("the late batch", rig.lane.landing(late), RootLanding::Waits)?;

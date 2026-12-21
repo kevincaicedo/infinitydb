@@ -20,11 +20,16 @@
 //! | any | a completion that is no op in flight's | a release assert, the state unmoved |
 //!
 //! "Its turn": no op of the other kind waits, or the other kind was sent
-//! last. A frame's content is the head batch, then each next one commanded
-//! before the frame was opened while the frame holds at most
-//! `ROOT_EDITS_IN_FLIGHT` edits; a batch above the row, an `own` and a
-//! batch commanded `Alone` are each a frame alone. A build encodes at most
-//! `ROOT_BUILD_BYTES_SLICE` a slice. A chain is charged its bytes and 2
+//! last. A frame's content is fixed in the step that leaves `Idle`: the
+//! head batch, then each next one commanded by then while the frame holds
+//! at most `ROOT_EDITS_IN_FLIGHT` edits and stays inside the codec's two
+//! rows; a batch above the row, an `own` and a batch commanded `Alone` are
+//! each a frame alone. The fix gives each batch once for its count and its
+//! bytes, which the frame's header and its sum are begun with, and then a
+//! slice at a time by the builder's cursor: a build encodes at most
+//! `ROOT_BUILD_BYTES_SLICE` a slice, an edit's list cut between two items.
+//! A batch that is not the one the content was fixed with stops the node,
+//! with no byte of its frame written. A chain is charged its bytes and 2
 //! ops at each push, a probe again. The chain's errno is the write
 //! token's when the write failed, else the sync token's, and the write
 //! token ends first: the driver's order for a linked pair. A landing folds
@@ -65,8 +70,8 @@ use inf_foundation::FileOffset;
 use inf_foundation::bounded::{CapCensus, CapError};
 use inf_foundation::time::Nanos;
 use inf_log::root::{
-    PastFrame, ROOT_FRAME_HEADER_BYTES, RootBatch, RootBufferRefused, RootEpoch, RootFrame,
-    RootFrameBuffer, RootFrameBuilder,
+    PastFrame, RootBatch, RootBufferRefused, RootBuild, RootContent, RootCursor, RootEpoch,
+    RootFrame, RootFrameBuffer, RootFrameBuilder, RootFrameWhole,
 };
 use inf_runtime::{
     Completion, CompletionResult, CompletionToken, DeviceBudget, IoClass, IoOp, TokenClass,
@@ -87,10 +92,25 @@ use crate::limits::{ROOT_BUILD_BYTES_SLICE, ROOT_EDITS_IN_FLIGHT, ROOT_LANE_OPS_
 /// The cell's side of a fix: the edits a descriptor commands, built when
 /// the frame's content is fixed and never held commanded.
 pub(crate) trait RootFix<D> {
-    /// Builds the batch `descriptor` commands, its lists and its stated
-    /// fields read now, and hands it to `take`. A batch that does not join
-    /// the frame is asked again for the next one.
-    fn batch<R>(&mut self, descriptor: &D, take: impl FnOnce(&RootBatch<'_>) -> R) -> R;
+    /// Hands the batch `descriptor` commands to `take`, once. `cursor` is
+    /// where the frame being built stands in the batch: the start when the
+    /// frame's content is fixed, where the batch is read for its count and
+    /// its bytes, and at its first slice; then where the slice before
+    /// ended, so a fix reads no list below it again. From a descriptor's
+    /// first call to its [`joined`](Self::joined) every call gives the same
+    /// batch, its edits and its lists' counts and items: the frame's count
+    /// and length were stated from the first. A batch read at a fix and
+    /// left for the next frame is asked again from the start.
+    fn batch<R>(
+        &mut self,
+        descriptor: &D,
+        cursor: RootCursor,
+        take: impl FnOnce(&RootBatch<'_>) -> R,
+    ) -> R;
+
+    /// The batch `descriptor` commands is whole in the frame being built:
+    /// it is not asked again, and what the fix kept for it is free.
+    fn joined(&mut self, descriptor: &D);
 }
 
 /// What the lane does outside itself, each injected.
@@ -113,6 +133,10 @@ pub(crate) enum RootStop {
     OpsSpent,
     /// The root's end passed the largest offset a driver op carries.
     EndPastOffset { end_bytes: u64 },
+    /// A fix gave a build another batch than the one its frame's content
+    /// was fixed with: the frame is not built, and no byte of it is
+    /// written.
+    Unbuilt { offset_bytes: u64, why: PastFrame },
 }
 
 /// The lane's view of the device budget: one method, which charges
@@ -240,51 +264,35 @@ enum Sent {
     Name,
 }
 
-/// A frame being built: opened at the root's end, its content the head
-/// `candidates` of the ring at most.
+/// A frame being built, opened at the root's end: its content is the head
+/// `batches` of the ring, fixed in the step that left `Idle`, and `built`
+/// of them are whole in the frame.
 #[derive(Debug)]
 struct Building {
     builder: RootFrameBuilder,
-    candidates: u32,
     batches: u32,
-    edits: u32,
+    built: u32,
     through: RootSeq,
-    alone: bool,
 }
 
-/// What a batch did at the frame being built.
-enum Joined {
-    In { bytes: u32 },
-    NextSlice,
-    NextFrame,
-}
-
-impl Building {
-    /// The content rule and the slice's row, then the checked encoder.
-    fn join(&mut self, batch: &RootBatch<'_>, slice_bytes: u32) -> Joined {
-        let edits = u32::try_from(batch.edits().len()).unwrap_or(u32::MAX);
-        let bytes = batch.frame_bytes().saturating_sub(ROOT_FRAME_HEADER_BYTES);
-        if self.batches > 0 && self.edits.saturating_add(edits) > edits_in_flight_max() {
-            return Joined::NextFrame;
-        }
-        if slice_bytes > 0 && slice_bytes.saturating_add(bytes) > ROOT_BUILD_BYTES_SLICE {
-            return Joined::NextSlice;
-        }
-        match self.builder.append(batch) {
-            Ok(()) => {
-                self.batches += 1;
-                self.edits = self.edits.saturating_add(edits);
-                Joined::In { bytes }
-            }
-            // The frame with the batch would pass a row, or hold an `own`
-            // beside another edit: the batch heads the next frame.
-            Err(
-                PastFrame::Empty
-                | PastFrame::Edits { .. }
-                | PastFrame::Bytes { .. }
-                | PastFrame::OwnNotAlone,
-            ) => Joined::NextFrame,
-        }
+/// The content rule and the codec's rows: whether `batch` joins the frame
+/// whose content is being fixed. One that does not heads the next frame.
+fn joins(content: &mut RootContent, batch: &RootBatch<'_>) -> bool {
+    let edits = u32::try_from(batch.edits().len()).unwrap_or(u32::MAX);
+    if content.edits().saturating_add(edits) > edits_in_flight_max() {
+        return false;
+    }
+    match content.join(batch) {
+        Ok(()) => true,
+        // The frame with the batch would pass a row, or hold an `own`
+        // beside another edit.
+        Err(
+            PastFrame::Empty
+            | PastFrame::Edits { .. }
+            | PastFrame::Bytes { .. }
+            | PastFrame::OwnNotAlone
+            | PastFrame::NotAsFixed,
+        ) => false,
     }
 }
 
@@ -329,6 +337,11 @@ struct ClosedLane {
     durable: Option<RootDurable>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a cell holds its one lane in place: a box would put every step of an open lane \
+              behind a pointer so that a closed one, which only ends, were smaller"
+)]
 enum Phase<D> {
     Open(OpenLane<D>),
     Closed(ClosedLane),
@@ -686,66 +699,95 @@ impl<D> LaneCore<D> {
         slice: &mut RootSlice<'_, '_, H>,
         fix: &mut impl RootFix<D>,
     ) -> State {
-        let candidates = u32::try_from(self.ring.len()).unwrap_or(u32::MAX);
-        if candidates > 0 && (self.name.is_none() || self.last == Sent::Name) {
-            let building = Building {
-                builder: buffer.begin(self.end.bytes(), self.epoch),
-                candidates,
-                batches: 0,
-                edits: 0,
-                through: RootSeq::NONE,
-                alone: false,
-            };
-            return self.build(building, slice, fix);
-        }
-        let Some(directory) = self.name.take() else { return State::Idle(buffer) };
-        let token = self.mint(slice.hands);
-        self.last = Sent::Name;
-        State::NameSent(NameSent::push(buffer, directory, token, slice))
+        let turn = self.name.is_none() || self.last == Sent::Name;
+        let fixed = if turn { self.content(fix) } else { None };
+        let Some((content, batches, through)) = fixed else {
+            let Some(directory) = self.name.take() else { return State::Idle(buffer) };
+            let token = self.mint(slice.hands);
+            self.last = Sent::Name;
+            return State::NameSent(NameSent::push(buffer, directory, token, slice));
+        };
+        let builder = buffer.begin(self.end.bytes(), self.epoch, &content);
+        self.build(Building { builder, batches, built: 0, through }, slice, fix)
     }
 
-    /// One slice of a build; the chain is pushed once the frame is whole.
-    fn build<H: RootHands>(
-        &mut self,
-        mut building: Building,
-        slice: &mut RootSlice<'_, '_, H>,
-        fix: &mut impl RootFix<D>,
-    ) -> State {
-        let mut slice_bytes = 0u32;
-        while building.batches < building.candidates {
-            let Some(commanded) = self.ring.get(building.batches as usize) else { break };
-            let Commanded { through, framing, descriptor } = commanded;
-            let alone = *framing == RootFraming::Alone;
-            if building.batches > 0 && (building.alone || alone) {
+    /// Fixes a frame's content: the ring's head batch, then each next one
+    /// while the content rule and the codec's rows hold. Answers it with
+    /// the count of its batches and the ordinal of the last; `None` where
+    /// nothing is commanded.
+    fn content(&self, fix: &mut impl RootFix<D>) -> Option<(RootContent, u32, RootSeq)> {
+        let head = self.ring.get(0)?;
+        let mut content = fix.batch(&head.descriptor, RootCursor::START, RootContent::of);
+        let (mut batches, mut through) = (1u32, head.through);
+        if head.framing == RootFraming::Alone {
+            return Some((content, batches, through));
+        }
+        while let Some(next) = self.ring.get(batches as usize) {
+            let take = |batch: &RootBatch<'_>| joins(&mut content, batch);
+            let alone = next.framing == RootFraming::Alone;
+            if alone || !fix.batch(&next.descriptor, RootCursor::START, take) {
                 break;
             }
-            match fix.batch(descriptor, |batch| building.join(batch, slice_bytes)) {
-                Joined::In { bytes } => {
-                    slice_bytes = slice_bytes.saturating_add(bytes);
-                    building.through = *through;
-                    building.alone = alone;
-                }
-                Joined::NextSlice => return State::Building(building),
-                Joined::NextFrame => break,
-            }
+            (batches, through) = (batches + 1, next.through);
         }
-        self.send(building, slice)
+        Some((content, batches, through))
     }
 
-    /// Seals the frame and pushes its chain.
-    fn send<H: RootHands>(
+    /// One slice of a build: at most `ROOT_BUILD_BYTES_SLICE` encoded, over
+    /// as many of the content's batches as that holds. The chain is pushed
+    /// in the slice that makes the frame whole.
+    fn build<H: RootHands>(
         &mut self,
         building: Building,
         slice: &mut RootSlice<'_, '_, H>,
+        fix: &mut impl RootFix<D>,
     ) -> State {
-        let Building { builder, candidates: _, batches, edits: _, through, alone: _ } = building;
-        let Ok(lease) = builder.seal() else {
-            // A batch's constructor summed it against both rows, so the
-            // head batch fits the frame opened for it.
-            panic!("a root frame was sealed with no batch")
-        };
+        let Building { mut builder, batches, mut built, through } = building;
+        let mut room_bytes = ROOT_BUILD_BYTES_SLICE;
+        while built < batches {
+            let Some(Commanded { descriptor, .. }) = self.ring.get(built as usize) else { break };
+            let cursor = builder.cursor();
+            match fix.batch(descriptor, cursor, |batch| builder.append(batch, room_bytes)) {
+                Ok(RootBuild::More { builder, bytes: _ }) => {
+                    return State::Building(Building { builder, batches, built, through });
+                }
+                Ok(RootBuild::Joined { builder: open, bytes }) => {
+                    fix.joined(descriptor);
+                    built += 1;
+                    room_bytes = room_bytes.saturating_sub(bytes);
+                    builder = open;
+                }
+                Ok(RootBuild::Whole { frame, bytes: _ }) if built + 1 == batches => {
+                    fix.joined(descriptor);
+                    return self.send(frame, batches, through, slice);
+                }
+                // The frame's count is in ahead of the content's last batch.
+                Ok(RootBuild::Whole { .. }) => break,
+                Err(unbuilt) => self.unbuilt(unbuilt.why, slice.hands),
+            }
+        }
+        // The content's batches are in and its count is not, or the ring
+        // lost one of them.
+        self.unbuilt(PastFrame::NotAsFixed, slice.hands)
+    }
+
+    /// A build that met another batch than its content's: the stop, with no
+    /// byte of the frame written.
+    fn unbuilt<H: RootHands>(&self, why: PastFrame, hands: &mut H) -> ! {
+        hands.stop(&RootStop::Unbuilt { offset_bytes: self.end.bytes(), why })
+    }
+
+    /// Seals the whole frame and pushes its chain.
+    fn send<H: RootHands>(
+        &mut self,
+        frame: RootFrameWhole,
+        batches: u32,
+        through: RootSeq,
+        slice: &mut RootSlice<'_, '_, H>,
+    ) -> State {
+        let lease = frame.seal();
         assert!(
-            batches == 1 || lease.count() <= edits_in_flight_max(),
+            batches == 1 || lease.count() <= ROOT_EDITS_IN_FLIGHT,
             "a root frame of several batches holds more edits than its row"
         );
         let tokens = self.chain_tokens(slice.hands);

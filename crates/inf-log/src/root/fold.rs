@@ -549,8 +549,9 @@ impl<'f> Ahead<'f> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FrameRead, RootBatch, RootFrameBuffer, read_frame};
+    use super::super::{FrameRead, RootBatch, RootBuild, RootContent, RootFrameBuffer, read_frame};
     use super::*;
+    use crate::limits::ROOT_FRAME_BYTES_MAX;
 
     /// No epoch is one above the last, so no `own` stands behind it: not one
     /// that wraps to 0, and not one that states the last again.
@@ -563,9 +564,13 @@ mod tests {
         let mut buffer = RootFrameBuffer::reserve().unwrap();
         for epoch in [RootEpoch(0), last] {
             let own = [RootEdit::Own { epoch, nonce, format: ROOT_FORMAT_EPOCH, key_hash }];
-            let mut builder = buffer.begin(0, epoch);
-            builder.append(&RootBatch::new(&own).unwrap()).unwrap();
-            let lease = builder.seal().unwrap();
+            let batch = RootBatch::new(&own).unwrap();
+            let builder = buffer.begin(0, epoch, &RootContent::of(&batch));
+            let Ok(RootBuild::Whole { frame, .. }) = builder.append(&batch, ROOT_FRAME_BYTES_MAX)
+            else {
+                panic!("an own is its frame")
+            };
+            let lease = frame.seal();
             let FrameRead::Whole(frame) = read_frame(lease.bytes(), 0) else { panic!("whole") };
             let refusal = RootDecodeError::FrameEpoch { found: epoch, expected: last };
             assert_eq!(fold.apply(&frame), Err(refusal));

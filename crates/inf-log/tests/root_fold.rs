@@ -6,10 +6,11 @@
 use std::cell::Cell;
 
 use inf_foundation::KeyHashId;
+use inf_log::limits::ROOT_FRAME_BYTES_MAX;
 use inf_log::root::{
     FrameRead, LeaseClass, ObjectKind, ObjectList, ObjectName, ObjectRef, OutOfPlace, RootBatch,
-    RootDecodeError, RootEdit, RootEpoch, RootFold, RootFrameBuffer, SectionId, SectionList,
-    read_frame,
+    RootBuild, RootContent, RootDecodeError, RootEdit, RootEpoch, RootFold, RootFrameBuffer,
+    SectionId, SectionList, read_frame,
 };
 use inf_log::{Lsn, NsId};
 use proptest::prelude::*;
@@ -341,9 +342,12 @@ fn apply(fold: &mut RootFold, at: u64, epoch: u32, edits: &[RootEdit<'_>]) -> Ve
         static BUFFER: Cell<Option<RootFrameBuffer>> = const { Cell::new(None) };
     }
     let buffer = BUFFER.take().unwrap_or_else(|| RootFrameBuffer::reserve().unwrap());
-    let mut builder = buffer.begin(at, RootEpoch(epoch));
-    builder.append(&RootBatch::new(edits).unwrap()).unwrap();
-    let lease = builder.seal().unwrap();
+    let batch = RootBatch::new(edits).unwrap();
+    let builder = buffer.begin(at, RootEpoch(epoch), &RootContent::of(&batch));
+    let Ok(RootBuild::Whole { frame, .. }) = builder.append(&batch, ROOT_FRAME_BYTES_MAX) else {
+        panic!("a batch alone is its frame, whole in one slice of the byte row")
+    };
+    let lease = frame.seal();
     let FrameRead::Whole(frame) = read_frame(lease.bytes(), at) else {
         panic!("the encoder's frame reads whole: {:?}", read_frame(lease.bytes(), at));
     };

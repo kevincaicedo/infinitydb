@@ -91,9 +91,9 @@ pub(crate) fn zero_window(window: &AlignedBox, len: u32) -> StableBytes {
 /// Captures the sealed root frame behind `lease` for a driver `LogWrite`
 /// on the root's fd (ADR-0225 D5).
 ///
-/// The `RootFrameLease` is the stability proof: its bytes are one boxed
-/// slice, reserved whole at the lane's construction, which cannot
-/// reallocate; a sealed frame has no writer; and the lease is freed only
+/// The `RootFrameLease` is the stability proof: its bytes are one vector,
+/// reserved whole at the lane's construction, which no state of the buffer
+/// grows; a sealed frame has no writer; and the lease is freed only
 /// by `release`. The root lane holds it by value from the push to the
 /// chain's last completion, the sync token's, and between two pushes of
 /// a held frame with no op in flight; it frees it at a landing, or at a

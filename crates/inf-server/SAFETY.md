@@ -118,10 +118,13 @@ Fifth `unsafe` block, same contract class: `StableBytes::new` over a
 sealed root frame for the `LogWrite` of the root lane's chain. The proof
 is the lease's custody in the lane's states:
 
-1. The bytes are one boxed slice (`inf_log::root::RootFrameBuffer`),
-   reserved whole at the lane's construction: it cannot reallocate, and
-   moving the lane's state never moves its heap storage.
-2. A sealed frame has no writer: `seal` consumes the builder, and
+1. The bytes are one `Vec<u8>` (`inf_log::root::RootFrameBuffer`),
+   reserved whole at the lane's construction: no state of the buffer
+   grows or shrinks it, so it never reallocates, and moving the lane's
+   state moves the vector's three words and never its heap storage. A
+   vector, not a boxed slice: moving a box is a use of its unique pointer,
+   which ends the address a driver op took from it.
+2. A sealed frame has no writer: `seal` consumes the whole frame, and
    `RootFrameLease` offers no mutable access, so a resend pushes the same
    bytes.
 3. The lease is freed only by `release` or with the state that owns it.

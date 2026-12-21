@@ -114,13 +114,18 @@ impl<'a> ObjectList<'a> {
         self.len() == 0
     }
 
+    /// The item at `index`, `None` at the count and past it.
+    fn get(&self, index: usize) -> Option<ObjectRef> {
+        match self.0 {
+            Items::Slice(items) => items.get(index).copied(),
+            Items::Bytes(bytes) => object_at(bytes, index),
+        }
+    }
+
     /// The items, ascending.
     pub fn iter(&self) -> impl Iterator<Item = ObjectRef> + 'a {
         let list = *self;
-        (0..list.len()).map_while(move |index| match list.0 {
-            Items::Slice(items) => items.get(index).copied(),
-            Items::Bytes(bytes) => object_at(bytes, index),
-        })
+        (0..list.len()).map_while(move |index| list.get(index))
     }
 }
 
@@ -158,13 +163,18 @@ impl<'a> SectionList<'a> {
         self.len() == 0
     }
 
+    /// The item at `index`, `None` at the count and past it.
+    fn get(&self, index: usize) -> Option<SectionId> {
+        match self.0 {
+            Items::Slice(items) => items.get(index).copied(),
+            Items::Bytes(bytes) => section_at(bytes, index),
+        }
+    }
+
     /// The items, ascending.
     pub fn iter(&self) -> impl Iterator<Item = SectionId> + 'a {
         let list = *self;
-        (0..list.len()).map_while(move |index| match list.0 {
-            Items::Slice(items) => items.get(index).copied(),
-            Items::Bytes(bytes) => section_at(bytes, index),
-        })
+        (0..list.len()).map_while(move |index| list.get(index))
     }
 }
 
@@ -314,8 +324,20 @@ impl RootEdit<'_> {
         u64::from(self.body_bytes()?).checked_add(u64::from(super::ROOT_EDIT_HEADER_BYTES))
     }
 
-    /// Writes the edit: its tag, its `body_len`, its scalars, its lists.
-    pub(super) fn encode(&self, out: &mut Sink<'_>) {
+    /// The edit's head in bytes: its header and its scalars, which is the
+    /// table's fixed part less a count a list.
+    fn head_bytes(&self) -> Option<u32> {
+        let counts = self
+            .lists()
+            .iter()
+            .flatten()
+            .try_fold(0u32, |counts, _| counts.checked_add(LIST_COUNT_BYTES))?;
+        let fixed = body_fixed_bytes(self.tag())?.checked_sub(counts)?;
+        fixed.checked_add(super::ROOT_EDIT_HEADER_BYTES)
+    }
+
+    /// Writes the edit's head: its tag, its `body_len` and its scalars.
+    fn encode_head(&self, out: &mut Sink<'_>) {
         out.put(&[self.tag()]);
         // A sender's list is bounded by its type, so the length fits; a
         // body past a `u32` would be written as none and fail the sink.
@@ -323,10 +345,91 @@ impl RootEdit<'_> {
             Some(body) => out.put(&body.to_le_bytes()),
             None => out.fail(),
         }
-        self.encode_body(out);
+        self.encode_scalars(out);
     }
 
-    fn encode_body(&self, out: &mut Sink<'_>) {
+    /// The edit's units: one its head, then one a list's count and one a
+    /// list's item, in body order. A build writes a unit whole or not at
+    /// all, and resumes an edit at the unit it reached.
+    pub(super) fn units(&self) -> Option<u32> {
+        self.lists().iter().flatten().try_fold(1u32, |units, list| {
+            units.checked_add(1)?.checked_add(u32::try_from(list.len()).ok()?)
+        })
+    }
+
+    /// The list items among the edit's first `unit` units.
+    pub(super) fn items_in(&self, unit: u32) -> u32 {
+        let mut counted = 1u32;
+        let items = self.lists().iter().flatten().try_fold(0u32, |items, list| {
+            let first = counted.checked_add(1)?;
+            let end = first.checked_add(u32::try_from(list.len()).ok()?)?;
+            counted = end;
+            // A unit ahead of the list's first item holds none of its items.
+            match unit.min(end).checked_sub(first) {
+                Some(inside) => items.checked_add(inside),
+                None => Some(items),
+            }
+        });
+        items.unwrap_or(u32::MAX)
+    }
+
+    /// What fixes the edit's length and its units. `None` for a count past
+    /// a `u32`, which no list of the type reaches.
+    pub(super) fn shape(&self) -> Option<EditShape> {
+        let mut lists = [0u32; 2];
+        for (count, list) in lists.iter_mut().zip(self.lists().iter().flatten()) {
+            *count = u32::try_from(list.len()).ok()?;
+        }
+        Some(EditShape { tag: self.tag(), lists })
+    }
+
+    /// Writes the edit's units from `unit` on, each whole, while
+    /// `room_bytes` holds the next one, and takes each from the room.
+    /// Answers the unit reached: `units()` once the edit is whole.
+    pub(super) fn encode_from(&self, unit: u32, room_bytes: &mut u32, out: &mut Sink<'_>) -> u32 {
+        // A count past a `u32` is no list of the type: the sink fails.
+        self.units_from(unit, room_bytes, out).unwrap_or_else(|| {
+            out.fail();
+            unit
+        })
+    }
+
+    fn units_from(&self, from: u32, room_bytes: &mut u32, out: &mut Sink<'_>) -> Option<u32> {
+        let mut unit = from;
+        if unit == 0 {
+            if !spend(room_bytes, self.head_bytes()?) {
+                return Some(unit);
+            }
+            self.encode_head(out);
+            unit = 1;
+        }
+        // The unit of a list's count; its items are the units behind it.
+        let mut counted = 1u32;
+        for list in self.lists().into_iter().flatten() {
+            let count = u32::try_from(list.len()).ok()?;
+            let first = counted.checked_add(1)?;
+            let end = first.checked_add(count)?;
+            if unit == counted {
+                if !spend(room_bytes, LIST_COUNT_BYTES) {
+                    return Some(unit);
+                }
+                out.put(&count.to_le_bytes());
+                unit = first;
+            }
+            while unit < end {
+                if !spend(room_bytes, list.item_bytes()) {
+                    return Some(unit);
+                }
+                list.put(usize::try_from(unit.checked_sub(first)?).ok()?, out);
+                unit = unit.checked_add(1)?;
+            }
+            counted = end;
+        }
+        Some(unit)
+    }
+
+    /// The body's scalars, in the table's order: its lists follow them.
+    fn encode_scalars(&self, out: &mut Sink<'_>) {
         match *self {
             RootEdit::Own { epoch, nonce, format, key_hash } => {
                 out.put(&epoch.0.to_le_bytes());
@@ -344,12 +447,10 @@ impl RootEdit<'_> {
                 out.put(&namespace.0.to_le_bytes());
                 out.put(&partition.to_le_bytes());
             }
-            RootEdit::Ckpt { section, start, floor_unix_ms, adds, drops } => {
+            RootEdit::Ckpt { section, start, floor_unix_ms, adds: _, drops: _ } => {
                 out.put(&section.0.to_le_bytes());
                 out.put(&start.to_u64().to_le_bytes());
                 out.put(&floor_unix_ms.to_le_bytes());
-                out.objects(&adds);
-                out.objects(&drops);
             }
             RootEdit::Fork { from, to, cut, namespace, partition } => {
                 out.put(&from.0.to_le_bytes());
@@ -358,16 +459,14 @@ impl RootEdit<'_> {
                 out.put(&namespace.0.to_le_bytes());
                 out.put(&partition.to_le_bytes());
             }
-            RootEdit::Lease { id, class, cut, sections } => {
+            RootEdit::Lease { id, class, cut, sections: _ } => {
                 out.put(&id.to_le_bytes());
                 out.put(&[class.code()]);
                 out.put(&cut.to_u64().to_le_bytes());
-                out.sections(&sections);
             }
-            RootEdit::Drop { section, end, drops } => {
+            RootEdit::Drop { section, end, drops: _ } => {
                 out.put(&section.0.to_le_bytes());
                 out.put(&end.to_u64().to_le_bytes());
-                out.objects(&drops);
             }
             RootEdit::Hold { id, from } => {
                 out.put(&id.to_le_bytes());
@@ -391,7 +490,96 @@ impl RootEdit<'_> {
     }
 }
 
-/// The encoder's cursor over a frame's buffer. A write that would pass the
+impl<'a> RootEdit<'a> {
+    /// The edit's lists, in body order.
+    fn lists(&self) -> [Option<EditList<'a>>; 2] {
+        match *self {
+            RootEdit::Ckpt { adds, drops, .. } => {
+                [Some(EditList::Objects(adds)), Some(EditList::Objects(drops))]
+            }
+            RootEdit::Drop { drops, .. } => [Some(EditList::Objects(drops)), None],
+            RootEdit::Lease { sections, .. } => [Some(EditList::Sections(sections)), None],
+            RootEdit::Own { .. }
+            | RootEdit::Counted { .. }
+            | RootEdit::Create { .. }
+            | RootEdit::Fork { .. }
+            | RootEdit::Release { .. }
+            | RootEdit::Expire { .. }
+            | RootEdit::Hold { .. }
+            | RootEdit::Unhold { .. }
+            | RootEdit::Reserve { .. }
+            | RootEdit::Swept { .. }
+            | RootEdit::Segment { .. }
+            | RootEdit::Yield { .. }
+            | RootEdit::Retire => [None, None],
+        }
+    }
+}
+
+/// An edit's tag and its lists' counts: what its `body_len` and each list's
+/// count state. A build that resumes an edit holds it to the shape its head
+/// was written with, so no frame seals with a body another length than its
+/// header's.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) struct EditShape {
+    tag: u8,
+    lists: [u32; 2],
+}
+
+/// One list of an edit, as the encoder walks it.
+#[derive(Copy, Clone)]
+enum EditList<'a> {
+    Objects(ObjectList<'a>),
+    Sections(SectionList<'a>),
+}
+
+impl EditList<'_> {
+    fn len(&self) -> usize {
+        match self {
+            EditList::Objects(list) => list.len(),
+            EditList::Sections(list) => list.len(),
+        }
+    }
+
+    fn item_bytes(&self) -> u32 {
+        match self {
+            EditList::Objects(_) => OBJECT_ITEM_BYTES,
+            EditList::Sections(_) => SECTION_ITEM_BYTES,
+        }
+    }
+
+    /// Writes the item at `index`; a list that holds none there fails the
+    /// sink.
+    fn put(&self, index: usize, out: &mut Sink<'_>) {
+        match self {
+            EditList::Objects(list) => match list.get(index) {
+                Some(object) => {
+                    out.put(&[object.kind.code()]);
+                    out.put(&object.name.to_u64().to_le_bytes());
+                }
+                None => out.fail(),
+            },
+            EditList::Sections(list) => match list.get(index) {
+                Some(section) => out.put(&section.0.to_le_bytes()),
+                None => out.fail(),
+            },
+        }
+    }
+}
+
+/// Takes `bytes` from the room, or answers that the room does not hold
+/// them and takes none.
+fn spend(room_bytes: &mut u32, bytes: u32) -> bool {
+    match room_bytes.checked_sub(bytes) {
+        Some(left) => {
+            *room_bytes = left;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The encoder's place in a frame's buffer. A write that would pass the
 /// buffer's end writes nothing and marks the sink failed: the batch's
 /// constructor summed the bytes, so the mark is never set, and the builder
 /// reads it instead of trusting the sum twice.
@@ -427,28 +615,6 @@ impl<'b> Sink<'b> {
                 self.at = end;
             }
             Some(_) | None => self.failed = true,
-        }
-    }
-
-    fn count(&mut self, items: usize) {
-        match u32::try_from(items) {
-            Ok(count) => self.put(&count.to_le_bytes()),
-            Err(_) => self.fail(),
-        }
-    }
-
-    fn objects(&mut self, list: &ObjectList<'_>) {
-        self.count(list.len());
-        for object in list.iter() {
-            self.put(&[object.kind.code()]);
-            self.put(&object.name.to_u64().to_le_bytes());
-        }
-    }
-
-    fn sections(&mut self, list: &SectionList<'_>) {
-        self.count(list.len());
-        for section in list.iter() {
-            self.put(&section.0.to_le_bytes());
         }
     }
 }

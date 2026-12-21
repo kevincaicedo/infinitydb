@@ -48,7 +48,8 @@ pub use read::{
     BoundRow, FailedFrame, FrameRead, OutOfPlace, RootDecodeError, RootEdits, RootFrame, read_frame,
 };
 pub use write::{
-    PastFrame, RootBatch, RootBufferRefused, RootFrameBuffer, RootFrameBuilder, RootFrameLease,
+    PastFrame, RootBatch, RootBufferRefused, RootBuild, RootContent, RootCursor, RootFrameBuffer,
+    RootFrameBuilder, RootFrameLease, RootFrameWhole, RootUnbuilt,
 };
 
 use crate::limits::ROOT_FRAME_BYTES_MAX;

@@ -256,9 +256,9 @@ pub const SIM_DISK_CALLS_LOGGED_MAX: usize = 1 << 16;
 /// It is also the bound of two steps that take a frame whole: the fold's
 /// landing of its edits, and the judge a sender asks of its sealed frame
 /// before the push. Each is one step of work in the frame's bytes, tens of
-/// milliseconds at the row for a list of names: a stated limit, this row's,
-/// until the fold keeps a section's names as one sorted run and lands a
-/// frame a slice at a time.
+/// milliseconds at the row for a list of names: a stated limit, this row's.
+/// Its owner is the build of the root's snapshot, whose fold keeps a
+/// section's names as one sorted run and lands a frame a slice at a time.
 pub const ROOT_FRAME_BYTES_MAX: u32 = 4 << 20;
 
 /// The edits one root frame holds (ADR-0225 D2). Owner: the root's codec.
@@ -279,8 +279,21 @@ const fn root_edit_bytes(tag: u8) -> u32 {
 /// A `drop` edit with no object: its header and its body's fixed part.
 const ROOT_DROP_EDIT_BYTES: u32 = root_edit_bytes(9);
 
-/// An `own`: the largest edit that holds no list.
-const ROOT_OWN_EDIT_BYTES: u32 = root_edit_bytes(1);
+/// The most bytes a frame's build writes whole or not at all: an edit's
+/// header with its scalars, the largest over the closed set of tags; a
+/// list's count and a list's item are less. Owner: the root's codec.
+/// Crossing: none, a room below it may take no byte of a build, so a
+/// builder's slice is this at least.
+pub const ROOT_BUILD_UNIT_BYTES_MAX: u32 = {
+    let (mut most, mut tag) = (0, 1u8);
+    while tag <= 16 {
+        if root_edit_bytes(tag) > most {
+            most = root_edit_bytes(tag);
+        }
+        tag += 1;
+    }
+    most
+};
 
 /// A `ckpt` that names one image in and one out.
 const ROOT_CKPT_IMAGES_EDIT_BYTES: u32 = root_edit_bytes(4) + 2 * OBJECT_ITEM_BYTES;
@@ -295,7 +308,8 @@ pub const ROOT_LIST_ITEMS_MAX: u32 =
 
 const _: () = assert!(ROOT_LIST_ITEMS_MAX == 466_027, "the list row is the drop's own");
 const _: () = assert!(
-    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * ROOT_OWN_EDIT_BYTES <= ROOT_FRAME_BYTES_MAX,
+    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * ROOT_BUILD_UNIT_BYTES_MAX
+        <= ROOT_FRAME_BYTES_MAX,
     "a frame of the largest fixed edit at every place is inside the byte row"
 );
 const _: () = assert!(

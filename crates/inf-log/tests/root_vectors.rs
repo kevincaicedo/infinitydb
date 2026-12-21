@@ -15,10 +15,11 @@
 )]
 
 use inf_foundation::KeyHashId;
+use inf_log::limits::{ROOT_BUILD_UNIT_BYTES_MAX, ROOT_FRAME_BYTES_MAX as F};
 use inf_log::root::{
     BoundRow, FailedFrame, FrameRead, LeaseClass, ListRefused, ObjectKind, ObjectList, ObjectName,
-    ObjectRef, RootBatch, RootDecodeError, RootEdit, RootEpoch, RootFold, RootFrameBuffer,
-    SectionId, SectionList, read_frame,
+    ObjectRef, RootBatch, RootBuild, RootContent, RootDecodeError, RootEdit, RootEpoch, RootFold,
+    RootFrameBuffer, SectionId, SectionList, read_frame,
 };
 use inf_log::{Lsn, NsId, SegmentId};
 
@@ -388,14 +389,43 @@ fn answer(name: &str) -> FrameRead<'static> {
     }
 }
 
-/// The frame the encoder writes for `edits` at `at` under `epoch`.
+/// The frame the encoder writes for `edits` at `at` under `epoch`: the same
+/// bytes whole, with its first slice cut at each byte, and at each room from
+/// the least that holds every unit.
 fn encoded(at: u64, epoch: RootEpoch, edits: &[RootEdit<'_>]) -> Vec<u8> {
     let batch = RootBatch::new(edits).expect("the vector's edits are a batch");
-    let mut builder = RootFrameBuffer::reserve().expect("one buffer").begin(at, epoch);
-    builder.append(&batch).expect("a batch alone fits its frame");
-    let lease = builder.seal().expect("a frame of one batch seals");
-    assert_eq!(lease.at(), at);
-    lease.bytes().to_vec()
+    let content = RootContent::of(&batch);
+    let build = |buffer: RootFrameBuffer, first_bytes: u32, room_bytes: u32| {
+        let (mut builder, mut room) = (buffer.begin(at, epoch, &content), first_bytes);
+        loop {
+            match builder.append(&batch, room).expect("the batch the content holds") {
+                RootBuild::More { builder: open, bytes } => {
+                    assert!(bytes <= room, "a slice is inside its room");
+                    (builder, room) = (open, room_bytes);
+                }
+                RootBuild::Joined { .. } => panic!("the content holds one batch"),
+                RootBuild::Whole { frame, bytes } => {
+                    assert!(bytes <= room, "a slice is inside its room");
+                    return frame.seal();
+                }
+            }
+        }
+    };
+    let lease = build(RootFrameBuffer::reserve().expect("one buffer"), F, F);
+    assert_eq!((lease.at(), lease.bytes().len() as u32), (at, content.frame_bytes()));
+    let whole = lease.bytes().to_vec();
+    let mut buffer = lease.release();
+    for first_bytes in 0..=content.frame_bytes() {
+        let lease = build(buffer, first_bytes, F);
+        assert_eq!(lease.bytes(), whole, "A SLICE CUT AT {first_bytes} B WRITES ANOTHER FRAME");
+        buffer = lease.release();
+    }
+    for room_bytes in ROOT_BUILD_UNIT_BYTES_MAX..=ROOT_BUILD_UNIT_BYTES_MAX + 18 {
+        let lease = build(buffer, room_bytes, room_bytes);
+        assert_eq!(lease.bytes(), whole, "SLICES OF {room_bytes} B WRITE ANOTHER FRAME");
+        buffer = lease.release();
+    }
+    whole
 }
 
 #[test]

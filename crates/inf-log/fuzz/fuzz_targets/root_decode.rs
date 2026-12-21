@@ -24,9 +24,11 @@
 
 use std::cell::Cell;
 
+use inf_log::limits::ROOT_BUILD_UNIT_BYTES_MAX;
 use inf_log::root::{
-    FrameRead, ListRefused, ObjectKind, ObjectList, ObjectRef, RootBatch, RootDecodeError,
-    RootEdit, RootFold, RootFrame, RootFrameBuffer, SectionId, SectionList, read_frame,
+    FrameRead, ListRefused, ObjectKind, ObjectList, ObjectRef, RootBatch, RootBuild, RootContent,
+    RootDecodeError, RootEdit, RootFold, RootFrame, RootFrameBuffer, SectionId, SectionList,
+    read_frame,
 };
 use inf_simd::crc32c;
 use libfuzzer_sys::fuzz_target;
@@ -82,9 +84,19 @@ fn round_trip(frame: &RootFrame<'_>, bytes: &[u8]) {
     let edits = edits.expect("a whole frame's lists are lists a sender states");
     let batch = RootBatch::new(&edits).expect("a whole frame's edits are a batch");
     let buffer = BUFFER.take().unwrap_or_else(|| RootFrameBuffer::reserve().expect("one buffer"));
-    let mut builder = buffer.begin(frame.durable(), frame.epoch());
-    builder.append(&batch).expect("a batch alone fits its frame");
-    let lease = builder.seal().expect("a frame of one batch seals");
+    let mut builder = buffer.begin(frame.durable(), frame.epoch(), &RootContent::of(&batch));
+    // The frame's own bytes choose the slice: each room holds every unit.
+    let room_bytes = ROOT_BUILD_UNIT_BYTES_MAX + (bytes.len() as u32 % 251);
+    let lease = loop {
+        match builder.append(&batch, room_bytes).expect("the batch the content holds") {
+            RootBuild::More { builder: open, bytes } => {
+                assert!(bytes > 0 && bytes <= room_bytes, "a slice moves, inside its room");
+                builder = open;
+            }
+            RootBuild::Joined { .. } => panic!("the content holds one batch"),
+            RootBuild::Whole { frame, .. } => break frame.seal(),
+        }
+    };
     assert_eq!(lease.bytes(), bytes, "canonical: decode, then encode, is identity");
     assert_eq!(lease.frame(), *frame, "an encoded batch decodes to itself");
     BUFFER.set(Some(lease.release()));

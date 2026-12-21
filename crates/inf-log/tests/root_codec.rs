@@ -7,8 +7,8 @@ use inf_foundation::KeyHashId;
 use inf_log::limits::{ROOT_FRAME_BYTES_MAX, ROOT_FRAME_EDITS_MAX, ROOT_LIST_ITEMS_MAX};
 use inf_log::root::{
     BoundRow, FailedFrame, FrameRead, LeaseClass, ListRefused, ObjectKind, ObjectList, ObjectName,
-    ObjectRef, PastFrame, RootBatch, RootDecodeError, RootEdit, RootEpoch, RootFrameBuffer,
-    RootFrameLease, SectionId, SectionList, read_frame,
+    ObjectRef, PastFrame, RootBatch, RootBuild, RootContent, RootCursor, RootDecodeError, RootEdit,
+    RootEpoch, RootFrameBuffer, RootFrameLease, RootUnbuilt, SectionId, SectionList, read_frame,
 };
 use inf_log::{Lsn, NsId};
 use inf_simd::crc32c;
@@ -68,12 +68,35 @@ fn tier_files(count: u32) -> Vec<ObjectRef> {
         .collect()
 }
 
-fn sealed(at: u64, batches: &[&[RootEdit<'_>]]) -> RootFrameLease {
-    let mut builder = RootFrameBuffer::reserve().unwrap().begin(at, RootEpoch(7));
-    for edits in batches {
-        builder.append(&RootBatch::new(edits).unwrap()).unwrap();
+/// Builds the frame of `batches` in `buffer`, `room_bytes` a slice.
+fn built(
+    buffer: RootFrameBuffer,
+    at: u64,
+    epoch: RootEpoch,
+    batches: &[RootBatch<'_>],
+    room_bytes: u32,
+) -> RootFrameLease {
+    let (head, behind) = batches.split_first().expect("a frame holds a batch");
+    let mut content = RootContent::of(head);
+    for batch in behind {
+        content.join(batch).expect("the batches are one frame's");
     }
-    builder.seal().expect("a frame of one batch at least")
+    let (mut builder, mut next) = (buffer.begin(at, epoch, &content), 0);
+    loop {
+        match builder.append(&batches[next], room_bytes).expect("the batch the content holds") {
+            RootBuild::More { builder: open, bytes } => {
+                assert!(bytes > 0 && bytes <= room_bytes, "a slice moves, inside its room");
+                builder = open;
+            }
+            RootBuild::Joined { builder: open, .. } => (builder, next) = (open, next + 1),
+            RootBuild::Whole { frame, .. } => return frame.seal(),
+        }
+    }
+}
+
+fn sealed(at: u64, batches: &[&[RootEdit<'_>]]) -> RootFrameLease {
+    let batches: Vec<_> = batches.iter().map(|edits| RootBatch::new(edits).unwrap()).collect();
+    built(RootFrameBuffer::reserve().unwrap(), at, RootEpoch(7), &batches, F)
 }
 
 /// A frame of exactly `F - under` bytes: one `drop` and some `retire`s.
@@ -412,29 +435,219 @@ fn a_frame_holds_whole_batches_or_refuses_the_next() {
         drops: ObjectList::new(&files).unwrap(),
     }];
     let retires = vec![RootEdit::Retire; 4_096];
-    let mut builder = both.release().begin(AT, RootEpoch(7));
-    builder.append(&RootBatch::new(&first).unwrap()).unwrap();
-    // Each refusal leaves the frame as it was: the batch goes in the next.
+    let head = RootBatch::new(&first).unwrap();
+    let mut content = RootContent::of(&head);
+    // Each refusal leaves the content as it was: the batch heads the next frame.
     let refusals: [(&[RootEdit<'_>], PastFrame); 3] = [
         (&own, PastFrame::OwnNotAlone),
         (&large, PastFrame::Bytes { bytes: u64::from(F) - 8 + 13 }),
         (&retires, PastFrame::Edits { count: 4_097 }),
     ];
     for (edits, refusal) in refusals {
-        assert_eq!(builder.append(&RootBatch::new(edits).unwrap()), Err(refusal));
+        assert_eq!(content.join(&RootBatch::new(edits).unwrap()), Err(refusal));
     }
-    let lease = builder.seal().unwrap();
-    assert_eq!(lease.bytes(), alone, "a refused batch wrote nothing the frame keeps");
+    assert_eq!(content, RootContent::of(&head), "a refused batch joined nothing");
+    assert_eq!((content.edits(), content.frame_bytes()), (1, 28 + 13));
+    let lease = built(both.release(), AT, RootEpoch(7), &[head], F);
+    assert_eq!(lease.bytes(), alone, "a release leaves no byte of the last");
 
-    let mut builder = lease.release().begin(0, RootEpoch(7));
-    builder.append(&RootBatch::new(&own).unwrap()).unwrap();
-    assert_eq!(builder.append(&RootBatch::new(&first).unwrap()), Err(PastFrame::OwnNotAlone));
-    // A frame with no batch is no frame: the buffer comes back free.
-    let buffer = builder.seal().unwrap().release();
-    let buffer = buffer.begin(AT, RootEpoch(7)).seal().expect_err("no edit, no frame");
-    let mut builder = buffer.begin(AT, RootEpoch(7));
-    builder.append(&RootBatch::new(&first).unwrap()).unwrap();
-    assert_eq!(builder.seal().unwrap().bytes(), alone, "a release leaves no byte of the last");
+    let mut content = RootContent::of(&RootBatch::new(&own).unwrap());
+    assert_eq!(content.join(&head), Err(PastFrame::OwnNotAlone));
+}
+
+fn drop_of_files(files: &[ObjectRef]) -> [RootEdit<'_>; 1] {
+    [RootEdit::Drop {
+        section: SectionId(1),
+        end: Lsn::from_u64(9),
+        drops: ObjectList::new(files).unwrap(),
+    }]
+}
+
+/// A slice takes its room to the last byte and no more: a `drop` of exactly
+/// 64 KiB in one, a room one byte under it or a list one item over it in
+/// two, the first cut between two items.
+#[test]
+fn a_slice_takes_its_room_and_cuts_a_list_between_two_items() {
+    const SLICE: u32 = 64 << 10;
+    // 25 + 9 × 7,279 is 65,536.
+    let (exact, over) = (tier_files(7_279), tier_files(7_280));
+    let whole = |files: &[ObjectRef]| sealed(AT, &[&drop_of_files(files)]).bytes().to_vec();
+    let slices = |files: &[ObjectRef], room_bytes: u32| {
+        let edits = drop_of_files(files);
+        let batch = RootBatch::new(&edits).unwrap();
+        let buffer = RootFrameBuffer::reserve().unwrap();
+        let mut builder = buffer.begin(AT, RootEpoch(7), &RootContent::of(&batch));
+        let mut taken = Vec::new();
+        loop {
+            assert_eq!(builder.cursor().edit(), 0, "the one edit is not whole yet");
+            match builder.append(&batch, room_bytes).unwrap() {
+                RootBuild::More { builder: open, bytes } => {
+                    taken.push((bytes, open.cursor().item()));
+                    builder = open;
+                }
+                RootBuild::Joined { .. } => panic!("the content holds one batch"),
+                RootBuild::Whole { frame, bytes } => {
+                    taken.push((bytes, files.len() as u32));
+                    let lease = frame.seal();
+                    assert_eq!(lease.bytes(), whole(files), "the slices' bytes are the whole's");
+                    return taken;
+                }
+            }
+        }
+    };
+    assert_eq!(slices(&exact, SLICE), [(SLICE, 7_279)], "the row's last byte is in");
+    assert_eq!(slices(&exact, SLICE - 1), [(SLICE - 9, 7_278), (9, 7_279)], "one byte under");
+    assert_eq!(slices(&over, SLICE), [(SLICE, 7_279), (9, 7_280)], "one item over");
+    // A unit is written whole or not at all: the head is 21 B, a count 4, an item 9.
+    let edits = drop_of_files(&exact);
+    let batch = RootBatch::new(&edits).unwrap();
+    let buffer = RootFrameBuffer::reserve().unwrap();
+    let mut builder = buffer.begin(AT, RootEpoch(7), &RootContent::of(&batch));
+    for (room_bytes, taken, items) in [(20, 0, 0), (24, 21, 0), (3, 0, 0), (12, 4, 0), (26, 18, 2)]
+    {
+        let Ok(RootBuild::More { builder: open, bytes }) = builder.append(&batch, room_bytes)
+        else {
+            panic!("a room of {room_bytes} B ends no batch of 64 KiB")
+        };
+        assert_eq!((bytes, open.cursor().item()), (taken, items), "a room of {room_bytes} B");
+        builder = open;
+    }
+    // Between two edits the cursor names the next one and none of its items:
+    // the room ends 1 B short of the second `drop`'s head.
+    let pair = {
+        let ([first], [second]) = (drop_of_files(&exact[..2]), drop_of_files(&exact[..3]));
+        [first, second]
+    };
+    let batch = RootBatch::new(&pair).unwrap();
+    let buffer = RootFrameBuffer::reserve().unwrap();
+    let builder = buffer.begin(AT, RootEpoch(7), &RootContent::of(&batch));
+    let Ok(RootBuild::More { builder, bytes }) = builder.append(&batch, 43 + 20) else {
+        panic!("a room of 63 B ends at the first edit's last byte")
+    };
+    assert_eq!((bytes, builder.cursor().edit(), builder.cursor().item()), (43, 1, 0));
+}
+
+/// A batch whose lists moved between two slices, its count and its bytes
+/// unmoved: the edit the build stands in has another shape than its head
+/// stated. The build stops, where its slices would seal a body of another
+/// length than its header's under a true checksum.
+#[test]
+fn a_resumed_edit_keeps_the_shape_its_head_was_written_with() {
+    let files = tier_files(12);
+    let drops = |first: usize, second: usize| {
+        let [first] = drop_of_files(&files[..first]);
+        let [second] = drop_of_files(&files[..second]);
+        [first, second]
+    };
+    let ckpt = |adds: usize, drops: usize| {
+        [RootEdit::Ckpt {
+            section: SectionId(1),
+            start: Lsn::from_u64(9),
+            floor_unix_ms: 0,
+            adds: ObjectList::new(&files[..adds]).unwrap(),
+            drops: ObjectList::new(&files[..drops]).unwrap(),
+        }]
+    };
+    // Each: the batch, the room of its first slice (its head, a count and one
+    // item), and the batch its second slice is handed.
+    let (two, swapped) = (drops(8, 4), drops(4, 8));
+    let (images, shifted) = (ckpt(3, 1), ckpt(2, 2));
+    let moved: [(&[RootEdit<'_>], u32, &[RootEdit<'_>]); 2] =
+        [(&two, 21 + 4 + 9, &swapped), (&images, 29 + 4 + 9, &shifted)];
+    for (edits, room_bytes, other) in moved {
+        let (batch, other) = (RootBatch::new(edits).unwrap(), RootBatch::new(other).unwrap());
+        assert_eq!(batch.frame_bytes(), other.frame_bytes(), "the moved batch sums the same");
+        let first = |buffer: RootFrameBuffer| {
+            let builder = buffer.begin(AT, RootEpoch(7), &RootContent::of(&batch));
+            let Ok(RootBuild::More { builder, bytes }) = builder.append(&batch, room_bytes) else {
+                panic!("a room of {room_bytes} B ends no batch here")
+            };
+            assert_eq!((bytes, builder.cursor().item()), (room_bytes, 1));
+            builder
+        };
+        let unbuilt = first(RootFrameBuffer::reserve().unwrap()).append(&other, F).unwrap_err();
+        assert_eq!(unbuilt.why, PastFrame::NotAsFixed, "A MOVED LIST WAS BUILT ON");
+        // The control: the same batch ends the frame, in the buffer handed back.
+        let Ok(RootBuild::Whole { frame, .. }) = first(unbuilt.buffer).append(&batch, F) else {
+            panic!("the batch the content was fixed with is its frame")
+        };
+        assert_eq!(frame.seal().bytes(), sealed(AT, &[edits]).bytes());
+    }
+}
+
+/// A build is held to the content it was begun with: another batch, a batch
+/// that moved between two slices, or one past the content stops it, and a
+/// frame short of its count has no seal.
+#[test]
+fn a_build_takes_the_batches_its_content_was_fixed_with() {
+    let segment = |upto| RootEdit::Segment { upto: Lsn::from_u64(upto) };
+    let (one, two, three) = ([segment(1)], [segment(1), segment(2)], [segment(1); 3]);
+    fn batch<'a>(edits: &'a [RootEdit<'a>]) -> RootBatch<'a> {
+        RootBatch::new(edits).unwrap()
+    }
+    let begun = |content: &RootContent| {
+        RootFrameBuffer::reserve().unwrap().begin(AT, RootEpoch(7), content)
+    };
+    let why = |build: Result<RootBuild, RootUnbuilt>| build.err().map(|unbuilt| unbuilt.why);
+    let mut content = RootContent::of(&batch(&one));
+    content.join(&batch(&two)).unwrap();
+    // More edits than the content holds, at once or behind its first batch.
+    assert_eq!(
+        why(begun(&RootContent::of(&batch(&one))).append(&batch(&two), F)),
+        Some(PastFrame::NotAsFixed)
+    );
+    let RootBuild::Joined { builder, bytes: 13 } = begun(&content).append(&batch(&one), F).unwrap()
+    else {
+        panic!("the content holds two edits more")
+    };
+    assert_eq!(builder.cursor(), RootCursor::START, "between two batches");
+    assert_eq!(why(builder.append(&batch(&three), F)), Some(PastFrame::NotAsFixed));
+    // Fewer: the content's count is not in, and only a whole frame seals.
+    let RootBuild::Joined { builder, .. } = begun(&content).append(&batch(&one), F).unwrap() else {
+        panic!("the content holds two edits more")
+    };
+    assert!(matches!(builder.append(&batch(&one), F), Ok(RootBuild::Joined { .. })));
+    // An `own` where the content holds other edits.
+    let own = [RootEdit::Own {
+        epoch: RootEpoch(7),
+        nonce: [1; 16],
+        format: 4,
+        key_hash: KeyHashId::from_u64(0),
+    }];
+    assert_eq!(why(begun(&content).append(&batch(&own), F)), Some(PastFrame::OwnNotAlone));
+    // A batch that moved between two slices: other edits, or other bytes.
+    let (files, fewer) = (tier_files(8), tier_files(7));
+    let (listed, other) = (drop_of_files(&files), drop_of_files(&fewer));
+    let content = RootContent::of(&batch(&listed));
+    let RootBuild::More { builder, bytes: 34 } =
+        begun(&content).append(&batch(&listed), 40).unwrap()
+    else {
+        panic!("a room of 40 holds the head, the count and one item")
+    };
+    assert_eq!((builder.cursor().edit(), builder.cursor().item()), (0, 1));
+    assert_eq!(why(builder.append(&batch(&other), F)), Some(PastFrame::NotAsFixed));
+    // The content's count with other bytes, from the first slice: a list one
+    // item short ends the frame short of its length, and one item over
+    // passes it.
+    let more = tier_files(9);
+    for files in [&fewer, &more] {
+        let edits = drop_of_files(files);
+        let build = begun(&content).append(&batch(&edits), F);
+        assert_eq!(why(build), Some(PastFrame::NotAsFixed), "{} FILES WERE BUILT", files.len());
+    }
+    // A list past the list's row, and a frame past the byte row, are no batch.
+    let past = tier_files(ROOT_LIST_ITEMS_MAX + 1);
+    assert_eq!(ObjectList::new(&past).unwrap_err(), ListRefused::PastBound { count: past.len() });
+    let (most, one_more) = (&past[..ROOT_LIST_ITEMS_MAX as usize], &past[..1]);
+    let ckpt = [RootEdit::Ckpt {
+        section: SectionId(1),
+        start: Lsn::from_u64(9),
+        floor_unix_ms: 0,
+        adds: ObjectList::new(most).unwrap(),
+        drops: ObjectList::new(one_more).unwrap(),
+    }];
+    let bytes = u64::from(F) - 8 + 12 + 9;
+    assert_eq!(RootBatch::new(&ckpt).unwrap_err(), PastFrame::Bytes { bytes });
 }
 
 #[test]

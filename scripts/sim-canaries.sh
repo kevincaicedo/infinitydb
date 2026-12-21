@@ -3128,6 +3128,9 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
+  # each slice starts its sum over: a frame built in two slices seals another checksum.
+  "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
   # A name is held dropped only once no live section names it (ADR-0220 D5). Planted, the
   # fold drops by the edit's own section: an image a second section names is a reclaimer's.
   "inf_canary_root_fold_drops_by_section crate-test inf-log test:root_fold a_name_is_held_dropped_only_once_no_live_section_names_it a live section names the image"
@@ -3135,8 +3138,9 @@ ordered_rows=(
   # counts it from `crc`, four bytes more: the hand-written vectors read another string.
   "inf_canary_root_frame_len crate-test inf-log test:root_vectors root_frame_vectors THE ENCODER WRITES ANOTHER STRING THAN THE TABLE HOLDS"
   # A root frame of more than one batch holds at most 64 edits (ADR-0225 D5). Planted, the
-  # lane's content rule has no row: 65 single edits commanded together are one frame.
-  "inf_canary_root_lane_coalesce_past crate-test inf-server lib a_frame_of_several_batches_holds_at_most_the_row A FRAME OF SEVERAL BATCHES PASSED THE ROW"
+  # lane's content rule has no row: 65 single edits commanded together are one frame, and
+  # the seal's release assert, which reads the row itself, refuses it.
+  "inf_canary_root_lane_coalesce_past crate-test inf-server lib a_frame_of_several_batches_holds_at_most_the_row a root frame of several batches holds more edits than its row"
   # A list's items ascend strictly, so a batch has one encoding (ADR-0225 D2). Planted, the
   # reader accepts a list in any order: the seed kept for it reads whole, and no sender's
   # edits encode to it.

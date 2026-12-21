@@ -1341,10 +1341,11 @@ const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_
 /// root lane's content rule, a cell. Crossing: pacing, the next batch waits for the next frame.
 pub const ROOT_EDITS_IN_FLIGHT: u32 = 64;
 
-/// Bytes of a root frame encoded in one MAINTAIN slice: a build is bounded work a slice,
-/// 30 to 60 µs at 1 to 2 GB/s. A batch is appended whole, so a slice passes the row only by
-/// one batch that alone is above it. Unit: bytes a slice. Owner: the root lane, a cell.
-/// Crossing: a continuation, the build goes on in the next slice with no park between two.
+/// Bytes of a root frame's edits encoded and summed in one MAINTAIN slice: a build is bounded
+/// work a slice, 30 to 60 µs at 1 to 2 GB/s. No slice passes it: a batch is cut at a cursor,
+/// between two edits or between two items of a list, and the frame's header is apart. Unit:
+/// bytes a slice. Owner: the root lane, a cell. Crossing: a continuation, the build goes on in
+/// the next slice with no park between two.
 pub const ROOT_BUILD_BYTES_SLICE: u32 = 64 * 1024;
 
 /// MAINTAIN slices a failed root chain waits before its frame is pushed again: the swap's
@@ -1399,6 +1400,10 @@ const _: () = assert!(
 const _: () = assert!(
     ROOT_BUILD_BYTES_SLICE <= inf_log::limits::ROOT_FRAME_BYTES_MAX,
     "a build slice is inside a frame"
+);
+const _: () = assert!(
+    ROOT_BUILD_BYTES_SLICE >= inf_log::limits::ROOT_BUILD_UNIT_BYTES_MAX,
+    "a build slice holds the largest unit, so every slice moves its build"
 );
 
 #[cfg(test)]
