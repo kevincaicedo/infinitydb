@@ -220,22 +220,28 @@ fn answers(stream: &mut TcpStream) -> Result<(), String> {
     }
 }
 
+/// `key`'s slot, as Redis names it: CRC-16/XMODEM of the key, over 16,384 slots.
+fn slot_of(key: &[u8]) -> u16 {
+    let step = |crc: u16| if crc & 0x8000 == 0 { crc << 1 } else { (crc << 1) ^ 0x1021 };
+    let crc = key
+        .iter()
+        .fold(0u16, |crc, &byte| (0..8).fold(crc ^ (u16::from(byte) << 8), |crc, _| step(crc)));
+    crc % 16_384
+}
+
 /// A round of `SET`s whose keys `cell` does not own: a node of two cells splits the slots in half.
-fn round_of_sets(stream: &mut TcpStream, cell: u16, options: &Options) -> Result<Vec<u8>, String> {
+fn round_of_sets(cell: u16, options: &Options) -> Vec<u8> {
     let value = vec![b'v'; options.value_bytes];
     let (mut round, mut sets, mut number) = (Vec::new(), 0, 0);
     while sets < options.in_flight {
         let key = format!("walk:{number}");
         number += 1;
-        let slot = request(stream, &[b"CLUSTER", b"KEYSLOT", key.as_bytes()])?;
-        let slot = String::from_utf8_lossy(&slot).trim_start_matches(':').trim().parse::<u32>();
-        let slot = slot.map_err(|e| format!("CLUSTER KEYSLOT: {e}"))?;
-        if slot * u32::from(CELLS) / 16_384 != u32::from(cell) {
+        if u32::from(slot_of(key.as_bytes())) * u32::from(CELLS) / 16_384 != u32::from(cell) {
             round.extend(encode_command(&[b"SET", key.as_bytes(), &value]));
             sets += 1;
         }
     }
-    Ok(round)
+    round
 }
 
 /// The pipeliner: a round written without a read, then its replies, until `done`.
@@ -281,7 +287,7 @@ fn leg(options: &Options, arm: Arm) -> Result<Leg, String> {
     let mut observer = observers.pop().ok_or("no observer")?;
     let mut idle = on_cell(guard.port, cell, arm.idle())?;
     idle.iter_mut().try_for_each(answers)?;
-    let round = round_of_sets(&mut pipeliner, cell, options)?;
+    let round = round_of_sets(cell, options);
     let done = AtomicBool::new(false);
     let names = ["resume_passes", "resume_laps", "conn_queue_bytes_max"];
     let ticks = || read_proc(std::process::id(), None).map(|read| read.cpu_ticks());
@@ -343,6 +349,12 @@ mod tests {
     }
 
     const EVEN: [u64; 4] = [300, 304, 300, 304];
+
+    /// CRC-16/XMODEM's check value.
+    #[test]
+    fn a_keys_slot_is_its_crc() {
+        assert_eq!(slot_of(b"123456789"), 0x31C3);
+    }
 
     /// Past the bare's median by the spread and a bucket is under; a microsecond more fires.
     #[test]
