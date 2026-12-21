@@ -55,6 +55,7 @@ use crate::lift::LiftNs;
 
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
+use crate::root_judge::trace::{StepFacts, TraceWriter};
 
 mod audit;
 #[cfg(test)]
@@ -1437,12 +1438,13 @@ pub struct DurableReport {
     /// Sections sealed for the ADR-0117 section bound, scraped at the
     /// cut — the section-bound arm's engagement witness (batch 34).
     pub ckpt_bound_splits: u64,
-    /// The simulated disk's call log as the cut found it: the checkpoint
-    /// staging creates and the renames onto a `MANIFEST` the disk logged up
-    /// to the cut, in call order, each under the harness's mark of the cell
-    /// whose iteration made it; and the calls past the log's cap, counted,
-    /// not kept. A carrier matches an injected refusal to the walks that
-    /// follow it here, on the disk's side, never in the cell's counters.
+    /// The simulated disk's call log as the cut found it, for the two
+    /// calls a carrier reads: the checkpoint staging creates and the
+    /// renames onto a `MANIFEST` the disk logged up to the cut, in call
+    /// order, each under the harness's mark of the cell whose iteration
+    /// made it; and the calls past the log's cap, counted, not kept. A
+    /// carrier matches an injected refusal to the walks that follow it
+    /// here, on the disk's side, never in the cell's counters.
     pub disk_calls: Vec<inf_log::fs::sim::LoggedCall>,
     pub disk_calls_unlogged: u64,
     /// The requested plant fired (batch 34 disclosure for the positive
@@ -1581,6 +1583,9 @@ pub(crate) struct TraceObserver(
     crate::state::Recorder,
     Rc<RefCell<crate::census::CensusVerdict>>,
     Rc<RefCell<Option<Vec<Applied>>>>,
+    /// The step trace's writer, once armed: the node writes its lines at
+    /// its boot, each step, its end and a power cut.
+    Rc<RefCell<Option<TraceWriter>>>,
 );
 
 /// One command a cell applied, as an armed feed holds it until its scenario
@@ -1650,7 +1655,23 @@ impl TraceObserver {
         folded
     }
 
+    /// Arms the step trace: from the next boot on, the run's nodes write
+    /// their lines to `writer`.
+    #[cfg(test)]
+    pub(crate) fn arm_root_trace(&self, writer: TraceWriter) {
+        *self.4.borrow_mut() = Some(writer);
+    }
+
+    /// Runs `act` on the step trace's writer; nothing while none is armed.
+    pub(crate) fn root_trace(&self, act: impl FnOnce(&mut TraceWriter)) {
+        if let Some(writer) = self.4.borrow_mut().as_mut() {
+            act(writer);
+        }
+    }
+
     pub(crate) fn power_cut(&self, disk: &SimDisk, now: Nanos, seed: u64) {
+        // The trace's line is written before the cut is made.
+        self.root_trace(|trace| trace.power(Some(seed)));
         self.1.update(|state| {
             state.number(b"cut-time", now.0);
             state.number(b"cut-seed", seed);
@@ -2335,6 +2356,25 @@ pub(crate) fn boot_meshed(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
+    // The step trace's `boot` line is written before any cell exists, and
+    // a boot the node refuses ends that life in its `boot-end` line.
+    observer.root_trace(|trace| trace.boot(disk, &data_dir, scenario.cells));
+    let node = boot_cells(scenario, mesh, data_dir, disk, clock, observer);
+    if let Err(err) = &node {
+        observer.root_trace(|trace| trace.boot_refused(err.kind()));
+    }
+    node
+}
+
+/// The boot itself: the node with every cell built and its recovery begun.
+fn boot_cells(
+    scenario: &DurableScenario,
+    mesh: inf_fabric::MeshConfig,
+    data_dir: PathBuf,
+    disk: &SimDisk,
+    clock: &Rc<VirtualClock>,
+    observer: &TraceObserver,
+) -> std::io::Result<Node> {
     observer.1.update(|state| {
         state.number(b"boot", clock.now().0);
         state.disk(disk);
@@ -2458,6 +2498,9 @@ impl Drop for Node {
     /// rule, their liveness and the gates' derived counts), and its nets'
     /// invariants drained.
     fn drop(&mut self) {
+        // The step trace reads the node's end first: the calls this drop
+        // makes come after it.
+        self.observer.root_trace(TraceWriter::node_gone);
         // A life's end is a process exit for the transport: every part, on a
         // plane or not yet handed out, is cut before any field drops
         // (ADR-0157 D3). An unwind cuts nothing: the backings' panicking arm
@@ -2537,6 +2580,9 @@ impl Node {
         disk: &SimDisk,
         step_ns_max: u64,
     ) -> std::io::Result<()> {
+        // The disk's call log holds unread entries only: what every open
+        // cursor passed by the end of the last step is released here.
+        disk.release_calls();
         let n = self.cells.len();
         let rotate = (rng.next_u64() as usize) % n;
         self.observer.1.update(|state| {
@@ -2566,6 +2612,7 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Cell(cell), clock.now());
             self.iter_stats[idx] = Some(cell_loop.run_iteration(plane).expect("sim iteration"));
             if let Some(err) = plane.take_boot_error() {
+                self.observer.root_trace(|trace| trace.boot_refused(err.kind()));
                 return Err(err);
             }
         }
@@ -2577,6 +2624,7 @@ impl Node {
             self.owners.step(cell, plane.conn_owners(cell_loop.executor()), None, &at);
         }
         if !self.hold_inbox {
+            disk.mark(inf_log::fs::sim::DiskPhase::Control, clock.now());
             self.inbox.drain(disk, &self.data_dir)?;
         }
         // The control thread's retirement worker, once a step after the
@@ -2588,6 +2636,10 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Worker, clock.now());
             self.tier.iterate(disk);
         }
+        // The step trace takes what the disk logged in this step, before
+        // the next step's release. A durable life's harness arms no timer.
+        self.observer
+            .root_trace(|trace| trace.step(StepFacts { ready: self.ready(), timers_past: true }));
         // The draw [`step_ns_mean`] averages: change the two together.
         clock.advance(Nanos(STEP_NS_FLOOR + rng.next_u64() % step_ns_max));
         if !self.observed_ready && self.ready() {
@@ -2605,6 +2657,7 @@ impl Node {
     /// `hold_inbox` says (the `m2-ns-drop-window` scenario): the writer
     /// answers the first and holds the next, first in line.
     pub(crate) fn drain_inbox_requests(&mut self, requests: u32) -> std::io::Result<u32> {
+        self.disk.mark(inf_log::fs::sim::DiskPhase::Control, self.clock.now());
         self.inbox.drain_requests(&self.disk, &self.data_dir, Some(requests))
     }
 

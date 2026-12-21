@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use inf_runtime::lines::{self, LINE_LATE};
 use inf_runtime::{FileSystem, OwnerHold};
 use inf_server::limits::{OWNER_WRITES_POLL_MS, OWNER_WRITES_WAIT_MS_MAX};
 use inf_server::{DataDirLock, DataDirLockError, TryHold, holder_text};
@@ -25,7 +26,7 @@ enum Waited {
 /// or an unwinding of `main` gives neither back over a thread that can still
 /// write there, as the control thread can.
 pub(crate) fn own_or_exit(data_dir: &Path, stop: &AtomicBool) -> &'static OwnerHold {
-    let mut say = |line: &str| eprintln!("infinityd: {line}");
+    let mut say = |line: &str| lines::say(format!("infinityd: {line}"));
     let owned = DataDirLock::acquire(data_dir).and_then(|lock| {
         if let Some(line) = outside_the_claim(lock.file_system()) {
             say(&line);
@@ -36,14 +37,15 @@ pub(crate) fn own_or_exit(data_dir: &Path, stop: &AtomicBool) -> &'static OwnerH
     match owned {
         Ok((lock, Waited::Owned(hold))) => &Box::leak(Box::new((lock, hold))).1,
         Ok((_, Waited::Stopped)) => {
-            eprintln!(
+            lines::end(
+                0,
                 "infinityd: stop requested while waiting for the data directory's last owner"
+                    .to_owned(),
+                LINE_LATE,
             );
-            std::process::exit(0);
         }
         Err(refused) => {
-            eprintln!("infinityd: {refused}");
-            std::process::exit(1);
+            lines::end(1, format!("infinityd: {refused}"), LINE_LATE);
         }
     }
 }

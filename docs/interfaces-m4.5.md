@@ -424,15 +424,16 @@ Status column tracks arrival.
 - **Statement cache:** `partiql::StatementCache` — the M3-S10
   `ProgramCache` shape keyed by raw statement text, epoch-guarded
   (stale entries recompile, counted as `invalidations`); the value
-  holds the residual's `PredicateVm` pools pre-decoded (the S08 cold
-  path lives in the cache, not per execution). Rejections are never
+  holds the residual's `PredicateVm`, its constants pre-decoded (the S08
+  cold path lives in the cache, not per execution). Rejections are never
   cached.
 - **Page step (ADR-0245 D3, D4):** `inf_query::page::RangePager` — the
   resume-key length gate, the seek (`Seek::After`, `Seek::Within` or
   `Seek::At` a `(key, ref)` pair, clamped to the lower edge;
   `OrderedCursor::resume_after` and `resume_at`), the upper-edge check,
-  the scan quota in work units (an entry **examined**, and the units of
-  the residual that the leg's `judge` debits from the same counter, not
+  the scan quota in work units (the leg's reading of its program, which
+  the counter opens with, an entry **examined**, and the units of the
+  residual that the leg's `judge` debits from the same counter, not
   matches), then `peek` of a candidate. `consume(peeked)` is the only
   call that moves the frontier `F`, so a match the caller could not take
   is met again by the next page.
@@ -454,8 +455,11 @@ Status column tracks arrival.
   the group to the next leg's `Within`. At most `QL_SCAN_QUOTA` work units
   a leg, an entry one and a record's residual one for every
   `QL_RESIDUAL_STEPS_PER_WORK` steps (`inf_query::limits`, its one
-  home), rounded up, but for its last
-  record's meter part (ADR-0245 D7.1, D7.6). A peer answers a
+  home), rounded up, and its program's reading (`reading_units`: with a
+  residual one, one a path, one a constant and one for every
+  `QL_READING_BYTES_PER_WORK` bytes); a leg whose first record costs the
+  cap spends the quota and its reading; each but for its last
+  record's meter part (ADR-0245 D7.1, D7.6, A1). A peer answers a
   `QueryOp` with it (`inf-server`'s `query` feature); a leg error is the
   statement's error line, a refusal the leg's typed end.
 - **A count leg (ADR-0237 D7):** `inf_query::leg::run_count_leg` walks
@@ -487,8 +491,9 @@ one seam, every test's work on the command's meter.
 - **No bytes form (type):** `0x08 k`, the filter op, is written by the
   encoder alone; `PathProgram::from_bytes` refuses it, and `FilterPath` has
   no `as_bytes`, `from_bytes` or byte equality. Replay, the index catalog
-  and a predicate's paths decode through `from_bytes`, so none holds a
-  filter.
+  and an arriving predicate's paths decode through `from_bytes`, and a
+  compiled predicate's are `PathProgram`s, which no constructor gives a
+  filter, so none holds one.
 - **One implementor:** `NodeFilter::test` has one implementor outside
   tests, `inf_query::filter::VmFilters`: each filter folded into a
   `Predicate` through the AND/OR builder PartiQL shares, `encode`d, run by

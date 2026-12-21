@@ -358,11 +358,11 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
             match step {
                 IckIdxSidecarStep::Section(section) => sidecar.apply_section(self.ks, &section),
                 IckIdxSidecarStep::Damaged { at } => {
-                    eprintln!(
+                    inf_runtime::lines::say(format!(
                         "cell {}: damaged index-sidecar section at offset {at} — unattributed; \
                          affected streams resolve as incomplete (ADR-0078 D4)",
                         self.recovery.cell
-                    );
+                    ));
                     sidecar.note_damaged();
                 }
             }

@@ -123,6 +123,7 @@ One InfinityDB node is one process, `infinityd`.
  │                 cell pair, no shared data structures             │
  │                                                                  │
  │  control thread: catalog writer, file deletions (--data-dir)     │
+ │  line writer: the node's lines, to standard error                │
  └──────────────────────────────────────────────────────────────────┘
 
  data directory (shard-N/ is cell N's directory):
@@ -169,7 +170,15 @@ tier file a serving cell retires: each cell hands its retired files, its
 dropped namespaces' files and its failed creates' files to the control
 thread's retirement worker as jobs over two eight-slot rings reserved at
 boot, and gets each file back in a result before its position is free. The main thread samples process
-gauges (RSS, CPU) and waits for the cells to exit.
+gauges (RSS, CPU, the lines not written), and holds the node's bound on a
+stop: past it, it ends the process whatever the cells do.
+
+**Lines.** One thread, `inf-lines`, writes standard error. Every other thread
+hands it a line and goes on, so a log that is closed, on a full disk, or a full
+pipe nobody reads costs the node that line and neither ends a cell nor holds
+one. A thread that ends the node waits for its last line: up to 10 s for a
+late one, 3 s for one whose write does not return, and no more than 1 s past
+the node's bound on a stop.
 
 **Boot.** `main` parses flags (there is no config file) and owns the data
 directory: its `LOCK`, refused at once while its last owner's process has not
@@ -244,6 +253,8 @@ A few things do cross threads, and each is small and off the per-key path:
   `-LOADING` progress, checkpoint publications, index readiness), each
   written by its own cell and read by the others, plus the process gauges
   the main thread publishes;
+- one byte a cell for the stop, its last phase, which that cell writes and
+  reads and the main thread reads to name a cell that has not ended;
 - the catalog word, the highest catalog request the control thread has
   answered, which that thread alone stores and every cell reads;
 - a few multi-writer control counters that any cell may bump: the namespace
@@ -256,7 +267,10 @@ A few things do cross threads, and each is small and off the per-key path:
 - a bounded channel (256 messages) to the control thread. A catalog persist
   request is a blocking send, so a full queue briefly blocks the cell issuing
   the DDL; a file deletion is a non-blocking send that is retried on the next
-  MAINTAIN slice when the queue is full.
+  MAINTAIN slice when the queue is full;
+- a bounded channel (1,024 lines of at most 4 KiB) to the line writer: a send
+  never waits, and past a full queue the line is lost and counted. No request
+  says a line.
 
 There is no lock anywhere on the data plane.
 
@@ -1160,8 +1174,8 @@ A cell still draining past `--shutdown-timeout-ms` (10 s by default) ends the
 process with code 1, naming its phase and the wait that holds it. A node whose
 cells cannot, each blocked or already drained, is ended 5 s later by the main
 thread, with code 1 and a line naming each cell that has not ended. A second
-signal ends the process at once, except as PID 1 of a container, where the
-kernel drops it. After any of these the next boot falls back to crash recovery.
+one of the same signal ends the process at once, except as PID 1 of a
+container, where the kernel drops it. After any of these the next boot falls back to crash recovery.
 There is no `SHUTDOWN` command.
 
 ## Tiered storage: datasets larger than RAM
@@ -1526,6 +1540,12 @@ the cell that served the `INFO` command. Multiply before comparing those to
 the process as a whole. `caps` lists the cell's capped containers, one line
 each: its cap, the most entries it has held, how many times it was full, and
 its capacity now, which a slab that retires worn-out slots lowers.
+
+`stderr_lines_unwritten`, in `stats`, is the whole node's: the lines said and
+not written to standard error, read once a second. 0, or a line in flight, is a
+log that is read. A number that stays above 0 says that the log is dead, or
+was, and the node is not: a waiting line leaves the count once it is written, a
+lost one never does.
 
 The tripwires are always on, and turning them off is only possible in an
 A/B build that proves they cost nothing: SQEs per submit, CQEs per reap,

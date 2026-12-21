@@ -32,6 +32,7 @@ use inf_log::{
     MutationEffect, NsId, RecordView, SealPlan, SealedDisposal, SegmentRotor, StagingRing,
     SyncAsker, ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
 };
+use inf_runtime::lines::{self, LINE_LATE};
 use inf_runtime::{
     Cancelled, ClassCounters, ClassSlice, CompletionToken, DeviceBudget, DeviceModel, IoClass,
     IoOp, Issue, LoopCx, OwnerPhase, SealPace, TimerArm, TimerOwner, TokenClass, WaitList,
@@ -1771,8 +1772,11 @@ impl<F: SegmentFs> DurableCell<F> {
     /// M2-S17, ADR-0020 D3).
     pub fn fail_stop(&mut self, what: &str, detail: &str) -> ! {
         self.failed = true;
-        eprintln!("durable-path {what} failed (fail-stop): {detail}");
-        std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
+        lines::end(
+            crate::EXIT_DURABLE_FAILSTOP,
+            format!("durable-path {what} failed (fail-stop): {detail}"),
+            LINE_LATE,
+        );
     }
 
     /// Terminal error routed from REAP (write or fsync token).

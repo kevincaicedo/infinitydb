@@ -131,11 +131,13 @@ const METER_B: u64 = 1 << 22;
 const METER_KEYS: u64 = 1 << 16;
 /// `price`'s record: the worst shape of ADR-0241 A2.2's probe, `a[*].b` over
 /// objects, of the most objects whose record charges at most `QUOTA` − 2
-/// units at `SCALE`, four steps an object and three a record. Its row of
-/// `MIRRORS` holds a band, a record past half a leg's quota and within the
-/// cap at a leg's start, not that edge: a leg's units before its record also
-/// count the groups it loads.
-const PRICE_OBJECTS: u64 = 1_022;
+/// units less the four its filter's reading takes (ADR-0245 A1.1: one, a
+/// path, a constant and its bytes), at `SCALE`, four steps an object and
+/// three a record: a leg that pays one stays within its quota, so it keeps
+/// the pace's whole rate. Its row of `MIRRORS` holds a band, a record past
+/// half a leg's quota and within the cap at a leg's start, not that edge: a
+/// leg's units before its record also count the groups it loads.
+const PRICE_OBJECTS: u64 = 1_020;
 /// `fuel`'s `IN` members. Its records' numbers start past the greatest, so
 /// no record is a member and every one walks its whole array, comparing each
 /// number with every member.

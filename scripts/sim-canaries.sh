@@ -1743,6 +1743,8 @@ ordered_rows=(
   # counts it until then. Planted, the slot vacates first, and the stop passes with deltas in
   # flight.
   "inf_canary_draining_vacates_before_acks crate-test inf-server lib the_stop_waits_for_a_draining_slots_acks quiet-before-acks"
+  # An exit waits for its line. Planted, it leaves the line in the queue.
+  "inf_canary_end_unwaited crate-test infinityd test:stderr_lines a_refused_swap_ends_the_node_whatever_its_standard_error FAILSTOP_LINE_LOST:"
   # Every numbered-db write entry opens the index bracket (ADR-0139 A1.1 row 3). Planted, the
   # inline lane and the parse stage write unbracketed: the store refuses the inline lane's
   # JSON.SET `NoBracket` at its admit (ADR-0223 D13), and the census leg names the entry.
@@ -2016,6 +2018,13 @@ ordered_rows=(
   "inf_canary_leg_serves_expired crate-test inf-server lib an_own_cell_stub_fetch_reads_its_own_member_at_the_reads_clock own cell, past its deadline at the read"
   # The same plant across four cells: a crossing leg serves its cell's expired block at P1.
   "inf_canary_leg_serves_expired m45-ql-ttl ql-serve:"
+  # A line not written stays in the count. Planted, a failed write counts as written.
+  "inf_canary_line_lost_uncounted crate-test inf-runtime lib lines::tests::each_error_costs_one_line_and_counts_it LINE_LOST_UNCOUNTED:"
+  # One thread writes standard error, and a line that cannot be written costs the node that line.
+  # Planted, the thread that says a line writes it and ends where the write fails, as `eprintln!`
+  # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
+  "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
+  "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2025,7 +2034,7 @@ ordered_rows=(
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
   # So is a commit half whose diff walks an alias group past its bound, `Over`.
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_over_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
-  # A start and a writer take the wait their lock was given (CR-A240-05). Planted, each takes the
+  # A start and a writer take the wait their lock was given (ADR-0240 D2). Planted, each takes the
   # box-wide lock's: 300 s, which its test's own bound meets, and 120 s.
   "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock a_foreign_exclusive_holder_times_a_start_out"
   "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock the_writers_deadline_frees_what_it_took ASK_WAITED_THE_DEFAULT:"
@@ -2662,6 +2671,10 @@ ordered_rows=(
   # A `$key` point's leg goes to its key's owner wherever the connection landed (ADR-0237
   # D8.7). Planted, the point runs on the coordinator, and a key another cell owns reads absent.
   "inf_canary_ql_point_runs_here crate-test infinityd test:ql_page ql_page_point the point's pair"
+  # A leg's counter opens with its program's reading spent (ADR-0245 A1.2), on a scan leg and
+  # an index leg. Planted, it opens with nothing spent and a program is read for free.
+  "inf_canary_ql_reading_uncharged crate-test inf-query test:leg a_leg_charges_its_programs_reading_on_a_scan_leg a leg read its program for no unit"
+  "inf_canary_ql_reading_uncharged crate-test inf-query test:leg a_leg_charges_its_programs_reading_on_an_index_leg a leg read its program for no unit"
   # `judge` charges a record's residual steps to its leg's work (ADR-0245 D7.1, D7.2), on a
   # scan leg and an index leg. Planted, nothing is charged and a leg reads its quota of records.
   "inf_canary_ql_residual_uncharged crate-test inf-query test:leg a_leg_charges_its_residual_on_a_scan_leg a scan leg consumed past its quota"
@@ -3289,9 +3302,6 @@ ordered_rows=(
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
-  # The node's last line is a thread's of its own (ADR-0231 D3). Planted, `main` writes it, and a
-  # full standard error nobody reads holds the exit.
-  "inf_canary_stop_line_on_main crate-test infinityd test:graceful_stop a_full_stderr_pipe_does_not_hold_the_stop FULL_STDERR_NO_EXIT:"
   # A drain that never ends is ended by the node itself, at its stated deadline and naming the
   # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
   "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"
@@ -3360,7 +3370,7 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
-  # A tier flush that wedges ends the R3-exit legs (CR-A240-01): at the first -STALLED where every
+  # A tier flush that wedges ends the R3-exit legs (ADR-0240 A1.4): at the first -STALLED where every
   # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
   # round and no other.
   "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write TIER_FILL_WEDGED:"

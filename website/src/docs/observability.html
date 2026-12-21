@@ -38,6 +38,7 @@ chips: Available · alpha
 <li><strong>A failed catalog swap</strong> after a namespace change was acknowledged is the same class and takes the same exit code.</li>
 </ul>
 <p>A checkpoint I/O failure is narrower: it aborts the checkpoint, never the process. You see it as <code>ckpts_aborted</code> rising, which is worth investigating before the same disk fails an fsync.</p>
+<p>A log that cannot be written stops nothing. One thread writes the node's lines, and <code>stderr_lines_unwritten</code> in <code>INFO stats</code> counts, for the whole node, the lines said and not written. It reads 0 while the log is read. A number that stays above 0 means that the log is, or was, closed, on a full disk, or a pipe nobody reads: a lost line stays counted.</p>
 
 <h2 id="info">INFO persistence</h2>
 <p>Every field below is emitted today. Dashboards built on the Redis shapes keep parsing; the InfinityDB fields carry the durable plane.</p>

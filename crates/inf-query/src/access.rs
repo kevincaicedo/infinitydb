@@ -218,9 +218,15 @@ pub enum AccessErrorKind {
 /// A validated access program. Construction happens exactly two ways:
 /// `encode` (valid by construction) and `from_bytes` (validating — the
 /// fabric/cursor entry). Byte equality is program identity.
+///
+/// It carries the residual it embeds as the program its construction proved,
+/// so `decode` hands that proof on and validates no byte again: a program is
+/// read once a leg, and a residual is its one part that costs more than a
+/// copy.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AccessProgram {
     bytes: Rc<[u8]>,
+    residual: Option<PredicateProgram>,
 }
 
 impl AccessProgram {
@@ -230,14 +236,22 @@ impl AccessProgram {
         &self.bytes
     }
 
-    pub fn heap_bytes(&self) -> usize {
-        inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
+    /// The program's bytes, and its residual's when `access` does not hold
+    /// them: a statement's program and its access share one allocation, which
+    /// the access is charged.
+    pub(crate) fn heap_bytes_beside(&self, access: &Access) -> usize {
+        let residual = match (&self.residual, &access.residual) {
+            (Some(own), Some(shared)) if own.shares_allocation(shared) => 0,
+            (Some(own), Some(_) | None) => own.heap_bytes(),
+            (None, Some(_) | None) => 0,
+        };
+        inf_foundation::rc_allocation_bytes(self.bytes.as_ref()).saturating_add(residual)
     }
 
     /// Validate foreign bytes (fabric arrival, fuzz) into a program.
     pub fn from_bytes(bytes: &[u8]) -> Result<AccessProgram, AccessError> {
-        validate(bytes)?;
-        Ok(AccessProgram { bytes: Rc::from(bytes) })
+        let residual = validate(bytes)?;
+        Ok(AccessProgram { bytes: Rc::from(bytes), residual })
     }
 
     /// Decode back to the field form (executors, EXPLAIN, the
@@ -263,12 +277,8 @@ impl AccessProgram {
             STEP_INDEX_RANGE => decode_index_range(bytes, &mut at),
             _ => AccessStep::Scan,
         };
-        let residual = read_region(bytes, &mut at);
-        let residual = (!residual.is_empty()).then(|| {
-            PredicateProgram::from_bytes(residual)
-                .expect("validated at the access-program boundary")
-        });
-        Access { ns, projection, limit, step, residual }
+        // The last region is the residual's, held since the validation.
+        Access { ns, projection, limit, step, residual: self.residual.clone() }
     }
 
     /// Deterministic EXPLAIN rendering (ADR-0080 D2): stable field
@@ -411,7 +421,7 @@ pub fn encode(access: &Access) -> Result<AccessProgram, AccessBuildError> {
         return Err(AccessBuildError::ProgramTooLong);
     }
     debug_assert!(validate(&out).is_ok(), "encoder output validates: {:?}", validate(&out));
-    Ok(AccessProgram { bytes: Rc::from(out) })
+    Ok(AccessProgram { bytes: Rc::from(out), residual: access.residual.clone() })
 }
 
 fn encode_step(step: &AccessStep, out: &mut Vec<u8>) -> Result<(), AccessBuildError> {
@@ -474,7 +484,9 @@ fn verr<T>(kind: AccessErrorKind, offset: usize) -> Result<T, AccessError> {
     Err(AccessError { offset, kind })
 }
 
-fn validate(bytes: &[u8]) -> Result<(), AccessError> {
+/// Every rule in the bytes' order, and the residual as the program its own
+/// validation proved.
+fn validate(bytes: &[u8]) -> Result<Option<PredicateProgram>, AccessError> {
     if bytes.len() < 2 {
         return verr(AccessErrorKind::Truncated, bytes.len());
     }
@@ -498,11 +510,11 @@ fn validate(bytes: &[u8]) -> Result<(), AccessError> {
         return verr(AccessErrorKind::BadField, at);
     }
     validate_step(bytes, &mut at)?;
-    validate_residual(bytes, &mut at)?;
+    let residual = validate_residual(bytes, &mut at)?;
     if at != bytes.len() {
         return verr(AccessErrorKind::TrailingBytes, at);
     }
-    Ok(())
+    Ok(residual)
 }
 
 fn validate_step(bytes: &[u8], at: &mut usize) -> Result<(), AccessError> {
@@ -553,13 +565,18 @@ fn validate_edge(bytes: &[u8], at: &mut usize, key_type: IndexKeyType) -> Result
     Ok(())
 }
 
-fn validate_residual(bytes: &[u8], at: &mut usize) -> Result<(), AccessError> {
-    let residual_at = *at;
+/// The residual's region; an empty one is a statement with no residual.
+fn validate_residual(
+    bytes: &[u8],
+    at: &mut usize,
+) -> Result<Option<PredicateProgram>, AccessError> {
+    let offset = *at;
     let residual = validate_region(bytes, at)?;
-    if !residual.is_empty() && PredicateProgram::from_bytes(residual).is_err() {
-        return verr(AccessErrorKind::BadResidual, residual_at);
+    if residual.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    let refused = |_| AccessError { offset, kind: AccessErrorKind::BadResidual };
+    PredicateProgram::from_bytes(residual).map(Some).map_err(refused)
 }
 
 #[allow(
@@ -721,6 +738,22 @@ mod tests {
                 let revalidated = AccessProgram::from_bytes(program.as_bytes()).expect("validates");
                 assert_eq!(revalidated.decode(), access);
                 assert_eq!(revalidated.as_bytes(), program.as_bytes());
+            }
+        }
+    }
+
+    /// A residual is validated once, by the program's construction: every
+    /// decode hands on that one program's allocation, whichever way it was
+    /// built, and a validation would have made another.
+    #[test]
+    fn a_decode_hands_on_the_residual_its_program_proved() {
+        let built = encode(&sample()).expect("encodes");
+        let arrived = AccessProgram::from_bytes(built.as_bytes()).expect("validates");
+        for program in [built, arrived] {
+            let proved = program.residual.as_ref().expect("a residual");
+            for _ in 0..2 {
+                let decoded = program.decode().residual.expect("a residual");
+                assert!(decoded.shares_allocation(proved), "a second validation");
             }
         }
     }

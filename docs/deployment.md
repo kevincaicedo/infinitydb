@@ -209,13 +209,26 @@ draining past `--shutdown-timeout-ms` (10,000 by default) ends the node with
 exit 1. Where no cell can, the main thread ends it 5 s later, exit 1, and waits
 at most 1 s for its last line to be written.
 
+- **Standard error.** One thread writes the node's lines, so a log that is
+  closed, on a full disk, or a full pipe nobody reads loses lines and stops
+  nothing: the node boots, serves, stops with its status and fails with its
+  status. `INFO stats` counts the lines not written in
+  `stderr_lines_unwritten`, a lost one for good: a number that stays above 0
+  is a log that is dead, or was. An exit waits 3 s for a write that does not
+  return and up to 10 s for a line that is only late, and a panic as long
+  again for its own words first. A `SIGKILL` loses the lines said in the last
+  moments. The last words of a stack overflow, a failed allocation or a panic
+  within a panic are written by the thread that ends, so a full pipe can hold
+  that thread; a stop still ends the node.
+
 - **The manager's margin.** Give the process manager the timeout and 7 s, more
   on a node that holds tens of GiB, whose memory the kernel frees before the
   process is gone. Docker's default, 10 s, already kills at the shipped
   timeout: `docker stop -t 17`, or `stop_grace_period: 17s`.
-- **A second signal** ends the process at once, but not as PID 1 of a
-  container, as in the shipped image: the kernel drops it there. A start held
-  before it serves, by a full log pipe say, then ends by `SIGKILL` alone.
+- **A second one of the same signal** ends the process at once, but not as
+  PID 1 of a container, as in the shipped image: the kernel drops it there. A
+  start held before it serves, by a slow device probe say, then ends by
+  `SIGKILL` alone. `SIGINT` after `SIGTERM` is each one's first.
 - **What no exit ends.** A thread the kernel holds in uninterruptible sleep, or
   a disk request the device never answers, keeps the process until the kernel
   returns, after a `SIGKILL` too. Its data directory stays locked until then,

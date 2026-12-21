@@ -27,6 +27,7 @@ use super::{
     BOOL_ARITY_MAX, CONSTANTS_MAX, IN_MEMBERS_MAX, NESTING_DEPTH_MAX, OPS_MAX, PATHS_MAX,
     PROGRAM_BYTES_CEILING,
 };
+use crate::limits::reading_units;
 
 pub(crate) const PROGRAM_VERSION: u8 = 1;
 
@@ -230,9 +231,16 @@ pub enum PredicateBuildError {
 /// — the fabric/replay entry). Equality/hash are byte equality; `Rc`
 /// makes a cache-hit clone allocation-free without an atomic refcount
 /// (cell-local, the ADR-0043 D1 argument `PathProgram` also uses).
+///
+/// It carries its path pool as the programs its construction proved, so the
+/// one validation a path meets is the one that admitted it: `decode` and
+/// the VM read them here and never from the bytes. Its constant pool's count
+/// is kept beside them, for its reading's units.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PredicateProgram {
     bytes: Rc<[u8]>,
+    paths: Rc<[PathProgram]>,
+    constants: usize,
 }
 
 impl PredicateProgram {
@@ -242,8 +250,23 @@ impl PredicateProgram {
         &self.bytes
     }
 
+    /// The path pool, by the ids the ops refer to it with.
+    #[inline]
+    pub(crate) fn paths(&self) -> &[PathProgram] {
+        &self.paths
+    }
+
+    /// The work units a leg's reading of this program costs (ADR-0245 A1.1),
+    /// from the counts its construction read: no pool is parsed for them.
+    #[must_use]
+    pub fn reading_units(&self) -> u64 {
+        reading_units(self.paths.len(), self.constants, self.bytes.len())
+    }
+
     pub fn heap_bytes(&self) -> usize {
-        inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
+        let own = inf_foundation::rc_allocation_bytes(self.bytes.as_ref())
+            .saturating_add(inf_foundation::rc_allocation_bytes(self.paths.as_ref()));
+        self.paths.iter().fold(own, |bytes, path| bytes.saturating_add(path.heap_bytes()))
     }
 
     pub(crate) fn shares_allocation(&self, other: &Self) -> bool {
@@ -252,8 +275,8 @@ impl PredicateProgram {
 
     /// Validate foreign bytes (fabric arrival, fuzz) into a program.
     pub fn from_bytes(bytes: &[u8]) -> Result<PredicateProgram, PredicateError> {
-        validate(bytes)?;
-        Ok(PredicateProgram { bytes: Rc::from(bytes) })
+        let (paths, constants) = validate(bytes)?;
+        Ok(PredicateProgram { bytes: Rc::from(bytes), paths, constants })
     }
 
     /// Decode back to the expression tree (tests, EXPLAIN, the
@@ -261,9 +284,9 @@ impl PredicateProgram {
     pub fn decode(&self) -> Predicate {
         let bytes: &[u8] = &self.bytes;
         let mut at = 2; // version, flags
-        let paths = decode_paths(bytes, &mut at);
+        skip_paths(bytes, &mut at);
         let constants = decode_constants(bytes, &mut at);
-        decode_expr(self, at, &paths, &constants)
+        decode_expr(self, at, &self.paths, &constants)
     }
 }
 
@@ -332,6 +355,8 @@ impl<const CAP: usize> Pool<CAP> {
 #[derive(Default)]
 struct Pools {
     paths: Pool<PATHS_MAX>,
+    /// The path pool's entries as the programs they are, by their ids.
+    programs: Vec<PathProgram>,
     constants: Pool<CONSTANTS_MAX>,
 }
 
@@ -340,7 +365,12 @@ impl Pools {
         if path.is_legacy() {
             return Err(PredicateBuildError::LegacyPath);
         }
-        self.paths.intern(path.as_bytes()).ok_or(PredicateBuildError::TooManyPaths)
+        let id = self.paths.intern(path.as_bytes()).ok_or(PredicateBuildError::TooManyPaths)?;
+        // A new entry's id is the count of those before it.
+        if id == self.programs.len() as u64 {
+            self.programs.push(path.clone());
+        }
+        Ok(id)
     }
 
     fn constant_id(&mut self, encoded: Vec<u8>) -> Result<u64, PredicateBuildError> {
@@ -429,7 +459,7 @@ pub fn encode(root: &Predicate) -> Result<PredicateProgram, PredicateBuildError>
             | Predicate::Exists { .. }) => encode_leaf(leaf, &mut pools, &mut expr)?,
         }
     }
-    assemble(&pools, &expr)
+    assemble(pools, &expr)
 }
 
 fn encode_leaf(
@@ -490,7 +520,7 @@ fn emit_ref(id: u64, out: &mut Vec<u8>) {
     varint::encode_u64(id, out);
 }
 
-fn assemble(pools: &Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBuildError> {
+fn assemble(pools: Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBuildError> {
     let mut out = Vec::with_capacity(expr.len().saturating_add(64));
     out.push(PROGRAM_VERSION);
     out.push(0); // flags: must-be-zero in v1
@@ -508,7 +538,8 @@ fn assemble(pools: &Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBui
         return Err(PredicateBuildError::ProgramTooLong);
     }
     debug_assert!(validate(&out).is_ok(), "encoder output validates: {:?}", validate(&out));
-    Ok(PredicateProgram { bytes: Rc::from(out) })
+    let (paths, constants) = (Rc::from(pools.programs), pools.constants.entries.len());
+    Ok(PredicateProgram { bytes: Rc::from(out), paths, constants })
 }
 
 // ---------------------------------------------------------------------
@@ -519,7 +550,9 @@ fn verr<T>(kind: PredicateErrorKind, offset: usize) -> Result<T, PredicateError>
     Err(PredicateError { offset, kind })
 }
 
-fn validate(bytes: &[u8]) -> Result<(), PredicateError> {
+/// Every rule in the bytes' order, and the path pool as the programs its
+/// validation proved, with the constant pool's count.
+fn validate(bytes: &[u8]) -> Result<(Rc<[PathProgram]>, usize), PredicateError> {
     if bytes.len() < 2 {
         return verr(PredicateErrorKind::Truncated, bytes.len());
     }
@@ -533,9 +566,10 @@ fn validate(bytes: &[u8]) -> Result<(), PredicateError> {
         return verr(PredicateErrorKind::BadFlags, 1);
     }
     let mut at = 2;
-    let path_spans = validate_paths(bytes, &mut at)?;
+    let paths = validate_paths(bytes, &mut at)?;
     let constants = validate_constants(bytes, &mut at)?;
-    validate_expr(bytes, at, path_spans.len(), &constants)
+    validate_expr(bytes, at, paths.len(), &constants)?;
+    Ok((paths.into_iter().map(|(_, path)| path).collect(), constants.len()))
 }
 
 #[allow(
@@ -557,35 +591,85 @@ fn region_end(len: u64, start: usize, total: usize) -> Option<usize> {
     usize::try_from(len).ok().and_then(|l| l.checked_add(start)).filter(|e| *e <= total)
 }
 
-fn validate_paths(bytes: &[u8], at: &mut usize) -> Result<Vec<(usize, usize)>, PredicateError> {
+/// Entries up to which [`first_repeat`] is a scan: at this size and under it
+/// an ordering costs a validation more than the scan does.
+const REPEAT_SCAN_MAX: usize = 20;
+
+/// The first of a pool's `count` entries, in the pool's order, that holds an
+/// earlier entry's bytes. A client's statement sets how many a pool holds and
+/// each leg's reading asks this once a pool, so past `REPEAT_SCAN_MAX` the
+/// entries are ordered by their bytes, where equal ones are neighbours, in
+/// place of n²/2 compares. The order is the bytes' own: no choice of entries
+/// brings the n² back, as one that collides under a hash would.
+fn first_repeat<'b>(count: usize, entry: impl Fn(usize) -> &'b [u8]) -> Option<usize> {
+    if count <= REPEAT_SCAN_MAX {
+        return (1..count).find(|&id| (0..id).any(|earlier| entry(earlier) == entry(id)));
+    }
+    let entry = |id: u32| entry(id as usize);
+    // An entry's first bytes are kept beside its id: a constant of a wide
+    // pool is mostly whole in them, so its compares read no other memory.
+    let keyed = |id: u32| (leading(entry(id)), id);
+    let mut ordered: Vec<(u128, u32)> = (0..).take(count).map(keyed).collect();
+    // Equal entries keep the pool's order, so a neighbour's second is a repeat.
+    ordered.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| entry(a.1).cmp(entry(b.1))).then(a.1.cmp(&b.1))
+    });
+    let repeats = ordered.windows(2).filter(|pair| {
+        let [first, second] = [pair[0], pair[1]];
+        first.0 == second.0 && entry(first.1) == entry(second.1)
+    });
+    repeats.map(|pair| pair[1].1 as usize).min()
+}
+
+/// The first 16 of `bytes`, zeros past their end, as a number that orders as
+/// they do.
+fn leading(bytes: &[u8]) -> u128 {
+    let mut first = [0u8; 16];
+    let length = bytes.len().min(first.len());
+    first[..length].copy_from_slice(&bytes[..length]);
+    u128::from_be_bytes(first)
+}
+
+/// The path entries, each with where it starts.
+fn validate_paths(
+    bytes: &[u8],
+    at: &mut usize,
+) -> Result<Vec<(usize, PathProgram)>, PredicateError> {
     let count = read_varint_at(bytes, at)?;
     let Some(capacity) = usize::try_from(count).ok().filter(|&count| count <= PATHS_MAX) else {
         return verr(PredicateErrorKind::BadCount, *at);
     };
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(capacity);
-    for _ in 0..count {
-        let len = read_varint_at(bytes, at)?;
-        let start = *at;
-        let Some(end) = region_end(len, start, bytes.len()) else {
-            return verr(PredicateErrorKind::Truncated, start);
-        };
-        let Ok(program) = PathProgram::from_bytes(&bytes[start..end]) else {
-            return verr(PredicateErrorKind::BadPath, start);
-        };
-        // Legacy mode is reply-shaping surface; inside a predicate it
-        // would only give one path two spellings (ADR-0079 D1).
-        if program.is_legacy() {
-            return verr(PredicateErrorKind::BadPath, start);
-        }
-        // Path programs are canonical bytes, so byte equality is
-        // semantic equality — a duplicate entry is non-canonical (D2.2).
-        if spans.iter().any(|&(s, e)| bytes[s..e] == bytes[start..end]) {
-            return verr(PredicateErrorKind::NotCanonical, start);
-        }
-        spans.push((start, end));
-        *at = end;
+    let mut paths: Vec<(usize, PathProgram)> = Vec::with_capacity(capacity);
+    let read = (0..count).try_for_each(|_| {
+        paths.push(validate_path(bytes, at)?);
+        Ok(())
+    });
+    // Path programs are canonical bytes, so byte equality is semantic
+    // equality: a duplicate entry is non-canonical, and one before the entry
+    // that refused `read` is the first error.
+    if let Some(id) = first_repeat(paths.len(), |id| paths[id].1.as_bytes()) {
+        return verr(PredicateErrorKind::NotCanonical, paths[id].0);
     }
-    Ok(spans)
+    read.map(|()| paths)
+}
+
+/// One path entry's start and its program, valid and not legacy.
+fn validate_path(bytes: &[u8], at: &mut usize) -> Result<(usize, PathProgram), PredicateError> {
+    let len = read_varint_at(bytes, at)?;
+    let start = *at;
+    let Some(end) = region_end(len, start, bytes.len()) else {
+        return verr(PredicateErrorKind::Truncated, start);
+    };
+    let Ok(program) = PathProgram::from_bytes(&bytes[start..end]) else {
+        return verr(PredicateErrorKind::BadPath, start);
+    };
+    // Legacy mode is reply-shaping surface; inside a predicate it would only
+    // give one path two spellings.
+    if program.is_legacy() {
+        return verr(PredicateErrorKind::BadPath, start);
+    }
+    *at = end;
+    Ok((start, program))
 }
 
 type ConstantSpans = Vec<((usize, usize), ConstFamily)>;
@@ -596,17 +680,20 @@ fn validate_constants(bytes: &[u8], at: &mut usize) -> Result<ConstantSpans, Pre
         return verr(PredicateErrorKind::BadCount, *at);
     };
     let mut constants: ConstantSpans = Vec::with_capacity(capacity);
-    for _ in 0..count {
+    let read = (0..count).try_for_each(|_| {
         let start = *at;
         let family = validate_constant(bytes, at)?;
-        // Constant encodings are bijective (minimal varints, canonical
-        // f64 bits), so byte equality is value equality (D2.2).
-        if constants.iter().any(|&((s, e), _)| bytes[s..e] == bytes[start..*at]) {
-            return verr(PredicateErrorKind::NotCanonical, start);
-        }
         constants.push(((start, *at), family));
+        Ok(())
+    });
+    // Constant encodings are bijective (minimal varints, canonical f64
+    // bits), so byte equality is value equality; a duplicate before the entry
+    // that refused `read` is the first error.
+    let span = |id: usize| constants[id].0;
+    if let Some(id) = first_repeat(constants.len(), |id| &bytes[span(id).0..span(id).1]) {
+        return verr(PredicateErrorKind::NotCanonical, span(id).0);
     }
-    Ok(constants)
+    read.map(|()| constants)
 }
 
 #[allow(
@@ -978,14 +1065,11 @@ pub(crate) fn read_op(program: &PredicateProgram, at: usize) -> (Op<'_>, usize) 
     (op, next)
 }
 
-pub(crate) fn decode_paths(bytes: &[u8], at: &mut usize) -> Vec<PathProgram> {
-    let count = trusted_varint(bytes, at);
-    let mut paths = Vec::with_capacity(pool_capacity(count, PATHS_MAX));
-    for _ in 0..count {
-        let program = trusted_region(bytes, at).and_then(|span| PathProgram::from_bytes(span).ok());
-        paths.push(program.expect("validated path program"));
+/// Moves the cursor past the path pool, whose entries the program carries.
+pub(crate) fn skip_paths(bytes: &[u8], at: &mut usize) {
+    for _ in 0..trusted_varint(bytes, at) {
+        trusted_region(bytes, at).expect("validated path entry");
     }
-    paths
 }
 
 /// A pool's capacity hint: its count, never more than the pool's cap.
@@ -1601,7 +1685,8 @@ mod tests {
             let program =
                 PredicateProgram::from_bytes(encoded.as_bytes()).expect("exact cap validates");
             let mut at = 2;
-            assert_eq!(decode_paths(program.as_bytes(), &mut at).len(), path_count);
+            assert_eq!(program.paths().len(), path_count);
+            skip_paths(program.as_bytes(), &mut at);
             assert_eq!(decode_constants(program.as_bytes(), &mut at).len(), constant_count);
             assert_eq!(program.decode(), predicate);
         }
@@ -1993,10 +2078,257 @@ mod tests {
 
     proptest! {
         /// The pools' lookup is not observable: `encode` returns the linear
-        /// reference's bytes, or its error, for any predicate.
+        /// reference's bytes, or its error, for any predicate, and carries
+        /// the paths a validation of those bytes reads.
         #[test]
         fn encode_answers_as_the_linear_reference(predicate in arb_pooled_predicate()) {
             prop_assert_eq!(encoded_bytes(&predicate), Reference::encode(&predicate));
+            if let Ok(program) = encode(&predicate) {
+                prop_assert_eq!(PredicateProgram::from_bytes(program.as_bytes()), Ok(program));
+            }
+        }
+    }
+
+    // -- The validator's pools against a linear reference --------------
+
+    /// The pools by their definition: each entry read, then compared with
+    /// every one before it. Of the module it takes the caps, the tags and the
+    /// error type; a path's own bytes are inf-doc's to judge. Answers where
+    /// the pools end.
+    fn linear_pools(bytes: &[u8]) -> Result<usize, PredicateError> {
+        fn refuse<T>(kind: PredicateErrorKind, offset: usize) -> Result<T, PredicateError> {
+            Err(PredicateError { offset, kind })
+        }
+        let varint_at = |at: usize| {
+            varint::decode_u64(&bytes[at..])
+                .map(|(value, used)| (value, at + used))
+                .ok_or(PredicateError { offset: at, kind: PredicateErrorKind::BadVarint })
+        };
+        let region = |at: usize| {
+            let (len, start) = varint_at(at)?;
+            match (start as u64).checked_add(len) {
+                Some(end) if end <= bytes.len() as u64 => Ok((start, end as usize)),
+                _ => refuse(PredicateErrorKind::Truncated, start),
+            }
+        };
+        let (count, mut at) = varint_at(2)?;
+        if count > PATHS_MAX as u64 {
+            return refuse(PredicateErrorKind::BadCount, at);
+        }
+        let mut paths: Vec<&[u8]> = Vec::new();
+        for _ in 0..count {
+            let (start, end) = region(at)?;
+            let path = &bytes[start..end];
+            if PathProgram::from_bytes(path).map_or(true, |path| path.is_legacy()) {
+                return refuse(PredicateErrorKind::BadPath, start);
+            }
+            if paths.contains(&path) {
+                return refuse(PredicateErrorKind::NotCanonical, start);
+            }
+            paths.push(path);
+            at = end;
+        }
+        let (count, mut at) = varint_at(at)?;
+        if count > CONSTANTS_MAX as u64 {
+            return refuse(PredicateErrorKind::BadCount, at);
+        }
+        let mut constants: Vec<&[u8]> = Vec::new();
+        for _ in 0..count {
+            let (start, value) = (at, at + 1);
+            at = match bytes.get(start) {
+                None => return refuse(PredicateErrorKind::Truncated, start),
+                Some(&CONST_I64) => varint_at(value)?.1,
+                Some(&CONST_F64) => {
+                    let Some(word) = bytes.get(value..value + 8) else {
+                        return refuse(PredicateErrorKind::Truncated, value);
+                    };
+                    let number = f64::from_be_bytes(word.try_into().expect("eight bytes"));
+                    if number.is_nan() || number.is_infinite() || number.to_bits() == 1 << 63 {
+                        return refuse(PredicateErrorKind::BadConstant, value);
+                    }
+                    value + 8
+                }
+                Some(&CONST_BOOL) => match bytes.get(value) {
+                    None => return refuse(PredicateErrorKind::Truncated, value),
+                    Some(0 | 1) => value + 1,
+                    Some(_) => return refuse(PredicateErrorKind::BadConstant, value),
+                },
+                Some(&CONST_UTF8) => {
+                    let (text, end) = region(value)?;
+                    if std::str::from_utf8(&bytes[text..end]).is_err() {
+                        return refuse(PredicateErrorKind::BadConstant, text);
+                    }
+                    end
+                }
+                Some(_) => return refuse(PredicateErrorKind::BadConstant, start),
+            };
+            if constants.contains(&&bytes[start..at]) {
+                return refuse(PredicateErrorKind::NotCanonical, start);
+            }
+            constants.push(&bytes[start..at]);
+        }
+        Ok(at)
+    }
+
+    /// What `validate` answers for a program's pools: its first error if the
+    /// pools hold it, else where they end.
+    fn validated_pools(bytes: &[u8]) -> Result<usize, PredicateError> {
+        let mut at = 2;
+        validate_paths(bytes, &mut at)?;
+        validate_constants(bytes, &mut at)?;
+        Ok(at)
+    }
+
+    /// The k-th of 521 distinct entries of a pool, in an order `step` picks:
+    /// ascending bytes at 1, descending at 520, scrambled between.
+    fn path_entry(k: usize, step: usize) -> Vec<u8> {
+        p(&format!("$.k{:03}", (k + 1) * step % 521)).as_bytes().to_vec()
+    }
+
+    fn constant_entry(k: usize, step: usize) -> Vec<u8> {
+        let n = (k + 1) * step % 521;
+        // The families mixed, the strings alike but for their last bytes.
+        match n % 3 {
+            0 => c_i64(n as i64 - 260),
+            1 => c_f64_bits((n as f64 / 2.0).to_bits()),
+            _ => c_utf8(&format!("{n:0>24}")),
+        }
+    }
+
+    /// Where entry `id` starts, for an error to name: after its length for a
+    /// path, at its tag for a constant.
+    fn entry_offset(entries: &[Vec<u8>], id: usize, prefixed: bool) -> usize {
+        let mut head = vec![PROGRAM_VERSION, 0];
+        if !prefixed {
+            varint::encode_u64(0, &mut head);
+        }
+        varint::encode_u64(entries.len() as u64, &mut head);
+        for (k, entry) in entries.iter().enumerate() {
+            if prefixed {
+                varint::encode_u64(entry.len() as u64, &mut head);
+            }
+            if k == id {
+                break;
+            }
+            head.extend_from_slice(entry);
+        }
+        head.len()
+    }
+
+    /// Each pool about its scan's bound and at its cap, in three orders: no
+    /// repeat passes; a repeat is refused at its own offset wherever it and
+    /// its first stand; of two repeats, and of a repeat and an entry that
+    /// does not read, the first in the pool's order is the error.
+    #[test]
+    fn a_pools_first_repeat_is_refused_at_its_offset_at_every_size() {
+        let near = [2, REPEAT_SCAN_MAX - 1, REPEAT_SCAN_MAX, REPEAT_SCAN_MAX + 1];
+        type Entry = fn(usize, usize) -> Vec<u8>;
+        let pools: [(bool, usize, Entry); 2] =
+            [(true, PATHS_MAX, path_entry), (false, CONSTANTS_MAX, constant_entry)];
+        for (prefixed, cap, entry) in pools {
+            let program = |entries: &[Vec<u8>]| {
+                let slices: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
+                if prefixed { raw(&slices, &[], &[]) } else { raw(&[], entries, &[]) }
+            };
+            for (count, step) in near
+                .into_iter()
+                .chain([cap - 1, cap])
+                .flat_map(|count| [1, 520, 191].map(|step| (count, step)))
+            {
+                let distinct: Vec<Vec<u8>> = (0..count).map(|k| entry(k, step)).collect();
+                let case = format!("{count} of {cap}, step {step}");
+                let answer = |entries: &[Vec<u8>]| {
+                    let bytes = program(entries);
+                    let answer = validated_pools(&bytes);
+                    assert_eq!(answer, linear_pools(&bytes), "{case}");
+                    answer.map(|_| ())
+                };
+                let refused = |entries: &[Vec<u8>], id, kind| {
+                    let offset = entry_offset(entries, id, prefixed);
+                    assert_eq!(answer(entries), Err(PredicateError { offset, kind }), "{case}");
+                };
+                assert_eq!(answer(&distinct), Ok(()), "{case}: no repeat");
+                let (last, middle) = (count - 1, count / 2);
+                for (first, repeat) in [(0, 1), (0, last), (last - 1, last), (middle - 1, middle)] {
+                    let mut entries = distinct.clone();
+                    entries[repeat] = entries[first].clone();
+                    refused(&entries, repeat, PredicateErrorKind::NotCanonical);
+                    // A second repeat, of another entry, behind the first.
+                    if repeat < last && first != last - 1 {
+                        entries[last] = entries[last - 1].clone();
+                        refused(&entries, repeat, PredicateErrorKind::NotCanonical);
+                    }
+                }
+                if count > 3 {
+                    // An entry that does not read, behind a repeat and before one.
+                    let (unread, kind) = match prefixed {
+                        true => (vec![0xFF, 0xFF], PredicateErrorKind::BadPath),
+                        false => (vec![0x05], PredicateErrorKind::BadConstant),
+                    };
+                    let mut entries = distinct.clone();
+                    entries[1] = entries[0].clone();
+                    entries[last] = unread.clone();
+                    refused(&entries, 1, PredicateErrorKind::NotCanonical);
+                    let mut entries = distinct;
+                    entries[last] = entries[0].clone();
+                    entries[1] = unread;
+                    refused(&entries, 1, kind);
+                }
+            }
+        }
+    }
+
+    /// Pools of 0 to their cap in entries, few of them repeated by chance,
+    /// then up to three entries overwritten by another's bytes or by bytes
+    /// that do not read, up to three bytes changed, and a cut.
+    fn arb_pool_bytes() -> impl Strategy<Value = Vec<u8>> {
+        use proptest::collection::vec;
+        use proptest::sample::Index;
+        let scan = REPEAT_SCAN_MAX;
+        let size = |cap: usize| prop_oneof![2 => 0..=scan, 2 => 0..=2 * scan, 1 => 0..=cap];
+        let edits = || vec((any::<Index>(), proptest::option::of(any::<Index>())), 0..=3);
+        let step = || prop_oneof![Just(1usize), Just(520), Just(191)];
+        let pools = (size(PATHS_MAX), step(), edits(), size(CONSTANTS_MAX), step(), edits());
+        let damage = vec((any::<Index>(), any::<u8>()), 0..=3);
+        let cut = proptest::option::weighted(0.1, any::<Index>());
+        (pools, damage, cut, vec(any::<u8>(), 0..8)).prop_map(
+            |((paths, path_step, path_edits, constants, step, edits), damage, cut, expr)| {
+                let edited = |mut entries: Vec<Vec<u8>>, edits: Vec<(Index, Option<Index>)>| {
+                    let edits = if entries.is_empty() { Vec::new() } else { edits };
+                    for (at, from) in edits {
+                        let entry = match from {
+                            Some(from) => entries[from.index(entries.len())].clone(),
+                            None => vec![0x05],
+                        };
+                        let at = at.index(entries.len());
+                        entries[at] = entry;
+                    }
+                    entries
+                };
+                let paths = (0..paths).map(|k| path_entry(k, path_step)).collect();
+                let constants = (0..constants).map(|k| constant_entry(k, step)).collect();
+                let paths: Vec<Vec<u8>> = edited(paths, path_edits);
+                let paths: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+                let mut bytes = raw(&paths, &edited(constants, edits), &expr);
+                for (at, byte) in damage {
+                    let at = 2 + at.index(bytes.len() - 2);
+                    bytes[at] = byte;
+                }
+                if let Some(cut) = cut {
+                    bytes.truncate(2 + cut.index(bytes.len() - 1));
+                }
+                bytes
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        /// How a pool's repeats are found is not observable: the validator
+        /// answers the linear reference's error, kind and offset, or its end.
+        #[test]
+        fn the_pools_answer_as_the_linear_reference(bytes in arb_pool_bytes()) {
+            prop_assert_eq!(validated_pools(&bytes), linear_pools(&bytes));
         }
     }
 
@@ -2097,6 +2429,7 @@ mod tests {
             let program = encode(&predicate).expect("generated predicates are within bounds");
             let back = PredicateProgram::from_bytes(program.as_bytes())
                 .expect("encoder output validates");
+            prop_assert_eq!(&back, &program, "the paths each carries are its bytes' own");
             let decoded = back.decode();
             prop_assert_eq!(&decoded, &predicate);
             let re = encode(&decoded).expect("decoded tree re-encodes");

@@ -601,6 +601,39 @@ fn a_peer_scan_leg_past_the_parked_cap_answers_busy() {
     assert_eq!(after.parked_bytes, 0, "a walked leg's bytes leave the gauge");
 }
 
+/// A scan leg's program is read inside its pace's walk alone: bytes that are
+/// no program are refused where a token walks them, park unread behind it,
+/// are refused at their turn's fire, each with its reply to the cell that
+/// sent it, and at a full parked set answer `Busy`, so a leg the pace has not
+/// started costs its cell no reading. No statement of the sender's awaits
+/// these legs' tokens, so its fabric counts each reply it meets as an orphan.
+#[test]
+fn a_scan_legs_program_is_read_by_its_walk_alone() {
+    use crate::limits::{QL_SCAN_PARKED_MAX, QL_SCAN_TOKEN_INTERVAL};
+    let (mut rig, _) = scan_rig(1);
+    let shared = Rc::clone(&rig.cells[1].plane.shared);
+    let unread: &[u8] = b"no program";
+    assert_eq!(scan_leg(&rig, unread, None, (2_048, 1)), None, "refused by its walk");
+    for token in 0..QL_SCAN_PARKED_MAX as u64 {
+        assert_eq!(scan_staged(&rig, unread, 2 + token), (0, None), "parked unread {token}");
+    }
+    let (_, busy) = scan_staged(&rig, unread, 99);
+    assert!(busy.is_some(), "a full parked set answers before the program is read");
+    let legs = shared.scan.gauges().legs;
+    let replies = |rig: &Rig| rig.cells[0].plane.fabric_stats().orphan_replies;
+    let before = replies(&rig);
+    for _ in 0..=QL_SCAN_PARKED_MAX {
+        rig.clock.advance(QL_SCAN_TOKEN_INTERVAL);
+        rig.rounds(1);
+    }
+    // The last fire's reply lands at its sender's next round.
+    rig.rounds(1);
+    let answered = replies(&rig) - before;
+    assert_eq!(answered, QL_SCAN_PARKED_MAX as u64, "each refusal's reply reached its sender");
+    let after = shared.scan.gauges();
+    assert_eq!((after.legs - legs, after.parked_bytes), (0, 0), "refused at their turns");
+}
+
 /// `n` documents `{"v":i}` on keys cell 1 owns.
 fn scan_rig(n: usize) -> (Rig, Vec<Vec<u8>>) {
     let rig = Rig::new(2);
@@ -871,8 +904,9 @@ fn leg_at(rig: &Rig, id: u32, limit: u64, leg: Leg) -> Vec<u8> {
 /// Moves cell 1's clock past any token a scan leg before this one pushed,
 /// so this leg walks rather than parks. A leg past its quota moves the next
 /// token an interval for each quota past the first, on its error as on its
-/// answer (ADR-0241 A2.1), and it spends at most its group and slot, a
-/// record's whole cap and the meter's whole limit, each step at most a unit.
+/// answer (ADR-0241 A2.1), and it spends at most its program's reading, its
+/// group and slot, a record's whole cap and the meter's whole limit, each
+/// step counted here as a unit, which is more than the reading adds.
 fn past_any_push(rig: &Rig) {
     use inf_query::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
     let units = QL_PREDICATE_FUEL.saturating_add(inf_doc::limits::PATH_WALK_ENTRIES_MAX);

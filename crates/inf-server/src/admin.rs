@@ -1532,12 +1532,14 @@ mod tests {
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
         let startup =
-            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory"])).unwrap();
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory", b"stats"]))
+                .unwrap();
         for field in [
             "used_cpu_sys:0.000000\r\n",
             "used_cpu_user:0.000000\r\n",
             "used_memory_rss:0\r\n",
             "process_rss:0\r\n",
+            "stderr_lines_unwritten:0\r\n",
         ] {
             assert!(startup.contains(field), "{startup}");
         }
@@ -1545,14 +1547,17 @@ mod tests {
             rss_bytes: 987_654,
             cpu_sys_us: 1_250_000,
             cpu_user_us: 2_500_000,
+            stderr_lines_unwritten: 3,
         })));
         let sampled =
-            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory"])).unwrap();
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory", b"stats"]))
+                .unwrap();
         for field in [
             "used_cpu_sys:1.250000\r\n",
             "used_cpu_user:2.500000\r\n",
             "used_memory_rss:987654\r\n",
             "process_rss:987654\r\n",
+            "stderr_lines_unwritten:3\r\n",
         ] {
             assert!(sampled.contains(field), "{sampled}");
         }

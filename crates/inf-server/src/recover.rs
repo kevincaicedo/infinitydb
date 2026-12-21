@@ -1632,23 +1632,25 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// loader: every declaration records `rebuilt (no-sidecar)`.
     fn finish_index_replay(&mut self, ks: &mut Keyspace) {
         #[cfg(feature = "doc")]
+        use inf_runtime::lines::say;
+        #[cfg(feature = "doc")]
         if let Some(sidecar) = self.sidecar.take() {
             for row in sidecar.commit_ready(ks) {
                 match row.decision {
-                    inf_store::SidecarBootDecision::Loaded { entries } => eprintln!(
+                    inf_store::SidecarBootDecision::Loaded { entries } => say(format!(
                         "cell {}: index {}/{} sidecar loaded ({entries} entries; tail caught up)",
                         self.cell, row.ns.0, row.id.0
-                    ),
+                    )),
                     inf_store::SidecarBootDecision::Rebuilt { reason } => {
                         let downgrade =
                             if row.was_ready { " — was serving before the crash" } else { "" };
-                        eprintln!(
+                        say(format!(
                             "cell {}: index {}/{} rebuilding ({}){downgrade}",
                             self.cell,
                             row.ns.0,
                             row.id.0,
                             reason.name()
-                        );
+                        ));
                     }
                 }
             }

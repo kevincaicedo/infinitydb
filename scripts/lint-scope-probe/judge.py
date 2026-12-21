@@ -113,6 +113,12 @@ def environment(path):
     return path.startswith("std::env::") or re.fullmatch(r"libc::\w*env\w*", path) is not None
 
 
+# The handle of standard error's one writer, and the exit that leaves a queued
+# line behind (`inf_runtime::lines`).
+def line(path):
+    return path in {"std::io::stderr", "std::process::exit"}
+
+
 cfg = tomllib.loads(config.read_text())
 # Clippy's help for an unresolved entry is `allow-invalid = true`, which
 # silences it on every architecture: an inert entry would stay green
@@ -134,7 +140,8 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # catalog's `META` one of its own (ADR-0189 D2), a start of the entry
 # meter an `EntryMeter` method of its (ADR-0217 D6), and what drops or makes a
 # data directory's hold a family over three crates (ADR-0222 D3).
-CENSUS = (("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
+CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
+          ("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", catalog, "catalog write", 1),

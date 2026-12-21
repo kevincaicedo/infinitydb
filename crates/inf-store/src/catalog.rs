@@ -535,8 +535,11 @@ fn encode_parts(
     out.extend_from_slice(&next_id.to_le_bytes());
     out.extend_from_slice(&len_u32(entries.len()).to_le_bytes());
     for (at, entry) in entries.iter().enumerate() {
+        // The wrap canary's writer emits the id its spent counter issued: the
+        // wire's ids oracle, not this check, must see it (ADR-0148 D4).
         debug_assert!(
-            validate_entry_id(entry.id.0, next_id, &entries[..at]).is_ok(),
+            cfg!(inf_canary_ns_id_wraps)
+                || validate_entry_id(entry.id.0, next_id, &entries[..at]).is_ok(),
             "the writer emits each id once, below the counter that issued it"
         );
         encode_entry(entry, version, &mut out);

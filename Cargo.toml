@@ -235,6 +235,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_drop_closes_handles)',
     'cfg(inf_canary_due_covered_by_any_entry)',
     'cfg(inf_canary_due_outlives_coverage)',
+    'cfg(inf_canary_end_unwaited)',
     'cfg(inf_canary_entry_skips_bracket)',
     'cfg(inf_canary_eof_closes_at_once)',
     'cfg(inf_canary_epoch_mark_class_blind)',
@@ -353,6 +354,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_leg_residual_unjudged)',
     'cfg(inf_canary_leg_serves_expired)',
     'cfg(inf_canary_lifetime_holds_ignored)',
+    'cfg(inf_canary_line_lost_uncounted)',
+    'cfg(inf_canary_line_on_caller)',
     'cfg(inf_canary_listing_carry_dropped)',
     'cfg(inf_canary_listing_more_empty)',
     'cfg(inf_canary_listing_repeat_skips)',
@@ -547,6 +550,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_no_access_path_as_resolution)',
     'cfg(inf_canary_ql_page_end_zero)',
     'cfg(inf_canary_ql_point_runs_here)',
+    'cfg(inf_canary_ql_reading_uncharged)',
     'cfg(inf_canary_ql_residual_uncharged)',
     'cfg(inf_canary_ql_round_rank_first)',
     'cfg(inf_canary_ql_rounds_reserve_fetch)',
@@ -795,7 +799,6 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_step4_sums_shared)',
     'cfg(inf_canary_stop_bound_never)',
     'cfg(inf_canary_stop_ignored_in_wait)',
-    'cfg(inf_canary_stop_line_on_main)',
     'cfg(inf_canary_stop_never_drains)',
     'cfg(inf_canary_stop_skips_peer_reader)',
     'cfg(inf_canary_stop_tick_short_hold)',
@@ -918,10 +921,9 @@ opt-level = 1
 
 # Test and dev builds carry line tables, not full debug info: a backtrace and a
 # panic keep file and line, a debugger loses the locals
-# (`CARGO_PROFILE_DEV_DEBUG=full` brings them back for one build). One cold build
-# of inf-server's tests wrote 2,055 MB at full and 944 MB so, and took 119 s of
-# CPU against 90 (one pair, full first). A whole check links some 12 GB at full,
-# which its first tests then wait behind.
+# (`CARGO_PROFILE_DEV_DEBUG=full` brings them back for one build). After an edit
+# of inf-foundation the workspace's test build took 25.4 s against 62.1 at full,
+# and node_e2e's binary 30 MB against 65 (four alternating pairs).
 [profile.dev]
 debug = "line-tables-only"
 

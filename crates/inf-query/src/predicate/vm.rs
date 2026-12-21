@@ -6,9 +6,9 @@
 //! evaluator, never a second implementation), and the imported ADR-0074
 //! numeric truth (`inf-store::index_key::compare_i64_f64` — the
 //! two-importer rule; a third derivation anywhere is a review reject).
-//! The hot path allocates nothing: constants and paths are decoded once
-//! at [`PredicateVm::new`], per-eval state is the connective array plus
-//! the walk's fixed-capacity frames.
+//! The hot path allocates nothing: constants are decoded once at
+//! [`PredicateVm::new`] and the program carries its paths, per-eval state
+//! is the connective array plus the walk's fixed-capacity frames.
 //!
 //! Two bounds end an evaluation early, each with its own typed error: fuel
 //! (ADR-0079 D6) and the command's entry meter, which the path walks and
@@ -39,12 +39,12 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use inf_doc::MatchValue;
-use inf_doc::path::{EntryMeter, EvalError, PathProgram, VisitEnd, VisitOutcome, eval_visit};
+use inf_doc::path::{EntryMeter, EvalError, VisitEnd, VisitOutcome, eval_visit};
 use inf_store::compare_i64_f64;
 
 use super::NESTING_DEPTH_MAX;
 use super::program::{
-    CmpOp, Constant, InMembersRef, Op, PredicateProgram, decode_constants, decode_paths, read_op,
+    CmpOp, Constant, InMembersRef, Op, PredicateProgram, decode_constants, read_op, skip_paths,
 };
 
 /// Monotone observability flags (ADR-0079 D5): set by evaluated work,
@@ -114,7 +114,6 @@ impl core::error::Error for PredicateEvalError {}
 #[derive(Clone, Debug)]
 pub struct PredicateVm {
     program: PredicateProgram,
-    paths: Vec<PathProgram>,
     constants: Vec<Constant>,
     expr_at: u32,
 }
@@ -167,11 +166,6 @@ impl PredicateVm {
             Some(_) | None => self.program.heap_bytes(),
         };
         bytes =
-            bytes.saturating_add(self.paths.capacity().saturating_mul(size_of::<PathProgram>()));
-        for path in &self.paths {
-            bytes = bytes.saturating_add(path.heap_bytes());
-        }
-        bytes =
             bytes.saturating_add(self.constants.capacity().saturating_mul(size_of::<Constant>()));
         for constant in &self.constants {
             match constant {
@@ -182,17 +176,17 @@ impl PredicateVm {
         bytes
     }
 
-    /// Decode the pools of a validated program (cold path — allocates;
-    /// the per-statement cache holds the result). Path programs inside
-    /// predicates are compiled once here, never re-parsed per eval.
+    /// Decode the constants of a validated program (cold path — allocates;
+    /// the per-statement cache holds the result). The program carries its
+    /// paths validated, so none is parsed here or in an eval.
     pub fn new(program: &PredicateProgram) -> PredicateVm {
         let bytes = program.as_bytes();
         let mut at = 2; // version, flags
-        let paths = decode_paths(bytes, &mut at);
+        skip_paths(bytes, &mut at);
         let constants = decode_constants(bytes, &mut at);
         debug_assert!(at < bytes.len(), "validated program ends with an expression");
         let expr_at = u32::try_from(at).expect("validated predicate program fits u32 offsets");
-        PredicateVm { program: program.clone(), paths, constants, expr_at }
+        PredicateVm { program: program.clone(), constants, expr_at }
     }
 
     /// The bytes this VM evaluates (the S07 canonical form).
@@ -358,7 +352,7 @@ impl PredicateVm {
         let mut satisfied = false;
         let mut failed: Option<PredicateEvalError> = None;
         let budget_nodes = fuel.remaining();
-        let path = &self.paths[path as usize];
+        let path = &self.program.paths()[path as usize];
         let outcome = eval_visit(path, root, budget_nodes, meter, |value, meter| {
             any_match = true;
             match test(value, meter, fuel, flags) {
@@ -396,7 +390,7 @@ impl PredicateVm {
         fuel: &mut Fuel,
     ) -> Result<bool, PredicateEvalError> {
         let mut found = false;
-        let path = &self.paths[path as usize];
+        let path = &self.program.paths()[path as usize];
         let outcome = eval_visit(path, root, fuel.remaining(), meter, |_, _| {
             found = true;
             ControlFlow::Break(())
@@ -578,6 +572,7 @@ fn cmp_matches(op: CmpOp, ordering: Ordering) -> bool {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test-only: each evaluation starts its own meter")]
 mod tests {
+    use inf_doc::path::PathProgram;
     use inf_doc::{JsonParser, TapeDoc, path};
 
     use super::super::encode;

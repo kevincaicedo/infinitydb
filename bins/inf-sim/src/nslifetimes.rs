@@ -403,10 +403,10 @@ impl Run {
         for (clause, breach) in self.drops.judge(&self.disk) {
             self.fail(clause, breach);
         }
-        for breach in self.pace.judge(&self.disk) {
+        for breach in self.pace.judge() {
             self.fail(Clause::here(), breach);
         }
-        for breach in self.creates.judge(&self.disk) {
+        for breach in self.creates.judge() {
             self.fail(Clause::here(), breach);
         }
         for breach in self.window.observe(&self.disk) {
@@ -738,8 +738,8 @@ impl Run {
     /// and creates.
     fn recover(&mut self) -> Result<(), String> {
         self.step_until("recovery", |run| run.node.ready())?;
-        self.drops.recovered(&self.disk);
-        self.creates.recovered(&self.disk);
+        self.drops.recovered();
+        self.creates.recovered();
         for breach in self.window.begin_life(&self.disk) {
             self.fail(Clause::here(), breach);
         }
@@ -1053,8 +1053,8 @@ fn full_pass_cycle(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> 
 struct Window {
     label: &'static str,
     bill: crate::harness::retire_window::WindowBill,
-    /// The disk log's length at the opening.
-    from: usize,
+    /// The disk log's place at the opening.
+    from: inf_log::fs::sim::CallCursor,
 }
 
 /// Whether every cell is quiet for a window's opening: no round out, no
@@ -1072,16 +1072,7 @@ fn node_quiet(run: &Run) -> bool {
 /// Whether every injected close or unlink failure the disk logged lies at
 /// least 1 ms plus a step before now, so every retry is due at the opening.
 fn retries_due(run: &Run) -> bool {
-    let points = [inf_log::fault::TIER_UNLINK_FAIL, inf_log::fault::TIER_CLOSE_FAIL];
-    let last = run
-        .disk
-        .logged_calls(0)
-        .iter()
-        .filter(
-            |entry| matches!(entry.result, CallResult::Injected(point) if points.contains(&point)),
-        )
-        .filter_map(|entry| entry.mark.map(|mark| mark.at))
-        .max();
+    let last = run.pace.injected_last();
     let a = run.step_ns_max + 1_000;
     last.is_none_or(|at| run.clock.now().0 >= at.0.saturating_add(1_000_000 + a))
 }
@@ -1129,7 +1120,7 @@ fn open_window(run: &mut Run, label: &'static str) -> Result<Window, String> {
     // owner in this life, so no sweep or window removes it.
     let life: std::collections::BTreeSet<u32> = run.drops.dropped().skip(run.life_drops).collect();
     let bill = run.window.bill(&run.tier_files_on_disk(), &life, &run.dropped_ids());
-    Ok(Window { label, bill, from: run.disk.logged_calls(0).len() })
+    Ok(Window { label, bill, from: run.disk.call_cursor() })
 }
 
 /// Runs a window's steps and closes it: after `⌈F / 8⌉ + 5c + 1` steps (one
@@ -1139,9 +1130,9 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     let bill = &window.bill;
     let mut steps = 0u64;
     loop {
-        let created = run
-            .disk
-            .logged_calls(window.from)
+        let created = window
+            .from
+            .peek()
             .iter()
             .filter(|entry| {
                 matches!(entry.call, DiskCall::CreateTier { .. }) && entry.result == CallResult::Ok
@@ -1459,10 +1450,11 @@ fn new_run(
         live: BTreeMap::new(),
         refused: Vec::new(),
         next_key: 0,
-        drops: crate::harness::drop_clause::DropClause::per_step(),
-        pace: crate::harness::retry_pace::RetryPace::default(),
-        creates: crate::harness::create_clause::CreateClause::default(),
+        drops: crate::harness::drop_clause::DropClause::per_step(&disk),
+        pace: crate::harness::retry_pace::RetryPace::new(&disk),
+        creates: crate::harness::create_clause::CreateClause::new(&disk),
         window: crate::harness::retire_window::RetireWindow::new(
+            &disk,
             PathBuf::from("node"),
             scenario.cells,
         ),
@@ -1523,7 +1515,7 @@ fn reboot(
     let life_drops = drops.dropped().count();
     drop(node);
     drops.reboot();
-    pace.reboot(&disk);
+    pace.reboot();
     observer.power_cut(&disk, run_clock.now(), seed ^ 0x11FE_0C07);
     let node = match boot(scenario, PathBuf::from("node"), &disk, &run_clock, observer) {
         Ok(node) => node,
@@ -1913,16 +1905,16 @@ fn disk_charge(
 ) -> Result<(), String> {
     let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
     let dir = format!("ns-{id}");
-    let from = run.disk.logged_calls(0).len();
-    let failed = move |run: &Run| {
-        run.disk.logged_calls(from).iter().any(|entry| {
+    let from = run.disk.call_cursor();
+    let failed = move || {
+        from.peek().iter().any(|entry| {
             entry.call == DiskCall::UnlinkTier
                 && entry.result == point
                 && entry.path.components().any(|part| part.as_os_str() == dir.as_str())
         })
     };
     for _ in 0..DISK_CKPTS_MAX {
-        if failed(run) {
+        if failed() {
             break;
         }
         let reply = run.call(admin, &[b"INF.CKPT", b"WAIT"])?;
@@ -1931,7 +1923,7 @@ fn disk_charge(
         }
         run.idle(SETTLE_GAP_STEPS)?;
     }
-    if !failed(run) {
+    if !failed() {
         return Err(
             "VACUOUS RETIRE-CHARGE: no retired file of the disk leg failed its unlink".into()
         );
@@ -2324,13 +2316,12 @@ mod tests {
     /// and which `wanted` accepts, stepping the run until it is logged.
     fn await_entry(
         run: &mut Run,
-        from: usize,
+        from: &inf_log::fs::sim::CallCursor,
         what: &str,
         wanted: impl Fn(&inf_log::fs::sim::LoggedCall) -> bool,
     ) -> inf_log::fs::sim::LoggedCall {
         for _ in 0..TF1_STEPS_MAX {
-            if let Some(entry) = run.disk.logged_calls(from).into_iter().find(|entry| wanted(entry))
-            {
+            if let Some(entry) = from.peek().into_iter().find(|entry| wanted(entry)) {
                 return entry;
             }
             run.step().expect("a step");
@@ -2360,11 +2351,11 @@ mod tests {
         let mut admin = MiniClient::connect(&mut run.node, 0);
         assert_eq!(run.create(&mut admin, b"r00").expect("a reply"), OK);
         run.flush_on_cell_0(b"r00").expect("flushed");
-        let from = run.disk.logged_calls(0).len();
+        let from = run.disk.call_cursor();
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         run.drop_ns(&mut admin, b"r00").expect("dropped");
         let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
-        let failed = await_entry(&mut run, from, "the injected unlink failure", |entry| {
+        let failed = await_entry(&mut run, &from, "the injected unlink failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point
         });
         inf_foundation::fault::disarm_all();
@@ -2386,7 +2377,7 @@ mod tests {
             due <= deadline && deadline.0 <= due.0 + 1_000_000,
             "TF1-ROLE: the role's deadline {deadline:?} is not within 1 ms after its due {due:?}"
         );
-        let removed = await_entry(&mut run, from, "the retry's removal", |entry| {
+        let removed = await_entry(&mut run, &from, "the retry's removal", |entry| {
             entry.call == DiskCall::UnlinkTier
                 && entry.path == failed.path
                 && entry.result == CallResult::Ok
@@ -2463,11 +2454,11 @@ mod tests {
         run.step_until("a cold read of r01 held", |run| run.held(0).1 > 0).expect("held");
         // Armed ahead of the drop: the newer file is free, so its unlink may
         // come before the DROP's reply.
-        let from = run.disk.logged_calls(0).len();
+        let from = run.disk.call_cursor();
         let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         run.drop_ns(&mut admin, b"r01").expect("r01 dropped, its older file pinned");
-        let first = await_entry(&mut run, from, "the newer file's injected failure", |entry| {
+        let first = await_entry(&mut run, &from, "the newer file's injected failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point
         });
         run.step().expect("the step that consumes the newer file's Retry");
@@ -2485,8 +2476,8 @@ mod tests {
         }
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         run.disk.hold_reads(None);
-        let from = run.disk.logged_calls(0).len();
-        let second = await_entry(&mut run, from, "the older file's injected failure", |entry| {
+        let from = run.disk.call_cursor();
+        let second = await_entry(&mut run, &from, "the older file's injected failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point && entry.path != first.path
         });
         inf_foundation::fault::disarm_all();
@@ -2531,7 +2522,7 @@ mod tests {
              later due {due_second:?}"
         );
         for path in [&first.path, &second.path] {
-            await_entry(&mut run, from, "a retry's removal", |entry| {
+            await_entry(&mut run, &from, "a retry's removal", |entry| {
                 entry.call == DiskCall::UnlinkTier
                     && entry.path == *path
                     && entry.result == CallResult::Ok
@@ -2627,14 +2618,14 @@ mod tests {
             !staged_ids.contains(&0),
             "VACUOUS: the refused swap's staged MANIFEST names file 0 ({staged_ids:?}): no mark"
         );
-        let from = run.disk.logged_calls(0).len();
+        let from = run.disk.call_cursor();
         let renamed_at = loop {
             assert!(steps < SWAP_STEPS_MAX, "the refused swap was never retried");
             let ids = manifested(&run, &committed, id).expect("a committed MANIFEST");
-            let entries = run.disk.logged_calls(from);
+            let entries = from.peek();
             let unlinked = entries.iter().any(|e| e.call == DiskCall::UnlinkTier && e.path == file);
             if !ids.contains(&0) {
-                break run.disk.logged_calls(0).len();
+                break run.disk.call_cursor();
             }
             assert!(
                 !unlinked,
@@ -2650,17 +2641,16 @@ mod tests {
             run.step().expect("a step");
             steps += 1;
         };
-        let rename = run
-            .disk
-            .logged_calls(from)
+        let rename = from
+            .peek()
             .into_iter()
             .position(|e| e.call == DiskCall::ManifestRename && e.path == committed);
-        let unlink = run.disk.logged_calls(from).into_iter().position(|e| {
+        let unlink = from.peek().into_iter().position(|e| {
             e.call == DiskCall::UnlinkTier && e.path == file && e.result == CallResult::Ok
         });
         assert!(rename.is_some(), "the retry's rename is logged after the refusal");
         assert!(unlink.is_none_or(|u| rename.is_some_and(|r| r < u)), "unlinked before the rename");
-        await_entry(&mut run, renamed_at, "the marked file's unlink", |entry| {
+        await_entry(&mut run, &renamed_at, "the marked file's unlink", |entry| {
             entry.call == DiskCall::UnlinkTier
                 && entry.path == file
                 && entry.result == CallResult::Ok
