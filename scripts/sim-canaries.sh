@@ -3134,6 +3134,12 @@ ordered_rows=(
   # A name is held dropped only once no live section names it (ADR-0220 D5). Planted, the
   # fold drops by the edit's own section: an image a second section names is a reclaimer's.
   "inf_canary_root_fold_drops_by_section crate-test inf-log test:root_fold a_name_is_held_dropped_only_once_no_live_section_names_it a live section names the image"
+  # An edit that cannot stand at its place refuses its frame (ADR-0225 D2). Planted, the
+  # fold has no place test: such an edit lands, or changes nothing.
+  "inf_canary_root_fold_lands_out_of_place crate-test inf-log test:root_fold an_edit_out_of_its_place_refuses_its_frame AN EDIT OUT OF ITS PLACE STOOD"
+  # A root begins with its `own` (ADR-0225 D2). Planted, the fold takes a frame of epoch 0
+  # while it has no owner.
+  "inf_canary_root_fold_ownerless crate-test inf-log test:root_fold each_refusal_of_the_fold_is_reached_and_changes_nothing A FRAME AHEAD OF ANY OWN WAS TAKEN"
   # A root frame's `len` counts the bytes after `crc` (ADR-0225 D2). Planted, the encoder
   # counts it from `crc`, four bytes more: the hand-written vectors read another string.
   "inf_canary_root_frame_len crate-test inf-log test:root_vectors root_frame_vectors THE ENCODER WRITES ANOTHER STRING THAN THE TABLE HOLDS"
@@ -3148,6 +3154,9 @@ ordered_rows=(
   # reader accepts a list in any order: the seed kept for it reads whole, and no sender's
   # edits encode to it.
   "inf_canary_root_list_descending crate-test inf-log test:root_vectors a_whole_frame_re_encodes_to_its_own_bytes A WHOLE FRAME RE-ENCODES TO OTHER BYTES"
+  # A reader's rows are read an edit at a time, so two readers name one edit (ADR-0225 D2).
+  # Planted, the first row is read over every edit ahead of the next row over any.
+  "inf_canary_root_read_row_first crate-test inf-log test:root_codec an_edit_s_rows_answer_in_order A LATER EDIT ANSWERED AHEAD OF THE FIRST FAULTY ONE"
   # A root chain that fails outside the space class stops the node, and nothing is sent again
   # (ADR-0225 D5). Planted, an EIO is classed as space, so its frame would be held and pushed
   # again over a cache that is no evidence.

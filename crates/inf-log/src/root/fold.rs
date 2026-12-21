@@ -274,6 +274,11 @@ impl RootFold {
                     return Err(RootDecodeError::UnfoldedKind { edit, tag: kind.tag() });
                 }
             }
+            // The plant has no place test: an edit out of its place lands,
+            // or changes nothing.
+            if cfg!(inf_canary_root_fold_lands_out_of_place) {
+                continue;
+            }
             let tag = kind.tag();
             ahead.place(edit, &kind).map_err(|why| RootDecodeError::OutOfPlace {
                 edit,
@@ -285,14 +290,21 @@ impl RootFold {
     }
 
     /// A frame's epoch is the owner's at the frame's place, and an `own`'s is
-    /// one above it, 0 before a birth. An `own` is a frame alone, so it is
-    /// the first edit or none.
+    /// one above it, 0 before a birth. Ahead of a birth nobody owns a frame's
+    /// edits, so only an `own` stands there: any other frame is refused by
+    /// its epoch, a header of 0 too (ADR-0225 D2). An `own` is a frame
+    /// alone, so it is the first edit or none.
     fn judge_epoch(&self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError> {
         let owner = self.epoch();
         let own = frame.edits().next().and_then(|edit| {
             if let RootEdit::Own { epoch, .. } = edit { Some(epoch) } else { None }
         });
+        // The plant takes a frame of epoch 0 while the fold has no owner.
+        let ownerless = self.owner.is_none() && !cfg!(inf_canary_root_fold_ownerless);
         let expected = match (own, owner.0.checked_add(1)) {
+            (None, _) if ownerless => {
+                return Err(RootDecodeError::FrameEpoch { found: frame.epoch(), expected: owner });
+            }
             (None, _) => owner,
             (Some(_), Some(next)) => RootEpoch(next),
             // No epoch is one above the last: an `own` there is refused.
@@ -484,11 +496,15 @@ impl<'f> Ahead<'f> {
         if let RootEdit::Own { .. } = kind {
             return Ok(());
         }
-        let owner = self.fold.owner.map(|owner| owner.epoch).ok_or(OutOfPlace::Unborn)?;
+        // The frame's epoch test let no edit but an `own` stand ahead of a
+        // birth, so the fold has its owner here.
+        let owner = self.fold.epoch();
         match *kind {
             RootEdit::Counted { epoch, end } => self.count(owner, CountedRow { epoch, end }),
             RootEdit::Create { section, .. } => {
-                if let Some(mark) = self.mark.filter(|mark| section <= *mark) {
+                // The mark is 0 while no id is minted: no section has id 0.
+                let mark = self.mark.unwrap_or(SectionId(0));
+                if section <= mark {
                     return Err(OutOfPlace::SectionMinted { section, mark });
                 }
                 self.mark = Some(section);

@@ -66,9 +66,6 @@ pub enum BoundRow {
 /// reads it as an edit that changes nothing.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum OutOfPlace {
-    /// An edit ahead of the root's birth: the first edit of a root is an
-    /// `own`.
-    Unborn,
     /// A `create` at or below the mark: an id is minted once, above it.
     SectionMinted { section: SectionId, mark: SectionId },
     /// A `ckpt` or a `drop` of a section that is not live.
@@ -291,6 +288,15 @@ fn decoded<'a>(frame: &RootFrame<'a>, at: u64) -> Result<RootFrame<'a>, RootDeco
     }
     if frame.count > ROOT_FRAME_EDITS_MAX {
         return Err(RootDecodeError::PastBound { row: BoundRow::Edits, count: frame.count });
+    }
+    // The plant takes the first row over every edit ahead of the next row
+    // over any: a later edit's fault answers for an earlier one's.
+    if cfg!(inf_canary_root_read_row_first) {
+        let mut rest = frame.edits;
+        for edit in 0..frame.count {
+            let (_, _, behind) = split_edit(rest).ok_or(RootDecodeError::Overrun { edit })?;
+            rest = behind;
+        }
     }
     let mut rest = frame.edits;
     let mut own = false;

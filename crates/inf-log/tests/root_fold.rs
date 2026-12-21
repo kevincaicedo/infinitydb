@@ -93,7 +93,8 @@ impl Reference {
     /// The refusal of `edit` at this place, and `None` where it stands.
     /// `left` are the names the frame's earlier edits dropped.
     fn refusal(&self, edit: &Drawn, left: &[Object]) -> Option<OutOfPlace> {
-        let Some((owner, ..)) = self.owner else { return Some(OutOfPlace::Unborn) };
+        // Ahead of a birth the frame's epoch refuses it, and no edit is judged.
+        let (owner, ..) = self.owner?;
         let live = |id: u64| self.live.iter().find(|live| live.id == id);
         let at = Lsn::from_u64;
         match edit {
@@ -102,9 +103,13 @@ impl Reference {
                 (taken || epoch + 1 != owner)
                     .then_some(OutOfPlace::CountedOrder { epoch: RootEpoch(*epoch), end: at(*end) })
             }
-            Drawn::Create { section, .. } => self.mark.filter(|mark| mark >= section).map(|mark| {
-                OutOfPlace::SectionMinted { section: SectionId(*section), mark: SectionId(mark) }
-            }),
+            Drawn::Create { section, .. } => [self.mark.unwrap_or(0)]
+                .into_iter()
+                .find(|mark| mark >= section)
+                .map(|mark| OutOfPlace::SectionMinted {
+                    section: SectionId(*section),
+                    mark: SectionId(mark),
+                }),
             Drawn::Ckpt { section, adds, .. } => {
                 if live(*section).is_none() {
                     return Some(OutOfPlace::SectionNotLive { section: SectionId(*section) });
@@ -496,7 +501,8 @@ proptest! {
                 Some((_, format)) if format != 4 => {
                     Err(RootDecodeError::FormatEpoch { found: format })
                 }
-                None if epoch != owner => Err(RootDecodeError::FrameEpoch {
+                // A frame ahead of a birth is refused by its epoch, whatever it states.
+                None if epoch != owner || owner == 0 => Err(RootDecodeError::FrameEpoch {
                     found: RootEpoch(epoch),
                     expected: RootEpoch(owner),
                 }),
@@ -583,10 +589,19 @@ fn each_refusal_of_the_fold_is_reached_and_changes_nothing() {
     assert_eq!(apply(&mut fresh, 0, 1, &[own(2, 4)]).0, epoch(2, 1), "the edit's own epoch");
     assert_eq!(apply(&mut fresh, 0, 2, &[own(1, 4)]).0, epoch(2, 1), "the header's epoch");
     assert_eq!(apply(&mut fresh, 0, 1, &[RootEdit::Yield { epoch: RootEpoch(1) }]).0, epoch(1, 0));
-    // A frame of epoch 0 is no root's first either: nobody owns its edits.
+    // A frame of epoch 0 is no root's first either: nobody owns its edits,
+    // and the frame's test answers ahead of any edit's.
     let segment = RootEdit::Segment { upto: Lsn::from_u64(1 << 32) };
-    let unborn = RootDecodeError::OutOfPlace { edit: 0, tag: 14, why: OutOfPlace::Unborn };
-    assert_eq!(apply(&mut fresh, 0, 0, &[segment]).0, Err(unborn));
+    assert_eq!(
+        apply(&mut fresh, 0, 0, &[segment]).0,
+        epoch(0, 0),
+        "A FRAME AHEAD OF ANY OWN WAS TAKEN"
+    );
+    assert_eq!(
+        apply(&mut fresh, 0, 0, &[unfolded(13)]).0,
+        epoch(0, 0),
+        "ahead of an unfolded kind"
+    );
     for format in [0, 3, 5, u32::MAX] {
         let refusal = Err(RootDecodeError::FormatEpoch { found: format });
         assert_eq!(apply(&mut fresh, 0, 1, &[own(1, format)]).0, refusal);
@@ -627,15 +642,15 @@ fn a_name_is_held_dropped_only_once_no_live_section_names_it() {
     let (old, new): (&'static [ObjectRef], &'static [ObjectRef]) =
         (Box::leak(Box::new([image(1)])), Box::leak(Box::new([image(2)])));
     let (mut fold, mut at) = born();
-    created(&mut fold, &mut at, 0, 1);
     created(&mut fold, &mut at, 1, 1);
+    created(&mut fold, &mut at, 2, 1);
     // One image that every section's `ckpt` of the frame names.
-    landed(&mut fold, &mut at, &[ckpt(0, old, &[]), ckpt(1, old, &[])]);
+    landed(&mut fold, &mut at, &[ckpt(1, old, &[]), ckpt(2, old, &[])]);
     // The `ckpt` arm: the first section leaves it, the second still names it.
-    landed(&mut fold, &mut at, &[ckpt(0, new, old)]);
+    landed(&mut fold, &mut at, &[ckpt(1, new, old)]);
     assert_eq!(fold.dropped().count(), 0, "a live section names the image");
     assert!(fold.names(image(1)));
-    landed(&mut fold, &mut at, &[ckpt(1, new, old)]);
+    landed(&mut fold, &mut at, &[ckpt(2, new, old)]);
     assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(1)]);
     // The `drop` arm: a section ends while another names its image.
     let end = |section| RootEdit::Drop {
@@ -643,9 +658,9 @@ fn a_name_is_held_dropped_only_once_no_live_section_names_it() {
         end: Lsn::from_u64(9),
         drops: ObjectList::EMPTY,
     };
-    landed(&mut fold, &mut at, &[end(0)]);
-    assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(1)], "section 1 names image 2");
     landed(&mut fold, &mut at, &[end(1)]);
+    assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(1)], "section 2 names image 2");
+    landed(&mut fold, &mut at, &[end(2)]);
     assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(1), image(2)]);
     // A dropped name stays until its file is seen deleted, and only then.
     assert!(fold.seen_deleted(image(1)));
@@ -738,8 +753,18 @@ fn an_edit_out_of_its_place_refuses_its_frame() {
         let (last, ahead) = edits.split_last().unwrap();
         let refusal =
             RootDecodeError::OutOfPlace { edit: ahead.len() as u32, tag: last.tag(), why };
-        assert_eq!(apply(&mut fold, at, 2, edits).0, Err(refusal));
+        assert_eq!(
+            apply(&mut fold, at, 2, edits).0,
+            Err(refusal),
+            "AN EDIT OUT OF ITS PLACE STOOD"
+        );
     }
+    // An edit at a time: one out of its place at 0 answers ahead of a kind
+    // the build does not fold at 1.
+    let why = OutOfPlace::YieldEpoch { epoch: RootEpoch(3) };
+    let refusal = RootDecodeError::OutOfPlace { edit: 0, tag: 15, why };
+    let edits = [RootEdit::Yield { epoch: RootEpoch(3) }, unfolded(13)];
+    assert_eq!(apply(&mut fold, at, 2, &edits).0, Err(refusal));
     assert_eq!(fold, before, "nothing of a refused frame landed");
     // The edges that stand: an equal start and end, the next id, and an
     // extent added again after its drop.
@@ -747,6 +772,25 @@ fn an_edit_out_of_its_place_refuses_its_frame() {
         [counted(1, 4), create(5), ckpt(3, 7, &extent, &[]), ckpt(5, 5, &third, &[]), end(5)];
     landed(&mut fold, &mut at, &stands);
     assert_eq!(fold.mark(), Some(SectionId(5)));
+}
+
+/// The mark is 0 while no id is minted, so no section has id 0: a root's
+/// first `create` states one above it.
+#[test]
+fn a_create_of_id_0_is_at_the_mark() {
+    let (mut fold, at) = born();
+    let create = |section| RootEdit::Create {
+        section: SectionId(section),
+        start: Lsn::from_u64(5),
+        namespace: NsId(1),
+        partition: 0,
+    };
+    let why = OutOfPlace::SectionMinted { section: SectionId(0), mark: SectionId(0) };
+    let refusal = RootDecodeError::OutOfPlace { edit: 0, tag: 3, why };
+    assert_eq!(apply(&mut fold, at, 1, &[create(0)]).0, Err(refusal), "ID 0 WAS MINTED");
+    assert_eq!(fold.mark(), None);
+    assert_eq!(apply(&mut fold, at, 1, &[create(1)]).0, Ok(()));
+    assert_eq!(fold.mark(), Some(SectionId(1)));
 }
 
 #[test]
@@ -765,16 +809,16 @@ fn a_spent_counted_row_is_forgotten_at_the_landing_that_spends_it() {
         *at += length;
         landed(fold, at, &[counted(next - 1, end)]);
     };
-    created(&mut fold, &mut at, 0, 5);
+    created(&mut fold, &mut at, 1, 5);
     landed(&mut fold, &mut at, &[counted(0, 10)]);
     life(&mut fold, &mut at, 20);
     assert_eq!(rows(&fold), [(0, 10), (1, 20)], "no row's end is below the live start");
     // The section ends: with no live start every row but the last is spent,
     // and a section created in the same frame, below both, brings none back.
     let end =
-        RootEdit::Drop { section: SectionId(0), end: Lsn::from_u64(9), drops: ObjectList::EMPTY };
+        RootEdit::Drop { section: SectionId(1), end: Lsn::from_u64(9), drops: ObjectList::EMPTY };
     let create = RootEdit::Create {
-        section: SectionId(1),
+        section: SectionId(2),
         start: Lsn::from_u64(3),
         namespace: NsId(1),
         partition: 0,

@@ -286,6 +286,12 @@ fn an_edit_s_rows_answer_in_order() {
     assert_eq!(refused(&ckpt(&[(9, 1)], &good)), bad(9), "the first list's kinds");
     assert_eq!(refused(&ckpt(&good, &[(8, 1)])), bad(8), "the second list's kinds");
     assert_eq!(refused(&ckpt(&descending, &[(8, 1)])), bad(8), "each kind, then each order");
+    // An edit at a time: the first faulty edit answers by its own first row,
+    // whatever row a later edit fails. Edit 1 states a body past `len`.
+    let first = edit(4, &[vec![0; 24], list(&descending), list(&good)].concat());
+    let past = [vec![14], 100u32.to_le_bytes().to_vec(), vec![0; 3]].concat();
+    let both = frame(AT, 2, &[first, past].concat());
+    assert_eq!(refused(&both), unsorted, "A LATER EDIT ANSWERED AHEAD OF THE FIRST FAULTY ONE");
     // A lease's class is read behind its list's bound and its bytes.
     let lease = |count: u32, items: &[u8]| {
         let mut body = [vec![0; 17], count.to_le_bytes().to_vec(), items.to_vec()].concat();
