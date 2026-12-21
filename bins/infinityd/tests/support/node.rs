@@ -1313,6 +1313,7 @@ fn pick_port(dir: &Path, wait: Duration) -> Result<u16, NodeError> {
         .unwrap_or(PORTS.end - 1);
     let free = (last + 1..PORTS.end).chain(PORTS.start..=last).find(|port| {
         let at = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
+        // nextest-clock: a poll's interval; the range bounds the loop, and past it is "taken"
         TcpStream::connect_timeout(&at, PORT_PROBE)
             .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
     });
