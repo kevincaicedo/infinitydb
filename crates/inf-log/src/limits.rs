@@ -278,6 +278,27 @@ const fn root_edit_bytes(tag: u8) -> u32 {
     }
 }
 
+/// A birth's one frame, an `own` alone, in bytes (ADR-0225 D2). Owner: the
+/// root's codec. Crossing: a root whose first frame failed and whose file is
+/// longer is no torn birth, and its open is refused, `RootHeadLost`.
+pub const ROOT_OWN_FRAME_BYTES: u32 = ROOT_FRAME_HEADER_BYTES + root_edit_bytes(1);
+
+const _: () = assert!(ROOT_OWN_FRAME_BYTES == 65, "a birth's frame is the own edit's own");
+
+/// The checksums an open sums above a root's failed frame, a count of
+/// places (ADR-0225 D4): two an edit of a frame, since an engine's own torn
+/// frame can spell a head an edit. Owner: the open's read. Crossing: a
+/// typed refusal of the open, `RootLostBlock`, with nothing cut: a read
+/// that stops there holds no proof of a tear.
+pub const ROOT_BEHIND_READS_MAX: u32 = 2 * ROOT_FRAME_EDITS_MAX;
+
+const _: () = assert!(ROOT_BEHIND_READS_MAX == 8_192, "two places an edit of a frame");
+
+/// The places one step of an open reads above a root's failed frame, in
+/// bytes (ADR-0225 D4). Owner: the open's read. Crossing: pacing, the next
+/// places are the next step's.
+pub const ROOT_OPEN_SCAN_BYTES_SLICE: u32 = 64 << 10;
+
 /// A `drop` edit with no object: its header and its body's fixed part.
 const ROOT_DROP_EDIT_BYTES: u32 = root_edit_bytes(9);
 

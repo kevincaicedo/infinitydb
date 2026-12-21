@@ -38,12 +38,17 @@
 
 mod edit;
 mod fold;
+mod open;
 mod read;
 mod write;
 
 pub use edit::{ListRefused, ObjectList, RootEdit, SectionList};
 pub(crate) use edit::{OBJECT_ITEM_BYTES, body_fixed_bytes};
 pub use fold::{CountedRow, RootFold, RootOwner, RootSection};
+pub use open::{
+    OpenRefused, RootFileRead, RootKeptFrame, RootOpenRead, RootReadStep, RootWants, RootWindow,
+    Stated,
+};
 pub use read::{
     BoundRow, FailedFrame, FrameRead, OutOfPlace, RootDecodeError, RootEdits, RootFrame, read_frame,
 };

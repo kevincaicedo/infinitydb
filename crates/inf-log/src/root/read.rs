@@ -223,7 +223,7 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(field.try_into().ok()?))
 }
 
-fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+pub(super) fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
     let field = bytes.get(offset..offset.checked_add(8)?)?;
     Some(u64::from_le_bytes(field.try_into().ok()?))
 }
@@ -254,9 +254,16 @@ pub fn read_frame(bytes: &[u8], at: u64) -> FrameRead<'_> {
     }
 }
 
-/// The five failed frames, in order. Answers the frame its bytes hold,
-/// its edits not yet read.
-fn framed(bytes: &[u8]) -> Result<RootFrame<'_>, FailedFrame> {
+/// A frame's bytes by its `len`, header in, and the checksum its header
+/// states over them.
+pub(super) struct Spanned<'a> {
+    frame: &'a [u8],
+    stated: u32,
+}
+
+/// The first four of the five failed frames, in order: what is left to
+/// read of a frame they pass is its checksum, a sum over its `len` bytes.
+pub(super) fn spanned(bytes: &[u8]) -> Result<Spanned<'_>, FailedFrame> {
     let short = FailedFrame::ShortHeader { remaining_bytes: bytes.len() };
     let header = bytes.get(..ROOT_FRAME_HEADER_BYTES as usize).ok_or(short)?;
     let magic: [u8; 4] = header.get(..4).and_then(|magic| magic.try_into().ok()).ok_or(short)?;
@@ -270,7 +277,15 @@ fn framed(bytes: &[u8]) -> Result<RootFrame<'_>, FailedFrame> {
     let past = FailedFrame::LenPastEnd { len, remaining_bytes: bytes.len() };
     let end = (ROOT_FRAME_UNCOUNTED_BYTES as usize).checked_add(len as usize).ok_or(past)?;
     let frame = bytes.get(..end).ok_or(past)?;
-    let covered = frame.get(ROOT_FRAME_UNCOUNTED_BYTES as usize..).ok_or(past)?;
+    Ok(Spanned { frame, stated })
+}
+
+/// The five failed frames, in order. Answers the frame its bytes hold,
+/// its edits not yet read.
+fn framed(bytes: &[u8]) -> Result<RootFrame<'_>, FailedFrame> {
+    let short = FailedFrame::ShortHeader { remaining_bytes: bytes.len() };
+    let Spanned { frame, stated } = spanned(bytes)?;
+    let covered = frame.get(ROOT_FRAME_UNCOUNTED_BYTES as usize..).ok_or(short)?;
     let computed = crc32c(covered);
     if computed != stated {
         return Err(FailedFrame::Crc { stated, computed });

@@ -3150,6 +3150,9 @@ ordered_rows=(
   # An edit that cannot stand at its place refuses its frame (ADR-0225 D2). Planted, the
   # fold has no place test: such an edit lands, or changes nothing.
   "inf_canary_root_fold_lands_out_of_place crate-test inf-log test:root_fold an_edit_out_of_its_place_refuses_its_frame AN EDIT OUT OF ITS PLACE STOOD"
+  # A whole frame above a root's failed frame whose `durable` is past it states it durable:
+  # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
+  "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
   # A root begins with its `own` (ADR-0225 D2). Planted, the fold takes a frame of epoch 0
   # while it has no owner.
   "inf_canary_root_fold_ownerless crate-test inf-log test:root_fold each_refusal_of_the_fold_is_reached_and_changes_nothing A FRAME AHEAD OF ANY OWN WAS TAKEN"
