@@ -165,12 +165,13 @@ impl Client {
         Client(c)
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         self.0.write_all(&resp(parts)).expect("write");
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         while !reply.ends_with(b"\r\n") {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             reply.push(byte[0]);
         }
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));

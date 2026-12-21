@@ -389,7 +389,7 @@ pub fn candidate() -> Option<NodeBinary> {
 /// Spawns `bin` on an explicit `port` and waits for readiness. `Err`
 /// carries the story when the process exits before answering `PING`
 /// (its status and log tail); a process that neither answers nor exits
-/// within 30 s panics with the log tail. A `PONG` is only readiness when
+/// within the hang bound panics with the log tail. A `PONG` is only readiness when
 /// `INFO server:process_id` names the spawned child (batch 61): a foreign
 /// node already on the port answers first, before the child reaches its
 /// owned-port refusal, and pre-fix the test was silently paired with it.

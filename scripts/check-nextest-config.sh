@@ -77,10 +77,13 @@
 #            inside a loop a `Deadline` bounds. A wait position is the
 #            argument of `set_read_timeout(`, `set_write_timeout(`,
 #            `recv_timeout(` or `wait_timeout(`, the second of
-#            `connect_timeout(`, the right side of a `+` or `.checked_add(` on
+#            `connect_timeout(` and `wait_timeout_while(`, the right side of a
+#            comparison with `.duration_since(` an `Instant`, the right side of a `+` or `.checked_add(` on
 #            `Instant::now()`, on a name a `let` binds to it or on a call of a
 #            function of the file that returns `Instant`, and the right side of
-#            a comparison with `.elapsed()`. Red too unless marked: a literal
+#            a comparison with `.elapsed()`. Red too unless marked: a
+#            `for _ in 0..` loop whose body sleeps (a deadline spelled as a
+#            count of naps), a literal
 #            but 0 as the milliseconds of a `libc::poll(`, a `const`
 #            or `static` of type `Duration`, a `Deadline::subject(`, and the
 #            value after a `--shutdown-timeout-ms` or `TAIL-STALL-TIMEOUT`
@@ -100,14 +103,22 @@
 #            is red unless a `nextest-clock: <reason>` marker binds it. The
 #            reason says why it is no wall-clock bound: printed; an engagement
 #            above zero; an order; an identity among the product's own times; a
-#            namespace's `ns` (the style's abbreviation); a residue subject. A
+#            namespace's `ns` (the style's abbreviation). A marker whose
+#            reason says `subject`, of whatever form, is a subject bound too,
+#            and its test runs alone. A
 #            name a `let` binds to `.elapsed()` (alone or with a conversion:
 #            `.as_secs_f64()`, `.as_millis()`) in the file, on either side of
 #            `<`, `<=`, `>` or `>=`, is red unless a `nextest-clock: <reason>`
 #            marker binds the comparison's line. A wait takes `hang::Deadline`
 #            or `hang::HANG`, a stated value `hang::STOP_DEADLINE_MS` or
 #            `hang::STALL_MS` (ADR-0240 D2). Whether a marked bound is the
-#            test's subject is review's: no text scan decides it.
+#            test's subject is review's: no text scan decides it. Review's too,
+#            as the scan does not read them (CR-A240-06): a deadline from
+#            `SystemTime`, from an `Instant` held in a field, a parameter or a
+#            tuple, or by `checked_sub`, `.add(` or `.lt(`; `park_timeout`; a
+#            `poll(` imported by name, or given a name; a counted loop whose
+#            counter is named; one sleep before the verdict; a stop flag passed
+#            through a `let`; and a type or an alias in `Deadline`'s place.
 #   marker   the markers are six words, `nextest-group`, `nextest-in-process`,
 #            `nextest-alone`, `nextest-stall-default`, `nextest-long` and
 #            `nextest-clock`, each a
@@ -831,6 +842,9 @@ for path in scanned:
 # ---- D2: a test's waits take one hang bound ------------------------------------
 HELPER = Path("bins/infinityd/tests/support/hang.rs")
 HANG_ARGUMENT = re.compile(r"[&*]*(?:(?:\w+::)*HANG|[\w.:&\[\]()]+\.left\(\))")
+NAP_LOOP = re.compile(r"\bfor\s+_\w*\s+in\s+0\s*\.\.=?[^{;]*\{")
+WAIT_WHILE = re.compile(r"\bwait_timeout_while\s*\(")
+STOP_FLAG = "--shutdown-timeout-ms="
 POLL_CALL = re.compile(r"\blibc::poll\s*\(")
 WAIT_CALL = re.compile(r"\b(?:set_read_timeout|set_write_timeout|recv_timeout|wait_timeout|connect_timeout)\s*\(")
 INSTANT_NOW = r"(?:\w+::)*Instant::now\(\)"
@@ -839,6 +853,8 @@ LET = r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*"
 ELAPSED = r"\.elapsed\(\)(?:\s*\.\w+\(\))*"
 LET_ELAPSED = re.compile(LET + r"[^;{}]*?" + ELAPSED + r"\s*;")
 COMPARE = r"(?<![-=<>])(?:<=|>=|<|>)(?![<>])"
+SINCE = re.compile(r"\.(?:saturating_)?duration_since\((?!\s*(?:\w+::)*UNIX_EPOCH)[^()]*(?:\(\))?\)"
+                   r"(?:\s*\.\w+\(\))*\s*" + COMPARE)
 DURATION_CONST = re.compile(r"\b(?:const|static)\s+(?:mut\s+)?\w+\s*:\s*(?:\w+::)*Duration\s*=")
 SUBJECT = re.compile(r"\bDeadline::subject\s*\(")
 STATED = re.compile(r'(?<![A-Za-z0-9_])b?"(--shutdown-timeout-ms|TAIL-STALL-TIMEOUT)"')
@@ -886,6 +902,15 @@ def hang_bound(text):
     return HANG_ARGUMENT.fullmatch(some.group(1) if some else text) is not None
 
 
+def block_end(code, at):
+    """The offset past the `}` of the block whose body begins at `at`."""
+    depth = 1
+    while depth and at < len(code):
+        depth += {"{": 1, "}": -1}.get(code[at], 0)
+        at += 1
+    return at
+
+
 def clock_sites(here):
     """Each clock form of a file that is not the hang bound's: (the offsets of the
     lines a marker may sit above, the kind, what it is)."""
@@ -897,6 +922,19 @@ def clock_sites(here):
         clock.positions += 1
         if not given or not hang_bound(given[-1]):
             sites.append(((call.start(),), "wait", f"`{call.group().rstrip('( ')}` takes no hang bound"))
+    for loop in NAP_LOOP.finditer(code):
+        if re.search(r"\bsleep\s*\(", code[loop.end():block_end(code, loop.end())]):
+            clock.positions += 1
+            sites.append(((loop.start(),), "wait", "a counted loop that sleeps is a deadline"))
+    for read in SINCE.finditer(code):
+        clock.positions += 1
+        if not hang_bound(code[read.end():argument_end(code, read.end())]):
+            sites.append(((read.start(),), "wait", "`.duration_since` compared with no hang bound"))
+    for call in WAIT_WHILE.finditer(code):
+        clock.positions += 1
+        given = arguments(code, call.end())
+        if len(given) < 2 or not hang_bound(given[1]):
+            sites.append(((call.start(),), "wait", "`wait_timeout_while` takes no hang bound"))
     for call in POLL_CALL.finditer(code):
         clock.positions += 1
         given = arguments(code, call.end())
@@ -939,6 +977,8 @@ def clock_sites(here):
         sites.append(((begin, key.start()), kind, f"`{key.group(1)}` is stated as {text[:40]}, not `hang::{name}`"))
     for start, end, token in here.strings:
         text = here.text[start + len(token):end - (len(token) - token.find('"') if '"' in token else 1)]
+        if text.startswith(STOP_FLAG):
+            sites.append(((start,), "stop", f"`{text[:40]}` states a stop value in one string"))
         if TIME_FIELD.fullmatch(text):
             sites.append(((start,), "field", f'"{text}" names a time the product measured'))
     return sites
@@ -967,11 +1007,7 @@ def runs_alone(path, line):
         at = sum(len(text) + 1 for text in here.code[:number])
         begin = re.compile(r"\bfn\s+" + re.escape(test[-1]) + r"\b").search(here.blanked, at)
         body = here.blanked.find("{", begin.end())
-        depth, at = 1, body + 1
-        while depth and at < len(here.blanked):
-            depth += {"{": 1, "}": -1}.get(here.blanked[at], 0)
-            at += 1
-        if number <= line <= here.blanked.count("\n", 0, at):
+        if number <= line <= here.blanked.count("\n", 0, block_end(here.blanked, body + 1)):
             return True
     return False
 
@@ -1007,7 +1043,7 @@ for path in scanned:
         elif kind == "stall" and not reason.startswith("provokes"):
             red(f"{shown}: a stated stall value's marker begins `provokes`: the test provokes the "
                 f"stall, or states `hang::STALL_MS` ({reason[:40]!r})")
-        elif kind in ("subject", "stop") and not runs_alone(path, lines[0]):
+        elif (kind in ("subject", "stop") or re.search(r"\bsubject\b", reason)) and not runs_alone(path, lines[0]):
             red(f"{shown}: a subject bound not alone: its test or target carries no "
                 "`nextest-alone:` marker")
     for number, _ in marks.values():

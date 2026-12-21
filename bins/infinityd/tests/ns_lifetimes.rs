@@ -176,12 +176,13 @@ fn resp(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// One simple-line reply to `parts`.
+#[track_caller]
 fn line(c: &mut TcpStream, parts: &[&[u8]]) -> String {
     c.write_all(&resp(parts)).expect("write");
     let mut reply = Vec::new();
     let mut byte = [0u8; 1];
     while !reply.ends_with(b"\r\n") {
-        c.read_exact(&mut byte).expect("read");
+        hang::read_reply(c, &mut byte);
         reply.push(byte[0]);
     }
     String::from_utf8_lossy(&reply).into_owned()
@@ -264,13 +265,14 @@ fn a_tiered_create_refused_after_its_catalog_swap_is_not_served_after_a_cut() {
 
 /// `INF.NS INFO name`'s `id` on `c`: the reply read whole, up to a `PING`'s
 /// answer sent behind it.
+#[track_caller]
 fn ns_id(c: &mut TcpStream, name: &[u8]) -> u32 {
     c.write_all(&resp(&[b"INF.NS", b"INFO", name])).expect("write");
     c.write_all(&resp(&[b"PING"])).expect("write");
     let mut raw = Vec::new();
     let mut byte = [0u8; 1];
     while !raw.ends_with(b"+PONG\r\n") {
-        c.read_exact(&mut byte).expect("read");
+        hang::read_reply(c, &mut byte);
         raw.push(byte[0]);
         assert!(raw.len() < 1 << 16, "an INF.NS INFO reply of bounded size");
     }
@@ -443,12 +445,13 @@ fn tier_files(dir: &Path, id: u32) -> usize {
 }
 
 /// `field` of `INFO section`'s reply on `c`, as a number.
+#[track_caller]
 fn info_field(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
     c.write_all(&resp(&[b"INFO", section])).expect("write");
     let header = line_raw(c);
     let len: usize = header.trim_start_matches('$').trim().parse().expect("a bulk length");
     let mut body = vec![0u8; len + 2];
-    c.read_exact(&mut body).expect("read");
+    hang::read_reply(c, &mut body);
     let text = String::from_utf8_lossy(&body).into_owned();
     text.lines()
         .find_map(|line| line.strip_prefix(&format!("{field}:")))
@@ -458,11 +461,12 @@ fn info_field(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
         .expect("a number")
 }
 
+#[track_caller]
 fn line_raw(c: &mut TcpStream) -> String {
     let mut reply = Vec::new();
     let mut byte = [0u8; 1];
     while !reply.ends_with(b"\r\n") {
-        c.read_exact(&mut byte).expect("read");
+        hang::read_reply(c, &mut byte);
         reply.push(byte[0]);
     }
     String::from_utf8_lossy(&reply).into_owned()

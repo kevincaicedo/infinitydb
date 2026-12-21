@@ -30,7 +30,7 @@ mod node;
 
 use node::{Node, NodeBinary};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -143,11 +143,13 @@ impl Client {
         wire
     }
 
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         self.0.write_all(&Client::wire(parts)).expect("write");
         self.reply()
     }
 
+    #[track_caller]
     fn reply(&mut self) -> Vec<u8> {
         let mut reply = self.read_line();
         if reply[0] == b'$' && !reply.starts_with(b"$-1") {
@@ -156,27 +158,30 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("payload");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn read_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         while !line.ends_with(b"\r\n") {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             line.push(byte[0]);
         }
         line
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
+    #[track_caller]
     fn info(&mut self, section: &str) -> String {
         String::from_utf8(self.call(&[b"INFO", section.as_bytes()])).expect("INFO is text")
     }
