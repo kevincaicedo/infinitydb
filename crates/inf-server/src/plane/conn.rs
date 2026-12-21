@@ -1264,7 +1264,14 @@ impl Conn {
             // The offer is owed while no send is in flight; with one, the
             // bytes wait on the client's read, and so does whatever is queued
             // behind them.
-            HeadWait::Destination => !*send_inflight || (flushing && unparsed),
+            HeadWait::Destination => {
+                !*send_inflight
+                    || (flushing && unparsed)
+                    // Canary: a wait on the client's read is the server's.
+                    || cfg!(inf_canary_reply_destination_exempt)
+                    // Canary: a command queued behind the head exempts it.
+                    || (cfg!(inf_canary_reply_queue_exempts) && !queue.is_empty())
+            }
         };
         if stalled || owed {
             return Idleness::Serving { since_ms: *last_active_ms };
