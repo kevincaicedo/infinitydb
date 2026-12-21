@@ -21,7 +21,7 @@
 //!   behavior for one client on one server, so the oracle diff stays
 //!   byte-exact through `execute` alone.
 //! - **[`PubSubCell`]**: the per-cell registries — local subscriber lists
-//!   and the reserved sets of subscriptions not yet confirmed (ADR-0218 D1),
+//!   and the reserved sets of subscriptions not yet confirmed (ADR-0248 D1),
 //!   owner-side per-cell subscriber counts, the replicated pattern index —
 //!   with incremental byte accounting (L5). All maps are `BTreeMap` and a
 //!   name's connections an ordered set (ADR-0248 D3): iteration order is
@@ -329,7 +329,7 @@ pub(crate) enum Matched<'p> {
 
 /// One delivery frame, a push in RESP3: `[message, channel, payload]`, or
 /// `[pmessage, pattern, channel, payload]`. The frame it fills is opened for
-/// a delivery target alone (ADR-0218 D1).
+/// a delivery target alone (ADR-0248 D1).
 pub(crate) fn write_message(
     frame: MessageFrame<'_>,
     matched: Matched<'_>,
@@ -441,7 +441,7 @@ const LIST_ENTRY_OVERHEAD: usize = 122;
 /// The same for each further connection of an entry.
 const MEMBER_OVERHEAD: usize = 16;
 
-/// A subscription between its dispatch and its confirm step (ADR-0218 D1):
+/// A subscription between its dispatch and its confirm step (ADR-0248 D1):
 /// its connection is in the reserved set of every name it adds and a
 /// delivery target of none. [`PubSubCell::reserve`] makes it and
 /// [`PubSubCell::commit`], the delivery lists' one adder, spends it.
@@ -484,7 +484,7 @@ impl<K: Copy> Reservation<K> {
 }
 
 /// A connection the delivery lists hold for one name: what a push is
-/// written for (ADR-0218 D1). Its fields are this file's, so only the lists'
+/// written for (ADR-0248 D1). Its fields are this file's, so only the lists'
 /// walk makes one, one a registration. `'w` is the walk's one call of its
 /// closure, so a target is spent inside it and none outlives a suspension.
 #[derive(Debug)]
@@ -685,7 +685,7 @@ impl<K> LocalNames<K> {
         LocalNames { receiving: BTreeMap::new(), reserved: BTreeMap::new() }
     }
 
-    /// The one emptiness a transition is judged by (ADR-0218 D1): whether
+    /// The one emptiness a transition is judged by (ADR-0248 D1): whether
     /// the cell bears `name` in its delivery list or its reserved set, so no
     /// 1→0 ships while a reservation's 0→1 stands.
     fn bears(&self, name: &[u8]) -> bool {
@@ -930,7 +930,7 @@ impl<K: Copy + Ord> PubSubCell<K> {
 
     /// Whether a fan for `channel` meets a subscription not yet confirmed,
     /// to the channel or to a pattern matching it: the publish is ordered
-    /// before it (ADR-0218 D1).
+    /// before it (ADR-0248 D1).
     pub(crate) fn meets_reserved(&self, channel: &[u8]) -> bool {
         let (channels, patterns) = (&self.channel_names.reserved, &self.pattern_names.reserved);
         (!channels.is_empty() && channels.contains_key(channel))
@@ -1019,7 +1019,7 @@ impl<K: Copy + Ord> PubSubCell<K> {
     }
 
     /// How many of this cell's connections a `PUBLISH` to `channel` counts for the channel
-    /// (ADR-0218 A2), `None` where the list's number is past its members.
+    /// (ADR-0248 D4), `None` where the list's number is past its members.
     pub(crate) fn receivers(&self, channel: &[u8]) -> Option<u32> {
         self.meter.lookup();
         self.channel_names.receiving.get(channel).map_or(Some(0), NameList::receivers)

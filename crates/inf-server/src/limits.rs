@@ -576,8 +576,8 @@ pub const BOOT_FILE_OP_CHARGE_BYTES: u64 = 128 << 10;
 /// window for each failed retry.
 pub const ACCEPT_RETRY: Nanos = Nanos::from_millis(100);
 
-/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0218
-/// A2). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
+/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0248
+/// D4). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
 /// leg, or the next poll, takes the rest.
 // Canary: one leg asks a whole command's names.
 pub const NUMSUB_LEG_NAMES: usize =

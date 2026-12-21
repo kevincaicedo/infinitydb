@@ -2537,14 +2537,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// Names this cell holds reserved for a subscription not yet confirmed
-    /// (ADR-0218 D1): between two of its iterations, one whose delta a peer
+    /// (ADR-0248 D1): between two of its iterations, one whose delta a peer
     /// has not acknowledged. The simulator's engagement counter reads it.
     pub fn pubsub_reserved_names_for_sim(&self) -> usize {
         self.shared.pubsub.borrow().reserved_names()
     }
 
     /// How far this cell's delivery lists stand from its connections
-    /// (ADR-0218 A2), read whole between two iterations: the lists whose
+    /// (ADR-0248 D4), read whole between two iterations: the lists whose
     /// number is not their uncounted members', each connection's names out of
     /// their list or reserved set, and the connections' members their
     /// contexts do not name. A member whose connection is gone counts as

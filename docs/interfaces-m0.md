@@ -1545,7 +1545,13 @@ its confirmations. An `UNSUBSCRIBE` or `PUNSUBSCRIBE` leaves the lists and
 writes its confirmations in one step, then ships its 1→0 deltas and awaits
 their acks before the next command. A cell's 0→1 and 1→0 of a name are
 judged over its delivery list and its reserved set together, so no 1→0 ships
-while a reservation stands. A delivery target's push is written at once,
+while a reservation stands. Each is a set of connections ordered by key, so a
+connection joins, leaves and is found in O(log R) (ADR-0248 D3). A closed
+connection's names leave them `SUBSCRIPTION_SLICE_NAMES` (1,024) a step: the
+first step where its queue is read empty, each later one once the last one's
+1→0 deltas are acknowledged, on a later turn of the cell, one connection a
+turn (ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
+before the first. A delivery target's push is written at once,
 ahead of any later command's reply. `INFO stats` carries
 `pubsub_barrier_holds` (subscribe-family commands the barrier held) and
 `pubsub_reserved_skips` (publishes that met a reservation), each also with a
