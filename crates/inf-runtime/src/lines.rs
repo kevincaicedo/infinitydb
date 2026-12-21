@@ -156,6 +156,13 @@ impl Lines {
         // denylist-allow: standard error's one writer, the process's thread and no cell's.
         std::thread::Builder::new().name(WRITER.to_owned()).spawn(move || {
             for line in lines {
+                // Canary: the writer runs late, which an exit's wait covers. An
+                // exit with none then leaves its line each time: beside a writer
+                // that wakes at once it is a race, lost most times and not all.
+                if cfg!(inf_canary_end_unwaited) {
+                    let (_kept, never) = sync_channel::<()>(1);
+                    let _ = never.recv_timeout(LOOK * 10);
+                }
                 self.write(&line.text, &mut out);
             }
         })?;
