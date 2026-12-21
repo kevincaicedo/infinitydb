@@ -178,11 +178,17 @@ impl<T, X> CappedDeque<T, X> {
         self.backing.get_mut(index)
     }
 
-    /// The front entry returns to its owner; capacity is restored.
+    /// The front entry returns to its owner; capacity is restored. An emptied
+    /// deque starts again at its first slot, so one that stays shallow writes
+    /// the backing's first entries alone, whatever its cap.
     #[must_use = "the popped entry returns to its owner"]
     #[inline]
     pub fn pop_front(&mut self) -> Option<T> {
-        self.backing.pop_front()
+        let front = self.backing.pop_front();
+        if self.backing.is_empty() {
+            self.backing.clear();
+        }
+        front
     }
 
     /// The back entry returns to its owner; capacity is restored: how a
@@ -399,6 +405,20 @@ mod tests {
         assert!(publish(&mut deque, 5), "a pop restores capacity");
         assert_eq!((deque.front(), deque.back()), (Some(&2), Some(&5)));
         assert_eq!(census.row("four").expect("row").high_water, 4);
+    }
+
+    /// A deque that stays shallow writes its first slots alone: once empty it starts again there.
+    #[test]
+    fn an_emptied_deque_starts_again_at_its_first_slot() {
+        let (_census, mut deque) = deque(FOUR);
+        assert!(publish(&mut deque, 0));
+        let first: *const u32 = deque.front().expect("an entry");
+        for value in 1..9 {
+            assert!(publish(&mut deque, value) && deque.pop_front().is_some());
+            assert!(deque.pop_front().is_some() && deque.pop_front().is_none());
+            assert!(publish(&mut deque, value));
+            assert!(core::ptr::eq(first, deque.front().expect("an entry")), "head-reset: {value}");
+        }
     }
 
     #[test]
