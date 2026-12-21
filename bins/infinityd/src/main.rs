@@ -27,12 +27,13 @@
 use std::os::fd::IntoRawFd;
 use std::rc::Rc;
 
+mod cell_clock;
 mod owner_wait;
 mod supervise;
 
 use inf_alloc::BufferPool;
 use inf_fabric::{CellFabric, Mesh, MeshConfig};
-use inf_foundation::time::{Clock, StdClock};
+use inf_foundation::time::Clock;
 use inf_foundation::{CellId, KeyHasher};
 use inf_runtime::limits::PARK_CEILING_MAX;
 use inf_runtime::lines::{self, LINE_LATE, say};
@@ -40,6 +41,8 @@ use inf_runtime::net::{bound_port, listen_reuseport, pin_current_thread};
 use inf_runtime::{BackendDriver, CellLoop, EndsOnPanic, LoopConfig, ParkCeiling};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, StoreConfig};
+
+use crate::cell_clock::CellClock;
 
 /// How often (iterations) each cell refreshes its INFO stats snapshot.
 const STATS_EVERY: u64 = 1024;
@@ -1451,20 +1454,13 @@ fn cell_main(
     }
 
     node.process_board.replace(Some(std::sync::Arc::clone(&wiring.process_board)));
-    // Wall-clock anchor (M1-S03): the system clock is read ONCE here, at the
-    // cell clock's origin (internal ms 0); everything downstream converts
-    // through the anchor (L7 — EXPIREAT/EXAT stay deterministic under DST,
-    // which injects its own anchor).
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "process main thread: the wall-clock anchor, never oracle input"
-    )]
-    let unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    node.wall_anchor.set((0, unix_ms));
-    node.rng_state.set(unix_ms ^ (u64::from(cell) << 48) ^ 0x9E37_79B9_7F4A_7C15);
+    // The cell's one clock, which the loop and the recovery take below, and
+    // its anchor: everything downstream converts through it (L7:
+    // EXPIREAT/EXAT stay deterministic under DST, which injects its own).
+    let clock = CellClock::start();
+    let wall_anchor = clock.wall_anchor();
+    node.wall_anchor.set(wall_anchor);
+    node.rng_state.set(wall_anchor.1 ^ (u64::from(cell) << 48) ^ 0x9E37_79B9_7F4A_7C15);
     node.run_id.set(args.run_id);
     node.tcp_port.set(args.port);
     node.process_id.set(std::process::id());
@@ -1617,7 +1613,7 @@ fn cell_main(
         ..Default::default()
     };
     let mut cell_loop =
-        CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timer_set, executor);
+        CellLoop::new(driver, clock.clone(), pool, config, serve_mark, timer_set, executor);
     // The last of this frame's owners: the kernel may be over the memory of
     // any of those above it.
     let _ends = EndsOnPanic::of(CellId(cell), exit_panicked);
@@ -1631,7 +1627,7 @@ fn cell_main(
         // The bare filesystem is the plane's for the node's life; the
         // boot-read prefetch rides `cfg.recover.boot_prefetch` inside
         // `Recovery` and never escapes it (ADR-0109).
-        plane.begin_recovery(StdSegmentFs, &cfg, cell, StdClock::new().now(), pinned);
+        plane.begin_recovery(StdSegmentFs, &cfg, cell, clock.now(), pinned);
     }
 
     mark(16); // setup:loop — the next publish is drive_recovery's phase 1

@@ -1303,6 +1303,9 @@ ordered_rows=(
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
+  # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
+  # between the two reads (ADR-0111 D2). Planted, the wait is not counted.
+  "inf_canary_anchor_wait_uncounted crate-test infinityd bin a_wait_between_the_clock_and_its_anchor_moves_no_wall_time a cell's wall time is Unix time"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
   # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
   # Planted, each attach table's first install makes one such call: both read 1.
