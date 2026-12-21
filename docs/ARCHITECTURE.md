@@ -337,8 +337,8 @@ The payoff is the simulator: the whole node, all cells included, runs on one
 thread with a virtual clock, simulated sockets and a simulated disk that
 loses, tears and reorders unsynced writes. The same seed gives the same
 execution, byte for byte, so a violation the simulator reports comes with
-the seed that replays it; a panic inside a sweep is not caught, and its
-seed is lost. See [How we know it works](#how-we-know-it-works).
+the seed that replays it; a panic inside a sweep is not caught, and the
+shard's results name its seed. See [How we know it works](#how-we-know-it-works).
 
 ### Memory is the product
 
