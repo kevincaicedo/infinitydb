@@ -172,11 +172,12 @@ pub struct TieredScenario {
     /// M4.5-S37 (ADR-0093 D8): the shadow arm — `CONFIG SET
     /// tiered-shadow-overwrite yes` after the tiered DDL.
     pub shadow: bool,
-    /// Review 2026-08-30, F-L01-02: arm `tier_dir_open_fail` once — the
-    /// first tier-file creation's directory hold is refused (`EMFILE`
-    /// physics). Pre-fix the round carried the dropped writer's header
-    /// write; the driver answered `EBADF` forever and the flush wedged.
-    /// The flush-liveness oracle and the command audit stand on it.
+    /// Review 2026-08-30, F-L01-02: arm `tier_dir_open_fail` once — the first
+    /// tier-file creation's directory hold is refused (an I/O error with no
+    /// errno, standing in for descriptor exhaustion). Pre-fix the round
+    /// carried the dropped writer's header write; the driver answered `EBADF`
+    /// forever and the flush wedged. The flush-liveness oracle and the command
+    /// audit stand on it.
     pub dir_open_fault: bool,
     /// ADR-0117 D2's generator widening (see `DurableScenario`): one
     /// seed in four walks under a 1 KiB section bound, so the tiered

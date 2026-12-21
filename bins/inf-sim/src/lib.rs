@@ -16,11 +16,11 @@
 //! Composition: the **real** `ServerPlane`/`CellLoop` (no sim forks of the
 //! data plane) over [`SimDriver`], a `BackendDriver` whose "network" is
 //! in-memory per-cell byte queues with seeded chunking (random recv split
-//! points exercise the parser's resumability on every run). Simulated
-//! clients live in the harness; a shared [`oracle`] observes every apply
-//! point and replays it against a single-store model — replies must match
-//! byte-for-byte (the single-key linearizability oracle: apply points on a
-//! single thread form a real total order) — and, since ADR-0129, against an
+//! points make frames span reads, which exercises the parser's accumulator).
+//! Simulated clients live in the harness; a shared [`oracle`] observes every
+//! apply point and replays it against a single-store model — replies must
+//! match byte-for-byte (the single-key linearizability oracle: apply points on
+//! a single thread form a real total order) — and, since ADR-0129, against an
 //! independent model written from Redis's documented semantics
 //! (`harness::shadow`), the check the replay cannot be: the replay runs the
 //! product's own `execute` on the product's own store.

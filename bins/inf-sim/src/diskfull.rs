@@ -5,9 +5,10 @@
 //! A seeded churn (fresh inserts interleaved with overwrites — ADR-0062
 //! D9: survivors stay interleaved or the compaction leg is vacuous) runs
 //! against a tiered table with a small `DISK-BUDGET` over the simulated
-//! disk, driving the real MAINTAIN round shape: demote legs → flush →
-//! release → **admission refresh** → compaction under the composed
-//! pressure signal → retirement → unlink. Three phases per seed:
+//! disk, sequencing the MAINTAIN steps itself: demote legs → flush → release →
+//! **admission refresh** → compaction under the composed pressure signal →
+//! retirement → unlink. It does not run the server's round, and it retires
+//! with no MANIFEST published. Three phases per seed:
 //!
 //! 1. **Fill** — churn until the first typed `DISKFULL` refusal. Oracle:
 //!    the composed pressure input is active at that moment (ADR-0063 D3).

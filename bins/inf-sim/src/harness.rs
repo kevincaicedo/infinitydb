@@ -1388,10 +1388,13 @@ impl SimClient {
             3 => vec![b"DEL".to_vec(), key],
             4 => vec![b"EXISTS".to_vec(), key, short],
             5 => vec![b"APPEND".to_vec(), short, value],
-            // H2's class on the memory path (ADR-0098): an over-bound
-            // pair anywhere makes the whole command a typed no-op — the
-            // model and the node must agree, and the content oracle
-            // catches a half-applied prefix.
+            // H2's class on the memory path (ADR-0098): an over-bound pair
+            // anywhere makes the whole command a typed no-op on a single cell
+            // — the model and the node must agree there. A cross-cell `MSET`
+            // skips the bounds pre-pass: it applies each local pair whose
+            // `SET` succeeds and, when none failed, sends each remote pair to
+            // its owner, so it can answer an error after applying some of the
+            // pairs.
             6 => vec![b"MSET".to_vec(), short, value, key, b"v".to_vec()],
             7 => vec![b"MSETNX".to_vec(), short, value, key, b"v".to_vec()],
             8 => vec![b"GETRANGE".to_vec(), short, b"0".to_vec(), b"9223372036854775807".to_vec()],

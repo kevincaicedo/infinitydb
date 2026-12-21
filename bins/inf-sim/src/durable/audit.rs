@@ -320,12 +320,12 @@ pub(super) fn lift_regime_seed_checkpoint(
     Err(format!("lift seed: checkpoint epoch {epoch} never published on every cell"))
 }
 
-/// The plant's oracle after the transition boot (batch 21): every
-/// planted cell lifted exactly the planted residue (the board's
-/// `stale_residue_slacks`), loaded its sidecar, its tree equals the
+/// The plant's oracle after the transition boot: every planted cell lifted at
+/// least one residue (the board's `stale_residue_slacks`; the judge flags only
+/// a cell that lifted none), loaded its sidecar, its tree equals the
 /// scan-derived truth with the planted document in it, the lifted tiered
-/// record and document serve, and the discarded life's residue never
-/// does. A cell that did not lift or load is a vacuous plant — red.
+/// record and document serve, and the discarded life's residue never does. A
+/// cell that did not lift or load is a vacuous plant — red.
 #[allow(clippy::too_many_arguments)] // the scheduler tuple the MiniClient calls need
 pub(super) fn lift_plant_oracle(
     node: &mut Node,
