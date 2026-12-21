@@ -21,7 +21,7 @@ mod hang;
 mod node;
 
 use node::{Node, NodeBinary};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -115,6 +115,7 @@ impl Conn {
         self.read()
     }
 
+    #[track_caller]
     fn read(&mut self) -> Reply {
         let mut line = String::new();
         self.0.read_line(&mut line).expect("read");
@@ -130,7 +131,7 @@ impl Conn {
                     return Reply::Bulk(None);
                 }
                 let mut payload = vec![0u8; usize::try_from(len).expect("len") + 2];
-                self.0.read_exact(&mut payload).expect("bulk");
+                hang::read_reply(&mut self.0, &mut payload);
                 payload.truncate(payload.len() - 2);
                 Reply::Bulk(Some(payload))
             }

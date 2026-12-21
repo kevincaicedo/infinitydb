@@ -143,18 +143,19 @@ fn wire(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// One reply line, then a bulk's payload when the line opens one.
+#[track_caller]
 fn reply(stream: &mut TcpStream) -> Vec<u8> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while !line.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte).expect("read");
+        hang::read_reply(stream, &mut byte);
         line.push(byte[0]);
     }
     if line[0] == b'$' && !line.starts_with(b"$-1") {
         let len: usize =
             std::str::from_utf8(&line[1..line.len() - 2]).expect("utf8").parse().expect("len");
         let mut payload = vec![0u8; len + 2];
-        stream.read_exact(&mut payload).expect("payload");
+        hang::read_reply(stream, &mut payload);
         line.extend_from_slice(&payload);
     }
     line
@@ -291,6 +292,7 @@ impl Churn<'_> {
     /// has none, reading the cell's share from its caps, else a subscriber
     /// to a pattern of its own. A cell that admits a client past the share
     /// it holds is the bound broken where a client sees it.
+    #[track_caller]
     fn keep(&mut self, cell: usize, mut stream: TcpStream) {
         let Some(held) = self.cells[cell].as_mut() else {
             let share = cap_row(&caps(&mut stream), "conn-tasks").entries_max;
@@ -316,7 +318,7 @@ impl Churn<'_> {
             format!("*3\r\n$10\r\npsubscribe\r\n${}\r\n{pattern}\r\n:1\r\n", pattern.len());
         stream.write_all(&wire(&[b"PSUBSCRIBE", pattern.as_bytes()])).expect("write");
         let mut read = vec![0u8; confirmed.len()];
-        stream.read_exact(&mut read).expect("the subscription's confirmation");
+        hang::read_reply(&mut stream, &mut read);
         assert_eq!(read, confirmed.as_bytes(), "PSUBSCRIBE {pattern}");
         held.subscribers.push(stream);
     }
@@ -489,7 +491,7 @@ fn sixty_four_pipelined_dels_answer_exact_counts_within_their_window() {
             .collect();
         fan.write_all(&sets).expect("write");
         let mut oks = vec![0u8; 5 * present(del)];
-        fan.read_exact(&mut oks).expect("the SETs' replies");
+        hang::read_reply(&mut fan, &mut oks);
         assert!(oks == b"+OK\r\n".repeat(present(del)), "DEL {del}'s keys were not all set");
     }
     let dels: Vec<u8> = (0..DELS)

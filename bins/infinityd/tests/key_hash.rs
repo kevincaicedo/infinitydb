@@ -42,7 +42,7 @@ mod hang;
 mod node;
 
 use node::{Node, NodeBinary};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -152,6 +152,7 @@ impl Client {
     }
 
     /// The whole reply (a simple line, or a bulk string with its payload).
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         let deadline = hang::Deadline::hang("the node's loading");
         loop {
@@ -165,12 +166,13 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn call_once(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         self.0.write_all(&resp(parts)).expect("write");
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             reply.push(byte[0]);
             if reply.ends_with(b"\r\n") {
                 break;
@@ -182,12 +184,13 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("bulk");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));

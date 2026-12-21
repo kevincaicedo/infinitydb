@@ -31,7 +31,7 @@ mod node;
 use node::{Node, NodeBinary};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -165,6 +165,7 @@ impl Client {
         Client(c)
     }
 
+    #[track_caller]
     fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
         let deadline = hang::Deadline::hang("the node's loading");
         loop {
@@ -178,11 +179,12 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn read_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            self.0.read_exact(&mut byte).expect("read");
+            hang::read_reply(&mut self.0, &mut byte);
             line.push(byte[0]);
             if line.ends_with(b"\r\n") {
                 return line;
@@ -190,6 +192,7 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn read_reply(&mut self) -> Vec<u8> {
         let mut reply = self.read_line();
         if reply[0] == b'$' && !reply.starts_with(b"$-1") {
@@ -198,18 +201,20 @@ impl Client {
                 .parse()
                 .expect("len");
             let mut payload = vec![0u8; len + 2];
-            self.0.read_exact(&mut payload).expect("payload");
+            hang::read_reply(&mut self.0, &mut payload);
             reply.extend_from_slice(&payload);
         }
         reply
     }
 
+    #[track_caller]
     fn ok(&mut self, parts: &[&[u8]]) {
         let reply = self.call(parts);
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
     /// One pipelined batch: every command's reply, in order.
+    #[track_caller]
     fn pipeline(&mut self, commands: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
         let mut wire = Vec::new();
         for command in commands {

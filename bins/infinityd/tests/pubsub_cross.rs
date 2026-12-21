@@ -94,6 +94,7 @@ fn spawn() -> (Server, u16) {
 
 /// A connection and the cell that accepted it, read from `INFO server`'s
 /// `cell:` line.
+#[track_caller]
 fn connect(port: u16) -> (TcpStream, u16) {
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     c.set_read_timeout(Some(hang::HANG)).expect("timeout");
@@ -103,7 +104,7 @@ fn connect(port: u16) -> (TcpStream, u16) {
     reader.read_line(&mut head).expect("bulk header");
     let len: usize = head.trim().strip_prefix('$').expect("a bulk reply").parse().expect("length");
     let mut body = vec![0u8; len + 2];
-    reader.read_exact(&mut body).expect("INFO body");
+    hang::read_reply(&mut reader, &mut body);
     let text = String::from_utf8_lossy(&body);
     let cell = text
         .lines()
