@@ -6,6 +6,7 @@
 use super::push_order_tests::{Client, bulk, exchange, settle};
 use super::wire_rig::Rig;
 use super::*;
+use crate::limits::SUBSCRIPTION_SLICE_NAMES;
 use crate::pubsub::{SetReads, charge_for_test, lower_bound_for_test, take_member_reads};
 use inf_alloc::CountingAllocator;
 use std::collections::BTreeSet;
@@ -561,6 +562,127 @@ fn holds_nothing(rig: &Rig, leg: &str) {
         assert_eq!(registry.state_bytes(), 0, "subs-gauge-left: {leg}, cell {cell}");
         assert_eq!(registry.live_owned_channel_count(), 0, "subs-delta-lost: {leg}, cell {cell}");
     }
+}
+
+/// A closing connection's names end 1,024 a turn at most: at every edge of a slice, whether its
+/// deltas wait for a peer or not, a neighbour is served in each turn of it.
+#[test]
+fn a_close_ends_its_names_a_slice_a_turn() {
+    for cells in [1, 2] {
+        for count in [0, 1, 1_023, 1_024, 1_025, 2_049] {
+            let leg = format!("{count} names, {cells} cells");
+            let mut rig = Rig::new(cells);
+            let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+            let mut neighbour = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+            run(&mut rig, &mut client, SubVerb::Subscribe, &names(count, 8, false), 0);
+            rig.eof(NEAR, 100);
+            let (mut left, mut slices) = (count, 0);
+            for _ in 0..64 {
+                neighbour.send(&rig, &[&[b"PING"]]);
+                rig.rounds(1);
+                let (held, standing) = held_on(&rig, NEAR);
+                let ended = left - held;
+                assert!(ended <= SUBSCRIPTION_SLICE_NAMES, "subs-slice: {ended} in a turn: {leg}");
+                slices += usize::from(ended > 0);
+                left = held;
+                let node = &rig.cells[NEAR].plane;
+                assert_eq!(node.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}");
+                if standing == 1 {
+                    break;
+                }
+            }
+            assert_eq!(left, 0, "{leg}: a name is left");
+            assert_eq!(slices, count.div_ceil(SUBSCRIPTION_SLICE_NAMES), "{leg}: slices");
+            settle(&mut rig);
+            assert_eq!(held_on(&rig, NEAR), (0, 1), "{leg}: the slot is vacated");
+            holds_nothing(&rig, &leg);
+            assert!(neighbour.taken(&rig).matches("+PONG").count() > slices, "{leg}: a neighbour");
+        }
+    }
+}
+
+/// Connections that close together take their turns: past the first slice of each, taken where its
+/// last entry was read, one ends a slice a turn.
+#[test]
+fn closes_together_take_turns() {
+    const CLOSES: usize = 4;
+    const EACH: usize = 3_000;
+    let mut rig = Rig::new(1);
+    let _stays = Client::connect(&mut rig, NEAR, 99, Protocol::Resp2);
+    for at in 0..CLOSES {
+        let mut client = Client::connect(&mut rig, NEAR, 100 + at as RawFd, Protocol::Resp3);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names(EACH, 8, false), 0);
+    }
+    for at in 0..CLOSES {
+        rig.eof(NEAR, 100 + at as RawFd);
+    }
+    let mut left = held_on(&rig, NEAR).0;
+    let mut ended = Vec::new();
+    while held_on(&rig, NEAR).1 > 1 {
+        rig.rounds(1);
+        let held = held_on(&rig, NEAR).0;
+        ended.extend((left > held).then_some(left - held));
+        left = held;
+        assert!(ended.len() < 64, "every close ends: {ended:?}");
+        // The plane's own word at the loop's park decision, whatever the loop reads beside it.
+        let waiting = rig.cells[NEAR].plane.shared.slice_waiters.waiting();
+        let vetoed = rig.cells[NEAR].plane.before_park();
+        assert_eq!(vetoed, waiting > 0, "subs-slice-parks: {waiting} closes wait");
+    }
+    let (firsts, rest) = (CLOSES * SUBSCRIPTION_SLICE_NAMES, CLOSES * EACH);
+    assert_eq!(ended[0], firsts, "engagement: the first slices");
+    assert!(
+        ended[1..].iter().all(|&names| names <= SUBSCRIPTION_SLICE_NAMES),
+        "subs-slice-turns: {ended:?}"
+    );
+    assert_eq!(ended.iter().sum::<usize>(), rest, "every name ended once");
+    holds_nothing(&rig, "closes together");
+}
+
+/// The peer hangs up inside a reservation its frozen owner holds open, with whole commands behind
+/// it: every name is confirmed and then ended in slices, each held until the owner acknowledged its
+/// deltas, and the slot stands meanwhile.
+#[test]
+fn a_close_behind_a_frozen_owner_ends_every_name() {
+    const NAMES: usize = 2_500;
+    let mut rig = Rig::new(2);
+    let client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+    let names = rig.keys_on(OWNER as u16, "ch", NAMES);
+    rig.freeze(OWNER, true);
+    for command in names.chunks(COMMAND_NAMES) {
+        let argv: Vec<&[u8]> =
+            [&b"SUBSCRIBE"[..]].into_iter().chain(command.iter().map(Vec::as_slice)).collect();
+        client.send(&rig, &[&argv]);
+    }
+    rig.rounds(4);
+    rig.eof(NEAR, 100);
+    rig.rounds(8);
+    assert_eq!(held_on(&rig, NEAR), (COMMAND_NAMES, 1), "engagement: a reservation is open");
+    rig.freeze(OWNER, false);
+    let mut held = 0;
+    for _ in 0..4_096 {
+        rig.rounds(1);
+        held = held_on(&rig, NEAR).0;
+        if held == NAMES - SUBSCRIPTION_SLICE_NAMES {
+            break;
+        }
+    }
+    assert_eq!(held, NAMES - SUBSCRIPTION_SLICE_NAMES, "engagement: the first slice ended");
+    rig.freeze(OWNER, true);
+    rig.rounds(16);
+    let (held, standing) = held_on(&rig, NEAR);
+    assert!(held > 0, "a slice waits for the acks before it: {held} names held");
+    assert_eq!(standing, 1, "the slot stands until its last slice's acks");
+    rig.freeze(OWNER, false);
+    for _ in 0..4_096 {
+        rig.rounds(1);
+        if held_on(&rig, NEAR).1 == 0 {
+            break;
+        }
+    }
+    settle(&mut rig);
+    assert_eq!(held_on(&rig, NEAR), (0, 0), "every slice ran");
+    holds_nothing(&rig, "a frozen owner");
 }
 
 /// Connections of one channel that subscribe and close: none is walked past, at n and at 2n.

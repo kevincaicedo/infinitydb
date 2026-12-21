@@ -157,7 +157,7 @@ use ns_ddl::{
     send_apply_ns, send_fan_leg, try_send_apply,
 };
 use publish::{
-    SubNotes, Subscribed, dispatch_pubsub, enforce_output_cap, flush_sub_deltas,
+    SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
     handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
 use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
@@ -538,6 +538,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The pumps whose `Peer` run-out found no take since its stamp, each
     /// waiting for PARSE's next take, which wakes them all.
     reader_waiters: WaitList<()>,
+    /// The closing connections with names left to end, each at its slice's
+    /// end: MAINTAIN wakes one a turn (ADR-0248 D1).
+    slice_waiters: WaitList<()>,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
@@ -1114,6 +1117,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let ckpt_waiters = WaitList::keyed(&wait_nodes, ckpt_keys, &census, ckpt_keys_held)
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
+        let slice_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
@@ -1181,6 +1185,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 peer_pumps: core::cell::OnceCell::new(),
                 inbox_takes: Cell::new(0),
                 reader_waiters,
+                slice_waiters,
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
                 resume_cursor: Cell::new(0),

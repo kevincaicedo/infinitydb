@@ -765,6 +765,14 @@ pub(crate) const fn step_routes(
 /// name changes; one of names held already is served.
 pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 
+/// The names one step of a closing connection's removal from its cell's
+/// registries ends (ADR-0248 D1). Unit: names a step, of both kinds together.
+/// Owner: `plane::publish::unsubscribe_closed_conn`. Crossing: a
+/// continuation. The names left wait for the cell's next turn, one connection
+/// a turn, so the cell serves its other clients between two steps; no client
+/// sees it, since a closing connection receives nothing.
+pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
+
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
 /// commands PARSE queued and of the one its pump holds until it executes or

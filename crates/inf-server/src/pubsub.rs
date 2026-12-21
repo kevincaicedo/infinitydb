@@ -304,10 +304,10 @@ pub(crate) fn apply_unsubscribe(
             }
         }
         None => {
-            while let Some(name) = subscriptions.end_first(kind) {
-                confirmation(out, proto, verb, Some(&name), subscriptions.len());
+            subscriptions.end_first(&[kind], usize::MAX, |_, name, left| {
+                confirmation(out, proto, verb, Some(&name), left);
                 ended.push(name);
-            }
+            });
             if ended.is_empty() {
                 confirmation(out, proto, verb, None, subscriptions.len());
             }

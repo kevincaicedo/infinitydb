@@ -9,7 +9,7 @@ use super::conn::Delivery;
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
-use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES};
+use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES};
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
@@ -273,7 +273,7 @@ pub(super) type SubNotes = Vec<(SubKind, Vec<u8>, i32)>;
 /// by the connection's own pump, which consumes their acks: every fabric op
 /// replies (credit and orphan-tripwire hygiene), and no later command of the
 /// connection overtakes them.
-pub(super) async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     notes: SubNotes,
@@ -285,10 +285,11 @@ pub(super) async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + 
     while legs.oldest().await.is_some() {}
 }
 
-/// Removes a draining connection from the local registries once its queue
-/// is empty, returning the cell-level transitions to notify. The names
-/// move out of the context's two sets, the ones that went 1→0 into the
-/// notes, so nothing is copied.
+/// Takes a draining connection's first `SUBSCRIPTION_SLICE_NAMES` names out
+/// of its context and the local registries (ADR-0248 D1), once its queue is
+/// empty: nothing reads or sends for it any more, so no name is gained
+/// between two steps. The names move, the ones that went 1→0 into the notes,
+/// so nothing is copied.
 pub(super) fn unsubscribe_closed_conn<
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
@@ -301,15 +302,41 @@ pub(super) fn unsubscribe_closed_conn<
     let side = conn.side();
     let subscriptions = &mut conn.cx.subscriptions;
     let mut ps = shared.pubsub.borrow_mut();
-    for kind in [SubKind::Channel, SubKind::Pattern] {
-        while let Some(name) = subscriptions.end_first(kind) {
-            if ps.release(kind, &name, key, side) {
-                notes.push((kind, name, -1));
-            }
+    let kinds = [SubKind::Channel, SubKind::Pattern];
+    subscriptions.end_first(&kinds, SUBSCRIPTION_SLICE_NAMES, |kind, name, _| {
+        if ps.release(kind, &name, key, side) {
+            notes.push((kind, name, -1));
         }
-    }
-    subscriptions.assert_account();
+    });
     notes
+}
+
+/// Ends a draining connection's subscriptions, whose first slice's `notes`
+/// these are: each slice's 1→0 deltas are acknowledged before the next slice
+/// is taken, on a later turn of the cell. A yield would resume in the same
+/// iteration, which would then run every slice.
+pub(super) async fn end_closed_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    key: ConnKey,
+    mut notes: SubNotes,
+) {
+    loop {
+        flush_sub_deltas(shared, units, notes).await;
+        let names_left = shared.with_conn(key, |conn| !conn.cx.subscriptions.is_empty());
+        if names_left != Some(true) {
+            return;
+        }
+        // Canary: a slice yields in place of its wait for a turn.
+        if cfg!(inf_canary_subs_slice_yields) {
+            YieldOnce::default().await;
+        } else {
+            shared.slice_waiters.wait(()).await;
+        }
+        let slice = shared.with_conn(key, |conn| unsubscribe_closed_conn(shared, key, conn));
+        let Some(slice) = slice else { return };
+        notes = slice;
+    }
 }
 
 /// The owner-side publish pump: fabric-origin PUBLISHes drain strictly in

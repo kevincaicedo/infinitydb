@@ -1421,6 +1421,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // catalog word and the ticket's generation; parked DDL pumps wake
         // on either's edge.
         self.maintain_control_wakes();
+        // ---- one slice of a close (ADR-0248 D1): its pump takes it in the
+        // next turn's EXECUTE, after that turn's PARSE.
+        // Canary: every waiting pump takes one.
+        if cfg!(inf_canary_subs_slice_wakes_all) {
+            self.shared.slice_waiters.wake_all(());
+        }
+        self.shared.slice_waiters.wake_one(());
         // ---- stats flush, then the connection sweep
         self.maintain_stats_flush(cx);
         self.maintain_conn_sweep(cx);
@@ -1526,6 +1533,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // two O(1) tests go first; the waitlist test stops at its first
         // live waiter.
         if self.ckpt_observation_owed() && !self.shared.ckpt_waiters.is_idle() {
+            return true;
+        }
+        // A close with names left waits for a turn, never for a park's end
+        // (ADR-0248 D1). MAINTAIN leaves the pump it woke queued, which the
+        // loop polls over already; this is the plane's own word for the rest.
+        if !self.shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks) {
             return true;
         }
         // A parked loop never holds ready cold work (ADR-0181 R2, R6):

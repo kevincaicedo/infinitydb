@@ -227,11 +227,26 @@ impl Subscriptions {
         Some(ended(name, bytes))
     }
 
-    /// Ends the first subscription of `kind` in name order.
-    pub(crate) fn end_first(&mut self, kind: SubKind) -> Option<Vec<u8>> {
-        let (set, bytes) = self.parts(kind);
-        let name = set.end_first()?;
-        Some(ended(name, bytes))
+    /// Ends the first names of `kinds`, each kind's in name order and `count` of them together at
+    /// most: a step of a close, or a bare form's. `each` reads a name and the names then held.
+    pub(crate) fn end_first(
+        &mut self,
+        kinds: &[SubKind],
+        count: usize,
+        mut each: impl FnMut(SubKind, Vec<u8>, usize),
+    ) {
+        // Canary: a step takes every name.
+        let mut room = if cfg!(inf_canary_subs_slice_whole) { usize::MAX } else { count };
+        for &kind in kinds {
+            while room > 0 {
+                let (set, bytes) = self.parts(kind);
+                let Some(name) = set.end_first() else { break };
+                let name = ended(name, bytes);
+                each(kind, name, self.len());
+                room -= 1;
+            }
+        }
+        self.assert_account();
     }
 
     /// The kept bytes are the names', read at the end of each command that moves them.
