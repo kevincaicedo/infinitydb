@@ -449,6 +449,7 @@ fn main() {
             println!(
                 "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
                  fifo waits {:?}, queue peak {} B, at the mark {} B, buffers after a disarm {}, \
+                 stops {}, stash peak {} B, resume passes {}, \
                  lowered under parked {:?}, origin lowered {}, \
                  held at two values {}, later behind waiter {:?}, grant replied {}, schedule \
                  steps {:?}, legs refused {}, {} steps, hash {:#018x}",
@@ -457,6 +458,9 @@ fn main() {
                 reached.queue_peak,
                 reached.mark_peak,
                 reached.late_buffers,
+                reached.stops,
+                reached.stash_peak,
+                reached.resume_passes,
                 reached.lowered_parked,
                 reached.origin_lowered,
                 reached.floor_stalled,

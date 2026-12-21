@@ -2707,18 +2707,30 @@ ordered_rows=(
   "inf_canary_ql_unpaid_consumed crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a match lost"
   "inf_canary_ql_unpaid_counted crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next the summed ScannedCount"
   "inf_canary_ql_unpaid_meter_uncharged crate-test inf-query test:leg an_unpaid_records_meter_is_charged_with_its_handoff an unpaid record's meter uncharged"
-  # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
-  # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
-  # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
-  # (45 % over the bound); planted, 11 of 13 seeds read red, the other two queue two frames.
+  # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
+  # and one client's 64 KiB SETs queue past the mark and one frame.
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
   # ADR-0229 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
-  # ADR-0229 D7: RESPOND arms a due receive only below both of its queue's high waters. Planted,
-  # it arms without reading the queue, so a buffer parsed after the pop that made the receive
-  # due arms it over the mark: by the remote-first pass, and by a stall's end.
-  "inf_canary_queue_rearm_due_over_mark crate-test inf-server lib a_tail_parsed_after_a_remote_first_pop_withdraws_the_rearm armed with its queue at a high water"
-  "inf_canary_queue_rearm_due_over_mark crate-test inf-server lib a_tail_parsed_at_a_stalls_end_withdraws_the_rearm armed with its queue at a high water"
+  # ADR-0229 D7, the reader at its queue's marks. A stopped reader's buffer parsed and queued, or
+  # the admit test read once a buffer, passes the mark and one frame.
+  "inf_canary_stopped_reader_parses m45-request-bytes queue.bound"
+  "inf_canary_reader_admits_per_buffer m45-request-bytes queue.bound"
+  # A stop that drops the bytes it left unread loses commands.
+  "inf_canary_stop_drops_tail crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order reader-order"
+  # A resume at the count's low water alone, whatever the bytes.
+  "inf_canary_reader_resumes_above_low crate-test inf-server lib a_reader_resumes_at_both_low_waters_alone resume-low"
+  # A reader never made resuming, or resumed with no pass owed, leaves its client waiting.
+  "inf_canary_reader_never_resumes m45-request-bytes quiescence.mark"
+  "inf_canary_resume_pass_unowed m45-request-bytes quiescence.mark"
+  # The pass's place, its re-arm and its budget: a buffer of the take before the kept bytes, the
+  # receive armed over a stash, a cut pass that leaves the next unowed, a budget read before the
+  # first slice, and none read at all.
+  "inf_canary_resume_after_inbox crate-test inf-server lib kept_bytes_parse_before_the_inbox reader-order"
+  "inf_canary_rearm_on_resume crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order a receive armed over a stash"
+  "inf_canary_resume_budget_unowed crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there reader-order"
+  "inf_canary_resume_budget_refuses_first crate-test inf-server lib a_carry_at_the_budget_leaves_the_first_slice resume-first-slice"
+  "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
   # A queued index is in no plan: a write measures the holders and the one building index
   # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
   "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"

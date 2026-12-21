@@ -128,15 +128,11 @@ mod table_lane;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, DueArm, Emitted,
-    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RunOut, SelfFrames,
-    Sink, SlotMut, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, Emitted,
+    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, ResumeAt, ResumeFeed,
+    ResumeSpend, RunOut, SelfFrames, Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-// The receive arm's states, read by the plane's tests; RESPOND reads them
-// through `Conn::arm_due_receive`.
-#[cfg(test)]
-use conn::RecvArm;
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
@@ -208,7 +204,7 @@ use crate::exec::{
     COLD_GAUGES, ColdGauge, ConnCx, ConnNamespace, NodeInfo, NodeState, TIER_FLUSH_GAUGES,
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
-use crate::limits::ACCEPT_RETRY;
+use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_HIGH_WATER, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
@@ -407,10 +403,10 @@ pub(super) struct ConnQueue {
 
 /// A connection's queue account (ADR-0229 D7): the flat bytes of the
 /// commands PARSE queued, and of the one its pump took and holds until it
-/// executes it or stages its last op. Its two marks arm the receive beside
-/// the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` it disarms, and it re-arms
-/// at or under `CONN_QUEUE_BYTES_LOW_WATER`. A queued reply is no command
-/// and takes no charge here.
+/// executes it or stages its last op. Its two marks stop and resume the
+/// reader beside the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` no frame is
+/// parsed, and the reader resumes at or under `CONN_QUEUE_BYTES_LOW_WATER`.
+/// A queued reply is no command and takes no charge here.
 #[derive(Default)]
 struct QueueBytes {
     bytes: u64,
@@ -418,12 +414,10 @@ struct QueueBytes {
 
 impl QueueBytes {
     /// Whether an account of `bytes` is at its high water (ADR-0229 D7):
-    /// the one reading of the mark, by the receive's disarm once a received
-    /// buffer is queued; the bound that leaves the queue is
-    /// [`crate::limits::CONN_QUEUE_BYTES_HIGH_WATER`]'s crossing.
+    /// the one reading of the mark, by the reader before each frame.
     fn at_high_water(bytes: u64) -> bool {
-        // Canary: the mark is never read, so the count alone disarms the
-        // receive and PARSE queues whole buffers past the mark.
+        // Canary: the mark is never read, so the count alone stops the
+        // reader and PARSE queues frames far past the mark.
         !cfg!(inf_canary_queue_bytes_unmarked)
             && bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
     }
@@ -455,14 +449,12 @@ impl core::ops::Deref for HeldCmd {
 }
 
 impl ConnQueue {
-    /// Queues `entries`, each command charged its flat bytes.
-    fn extend(&mut self, entries: Vec<Queued>) {
-        for entry in &entries {
-            if let Queued::Command(cmd) = entry {
-                self.bytes.bytes += cmd.len_bytes();
-            }
+    /// Queues `entry`, a command charged its flat bytes.
+    fn push(&mut self, entry: Queued) {
+        if let Queued::Command(cmd) = &entry {
+            self.bytes.bytes += cmd.len_bytes();
         }
-        self.entries.extend(entries);
+        self.entries.push_back(entry);
     }
 
     /// The oldest entry; a command comes held, its bytes still in the
@@ -471,7 +463,7 @@ impl ConnQueue {
         Some(match self.entries.pop_front()? {
             Queued::Command(cmd) => {
                 // Canary: a command the pump takes leaves the account at
-                // once, so the receive re-arms while the pump holds it.
+                // once, so the reader admits frames while the pump holds it.
                 if cfg!(inf_canary_queue_held_uncharged) {
                     self.bytes.bytes -= cmd.len_bytes();
                 }
@@ -495,16 +487,20 @@ impl ConnQueue {
         self.bytes.bytes
     }
 
-    /// Whether a receive disarms: the count's high water or the bytes'.
+    /// Whether the queue admits no frame, so its reader stops: the count's
+    /// high water or the bytes'.
     fn at_high_water(&self) -> bool {
-        self.entries.len() >= PENDING_HIGH_WATER || QueueBytes::at_high_water(self.bytes.bytes)
+        self.entries.len() >= CONN_QUEUE_ENTRIES_HIGH_WATER
+            || QueueBytes::at_high_water(self.bytes.bytes)
     }
 
-    /// Whether a disarmed receive re-arms: the count and the bytes each at
-    /// or under its low water.
+    /// Whether a stopped reader resumes: the count and the bytes each at or
+    /// under its low water.
     fn at_low_water(&self) -> bool {
-        self.entries.len() <= PENDING_LOW_WATER
-            && self.bytes.bytes <= crate::limits::CONN_QUEUE_BYTES_LOW_WATER
+        // Canary: the count's low water alone resumes a reader.
+        self.entries.len() <= CONN_QUEUE_ENTRIES_LOW_WATER
+            && (self.bytes.bytes <= crate::limits::CONN_QUEUE_BYTES_LOW_WATER
+                || cfg!(inf_canary_reader_resumes_above_low))
     }
 
     #[cfg(test)]
@@ -536,22 +532,24 @@ impl ConnQueue {
 #[cfg(test)]
 mod queue_bytes_tests {
     use super::{ConnQueue, OwnedCmd, Queued};
-    use crate::limits::{CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_BYTES_LOW_WATER};
+    use crate::limits::{
+        CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_BYTES_LOW_WATER, CONN_QUEUE_ENTRIES_LOW_WATER,
+    };
 
     fn command(bytes: usize) -> Queued {
         Queued::Command(OwnedCmd::from_staged(vec![0; bytes]))
     }
 
     /// A command its pump took stays charged until its release (K29), a
-    /// drained command leaves with the drain, and the byte marks arm the
-    /// receive beside the count's.
+    /// drained command leaves with the drain, and the byte marks stop and
+    /// resume the reader beside the count's.
     #[test]
     fn a_held_command_stays_charged_until_its_release() {
         let mut queue = ConnQueue::default();
         let half = usize::try_from(CONN_QUEUE_BYTES_HIGH_WATER / 2).expect("fits");
-        queue.extend(vec![command(half), command(half), command(8)]);
+        [half, half, 8].into_iter().for_each(|bytes| queue.push(command(bytes)));
         assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8);
-        assert!(queue.at_high_water(), "the bytes' high water disarms with three entries");
+        assert!(queue.at_high_water(), "the bytes' high water stops with three entries");
         let Some(super::Taken::Command(held)) = queue.pop_front() else {
             panic!("a held command");
         };
@@ -559,12 +557,29 @@ mod queue_bytes_tests {
         let drained = queue.drain().count();
         assert_eq!(drained, 2);
         assert_eq!(queue.bytes() as usize, half, "the held command stays charged");
-        assert!(!queue.at_low_water(), "a held command keeps the receive disarmed");
+        assert!(!queue.at_low_water(), "a held command keeps the reader stopped");
         let _ = queue.release(held);
         assert_eq!(queue.bytes(), 0);
         assert!(queue.at_low_water());
-        queue.extend(vec![command(usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits"))]);
-        assert!(queue.at_low_water(), "the low water re-arms at its value");
+        queue.push(command(usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits")));
+        assert!(queue.at_low_water(), "the low water resumes at its value");
+    }
+
+    /// A reader resumes with both the count and the bytes at or under their low waters, at those
+    /// values and at neither one past either.
+    #[test]
+    fn a_reader_resumes_at_both_low_waters_alone() {
+        let low = usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits");
+        let entries = CONN_QUEUE_ENTRIES_LOW_WATER;
+        for (count, bytes, resumes) in
+            [(entries + 1, 0, false), (1, low + 1, false), (entries, low, true)]
+        {
+            let mut queue = ConnQueue::default();
+            queue.push(command(bytes));
+            (1..count).for_each(|_| queue.push(command(0)));
+            let read = queue.at_low_water();
+            assert_eq!(read, resumes, "resume-low: {count} entries, {bytes} B");
+        }
     }
 }
 
@@ -737,6 +752,14 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
+    /// A reader was made Resuming, or a pass stopped at its budget: PARSE
+    /// owes a resume pass (ADR-0229 D7). Set where a reader resumes, so no
+    /// reader waits outside it; a reader that ends leaves it set, and the
+    /// pass that finds none clears it.
+    resume_owed: Cell<bool>,
+    /// The slab index the next resume pass begins at: a scan position, not
+    /// an identity, so each slot is read afresh at its visit.
+    resume_cursor: Cell<usize>,
     /// The marked slots whose receive is owed one `RecvArm` (ADR-0196
     /// A1.3): a pump's `QUIT` and the stop's mark have no loop context to
     /// push it, so RESPOND pushes it for each key still `Flushing` `Open`.
@@ -844,11 +867,6 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     pub(crate) blind_overwrite_ceiling: Cell<bool>,
 }
 
-/// Commands queued behind an active pump before recv is disarmed (bounded
-/// everything — the backpressure watermark).
-const PENDING_HIGH_WATER: usize = 1024;
-/// Re-arm recv once the queue drains to this.
-const PENDING_LOW_WATER: usize = 64;
 /// Max fabric ops drained per FABRIC-IN step (bounded drain).
 const FABRIC_DRAIN_MAX: usize = 1024;
 /// The frames one FABRIC-IN drain at [`FABRIC_DRAIN_MAX`] can return, the
@@ -872,7 +890,7 @@ const REPLY_POOL_MAX: usize = 4096;
 const REPLY_POOL_BUF_CAP: usize = 4096;
 /// Deferred-command pool bounds (`OwnedCmd` flat buffers), mirroring the
 /// reply pool: the queue depth behind an active pump is bounded by
-/// `PENDING_HIGH_WATER` per connection, and buffers recycle at dispatch.
+/// `CONN_QUEUE_ENTRIES_HIGH_WATER` per connection, and buffers recycle at dispatch.
 const CMD_POOL_MAX: usize = 4096;
 const CMD_POOL_BUF_CAP: usize = 4096;
 /// Argv views for dispatch live on the stack up to this arity (M2.5
@@ -1373,6 +1391,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 inbox_takes: Cell::new(0),
                 reader_waiters,
                 reader_waiting: Cell::new(0),
+                resume_owed: Cell::new(false),
+                resume_cursor: Cell::new(0),
                 mark_rearms: RefCell::new(Vec::new()),
                 control: RefCell::new(None),
                 ddl_waiters,
@@ -3018,8 +3038,8 @@ pub use wire_rig::{BenchRig, RigObserver};
 mod capacity_tests;
 
 #[cfg(test)]
-#[path = "recv_arm_tests.rs"]
-mod recv_arm_tests;
+#[path = "reader_tests.rs"]
+mod reader_tests;
 
 #[cfg(test)]
 #[path = "window_tests.rs"]

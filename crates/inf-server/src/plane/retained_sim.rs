@@ -1,4 +1,5 @@
-//! The retained account's harness reads and setters (ADR-0229 A2): the
+//! The harness reads and setters: the bytes stopped readers keep
+//! (ADR-0229 D7), and the retained account's (ADR-0229 A2), the
 //! effect log armed, the account read between
 //! iterations, the test's cap and turn, a key's death hash. Under
 //! `test-support` alone; tooling, never the data plane.
@@ -34,5 +35,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// The keyed hash a `Retired` carries for `key` of database `db`.
     pub fn key_hash_for_sim(&self, db: usize, key: &[u8]) -> Option<u64> {
         self.shared.store.borrow().key_hash_for_sim(db, key)
+    }
+
+    /// The bytes this cell's stopped and resuming readers hold unparsed (ADR-0229
+    /// D7): a DST schedule that acts once every frame is parsed waits for zero
+    /// (tooling, never the data plane).
+    pub fn kept_bytes_for_sim(&self) -> usize {
+        let mut kept = 0;
+        self.shared.conns.borrow_mut().for_each_mut(|conn| {
+            let reader = conn.slot_parts().reader().filter(|reader| !reader.is_open());
+            kept += reader.map_or(0, |reader| reader.buffered());
+        });
+        kept
     }
 }

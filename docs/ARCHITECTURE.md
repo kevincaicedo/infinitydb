@@ -597,11 +597,15 @@ and fewer than 256 replies are pending on the connection. One command then
 adds one operation per remote key when it is split across cells (at most
 1,023 under the parser's 1,024-argument cap), or one per other cell it
 reaches, so a connection has at most 31 operations in flight plus one
-command's: at most 1,054 on a node of up to 1,024 cells. If a connection
-has 1,024 commands queued, or 1 MiB of command bytes queued or held by its
-pump until it executes them or sends their last operation, the cell disarms
-its receive, so TCP flow control pushes back on the client; receiving resumes
-when the queue drains to 64 commands and 64 KiB.
+command's: at most 1,054 on a node of up to 1,024 cells. Before parsing each
+command the cell checks the connection's queue: at 1,024 entries, or 1 MiB of
+command bytes queued or held by its pump until it executes them or sends their
+last operation, it stops parsing that connection there and disarms its receive,
+so TCP flow control pushes back on the client. The command parsed last can take
+the queue past 1 MiB by its own size. Bytes that arrive after the stop are kept
+apart, at most one buffer pool's worth, and parsing resumes when the queue
+drains to 64 entries and 64 KiB; receiving resumes once the kept bytes are
+parsed.
 
 Besides remote keys, a few kinds of command always use the pump even when
 every key is local: commands on a named namespace (their acknowledgments may
@@ -1506,7 +1510,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
-| Queued commands per connection | 1,024 (resume at 64) | stop receiving; TCP pushes back |
+| Queue per connection | 1,024 entries; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
 | Remote ops / pending replies per connection, tested before each command | 32 / 256 | the pump dispatches no further command until replies arrive; one command then adds one op per remote key (at most 1,023 under the 1,024-argument cap) or one per other cell it reaches, so at most 31 plus one command's ops are in flight: 1,054 on a node of up to 1,024 cells |
 | Fabric credits per destination | 1,024 (1,023 for general traffic, one kept for the publish fan) | sender waits for a credit |
 | Request bytes per destination | two of the largest frame a cell sends (the parser's frame bound, never below a maximum value's program frame) for general traffic, or one frame of any size into an empty account, plus the publish fan's one leg | sender waits, oldest first: no later frame passes an older one |

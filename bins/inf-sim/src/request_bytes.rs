@@ -22,16 +22,16 @@
 //!    once the pair moved for the last; then the owner runs.
 //!
 //! The seed draws the owner, the origin of the rename, the publishes, the grant and the mark, the
-//! flood's clients and the stalls of every cell while the flood and the publishes send. A held cell is
-//! the schedule's stall, not the seed's: the scheduler does not step it, and steps every other
-//! cell each step, until the window's reading.
+//! flood's clients and the stalls of every cell while the flood and the publishes send. A held
+//! cell is the schedule's stall, not the seed's: the scheduler does not step it, and steps every
+//! other cell each step, until the window's reading.
 //!
 //! The oracles. F1: after every iteration, each directed pair's request bytes, both lanes, stand
 //! at most 3 × Fmax (ADR-0212 D7), Fmax computed here from `limits` at the largest
 //! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
 //! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
-//! byte mark less one, the largest frame sent so far, computed here from the bytes each client
-//! sent, and the receive buffers PARSE queues past the mark, a deviation from ADR-0229 D7.
+//! byte mark less one and the largest frame sent so far (ADR-0229 D7), computed here from the
+//! bytes each client sent.
 //! F4: a schedule ends when every client holds every reply and every subscriber every message;
 //! cells that make no progress for
 //! [`QUIET_STEPS`] steps while any is owed are quiescent with a client that reads all it is sent
@@ -41,7 +41,8 @@
 //! holds less than two maximum values; F10, a grant client reading its reply at an earlier step
 //! than an older waiter's; F11, a fan leg any cell refused (ADR-0192 D3: a leg never waits).
 //! Engagement, read once a run is green: a pair at two maximum frames, a waiter in a pair's FIFO,
-//! the queue past its mark, a buffer delivered after a disarm, each lowering under parked frames, the rename's program frame on its
+//! the queue at its mark, a buffer delivered after a disarm and kept, a stop and its resume, each
+//! lowering under parked frames, the rename's program frame on its
 //! pair, both puts on the held pair under a 1mb origin, each later grant frame sent behind a
 //! waiter, and a fan leg in flight beside a general lane past `k × Fmax`; a clause no schedule
 //! reached is `VACUOUS`.
@@ -94,10 +95,6 @@ const MARK_VALUE_BYTES: usize = 64 << 10;
 const MARK_HELD_STEPS: usize = 64;
 /// Buffers of a connection the net delivers after its receive disarms.
 const LATE_BUFFERS: u32 = 1;
-/// The buffers a queue may take past its mark and one frame, a deviation from ADR-0229 D7: the
-/// receive's disarm reads the mark once a buffer, after PARSE queued every command the buffer
-/// completed, and the buffers completed before it lands are parsed too.
-const DEVIATION_BYTES: u64 = (1 + LATE_BUFFERS as u64) * RECV_BUFFER_BYTES as u64;
 const LOWERED: &[u8] = b"1mb";
 /// `LOWERED` as `CONFIG GET` answers it, in bytes.
 const LOWERED_BULK_BYTES: &[u8] = b"1048576";
@@ -169,6 +166,11 @@ pub struct Reached {
     /// The mark schedule's queue high water, and the buffers the net delivered after a disarm.
     pub mark_peak: u64,
     pub late_buffers: u64,
+    /// The mark schedule's reader stops, the most bytes one kept, and the resume passes, its cells
+    /// summed (the most, the highest).
+    pub stops: u64,
+    pub stash_peak: u64,
+    pub resume_passes: u64,
     /// Lowerings sent while a pair held or waited on frames: the flood's and the publish's.
     pub lowered_parked: [bool; 2],
     /// Steps the schedules took, each.
@@ -468,8 +470,9 @@ impl Run {
     /// their bounds, each red once a run; and the engagement readings.
     fn read_accounts(&mut self) {
         let step = self.step;
-        // F1's queue bound: the mark less one, the largest frame sent and the deviation's buffers.
-        let queue_bound = CONN_QUEUE_BYTES_HIGH_WATER - 1 + self.frame_max + DEVIATION_BYTES;
+        // F1's queue bound: a frame is queued only below the mark, so at most the mark less one
+        // and that frame.
+        let queue_bound = CONN_QUEUE_BYTES_HIGH_WATER - 1 + self.frame_max;
         for (origin, cell) in self.cells.iter().enumerate() {
             for peer in (0..CELLS).filter(|&peer| usize::from(peer) != origin) {
                 let (bytes, waiters) = cell.plane.pair_bytes_for_sim(CellId(peer));
@@ -495,7 +498,7 @@ impl Run {
                     Clause::here(),
                     format!(
                         "queue.bound: cell {origin}'s queue high water {queue} B at step {step}, \
-                     past the mark less one, the largest frame sent and the deviation = {queue_bound} B"
+                     past the mark less one and the largest frame sent = {queue_bound} B"
                     ),
                 );
             }
@@ -525,9 +528,16 @@ impl Run {
         self.clients.iter().map(|client| client.owed.saturating_sub(client.received)).sum()
     }
 
-    /// Whether every client's bytes on `cells` reached their server: every frame parsed.
-    fn delivered(&self, cells: &[usize]) -> bool {
-        cells.iter().all(|&cell| self.cells[cell].net.borrow().pending_bytes() == 0)
+    /// Whether every client's bytes on `cells` reached their server and none waits in a stopped
+    /// reader: every frame parsed.
+    fn parsed(&self, cells: &[usize]) -> bool {
+        cells.iter().all(|&cell| self.unparsed(cell) == 0)
+    }
+
+    /// The bytes sent to `cell` that it has not parsed: undelivered, or kept by its readers.
+    fn unparsed(&self, cell: usize) -> usize {
+        let Cell { net, plane, .. } = &self.cells[cell];
+        net.borrow().pending_bytes() + plane.kept_bytes_for_sim()
     }
 
     /// Whether a pair from one of `origins` toward one of `owners` holds or waits on frames.
@@ -540,11 +550,11 @@ impl Run {
         })
     }
 
-    /// What moves while any is owed: bytes clients read and hold, bytes not yet delivered, pair
+    /// What moves while any is owed: bytes clients read and hold, bytes not yet parsed, pair
     /// bytes and suspended work.
     fn progress(&self) -> [u64; 4] {
         let read = self.clients.iter().map(|c| (c.received + c.rx.len()) as u64).sum();
-        let pending = self.cells.iter().map(|c| c.net.borrow().pending_bytes() as u64).sum();
+        let pending = (0..self.cells.len()).map(|cell| self.unparsed(cell) as u64).sum();
         let suspended = self.cells.iter().map(|c| c.plane.suspended() as u64).sum();
         let mut pairs = 0;
         for (origin, cell) in self.cells.iter().enumerate() {
@@ -645,6 +655,11 @@ fn mark(run: &mut Run, origin: usize, owner: usize) {
     run.reached.late_buffers =
         run.cells.iter().map(|cell| cell.net.borrow().late_delivered()).sum();
     run.settle("mark");
+    let nodes = || run.cells.iter().map(|cell| &cell.node);
+    let stops = nodes().map(|node| node.conn_stops.get()).sum();
+    let stash_peak = nodes().map(|node| node.conn_stash_bytes_max.get()).max().unwrap_or(0);
+    let resume_passes = nodes().map(|node| node.resume_passes.get()).sum();
+    run.reached = Reached { stops, stash_peak, resume_passes, ..run.reached };
 }
 
 /// Schedule 1: every origin floods `owner`; the key is lowered under parked frames.
@@ -678,7 +693,7 @@ fn flood(run: &mut Run, owner: usize) {
     // F4 at the parse wait, as at the schedule's end: a head that no step wakes keeps its frame
     // charged to its connection's queue, past the byte mark, so its connection is never read
     // again and the wait is where no step is enabled.
-    if !run.drive_until("flood-parse", Stalls::Seeded, |run| run.delivered(&origins)) {
+    if !run.drive_until("flood-parse", Stalls::Seeded, |run| run.parsed(&origins)) {
         return;
     }
     run.reached.lowered_parked[0] = run.parked(&origins, &[owner]);
@@ -777,7 +792,7 @@ fn publish(run: &mut Run, left: usize, right: usize) {
         run.send(client, &vec![publish; PUBLISHES_PER_PIPELINE]);
     }
     let cells = [left, right];
-    if !run.drive_until("publish-parse", Stalls::Seeded, |run| run.delivered(&cells)) {
+    if !run.drive_until("publish-parse", Stalls::Seeded, |run| run.parsed(&cells)) {
         return;
     }
     run.reached.lowered_parked[1] = run.parked(&cells, &cells);
@@ -870,6 +885,9 @@ impl Run {
             ("fifo-waiter", reached.fifo_waits[0] > 0),
             ("queue-at-mark", reached.mark_peak >= mark),
             ("buffer-after-disarm", reached.late_buffers > 0),
+            ("reader-stopped-twice", reached.stops > 1),
+            ("bytes-kept-past-the-stop", reached.stash_peak > 0),
+            ("resume-pass", reached.resume_passes > 0),
             ("lowered-under-parked-flood", reached.lowered_parked[0]),
             ("program-frame-on-pair", reached.pair_peak[1] >= VALUE_MAX as u64),
             ("lowered-under-parked-publish", reached.lowered_parked[1]),

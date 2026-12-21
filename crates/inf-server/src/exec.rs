@@ -450,12 +450,21 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
-    /// The receives this cell's connections disarmed at a queue's high
-    /// water, and the due re-arms RESPOND withdrew because a buffer the
-    /// receive completed before its disarm landed refilled the queue after
-    /// the pop (ADR-0212 D7; cell scope, `# Tripwires`).
+    /// The receives this cell's connections disarmed at a queue's high water
+    /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
-    pub conn_rearms_withdrawn: Cell<u64>,
+    /// The cell's readers under ADR-0229 D7 (cell scope, `# Tripwires`):
+    /// stops at a queue's high water, a resumed reader's among them
+    /// (`conn_stops`), and the most bytes a stopped connection's stash held
+    /// (`conn_stash_bytes_max`).
+    pub conn_stops: Cell<u64>,
+    pub conn_stash_bytes_max: Cell<u64>,
+    /// The cell's resume passes (ADR-0229 D7; cell scope, `# Tripwires`):
+    /// all of them, those whose lap reached every slot, and the most bytes
+    /// one fed, as its budget counts them.
+    pub resume_passes: Cell<u64>,
+    pub resume_laps: Cell<u64>,
+    pub resume_pass_bytes_max: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that

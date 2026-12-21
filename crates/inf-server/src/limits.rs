@@ -755,23 +755,41 @@ pub(crate) const fn step_routes(
     }
 }
 
-/// Command bytes a connection's queue holds before its receive disarms
-/// (ADR-0229 D7), beside the count's high water: the bytes of the commands
-/// PARSE queued and of the one its pump holds until it executes or stages
-/// its last op. Unit: flat command bytes per connection. Owner: the
-/// connection's `QueueBytes`. Crossing: the receive disarms, TCP pushes
-/// back. The disarm reads the mark once a received buffer, after PARSE
-/// queued every command the buffer completed, and lands as a cancel: every
-/// buffer completed before it lands is parsed too (one on a oneshot recv,
-/// at most the cell's provided group on a multishot one). So the queue
-/// holds at most this, one frame and those buffers: a deviation from ADR-0229
-/// D7's mark and one frame.
+/// Command bytes at which a connection's queue admits no further frame
+/// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
+/// commands PARSE queued and of the one its pump holds until it executes or
+/// stages its last op. Unit: flat command bytes per connection. Owner: the
+/// connection's `QueueBytes`. Crossing: pace. The reader tests it before
+/// each frame, stops there and disarms the receive, so TCP pushes back; the
+/// frame admitted last may pass it by its own size, so the queue holds at
+/// most this less one and one frame.
 pub const CONN_QUEUE_BYTES_HIGH_WATER: u64 = 1 << 20;
 
-/// The queue's bytes at or under which a disarmed receive re-arms, the
-/// count being at or under its own low water too (ADR-0229 D7). Unit, owner
-/// and crossing: as [`CONN_QUEUE_BYTES_HIGH_WATER`].
+/// The queue's bytes at or under which a stopped reader resumes, the count
+/// being at or under its own low water too (ADR-0229 D7). Unit, owner and
+/// crossing: as [`CONN_QUEUE_BYTES_HIGH_WATER`].
 pub const CONN_QUEUE_BYTES_LOW_WATER: u64 = 64 << 10;
+
+/// Entries at which a connection's queue admits no further frame: commands
+/// PARSE deferred and the replies it queued behind them. Unit: queued
+/// entries per connection. Owner: the connection's queue. Crossing: as
+/// [`CONN_QUEUE_BYTES_HIGH_WATER`], and the queue never holds more.
+pub const CONN_QUEUE_ENTRIES_HIGH_WATER: usize = 1024;
+
+/// The queued entries at or under which a stopped reader resumes, the bytes
+/// being at or under [`CONN_QUEUE_BYTES_LOW_WATER`] too. Unit, owner and
+/// crossing: as [`CONN_QUEUE_ENTRIES_HIGH_WATER`].
+pub const CONN_QUEUE_ENTRIES_LOW_WATER: usize = 64;
+
+/// Bytes one resume pass feeds to its cell's readers before it stops for the
+/// iteration (ADR-0229 D7): a queue's refill from its low water and more, so
+/// a pass resumes one connection whole at small frames. Unit: bytes per pass,
+/// a slice of a stash by its length, a carry by its length up to a receive
+/// buffer. Owner: PARSE's pass. Crossing: pace. The pass tests it before each
+/// feed but its first slice, the reader keeps its bytes and stays Resuming,
+/// and the next iteration's pass goes on there; so a pass feeds at most this,
+/// one frame and two receive buffers.
+pub const CONN_RESUME_PASS_BYTES: u64 = 1 << 20;
 
 /// Bytes one entry of a per-origin deque takes at most (ADR-0177 D6): the
 /// request or reply bytes sit behind one pointer, so `d` entries of a peer
