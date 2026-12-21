@@ -20,7 +20,7 @@ use inf_foundation::KeyHasher;
 use inf_foundation::time::Nanos;
 
 use crate::doc::{DocStore, doc_root_at};
-use crate::index::{ChainPos, Index, LegWork};
+use crate::index::{ChainPos, GROUP_WORK, Index, LegWork};
 use crate::limits::{IDX_READ_REAPS_MAX, INDEX_GROUP_SLOTS};
 use crate::store::{next_rev_cursor, record_at};
 use crate::{IndexMember, PointView};
@@ -194,19 +194,20 @@ impl SoftMark {
     }
 }
 
-/// A `.SCAN` leg's work: groups loaded and occupied slots examined, and its
-/// residual's units (ADR-0245 D5), at least one group's load and its slots
-/// (ADR-0237 A2.2). A leg loads its
-/// group and examines one occupied slot before it can stop, so with this
-/// much every leg moves its position, a leg resumed inside a group too,
-/// whose first unit is its group's load. Built only by [`ScanWork::new`],
-/// which refuses less, so no walk is handed a budget that cannot move it.
+/// A `.SCAN` leg's work: groups loaded and occupied slots examined, its
+/// residual's units (ADR-0245 D5) and its program's reading (A1.1), at least
+/// one group's load and its slots (ADR-0237 A2.2). A leg loads its group and
+/// examines one occupied slot before it can stop, so with this much every
+/// leg moves its position, a leg resumed inside a group too, whose first
+/// unit is its group's load; a leg that read a program is given as much
+/// beside its reading, by [`LegWork::new`]'s floor. Built only by
+/// [`ScanWork::new`], which refuses less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ScanWork(NonZeroU32);
 
 impl ScanWork {
     /// The least work a leg is built with: one group's load and its slots.
-    pub const MIN: ScanWork = ScanWork(NonZeroU32::MIN.saturating_add(INDEX_GROUP_SLOTS as u32));
+    pub const MIN: ScanWork = ScanWork(NonZeroU32::MIN.saturating_add(GROUP_WORK - 1));
 
     /// `work` units, or `None` under [`ScanWork::MIN`].
     #[must_use]
@@ -234,10 +235,13 @@ const _: () = assert!(
 
 /// A leg's work budget and its soft mark, built by the leg from its limits
 /// and passed in (ADR-0241 D7): groups loaded and occupied slots examined,
-/// and the residual's units the leg debits (ADR-0245 D5).
+/// the residual's units the leg debits, and its program's reading, spent as
+/// the walk's counter opens (ADR-0245 D5, A1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanBudget {
     pub work: ScanWork,
+    /// The units the leg spent reading its program; 0 with no residual.
+    pub reading: u64,
     pub soft: SoftMark,
 }
 
@@ -340,11 +344,11 @@ impl<'a> ScanView<'a> {
     /// under `budget`, each live record of a walked home handed to `visit`
     /// with the leg's work counter and its start flag (ADR-0245 D5, D7.3):
     /// at a boundary after a home it walked, a budget at its soft mark, work
-    /// read with the residual's units, ends the leg there; work spent ends it
-    /// before the group or slot it cannot pay for; `visit` ends it before a
-    /// record, or after one that filled it. Expired records are passed as
-    /// absent and listed. Answers where it stopped and the counter, its
-    /// units spent.
+    /// read with the reading's and the residual's units, ends the leg there;
+    /// work spent ends it before the group or slot it cannot pay for; `visit`
+    /// ends it before a record, or after one that filled it. Expired records
+    /// are passed as absent and listed. Answers where it stopped and the
+    /// counter, its units spent.
     pub fn walk(
         &mut self,
         from: Option<ScanPos<'a>>,
@@ -368,7 +372,7 @@ impl<'a> ScanView<'a> {
                 (home, resume)
             }
         };
-        let mut work = LegWork::new(u64::from(budget.work.get().get()));
+        let mut work = LegWork::new(u64::from(budget.work.get().get()), budget.reading);
         let mut leg = LegState { start: resume, fresh: true, seeking_end: false };
         let mut walked_home = false;
         loop {
@@ -422,7 +426,7 @@ impl<'a> ScanView<'a> {
         let cap =
             if cfg!(inf_canary_read_reaps_uncapped) { usize::MAX } else { IDX_READ_REAPS_MAX };
         let home_group = usize::try_from(home).unwrap_or(usize::MAX);
-        let mut unbudgeted = LegWork::new(u64::MAX);
+        let mut unbudgeted = LegWork::new(u64::MAX, LegWork::READING_UNCHARGED);
         let (walk_work, mut planted) =
             if in_visitor { (&mut unbudgeted, Some(work)) } else { (work, None) };
         self.index.scan_home_group_charged(
@@ -534,7 +538,11 @@ mod tests {
         }
         let later = Nanos(T0.0 + 2_000_000_000);
         let work = ScanWork::new(u32::MAX).expect("past a group");
-        let budget = ScanBudget { work, soft: SoftMark::new(1, NonZeroU32::MIN) };
+        let budget = ScanBudget {
+            work,
+            reading: LegWork::READING_UNCHARGED,
+            soft: SoftMark::new(1, NonZeroU32::MIN),
+        };
         let mut live = Live(0);
         let stop = ks.with_scan(NsId(0), later, |view| {
             matches!(view.walk(None, budget, &mut live).0, ScanStop::Exhausted)

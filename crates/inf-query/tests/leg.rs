@@ -1060,39 +1060,47 @@ fn live_instance(ks: &mut Keyspace) -> u64 {
     ks.with_scan(NS, T0, |view| view.live_instance().get()).expect("the store exists")
 }
 
-/// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4): over documents of
-/// `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent `work` 17 at a
-/// record's slot pays the record whole, so it moves and spends at most the
-/// quota. Planted (`ql_unpaid_at_start`), it is handed what its work has
-/// left, stops before the record, and answers its own position.
-fn a_leg_at_its_start_pays_its_record(vm: &inf_query::predicate::PredicateVm) {
-    let whole = u64::from(QUOTA) - 2;
-    let shape = shape_of(vm, true, whole, units_of);
-    // One home group: every key hashes alike, so a leg of one item stops
-    // inside the group, before the next record.
-    let docs: Vec<Doc> = (0..64i64)
-        .map(|i| {
-            let mut key = alias_key(0);
-            key[32..40].copy_from_slice(&i.to_le_bytes());
-            (key, i, shaped(i, true, shape))
-        })
-        .collect();
+/// The `i`th key of one home group: every such key hashes alike.
+fn aliased(i: i64) -> Vec<u8> {
+    let mut key = alias_key(0);
+    key[32..40].copy_from_slice(&i.to_le_bytes());
+    key
+}
+
+/// 64 matching documents of `shape` in one home group, the position of a
+/// record's slot inside it and that record: a leg of one item stops inside
+/// the group, before the next record.
+fn one_home(shape: (usize, usize, usize)) -> (Keyspace, ScanRaw, Vec<Vec<u8>>) {
+    let docs: Vec<Doc> = (0..64i64).map(|i| (aliased(i), i, shaped(i, true, shape))).collect();
     let mut ks = residual_fixture(&docs, &[]);
     let mut at = None;
-    let (at_record, record) = loop {
+    loop {
         let (pks, next, _) = scan_docs(&mut ks, at, None, (QUOTA, 1));
         let next = next.expect("a record past the first, inside its group");
         if next.2.is_some() {
             let (record, _, _) = scan_docs(&mut ks, Some(next), None, (QUOTA, 1));
-            break (next, record);
+            return (ks, next, record);
         }
         assert_eq!(pks.len(), 1, "a leg of one item");
         at = Some(next);
-    };
+    }
+}
+
+/// ADR-0245 Falsifier 2, a leg at its start (D7.3, D7.4, A1.3): over
+/// documents of `QL_SCAN_QUOTA` − 2 units each, all matching, a leg sent
+/// `work` 17 at a record's slot pays the record whole, so it moves and spends
+/// at most the quota and its program's reading. Planted
+/// (`ql_unpaid_at_start`), it is handed what its work has left, stops before
+/// the record, and answers its own position.
+fn a_leg_at_its_start_pays_its_record(vm: &inf_query::predicate::PredicateVm) {
+    let whole = u64::from(QUOTA) - 2;
+    let shape = shape_of(vm, true, whole, units_of);
+    let (mut ks, at_record, record) = one_home(shape);
     let (pks, next, work) = scan_docs(&mut ks, Some(at_record), Some(vm), (17, 100));
     assert_ne!(next, Some(at_record), "a leg sent 17 answers its own position");
     assert_eq!(pks, record, "a leg at its start pays its record whole");
-    assert!(work.spent() <= u64::from(QUOTA), "a leg at its start spent {}", work.spent());
+    let whole = u64::from(QUOTA) + work.reading();
+    assert!(work.spent() <= whole, "a leg at its start spent {} of {whole}", work.spent());
 }
 
 /// Every boundary leg over `docs`, each from a home's boundary under the
@@ -1179,4 +1187,206 @@ fn an_unpaid_records_meter_is_charged_with_its_handoff() {
         assert_eq!(spent, quota + work.late(), "the quota and the record's meter difference");
     }
     assert!(unpaid > 0, "VACUOUS: no boundary leg stopped before a record it could not pay");
+}
+
+// A leg's work counts its program's reading (ADR-0245 A1): its counter opens
+// with it spent. The oracle is the test's own sum: the groups, slots and
+// entries a leg examined and its records' units, against its counter's; what
+// is left is the reading, by the counts the test built the program with.
+
+/// A residual with its pools' counts, as the test wrote them.
+struct Built {
+    vm: inf_query::predicate::PredicateVm,
+    paths: u64,
+    constants: u64,
+}
+
+impl Built {
+    /// Its reading by A1.1's rule: one, one a path, one a constant and one
+    /// every 48 bytes, the last part whole; never the engine's own function.
+    fn reading(&self) -> u64 {
+        let bytes = self.vm.program().as_bytes().len() as u64;
+        1 + self.paths + self.constants + bytes.div_ceil(48)
+    }
+}
+
+/// A residual at both pools' caps, 64 paths and 512 constants, that a
+/// document matches by `FILTER`, its first leaf, alone.
+fn both_caps() -> Built {
+    let members: Vec<String> = (0..508).map(|n| n.to_string()).collect();
+    let mut leaves = vec![FILTER.to_string()];
+    leaves.extend(members.chunks(100).map(|list| format!("k00 IN ({})", list.join(","))));
+    leaves.extend((1..63).map(|i| format!("exists(k{i:02})")));
+    let groups: Vec<String> =
+        leaves.chunks(60).map(|leaves| format!("({})", leaves.join(" OR "))).collect();
+    Built { vm: residual(&groups.join(" OR ")), paths: 64, constants: 512 }
+}
+
+fn one_constant() -> Built {
+    Built { vm: residual("a = 1"), paths: 1, constants: 1 }
+}
+
+/// A leg's counter less the units it `walked` and its records' own is its
+/// program's reading. Planted (`ql_reading_uncharged`), nothing is left.
+fn read_its_program(built: &Built, work: &inf_store::LegWork, walked: u64, records: u64) {
+    assert_eq!(work.debited(), records, "the units judge charged are the records' own");
+    let left = work.spent() - walked - records;
+    assert!(left > 0, "a leg read its program for no unit");
+    assert_eq!(left, built.reading(), "a program's reading, by its pools and its bytes");
+}
+
+/// A record whose fuel under `vm` is the whole cap, matching: its shape and
+/// its units.
+fn cap_record(vm: &inf_query::predicate::PredicateVm) -> ((usize, usize, usize), u64) {
+    let shape = shape_of(vm, true, inf_query::limits::QL_PREDICATE_FUEL, fuel_of);
+    (shape, units_of(vm, &shaped(0, true, shape)))
+}
+
+/// Slots a `.SCAN` leg examines from a home's boundary over a chain of
+/// strings longer than its work, `at` where it stopped: by its position, all
+/// its groups full. `pays` is what the test's rule leaves its walk, a group's
+/// load and its 16 slots 17 units.
+fn walks_what_its_reading_leaves(next: Option<ScanRaw>, reading: u64) -> u64 {
+    let (_, _, within) = next.expect("a chain past a leg's work");
+    let at = within.expect("stopped inside the chain");
+    let slots = u64::from(at.stride) * 16 + u64::from(at.slot);
+    let pays = u64::from(QUOTA) - reading;
+    assert_eq!(slots, pays - pays.div_ceil(17), "the slots its reading left it");
+    slots
+}
+
+/// ADR-0245 A1 on a `.SCAN` leg, documents and `COUNT(*)`, under a residual at
+/// both pools' caps. At its start a leg sent the quota, or 17 units, consumes
+/// a record of the whole cap, moves, and spends that record's units, its
+/// group's load, its slot and its program's reading. Over one home's chain of
+/// strings, which cost a residual nothing, it examines the slots its reading
+/// leaves of the quota, fewer than under one constant; control, no residual,
+/// the whole quota's. Planted (`ql_reading_uncharged`), a leg read its program
+/// for no unit.
+#[test]
+fn a_leg_charges_its_programs_reading_on_a_scan_leg() {
+    let caps = both_caps();
+    let (shape, units) = cap_record(&caps.vm);
+    let (mut ks, at, record) = one_home(shape);
+    for sent in [QUOTA, 17] {
+        let (pks, next, work) = scan_docs(&mut ks, Some(at), Some(&caps.vm), (sent, 100));
+        assert_eq!(pks, record, "sent {sent}: a leg at its start pays its record whole");
+        assert_ne!(next, Some(at), "sent {sent}: a leg answers its own position");
+        read_its_program(&caps, &work, 2, units);
+        if sent == 17 {
+            assert_eq!(work.limit(), caps.reading() + 17, "its reading and one group's work");
+        }
+        let count = scan_count(&mut ks, Some(at), Some(&caps.vm), sent);
+        assert_eq!((count.matched, count.examined), (1, 1), "sent {sent}: the same record");
+        assert_eq!(count.next, next, "sent {sent}: both legs stop at one slot");
+        read_its_program(&caps, &count.work, 2, units);
+    }
+    let strings: Vec<Vec<u8>> = (0..2_048).map(aliased).collect();
+    let mut ks = residual_fixture(&[], &strings);
+    let home = chain_home(&mut ks);
+    let one = one_constant();
+    let legs = [(Some(&caps.vm), caps.reading()), (Some(&one.vm), one.reading()), (None, 0)];
+    let slots = legs.map(|(vm, reading)| {
+        let (pks, next, _) = scan_docs(&mut ks, Some(home), vm, (QUOTA, 100));
+        assert_eq!(pks, Vec::<Vec<u8>>::new(), "a string is no match");
+        let slots = walks_what_its_reading_leaves(next, reading);
+        let count = scan_count(&mut ks, Some(home), vm, QUOTA);
+        assert_eq!((count.next, u64::from(count.examined)), (next, slots), "a string a slot");
+        slots
+    });
+    assert!(slots[0] < slots[1], "VACUOUS: a longer program left its leg as many slots");
+    assert!(slots[1] < slots[2], "VACUOUS: a residual left its leg as many slots as none");
+}
+
+/// The boundary of the one home a table of `aliased` keys has: where a leg
+/// that read records stopped inside a group.
+fn chain_home(ks: &mut Keyspace) -> ScanRaw {
+    let mut at = None;
+    loop {
+        let leg = scan_count(ks, at, None, QUOTA);
+        let next = leg.next.expect("a chain longer than a leg's work");
+        if leg.examined > 0 && next.2.is_some() {
+            return (next.0, next.1, None);
+        }
+        at = Some(next);
+    }
+}
+
+/// ADR-0245 A1 on an index rows leg, under a residual at both pools' caps: a
+/// leg that reads its range to its end spends an entry a record, its records'
+/// units and its program's reading; one whose first record costs the whole cap
+/// consumes it and ends there. Control, no residual: its entries alone.
+/// Planted (`ql_reading_uncharged`), a leg read its program for no unit.
+#[test]
+fn a_leg_charges_its_programs_reading_on_an_index_leg() {
+    let caps = both_caps();
+    let docs: Vec<Doc> =
+        (0..3i64).map(|i| (vec![b'a', i as u8], i, shaped(i, true, (0, 0, 0)))).collect();
+    let entries = docs.len() as u64;
+    let mut ks = residual_fixture(&docs, &[]);
+    let (page, work) = rows(&mut ks, &None, Some(&caps.vm));
+    assert_eq!((page.end, page.items.len()), (PageEnd::Exhausted, docs.len()), "the whole range");
+    read_its_program(&caps, &work, entries, entries * units_of(&caps.vm, &docs[0].2));
+    let (page, work) = rows(&mut ks, &None, None);
+    assert_eq!((page.end, work.spent()), (PageEnd::Exhausted, entries), "the control's entries");
+    let (shape, units) = cap_record(&caps.vm);
+    let docs: Vec<Doc> =
+        (0..2i64).map(|i| (vec![b'c', i as u8], i, shaped(i, true, shape))).collect();
+    let mut ks = residual_fixture(&docs, &[]);
+    let (page, work) = rows(&mut ks, &None, Some(&caps.vm));
+    let first = Some((enc(0), docs[0].0.clone()));
+    assert_eq!((page.end, page.frontier), (PageEnd::Budget, first), "the record at its start");
+    read_its_program(&caps, &work, 1, units);
+}
+
+/// Three small matching documents under a `$.v` index.
+fn three_docs() -> Vec<Doc> {
+    (0..3i64).map(|i| (vec![b'a', i as u8], i, shaped(i, true, (0, 0, 0)))).collect()
+}
+
+/// ADR-0245 A1.2 on a statement's first `.SCAN` leg, sent no position: documents or
+/// `COUNT(*)`, it spends what the same walk spends with no residual, its records' units and
+/// its program's reading.
+#[test]
+fn a_statements_first_scan_leg_charges_its_programs_reading() {
+    let caps = both_caps();
+    let docs = three_docs();
+    let mut ks = residual_fixture(&docs, &[]);
+    let walked = scan_count(&mut ks, None, None, QUOTA).work.spent();
+    let records = 3 * units_of(&caps.vm, &docs[0].2);
+    let count = scan_count(&mut ks, None, Some(&caps.vm), QUOTA);
+    assert_eq!((count.matched, count.next), (3, None), "the whole table");
+    read_its_program(&caps, &count.work, walked, records);
+    let (pks, _, work) = scan_docs(&mut ks, None, Some(&caps.vm), (QUOTA, 100));
+    assert_eq!(pks.len(), 3, "the whole table");
+    read_its_program(&caps, &work, walked, records);
+}
+
+/// ADR-0245 A1.2 on an index rows leg resumed `Within` an entry: the entry is read again and
+/// its record passed unjudged, and the leg spends its entries, the two records' units left
+/// and its program's reading, as its statement's first leg did.
+#[test]
+fn a_resumed_index_leg_charges_its_programs_reading() {
+    let caps = both_caps();
+    let docs = three_docs();
+    let mut ks = residual_fixture(&docs, &[]);
+    let first = Some((enc(0), docs[0].0.clone()));
+    let (page, work) = rows(&mut ks, &first, Some(&caps.vm));
+    assert_eq!((page.end, page.items.len()), (PageEnd::Exhausted, 2), "the rest of the range");
+    read_its_program(&caps, &work, 3, 2 * units_of(&caps.vm, &docs[1].2));
+}
+
+/// ADR-0245 A1.2, D5: the soft mark reads the whole counter, the reading among it. Over a
+/// table of strings in many homes a leg under both pools' caps ends at the first boundary
+/// past three quarters of its quota, its reading counted; were it left out, the leg would
+/// run on to its quota and end inside a group.
+#[test]
+fn a_scan_legs_soft_mark_reads_its_programs_reading() {
+    let caps = both_caps();
+    let strings: Vec<Vec<u8>> = (0..4_096).map(|i| format!("s:{i}").into_bytes()).collect();
+    let mut ks = residual_fixture(&[], &strings);
+    let leg = scan_count(&mut ks, None, Some(&caps.vm), QUOTA);
+    let (_, _, within) = leg.next.expect("a table past a leg's work");
+    let (spent, mark) = (leg.work.spent(), u64::from(QUOTA) * 3 / 4);
+    assert!(within.is_none() && spent >= mark, "a boundary past the mark: {spent} of {mark}");
 }

@@ -196,18 +196,26 @@ fn fp15(hash: u64) -> u16 {
     ((hash >> 42) & 0x7FFF) as u16
 }
 
-/// A leg's one work counter (ADR-0245 D5, D7.2): the units it may spend
-/// and the units it spent, its walk's or its pager's and its residual's.
-/// The walk takes a unit only while one is left and stops before what it
-/// cannot pay; a residual's units are debited whole after the record ran,
-/// past the limit if they pass it, and the counter then reads as spent, so
-/// the leg ends at its next charge. The store sees units, never fuel or a
-/// scale. Width: a leg spends at most its limit and one record's units, a
+/// The work of one group: its load and its slots (ADR-0245 D5), what a leg
+/// needs left to move its position.
+pub(crate) const GROUP_WORK: u32 = 1 + GROUP as u32;
+
+/// A leg's one work counter (ADR-0245 D5, D7.2, A1.2): the units it may
+/// spend and the units it spent, its program's reading, its walk's or its
+/// pager's and its residual's. It opens with the reading spent, since the
+/// leg read its program before its first group or entry. The walk takes a
+/// unit only while one is left and stops before what it cannot pay; a
+/// residual's units are debited whole after the record ran, past the limit
+/// if they pass it, and the counter then reads as spent, so the leg ends at
+/// its next charge. The store sees units, never fuel or a scale. Width: a
+/// leg spends at most its limit, its reading and one record's units, a
 /// `u64` no leg nears; the sums saturate there rather than wrap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegWork {
     limit: u64,
     spent: u64,
+    /// Units of the leg's program's reading, spent as the counter opened.
+    reading: u64,
     /// Units debited by the leg's residual, its records' charges.
     debited: u64,
     /// The most units of one debit counted after the work they paid for ran
@@ -217,10 +225,22 @@ pub struct LegWork {
 }
 
 impl LegWork {
-    /// A counter of `limit` units, none spent.
+    /// The reading of a counter that charges none: a walk under no budget, and
+    /// an index count leg, whose bound is its entries alone (ADR-0245 A1.2).
+    pub const READING_UNCHARGED: u64 = 0;
+
+    /// A counter of `limit` units, its program's `reading` spent (ADR-0245
+    /// A1.2). A leg sent less than its reading and one group's work keeps
+    /// both, so it still moves: its limit is the greater of the two. With no
+    /// reading the limit is `limit` as given, down to one entry, since a count
+    /// page's next cell is sent what is left of it.
     #[must_use]
-    pub const fn new(limit: u64) -> LegWork {
-        LegWork { limit, spent: 0, debited: 0, late: 0 }
+    pub const fn new(limit: u64, reading: u64) -> LegWork {
+        let floor = reading.saturating_add(GROUP_WORK as u64);
+        let limit = if reading > 0 && limit < floor { floor } else { limit };
+        // The plant: the counter opens with nothing spent.
+        let reading = if cfg!(inf_canary_ql_reading_uncharged) { 0 } else { reading };
+        LegWork { limit, spent: reading, reading, debited: 0, late: 0 }
     }
 
     /// The units the leg may spend.
@@ -241,7 +261,14 @@ impl LegWork {
         self.limit.saturating_sub(self.spent)
     }
 
-    /// The units the residual's debits took, the walk's or pager's excluded.
+    /// The units its program's reading took.
+    #[must_use]
+    pub fn reading(&self) -> u64 {
+        self.reading
+    }
+
+    /// The units the residual's debits took, the reading's and the walk's or
+    /// pager's excluded.
     #[must_use]
     pub fn debited(&self) -> u64 {
         self.debited
@@ -763,7 +790,8 @@ impl<M: SlotMode> Index<M> {
     /// slots alone and a group of tombstones never calls it, so no visitor
     /// can bound the walk. The visit is handed the same counter, which a
     /// leg's residual debits (D7.2). A caller with no budget passes
-    /// [`LegWork::new`] of `u64::MAX`, more than a chain holds.
+    /// `u64::MAX` units, more than a chain holds, and
+    /// [`LegWork::READING_UNCHARGED`].
     fn walk_chain(
         &self,
         home_group: usize,
@@ -824,7 +852,7 @@ impl<M: SlotMode> Index<M> {
         hash_of: impl FnMut(M::Addr) -> u64,
         emit: impl FnMut(M::Addr, ChainPos) -> bool,
     ) -> Option<ChainPos> {
-        let mut unbudgeted = LegWork::new(u64::MAX);
+        let mut unbudgeted = LegWork::new(u64::MAX, LegWork::READING_UNCHARGED);
         let mut emit = emit;
         let emit = |addr, pos, _: &mut LegWork| emit(addr, pos);
         self.scan_home_group_charged(home_group, resume, &mut unbudgeted, hash_of, emit)
@@ -903,7 +931,7 @@ impl<M: SlotMode> Index<M> {
     ) -> Option<ChainPos> {
         let mask = self.group_mask();
         let home = home_group & mask;
-        let mut unbudgeted = LegWork::new(u64::MAX);
+        let mut unbudgeted = LegWork::new(u64::MAX, LegWork::READING_UNCHARGED);
         self.walk_chain(home_group, resume, &mut unbudgeted, |slot, pos, _| {
             let hash = M::ext_hash(&self.ext, slot);
             (hash as usize) & mask != home
@@ -1506,7 +1534,7 @@ mod tests {
         let index = chained_table(CHAIN_TARGET, 410, false);
         let hash_of = |addr: ArenaAddr| !CHAIN_TARGET & !0x1FF | addr.to_raw() << 9 | 1;
         for budget in [1u64, 2, 17, 100, 2_048] {
-            let mut work = LegWork::new(budget);
+            let mut work = LegWork::new(budget, LegWork::READING_UNCHARGED);
             let mut visits = 0u32;
             let stopped = index.scan_home_group_charged(
                 CHAIN_TARGET as usize,
@@ -1546,7 +1574,7 @@ mod tests {
         assert_eq!(index.len(), 0, "every entry removed");
         let hash_of = |_: ArenaAddr| -> u64 { panic!("a tombstone hands no address") };
         for budget in [1u64, 2, 17, 100, 410] {
-            let mut work = LegWork::new(budget);
+            let mut work = LegWork::new(budget, LegWork::READING_UNCHARGED);
             let mut visits = 0u32;
             let stopped = index.scan_home_group_charged(
                 CHAIN_TARGET as usize,
@@ -1566,7 +1594,7 @@ mod tests {
         }
         // The group past the 410 holds an `EMPTY`: a budget that loads it
         // reaches the chain's end.
-        let mut work = LegWork::new(411);
+        let mut work = LegWork::new(411, LegWork::READING_UNCHARGED);
         let end = index.scan_home_group_charged(
             CHAIN_TARGET as usize,
             None,
