@@ -255,7 +255,7 @@ impl Default for Args {
             device_probe: DeviceProbe::Auto,
             probe_seconds: inf_probe::BOOT_SECONDS_PER_ROW,
             log_staging_mib: 4,
-            shutdown_timeout_ms: 10_000,
+            shutdown_timeout_ms: inf_server::limits::SHUTDOWN_TIMEOUT_MS_DEFAULT,
             shutdown_checkpoint: true,
             accept_handoff: cfg!(target_os = "macos"),
             run_id: [0; 3],
@@ -510,13 +510,14 @@ fn parse_args() -> Result<Args, String> {
                      [--fill-window-us 1000] [--fill-target-kib 16] \
                      [--flush-group-window-us 250] [--device-probe auto|off] \
                      [--probe-seconds 1] [--log-staging-mib 4] \
-                     [--shutdown-timeout-ms 10000] [--shutdown-checkpoint on|off] \
+                     [--shutdown-timeout-ms {}] [--shutdown-checkpoint on|off] \
                      [--accept-handoff on|off] [--park-us N] \
                      [--early-fabric-flush] \
                      [--remote-first-execute] \
                      [--fabric-apply-prefetch|--no-fabric-apply-prefetch] \
                      [--parse-batch-prefetch|--no-parse-batch-prefetch] \
-                     [--deasync-dispatch|--no-deasync-dispatch] [--version]"
+                     [--deasync-dispatch|--no-deasync-dispatch] [--version]",
+                    inf_server::limits::SHUTDOWN_TIMEOUT_MS_DEFAULT
                 );
                 std::process::exit(0);
             }

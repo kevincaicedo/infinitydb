@@ -948,6 +948,9 @@ rows=(
   # every log fdatasync from the stop's arming. The quiet cell's stranded due
   # holds its drain, and the clean-stop liveness verdict names the term.
   "inf_canary_due_outlives_coverage m2-stop-tick BarrierOwed"
+  # ADR-0240 A1.5: a quiet node's drain ends within the shipped stop deadline,
+  # on injected time. Planted, 11 s of injected wait join the drain.
+  "inf_canary_quiet_drain_slow m2-clean-stop STOP-DEFAULT"
   # The stop-tick shape's vacuity plants: the hold never armed, and a hold
   # lifted 1 ms after it engages, before a tick can meet a held barrier. The
   # stop's final sync is no tick and counts none.

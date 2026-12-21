@@ -598,6 +598,13 @@ pub const NUMSUB_LEG_BYTES: usize =
 /// is refused whole with `BOOT_CAPACITY_REFUSAL`.
 pub const MAXCLIENTS_BOOT_DEFAULT: u32 = 10_000;
 
+/// `--shutdown-timeout-ms`'s default, in milliseconds: how long a graceful
+/// stop may drain, per node. Owner: the binary, which parses the flag and
+/// applies the default; it is here so the simulator holds a quiet node's
+/// drain under it on injected time (`m2-clean-stop`). Crossing: a cell still
+/// draining past it ends the process, exit 1, naming what holds the drain.
+pub const SHUTDOWN_TIMEOUT_MS_DEFAULT: u64 = 10_000;
+
 /// Connection slots one cell holds at most (ADR-0123 A1): the ceiling of
 /// `C = max(1, B / cells)`, the connection token's slot range (2^24 − 1).
 /// Unit: connection slots, and from ADR-0177 D2 `conn` tasks, per cell.
