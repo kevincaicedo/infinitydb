@@ -184,8 +184,10 @@ pub struct StagedAt {
 /// Exclusive handle on one sealed, in-flight frame: produced by
 /// [`StagingRing::seal`], surrendered to [`StagingRing::release`] when the
 /// covering write completes — in any order relative to other leases. Not
-/// `Clone`: one frame, one lease. Dropping a lease without releasing
-/// blocks one buffer forever — a leak is loud, never a corruption.
+/// `Clone`: one frame, one lease. Dropping a lease without releasing blocks
+/// one buffer forever and is silent: the lease has no `Drop`, so the ring
+/// reads as backlogged with no error or counter naming the leak. It is never a
+/// corruption.
 #[derive(Debug)]
 #[must_use = "an in-flight frame lease must be released on write completion"]
 pub struct FrameLease {

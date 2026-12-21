@@ -183,8 +183,8 @@ pub enum SyncReason {
     /// Boot-metadata barrier (M2.5-S01): a driver-ridden fdatasync on a
     /// boot directory handle or the fresh segment fd, registered at the
     /// head of the ledger so the done-prefix rule fences every durable
-    /// ack behind boot-metadata durability — while boot-ready never
-    /// blocks on the device.
+    /// ack behind boot-metadata durability; these barriers do not hold
+    /// boot-ready.
     BootBarrier,
     /// Prealloc-metadata barrier (M2.5-S01): the deferred next-segment
     /// prealloc's log-dir fdatasync, registered **coverage-neutral** at

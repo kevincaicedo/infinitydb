@@ -1,8 +1,9 @@
 //! Shared harness for the M2-S05/S06 integration tests: a deterministic
 //! scripted `BackendDriver` (real file I/O or recorded, per-op completion
-//! delays, write/fsync fault injection) and a `CellPlane` that performs the
-//! reactor LOG-step choreography exactly as ADR-0013 D2 specifies — the
-//! shape `inf-server`'s cell adopts at M2-S08.
+//! delays, write/fsync fault injection) and a `CellPlane` that performs a
+//! reduced LOG-step choreography (ADR-0013 D2): it plans with
+//! `frame_plan(false, …)`, so it has no write-through, no fill or group hold
+//! and no device budget, which the server's cell has.
 //!
 //! These are **test-harness edges** (inf-log dev-depends on inf-runtime /
 //! inf-alloc); the normal-dependency DAG is unchanged.
