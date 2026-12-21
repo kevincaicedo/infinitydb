@@ -410,7 +410,7 @@ impl Life {
         }
         writer.finish().expect("finish ick");
         self.table.end_ckpt_walk();
-        let tier = self.table.tier_manifest(NS.0, &self.flush);
+        let tier = commit_section(&mut self.table, &mut self.flush, NS);
         write_manifest(
             &self.fs,
             Path::new(SHARD),
@@ -514,8 +514,7 @@ impl Durable {
         blob(ks.tiered_store_mut(NS).expect("materialized"));
         let mut spill = TestSpill::new(NS, replay);
         let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
-        load_checkpoint(&self.fs, &ick, &mut ks, &mut spill, NS, tier.flushed)
-            .expect("hybrid load");
+        load_checkpoint(&self.fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
         Boot {
             fs: self.fs.clone(),
             ks,
@@ -1647,7 +1646,7 @@ fn four_refs_of_one_key_under_one_sealed_winner_refuse_typed() {
     }
     writer.finish().expect("finish");
     life.table.end_ckpt_walk();
-    let tier = life.table.tier_manifest(NS.0, &life.flush);
+    let tier = commit_section(&mut life.table, &mut life.flush, NS);
     write_manifest(
         &life.fs,
         Path::new(SHARD),

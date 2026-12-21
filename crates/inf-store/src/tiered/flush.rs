@@ -615,11 +615,7 @@ impl TieredTable {
     /// names it. Answers the seals the commit waits for
     /// ([`TierFlush::commit_seals_owed`] from then on). A namespace that
     /// walk did not cover is asked nothing: no ref of the image names it.
-    pub fn request_commit_seal<F: SegmentFs>(
-        &self,
-        flush: &mut TierFlush<F>,
-        ckpt_id: u64,
-    ) -> u32 {
+    pub fn request_commit_seal<F: SegmentFs>(&self, flush: &mut TierFlush<F>, ckpt_id: u64) -> u32 {
         match self.walk_begun {
             Some((id, watermark)) if id == ckpt_id => flush.request_commit_seal(watermark),
             Some(_) | None => 0,

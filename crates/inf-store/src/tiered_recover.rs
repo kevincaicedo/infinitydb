@@ -1138,7 +1138,8 @@ mod tests {
         let cold = std::path::Path::new("shard-0/ns-17/cold");
         let names = ["tier-000002.itier", "tier-000003.itier"];
         let before = names.map(|name| fs.contents(&cold.join(name)));
-        let err = built(&fs, &tier).err().expect("NO REFUSAL: an unsealed named file was recovered");
+        let err =
+            built(&fs, &tier).err().expect("NO REFUSAL: an unsealed named file was recovered");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let text = err.to_string();
         assert!(text.contains("tier-000002.itier") && text.contains("not sealed"), "{text}");

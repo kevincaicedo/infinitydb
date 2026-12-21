@@ -40,6 +40,9 @@ use inf_store::{
     LogicalAddr, TieredLookup, TieredTable, WriteAccounting, WriteAmplification,
 };
 
+mod support;
+use support::commit_cycle;
+
 const NS: NsId = NsId(61);
 const PAGE: u64 = 4 << 10;
 const BUDGET: u64 = 1 << 20;
@@ -300,10 +303,7 @@ impl Rig {
     /// reactor (ADR-0059 D3).
     fn publish(&mut self) {
         self.ckpt_id += 1;
-        self.table.begin_ckpt_walk(self.ckpt_id);
-        self.table.end_ckpt_walk();
-        self.table.retire_scan(self.ckpt_id, &self.flush);
-        let _section = self.table.tier_manifest(NS.0, &self.flush);
+        let _section = commit_cycle(&mut self.table, &mut self.flush, NS, self.ckpt_id);
         for id in self.table.commit_retirement() {
             let meta = self.flush.detach_sealed(id).expect("retired files are sealed");
             unlink_tier_file(&self.fs, &meta).expect("unlink");

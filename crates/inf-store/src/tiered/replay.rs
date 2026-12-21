@@ -85,7 +85,7 @@ pub struct ReplayCounters {
     pub tier_bytes: u64,
     /// Barriers of the demote step and the hand-over drain.
     pub barriers: u64,
-    /// Files the boot pipeline sealed (not the `Recovered` reseal).
+    /// Files the boot pipeline sealed.
     pub files_sealed: u64,
     /// Settle reads of a replayed `DEL` (R6) and of the seal and end
     /// settles (R7, R10) — not the rebuild's.

@@ -628,7 +628,7 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
         ckpt_id,
         begin_lsn,
         segments: vec![SegmentId(1)],
-        tiers: vec![rig.table.tier_manifest(NS.0, &rig.flush)],
+        tiers: vec![support::commit_section(&mut rig.table, &mut rig.flush, NS)],
         key_hash_id: KeyHasher::default().identity(),
     };
     write_manifest(&rig.fs, Path::new(SHARD), &manifest).expect("manifest swap");
@@ -700,8 +700,7 @@ fn recovery_rebuilds_refcounts_serves_content_and_sweeps_orphans() {
     let mut ks = support::keyspace_with(NS, recovered.table);
     let mut spill = support::TestSpill::new(NS, recovered.replay);
     let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(stored.ckpt_id));
-    support::load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS, tier.flushed)
-        .expect("hybrid load");
+    support::load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     support::replay_tail(&mut ks, &mut spill, &tail);
     let (_flush, _handles) = support::handed(support::finish_boot(&mut ks, &mut spill, NS));
     let mut table = support::take_table(&mut ks, NS);

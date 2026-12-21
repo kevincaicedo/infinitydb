@@ -229,10 +229,7 @@ impl Rig {
     /// stamps, retire scan, manifest exclusion, commit + detach +
     /// unlink. Returns the retired ids.
     fn publish_cycle(&mut self, ckpt_id: u64) -> Vec<u32> {
-        self.table.begin_ckpt_walk(ckpt_id);
-        self.table.end_ckpt_walk();
-        self.table.retire_scan(ckpt_id, &self.flush);
-        let _section = self.table.tier_manifest(NS.0, &self.flush);
+        let _section = commit_cycle(&mut self.table, &mut self.flush, NS, ckpt_id);
         let ids = self.table.commit_retirement();
         for &id in &ids {
             let meta = self.flush.detach_sealed(id).expect("retired files are sealed");
@@ -420,6 +417,7 @@ fn retirement_requires_a_covering_checkpoint_and_survives_abort() {
     // from the manifest under construction.
     rig.table.begin_ckpt_walk(2);
     rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     assert_eq!(rig.table.retire_scan(2, &rig.flush), 1);
     let section = rig.table.tier_manifest(NS.0, &rig.flush);
     assert!(
@@ -707,6 +705,7 @@ fn d9_scenario(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
     }
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
+    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     rig.table.retire_scan(ckpt_id, &rig.flush);
     write_manifest(
         &rig.fs,
@@ -773,7 +772,7 @@ fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
     let ick = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(manifest.ckpt_id));
-    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS, tier.flushed).expect("hybrid load");
+    load_checkpoint(&fs, &ick, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));
     let table = take_table(&mut ks, NS);
@@ -960,10 +959,7 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
             }
         }
         ckpt_id += 1;
-        table.begin_ckpt_walk(ckpt_id);
-        table.end_ckpt_walk();
-        table.retire_scan(ckpt_id, &flush);
-        let _section = table.tier_manifest(NS.0, &flush);
+        let _section = commit_cycle(&mut table, &mut flush, NS, ckpt_id);
         unlinked_paths.extend(parked.retire(&StdSegmentFs, &mut table, &mut flush));
         maintain(&mut table, &mut flush);
 

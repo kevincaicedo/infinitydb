@@ -10,7 +10,9 @@ use std::path::Path;
 
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{IckApplyError, IckInfo, IckReaderConfig};
+use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::{MemFile, MemFs};
+use inf_log::manifest::TierNsManifest;
 use inf_log::{
     FsyncClass, HandedOver, NsId, TIER_FRAME_BYTES, TierFlush, TierFlushConfig, TierIoMode,
     decode_record, tier_extract, tier_frame_offset, tier_frame_span,
@@ -66,6 +68,34 @@ pub fn maintain(table: &mut TieredTable, flush: &mut TierFlush<MemFs>) {
             break;
         }
     }
+}
+
+/// A commit's section on the seam drive (ADR-0247 D3): the seal of each
+/// file that holds an address below the latest walk's watermark, then the
+/// section that names every such file whole.
+pub fn commit_section<F: SegmentFs>(
+    table: &mut TieredTable,
+    flush: &mut TierFlush<F>,
+    ns: NsId,
+) -> TierNsManifest {
+    table.flush_commit_seal(flush).expect("the commit's seal");
+    table.tier_manifest(ns.0, flush)
+}
+
+/// One commit with no image, on the seam drive: the walk's stamps, the
+/// commit's seal (ADR-0247 D3), the retirement marks (ADR-0059 D3) and the
+/// section the unit names. The caller lands or aborts the retirement.
+pub fn commit_cycle<F: SegmentFs>(
+    table: &mut TieredTable,
+    flush: &mut TierFlush<F>,
+    ns: NsId,
+    ckpt_id: u64,
+) -> TierNsManifest {
+    table.begin_ckpt_walk(ckpt_id);
+    table.end_ckpt_walk();
+    table.flush_commit_seal(flush).expect("the commit's seal");
+    table.retire_scan(ckpt_id, flush);
+    table.tier_manifest(ns.0, flush)
 }
 
 /// Reads one cold record straight from the tier-file bytes the pipeline
@@ -211,7 +241,6 @@ pub fn load_checkpoint(
     ks: &mut Keyspace,
     spill: &mut TestSpill,
     ns: NsId,
-    manifested_flushed: u64,
 ) -> Result<(IckInfo, IckSummary), IckApplyError<ReplayError>> {
     let parts = std::cell::RefCell::new((&mut *ks, &mut *spill));
     let loaded = read_ick_hybrid(

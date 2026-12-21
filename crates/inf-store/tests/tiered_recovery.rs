@@ -336,8 +336,7 @@ fn unified_recovery_round_trips_all_classes() {
     // Publish the recovery unit: one manifest names {ckpt, segments,
     // tier files, watermark} (ADR-0057 D5). Flushed only advanced since
     // the walk began, so every ref is covered (asserted at decode too).
-    rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
-    let tier_section = rig.table.tier_manifest(NS.0, &rig.flush);
+    let tier_section = commit_section(&mut rig.table, &mut rig.flush, NS);
     assert!(
         tier_section.files.last().is_some_and(|file| file.end() >= w),
         "the unit names every address below the walk's watermark"
@@ -402,8 +401,8 @@ fn unified_recovery_round_trips_all_classes() {
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
     let ick_path = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(ckpt_id));
-    let (info, _summary) = load_checkpoint(&fs, &ick_path, &mut ks, &mut spill, NS, tier.flushed)
-        .expect("hybrid load");
+    let (info, _summary) =
+        load_checkpoint(&fs, &ick_path, &mut ks, &mut spill, NS).expect("hybrid load");
     assert_eq!(info.ckpt_id, ckpt_id);
     assert_eq!(info.begin_lsn, begin_lsn);
     replay_tail(&mut ks, &mut spill, &tail);
@@ -498,7 +497,11 @@ fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::manifest:
     // A ground-truth enumeration, not a real publication — any monotone
     // id works; the boot id + 1 is what a first post-boot walk would use.
     let w = table.begin_ckpt_walk(2).to_raw();
-    assert_eq!(w, tier.flushed, "nothing flushed yet in the new life");
+    assert_eq!(
+        w,
+        tier.files.last().map_or(0, inf_log::manifest::TierFileRange::end),
+        "nothing flushed yet in the new life: its watermark is the named files' greatest end"
+    );
     let mut cursor = 0u64;
     loop {
         let mut refs: Vec<u64> = Vec::new();
@@ -529,6 +532,130 @@ fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::manifest:
             assert_eq!(f.dead_bytes, f.data_len, "recovered byte-exact means fully dead");
         }
     }
+}
+
+/// ADR-0058 D5 over a file the commit seals (ADR-0247 D3): the pipeline
+/// files on between the walk's 0x04 entry and the commit's seal, so the
+/// named file is longer than its entry. The entry restores all the same,
+/// and the bytes past it, which no ref of the image can name, are dead.
+#[test]
+fn a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes() {
+    // A 1% mutable fraction so a small fill flushes, under one file's
+    // capacity: the one file is active at the commit.
+    let demote =
+        DemotionConfig { mem_budget_bytes: BUDGET, mutable_permille: 10, slice_bytes: PAGE };
+    let mut rig = Rig::with_demote(demote);
+    for i in 0..240u64 {
+        rig.set(format!("p:{i:04}").as_bytes(), &[0x11; 200]);
+    }
+    rig.maintain();
+    rig.fs.create_dir_all(Path::new(SHARD)).expect("shard dir");
+    rig.begun = true;
+    let ckpt_id = 1u64;
+    let w = rig.table.begin_ckpt_walk(ckpt_id).to_raw();
+    assert!(w > 0, "the walk's watermark lies inside the active file");
+    // Deaths below the watermark ahead of the entry: its dead bytes.
+    for i in 0..30u64 {
+        rig.set(format!("p:{i:04}").as_bytes(), &[0x33; 200]);
+    }
+    let begin_lsn = Lsn::new(SegmentId(1), 64);
+    let mut writer = SyncIckWriter::create_v2(
+        rig.fs.clone(),
+        Path::new(SHARD),
+        &CkptConfig::default(),
+        0,
+        ckpt_id,
+        begin_lsn,
+        &[NS.0],
+    )
+    .expect("create ick");
+    let (refs, _images) = write_checkpoint_two_pass(&rig, &mut writer, w);
+    assert!(refs > 0, "the image names the file by refs");
+    let entries = rig.table.live_set().files().to_vec();
+    let [entry] = entries.as_slice() else { panic!("one file, active: {entries:?}") };
+    assert!(entry.dead_bytes > 0, "the entry carries deaths");
+    assert!(entry.base + entry.data_len >= w, "an entry ends at or above its walk's watermark");
+    writer
+        .append_live_set(NS.0, entry.id, entry.data_len, entry.dead_bytes, entry.byte_exact)
+        .expect("0x04");
+    writer.finish().expect("finish ick");
+    rig.table.end_ckpt_walk();
+    // Between the entry and the commit's seal the pipeline files on.
+    for i in 240..300u64 {
+        rig.set(format!("p:{i:04}").as_bytes(), &[0x44; 200]);
+    }
+    rig.maintain();
+    let section = commit_section(&mut rig.table, &mut rig.flush, NS);
+    let [named] = section.files.as_slice() else { panic!("one file named: {section:?}") };
+    assert!(rig.flush.active().is_none(), "the commit sealed the active file");
+    assert!(named.durable_len > entry.data_len, "the sealed file is longer than its entry");
+    let past_entry = named.durable_len - entry.data_len;
+    write_manifest(
+        &rig.fs,
+        Path::new(SHARD),
+        &Manifest {
+            ckpt_id,
+            begin_lsn,
+            segments: vec![SegmentId(1)],
+            tiers: vec![section.clone()],
+            key_hash_id: KeyHasher::default().identity(),
+        },
+    )
+    .expect("manifest swap");
+    // A ref'd record dies after the unit: replay uncounts its slot and
+    // adds no byte, so the restored count stays a lower bound.
+    for i in 30..40u64 {
+        rig.set(format!("p:{i:04}").as_bytes(), &[0x55; 200]);
+    }
+    let fs = rig.fs.clone();
+    let model = rig.model.clone();
+    let tail = rig.tail.clone();
+    drop(rig);
+
+    let recovered = recover_tiered_ns(
+        fs.clone(),
+        &section,
+        ckpt_id,
+        flush_config(NS, FILE_CAPACITY),
+        space_config(demote, 0),
+        demote,
+        2048,
+        KeyHasher::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("tier recovery");
+    let mut ks = keyspace_with(NS, recovered.table);
+    let mut spill = TestSpill::new(NS, recovered.replay);
+    let ick_path = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(ckpt_id));
+    load_checkpoint(&fs, &ick_path, &mut ks, &mut spill, NS).expect("hybrid load");
+    replay_tail(&mut ks, &mut spill, &tail);
+    assert_live_set_reconciled(ks.tiered_store_mut(NS).expect("materialized"), &section);
+    let table = ks.tiered_store_mut(NS).expect("materialized");
+    let restored = table.live_set().files().first().expect("the named file").clone();
+    assert_eq!(restored.data_len, named.durable_len, "the file's own length");
+    assert_eq!(
+        restored.dead_bytes,
+        entry.dead_bytes + past_entry,
+        "the entry's deaths and every byte past the entry"
+    );
+    assert!(!restored.byte_exact, "a lower bound: live records remain");
+    // The oracle, by the index: what the slots name is live, the rest dead.
+    let live: u64 = model
+        .iter()
+        .filter(|(key, _)| {
+            let hash = KeyHasher::default().hash(key);
+            matches!(table.lookup(key, hash, &[]), TieredLookup::Cold(_))
+        })
+        .map(|(_, expect)| expect.encoded_len as u64)
+        .sum();
+    assert!(live > 0, "refs of the image still name the file");
+    assert!(
+        restored.dead_bytes <= restored.data_len - live,
+        "dead never over-counts: {} restored, {} dead by the index",
+        restored.dead_bytes,
+        restored.data_len - live
+    );
 }
 
 /// The ADR-0057 D2 pin: while a walk is in flight, release stops at the
@@ -759,7 +886,7 @@ fn a_tail_of_three_windows_replays_into_the_recovered_table() {
     }
     writer.finish().expect("finish ick");
     rig.table.end_ckpt_walk();
-    let tier_section = rig.table.tier_manifest(NS.0, &rig.flush);
+    let tier_section = commit_section(&mut rig.table, &mut rig.flush, NS);
     write_manifest(
         &rig.fs,
         Path::new(SHARD),
@@ -813,7 +940,7 @@ fn a_tail_of_three_windows_replays_into_the_recovered_table() {
     let mut ks = keyspace_with(NS, recovered.table);
     let mut spill = TestSpill::new(NS, recovered.replay);
     let ick_path = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(ckpt_id));
-    load_checkpoint(&fs, &ick_path, &mut ks, &mut spill, NS, tier.flushed).expect("hybrid load");
+    load_checkpoint(&fs, &ick_path, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
     let counters = spill.machine(NS).counters();
     assert!(counters.demote_steps > 0, "the regime engaged: the boot demoted");
