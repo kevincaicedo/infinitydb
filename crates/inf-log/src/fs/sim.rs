@@ -417,6 +417,8 @@ pub enum DeviceFault {
     ReadEio,
     /// The next writes answer `EIO` and land nothing.
     WriteEio,
+    /// The next data barriers answer `EIO` and make nothing durable.
+    SyncEio,
 }
 
 /// `EIO` as the kernel returns it (`raw_os_error() == Some(5)`).
@@ -501,6 +503,7 @@ struct Inode {
     /// this inode answer `EIO` and touch nothing.
     read_faults_left: u64,
     write_faults_left: u64,
+    sync_faults_left: u64,
     /// Direct-meta refusal budget (ADR-0088 D3 as amended): `Some(n)` on
     /// a `create_meta_direct` inode while the disk's refusal is armed —
     /// `n` more direct writes to *this file* succeed, every later one
@@ -568,9 +571,24 @@ impl Inode {
         fire
     }
 
+    fn take_sync_fault(&mut self) -> bool {
+        let fire = self.sync_faults_left > 0;
+        if fire {
+            self.sync_faults_left -= 1;
+        }
+        fire
+    }
+
     /// Sectors `[first, last)` touching the byte range `[offset, end)`.
     fn sectors(&self, offset: u64, end: u64) -> (u64, u64) {
         (offset / self.sector, end.div_ceil(self.sector))
+    }
+
+    /// Whether a barrier or a cut committed the mapping of every sector of
+    /// `[offset, end)`: the bytes a write-through there made durable.
+    fn maps(&self, offset: u64, end: u64) -> bool {
+        let (first, last) = self.sectors(offset, end);
+        (first..last).all(|sector| self.committed.contains(sector))
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
@@ -865,7 +883,11 @@ impl DiskState {
     fn tick_op(&mut self) -> io::Result<()> {
         match self.ops_until_cut {
             None => Ok(()),
-            Some(0) => Err(io::Error::other("injected fault: power lost (sim disk dead)")),
+            Some(0) => {
+                // Every call fails from here to the cut: none is logged.
+                self.calls.dead(true);
+                Err(io::Error::other("injected fault: power lost (sim disk dead)"))
+            }
             Some(ref mut n) => {
                 *n -= 1;
                 Ok(())
@@ -921,7 +943,12 @@ impl DiskState {
         let result = self.write_inode(open, offset, data, through);
         if let Some((path, file)) = self.logged_name(open).filter(|(_, file)| file.logs_writes()) {
             let end_bytes = offset.saturating_add(data.len() as u64);
-            let call = DiskCall::Write { file, offset_bytes: offset, end_bytes, through };
+            // A write-through into sectors no barrier committed is a plain
+            // write until one does (ADR-0119 D1).
+            let durable = through
+                && result.is_ok()
+                && self.inodes.get(&open.ino).is_some_and(|ino| ino.maps(offset, end_bytes));
+            let call = DiskCall::Write { file, offset_bytes: offset, end_bytes, through, durable };
             self.calls.record(call, &path, CallResult::of(&result));
         }
         result
@@ -954,13 +981,22 @@ impl DiskState {
     }
 
     /// A data barrier through an open file description: every write made
-    /// before it is durable. The call log holds it when the file is of a
-    /// logged family.
-    fn sync_open(&mut self, open: OpenFile) {
-        self.inodes.get_mut(&open.ino).expect("open handle pins its inode").sync();
+    /// before it is durable, or none newly is when an armed fault fails it.
+    /// The call log holds it, with its result, when the file is of a logged
+    /// family.
+    fn sync_open(&mut self, open: OpenFile) -> io::Result<()> {
+        let inode = self.inodes.get_mut(&open.ino).expect("open handle pins its inode");
+        let result = if inode.take_sync_fault() {
+            self.faults_fired += 1;
+            Err(eio())
+        } else {
+            inode.sync();
+            Ok(())
+        };
         if let Some((path, file)) = self.logged_name(open) {
-            self.calls.record(DiskCall::Sync { file }, &path, CallResult::Ok);
+            self.calls.record(DiskCall::Sync { file }, &path, CallResult::of(&result));
         }
+        result
     }
 
     /// For an fd opened by a logged family's name: the first name that
@@ -1328,7 +1364,9 @@ impl SimDisk {
     /// Arms the dead switch: `n` more mutating ops succeed, then every
     /// operation fails with a named error until [`Self::power_cut`].
     pub fn cut_after_ops(&self, n: u64) {
-        self.state.borrow_mut().ops_until_cut = Some(n);
+        let mut state = self.state.borrow_mut();
+        state.ops_until_cut = Some(n);
+        state.calls.dead(n == 0);
     }
 
     /// Arms `count` `EIO` answers on the next reads or writes of the file
@@ -1346,6 +1384,7 @@ impl SimDisk {
         match fault {
             DeviceFault::ReadEio => inode.read_faults_left += count,
             DeviceFault::WriteEio => inode.write_faults_left += count,
+            DeviceFault::SyncEio => inode.sync_faults_left += count,
         }
         Ok(())
     }
@@ -1383,9 +1422,10 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         let mut left = 0;
         for inode in state.inodes.values_mut() {
-            left += inode.read_faults_left + inode.write_faults_left;
+            left += inode.read_faults_left + inode.write_faults_left + inode.sync_faults_left;
             inode.read_faults_left = 0;
             inode.write_faults_left = 0;
+            inode.sync_faults_left = 0;
         }
         left
     }
@@ -1471,6 +1511,7 @@ impl SimDisk {
         state.os_names = state.durable_names.clone();
         state.dir_fds.clear();
         state.ops_until_cut = None;
+        state.calls.dead(false);
 
         // 4. The rebooted device starts idle, but the seeded episode
         //    stream continues — the stall RNG never resets across a cut
@@ -1586,8 +1627,7 @@ impl SimDisk {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         let (open, _) = state.open_file_mut(fd)?;
-        state.sync_open(open);
-        Ok(())
+        state.sync_open(open)
     }
 
     fn create_inode(&self, path: &Path, os: Vec<u8>, durable: Vec<u8>) -> io::Result<SimFile> {
@@ -1647,6 +1687,7 @@ impl SimDisk {
                 committed: SectorMap::default(),
                 read_faults_left: 0,
                 write_faults_left: 0,
+                sync_faults_left: 0,
                 direct_writes_left,
                 truncated_since_sync: false,
             },
@@ -1933,8 +1974,7 @@ impl SegmentFile for SimFile {
         match &self.target {
             Target::File { ino, fd, direct } => {
                 let open = state.handle_open(*fd, *ino, *direct);
-                state.sync_open(open);
-                Ok(())
+                state.sync_open(open)
             }
             Target::Dir(dir, _) => {
                 let dir = dir.clone();

@@ -131,7 +131,7 @@ impl DropClause {
             unlinks += 1;
             match entry.mark.map(|mark| mark.phase) {
                 Some(DiskPhase::Worker) => {}
-                phase @ (Some(DiskPhase::Cell(_)) | None) => {
+                phase @ (Some(DiskPhase::Cell(_) | DiskPhase::Control) | None) => {
                     let text = format!(
                         "RETIRE-STEP: {} unlinked under {phase:?}, not the worker's pass, after \
                          recovery ({:?})",
@@ -182,6 +182,15 @@ impl DropClause {
             }
             match mark.phase {
                 DiskPhase::Worker => self.engaged += 1,
+                DiskPhase::Control => {
+                    let text = format!(
+                        "DROP-CLAUSE: the control inbox unlinked {} of dropped namespace {ns} \
+                         at {:?}, after its DROP answered",
+                        entry.path.display(),
+                        mark.at
+                    );
+                    breaches.push((Clause::here(), text));
+                }
                 DiskPhase::Cell(cell) => {
                     let text = format!(
                         "DROP-CLAUSE: cell {} unlinked {} of dropped namespace {ns} at {:?}, \

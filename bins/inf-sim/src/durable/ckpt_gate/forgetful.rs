@@ -487,6 +487,7 @@ impl Rig {
         if let Some(err) = plane.take_boot_error() {
             return Err(err);
         }
+        self.fs.disk.mark(inf_log::fs::sim::DiskPhase::Control, self.clock.now());
         self.inbox.drain(&self.fs, Path::new("node"))?;
         self.fs.disk.mark(inf_log::fs::sim::DiskPhase::Worker, self.clock.now());
         self.tier.iterate(&self.fs);

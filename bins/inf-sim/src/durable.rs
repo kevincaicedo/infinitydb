@@ -2581,6 +2581,7 @@ impl Node {
             self.owners.step(cell, plane.conn_owners(cell_loop.executor()), None, &at);
         }
         if !self.hold_inbox {
+            disk.mark(inf_log::fs::sim::DiskPhase::Control, clock.now());
             self.inbox.drain(disk, &self.data_dir)?;
         }
         // The control thread's retirement worker, once a step after the
@@ -2609,6 +2610,7 @@ impl Node {
     /// `hold_inbox` says (the `m2-ns-drop-window` scenario): the writer
     /// answers the first and holds the next, first in line.
     pub(crate) fn drain_inbox_requests(&mut self, requests: u32) -> std::io::Result<u32> {
+        self.disk.mark(inf_log::fs::sim::DiskPhase::Control, self.clock.now());
         self.inbox.drain_requests(&self.disk, &self.data_dir, Some(requests))
     }
 
