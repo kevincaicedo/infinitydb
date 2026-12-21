@@ -1367,7 +1367,7 @@ impl TraceWriter {
         call: &LoggedCall,
         result: Outcome,
     ) {
-        let source = call.source.as_deref();
+        let (source, held) = (call.source.as_deref(), result == Outcome::Ok);
         if let Some(id) = source.and_then(segment_of) {
             self.push(Observation::SegmentUnlink { id, result });
         }
@@ -1377,12 +1377,16 @@ impl TraceWriter {
                     self.push(Observation::SegmentCreate { id, result });
                 }
             }
-            // A second swap of one take would read back the same catalog.
-            Some(DiskFile::Meta) if self.take_swaps.contains(&call.path) => {
+            // A second swap that held in one take would read back the same
+            // catalog. One that failed moved none: it is read back by no
+            // one, so it is its own line and hides no other.
+            Some(DiskFile::Meta) if held && self.take_swaps.contains(&call.path) => {
                 self.unreadable("meta-swap");
             }
             Some(DiskFile::Meta) => {
-                self.take_swaps.push(call.path.clone());
+                if held {
+                    self.take_swaps.push(call.path.clone());
+                }
                 self.meta_swap(disk, data_dir, result);
             }
             // A swap that held begins another file: its offsets are its own.
@@ -1814,6 +1818,28 @@ mod tests {
         let text = body(&mut writer);
         assert_eq!(text, "1 boot 0; 2 meta-swap ok - -; end 2 unlogged=0 meta-swap=2");
         assert_eq!(writer.counts().calls_unreadable, 1);
+    }
+
+    /// A swap that failed moved no catalog, so it hides no swap of its take
+    /// and none hides it: the swap that held between two that failed is
+    /// read back, and each of the three is a line.
+    #[test]
+    fn a_failed_swap_hides_no_swap_of_its_take() {
+        use inf_log::fs::SegmentFs;
+        let (disk, dir) = (SimDisk::new(), Path::new("node"));
+        disk.create_dir_all(dir).expect("the data directory");
+        let mut writer = TraceWriter::new("node", 7);
+        writer.boot(&disk, dir, 1);
+        let swap = || disk.rename(&dir.join("META.new"), &dir.join("META"));
+        swap().expect_err("no staged catalog");
+        drop(disk.create_meta(&dir.join("META.new")).expect("the staged catalog"));
+        swap().expect("the swap");
+        swap().expect_err("no staged catalog");
+        let text = body(&mut writer);
+        let wanted = "1 boot 0; 2 meta-swap ENOENT - -; 3 meta-swap ok - -; \
+                      4 meta-swap ENOENT - -; end 4 unlogged=0 meta-swap=3";
+        assert_eq!(text, wanted);
+        assert_eq!(writer.counts().calls_unreadable, 0);
     }
 
     use inf_log::fs::{SegmentFile, SegmentFs};
