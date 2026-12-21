@@ -3301,7 +3301,8 @@ fn tier_name(id: u32) -> Vec<u8> {
 /// The start unit's oracles over a booted namespace's recovered state: its
 /// directory holds every name written but the unmanifested tier files; the
 /// tombstoned namespace's directory holds none; the last named file's footer
-/// is the one its seal wrote (an open writes no tier byte); the reclaim queue holds each listed extent id once as a boot
+/// is the one its seal wrote (an open writes no tier byte); the reclaim
+/// queue holds each listed extent id once as a boot
 /// orphan and each quarantined one as a second verdict — the test's own
 /// parse of the names it wrote, the alias's id once; the id cursor is past
 /// the largest; and the counters count each removal once. `Err` names the
@@ -3393,7 +3394,8 @@ fn start_unit_of(phase: inf_server::UnitPhase) -> u64 {
 /// the step judge (`U` the tier map's largest unit), and at a budget of 1
 /// over [`START_AT_ONE`]: the tombstoned namespace's `dropped_names` + 1
 /// names removed (100 001, and 2 001 over [`START_AT_ONE`]), 1 024
-/// manifested files probed and no frame of them read, every handle held, and the tiered namespace's `cold/` listed a
+/// manifested files probed and no frame of them read, every handle held,
+/// and the tiered namespace's `cold/` listed a
 /// batch at a time: [`START_FILES`] + [`START_DEAD_FILES`] + `extents` +
 /// [`START_QUARANTINED`] + 3 names (1 005 187, and 25 187 over
 /// [`START_AT_ONE`]), the 4 096 dead-life files among them removed. Every
