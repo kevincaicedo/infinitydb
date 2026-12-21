@@ -20,7 +20,8 @@
 //!
 //! Every session reads two planted reds: whole documents under eight indexes,
 //! which must be `RED` against the four-index bar, and the unindexed leg read
-//! as the one-index one, which must be `VACUOUS`.
+//! as the one-index one, which must be `VACUOUS`. No row passes beside one that
+//! reads otherwise.
 //!
 //! `--smoke` runs every leg small, beside other work, and gives no verdict.
 
@@ -192,8 +193,12 @@ impl LegRead {
             Arm::One => owed.saturating_sub(in_flight),
             Arm::Four | Arm::Eight => owed * INSERTS_OWED_PERCENT / 100,
         };
-        if !(floor..=owed + in_flight).contains(&inserts) {
-            return Some(format!("{of}: {inserts} index inserts of {owed} owed"));
+        // Every document holds every field, so an entry in is an entry out: an
+        // index that keeps its old entries does half of the work it is read for.
+        for (moved, what) in [(inserts, "inserts"), (removes, "removals")] {
+            if !(floor..=owed + in_flight).contains(&moved) {
+                return Some(format!("{of}: {moved} index {what} of {owed} owed"));
+            }
         }
         (owed == 0 && prunes == 0).then(|| format!("{of}: no write reached its indexes"))
     }
@@ -286,6 +291,8 @@ struct Reading {
     /// The same-binary pair, each side by the row's own estimator.
     control: [f64; 2],
     value: f64,
+    /// The least and the most a replicate read: printed, it decides nothing.
+    range: [f64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,7 +364,8 @@ impl Compared<'_> {
 /// The write rows' estimator: the median over `replicates` of the arm's rate
 /// over its replicate's control. `read_as` is the arm the engagement is read
 /// against, the leg's own but for a plant; `probe` is the control at half as
-/// many connections again.
+/// many connections again, of the same mix: another mix's rate says nothing
+/// of the generator.
 fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Size) -> Reading {
     let legs = || replicates.iter().flat_map(|r| [r.control[0], r.control[1], r.arm]);
     let engaged = |r: &Compared<'_>| {
@@ -373,8 +381,10 @@ fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Si
     let control_ops = over(&|r: &Compared<'_>| r.control[0].report.ops_per_s);
     let generator_cores =
         legs().map(|leg| leg.report.generator_cores).fold(0.0, |most, cores| cores.max(most));
+    let mixed = legs().any(|leg| leg.report.mix != probe.report.mix);
+    let mixed = mixed.then(|| "its legs and its probe ran two mixes".to_owned());
     Reading {
-        fault: legs().chain([probe]).find_map(LegRead::fault),
+        fault: mixed.or_else(|| legs().chain([probe]).find_map(LegRead::fault)),
         short: replicates.iter().find_map(engaged),
         generator: generator_limit(
             generator_cores,
@@ -384,6 +394,8 @@ fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Si
         ),
         control,
         value: over(&|r: &Compared<'_>| r.ratio()),
+        range: [f64::min, f64::max]
+            .map(|pick| replicates.iter().map(Compared::ratio).reduce(pick).unwrap_or(f64::NAN)),
     }
 }
 
@@ -584,6 +596,14 @@ impl Node {
         })
     }
 
+    /// The unindexed leg of `mix` at half as many connections again.
+    fn probe(&mut self, mix: WriteMix, log: &mut Log) -> Result<LegRead, String> {
+        let slot = self.slot();
+        let probe = self.leg(Arm::Zero, mix, probe_connections(CONNECTIONS), slot)?;
+        log.leg("generator probe", &probe);
+        Ok(probe)
+    }
+
     /// Runs `legs` in order, or in the opposite one in an odd replicate, and
     /// returns them in the order given.
     fn mirrored<const N: usize>(
@@ -592,12 +612,8 @@ impl Node {
         legs: [(Arm, WriteMix, u64); N],
         log: &mut Log,
     ) -> Result<[LegRead; N], String> {
-        let mut order: Vec<usize> = (0..N).collect();
-        if replicate % 2 == 1 {
-            order.reverse();
-        }
         let mut read: [Option<LegRead>; N] = std::array::from_fn(|_| None);
-        for at in order {
+        for at in order(N, replicate) {
             let (arm, mix, slot) = legs[at];
             let leg = self.leg(arm, mix, CONNECTIONS, slot)?;
             log.leg(&format!("replicate {replicate}, slot {slot}"), &leg);
@@ -605,6 +621,16 @@ impl Node {
         }
         Ok(read.map(|leg| leg.expect("every leg ran")))
     }
+}
+
+/// The order a replicate runs `legs` legs in: every other one in reverse, so a
+/// drift over the session falls on both sides of an arm.
+fn order(legs: usize, replicate: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..legs).collect();
+    if replicate % 2 == 1 {
+        order.reverse();
+    }
+    order
 }
 
 /// One replicate of the gate's mix: its two control legs and an arm a gate.
@@ -685,9 +711,7 @@ fn session(
     }
     let mut node = Node::up(infinityd, dir, size, log)?;
     let mut read = replicates(&mut node, 0, size.replicates, log)?;
-    let slot = node.slot();
-    let probe = node.leg(Arm::Zero, WriteMix::GATE, probe_connections(CONNECTIONS), slot)?;
-    log.leg("generator probe", &probe);
+    let probe = node.probe(WriteMix::GATE, log)?;
     let mut rows = judge(&read, &probe, bars, size);
     if size.replicates > 1 && rows.iter().any(|row| row.verdict == Verdict::Unresolved) {
         log.note("a row reads within its budget of its bar: its replicates run once more".into());
@@ -702,15 +726,26 @@ fn session(
         read.len()
     ));
     for row in &rows {
-        let Reading { value, control: [first, second], .. } = row.reading;
+        let Reading { value, control: [first, second], range: [least, most], .. } = row.reading;
         log.note(format!(
-            "{}: {value:.4} of the unindexed rate, control pair {first:.4}/{second:.4}",
+            "{}: {value:.4} of the unindexed rate, {least:.4} to {most:.4} over the replicates, \
+             control pair {first:.4}/{second:.4}",
             row.gate
         ));
     }
-    let mut faults = pure_classes(&mut node, log)?;
-    faults.extend(plants(&mut node, &probe, bars, log)?);
-    Ok(Session { rows, faults })
+    let faults = pure_classes(&mut node, log)?;
+    let planted = plants(&mut node, bars, log)?;
+    withhold(&mut rows, &planted);
+    Ok(Session { rows, faults: faults.into_iter().chain(planted).collect() })
+}
+
+/// A verdict that was not seen to go red passes nothing: a pass stands only
+/// beside two planted reds that read red.
+fn withhold(rows: &mut [Row], planted: &[String]) {
+    let Some(why) = planted.first() else { return };
+    for row in rows.iter_mut().filter(|row| row.verdict == Verdict::Pass) {
+        row.verdict = Verdict::Invalid(why.clone());
+    }
 }
 
 /// The pure classes: each mix over an indexed namespace against the unindexed
@@ -757,14 +792,13 @@ fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Vec<String>, String> {
 /// voided or unresolved reading of it is read again, once.
 fn plants(
     node: &mut Node,
-    probe: &LegRead,
     bars: [Bar; WRITE_GATES.len()],
     log: &mut Log,
 ) -> Result<Vec<String>, String> {
     node.index(Arm::Eight.namespace(), &FIELDS[INDEXED..])?;
-    let mut read = planted(node, 0, probe, bars, log)?;
+    let mut read = planted(node, 0, bars, log)?;
     if matches!(read[0], Verdict::Void(_) | Verdict::Unresolved) {
-        read = planted(node, 1, probe, bars, log)?;
+        read = planted(node, 1, bars, log)?;
     }
     let [eight, unindexed] = read;
     let mut faults = Vec::new();
@@ -781,7 +815,6 @@ fn plants(
 fn planted(
     node: &mut Node,
     attempt: usize,
-    probe: &LegRead,
     [one_bar, four_bar]: [Bar; WRITE_GATES.len()],
     log: &mut Log,
 ) -> Result<[Verdict; 2], String> {
@@ -792,9 +825,10 @@ fn planted(
         (Arm::Zero, WriteMix::DOCUMENTS, second),
     ];
     let [first, eight, last] = node.mirrored(attempt, legs, log)?;
+    let probe = node.probe(WriteMix::DOCUMENTS, log)?;
     let read = |arm, read_as, bar| {
         let compared = [Compared { control: [&first, &last], arm }];
-        let reading = reading(&compared, read_as, probe, node.size);
+        let reading = reading(&compared, read_as, &probe, node.size);
         (reading.value, verdict(&reading, bar, node.size.budget_percent))
     };
     let (value, red) = read(&eight, Arm::Eight, four_bar);
@@ -818,8 +852,7 @@ fn session_in(
     ended
 }
 
-/// The rows at their gated size, into the report. A gate's key is set by a
-/// verdict alone, so a row with none leaves its gate unmeasured.
+/// The rows at their gated size, into the report.
 pub(super) fn index_rows(
     infinityd: &str,
     data_root: &str,
@@ -847,6 +880,14 @@ pub(super) fn index_rows(
             return Ok(());
         }
     };
+    publish(&session, m);
+    Ok(())
+}
+
+/// A session's verdicts into the report. A gate's key is set by a verdict
+/// that decides, so a row with none leaves its gate unmeasured, and every
+/// verdict but a pass is a failure of the run.
+fn publish(session: &Session, m: &mut Measurements) {
     for Row { gate, reading, verdict } in &session.rows {
         let line = format!("{gate}: {:.4}, {verdict}", reading.value);
         println!("index-rows-verdict: {line}");
@@ -862,10 +903,10 @@ pub(super) fn index_rows(
         }
         m.note(line);
     }
-    for fault in session.faults {
-        m.fail(fault);
+    for fault in &session.faults {
+        println!("index-rows-verdict: {fault}");
+        m.fail(fault.clone());
     }
-    Ok(())
 }
 
 fn source(gate: &str) -> String {

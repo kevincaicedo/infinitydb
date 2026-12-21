@@ -7,7 +7,8 @@ use crate::load::split::Split;
 const BAR: Bar = Bar { side: Side::AtLeast, threshold: 0.70 };
 
 fn clean(value: f64) -> Reading {
-    Reading { fault: None, short: None, generator: None, control: [1.002, 0.998], value }
+    let (control, range) = ([1.002, 0.998], [value, value]);
+    Reading { fault: None, short: None, generator: None, control, value, range }
 }
 
 fn read(reading: &Reading) -> Verdict {
@@ -24,6 +25,7 @@ fn each_verdict_row_decides() {
         generator: Some("the generator".into()),
         control: [1.02, 0.98],
         value: 0.40,
+        range: [0.40, 0.40],
     };
     assert_eq!(read(&reading), Verdict::Invalid("an error reply".into()));
     reading.fault = None;
@@ -137,6 +139,8 @@ fn an_index_that_did_not_move_is_vacuous() {
     assert!(short(Arm::One, inserts(560_000 + in_flight + 1)));
     assert!(!short(Arm::Four, inserts(2_246_000 * 98 / 100)));
     assert!(short(Arm::Four, inserts(2_246_000 * 98 / 100 - 1)));
+    let kept = IndexMoved { removes: 0, ..inserts(560_000) };
+    assert!(short(Arm::One, kept), "an index that keeps every old entry");
     let twins = Acked { unindexed: 9, ..Acked::default() };
     let unpruned = leg(Arm::Four, 1.0, twins, IndexMoved::default());
     assert!(unpruned.short_of(Arm::Four).is_some(), "no write reached an index");
@@ -183,11 +187,61 @@ fn a_row_is_its_arm_over_its_replicates_control() {
     let read = reading(&compared, Arm::Four, &control(101.0), &PASS);
     assert_eq!((read.fault, read.short, read.generator), (None, None, None));
     assert!((read.value - 0.68).abs() < 1e-9, "{}", read.value);
+    assert_eq!(read.range, [0.66, 0.70]);
     assert_eq!(read.control, [1.0, 1.0]);
     let limited = reading(&compared, Arm::Four, &control(106.0), &PASS);
     assert!(limited.generator.is_some_and(|why| why.contains("+6.0 %")));
+    let mut other = control(101.0);
+    other.report.mix = WriteMix::DOCUMENTS;
+    let mixed = reading(&compared, Arm::Four, &other, &PASS);
+    assert!(mixed.fault.is_some_and(|why| why.contains("two mixes")));
     let vacuous = reading(&compared, Arm::One, &control(101.0), &PASS);
     assert!(vacuous.short.is_some(), "four indexes' inserts are not one's");
+}
+
+#[test]
+fn every_other_replicate_runs_in_the_opposite_order() {
+    assert_eq!([order(4, 0), order(4, 1), order(4, 2)], [[0, 1, 2, 3], [3, 2, 1, 0], [0, 1, 2, 3]]);
+}
+
+/// Only a verdict that decides reaches a gate, and all but a pass fail the
+/// run: a reading over its bar that decided nothing is no pass.
+#[test]
+fn a_verdict_that_decides_nothing_leaves_its_gate_unmeasured() {
+    for (verdict, value, set, fails) in [
+        (Verdict::Pass, 0.90, true, false),
+        (Verdict::Red, 0.60, true, true),
+        (Verdict::Unresolved, 0.855, false, true),
+        (Verdict::Void("apart".into()), 0.90, false, true),
+        (Verdict::Vacuous("short".into()), 0.90, false, true),
+        (Verdict::Invalid("fault".into()), 0.90, false, true),
+    ] {
+        let mut m = Measurements::new();
+        let rows = WRITE_GATES.map(|(gate, _)| Row {
+            gate,
+            reading: clean(value),
+            verdict: verdict.clone(),
+        });
+        publish(&Session { rows, faults: Vec::new() }, &mut m);
+        for (gate, _) in WRITE_GATES {
+            assert_eq!(m.measured(&source(gate)), set.then_some(value), "{verdict}");
+            assert_eq!(m.failures().iter().any(|why| why.contains(gate)), fails, "{verdict}");
+        }
+    }
+}
+
+/// A pass stands only beside planted reds that read red; a red one stands.
+#[test]
+fn a_planted_red_that_read_green_withholds_a_pass() {
+    let row = |(gate, _), verdict| Row { gate, reading: clean(0.9), verdict };
+    let rows = || [row(WRITE_GATES[0], Verdict::Pass), row(WRITE_GATES[1], Verdict::Red)];
+    let mut kept = rows();
+    withhold(&mut kept, &[]);
+    assert_eq!(kept.map(|row| row.verdict), [Verdict::Pass, Verdict::Red]);
+    let mut withheld = rows();
+    withhold(&mut withheld, &["planted: read PASS".into()]);
+    let invalid = Verdict::Invalid("planted: read PASS".into());
+    assert_eq!(withheld.map(|row| row.verdict), [invalid, Verdict::Red]);
 }
 
 /// The gates file states each bar this module binds, by the source it sets.

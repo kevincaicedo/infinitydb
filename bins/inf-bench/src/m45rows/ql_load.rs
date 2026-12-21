@@ -385,4 +385,19 @@ mod tests {
         assert_eq!(share.latency.of(WriteClass::Document).count(), ops - 2);
         assert_eq!(share.latency.of(WriteClass::IndexedPath).count(), 0);
     }
+
+    /// A warm-up's writes move the node's counters, so they are acknowledged
+    /// ones; they are no part of the rate.
+    #[test]
+    fn a_write_before_the_window_is_acknowledged_and_not_counted() {
+        let stream = WriteStream::new(crate::index_corpus::SEED, 10);
+        let (mut connection, server) = answering(&[]);
+        let from = Instant::now() + HANG;
+        let window = Window { from, to: from + HANG };
+        let share = load(&stream, 0).share(0, &mut connection, window).expect("a leg");
+        drop(connection);
+        assert_eq!(server.join().expect("server") as u64, share.acked.documents);
+        assert_eq!((share.acked.documents, share.completed), (SLOT_OPS >> 20, 0));
+        assert_eq!(share.latency.of(WriteClass::Document).count(), 0);
+    }
 }
