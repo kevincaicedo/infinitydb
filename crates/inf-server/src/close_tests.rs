@@ -458,7 +458,7 @@ fn marked(conn: &Conn) -> bool {
 fn assert_error_met_owed(node: &Node, cell: usize) {
     assert!(client_slot(node, cell, marked), "engagement: the error parsed");
     assert!(
-        client_slot(node, cell, |conn| conn.head != HeadWait::None),
+        client_slot(node, cell, |conn| conn.head() != HeadWait::None),
         "engagement: the pump owed a reply when PARSE met the error"
     );
 }
@@ -524,7 +524,7 @@ fn protocol_error_with_nothing_owed_answers_at_once() {
     node.rounds(1);
     assert!(client_slot(&node, 0, marked), "engagement: the error parsed");
     assert!(
-        client_slot(&node, 0, |conn| conn.head == HeadWait::None),
+        client_slot(&node, 0, |conn| conn.head() == HeadWait::None),
         "engagement: nothing was owed"
     );
     node.rounds(4);
@@ -792,7 +792,7 @@ fn a_closed_connection_frees_its_conn_task() {
     let owners = |node: &Node| node.cells[0].plane.conn_owners(node.cells[0].reactor.executor());
     assert_eq!(owners(&node).held, 1, "engagement: the connection's pump is alive");
     assert!(
-        client_slot(&node, 0, |conn| conn.head == HeadWait::None),
+        client_slot(&node, 0, |conn| conn.head() == HeadWait::None),
         "engagement: its pump is parked"
     );
     node.reset(0, CLIENT);
@@ -891,7 +891,7 @@ fn send_completed(rig: &Rig, at_ms: u64) {
 /// its pump asleep until they leave.
 fn head_unread(rig: &Rig, at_ms: u64) {
     replies_one_sent(rig, 2, at_ms);
-    on_conn(rig, |conn| conn.head = HeadWait::Destination);
+    on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Destination));
 }
 
 /// The peer's end of stream at the cell's current take count, its pump then
@@ -900,7 +900,7 @@ fn half_closed(rig: &Rig) {
     let takes = rig.plane.shared.inbox_takes.get();
     on_conn_at(rig, |conn, at| {
         let _ = conn.end_of_stream(at, takes);
-        conn.head = HeadWait::None;
+        conn.set_head_for_test(HeadWait::None);
     });
 }
 
@@ -935,7 +935,7 @@ fn idle_rows() -> Vec<IdleRow> {
         ),
         row(
             "the pump holds a command",
-            |rig| on_conn(rig, |conn| conn.head = HeadWait::Server),
+            |rig| on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Server)),
             1_000,
             SECOND_MS,
             Judged::Kept { counted: true },
@@ -1161,7 +1161,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a head the server serves, a send of an earlier reply in flight",
             |rig| {
                 replies_one_sent(rig, 2, 2_000);
-                on_conn(rig, |conn| conn.head = HeadWait::Server);
+                on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Server));
             },
             3_000,
             SECOND_MS,

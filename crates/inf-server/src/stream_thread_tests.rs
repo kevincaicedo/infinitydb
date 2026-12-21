@@ -401,7 +401,7 @@ fn a_named_namespaces_remote_json_get_streams() {
 /// The connection's [`HeadWait`] on cell 0.
 fn remote_head(rig: &Rig) -> HeadWait {
     let mut head = None;
-    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| head = Some(conn.head));
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| head = Some(conn.head()));
     head.expect("the client is connected")
 }
 

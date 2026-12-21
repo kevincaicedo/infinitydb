@@ -369,7 +369,9 @@ pub static DECLARED: &[Declared] = &[
              A1); `timeout` closes idle \
              unsubscribed connections at MAINTAIN resolution, and as Redis does a client that \
              does not read a reply past what the sockets hold, its own cell's or another's, \
-             whatever it queued behind it (ADR-0229 D10); a connection the server owes a \
+             whatever it queued behind it (ADR-0229 D10), and a client that reads, but too \
+             slowly for a send to complete within `timeout`, at a faster pace than Redis closes \
+             one at (ADR-0193 D2); a connection the server owes a \
              reply (a command queued or held, a byte unparsed, a reply not yet offered, its cell \
              stalled) is not closed by `timeout`, and a send is activity (ADR-0193); \
              `tcp-keepalive` applies to connections accepted after the change (ADR-0123); \

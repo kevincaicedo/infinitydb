@@ -146,7 +146,10 @@ pub(super) struct Conn {
     /// lives until the connection's slot retires.
     pub(super) pump: TaskId,
     /// What the connection's head waits for, which `timeout` judges by.
-    pub(super) head: HeadWait,
+    /// Private to this file, so the plane cannot write a wait of the
+    /// server's as the client's: its writers are [`Conn::park_idle`],
+    /// [`Conn::stream_sent`] and [`Conn::take_pump`].
+    head: HeadWait,
     /// Remote-publish sequence (ADR-0101 D1): a subscribed connection's
     /// forwarded `PUBLISH` carries `(key, seq)` so the owner's fan leg
     /// back to this cell can pair the publisher's own frames with its
@@ -988,6 +991,22 @@ impl Conn {
     pub(super) fn take_close_wake(&mut self) -> Option<TaskId> {
         let parked = self.take_parked_pump();
         parked.or_else(|| self.streams.out().then(|| self.take_pump()))
+    }
+
+    /// The pump's idle park, after an empty read of its queue with nothing
+    /// pending: the head waits for nothing until a take.
+    pub(super) fn park_idle(&mut self) {
+        self.head = HeadWait::None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn head(&self) -> HeadWait {
+        self.head
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_head_for_test(&mut self, head: HeadWait) {
+        self.head = head;
     }
 
     /// The pump, taken to be woken in this step: its head is the server's
