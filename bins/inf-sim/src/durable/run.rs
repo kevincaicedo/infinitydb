@@ -7,10 +7,6 @@ use crate::driver::{Clause, Violations};
 
 // ---- the run ---------------------------------------------------------------
 
-/// Runs one seeded durable scenario: boot → DDL → seeded traffic → power
-/// cut mid-run → reboot (optionally cut again mid-recovery) → recover →
-/// audit every ledger key against the §8.2 admissible-state rule.
-#[allow(clippy::too_many_lines, reason = "shape: one linear phase script, like run_scenario")]
 /// Moves into the report the checkpoint staging creates and the renames
 /// onto a `MANIFEST` the disk logged since the last call: the calls the
 /// report's reader takes. The disk releases what every cursor has passed
@@ -41,6 +37,10 @@ fn keep_walk_calls(cursor: &mut inf_log::fs::sim::CallCursor, report: &mut Durab
     }
 }
 
+/// Runs one seeded durable scenario: boot → DDL → seeded traffic → power
+/// cut mid-run → reboot (optionally cut again mid-recovery) → recover →
+/// audit every ledger key against the §8.2 admissible-state rule.
+#[allow(clippy::too_many_lines, reason = "shape: one linear phase script, like run_scenario")]
 #[must_use]
 fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableReport {
     let clock = Rc::new(VirtualClock::new(Nanos(1)));
