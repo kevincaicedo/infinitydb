@@ -324,7 +324,8 @@ pub(super) async fn end_closed_conn<O: PlaneObserver + 'static, F: SegmentFs + C
     loop {
         flush_sub_deltas(shared, units, notes).await;
         let names_left = shared.with_conn(key, |conn| !conn.cx.subscriptions.is_empty());
-        if names_left != Some(true) {
+        // Canary: the removal ran at `Closed` and is not run again here.
+        if names_left != Some(true) || cfg!(inf_canary_registry_dropped_at_closed) {
             return;
         }
         // Canary: a slice yields in place of its wait for a turn.
