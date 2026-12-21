@@ -439,7 +439,7 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
-    // ADR-0212 D7: request bytes under a maximum-frame flood, a pipeline past the queue's mark,
+    // ADR-0229 D7: request bytes under a pipeline past the queue's mark, a maximum-frame flood,
     // the three lowering schedules and the grant, F1's bounds after every iteration, F4 at each
     // end and parse wait, and A2's rows F9 to F11.
     if scenario_name == "m45-request-bytes" {
@@ -448,12 +448,15 @@ fn main() {
             let reached = &report.reached;
             println!(
                 "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
-                 fifo waits {:?}, queue peak {} B, lowered under parked {:?}, origin lowered {}, \
+                 fifo waits {:?}, queue peak {} B, at the mark {} B, buffers after a disarm {}, \
+                 lowered under parked {:?}, origin lowered {}, \
                  held at two values {}, later behind waiter {:?}, grant replied {}, schedule \
                  steps {:?}, legs refused {}, {} steps, hash {:#018x}",
                 reached.pair_peak,
                 reached.fifo_waits,
                 reached.queue_peak,
+                reached.mark_peak,
+                reached.late_buffers,
                 reached.lowered_parked,
                 reached.origin_lowered,
                 reached.floor_stalled,

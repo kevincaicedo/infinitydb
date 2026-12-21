@@ -102,6 +102,9 @@ struct SimConn {
     eof_posted: bool,
     /// The plane disarmed this fd's receive at least once.
     disarmed: bool,
+    /// Buffers the net still delivers though the receive is disarmed: those
+    /// it completed before the disarm landed ([`CellNet::late_buffers`]).
+    late: u32,
     /// The plane re-armed this fd's receive after a disarm while the client
     /// had already sent its FIN.
     rearmed_after_fin: bool,
@@ -217,6 +220,10 @@ pub struct CellNet {
     /// The close legs' capability: a closed client's last chunk and its EOF
     /// are posted in one reap ([`CellNet::set_eof_with_data`]).
     eof_with_data: bool,
+    /// Buffers a disarmed receive still delivers
+    /// ([`CellNet::deliver_after_disarm`]), and those it delivered so far.
+    late_buffers: u32,
+    late_delivered: u64,
     /// `Send`s answered `ECONNRESET` because their client was reset.
     reset_send_errors: u64,
     /// The net's own invariants that a reap broke, each with its check and
@@ -274,6 +281,8 @@ impl CellNet {
             plant_fired: false,
             delivery: Delivery::Chunked,
             eof_with_data: false,
+            late_buffers: 0,
+            late_delivered: 0,
             reset_send_errors: 0,
             violations: Violations::new(),
         }))
@@ -288,6 +297,19 @@ impl CellNet {
     /// at the burst's end ([`Self::restore_delivery`]).
     pub fn deliver_whole(&mut self) -> Delivery {
         core::mem::replace(&mut self.delivery, Delivery::Whole)
+    }
+
+    /// Deliver up to `buffers` more buffers of a connection after its
+    /// receive disarms, one a reap: what a kernel completed before the
+    /// cancel landed. A re-arm takes the rest of the count away.
+    pub fn deliver_after_disarm(&mut self, buffers: u32) {
+        self.late_buffers = buffers;
+    }
+
+    /// Buffers delivered to a disarmed receive so far.
+    #[must_use]
+    pub fn late_delivered(&self) -> u64 {
+        self.late_delivered
     }
 
     /// Deliver as `delivery` from now on: what [`Self::deliver_whole`]
@@ -1036,6 +1058,7 @@ fn arm_recv(fd: RawFd, conn: &mut SimConn, token: CompletionToken, violations: &
     }
     conn.recv_armed = true;
     conn.recv_token = Some(token);
+    conn.late = 0;
 }
 
 /// Takes a `Send` for a connection the server has not closed: its bytes
@@ -1237,9 +1260,11 @@ impl BackendDriver for SimDriver {
                     }
                 }
                 IoOp::RecvDisarm { fd } => {
+                    let late = net.late_buffers;
                     if let Some(conn) = net.conns.get_mut(&fd) {
                         conn.recv_armed = false;
                         conn.disarmed = true;
+                        conn.late = late;
                     }
                 }
                 IoOp::Send { fd, buf, len, token } => {
@@ -1471,19 +1496,31 @@ impl BackendDriver for SimDriver {
         // frames exercise the parser's accumulator on every run.
         let fds: Vec<RawFd> = net.conns.keys().copied().collect();
         for fd in fds {
-            let CellNet { conns, rng, plant, plant_fired, delivery, eof_with_data, .. } = &mut *net;
+            let CellNet {
+                conns,
+                rng,
+                plant,
+                plant_fired,
+                delivery,
+                eof_with_data,
+                late_delivered,
+                ..
+            } = &mut *net;
             let Some(conn) = conns.get_mut(&fd) else { continue };
-            if !conn.recv_armed || conn.server_closed || conn.suppressed {
+            // A disarm lands as a cancel: the buffers completed before it
+            // still arrive, and no end of stream does.
+            let late = !conn.recv_armed && conn.late > 0;
+            if !(conn.recv_armed || late) || conn.server_closed || conn.suppressed {
                 continue;
             }
-            let token = conn.recv_token.expect("armed implies token");
+            let token = conn.recv_token.expect("an armed receive has a token");
             if conn.to_server.is_empty() {
-                if conn.client_closed {
+                if conn.client_closed && !late {
                     post_end(conn, token, pool, out);
                 }
                 continue;
             }
-            if *eof_with_data && conn.client_closed {
+            if *eof_with_data && conn.client_closed && !late {
                 post_with_end(conn, token, pool, out);
                 continue;
             }
@@ -1504,6 +1541,10 @@ impl BackendDriver for SimDriver {
                 bytes[i] = b;
             }
             conn.data_after_eof |= conn.eof_posted;
+            if late {
+                conn.late -= 1;
+                *late_delivered += 1;
+            }
             out.push(Completion {
                 token,
                 result: CompletionResult::Recv { buf, len: chunk as u32 },

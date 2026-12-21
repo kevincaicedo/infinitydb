@@ -1,7 +1,11 @@
 //! `m45-request-bytes`: request bytes under ADR-0212 D7's adversarial loads.
 //!
-//! One node of [`CELLS`] cells runs four schedules in turn, each to its end:
+//! One node of [`CELLS`] cells runs five schedules in turn, each to its end:
 //!
+//! 0. **Mark.** One client pipelines `SET`s of [`MARK_VALUE_BYTES`] values to a key a held owner
+//!    holds, so its pump holds its window's front and every later frame defers past the queue's
+//!    byte mark. It runs first, so no larger frame has raised a cell's queue high water. The net
+//!    delivers one more buffer after each disarm, in this schedule and every later one.
 //! 1. **Flood.** Every origin pipelines maximum-value `SET`s to keys one owner holds, and one
 //!    client of each origin [`QUEUE_MAX_SETS`] of them and then small ones, past its queue's byte
 //!    mark. Once every frame is parsed, while the origins' pairs still hold or wait on them,
@@ -17,8 +21,8 @@
 //!    pair toward the owner, a third waits, and `SET`s of 1 B and of 1 MiB follow it, each sent
 //!    once the pair moved for the last; then the owner runs.
 //!
-//! The seed draws the owner, the origin of the rename, the publishes and the grant, the flood's
-//! clients and the stalls of every cell while the flood and the publishes send. A held cell is
+//! The seed draws the owner, the origin of the rename, the publishes, the grant and the mark, the
+//! flood's clients and the stalls of every cell while the flood and the publishes send. A held cell is
 //! the schedule's stall, not the seed's: the scheduler does not step it, and steps every other
 //! cell each step, until the window's reading.
 //!
@@ -26,8 +30,8 @@
 //! at most 3 × Fmax (ADR-0212 D7), Fmax computed here from `limits` at the largest
 //! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
 //! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
-//! byte mark, one frame and the receive buffers completed before the disarm lands (one in this
-//! net, which applies a disarm at once), a deviation from ADR-0212 D7's mark and one frame.
+//! byte mark less one, the largest frame sent so far, computed here from the bytes each client
+//! sent, and the receive buffers PARSE queues past the mark, a deviation from ADR-0229 D7.
 //! F4: a schedule ends when every client holds every reply and every subscriber every message;
 //! cells that make no progress for
 //! [`QUIET_STEPS`] steps while any is owed are quiescent with a client that reads all it is sent
@@ -37,7 +41,7 @@
 //! holds less than two maximum values; F10, a grant client reading its reply at an earlier step
 //! than an older waiter's; F11, a fan leg any cell refused (ADR-0192 D3: a leg never waits).
 //! Engagement, read once a run is green: a pair at two maximum frames, a waiter in a pair's FIFO,
-//! the queue past its mark, each lowering under parked frames, the rename's program frame on its
+//! the queue past its mark, a buffer delivered after a disarm, each lowering under parked frames, the rename's program frame on its
 //! pair, both puts on the held pair under a 1mb origin, each later grant frame sent behind a
 //! waiter, and a fan leg in flight beside a general lane past `k × Fmax`; a clause no schedule
 //! reached is `VACUOUS`.
@@ -51,6 +55,7 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
+use inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER;
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, SlotRouter, StoreConfig};
 
@@ -74,14 +79,25 @@ const STALL_STEPS_MAX: u64 = 64;
 const VALUE_MAX: usize = inf_store::MAX_VAL_LEN;
 /// A maximum publish's message, under the 16mb key with room for its channel.
 const MESSAGE_BYTES: usize = inf_wire::DEFAULT_MAX_BULK_BYTES - 1024;
-/// The queue client's maximum `SET`s, then its small ones, some 104 MB: a queue that takes them
-/// behind its held maximum frame, past the mark, holds frames past F1's queue bound.
+/// The queue client's maximum `SET`s, then its small ones, some 104 MB.
 const QUEUE_MAX_SETS: usize = 6;
 const SMALL_SETS: usize = 48;
 const SMALL_VALUE_BYTES: usize = 64 << 10;
 /// The pipelines each publishing cell sends, each of two publishes.
 const PUBLISHERS_PER_CELL: usize = 4;
 const PUBLISHES_PER_PIPELINE: usize = 2;
+/// The mark schedule: its client's `SET`s, their values' size, and the steps the owner is held.
+/// A receive buffer completes some 255 of them, sixteen reach the byte mark, and the pipeline is
+/// more than two buffers, so its end arrives only after the receive re-armed.
+const MARK_SETS: usize = 640;
+const MARK_VALUE_BYTES: usize = 64 << 10;
+const MARK_HELD_STEPS: usize = 64;
+/// Buffers of a connection the net delivers after its receive disarms.
+const LATE_BUFFERS: u32 = 1;
+/// The buffers a queue may take past its mark and one frame, a deviation from ADR-0229 D7: the
+/// receive's disarm reads the mark once a buffer, after PARSE queued every command the buffer
+/// completed, and the buffers completed before it lands are parsed too.
+const DEVIATION_BYTES: u64 = (1 + LATE_BUFFERS as u64) * RECV_BUFFER_BYTES as u64;
 const LOWERED: &[u8] = b"1mb";
 /// `LOWERED` as `CONFIG GET` answers it, in bytes.
 const LOWERED_BULK_BYTES: &[u8] = b"1048576";
@@ -115,36 +131,48 @@ const fn frame_bytes_max_at_default() -> u64 {
 const PAIR_CAPACITY_AT_DEFAULT: u64 = 2 * frame_bytes_max_at_default();
 /// F1's pair bound: `k × Fmax` and the one frame an empty account admits past it.
 const PAIR_BYTES_BOUND: u64 = PAIR_CAPACITY_AT_DEFAULT + frame_bytes_max_at_default();
-/// F1's queue bound: the byte mark, one frame the parser completed and one receive buffer,
-/// since the receive's disarm reads the mark once a buffer, after PARSE queued every command the
-/// buffer completed, and this net delivers one buffer a connection a reap and applies a disarm at
-/// once. A deviation from ADR-0212 D7's mark and one frame.
-const QUEUE_BYTES_BOUND: u64 = inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER
-    + inf_wire::ParserLimits::for_bulk_cap(inf_wire::DEFAULT_MAX_BULK_BYTES).max_frame_bytes as u64
-    + RECV_BUFFER_BYTES as u64;
-// The queue client's pipeline exceeds F1's queue bound by a quarter of it at least, so the plant
-// that never reads the mark has the bytes to pass it with margin.
-const _: () = assert!(
-    (QUEUE_MAX_SETS * VALUE_MAX + SMALL_SETS * SMALL_VALUE_BYTES) as u64
-        > QUEUE_BYTES_BOUND + QUEUE_BYTES_BOUND / 4
-);
+/// The flat bytes a queue is charged for one frame `wire` (ADR-0229 D7): an argument count, an
+/// end offset an argument, and the arguments. Read from the bytes a client sends, so the bound
+/// shares no code with the queue's account.
+fn flat_bytes(wire: &[u8]) -> u64 {
+    let line = |at: usize| {
+        let end = at + wire[at..].iter().position(|&b| b == b'\r').expect("a header line");
+        let digits = std::str::from_utf8(&wire[at + 1..end]).expect("digits");
+        (digits.parse::<usize>().expect("a length"), end + 2)
+    };
+    let (argc, mut at) = line(0);
+    let mut bytes = 4 + 4 * argc;
+    for _ in 0..argc {
+        let (length, start) = line(at);
+        bytes += length;
+        at = start + length + 2;
+    }
+    bytes as u64
+}
 
 type Plane = ServerPlane<NoopObserver, StdSegmentFs>;
+
+/// The schedules, and the index of the one that runs first, beside the four its arrays name.
+const SCHEDULES: usize = 5;
+const MARK: usize = 4;
 
 /// What a schedule reached: the engagement clauses and F1's readings.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Reached {
     /// The highest pair reading of each schedule, in bytes.
-    pub pair_peak: [u64; 4],
+    pub pair_peak: [u64; SCHEDULES],
     /// Steps a pair's FIFO held a waiter, each schedule's: the flood's is where its waiters' head
     /// is woken, the reading the wake plant takes away.
-    pub fifo_waits: [u64; 4],
+    pub fifo_waits: [u64; SCHEDULES],
     /// The highest queue high water of any cell.
     pub queue_peak: u64,
+    /// The mark schedule's queue high water, and the buffers the net delivered after a disarm.
+    pub mark_peak: u64,
+    pub late_buffers: u64,
     /// Lowerings sent while a pair held or waited on frames: the flood's and the publish's.
     pub lowered_parked: [bool; 2],
     /// Steps the schedules took, each.
-    pub steps: [u64; 4],
+    pub steps: [u64; SCHEDULES],
     /// Fan legs the cells' reserves refused, summed at the run's end: derived never.
     pub legs_refused: u64,
     /// Whether the rename's origin answered `CONFIG GET proto-max-bulk-len` with 1mb before its
@@ -251,6 +279,8 @@ struct Run {
     schedule: usize,
     pair_red: bool,
     queue_red: bool,
+    /// The flat bytes of the largest frame any client sent so far: the queue bound's frame.
+    frame_max: u64,
     /// The pair F9 reads, set for the rename schedule alone: elsewhere a clean pair shows a
     /// waiter below the bar between a settle and its head's restage.
     floor: Option<Floor>,
@@ -265,6 +295,7 @@ fn boot(seed: u64) -> Run {
         let cell = u16::try_from(index).expect("a u16 cell");
         let net = CellNet::new(cell, seed, Plant::None);
         net.borrow_mut().deliver_whole();
+        net.borrow_mut().deliver_after_disarm(LATE_BUFFERS);
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0x5EB1_0000 + u64::from(cell)));
@@ -303,6 +334,7 @@ fn boot(seed: u64) -> Run {
         schedule: 0,
         pair_red: false,
         queue_red: false,
+        frame_max: 0,
         floor: None,
         floor_red: false,
     }
@@ -436,6 +468,8 @@ impl Run {
     /// their bounds, each red once a run; and the engagement readings.
     fn read_accounts(&mut self) {
         let step = self.step;
+        // F1's queue bound: the mark less one, the largest frame sent and the deviation's buffers.
+        let queue_bound = CONN_QUEUE_BYTES_HIGH_WATER - 1 + self.frame_max + DEVIATION_BYTES;
         for (origin, cell) in self.cells.iter().enumerate() {
             for peer in (0..CELLS).filter(|&peer| usize::from(peer) != origin) {
                 let (bytes, waiters) = cell.plane.pair_bytes_for_sim(CellId(peer));
@@ -455,13 +489,13 @@ impl Run {
             }
             let queue = cell.node.conn_queue_bytes_max.get();
             self.reached.queue_peak = self.reached.queue_peak.max(queue);
-            if queue > QUEUE_BYTES_BOUND && !self.queue_red {
+            if queue > queue_bound && !self.queue_red {
                 self.queue_red = true;
                 self.violations.push(
                     Clause::here(),
                     format!(
                         "queue.bound: cell {origin}'s queue high water {queue} B at step {step}, \
-                     past the mark, a frame and a receive buffer = {QUEUE_BYTES_BOUND} B"
+                     past the mark less one, the largest frame sent and the deviation = {queue_bound} B"
                     ),
                 );
             }
@@ -481,6 +515,8 @@ impl Run {
     fn send(&mut self, client: usize, commands: &[Vec<u8>]) {
         let Client { cell, fd, owed, .. } = &mut self.clients[client];
         *owed += commands.len();
+        let largest = commands.iter().map(|command| flat_bytes(command)).max();
+        self.frame_max = self.frame_max.max(largest.unwrap_or(0));
         let mut net = self.cells[*cell].net.borrow_mut();
         commands.iter().for_each(|command| net.client_send(*fd, command));
     }
@@ -595,6 +631,20 @@ impl Run {
         self.settle("key-read");
         self.clients[client].small.last() == Some(&wire(&[b"proto-max-bulk-len", bytes]))
     }
+}
+
+/// Schedule 0: one client's frames of one size cross its queue's byte mark while the owner of
+/// their key is held; then the owner runs and every reply comes back.
+fn mark(run: &mut Run, origin: usize, owner: usize) {
+    run.schedule = MARK;
+    let client = run.accept(&[(origin, "mark".to_string())])[0];
+    let set = wire(&[b"SET", &owned_by(owner, "mark"), &vec![b'm'; MARK_VALUE_BYTES]]);
+    run.send(client, &vec![set; MARK_SETS]);
+    (0..MARK_HELD_STEPS).for_each(|_| run.step(Stalls::Held(owner)));
+    run.reached.mark_peak = run.reached.queue_peak;
+    run.reached.late_buffers =
+        run.cells.iter().map(|cell| cell.net.borrow().late_delivered()).sum();
+    run.settle("mark");
 }
 
 /// Schedule 1: every origin floods `owner`; the key is lowered under parked frames.
@@ -812,13 +862,14 @@ impl Run {
             return;
         }
         let reached = self.reached;
-        let mark = inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER;
+        let mark = CONN_QUEUE_BYTES_HIGH_WATER;
         let floor = reached.origin_lowered && reached.floor_stalled > 0;
         let grant = reached.later_behind_waiter == [true; 2] && reached.grant_replied;
         for (clause, engaged) in [
             ("pair-at-two-frames", reached.pair_peak[0] >= TWO_VALUES),
             ("fifo-waiter", reached.fifo_waits[0] > 0),
-            ("queue-past-mark", reached.queue_peak >= mark),
+            ("queue-at-mark", reached.mark_peak >= mark),
+            ("buffer-after-disarm", reached.late_buffers > 0),
             ("lowered-under-parked-flood", reached.lowered_parked[0]),
             ("program-frame-on-pair", reached.pair_peak[1] >= VALUE_MAX as u64),
             ("lowered-under-parked-publish", reached.lowered_parked[1]),
@@ -839,7 +890,10 @@ pub fn run_request_bytes_scenario(seed: u64) -> RequestBytesReport {
     let mut run = boot(seed);
     let owner = (run.rng.next_u64() % u64::from(CELLS)) as usize;
     let other = (owner + 1 + (run.rng.next_u64() % 2) as usize) % usize::from(CELLS);
-    flood(&mut run, owner);
+    mark(&mut run, other, owner);
+    if run.violations.is_empty() {
+        flood(&mut run, owner);
+    }
     if run.violations.is_empty() {
         rename(&mut run, other, owner);
     }
