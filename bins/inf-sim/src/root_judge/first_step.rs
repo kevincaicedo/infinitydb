@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use inf_foundation::rng::SplitMix64;
-use inf_foundation::time::{Nanos, VirtualClock};
+use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_server::{SimDisk, StallConfig};
 
 use super::trace::{
@@ -38,12 +38,19 @@ impl Rig {
     /// before the boot, and makes section 0: the model's start holds it,
     /// so its create is no line of the client's.
     fn new(geometry: &str, seed: u64) -> Rig {
+        Rig::over(seed, Some(TraceWriter::new(geometry, seed)))
+    }
+
+    /// [`Self::new`] under `writer`, or under none.
+    fn over(seed: u64, writer: Option<TraceWriter>) -> Rig {
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(seed, Some(&StallConfig::write_reorder()));
         let mut scenario = DurableScenario::m2_durable(seed);
         scenario.cells = 1;
         let observer = TraceObserver::default();
-        observer.arm_root_trace(TraceWriter::new(geometry, seed));
+        if let Some(writer) = writer {
+            observer.arm_root_trace(writer);
+        }
         let rng = SplitMix64::new(seed);
         let mut rig = Rig { node: None, client: None, rng, clock, disk, observer, scenario };
         rig.boot();
@@ -316,4 +323,36 @@ fn a_write_through_life_writes_the_same_rows() {
 #[test]
 fn a_seeds_two_runs_write_one_trace() {
     assert_eq!(two_lives(0xC0_FFEE).0, two_lives(0xC0_FFEE).0);
+}
+
+/// What a run leaves: its state hash, its apply trace, the disk's image and
+/// the injected clock. The run writes past a rotation, checkpoints, is cut
+/// and boots again.
+fn left_by(seed: u64, writer: Option<TraceWriter>) -> (u64, Vec<u8>, u64, Nanos) {
+    let mut rig = Rig::over(seed, writer);
+    for write in 0..60 {
+        rig.call(&[b"SET", &key_bytes(write % 7), &[b'v'; 900]]);
+        if write % 20 == 19 {
+            rig.call(&[b"INF.CKPT", b"WAIT"]);
+        }
+    }
+    rig.kill();
+    rig.observer.power_cut(&rig.disk, rig.clock.now(), seed);
+    rig.boot();
+    for _ in 0..200 {
+        rig.step();
+    }
+    rig.kill();
+    let (state, applied) = (rig.observer.state_hash(), rig.observer.trace_bytes());
+    (state, applied, rig.disk.image_digest(), rig.clock.now())
+}
+
+/// The writer moves nothing of the run it reads: its read-backs draw no
+/// random number, spend no fault and log no call.
+#[test]
+fn an_armed_run_is_the_unarmed_run() {
+    for seed in [0xC0_FFEE, 0xC0_FFEF] {
+        let armed = left_by(seed, Some(TraceWriter::new("node", seed)));
+        assert_eq!(left_by(seed, None), armed, "seed {seed:#x}");
+    }
 }

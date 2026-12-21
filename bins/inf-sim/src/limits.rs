@@ -90,6 +90,14 @@ pub const ROOT_TRACE_STEPS_MAX: usize = 4_096;
 /// such stretch has no `rest` line and no verdict at a rest.
 pub const ROOT_TRACE_QUIET_STEPS: u32 = 64;
 
+/// Lines the trace's writer holds for an armed judge between two drains
+/// (`TraceWriter::drain_judged`): the judge's stream is every line, the
+/// ones past [`ROOT_TRACE_STEPS_MAX`] among them, so its bound is its own.
+/// Owner: the trace's writer. Crossing: the writer panics, a harness's
+/// fail-stop: a judge that did not drain is the harness's defect, and a
+/// line dropped for it would be a run judged blind.
+pub const ROOT_JUDGE_LINES_HELD_MAX: usize = 65_536;
+
 /// Bytes of one root frame, its header among them, as the root judge's own
 /// reader and encoder hold it: the format's row for a frame's bytes
 /// (ADR-0225 D2), written here a second time on purpose, since the judge
