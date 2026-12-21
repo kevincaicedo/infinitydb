@@ -47,8 +47,8 @@ pub trait CatalogView {
 
 /// One compiled statement — the cache value (ADR-0238 D5): the frozen
 /// serialized form, its decoded fields (executors read these), and the
-/// residual's VM with pools pre-decoded (the S08 cold path lives here,
-/// not per execution).
+/// residual's VM with its constants pre-decoded (the S08 cold path lives
+/// here, not per execution).
 #[derive(Clone, Debug)]
 pub struct CompiledStatement {
     pub program: AccessProgram,

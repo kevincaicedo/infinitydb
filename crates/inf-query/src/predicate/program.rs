@@ -597,7 +597,7 @@ const REPEAT_SCAN_MAX: usize = 20;
 
 /// The first of a pool's `count` entries, in the pool's order, that holds an
 /// earlier entry's bytes. A client's statement sets how many a pool holds and
-/// each leg's arrival asks this once a pool, so past `REPEAT_SCAN_MAX` the
+/// each leg's reading asks this once a pool, so past `REPEAT_SCAN_MAX` the
 /// entries are ordered by their bytes, where equal ones are neighbours, in
 /// place of n²/2 compares. The order is the bytes' own: no choice of entries
 /// brings the n² back, as one that collides under a hash would.

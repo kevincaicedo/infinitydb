@@ -424,8 +424,8 @@ Status column tracks arrival.
 - **Statement cache:** `partiql::StatementCache` — the M3-S10
   `ProgramCache` shape keyed by raw statement text, epoch-guarded
   (stale entries recompile, counted as `invalidations`); the value
-  holds the residual's `PredicateVm` pools pre-decoded (the S08 cold
-  path lives in the cache, not per execution). Rejections are never
+  holds the residual's `PredicateVm`, its constants pre-decoded (the S08
+  cold path lives in the cache, not per execution). Rejections are never
   cached.
 - **Page step (ADR-0245 D3, D4):** `inf_query::page::RangePager` — the
   resume-key length gate, the seek (`Seek::After`, `Seek::Within` or

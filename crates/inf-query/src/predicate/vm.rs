@@ -6,9 +6,9 @@
 //! evaluator, never a second implementation), and the imported ADR-0074
 //! numeric truth (`inf-store::index_key::compare_i64_f64` — the
 //! two-importer rule; a third derivation anywhere is a review reject).
-//! The hot path allocates nothing: constants and paths are decoded once
-//! at [`PredicateVm::new`], per-eval state is the connective array plus
-//! the walk's fixed-capacity frames.
+//! The hot path allocates nothing: constants are decoded once at
+//! [`PredicateVm::new`] and the program carries its paths, per-eval state
+//! is the connective array plus the walk's fixed-capacity frames.
 //!
 //! Two bounds end an evaluation early, each with its own typed error: fuel
 //! (ADR-0079 D6) and the command's entry meter, which the path walks and

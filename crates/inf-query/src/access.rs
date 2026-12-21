@@ -220,9 +220,9 @@ pub enum AccessErrorKind {
 /// fabric/cursor entry). Byte equality is program identity.
 ///
 /// It carries the residual it embeds as the program its construction proved,
-/// so `decode` hands that proof on and validates no byte again: a leg reads
-/// its program once an arrival, and a residual is the program's one part
-/// that costs more than a copy.
+/// so `decode` hands that proof on and validates no byte again: a program is
+/// read once a leg, and a residual is its one part that costs more than a
+/// copy.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AccessProgram {
     bytes: Rc<[u8]>,
