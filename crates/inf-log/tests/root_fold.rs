@@ -47,7 +47,7 @@ enum Drawn {
     Yield {
         epoch: u32,
     },
-    /// A kind S1 does not fold, by its tag.
+    /// A kind this build decodes and does not fold, by its tag.
     Unfolded {
         tag: u8,
     },
@@ -197,7 +197,7 @@ fn stated<'a>(edit: &Drawn, lists: &'a (Vec<ObjectRef>, Vec<ObjectRef>)) -> Root
     }
 }
 
-/// The nine kinds S1 decodes and does not fold, by tag.
+/// The nine kinds this build decodes and does not fold, by tag.
 const UNFOLDED: [u8; 9] = [5, 6, 7, 8, 10, 11, 12, 13, 16];
 
 fn unfolded(tag: u8) -> RootEdit<'static> {
@@ -479,7 +479,7 @@ fn each_refusal_of_the_fold_is_reached_and_changes_nothing() {
     for other in [0, 2, u32::MAX] {
         assert_eq!(apply(&mut fold, at, other, &[segment]).0, epoch(other, 1));
     }
-    // Each kind S1 does not fold: first, last and alone in a frame.
+    // Each kind the build does not fold: first, last and alone in a frame.
     for tag in UNFOLDED {
         let kind = unfolded(tag);
         for (edits, edit) in [(vec![kind, segment], 0), (vec![segment, kind], 1), (vec![kind], 0)] {
