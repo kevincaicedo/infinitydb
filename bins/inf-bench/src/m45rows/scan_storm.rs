@@ -21,7 +21,9 @@
 //! rates 10⁴ × 2ᵏ, the load-response curve, printed and deciding nothing.
 //! Every window prints the box: its load average, and its other processes'
 //! CPU (`/proc/stat` less the node's and this generator's), past 2 cores on
-//! `--reference-box` an invalid window. Each session reads env-check's
+//! `--reference-box` an invalid window; a window under 10 s, too short for
+//! those ticks, is `VACUOUS`, but `expired`'s, which its drains end and whose
+//! box is printed, judged by none. Each session reads env-check's
 //! throttle counters and governors at its two ends: a probe that read
 //! nothing, a governor off `performance`, or a counter moved or read at one
 //! end alone is invalid. Three sessions, the verdict their maximum.
@@ -87,6 +89,10 @@ const AA_BUDGET_US: u64 = 32;
 /// The most CPU a window admits from the box's other processes on
 /// `--reference-box`, cores: past it the window is invalid.
 const FOREIGN_CORES_MAX: f64 = 2.0;
+/// The shortest window whose box is judged, seconds: a CPU tick a CPU and
+/// two a process read, (24 + 4) × 10 ms, are 0.028 cores over it, 1.4 % of
+/// `FOREIGN_CORES_MAX`, and 0.35 cores over `expired`'s 0.8 s.
+const BOX_SECONDS_MIN: f64 = 10.0;
 /// A leg's work quota and the residual's scale, as `inf_query::limits`
 /// builds them (ADR-0241 D7 with A2.2). This generator links no engine
 /// crate but `inf-foundation`, so a value it mirrors is held on the node at
@@ -341,10 +347,17 @@ impl HostWindow {
         tier == Tier::Reference && self.foreign() > FOREIGN_CORES_MAX
     }
 
-    /// Its liveness clauses that failed: the node ran, and the box's busy is
-    /// at least the node's and mine, within a tick a CPU.
+    /// Its liveness clauses that failed: the window is long enough for the
+    /// ticks it reads, the node ran, and the box's busy is at least the
+    /// node's and mine, within a tick a CPU.
     fn vacuous(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.seconds < BOX_SECONDS_MIN {
+            out.push(format!(
+                "the box read over {:.2} s, under {BOX_SECONDS_MIN:.0} s",
+                self.seconds
+            ));
+        }
         if self.node <= 0.0 {
             out.push("the node's CPU over the window 0".to_string());
         }
@@ -397,6 +410,12 @@ pub(super) enum Tier {
 }
 
 impl LegRead {
+    /// The box a verdict reads: every leg's but `expired`'s, whose window its
+    /// drains end after about a second and whose box line is printed alone.
+    fn judged_host(&self, leg: Leg) -> Option<&HostWindow> {
+        (leg != Leg::Expired).then_some(&self.host)
+    }
+
     /// The cell its drains walked most.
     fn scanned_cell(&self) -> usize {
         (0..self.cells.len()).max_by_key(|&c| self.cells[c].legs).unwrap_or(0)
@@ -885,14 +904,15 @@ fn fell_behind(report: &LoadReport) -> bool {
 /// while the connection's pipeline waited on replies) and a cell at or over
 /// the tripwire. In a scan window a leg holds its cell by design, so a skip
 /// there is the server's and is printed on the leg's line, not judged. The
-/// box's, in every window on the reference tier: its other processes past
-/// `FOREIGN_CORES_MAX`. Invalid is never green: an INVALID alone is
-/// repeated, and a scanned cell's red beside one stands, judged as any red.
+/// box's, on the reference tier in every window that judges it (`host`):
+/// its other processes past `FOREIGN_CORES_MAX`. Invalid is never green: an
+/// INVALID alone is repeated, and a scanned cell's red beside one stands,
+/// judged as any red.
 fn invalid<'w>(
     scan: bool,
     report: &LoadReport,
     cells: impl Iterator<Item = &'w WindowReading>,
-    host: &HostWindow,
+    host: Option<&HostWindow>,
     tier: Tier,
 ) -> Vec<String> {
     let mut out = Vec::new();
@@ -917,7 +937,7 @@ fn invalid<'w>(
             ));
         }
     }
-    if host.not_alone(tier) {
+    if let Some(host) = host.filter(|host| host.not_alone(tier)) {
         out.push(format!("the box was not alone, past {FOREIGN_CORES_MAX} cores: {}", host.line()));
     }
     out
@@ -925,7 +945,7 @@ fn invalid<'w>(
 
 fn leg_invalid(leg: Leg, read: &LegRead, tier: Tier) -> Vec<String> {
     let cells = read.cells.iter().map(|c| &c.window);
-    invalid(leg.statement().is_some(), &read.foreground, cells, &read.host, tier)
+    invalid(leg.statement().is_some(), &read.foreground, cells, read.judged_host(leg), tier)
 }
 
 /// Every cell's loop snapshot and its counters, in cell order.
@@ -1043,10 +1063,10 @@ fn run_leg(
 }
 
 /// The leg's liveness clauses that failed (cell 0 unless named), the box's
-/// in every window: its `VACUOUS` reasons. A gated leg's engagement is a
+/// in every window that judges it: its `VACUOUS` reasons. A gated leg's engagement is a
 /// session's (`unengaged`), not here, which a canary's base reads.
 fn vacuous(leg: Leg, read: &LegRead) -> Vec<String> {
-    let mut out = read.host.vacuous();
+    let mut out = read.judged_host(leg).map(HostWindow::vacuous).unwrap_or_default();
     let zero = &read.cells[0];
     let mut need = |ok: bool, what: String| {
         if !ok {
@@ -1634,9 +1654,22 @@ fn env_judged(
     ))
 }
 
+/// A sweep point's reasons to end the sweep: a control's window's, its box
+/// read nothing among them.
+fn point_ends(
+    report: &LoadReport,
+    cells: &[WindowReading],
+    host: &HostWindow,
+    tier: Tier,
+) -> Vec<String> {
+    let mut out = host.vacuous();
+    out.extend(invalid(false, report, cells.iter(), Some(host), tier));
+    out
+}
+
 /// Session 0's load-response curve: offered rates 10⁴ × 2ᵏ, each a control
 /// leg's window, printed with the box, deciding nothing. A point invalid as
-/// a control's window ends the sweep, alone.
+/// a control's window, or whose box read nothing, ends the sweep, alone.
 fn sweep(
     node: Node,
     scraper: &mut LoopScraper,
@@ -1666,7 +1699,7 @@ fn sweep(
             report.p999_us,
             host.line()
         ));
-        let reasons = invalid(false, &report, cells.iter(), &host, tier);
+        let reasons = point_ends(&report, &cells, &host, tier);
         if !reasons.is_empty() {
             lines.note(format!(
                 "scan-storm-sweep: offered {rate} ops/s ends the sweep: {}",
@@ -1892,7 +1925,7 @@ mod tests {
         let quiet = [window(&[(300, 1_000)])];
         let alone = host(2.0, 0.25);
         let judge = |scan, report: &LoadReport, cells: &[WindowReading]| {
-            invalid(scan, report, cells.iter(), &alone, Tier::Reference)
+            invalid(scan, report, cells.iter(), Some(&alone), Tier::Reference)
         };
         assert!(judge(true, &kept(), &quiet).is_empty());
         for report in [LoadReport::default(), behind.clone()] {
@@ -1988,7 +2021,8 @@ mod tests {
             "cpu  100 5 50 9000 20 3 7 1 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 1 2 3 4 5 6 7 8 0 0\n";
         assert_eq!(proc_stat_ticks(stat), Some((9_020, 7, 2)));
         let quiet = [window(&[(300, 1_000)])];
-        let judged = |host: &HostWindow, tier| invalid(false, &kept(), quiet.iter(), host, tier);
+        let judged =
+            |host: &HostWindow, tier| invalid(false, &kept(), quiet.iter(), Some(host), tier);
         let not_alone = judged(&host(2.0, 2.01), Tier::Reference);
         assert!(
             not_alone.len() == 1 && not_alone[0].starts_with("the box was not alone"),
@@ -2004,6 +2038,36 @@ mod tests {
         let mut leg = live(0);
         leg.host = host(0.0, 0.0);
         assert!(vacuous(Leg::Control, &leg).iter().any(|w| w.contains("the node's CPU")));
+    }
+
+    /// The box's floor, keyed on the leg: a gated leg's window of 9.9 s is
+    /// `VACUOUS` and one of 10 s judged, a sweep point's alike, which ends
+    /// the sweep. `expired`'s, its drains' 0.8 s, is judged by none, whatever
+    /// its box reads, and its line prints it.
+    #[test]
+    fn a_window_under_ten_seconds_is_vacuous_but_expireds() {
+        let mut leg = live(0);
+        leg.host.seconds = 9.9;
+        let short = vec!["the box read over 9.90 s, under 10 s".to_string()];
+        assert_eq!(vacuous(Leg::Live, &leg), short);
+        assert_eq!(vacuous(Leg::ControlAgain, &leg), short);
+        let quiet = [window(&[(300, 1_000)])];
+        assert_eq!(point_ends(&kept(), &quiet, &leg.host, Tier::Dev), short, "a sweep point");
+        leg.host.seconds = 10.0;
+        assert!(vacuous(Leg::Live, &leg).is_empty());
+        assert!(point_ends(&kept(), &quiet, &leg.host, Tier::Dev).is_empty());
+        let mut expired = live(0);
+        expired.cells[0].expired_lazy = 1;
+        expired.host = HostWindow { seconds: 0.8, busy: 9.0, ..host(0.0, 9.0) };
+        assert!(expired.host.not_alone(Tier::Reference) && expired.host.vacuous().len() == 2);
+        assert!(vacuous(Leg::Expired, &expired).is_empty());
+        assert!(leg_invalid(Leg::Expired, &expired, Tier::Reference).is_empty());
+        let line = leg_line("session 0", Leg::Expired, &expired);
+        assert!(
+            line.contains("; box load 1.00 1.00 1.00 -> 1.00 1.00 1.00, foreign 8.50"),
+            "{line}"
+        );
+        assert_eq!(leg_invalid(Leg::Live, &expired, Tier::Reference).len(), 1, "any other leg's");
     }
 
     /// A child process spinning 3 cores beside the node reads foreign: past
@@ -2033,10 +2097,11 @@ mod tests {
         std::thread::sleep(Duration::from_secs(1));
         let seen = host_window(&before, &host_at(node).expect("the box"));
         drop(spinners);
-        assert!(seen.vacuous().is_empty(), "{seen:?}");
+        let read_long = HostWindow { seconds: BOX_SECONDS_MIN, ..seen.clone() };
+        assert!(read_long.vacuous().is_empty(), "{seen:?}");
         assert!(seen.foreign() > FOREIGN_CORES_MAX, "{seen:?}");
         let quiet = [window(&[(300, 1_000)])];
-        let reasons = invalid(false, &kept(), quiet.iter(), &seen, Tier::Reference);
+        let reasons = invalid(false, &kept(), quiet.iter(), Some(&seen), Tier::Reference);
         assert!(reasons.iter().any(|r| r.starts_with("the box was not alone")), "{reasons:?}");
     }
 
