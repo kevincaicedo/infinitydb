@@ -2908,6 +2908,8 @@ ordered_rows=(
   # of another cell past what the client's socket holds, a send of it in flight. Planted, that
   # wait reads as the server's, and the client that reads nothing is still open at its deadline.
   "inf_canary_reply_destination_exempt m0-admission unread-kept"
+  # The same for a pump that holds a command: the client's own bytes are in its way.
+  "inf_canary_reply_destination_exempt m45-reply-account timeout.kept"
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
@@ -2979,6 +2981,8 @@ ordered_rows=(
   # A block half sent is held whole, so it is charged whole (ADR-0229 D8). Planted, the test reads
   # the unsent bytes, and a reservation takes room a sent prefix still holds.
   "inf_canary_reply_prefix_uncharged crate-test inf-server lib a_half_sent_block_is_charged_whole room was given twice"
+  # In the simulator, a client that reads in draws leaves half-sent blocks behind.
+  "inf_canary_reply_prefix_uncharged m45-reply-account reply.bound"
   # A frame is never split (ADR-0229 D2, D8): a push that reaches a subscriber while its streamed
   # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
   # inside the frame.
@@ -2986,14 +2990,20 @@ ordered_rows=(
   # A push is charged from its append, behind an open frame too (ADR-0229 D8 item 4). Planted, the
   # frames that wait are held uncharged.
   "inf_canary_reply_push_uncharged crate-test inf-server lib a_frame_that_waits_is_charged is uncharged"
+  # In the simulator, the walk over the messages behind an open frame passes the gauge.
+  "inf_canary_reply_push_uncharged m45-reply-account reply.uncharged"
   # And whatever is queued behind that head exempts nothing (ADR-0229 D10). Planted, a queued
   # command does, and the client with a `PING` behind the reply it does not read is kept.
   "inf_canary_reply_queue_exempts m0-admission unread-queue-kept"
+  # The same for a pump that holds a command, the rest of its pipeline queued behind it.
+  "inf_canary_reply_queue_exempts m45-reply-account timeout.kept"
   # An op leaves only with a receiver of its connection's reply account (ADR-0229 D8). Planted, none
   # is reserved at PARSE, and a client that does not read fills its output past the bound.
   "inf_canary_reply_receiver_unreserved crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-bound"
   # The same at the pump: a stream of remote and local replies is promised nothing.
   "inf_canary_reply_receiver_unreserved crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-bound"
+  # The same in the simulator, three pipelines of keys on every cell.
+  "inf_canary_reply_receiver_unreserved m45-reply-account reply.bound"
   # A reference is charged at least what its hold occupies (ADR-0229 D9 rule 1, I3): a const
   # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
   # halved and the twin reads it under the census's resident stride.
@@ -3008,6 +3018,8 @@ ordered_rows=(
   # RESPOND wakes a pump that holds a command once its receivers fit (ADR-0229 D8). Planted, it does
   # not, and a client that reads again is never answered.
   "inf_canary_reply_room_wake_dropped crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-stalled"
+  # The same in the simulator: the slow client's pipeline is never answered.
+  "inf_canary_reply_room_wake_dropped m45-reply-account quiescence."
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
