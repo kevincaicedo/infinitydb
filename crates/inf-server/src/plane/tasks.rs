@@ -392,11 +392,12 @@ mod tests {
         const CELLS: u16 = 4;
         const MIB_BYTES: u64 = 1_048_576;
         const MIB: f64 = MIB_BYTES as f64;
-        // The row's fixed terms: pinned receive pools, mesh ring slots, the SQ and CQ, and the
-        // per-node remainder.
+        // The row's fixed terms: pinned receive pools, mesh ring slots, each cell's ring as
+        // mapped, 512 submissions and 1,024 completions (ADR-0179 A1), and the per-node
+        // remainder.
         const RECEIVE_POOLS_BYTES: u64 = 64 * MIB_BYTES;
         const MESH_RINGS_BYTES: u64 = 3 * MIB_BYTES;
-        const SQ_CQ_BYTES: u64 = 3 * MIB_BYTES / 2;
+        const RING_BYTES_CELL: u64 = 53_248;
         const REMAINDER_BYTES_NODE: u64 = 16 * MIB_BYTES;
         // The row's per-cell remainder: 4 MiB a cell, 16 MiB at 4 cells, which holds the
         // reserves its named terms do not, the wait pool among them (ADR-0177 D8).
@@ -462,12 +463,12 @@ mod tests {
         let streams_bytes = producer + steps;
         let fixed = (RECEIVE_POOLS_BYTES
             + MESH_RINGS_BYTES
-            + SQ_CQ_BYTES
+            + u64::from(CELLS) * RING_BYTES_CELL
             + u64::from(CELLS) * REMAINDER_BYTES_CELL
             + REMAINDER_BYTES_NODE) as f64;
         let cell = tasks + gate + holds + streams_bytes;
         let bill = (fixed + (u64::from(CELLS) * cell) as f64) / MIB;
-        let threshold = (bill * 100.0).ceil() / 100.0;
+        let threshold = (bill * 100.0).round() / 100.0;
         println!(
             "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B, \
              hold table {holds} B, producer slots {producer} B ({} B a slot), step routes \
@@ -484,6 +485,12 @@ mod tests {
         assert!(
             (written - threshold).abs() < 1e-9,
             "empty_idle_rss's threshold {written} is not the bill's {threshold} at these strides"
+        );
+        // Rounding moves no verdict: VmRSS is whole pages, and none lies between the two.
+        let pages = |mib: f64| (mib * MIB / 4_096.0) as u64;
+        assert!(
+            pages(written) == pages(bill),
+            "a VmRSS reading lies between the threshold {written} and the bill {bill:.4}"
         );
         let sum = format!("Σ {bill:.3} MiB");
         assert!(gates.contains(&sum), "the bill's comment does not read `{sum}` at these strides");
