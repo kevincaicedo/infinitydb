@@ -51,4 +51,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_filter_build"
+path = "fuzz_targets/fuzz_filter_build.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

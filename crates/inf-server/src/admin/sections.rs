@@ -449,6 +449,9 @@ fn stats_section(
             text,
             &format!("json_path_walks_refused_cell:{}", node.json_path_walks_refused_cell.get()),
         );
+        // ADR-0246 D4: commands a filter test's spent fuel refused (cell scope).
+        let fuel_refused = node.json_path_filter_fuel_refused_cell.get();
+        push(text, &format!("json_path_filter_fuel_refused_cell:{fuel_refused}"));
     }
     push(text, "latest_fork_usec:0");
 }

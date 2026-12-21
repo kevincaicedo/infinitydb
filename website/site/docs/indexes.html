@@ -101,8 +101,8 @@
 </ul>
 
 <h2 id="next" class="doc-h2">What comes next</h2>
-<p>Still to be reachable from the wire: index DDL, the query command, <code>EXPLAIN</code>, the cursor wire format, the fabric operation that carries a query to other cells, and JSONPath filter expressions (<code>?(@…)</code>) in <code>JSON.*</code> paths. The command surface lands after the work that bounds and reserves capacity across the engine. Indexes over documents in tiered namespaces, and queries that stay on one cell for a tenant's co-located keys, follow with documents beyond RAM, <a href="roadmap.html#m4">the last phase of M4</a>.</p>
-<p>The <a href="roadmap.html">roadmap</a> tracks the milestone, and the <a href="compat.html">compatibility matrix</a> will list these commands once a client can send them.</p>
+<p>The command surface is reachable from the wire: index DDL (<code>INF.IDX</code>), paged statements (<code>INF.QL</code>) and <code>EXPLAIN</code>, and JSONPath filter expressions judged by the same predicate VM. Indexes over documents in tiered namespaces, and queries that stay on one cell for a tenant's co-located keys, follow with documents beyond RAM, <a href="roadmap.html#m4">the last phase of M4</a>.</p>
+<p>The <a href="roadmap.html">roadmap</a> tracks the milestone, and the <a href="compat.html">compatibility matrix</a> lists these commands.</p>
 
 <div class="pns"><a class="pn" href="json.html"><span class="mono pn-k">← Previous</span><span class="pn-t">JSON documents</span></a><a class="pn pn-next" href="configuration.html"><span class="mono pn-k">Next →</span><span class="pn-t">Configuration</span></a></div>
 </article>

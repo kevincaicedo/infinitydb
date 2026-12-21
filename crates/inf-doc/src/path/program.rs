@@ -20,6 +20,7 @@ use std::rc::Rc;
 use inf_foundation::varint;
 
 use super::ast::{Member, PathAst, Segment, SliceSpec};
+use super::filter::{FilterAst, FilterPathAst, FilterSegment};
 use super::{PROGRAM_BYTES_CEILING, PathError, PathErrorKind, SEGMENTS_MAX, UNION_MEMBERS_MAX};
 
 pub(crate) const PROGRAM_VERSION: u8 = 1;
@@ -32,15 +33,22 @@ pub(crate) const OP_INDEX: u8 = 0x04;
 pub(crate) const OP_SLICE: u8 = 0x05;
 pub(crate) const OP_UNION: u8 = 0x06;
 pub(crate) const OP_DESCEND: u8 = 0x07;
+/// The in-memory filter op, `0x08 k` with k below `PATH_FILTERS_MAX`
+/// (ADR-0246 D1): only [`FilterPath`]'s encoder writes it, and
+/// [`PathProgram::from_bytes`] refuses it, so no persisted program holds one.
+pub(crate) const OP_FILTER: u8 = 0x08;
 
 const SLICE_HAS_START: u8 = 0b001;
 const SLICE_HAS_END: u8 = 0b010;
 const SLICE_HAS_STEP: u8 = 0b100;
 
-/// A validated path program. Construction happens exactly two ways:
-/// `compile` (valid by construction) and `from_bytes` (validating —
-/// replay's entry). Equality/hash are byte equality — the S10 cache
-/// relies on canonical encoding for that to be semantic equality.
+/// A validated path program, filterless by its constructors (ADR-0246 I2):
+/// `encode` over a `PathAst`, which has no filter variant (`compile`,
+/// `compile_with_max_bytes`, `encode_ast`); `from_bytes`, which validates
+/// bytecode v1 and refuses `0x08` (replay's entry); and `parent`'s cut of
+/// one of those at a segment boundary. Equality/hash are byte equality —
+/// the S10 cache relies on canonical encoding for that to be semantic
+/// equality.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PathProgram {
     // Programs are cell-local cache values. `Rc` makes a cache-hit clone
@@ -74,9 +82,12 @@ impl PathProgram {
         self.bytes.len() == 3
     }
 
-    /// Validate foreign bytes (log replay, fuzz) into a program.
+    /// Validate foreign bytes (log replay, fuzz) into a program. A filter
+    /// op is refused as any unknown opcode (ADR-0246 D1).
     pub fn from_bytes(bytes: &[u8]) -> Result<PathProgram, PathError> {
-        validate(bytes)?;
+        // The planted canary admits the filter op into persisted bytes.
+        let filters = if cfg!(inf_canary_filter_op_persisted) { FILTERS_MAX_U8 } else { 0 };
+        validate(bytes, filters)?;
         Ok(PathProgram { bytes: Rc::from(bytes) })
     }
 
@@ -99,7 +110,8 @@ impl PathProgram {
                 | Op::ChildAny
                 | Op::Index(_)
                 | Op::Slice(_)
-                | Op::Union(_)) => {
+                | Op::Union(_)
+                | Op::Filter(_)) => {
                     at = next;
                     op_to_segment(other)
                 }
@@ -117,7 +129,7 @@ fn op_to_segment(op: Op<'_>) -> Segment {
         Op::Index(i) => Segment::Index(i),
         Op::Slice(s) => Segment::Slice(s),
         Op::Union(u) => Segment::Union(u.decode_members()),
-        Op::Root | Op::Descend => unreachable!("validated position rules"),
+        Op::Root | Op::Descend | Op::Filter(_) => unreachable!("validated position rules"),
     }
 }
 
@@ -138,7 +150,7 @@ pub(crate) fn encode(ast: &PathAst) -> Result<PathProgram, PathError> {
     if out.len() >= PROGRAM_BYTES_CEILING {
         return verr(PathErrorKind::PathTooLong, 0);
     }
-    debug_assert!(validate(&out).is_ok(), "encoder output validates");
+    debug_assert!(validate(&out, 0).is_ok(), "encoder output validates");
     Ok(PathProgram { bytes: Rc::from(out) })
 }
 
@@ -212,7 +224,7 @@ impl<'a> Iterator for SimpleSteps<'a> {
         Some(match op {
             Op::Child(key) => SimpleStep::Child(key),
             Op::Index(index) => SimpleStep::Index(index),
-            Op::Root | Op::ChildAny | Op::Slice(_) | Op::Union(_) | Op::Descend => {
+            Op::Root | Op::ChildAny | Op::Slice(_) | Op::Union(_) | Op::Descend | Op::Filter(_) => {
                 unreachable!("simple_steps prevalidated the whole program")
             }
         })
@@ -255,7 +267,7 @@ impl<'a> Iterator for PathSteps<'a> {
             Op::Child(key) => PathStep::Child(key),
             Op::Index(index) => PathStep::Index(index),
             Op::ChildAny => PathStep::Wild,
-            Op::Slice(_) | Op::Union(_) | Op::Descend => PathStep::Other,
+            Op::Slice(_) | Op::Union(_) | Op::Descend | Op::Filter(_) => PathStep::Other,
             Op::Root => unreachable!("Root only leads (validated)"),
         })
     }
@@ -337,6 +349,8 @@ pub(crate) enum Op<'a> {
     Slice(SliceSpec),
     Union(UnionRef<'a>),
     Descend,
+    /// A filter path's k-th filter, over the node's children.
+    Filter(u8),
 }
 
 /// A union's member region: `count` members encoded back-to-back.
@@ -369,7 +383,7 @@ impl<'a> UnionRef<'a> {
                 Op::Child(key) => Member::Name(key.to_vec()),
                 Op::Index(i) => Member::Index(i),
                 Op::Slice(s) => Member::Slice(s),
-                Op::Root | Op::ChildAny | Op::Union(_) | Op::Descend => {
+                Op::Root | Op::ChildAny | Op::Union(_) | Op::Descend | Op::Filter(_) => {
                     unreachable!("validated member kinds")
                 }
             });
@@ -432,6 +446,7 @@ fn read_leaf(bytes: &[u8], at: usize) -> (Op<'_>, usize) {
         }
         OP_UNION => unreachable!("validated union members are never unions"),
         OP_DESCEND => (Op::Descend, at + 1),
+        OP_FILTER => (Op::Filter(bytes[at + 1]), at + 2),
         _ => unreachable!("validated tape has no unknown opcodes"),
     }
 }
@@ -466,7 +481,9 @@ fn verr<T>(kind: PathErrorKind, offset: usize) -> Result<T, PathError> {
     Err(PathError { offset, kind })
 }
 
-/// The validating walk (trust boundary): every rule from ADR-0217 D2.
+/// The validating walk (trust boundary): every rule from ADR-0217 D2, and
+/// `0x08 k` with k below `filters` (ADR-0246 D1): zero for every persisted
+/// program, the filter count for a [`FilterPath`]'s own encoder output.
 /// Iterative; bounded by the byte length and `SEGMENTS_MAX`.
 #[allow(
     clippy::arithmetic_side_effects,
@@ -474,7 +491,7 @@ fn verr<T>(kind: PathErrorKind, offset: usize) -> Result<T, PathError> {
               follows bytes.get(at + 1) being Some, so each is <= bytes.len() <= isize::MAX; \
               segments is < SEGMENTS_MAX where it is incremented"
 )]
-fn validate(bytes: &[u8]) -> Result<(), PathError> {
+fn validate(bytes: &[u8], filters: u8) -> Result<(), PathError> {
     if bytes.len() < 3 {
         return verr(PathErrorKind::Truncated, bytes.len());
     }
@@ -520,6 +537,10 @@ fn validate(bytes: &[u8]) -> Result<(), PathError> {
                 }
             }
             OP_ROOT => return verr(PathErrorKind::BadOpcode, at), // Root only leads
+            OP_FILTER if filters > 0 => match bytes.get(at + 1) {
+                Some(&k) if k < filters => at += 2,
+                Some(_) | None => return verr(PathErrorKind::BadOpcode, at),
+            },
             _ => at = validate_selector(bytes, at, false)?,
         }
         descend_pending = false;
@@ -592,6 +613,268 @@ fn validate_selector(bytes: &[u8], at: usize, union_member: bool) -> Result<usiz
             at,
         ),
     }
+}
+
+/// [`crate::limits::PATH_FILTERS_MAX`] as the filter op's operand bound.
+const FILTERS_MAX_U8: u8 = filters_max_u8();
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "bound: the const assertion above the cast holds the value under u8::MAX"
+)]
+const fn filters_max_u8() -> u8 {
+    assert!(crate::limits::PATH_FILTERS_MAX <= u8::MAX as usize);
+    crate::limits::PATH_FILTERS_MAX as u8
+}
+
+/// A path holding at least one filter (ADR-0246 D1): its op bytes, with
+/// `0x08 k` where the k-th filter stands, and its filters beside them. It
+/// has no `as_bytes`, no `from_bytes` and no byte equality, so nothing can
+/// log, persist or compare it as a program; its only constructor is
+/// `compile_filtered`'s encoder, and `parent`'s cut of one.
+///
+/// One thin pointer, so a `CompiledPath` is as wide as a `PathProgram` and a
+/// path cache slot holding no filter pays nothing for the arm (L5; the
+/// const assertion beside `CompiledPath`).
+#[derive(Clone, Debug)]
+pub struct FilterPath {
+    parts: Rc<FilterParts>,
+}
+
+#[derive(Debug)]
+struct FilterParts {
+    bytes: Box<[u8]>,
+    /// Shared with a creation's parent, which keeps every filter.
+    filters: Rc<[FilterAst]>,
+}
+
+impl FilterPath {
+    /// The filters, the k-th the one `0x08 k` names.
+    pub fn filters(&self) -> &[FilterAst] {
+        &self.parts.filters
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.parts.bytes[1] & FLAG_LEGACY != 0
+    }
+
+    /// The op bytes, for the walk alone.
+    pub(crate) fn op_bytes(&self) -> &[u8] {
+        &self.parts.bytes
+    }
+
+    /// The heap this path holds: its parts, its bytes, its filter list and
+    /// every filter's nodes (ADR-0239 D2's exact `bytes()`, as ADR-0246
+    /// changes it).
+    pub fn heap_bytes(&self) -> usize {
+        let parts = &*self.parts;
+        let filters =
+            parts.filters.iter().map(FilterAst::heap_bytes).fold(0, usize::saturating_add);
+        inf_foundation::rc_allocation_bytes(parts)
+            .saturating_add(parts.bytes.len())
+            .saturating_add(inf_foundation::rc_allocation_bytes(parts.filters.as_ref()))
+            .saturating_add(filters)
+    }
+
+    fn new(bytes: Box<[u8]>, filters: Rc<[FilterAst]>) -> FilterPath {
+        FilterPath { parts: Rc::new(FilterParts { bytes, filters }) }
+    }
+
+    /// Decode back to an AST (tests, the printer's round trip).
+    pub fn decode(&self) -> FilterPathAst {
+        let bytes = self.op_bytes();
+        let mut segments = Vec::new();
+        let mut at = 3; // version, flags, Root
+        while at < bytes.len() {
+            let (op, next) = read_op(bytes, at);
+            at = next;
+            let segment = match op {
+                Op::Filter(k) => FilterSegment::Filter(self.filter(k).clone()),
+                Op::Descend => {
+                    let (inner, inner_next) = read_op(bytes, at);
+                    at = inner_next;
+                    match inner {
+                        Op::Filter(k) => FilterSegment::DescendFilter(self.filter(k).clone()),
+                        other @ (Op::Root
+                        | Op::Child(_)
+                        | Op::ChildAny
+                        | Op::Index(_)
+                        | Op::Slice(_)
+                        | Op::Union(_)
+                        | Op::Descend) => {
+                            FilterSegment::Plain(Segment::Descend(Box::new(op_to_segment(other))))
+                        }
+                    }
+                }
+                other @ (Op::Root
+                | Op::Child(_)
+                | Op::ChildAny
+                | Op::Index(_)
+                | Op::Slice(_)
+                | Op::Union(_)) => FilterSegment::Plain(op_to_segment(other)),
+            };
+            segments.push(segment);
+        }
+        FilterPathAst { legacy: self.is_legacy(), segments }
+    }
+
+    fn filter(&self, k: u8) -> &FilterAst {
+        &self.filters()[usize::from(k)]
+    }
+
+    /// The canary's delta program: each `0x08 k` read as `*` (`0x03`), a
+    /// program a delta could log. Never built outside the plant.
+    #[cfg(inf_canary_filter_delta)]
+    pub fn as_wildcard_program(&self) -> PathProgram {
+        let bytes = self.op_bytes();
+        let mut out = bytes[..3].to_vec();
+        let mut at = 3;
+        while at < bytes.len() {
+            let (op, next) = read_op(bytes, at);
+            match op {
+                Op::Filter(_) => out.push(OP_CHILD_ANY),
+                Op::Root
+                | Op::Child(_)
+                | Op::ChildAny
+                | Op::Index(_)
+                | Op::Slice(_)
+                | Op::Union(_)
+                | Op::Descend => out.extend_from_slice(&bytes[at..next]),
+            }
+            at = next;
+        }
+        PathProgram::from_bytes(&out).expect("a filter read as * is a v1 program")
+    }
+}
+
+/// A path text compiled for the `JSON.*` surface (ADR-0246 D1): a plain
+/// program, or a path holding filters. Every consumer matches both arms.
+#[derive(Clone, Debug)]
+pub enum CompiledPath {
+    Plain(PathProgram),
+    Filtered(FilterPath),
+}
+
+// A path cache slot holds a `CompiledPath`: the filter arm adds no width to
+// a slot that holds none (L5, ADR-0239 D2's per-entry bytes).
+const _: () = assert!(size_of::<CompiledPath>() == size_of::<PathProgram>());
+
+impl CompiledPath {
+    pub fn is_legacy(&self) -> bool {
+        match self {
+            CompiledPath::Plain(program) => program.is_legacy(),
+            CompiledPath::Filtered(path) => path.is_legacy(),
+        }
+    }
+
+    /// The bare root; a filter path never is one.
+    pub fn is_root(&self) -> bool {
+        match self {
+            CompiledPath::Plain(program) => program.is_root(),
+            CompiledPath::Filtered(_) => false,
+        }
+    }
+
+    /// The plain program, when the path holds no filter.
+    pub fn plain(&self) -> Option<&PathProgram> {
+        match self {
+            CompiledPath::Plain(program) => Some(program),
+            CompiledPath::Filtered(_) => None,
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            CompiledPath::Plain(program) => program.heap_bytes(),
+            CompiledPath::Filtered(path) => path.heap_bytes(),
+        }
+    }
+
+    /// A creation's parent (ADR-0239 D6): when the last segment is a plain
+    /// name, the path before it, its arm and its filters kept, and the name
+    /// read in place; else `None`. A cut of validated bytes at a segment
+    /// boundary is validated bytes, so it needs no parse and no encode.
+    pub fn parent(&self) -> Option<(CompiledPath, &[u8])> {
+        match self {
+            CompiledPath::Plain(program) => {
+                let (cut, name) = last_name(&program.bytes)?;
+                let bytes: Rc<[u8]> = Rc::from(&program.bytes[..cut]);
+                debug_assert!(validate(&bytes, 0).is_ok(), "a cut at a boundary validates");
+                Some((CompiledPath::Plain(PathProgram { bytes }), name))
+            }
+            CompiledPath::Filtered(path) => {
+                let (cut, name) = last_name(path.op_bytes())?;
+                let bytes: Box<[u8]> = Box::from(&path.op_bytes()[..cut]);
+                debug_assert!(validate(&bytes, FILTERS_MAX_U8).is_ok(), "a cut validates");
+                let filters = Rc::clone(&path.parts.filters);
+                Some((CompiledPath::Filtered(FilterPath::new(bytes, filters)), name))
+            }
+        }
+    }
+}
+
+/// Where the last segment starts and its name, when it is a plain `Child`
+/// (a `Descend` binds its selector into one segment, so `$..a` has none).
+fn last_name(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut at = 3;
+    let mut last = None;
+    while at < bytes.len() {
+        let start = at;
+        let (op, next) = read_op(bytes, at);
+        at = next;
+        last = match op {
+            Op::Child(name) => Some((start, name)),
+            Op::Descend => {
+                at = read_op(bytes, at).1;
+                None
+            }
+            Op::Root
+            | Op::ChildAny
+            | Op::Index(_)
+            | Op::Slice(_)
+            | Op::Union(_)
+            | Op::Filter(_) => None,
+        };
+    }
+    last
+}
+
+/// Encode a filter-bearing AST: plain segments as `encode` writes them, each
+/// filter as `0x08 k` (k in source order), the filters beside the bytes.
+pub(crate) fn encode_filtered(ast: FilterPathAst) -> Result<FilterPath, PathError> {
+    let mut out = Vec::with_capacity(16);
+    out.push(PROGRAM_VERSION);
+    out.push(if ast.legacy { FLAG_LEGACY } else { 0 });
+    out.push(OP_ROOT);
+    let mut filters = Vec::new();
+    for segment in ast.segments {
+        let filter = match segment {
+            FilterSegment::Plain(segment) => {
+                encode_segment(&mut out, &segment)?;
+                continue;
+            }
+            FilterSegment::Filter(filter) => filter,
+            FilterSegment::DescendFilter(filter) => {
+                out.push(OP_DESCEND);
+                filter
+            }
+        };
+        let Ok(k) = u8::try_from(filters.len()) else {
+            return verr(PathErrorKind::FilterTooMany, 0);
+        };
+        if k >= FILTERS_MAX_U8 {
+            return verr(PathErrorKind::FilterTooMany, 0);
+        }
+        out.push(OP_FILTER);
+        out.push(k);
+        filters.push(filter);
+    }
+    if out.len() >= PROGRAM_BYTES_CEILING {
+        return verr(PathErrorKind::PathTooLong, 0);
+    }
+    debug_assert!(!filters.is_empty(), "a filter path holds a filter");
+    debug_assert!(validate(&out, FILTERS_MAX_U8).is_ok(), "encoder output validates");
+    Ok(FilterPath::new(out.into_boxed_slice(), Rc::from(filters)))
 }
 
 #[cfg(test)]

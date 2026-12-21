@@ -79,6 +79,11 @@ pub(crate) fn corpus_documents() -> &'static [CorpusDoc] {
             if text.is_empty() || text.len() > CORPUS_CANONICAL_MAX {
                 continue;
             }
+            // The filter write `$[?(@.tag)].on` must select `meta` alone, so
+            // a blob never holds the bytes `"tag"`.
+            if text.windows(5).any(|window| window == b"\"tag\"") {
+                continue;
+            }
             if seen.insert(text.clone()) {
                 docs.push(CorpusDoc { canonical_text: text });
             }
@@ -151,7 +156,10 @@ fn ok_pending(key: Vec<u8>, state: Vec<u8>) -> Pending {
 /// (post-image, every other one carrying a fuzz-corpus blob), multi-match
 /// `NUMINCRBY` (one `DocDelta` per command — S18's structural atomicity),
 /// three RFC 7386 `MERGE` classes, a path `JSON.SET $.blob` subtree
-/// replace, a root-member null delete, and `JSON.GET` audits.
+/// replace, a root-member null delete, and `JSON.GET` audits. Among them,
+/// writes through a JSONPath filter, which log the document's full image
+/// (ADR-0246 D1): a filtered `NUMINCRBY`, and a `JSON.SET` through a filter
+/// that edits `meta.on` or creates it.
 pub(crate) fn next_document_command(
     writer: &mut Writer,
     scenario: &DurableScenario,
@@ -191,11 +199,17 @@ pub(crate) fn next_document_command(
         return (wire, pending);
     }
     if roll < 40 {
+        // The same two increments, named by `*` or by a filter that selects
+        // both values (they move together, so each equals the first).
+        let path = match roll < 25 {
+            true => b"$.values[*]".to_vec(),
+            false => format!("$.values[?(@ >= {})]", model.values.0).into_bytes(),
+        };
         model.values.0 += 1;
         model.values.1 += 1;
         let answer = format!("[{},{}]", model.values.0, model.values.1);
         let state = model.render();
-        let wire = encode(&[b"JSON.NUMINCRBY", &key, b"$.values[*]", b"1"]);
+        let wire = encode(&[b"JSON.NUMINCRBY", &key, &path, b"1"]);
         let pending = Pending {
             key,
             state_after: Some(state),
@@ -226,12 +240,22 @@ pub(crate) fn next_document_command(
     }
     if roll < 82 {
         // Member re-add after delete: `on` re-enters `meta` at the end,
-        // which is exactly where the model renders it.
+        // which is exactly where the model renders it. By a merge, or by a
+        // `JSON.SET` through a filter that selects `meta`, the root's one
+        // member holding `tag`: it edits `on` in place, or creates it last.
         let on = writer.rng.next_below(2) == 0;
         model.on = Some(on);
-        let patch = format!("{{\"meta\":{{\"on\":{on}}}}}");
         let state = model.render();
-        let wire = encode(&[b"JSON.MERGE", &key, b"$", patch.as_bytes()]);
+        let wire = match roll < 77 {
+            true => {
+                let patch = format!("{{\"meta\":{{\"on\":{on}}}}}");
+                encode(&[b"JSON.MERGE", &key, b"$", patch.as_bytes()])
+            }
+            false => {
+                let value: &[u8] = if on { b"true" } else { b"false" };
+                encode(&[b"JSON.SET", &key, b"$[?(@.tag)].on", value])
+            }
+        };
         return (wire, ok_pending(key, state));
     }
     if roll < 92 && model.blob.is_some() {

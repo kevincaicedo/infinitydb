@@ -20,6 +20,7 @@ Status column tracks arrival.
 | Access-program form v1 | `inf-query` | implemented (M4.5-S09, ADR-0080 — `access::AccessProgram`: one access step + residual + page spec, serialized/versioned, `from_bytes` trust boundary; EXPLAIN rendering golden-pinned) |
 | PartiQL subset v1 (grammar + total compiler + statement cache) | `inf-query` | implemented (M4.5-S09, ADR-0080 — `partiql::compile`/`StatementCache`/`CatalogView`; contract: `docs/partiql-subset.md` + the 303-case golden suite) |
 | Predicate VM bytecode v1 | `inf-query` | implemented (M4.5-S07/S08, ADR-0079 — `predicate::PredicateProgram` + `PredicateVm`; two meters: fuel, and the command's `EntryMeter`, which `PredicateVm::eval` borrows from its caller and its path walks and string compares charge; a spent one answers `TooManyEntries` with fuel left, apart from `FuelExhausted`; no suspension point (ADR-0217 D11)) |
+| JSONPath filter seam (`NodeFilter`, `FilterPath`, `CompiledPath`, `eval_filtered`/`apply_filtered`) | `inf-doc` (grammar, walk, seam) / `inf-query` (`VmFilters`) | implemented (M4.5-S13, ADR-0246 — the invariants below, under *Filter surface*) |
 | Resumable JSON serializer (a document's bytes stepped through check → measure → emit, each step under a byte budget and a work budget, into a caller's sink) | `inf-doc` | implemented (M4.5-S45 — `OwnedEmit<Check \| Measure \| Emit>`, `StepBudget { bytes_max, nodes_max }`, `EmitSink`, `EmitStep`, `EmitError`; a step passes its byte budget by at most `limits::EMIT_OVERSHOOT_BYTES_MAX` and its work budget by one value; the measured length is the emitted length; plain documents only, the interned form refused) |
 | `QueryOp`, opcode 11 at codec v0 (ADR-0237 D6) | `inf-fabric` | the codec built: `QueryLeg::Range`, `QuerySeek` `After`/`At`/`Within`, `PageReply` the body of its `Reply`; the count leg `QueryLeg::Count`, answered by `CountReply` (ADR-0237 D7); the fetch leg `QueryLeg::Fetch`, a point's or a stub's one record, answered by a `PageReply` or `StreamReady` (ADR-0237 D8); the scan leg `QueryLeg::Scan`, a cell's record table walked from a scan position, answered by a `ScanReply` (ADR-0237 A2); the peer legs (`inf_query::leg`) and the coordinator built, a `.SCAN` page one leg on one cell at the cell's pace (ADR-0241 D6) |
 | Cursor wire format (ADR-0142 D4, A2): base64 (RFC 4648 §4, `=` padded) of a little-endian frame: magic `0x4351` (`QC`), version 1, variant 1 a merge's `W`, variant 2 a count drain's position and cell, `limit_remaining` 0 for a statement without `LIMIT`, a CRC32C trailer over `[0, len − 4)`; at most 1,324 bytes and 1,768 characters | `inf-query` | built (M4.5-S11-page): `query/cursor.rs`, one encoder and one decoder (the text's length, base64, the decoded length, the trailer, the frame: `BadCursor`; the live cells, namespace, index, generation: `StaleCursor`), fuzzed by `fuzz_query_cursor`; variant 3, a scan's: a table position, or a cell's start with `instance`, `home` and `in_group` 0 (`instance` 0 with `home` or `in_group` set is `BadCursor`); a `stride` past the live table's mask answers `ScanRestart` at its leg, never in the decoder (ADR-0241 D4.1) |
@@ -472,3 +473,41 @@ Status column tracks arrival.
   deterministic accept/reject, round-trip, EXPLAIN total) and
   `fuzz_access_program` (decoder bytes: no panic, decode→encode byte
   identity) — same-PR L9.
+
+## Filter surface (M4.5-S13; ADR-0246)
+
+`[?(…)]` in a `JSON.*` path: an in-memory path type, one evaluator behind
+one seam, every test's work on the command's meter.
+
+- **Entry:** `compile_filtered` is the path cache's compile, so every
+  `JSON.*` path; it makes `CompiledPath::Plain(PathProgram)` for a text with
+  no filter (the program `compile` makes) and `CompiledPath::Filtered` for
+  one with a filter. Index paths and statement paths take `compile`, which
+  has no filter. Each consumer matches both arms (no wildcard).
+- **No bytes form (type):** `0x08 k`, the filter op, is written by the
+  encoder alone; `PathProgram::from_bytes` refuses it, and `FilterPath` has
+  no `as_bytes`, `from_bytes` or byte equality. Replay, the index catalog
+  and a predicate's paths decode through `from_bytes`, so none holds a
+  filter.
+- **One implementor:** `NodeFilter::test` has one implementor outside
+  tests, `inf_query::filter::VmFilters`: each filter folded into a
+  `Predicate` through the AND/OR builder PartiQL shares, `encode`d, run by
+  `PredicateVm` with the candidate as its root. A filter and its `INF.QL`
+  twin are one program. A command builds them before any read, once a
+  distinct filter path text (`JSON.GET`'s paths through `CommandPaths`), at
+  most `PATH_FILTERS_MAX` (4) a path, dropped at its end.
+- **One charge site:** the walk's `Filter(k)` arm visits a node's children
+  as `*` does, each charged, tests each, then charges the test's `fuel_used`
+  to the command's `EntryMeter`. Each test is handed the whole
+  `QL_PREDICATE_FUEL`; past it the command answers `predicate fuel
+  exhausted` and counts `json_path_filter_fuel_refused_cell`; the meter's
+  stop stays `path examined too many entries`. Neither leaves a partial
+  match set or writes anything.
+- **Full image:** a write through a filter path logs the document's full
+  image (`EditLog::Full`), never a delta, since a delta names a
+  `PathProgram`; it never takes the in-place scalar lane, and the index
+  bracket evaluates it in full (no prune program).
+- **No filter in a filter (type):** each `@` path of a filter is a
+  filterless, non-legacy `PathProgram`; `..`, a slice, a union and a filter
+  inside a filter are refused at the parse, which is iterative (nesting
+  ≤ 32, an explicit stack).

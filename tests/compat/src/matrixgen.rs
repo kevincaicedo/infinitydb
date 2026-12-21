@@ -913,7 +913,6 @@ pub static ABSENT: &[(&str, &str)] = &[
     ("Connection control (RESET)", "M6 (RESET pairs with transaction state)"),
     ("MULTI / EXEC / WATCH / DISCARD, EVAL / Lua, FUNCTION, WAIT", "M6 — transactions"),
     ("Streams (X*), AUTH / TLS / ACL, CLIENT TRACKING", "M7"),
-    ("JSONPath filter expressions `?(@…)`, secondary indexes, query engine", "M4.5 — ADR-0024"),
     ("`JSON.RESP`", "Never — deprecated upstream; declared absent"),
     ("Vector sets", "M8"),
     ("Replication / cluster admin", "M9+"),
@@ -934,7 +933,7 @@ pub fn entry_limit_refusal() -> String {
 
 /// The deviations every `JSON.*` command shares, so no one row carries them
 /// (ADR-0217 D13).
-fn json_family_deviations(refusal: &str) -> [String; 3] {
+fn json_family_deviations(refusal: &str) -> [String; 5] {
     [
         format!(
             "**The entry limit, permanent.** A command may pass 4,194,304 (2²²) document entries \
@@ -961,6 +960,24 @@ fn json_family_deviations(refusal: &str) -> [String; 3] {
          pipelined commands, each under it, run one after another on their cell, and a command of \
          another connection there waits for them all. Owner: the foreground budget that splits \
          them across loop iterations (ADR-0168 D9, ADR-0217 D13)."
+            .to_string(),
+        "**A filter's test steps, until 2027-05-31.** One filter test (`[?(…)]` over one \
+         child) runs at most 4,092 steps, the cap of every predicate evaluation: past them the \
+         command answers `ERR predicate fuel exhausted` and changes nothing, where RedisJSON \
+         bounds no test. A test over a child of more than about 4,000 values is refused. Owner: \
+         the successor of the predicate fuel rule (ADR-0079 D6, ADR-0246 D5)."
+            .to_string(),
+        "**Filter expressions, permanent.** A filter is judged by the predicate VM `INF.QL` \
+         runs, so its verdict is that VM's, not RedisJSON's: a comparison holds when any value \
+         its `@` path selects compares true, and a path selecting nothing or a value of another \
+         type compares false, so `!=` is not the negation of `==` (RedisJSON holds `@.no != 1` \
+         on a missing path and compares a path of several values as false); `!` is accepted, \
+         and so is an exponent. An `@` path takes names, indexes and `*`; `null`, a `$` path, \
+         path against path, literal against literal, `=~`, functions, `..`, slices and unions \
+         inside a filter, a fifth filter in a path and a filter nesting past 32 levels are \
+         refused with a typed error, and an integer past i64 is an invalid number. A write \
+         that creates a member through a filter creates it in each matched element, where \
+         RedisJSON answers `wrong static path` (ADR-0246 D2, ADR-0239 D6)."
             .to_string(),
     ]
 }

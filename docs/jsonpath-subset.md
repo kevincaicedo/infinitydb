@@ -7,9 +7,12 @@ means. Behavior that RedisJSON decides differently surfaces at S21 as an
 oracle diff and lands in the deviation allowlist — the grammar itself
 changes only by ADR.
 
-Filter expressions are **not in this grammar** (M4.5, ADR-0024): a `?(`
-token anywhere a selector may start is rejected with the documented
-error (§6). This is a cut line, not an omission (L8).
+Filter expressions, `[?(…)]`, are in this grammar (§2, ADR-0246): a
+filter selects the children of the node it stands on whose predicate
+holds, judged by the same predicate engine as an `INF.QL` statement's
+`WHERE`. A path that holds a filter is compiled for the command that names
+it and is never logged or stored: a write through one logs the document's
+full image, and an index path refuses it (§6).
 
 ## 1. Modes
 
@@ -26,6 +29,9 @@ and changes reply shapes and missing-path behavior at the command layer
 (S11/S15), never traversal. (RedisJSON v2 routes legacy paths through
 its one parser the same way; per-command legacy quirks are pinned
 against the oracle at S21.)
+
+A filter takes either mode: a legacy path holds `[?(…)]` as a `$` path
+does, and a legacy read answers its first match, as any legacy read.
 
 ## 2. Grammar (ABNF-flavored; bytes, not chars, except where stated)
 
@@ -56,7 +62,19 @@ dq-char         = %x20-21 / %x23-5B / %x5D-FF / escape / "\""   ; no raw " or \
 escape          = "\" ( "\" / "/" / "b" / "f" / "n" / "r" / "t"
                       / "u" 4HEXDIG )            ; JSON escapes; \uXXXX with
                                                  ; surrogate-pair rules as in JSON strings
-ws              = *( SP / HTAB )                 ; inside brackets only
+ws              = *( SP / HTAB )                 ; inside brackets and filters only
+
+bracket         =/ "[" ws filter ws "]"          ; a filter is alone in its bracket
+filter          = "?" "(" ws or-expr ws ")"      ; also after "..": "..[?(…)]"
+or-expr         = and-expr *( ws "||" ws and-expr )
+and-expr        = unary *( ws "&&" ws unary )
+unary           = [ "!" ws ] ( "(" ws or-expr ws ")" / comparison / rel-path )
+comparison      = rel-path ws cmp ws literal / literal ws cmp ws rel-path
+cmp             = "==" / "!=" / "<" / "<=" / ">" / ">="
+rel-path        = "@" *( "." shorthand-name / ".*"
+                       / "[" ws ( quoted-name / index / "*" ) ws "]" )
+literal         = number / quoted-name / "true" / "false"
+number          = int [ "." 1*DIGIT ] [ ( "e" / "E" ) [ "+" / "-" ] 1*DIGIT ]
 ```
 
 Notes, binding:
@@ -86,6 +104,20 @@ Notes, binding:
   `$..[...]` and `$..*` and `$..name` are all valid.
 - **`$` after position 0** (outside quotes) is an error; `$` is not a
   shorthand name byte.
+- **Filters.** A path holds at most 4 filters (`FilterTooMany`); one
+  filter nests at most 32 levels, every level counted, its leaves
+  included (`FilterTooDeep`). `@` is the child under test; its path takes
+  names, indexes and `*` only (`FilterPathShape`): no `..`, slice, union or
+  filter inside a filter. A bare `rel-path` tests presence. `literal cmp
+  rel-path` reads as its mirror: `10 < @.p` is `@.p > 10`. `!` flips the
+  verdict of what follows it.
+- **Filter operands.** A comparison sets one `@` path against one literal.
+  `null`, a `$`-rooted path, path against path, literal against literal,
+  `=~` and functions are refused (`FilterOperand`).
+- **Filter numbers.** An integer within i64 is an integer, by `int`'s rule
+  (no leading zero, no `-0`); a fraction or an exponent is a finite f64,
+  `-0.0` read as `0.0`; anything past i64 or f64 is `BadNumber`. Strings
+  take the quoted-name escapes above.
 
 ## 3. What each construct selects (evaluation semantics, summary)
 
@@ -101,6 +133,16 @@ is the reader's map.
 | `[a:b:s]` | `Slice(a,b,s)` | Python slice semantics over arrays: negatives resolved against `len`, then clamped; `s < 0` walks backward; omitted fields default per Python (`s` omitted = 1; `a`/`b` defaults depend on sign of `s`); nothing on non-arrays |
 | `[x, 1, a:b]` | `Union(n)` + members | concatenation of member selections, member order, duplicates kept (canonicalized to document order + deduplicated for mutation, ADR-0217 D4) |
 | `..sel` | `Descend` + sel | `sel` applied to the node itself and every descendant, pre-order (document order) |
+| `[?(f)]` | `Filter(k)` | every child (array elements in order, object members in insertion order) for which `f` holds; nothing on a scalar. `..[?(f)]` applies it at every node the descend reaches |
+
+A filter's verdict is two-valued. A comparison holds when **any** value
+its `@` path selects compares true; a path that selects nothing, or a value
+of another type than the literal (a string against a number, a container,
+`null`), compares false. So `!=` is not `!(==)`: `@.t != 1` over `[1, 2]`
+holds (2 differs). Numbers compare exactly across integers and floats
+(`1 == 1.0` holds); strings compare by their UTF-8 bytes; `true` and
+`false` compare as `false < true`. A bare `@.p` holds when the path selects
+any value, an explicit `null` included.
 
 ## 4. Slice resolution (pinned)
 
@@ -139,12 +181,21 @@ are cached and logged as bytecode, never as re-printed text.
   spaces; wildcard prints `.*` after a dot segment and `[*]` where it
   was bracketed — the AST records which form arrived.
 - Descend prints `..` fused to its selector (`..name`, `..*`, `..[0]`).
+- A filter prints `[?(…)]` with its connectives parenthesized (`(a && b)`,
+  `(a || b)`), `!` as `!(…)`, one space around each operator, `@` paths
+  with `[*]` for a wildcard, strings single-quoted, and a float in the
+  shortest text that reads back to the same value.
 
 ## 6. Rejections (typed; RESP phrasing pinned at S11 against the oracle)
 
 | Input shape | Error kind |
 |---|---|
-| `?(` where a selector may start | `FilterUnsupported` — message: `filter expressions are not supported (planned for M4.5)` |
+| `[?(` in an index path or wherever a path is stored | `FilterNotAllowed { offset }` — `INF.IDX CREATE` answers `invalid index path` |
+| a fifth filter in one path | `FilterTooMany` |
+| a filter nesting past 32 levels | `FilterTooDeep { offset }` |
+| an `@` path with `..`, a slice, a union or a filter | `FilterPathShape { offset }` |
+| `null`, a `$` path, path against path, literal against literal, `=~`, a function | `FilterOperand { offset }` |
+| `?(` outside a bracket, or as a union member | `UnexpectedChar { offset }`, `BadUnionMember { offset }` |
 | byte that fits no production | `UnexpectedChar { offset }` |
 | unterminated `'…` / `"…` / missing `]` | `Unterminated { offset }` |
 | bad escape / bad `\uXXXX` / lone surrogate | `BadEscape { offset }` |
@@ -175,6 +226,7 @@ skipped (ADR-0217 D6):
 | `.*` | 1 for each child |
 | `..` | 1 for each node it applies its selector to, and 1 for each child of one |
 | a union | 1 for each member at each node it reaches, then the member's own |
+| `[?(f)]` | 1 for each child, then each test's own work: the entries its `@` paths pass and the steps it runs |
 
 A length (`JSON.ARRLEN`, `JSON.OBJLEN`) charges its container's entries, a
 scan the elements it passes, and `JSON.MERGE` the entries of the target and
@@ -197,6 +249,25 @@ spends it together. A `JSON.MGET` whose keys lie on several cells spends one
 limit on each, so whether it is refused depends on how its keys spread. A
 write the log holds is replayed whatever its walk charges. A walk does not
 yield: it ends, or it is refused.
+
+A filter's test runs on the command's limit: the entries its `@` paths
+pass are charged as they pass, and the steps it ran (each operation
+decoded and each value visited) are charged after it. One test may run at
+most 4,092 steps, the cap every `INF.QL` predicate evaluation runs under
+(ADR-0245 D7.2); a test that needs more answers
+
+```text
+ERR predicate fuel exhausted
+```
+
+and changes nothing, counted by the refusing cell's
+`json_path_filter_fuel_refused_cell` (`INFO stats`). RedisJSON bounds no
+test, so a filter over a child of more than about 4,000 values is refused
+where it answers. A filter past the predicate program's bounds answers `ERR
+the filter exceeds` 256 operations, 64 distinct paths, 512 constants, the
+program size ceiling or 32 levels, before anything is read. A build
+without the query engine answers a filter path `ERR filter expressions need
+the query engine`.
 
 Short paths that pass it: six nested `..name` over a 40-deep object; six
 nested 16-member unions over a 40-deep nest; one `..` over about 1.4 million
