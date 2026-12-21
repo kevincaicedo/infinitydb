@@ -2437,9 +2437,19 @@ fn temp_data_dir(tag: &str) -> std::path::PathBuf {
 /// A data directory in memory where the host mounts one (`/dev/shm`): a bound
 /// on the node's own pace then reads no device, and so none of the box's other
 /// writers. Elsewhere the temporary directory.
-fn memory_data_dir(tag: &str) -> std::path::PathBuf {
+fn memory_data_dir(tag: &str) -> MemoryDir {
     let memory = std::path::PathBuf::from("/dev/shm");
-    data_dir_under(if memory.is_dir() { memory } else { std::env::temp_dir() }, tag)
+    MemoryDir(data_dir_under(if memory.is_dir() { memory } else { std::env::temp_dir() }, tag))
+}
+
+/// Removed at its drop, a red's too: what stays in `/dev/shm` is memory no
+/// process holds, until the host's next boot.
+struct MemoryDir(std::path::PathBuf);
+
+impl Drop for MemoryDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
 }
 
 fn data_dir_under(base: std::path::PathBuf, tag: &str) -> std::path::PathBuf {
@@ -5685,7 +5695,7 @@ fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
     let chunk = vec![b'v'; 900 << 10];
     let value_len = 4 * chunk.len();
     {
-        let node = Node::start_durable_with_device_model(2, &dir, model);
+        let node = Node::start_durable_with_device_model(2, &dir.0, model);
         let mut c = conn_on_cell(&node, 0);
         c.write_all(&cmd(&[
             b"INF.NS",
@@ -5734,14 +5744,13 @@ fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
         drop(c);
         node.stop();
     }
-    let node = Node::start_durable_with_device_model(2, &dir, model);
+    let node = Node::start_durable_with_device_model(2, &dir.0, model);
     let mut c = connect_use(&node, b"big");
     c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(&cmd(&[b"GET", &key])).expect("write");
     assert_eq!(read_bulk(&mut c), vec![b'v'; value_len], "the value survives byte-exact");
     drop(c);
     node.stop();
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Creates R3's tiered namespace `t` (ADR-0178): `MEM-BUDGET 4mb`, a

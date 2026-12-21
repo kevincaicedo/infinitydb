@@ -203,6 +203,9 @@ fn free_port() -> u16 {
 /// another run holds. A server that exits is seen at its exit, not here.
 const READY_WITHIN: Duration = Duration::from_secs(180);
 
+/// The poll period of that wait: a slow boot keeps the core a spin would take.
+const READY_POLL: Duration = Duration::from_millis(1);
+
 /// Polls the child beside its port: a server that exits (a binary that is not
 /// there, an `infinityd` that fail-stops at boot, M2.5-S01) is named in
 /// milliseconds, not at the end of the bound as one that "never came up".
@@ -218,7 +221,7 @@ fn wait_ready(guard: &mut ServerGuard, started: Instant) -> Result<(), String> {
         if started.elapsed() >= READY_WITHIN {
             return Err(format!("server on {port} never came up"));
         }
-        std::thread::yield_now();
+        std::thread::sleep(READY_POLL);
     }
 }
 

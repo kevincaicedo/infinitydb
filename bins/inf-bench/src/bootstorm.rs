@@ -207,6 +207,9 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
     if wedges > 0 {
         return Err(format!("{wedges} wedge(s) — the S01 gate requires zero"));
     }
+    if ready_ms.is_empty() {
+        return Err(format!("no node served in {cycles} cycles: {spawn_failstops} exited at boot"));
+    }
     Ok(())
 }
 
