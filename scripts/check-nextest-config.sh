@@ -80,7 +80,9 @@
 #            `connect_timeout(`, the right side of a `+` or `.checked_add(` on
 #            `Instant::now()`, on a name a `let` binds to it or on a call of a
 #            function of the file that returns `Instant`, and the right side of
-#            a comparison with `.elapsed()`. Red too unless marked: a literal
+#            a comparison with `.elapsed()`. Red too unless marked: a
+#            `for _ in 0..` loop whose body sleeps (a deadline spelled as a
+#            count of naps), a literal
 #            but 0 as the milliseconds of a `libc::poll(`, a `const`
 #            or `static` of type `Duration`, a `Deadline::subject(`, and the
 #            value after a `--shutdown-timeout-ms` or `TAIL-STALL-TIMEOUT`
@@ -831,6 +833,7 @@ for path in scanned:
 # ---- D2: a test's waits take one hang bound ------------------------------------
 HELPER = Path("bins/infinityd/tests/support/hang.rs")
 HANG_ARGUMENT = re.compile(r"[&*]*(?:(?:\w+::)*HANG|[\w.:&\[\]()]+\.left\(\))")
+NAP_LOOP = re.compile(r"\bfor\s+_\w*\s+in\s+0\s*\.\.=?[^{;]*\{")
 POLL_CALL = re.compile(r"\blibc::poll\s*\(")
 WAIT_CALL = re.compile(r"\b(?:set_read_timeout|set_write_timeout|recv_timeout|wait_timeout|connect_timeout)\s*\(")
 INSTANT_NOW = r"(?:\w+::)*Instant::now\(\)"
@@ -886,6 +889,15 @@ def hang_bound(text):
     return HANG_ARGUMENT.fullmatch(some.group(1) if some else text) is not None
 
 
+def block_end(code, at):
+    """The offset past the `}` of the block whose body begins at `at`."""
+    depth = 1
+    while depth and at < len(code):
+        depth += {"{": 1, "}": -1}.get(code[at], 0)
+        at += 1
+    return at
+
+
 def clock_sites(here):
     """Each clock form of a file that is not the hang bound's: (the offsets of the
     lines a marker may sit above, the kind, what it is)."""
@@ -897,6 +909,10 @@ def clock_sites(here):
         clock.positions += 1
         if not given or not hang_bound(given[-1]):
             sites.append(((call.start(),), "wait", f"`{call.group().rstrip('( ')}` takes no hang bound"))
+    for loop in NAP_LOOP.finditer(code):
+        if re.search(r"\bsleep\s*\(", code[loop.end():block_end(code, loop.end())]):
+            clock.positions += 1
+            sites.append(((loop.start(),), "wait", "a counted loop that sleeps is a deadline"))
     for call in POLL_CALL.finditer(code):
         clock.positions += 1
         given = arguments(code, call.end())
@@ -967,11 +983,7 @@ def runs_alone(path, line):
         at = sum(len(text) + 1 for text in here.code[:number])
         begin = re.compile(r"\bfn\s+" + re.escape(test[-1]) + r"\b").search(here.blanked, at)
         body = here.blanked.find("{", begin.end())
-        depth, at = 1, body + 1
-        while depth and at < len(here.blanked):
-            depth += {"{": 1, "}": -1}.get(here.blanked[at], 0)
-            at += 1
-        if number <= line <= here.blanked.count("\n", 0, at):
+        if number <= line <= here.blanked.count("\n", 0, block_end(here.blanked, body + 1)):
             return True
     return False
 

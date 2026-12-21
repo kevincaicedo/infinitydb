@@ -12874,6 +12874,21 @@ nc_clock "45: a literal wait of a libc poll is red" "1: .libc::poll. waits a lit
 nc_clock "46: a libc poll at the hang bound, or that waits none, is green" "green" 'libc::poll(&mut poll, 1, hang_ms);
 libc::poll(&mut poll, 1, 0);
 '
+nc_clock "47: a counted loop that sleeps is red" "1: a counted loop that sleeps" 'for _ in 0..300 {
+    if ready() { break; }
+    std::thread::sleep(Duration::from_millis(20));
+}
+'
+nc_clock "48: a counted loop that sleeps in a nested block is red" "1: a counted loop that sleeps" 'for _ in 0..TRIES {
+    if !ready() { std::thread::sleep(NAP); }
+}
+'
+nc_clock "49: a counted loop with no sleep, and a sleep after one, are green" "green" 'for _ in 0..300 { write(); }
+std::thread::sleep(Duration::from_millis(20));
+'
+nc_clock "50: a marked counted loop that sleeps is green" "green" '// nextest-clock: three paced probes, no wait
+for _ in 0..3 { probe(); std::thread::sleep(NAP); }
+'
 nc_tree # 16: the helper at its path is the one file the rule leaves out
 mkdir -p "$NC_DIR/bins/infinityd/tests/support"
 printf 'let d = Instant::now() + HANG;\n' >"$NC_DIR/bins/infinityd/tests/support/hang.rs"

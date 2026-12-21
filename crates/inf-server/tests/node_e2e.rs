@@ -3644,22 +3644,7 @@ fn tiered_data_plane_serves_and_survives_restart() {
         read_exactly(&mut c, format!(":{keys}\r\n").as_bytes());
         // Demotion progress is MAINTAIN-driven: poll until bytes flushed
         // and the head advanced (cold records exist).
-        let mut demoted = false;
-        for _ in 0..300 {
-            let tiering = info_text(&mut c, b"tiering");
-            let flushed = tiering
-                .lines()
-                .find_map(|l| l.strip_prefix("tiering_flush_confirmed_bytes:"))
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            if flushed > 1 << 20 {
-                demoted = true;
-                break;
-            }
-            #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(demoted, "demotion never flushed past 1 MiB");
+        wait_demoted(&mut c, 1 << 20);
         // Cold reads serve exact bytes (fetch + verify + suspension).
         for i in [0usize, 3, 7] {
             c.write_all(&cmd(&[b"GET", &key_of(i)])).expect("write");
@@ -3977,21 +3962,7 @@ fn tiered_scan_names_every_cold_key_across_the_window() {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let mut demoted = false;
-    let mut last = (0u64, 0u64);
-    for _ in 0..1000 {
-        last = (
-            info_u64(&mut c, "tiering_flush_confirmed_bytes:"),
-            info_u64(&mut c, "tiering_region_decommit_pages:"),
-        );
-        if last.0 > 3 << 20 && last.1 > 0 {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never released (flushed {}, decommitted pages {})", last.0, last.1);
+    wait_demoted(&mut c, 3 << 20);
     // The defect's signature: the count is right and the contents are
     // wrong — so assert exact set equality, not cardinality alone.
     let cold_reads_before = info_u64(&mut c, "cold_reads_enqueued:");
@@ -4056,23 +4027,9 @@ fn tiered_scan_batches_its_cold_key_reads() {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let mut demoted = false;
-    let mut last = (0u64, 0u64);
-    for _ in 0..1500 {
-        last = (
-            info_u64(&mut c, "tiering_flush_confirmed_bytes:"),
-            info_u64(&mut c, "tiering_region_decommit_pages:"),
-        );
-        // ~5 MB of records against a 3 MB budget: the demoter flushes
-        // the ~2 MB excess (a dense cold region of ~40 K records).
-        if last.0 > 1 << 20 && last.1 > 0 {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never released (flushed {}, decommitted pages {})", last.0, last.1);
+    // ~5 MB of records against a 3 MB budget: the demoter flushes the
+    // ~2 MB excess (a dense cold region of ~40 K records).
+    wait_demoted(&mut c, 1 << 20);
     let before = (info_u64(&mut c, "cold_reads_enqueued:"), info_u64(&mut c, "cold_reads_issued:"));
     c.write_all(&cmd(&[b"SCAN", b"0", b"COUNT", b"4096"])).expect("write");
     let (_, named) = read_scan_page(&mut c);
@@ -4283,16 +4240,19 @@ fn scrape_u64(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
 /// never assumed from write volume — an e2e that "forces demotion" by
 /// filling and then reads immediately measures the RAM path.
 fn wait_demoted(c: &mut TcpStream, min_confirmed: u64) {
-    for _ in 0..1500 {
-        if scrape_u64(c, b"tiering", "tiering_flush_confirmed_bytes:") > min_confirmed
-            && scrape_u64(c, b"tiering", "tiering_region_decommit_pages:") > 0
-        {
+    let deadline = hang::Deadline::hang("the demotion of records past MEM-BUDGET");
+    loop {
+        let flushed = scrape_u64(c, b"tiering", "tiering_flush_confirmed_bytes:");
+        let decommitted = scrape_u64(c, b"tiering", "tiering_region_decommit_pages:");
+        if flushed > min_confirmed && decommitted > 0 {
             return;
         }
+        deadline.check(|| {
+            format!("flushed {flushed} of {min_confirmed}, decommitted pages {decommitted}")
+        });
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    panic!("demotion never pushed the records cold (confirmed > {min_confirmed} + decommit)");
 }
 
 /// The reusable paced-checkpoint driver: holds every cell's clock, requests a checkpoint on every
@@ -4742,18 +4702,7 @@ fn tiered_cold_read_failure_is_typed_for_every_read_command() {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let mut demoted = false;
-    for _ in 0..1000 {
-        if info_u64(&mut c, "tiering_flush_confirmed_bytes:") > 3 << 20
-            && info_u64(&mut c, "tiering_region_decommit_pages:") > 0
-        {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never made a cold working set");
+    wait_demoted(&mut c, 3 << 20);
     // Per-key agreement: whatever GET answers, EXISTS/TOUCH/MGET must
     // agree — a key is served, absent, or *unreadable, typed*; the
     // defect's signature was GET erroring while the others said absent.
@@ -4911,19 +4860,7 @@ fn unaddressable_fixture(tag: &str) -> (Node, TcpStream, std::path::PathBuf) {
         c.write_all(&cmd(&[b"SET", &key, &value])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
     }
-    let mut demoted = false;
-    for _ in 0..1000 {
-        let text = info_text(&mut c, b"tiering");
-        if tiering_field(&text, "tiering_flush_confirmed_bytes:") > 3 << 20
-            && tiering_field(&text, "tiering_region_decommit_pages:") > 0
-        {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never made a cold working set");
+    wait_demoted(&mut c, 3 << 20);
     (node, c, dir)
 }
 
@@ -4938,15 +4875,13 @@ fn assert_refusals_left_no_cold_state(c: &mut TcpStream, before: &str, io_errors
     c.write_all(&cmd(&[b"PING"])).expect("write");
     read_exactly(c, b"+PONG\r\n");
     let mut after = info_text(c, b"tiering");
-    for _ in 0..1000 {
-        if tiering_field(&after, "cold_reads_inflight:") == 0 {
-            break;
-        }
+    let deadline = hang::Deadline::hang("the cold reads in flight");
+    while tiering_field(&after, "cold_reads_inflight:") != 0 {
+        deadline.check(|| after.clone());
         #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
         std::thread::sleep(std::time::Duration::from_millis(20));
         after = info_text(c, b"tiering");
     }
-    assert_eq!(tiering_field(&after, "cold_reads_inflight:"), 0, "no device read in flight");
     assert_eq!(tiering_field(&after, "cold_queue_depth:"), 0, "nothing queued");
     for field in COLD_STATE_HELD {
         assert_eq!(
@@ -5226,22 +5161,7 @@ fn drop_races_inflight_cold_reads() {
         read_exactly(&mut c, b"+OK\r\n");
     }
     // Wait for demotion so the low keys are genuinely cold.
-    let mut demoted = false;
-    for _ in 0..300 {
-        let tiering = info_text(&mut c, b"tiering");
-        let flushed = tiering
-            .lines()
-            .find_map(|l| l.strip_prefix("tiering_flush_confirmed_bytes:"))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if flushed > 1 << 20 {
-            demoted = true;
-            break;
-        }
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(demoted, "demotion never flushed past 1 MiB");
+    wait_demoted(&mut c, 1 << 20);
     // Pipeline 50 cold GETs without reading replies, then DROP from a
     // second connection while they are in flight.
     let mut batch = Vec::new();
