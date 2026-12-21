@@ -1,0 +1,518 @@
+//! The boot's order: what a boot serves, and what it acknowledges over, is
+//! durable first (ADR-0243 D2, D6). One cell of the durable node is killed
+//! (the node dropped, the disk as it stands) with a log segment whose bytes
+//! no barrier covered; the next life boots, answers and acknowledges, and a
+//! power cut is drawn at every step of it.
+//!
+//! The oracle is the client's own record, read back over the wire after the
+//! cut: once an `always` write is answered, every key answered before it in
+//! that life is there. It reads no counter of the recovery's. What the kill
+//! left undurable is read from the disk's log of writes and barriers, so a
+//! run that left nothing is `VACUOUS` and never green.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use inf_foundation::rng::SplitMix64;
+use inf_foundation::time::{Clock, Nanos, VirtualClock};
+use inf_log::fs::sim::{CallCursor, CallResult, DiskCall, DiskFile};
+use inf_log::{SegmentId, parse_segment_file_name, segment_file_name};
+use inf_server::{SegmentIoMode, SimDisk, StallConfig};
+
+use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, bulk};
+
+/// Power cuts drawn at each step of the life under test.
+const DRAWS: u64 = 32;
+/// Scheduler steps a wait may take before the rig calls the node stalled.
+const STEPS_MAX: u32 = 20_000;
+/// Steps cut past the last reply: the boot's barriers have folded by then.
+const STEPS_AFTER: u32 = 12;
+/// The directories a boot syncs, each through a barrier of its ledger.
+const BOOT_DIRECTORIES: u32 = inf_log::limits::BOOT_DIRS_MAX;
+const DATA_DIR: &str = "node";
+
+/// A namespace of the rig, by its fsync class.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Class {
+    Everysec,
+    Always,
+}
+
+impl Class {
+    const ALL: [Class; 2] = [Class::Everysec, Class::Always];
+
+    fn name(self) -> &'static [u8] {
+        match self {
+            Class::Everysec => b"everysec",
+            Class::Always => b"always",
+        }
+    }
+}
+
+/// One key the client wrote, once, and its value.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    class: Class,
+    key: &'static str,
+    value: &'static str,
+}
+
+const BASE: Entry = Entry { class: Class::Always, key: "base", value: "base-value" };
+const WARM: Entry = Entry { class: Class::Always, key: "warm", value: "warm-value" };
+const OLD: Entry = Entry { class: Class::Everysec, key: "old", value: "old-value" };
+const MID: Entry = Entry { class: Class::Everysec, key: "mid", value: "mid-value" };
+const NEW: Entry = Entry { class: Class::Always, key: "new", value: "new-value" };
+
+/// What a reply in flight answers.
+#[derive(Copy, Clone, Debug)]
+enum Asked {
+    Plain,
+    Set(Entry),
+    Get(Entry),
+}
+
+/// One life of the node: booted, stepped, and dropped at its kill.
+struct Life {
+    node: Node,
+    rng: SplitMix64,
+    clock: Rc<VirtualClock>,
+    disk: SimDisk,
+    step_ns_max: u64,
+    conns: Vec<(Class, MiniClient, VecDeque<Asked>)>,
+}
+
+impl Life {
+    fn boot(
+        scenario: &DurableScenario,
+        disk: &SimDisk,
+        clock: &Rc<VirtualClock>,
+    ) -> std::io::Result<Life> {
+        let node = boot(scenario, PathBuf::from(DATA_DIR), disk, clock, &TraceObserver::default())?;
+        Ok(Life {
+            node,
+            rng: SplitMix64::new(scenario.seed),
+            clock: Rc::clone(clock),
+            disk: disk.clone(),
+            step_ns_max: scenario.step_ns_max,
+            conns: Vec::new(),
+        })
+    }
+
+    fn step(&mut self) -> std::io::Result<()> {
+        self.node.step(&mut self.rng, &self.clock, &self.disk, self.step_ns_max)
+    }
+
+    /// One connection a class, each in its namespace.
+    fn connect(&mut self) {
+        for class in Class::ALL {
+            let client = MiniClient::connect(&mut self.node, 0);
+            self.conns.push((class, client, VecDeque::new()));
+            self.send(class, &[b"INF.NS", b"USE", class.name()], Asked::Plain);
+        }
+    }
+
+    fn send(&mut self, class: Class, argv: &[&[u8]], asked: Asked) {
+        let conn = self.conns.iter_mut().find(|(of, ..)| *of == class);
+        let (_, client, pending) = conn.expect("a connection of each class");
+        client.send(&mut self.node, argv);
+        pending.push_back(asked);
+    }
+
+    fn ask(&mut self, asked: Asked) {
+        match asked {
+            Asked::Set(e) => {
+                self.send(e.class, &[b"SET", e.key.as_bytes(), e.value.as_bytes()], asked);
+            }
+            Asked::Get(e) => self.send(e.class, &[b"GET", e.key.as_bytes()], asked),
+            Asked::Plain => unreachable!("a plain command is sent by its own text"),
+        }
+    }
+
+    /// The replies this step brought, the `everysec` connection's first.
+    fn replies(&mut self) -> Vec<(Asked, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (_, client, pending) in &mut self.conns {
+            while let Some(reply) = client.recv(&mut self.node) {
+                out.push((pending.pop_front().expect("a reply to a command sent"), reply));
+            }
+        }
+        out
+    }
+
+    fn answered(&self) -> bool {
+        self.conns.iter().all(|(_, _, pending)| pending.is_empty())
+    }
+}
+
+/// The client's record: what one life answered, and what a later one owes.
+#[derive(Default)]
+struct Record {
+    written: Vec<Entry>,
+    /// Answered by this life with no `always` acknowledgment since.
+    answered: Vec<Entry>,
+    /// Answered ahead of an `always` acknowledgment, or by one.
+    owed: Vec<Entry>,
+}
+
+impl Record {
+    fn reply(&mut self, asked: Asked, reply: &[u8]) {
+        match asked {
+            Asked::Plain => assert_eq!(reply, b"+OK\r\n", "the rig's own command"),
+            Asked::Set(entry) => {
+                assert_eq!(reply, b"+OK\r\n", "{entry:?}");
+                self.answered.push(entry);
+                if entry.class == Class::Always {
+                    self.owed.append(&mut self.answered);
+                }
+            }
+            Asked::Get(entry) => {
+                assert_eq!(reply, bulk(entry.value.as_bytes()), "VACUOUS: {entry:?} not replayed");
+                self.answered.push(entry);
+            }
+        }
+    }
+}
+
+/// The rig: one disk, its lives one after another, and the client's record.
+struct Rig {
+    scenario: DurableScenario,
+    disk: SimDisk,
+    clock: Rc<VirtualClock>,
+    calls: CallCursor,
+    /// The segments with a write no barrier has covered, by the disk's log.
+    uncovered: BTreeSet<SegmentId>,
+    directory_syncs: u32,
+    life: Option<Life>,
+    record: Record,
+    cuts: Option<Cuts>,
+}
+
+/// The cuts of the life under test and what they showed.
+#[derive(Default)]
+struct Cuts {
+    step: u32,
+    /// Images judged already, by what the record owed at the cut.
+    judged: BTreeSet<(u64, usize)>,
+    /// Cuts that took an answered key nothing was acknowledged over: the
+    /// bytes the kill left were a cut's to take.
+    taken: u32,
+    /// Images judged with an `always` write owed over an older life's key.
+    judged_over: u32,
+    red: Vec<String>,
+}
+
+impl Rig {
+    fn new(seed: u64, io_mode: SegmentIoMode) -> Rig {
+        // Each barrier takes some steps, so a cut falls between any two of
+        // the boot's; no stall episode and no wedge.
+        let stall = StallConfig { base_ns: 1_000_000, ..StallConfig::write_reorder() };
+        let disk = build_disk(seed, Some(&stall));
+        let scenario = DurableScenario {
+            cells: 1,
+            io_mode,
+            step_ns_max: 400_000,
+            ckpt_interval_bytes: 1 << 40,
+            ..DurableScenario::m2_durable(seed)
+        };
+        let mut rig = Rig {
+            scenario,
+            calls: disk.call_cursor(),
+            disk,
+            clock: Rc::new(VirtualClock::new(Nanos(1))),
+            uncovered: BTreeSet::new(),
+            directory_syncs: 0,
+            life: None,
+            record: Record::default(),
+            cuts: None,
+        };
+        rig.boot();
+        rig.create_namespaces();
+        rig
+    }
+
+    fn create_namespaces(&mut self) {
+        let life = self.life.as_mut().expect("a live node");
+        let mut admin = MiniClient::connect(&mut life.node, 0);
+        for class in Class::ALL {
+            let create: [&[u8]; 7] =
+                [b"INF.NS", b"CREATE", class.name(), b"MODE", b"durable", b"FSYNC", class.name()];
+            let (node, rng, clock) = (&mut life.node, &mut life.rng, &life.clock);
+            let reply = admin.call(node, rng, clock, &life.disk, life.step_ns_max, &create);
+            assert_eq!(reply.expect("step").as_deref(), Some(b"+OK\r\n".as_slice()));
+        }
+        admin.close(&mut life.node);
+        life.connect();
+        self.settle();
+    }
+
+    /// A life, stepped to its recovery's end.
+    fn boot(&mut self) {
+        self.directory_syncs = 0;
+        let life = Life::boot(&self.scenario, &self.disk, &self.clock).expect("the boot");
+        self.life = Some(life);
+        self.until("ready", |rig| rig.life.as_ref().is_some_and(|life| life.node.ready()));
+    }
+
+    fn step(&mut self) {
+        let life = self.life.as_mut().expect("a live node");
+        life.step().expect("a step of a live node");
+        for (asked, reply) in life.replies() {
+            self.record.reply(asked, &reply);
+        }
+        for entry in self.calls.take() {
+            self.note_call(&entry.call, &entry.path, entry.result);
+        }
+        self.cut_here();
+    }
+
+    fn note_call(&mut self, call: &DiskCall, path: &Path, result: CallResult) {
+        let segment = path.file_name().and_then(|name| name.to_str());
+        let segment = segment.and_then(parse_segment_file_name);
+        match (call, segment, result) {
+            (
+                DiskCall::Write { file: DiskFile::Segment, durable, .. },
+                Some(id),
+                CallResult::Ok,
+            ) => {
+                if !durable {
+                    self.uncovered.insert(id);
+                }
+            }
+            (DiskCall::Sync { file: DiskFile::Segment }, Some(id), CallResult::Ok) => {
+                self.uncovered.remove(&id);
+            }
+            (DiskCall::DirectorySync, _, CallResult::Ok) => self.directory_syncs += 1,
+            _ => {}
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Rig) -> bool) {
+        for _ in 0..STEPS_MAX {
+            if done(self) {
+                return;
+            }
+            self.step();
+        }
+        panic!("not {what} in {STEPS_MAX} steps");
+    }
+
+    fn settle(&mut self) {
+        self.until("answered", |rig| rig.life.as_ref().is_some_and(Life::answered));
+    }
+
+    fn write(&mut self, entry: Entry) {
+        self.record.written.push(entry);
+        self.life.as_mut().expect("a live node").ask(Asked::Set(entry));
+    }
+
+    fn segment(&self, id: SegmentId) -> Option<Vec<u8>> {
+        let log = Path::new(DATA_DIR).join("shard-0/log");
+        self.disk.contents(&log.join(segment_file_name(id)))
+    }
+
+    /// The segment `entry`'s frame landed in, by the file's own bytes.
+    fn landed_in(&self, entry: Entry) -> Option<SegmentId> {
+        let holds = |bytes: Vec<u8>| {
+            bytes.windows(entry.value.len()).any(|window| window == entry.value.as_bytes())
+        };
+        (0..16).map(SegmentId).find(|id| self.segment(*id).is_some_and(holds))
+    }
+
+    /// The segments that hold data no barrier covered, by the disk's log and
+    /// the files' bytes: a pre-zeroed next segment holds none.
+    fn uncovered_with_data(&self) -> Vec<SegmentId> {
+        let data = |id: &SegmentId| self.segment(*id).is_some_and(|b| b.iter().any(|b| *b != 0));
+        self.uncovered.iter().copied().filter(data).collect()
+    }
+
+    /// The kill: the node dropped, the disk as it stands. Asserts what it
+    /// left: `want` segments of data under no barrier, and an empty segment
+    /// named after them, which the next boot resumes in.
+    fn kill(&mut self, want: &[SegmentId]) {
+        let left = self.uncovered_with_data();
+        assert_eq!(left, want, "VACUOUS: the segments the kill left under no barrier");
+        let next = left.last().expect("a segment left").next();
+        let empty = self.segment(next).is_some_and(|bytes| bytes.iter().all(|b| *b == 0));
+        assert!(empty, "VACUOUS: no empty segment after the last with data");
+        self.life = None;
+        self.record.answered.clear();
+        self.disk.hold_barriers(None);
+    }
+
+    /// The life under test: a boot, a read of each of `old`, one `always`
+    /// write, and a power cut at every step of it under every draw.
+    fn boot_under_cuts(mut self, old: &[Entry]) -> Cuts {
+        self.cuts = Some(Cuts::default());
+        self.boot();
+        let life = self.life.as_mut().expect("a live node");
+        life.connect();
+        for entry in old {
+            life.ask(Asked::Get(*entry));
+        }
+        self.write(NEW);
+        self.settle();
+        for _ in 0..STEPS_AFTER {
+            self.step();
+        }
+        let cuts = self.cuts.take().expect("cuts armed above");
+        assert!(cuts.taken > 0, "VACUOUS: no cut took what the kill left");
+        assert!(cuts.judged_over > 0, "VACUOUS: no cut fell behind the acknowledgment");
+        cuts
+    }
+
+    fn cut_here(&mut self) {
+        let Some(mut cuts) = self.cuts.take() else { return };
+        cuts.step += 1;
+        for draw in 0..DRAWS {
+            let image = self.disk.cut_copy(draw);
+            // One image under one record has one verdict.
+            if cuts.judged.insert((image.image_digest(), self.record.owed.len())) {
+                self.judge(&image, &mut cuts, draw);
+            }
+        }
+        self.cuts = Some(cuts);
+    }
+
+    /// Boots what the cut left and reads every key the client wrote.
+    fn judge(&self, image: &SimDisk, cuts: &mut Cuts, draw: u64) {
+        let at = format!("seed {:#x} step {} draw {draw}", self.scenario.seed, cuts.step);
+        let read = match read_after_cut(&self.scenario, image, self.clock.now(), &self.record) {
+            Ok(read) => read,
+            Err(err) => {
+                cuts.red.push(format!("BOOT REFUSED after a cut: {at}: {err}"));
+                return;
+            }
+        };
+        let over = self.record.owed.contains(&NEW);
+        cuts.judged_over += u32::from(over);
+        for entry in &self.record.written {
+            let (value, owed) = (&read[entry.key], self.record.owed.contains(entry));
+            if *value == bulk(entry.value.as_bytes()) {
+                continue;
+            }
+            if *value != b"$-1\r\n" {
+                cuts.red.push(format!("NOT WRITTEN: {at}: {} reads {value:?}", entry.key));
+            } else if owed {
+                cuts.red.push(format!("ACKNOWLEDGED OVER A LOSS: {at}: {} is gone", entry.key));
+            } else {
+                cuts.taken += 1;
+            }
+        }
+    }
+}
+
+/// Each written key's reply from a node booted over `image`.
+fn read_after_cut(
+    scenario: &DurableScenario,
+    image: &SimDisk,
+    now: Nanos,
+    record: &Record,
+) -> std::io::Result<BTreeMap<&'static str, Vec<u8>>> {
+    let mut life = Life::boot(scenario, image, &Rc::new(VirtualClock::new(now)))?;
+    let mut read = BTreeMap::new();
+    for _ in 0..STEPS_MAX {
+        life.step()?;
+        if life.conns.is_empty() && life.node.ready() {
+            life.connect();
+            for entry in &record.written {
+                life.ask(Asked::Get(*entry));
+            }
+        }
+        for (asked, reply) in life.replies() {
+            if let Asked::Get(entry) = asked {
+                read.insert(entry.key, reply);
+            }
+        }
+        if read.len() == record.written.len() {
+            return Ok(read);
+        }
+    }
+    panic!("the node did not answer after the cut in {STEPS_MAX} steps");
+}
+
+fn any_segment(path: &Path) -> bool {
+    DiskFile::of(path) == Some(DiskFile::Segment)
+}
+
+/// The hold on segment `ID` alone: the disk's holds are function pointers.
+fn segment_named<const ID: u32>(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == segment_file_name(SegmentId(ID)).as_str())
+}
+
+/// The first life, killed with one frame of its last written segment under
+/// no barrier: two `always` writes acknowledged (the second rotates onto a
+/// pre-zeroed segment under `Direct`), then every barrier on a segment held
+/// and an `everysec` write answered and landed.
+fn one_segment_left(io_mode: SegmentIoMode) -> Rig {
+    let mut rig = Rig::new(0x5400, io_mode);
+    for entry in [BASE, WARM] {
+        rig.write(entry);
+        rig.settle();
+        rig.until("at rest behind a next segment", |rig| {
+            let last = rig.landed_in(entry).expect("an acknowledged write landed");
+            rig.segment(last.next()).is_some() && rig.uncovered.is_empty()
+        });
+    }
+    rig.disk.hold_barriers(Some(any_segment));
+    rig.write(OLD);
+    rig.settle();
+    rig.until("landed", |rig| rig.landed_in(OLD).is_some());
+    let last = rig.landed_in(OLD).expect("landed above");
+    assert_eq!(rig.landed_in(WARM), Some(last), "VACUOUS: the write rotated under the hold");
+    rig.kill(&[last]);
+    rig
+}
+
+/// Runs `leg` in both I/O classes, prints each one's counts, and refuses the
+/// first red of either.
+fn judged(name: &str, leg: impl Fn(SegmentIoMode) -> Cuts) {
+    let mut red = Vec::new();
+    for io_mode in [SegmentIoMode::Buffered, SegmentIoMode::Direct] {
+        let cuts = leg(io_mode);
+        println!(
+            "boot-order {name} {io_mode:?}: steps={} draws={DRAWS} images={} over_an_ack={} \
+             taken={} reds={}",
+            cuts.step,
+            cuts.judged.len(),
+            cuts.judged_over,
+            cuts.taken,
+            cuts.red.len()
+        );
+        red.extend(cuts.red.first().map(|first| format!("{name} {io_mode:?}: {first}")));
+    }
+    assert!(red.is_empty(), "{}", red.join("; "));
+}
+
+/// The segment a killed life was writing is not the one the next boot
+/// resumes in: the boot syncs it before it acknowledges anything over it.
+#[test]
+fn a_killed_lifes_segment_is_durable_before_an_acknowledgment_over_it() {
+    judged("one segment", |io_mode| one_segment_left(io_mode).boot_under_cuts(&[OLD]));
+}
+
+/// A second life killed with its directories' barriers returned and the old
+/// segment's still out: a frame it sealed between the two attests nothing, so
+/// a third boot syncs both lives' segments before it acknowledges.
+#[test]
+fn a_frame_sealed_inside_the_boots_barriers_attests_nothing() {
+    judged("the run out", |io_mode| {
+        let mut rig = one_segment_left(io_mode);
+        let old = rig.landed_in(OLD).expect("the first life's segment");
+        let mid = old.next();
+        rig.disk.hold_barriers(Some(match io_mode {
+            SegmentIoMode::Buffered => segment_named::<0>,
+            SegmentIoMode::Direct => segment_named::<1>,
+        }));
+        assert_eq!(old.0, u32::from(io_mode == SegmentIoMode::Direct), "VACUOUS: the hold's file");
+        rig.boot();
+        rig.until("past the directories", |rig| rig.directory_syncs >= BOOT_DIRECTORIES);
+        rig.life.as_mut().expect("a live node").connect();
+        rig.write(MID);
+        rig.settle();
+        rig.until("landed", |rig| rig.landed_in(MID) == Some(mid));
+        rig.until("a next segment", |rig| rig.segment(mid.next()).is_some());
+        rig.kill(&[old, mid]);
+        rig.boot_under_cuts(&[OLD, MID])
+    });
+}

@@ -265,7 +265,7 @@ impl Default for StallConfig {
 
 /// The armed model: one serial completion timeline (`device_free_at`)
 /// keeps fsyncs FIFO — a stalled head delays everything queued behind it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StallModel {
     cfg: StallConfig,
     rng: SplitMix64,
@@ -404,7 +404,7 @@ impl StallModel {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PendingWrite {
     offset: u64,
     data: Vec<u8>,
@@ -488,7 +488,7 @@ impl SectorMap {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Inode {
     /// Survives any power cut (fsync-covered bytes + length).
     durable: Vec<u8>,
@@ -826,7 +826,7 @@ struct SyncHold {
     scope: HoldScope,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DiskState {
     cfg: SimDiskConfig,
     /// Simplification: directories are durable at creation.
@@ -1539,6 +1539,19 @@ impl SimDisk {
         if let Some(stall) = &mut state.stall {
             stall.device_free_at = 0;
         }
+    }
+
+    /// What a power cut at `seed` would leave now, as a disk of its own:
+    /// this one runs on, so a rig cuts one run at each of its steps under
+    /// many draws. The copy holds no open file and an empty call log.
+    #[must_use]
+    pub fn cut_copy(&self, seed: u64) -> SimDisk {
+        let mut state = self.state.borrow().clone();
+        state.open_files.clear();
+        state.calls = CallLog::default();
+        let copy = SimDisk { state: Rc::new(RefCell::new(state)) };
+        copy.power_cut(seed);
+        copy
     }
 
     /// Canonical surviving image: `(path, bytes)` in path order — the

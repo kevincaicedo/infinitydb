@@ -232,7 +232,7 @@ pub struct LoggedCall {
 /// A place is an index over every call the log ever kept, so a release
 /// moves no cursor. The cursors are as many as the harness's live readers:
 /// each is closed by its handle's drop.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct CallLog {
     mark: Option<DiskMark>,
     /// The entries held; the first is call `released`.
