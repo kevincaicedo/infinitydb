@@ -416,24 +416,37 @@ fn a_next_past_a_group_is_the_legs_error() {
     assert!(last.is_ok(), "the group's last slot");
 }
 
-/// A one-cell `.SCAN` statement over `json` alone, its first page: the
-/// reply, and the token intervals the cell's legs pushed
-/// (`scan_pace_pushed_intervals`).
+/// A one-cell `.SCAN` statement over `json` alone, the page of the leg that
+/// judges the record whole: the reply, and the token intervals that page's
+/// leg pushed (`scan_pace_pushed_intervals`). A leg from the null has spent
+/// its reading, its group and its slot before the record, so it leaves one
+/// that costs the cap to the next leg, a cursor with nothing read beside it.
 fn pushed_by(json: &str, statement: &str) -> (Vec<u8>, u64) {
     let (mut rig, _) = rig_of(1, 0);
     write(&rig, 0, b"doc:costly", json, None);
-    let reply = page(&mut rig, statement.as_bytes(), None);
-    (reply, rig.cells[0].plane.shared.scan.gauges().pushed_intervals)
+    let pushed = |rig: &Rig| rig.cells[0].plane.shared.scan.gauges().pushed_intervals;
+    let (mut token, mut before) = (None, 0);
+    for _ in 0..2 {
+        let reply = page(&mut rig, statement.as_bytes(), token.as_deref());
+        let unread = [&b"*0\r\n"[..], b"*2\r\n:0\r\n:0\r\n"];
+        let left = reply.starts_with(b"*2\r\n$").then(|| split(&reply));
+        match left {
+            Some((Some(cursor), body)) if unread.contains(&body) => token = Some(cursor),
+            Some(_) | None => return (reply, pushed(&rig) - before),
+        }
+        before = pushed(&rig);
+    }
+    panic!("a leg at its start left the record a second time");
 }
 
 /// A scan leg's units reach its cell's pace from its real walk, on its
-/// error as on its answer (ADR-0241 A2.1; ADR-0245 D7.1, D7.6). On one
+/// error as on its answer (ADR-0241 A2.1; ADR-0245 D7.1, D7.6, A1.3). On one
 /// cell, a record whose `[*]` walk passes the fuel cap answers the
-/// statement's error on a documents leg and a `COUNT(*)` leg: the leg is
-/// charged its group, its slot, the cap and the walk's meter charges, past
-/// `QL_SCAN_QUOTA`. A record whose lookup passes a quota of units in keys,
-/// `QL_RESIDUAL_STEPS_PER_WORK` keys a unit, before its array is served,
-/// its meter part past the quota. Each pushes the
+/// statement's error on a documents leg and a `COUNT(*)` leg, at its start:
+/// the leg is charged its program's reading, its group, its slot, the cap and
+/// the walk's meter charges, past `QL_SCAN_QUOTA`. A record whose lookup
+/// passes a quota of units in keys, `QL_RESIDUAL_STEPS_PER_WORK` keys a unit,
+/// before its array is served, its meter part past the quota. Each pushes the
 /// cell's next token. Control: the array alone, a leg within its quota, no
 /// push. Planted (`scan_pace_overrun_undebited`), nothing is pushed; a scan
 /// leg's error arm that returns no units leaves both errors unpushed.
