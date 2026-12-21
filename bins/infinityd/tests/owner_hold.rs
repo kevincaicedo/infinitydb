@@ -920,4 +920,8 @@ fn overlay_refused_and_a_mount_serves() {
     served.signal(libc::SIGTERM);
     assert_eq!(served.exits().0, Some(0));
     assert!(Path::new(&real).join("LOCK").exists(), "the directory mounted there served");
+    // The kernel makes its work directory mode 0, which no walk of `target/` reads.
+    let kernels = Path::new(&work).join("work");
+    let opened = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(kernels, opened).expect("the work directory opened to its owner");
 }
