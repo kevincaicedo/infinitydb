@@ -3,7 +3,8 @@
 //! never-admitted key's commit-half needs (`index_alias.rs` proves that
 //! with every scratch growth refused). What still allocates there is
 //! `inf_doc::path::eval`'s match set, through the global allocator —
-//! kept, bounded and owned by the document-engine repairs.
+//! kept, bounded and owned by the document-engine repairs. A path that names
+//! one value is read with no match set, so it allocates nothing.
 //!
 //! The counting allocator has no scope tag, so the attribution is by
 //! equality: the commit-half's allocation count must equal, exactly, the
@@ -83,7 +84,8 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
 }
 
 /// What re-evaluating `key`'s document may cost: one document-root read
-/// plus one direct `eval` per index. The root read is measured, not
+/// plus one direct `eval` per index whose path is not of one value; such a
+/// path is read as maintenance reads it. The root read is measured, not
 /// assumed — it is free in release and costs the debug-only boundary
 /// re-validation (`TapeDoc::from_validated_bytes`'s `debug_assert!`) in a
 /// test profile.
@@ -95,8 +97,12 @@ fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
     let read = store.json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
     for program in &programs {
-        let evaluation =
-            eval(program, read.root, &limits, &mut EntryMeter::new()).expect("small document");
+        let mut meter = EntryMeter::new();
+        if let Some(path) = program.single() {
+            std::hint::black_box(path.read(read.root, &mut meter).expect("small document"));
+            continue;
+        }
+        let evaluation = eval(program, read.root, &limits, &mut meter).expect("small document");
         std::hint::black_box(evaluation.len());
     }
     let total = ALLOC.thread_allocations() - before;
