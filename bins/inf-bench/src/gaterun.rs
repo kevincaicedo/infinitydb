@@ -203,13 +203,19 @@ fn free_port() -> u16 {
 /// another run holds. A server that exits is seen at its exit, not here.
 const READY_WITHIN: Duration = Duration::from_secs(180);
 
-fn wait_ready(port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + READY_WITHIN;
+/// Polls the child beside its port: a server that exits (a binary that is not
+/// there, an `infinityd` that fail-stops at boot, M2.5-S01) is named in
+/// milliseconds, not at the end of the bound as one that "never came up".
+fn wait_ready(guard: &mut ServerGuard, started: Instant) -> Result<(), String> {
+    let port = guard.port;
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if let Some(status) = guard.child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("server on {port} exited before ready ({status})"));
+        }
+        if started.elapsed() >= READY_WITHIN {
             return Err(format!("server on {port} never came up"));
         }
         std::thread::yield_now();
@@ -228,27 +234,9 @@ pub(crate) fn spawn_infinityd(
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
     let (mut guard, started) = launch_infinityd(bin, cells, extra)?;
-    let port = guard.port;
-    // Poll the child alongside the port: a fail-stopped server (M2.5-S01 —
-    // e.g. io_uring_setup ENOMEM prints `cell N failed: …` and exits) is
-    // detected in milliseconds and named, instead of burning the full TCP
-    // deadline on a corpse and reporting an unclassified "never came up".
-    let deadline = started + READY_WITHIN;
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok(guard);
-        }
-        if let Some(status) = guard.child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!(
-                "server on {port} exited before ready ({status}) — fail-stop \
-                 (stderr: infinityd-{port}.stderr)"
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("server on {port} never came up"));
-        }
-        std::thread::yield_now();
-    }
+    wait_ready(&mut guard, started)
+        .map_err(|why| format!("{why} (stderr: infinityd-{}.stderr)", guard.port))?;
+    Ok(guard)
 }
 
 /// Spawns infinityd on a fresh data directory and waits until it serves
@@ -313,7 +301,7 @@ pub(crate) fn launch_infinityd(
 /// count, persistence off, version recorded by the caller.
 pub(crate) fn spawn_dragonfly(bin: &str, cells: u16) -> Result<ServerGuard, String> {
     let port = free_port();
-    let guard = ServerCommand::new(bin)?
+    let mut guard = ServerCommand::new(bin)?
         .args(&[
             &format!("--port={port}"),
             &format!("--proactor_threads={cells}"),
@@ -323,7 +311,7 @@ pub(crate) fn spawn_dragonfly(bin: &str, cells: u16) -> Result<ServerGuard, Stri
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn(port)?;
-    wait_ready(port)?;
+    wait_ready(&mut guard, Instant::now())?;
     Ok(guard)
 }
 
@@ -341,12 +329,12 @@ pub(crate) fn dragonfly_version(bin: &str) -> String {
 
 pub(crate) fn spawn_redis(bin: &str) -> Result<ServerGuard, String> {
     let port = free_port();
-    let guard = ServerCommand::new(bin)?
+    let mut guard = ServerCommand::new(bin)?
         .args(&["--port", &port.to_string(), "--save", "", "--appendonly", "no"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn(port)?;
-    wait_ready(port)?;
+    wait_ready(&mut guard, Instant::now())?;
     Ok(guard)
 }
 
