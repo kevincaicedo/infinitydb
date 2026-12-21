@@ -194,13 +194,14 @@ impl SoftMark {
     }
 }
 
-/// A `.SCAN` leg's work: groups loaded and occupied slots examined, and its
-/// residual's units (ADR-0245 D5), at least one group's load and its slots
-/// (ADR-0237 A2.2). A leg loads its
-/// group and examines one occupied slot before it can stop, so with this
-/// much every leg moves its position, a leg resumed inside a group too,
-/// whose first unit is its group's load. Built only by [`ScanWork::new`],
-/// which refuses less, so no walk is handed a budget that cannot move it.
+/// A `.SCAN` leg's work: groups loaded and occupied slots examined, its
+/// residual's units (ADR-0245 D5) and its program's reading (A1.1), at least
+/// one group's load and its slots (ADR-0237 A2.2). A leg loads its group and
+/// examines one occupied slot before it can stop, so with this much every
+/// leg moves its position, a leg resumed inside a group too, whose first
+/// unit is its group's load; a leg that read a program is given as much
+/// beside its reading, by [`LegWork::new`]'s floor. Built only by
+/// [`ScanWork::new`], which refuses less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ScanWork(NonZeroU32);
 

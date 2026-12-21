@@ -904,8 +904,9 @@ fn leg_at(rig: &Rig, id: u32, limit: u64, leg: Leg) -> Vec<u8> {
 /// Moves cell 1's clock past any token a scan leg before this one pushed,
 /// so this leg walks rather than parks. A leg past its quota moves the next
 /// token an interval for each quota past the first, on its error as on its
-/// answer (ADR-0241 A2.1), and it spends at most its group and slot, a
-/// record's whole cap and the meter's whole limit, each step at most a unit.
+/// answer (ADR-0241 A2.1), and it spends at most its program's reading, its
+/// group and slot, a record's whole cap and the meter's whole limit, each
+/// step counted here as a unit, which is more than the reading adds.
 fn past_any_push(rig: &Rig) {
     use inf_query::limits::{QL_PREDICATE_FUEL, QL_SCAN_QUOTA};
     let units = QL_PREDICATE_FUEL.saturating_add(inf_doc::limits::PATH_WALK_ENTRIES_MAX);

@@ -94,9 +94,8 @@ const _: () = assert!(
 /// Residual bytes a work unit of a leg's reading of its program (ADR-0245
 /// A1.1): a leg validates, decodes and builds its program before its first
 /// group or entry, on bytes a client's statement sized, and pays for it from
-/// the same counter as its walk. At this value every program the format
-/// admits reads, by the price probe's worst shapes, within a unit's 167 ns
-/// allowance. Owner: an `INF.QL` leg. Crossing: none; a term.
+/// the same counter as its walk. At this value the price probe's worst
+/// shapes read within a unit's 167 ns allowance on the dev tier. Owner: an `INF.QL` leg. Crossing: none; a term.
 pub const QL_READING_BYTES_PER_WORK: NonZeroU64 = NonZeroU64::MIN.saturating_add(48 - 1);
 
 /// The work units a leg's reading of its residual costs (ADR-0245 A1.1):
@@ -252,7 +251,7 @@ impl Default for StatementCacheCapacity {
 
 #[cfg(test)]
 mod tests {
-    use super::{QL_PREDICATE_FUEL, QL_RESIDUAL_STEPS_PER_WORK};
+    use super::{QL_PREDICATE_FUEL, QL_READING_BYTES_PER_WORK, QL_RESIDUAL_STEPS_PER_WORK};
 
     /// `4092` as `4,092`: the subset document's numerals.
     fn thousands(value: u64) -> String {
@@ -267,9 +266,9 @@ mod tests {
         out
     }
 
-    /// The subset document's evaluation section states the cap a client reads and its scale
-    /// as built (ADR-0241 A2.2's L8 line): a copy of two consts, held here.
-    /// Red on either line missing from that section or reading another value.
+    /// The subset document states the cap a client reads and its scale as built (ADR-0241
+    /// A2.2's L8 line), and its paging section the reading's divisor (ADR-0245 A1.1): copies
+    /// of three consts, held here. Red on a line missing or reading another value.
     #[test]
     fn the_subset_documents_cap_is_the_built_one() {
         let doc = include_str!("../../../docs/partiql-subset.md");
@@ -281,6 +280,10 @@ mod tests {
         assert!(text.contains(&cap), "the evaluation section lacks \"{cap}\"");
         let scale = format!("`QL_RESIDUAL_STEPS_PER_WORK`, {QL_RESIDUAL_STEPS_PER_WORK} as built");
         assert!(text.contains(&scale), "the evaluation section lacks \"{scale}\"");
+        let paging = doc.split("\n## ").find(|s| s.starts_with("8. ")).expect("the paging section");
+        let paging = paging.split_whitespace().collect::<Vec<_>>().join(" ");
+        let reading = format!("`QL_READING_BYTES_PER_WORK`, {QL_READING_BYTES_PER_WORK} as built");
+        assert!(paging.contains(&reading), "the paging section lacks \"{reading}\"");
         assert_eq!(thousands(4_092), "4,092");
         assert_eq!(thousands(2_046), "2,046");
         assert_eq!(thousands(1_048_576), "1,048,576");

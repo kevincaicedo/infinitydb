@@ -475,3 +475,22 @@ fn a_scan_legs_units_past_its_quota_push_its_cells_token() {
     assert_eq!(keys_of(body), vec![b"doc:costly".to_vec()], "the record is served");
     assert!(pushed > 0, "a leg whose meter part passes its quota pushes the next token");
 }
+
+/// A leg's reading of its program reaches its cell's pace (ADR-0245 A1.3): under `a[*].b =
+/// 1001`, whose reading is four units, a record of `n` objects takes 4n + 3 steps, two a unit,
+/// beside its group and its slot. At 1,020 objects the leg spends its quota to the unit and
+/// pushes nothing; at 1,021 it passes the quota by its reading alone and pushes one interval.
+#[test]
+fn a_scan_legs_reading_is_among_the_units_its_cells_pace_debits() {
+    let statement = "SELECT COUNT(*) FROM docs.SCAN WHERE a[*].b = 1001";
+    let record = |objects: u64| {
+        let objects: Vec<String> = (0..objects).map(|n| format!(r#"{{"b":{n}}}"#)).collect();
+        format!(r#"{{"a":[{}]}}"#, objects.join(","))
+    };
+    for (objects, intervals) in [(1_020, 0), (1_021, 1)] {
+        let (reply, pushed) = pushed_by(&record(objects), statement);
+        let (_, body) = split(&reply);
+        assert_eq!(body, b"*2\r\n:1\r\n:1\r\n", "{objects} objects: the record's one match");
+        assert_eq!(pushed, intervals, "{objects} objects: the intervals its leg pushed");
+    }
+}

@@ -12,8 +12,7 @@
 //! judge debits from the pager's one counter, and the leg's reading of its
 //! program, which the counter opens with; so neither a selective, a costly
 //! nor a long residual makes one page unbounded work (L6; ADR-0245 D3, D7,
-//! A1.2). A
-//! position is a pair, never a tree position: cursors re-seek, so
+//! A1.2). A position is a pair, never a tree position: cursors re-seek, so
 //! rebalancing cannot break them. The pager knows no `LIMIT` and counts no
 //! match: a leg holds both, so the pager ends only at the range's end or
 //! its quota ([`ScanEnd`]).

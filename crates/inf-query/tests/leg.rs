@@ -1273,6 +1273,9 @@ fn a_leg_charges_its_programs_reading_on_a_scan_leg() {
         assert_eq!(pks, record, "sent {sent}: a leg at its start pays its record whole");
         assert_ne!(next, Some(at), "sent {sent}: a leg answers its own position");
         read_its_program(&caps, &work, 2, units);
+        if sent == 17 {
+            assert_eq!(work.limit(), caps.reading() + 17, "its reading and one group's work");
+        }
         let count = scan_count(&mut ks, Some(at), Some(&caps.vm), sent);
         assert_eq!((count.matched, count.examined), (1, 1), "sent {sent}: the same record");
         assert_eq!(count.next, next, "sent {sent}: both legs stop at one slot");
@@ -1334,4 +1337,56 @@ fn a_leg_charges_its_programs_reading_on_an_index_leg() {
     let first = Some((enc(0), docs[0].0.clone()));
     assert_eq!((page.end, page.frontier), (PageEnd::Budget, first), "the record at its start");
     read_its_program(&caps, &work, 1, units);
+}
+
+/// Three small matching documents under a `$.v` index.
+fn three_docs() -> Vec<Doc> {
+    (0..3i64).map(|i| (vec![b'a', i as u8], i, shaped(i, true, (0, 0, 0)))).collect()
+}
+
+/// ADR-0245 A1.2 on a statement's first `.SCAN` leg, sent no position: documents or
+/// `COUNT(*)`, it spends what the same walk spends with no residual, its records' units and
+/// its program's reading.
+#[test]
+fn a_statements_first_scan_leg_charges_its_programs_reading() {
+    let caps = both_caps();
+    let docs = three_docs();
+    let mut ks = residual_fixture(&docs, &[]);
+    let walked = scan_count(&mut ks, None, None, QUOTA).work.spent();
+    let records = 3 * units_of(&caps.vm, &docs[0].2);
+    let count = scan_count(&mut ks, None, Some(&caps.vm), QUOTA);
+    assert_eq!((count.matched, count.next), (3, None), "the whole table");
+    read_its_program(&caps, &count.work, walked, records);
+    let (pks, _, work) = scan_docs(&mut ks, None, Some(&caps.vm), (QUOTA, 100));
+    assert_eq!(pks.len(), 3, "the whole table");
+    read_its_program(&caps, &work, walked, records);
+}
+
+/// ADR-0245 A1.2 on an index rows leg resumed `Within` an entry: the entry is read again and
+/// its record passed unjudged, and the leg spends its entries, the two records' units left
+/// and its program's reading, as its statement's first leg did.
+#[test]
+fn a_resumed_index_leg_charges_its_programs_reading() {
+    let caps = both_caps();
+    let docs = three_docs();
+    let mut ks = residual_fixture(&docs, &[]);
+    let first = Some((enc(0), docs[0].0.clone()));
+    let (page, work) = rows(&mut ks, &first, Some(&caps.vm));
+    assert_eq!((page.end, page.items.len()), (PageEnd::Exhausted, 2), "the rest of the range");
+    read_its_program(&caps, &work, 3, 2 * units_of(&caps.vm, &docs[1].2));
+}
+
+/// ADR-0245 A1.2, D5: the soft mark reads the whole counter, the reading among it. Over a
+/// table of strings in many homes a leg under both pools' caps ends at the first boundary
+/// past three quarters of its quota, its reading counted; were it left out, the leg would
+/// run on to its quota and end inside a group.
+#[test]
+fn a_scan_legs_soft_mark_reads_its_programs_reading() {
+    let caps = both_caps();
+    let strings: Vec<Vec<u8>> = (0..4_096).map(|i| format!("s:{i}").into_bytes()).collect();
+    let mut ks = residual_fixture(&[], &strings);
+    let leg = scan_count(&mut ks, None, Some(&caps.vm), QUOTA);
+    let (_, _, within) = leg.next.expect("a table past a leg's work");
+    let (spent, mark) = (leg.work.spent(), u64::from(QUOTA) * 3 / 4);
+    assert!(within.is_none() && spent >= mark, "a boundary past the mark: {spent} of {mark}");
 }

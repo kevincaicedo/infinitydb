@@ -297,8 +297,8 @@ condition`, `a document path`, `a literal`, `an integer`, `'('`, `')'`,
   group loaded, a filter's steps, a unit for every
   `QL_RESIDUAL_STEPS_PER_WORK` steps (ADR-0245 D7.1), and the leg's
   reading of the filter itself, a unit, one a path, one a constant and
-  one for every `QL_READING_BYTES_PER_WORK` bytes of its program
-  (ADR-0245 A1.1). So neither a selective filter, a costly one nor a
+  one for every `QL_READING_BYTES_PER_WORK`, 48 as built, bytes of its
+  program (ADR-0245 A1.1). So neither a selective filter, a costly one nor a
   long one can make one page unbounded, and a page under a longer filter
   reads fewer entries. An index `COUNT(*)` page is bounded by the entries
   it examines alone.
