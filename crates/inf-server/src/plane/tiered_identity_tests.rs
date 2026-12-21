@@ -180,7 +180,7 @@ impl Rig {
             };
             let mut bytes = vec![0u8; buf.len() as usize];
             self.disk.driver_read_at(fd, offset, &mut bytes).expect("a sim read");
-            crate::log_bytes::land_read(&buf, &bytes);
+            crate::log_bytes::landing::land_read(&buf, &bytes);
             assert_eq!(
                 cold.record_completion(token, Ok(()), 0),
                 inf_runtime::ColdReceipt::Recorded

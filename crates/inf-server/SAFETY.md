@@ -112,7 +112,7 @@ Verified by: the segment-lifecycle direct-mode tests (tempdir, real
 the sim disk (zero-fill slices, barrier, power cuts in between), and the
 crash-matrix `fua_in_flight` rows.
 
-## `src/log_bytes.rs` — `land_read` (`#[cfg(test)]`)
+## `src/log_bytes.rs` — `landing::land_read` (`#[cfg(test)]`)
 
 - **What:** a test rig that stands in for the driver copies the disk's bytes
   into a `TierRead`'s buffer.

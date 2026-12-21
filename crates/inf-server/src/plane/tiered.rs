@@ -39,7 +39,8 @@ use inf_runtime::ColdRefused;
 use inf_store::{ColdCandidate, KeySearch, LogicalAddr, Probed, Standing, TieredTable};
 use inf_wire::{Domain, Refusal};
 #[cfg(test)]
-mod identity_tests;
+#[path = "tiered_identity_tests.rs"]
+mod tiered_identity_tests;
 mod write;
 
 use write::{
