@@ -207,7 +207,7 @@ while IFS= read -r dir; do
             # line n did not terminate (`staged.sync_data()?;` followed by
             # an unrelated `drop(staged);` is not a discard).
             window=$(awk -v n="$n" 'NR==n { print; if ($0 ~ /;[[:space:]]*$/) exit } NR==n+1 { print }' "$work/code")
-            printf '%s' "$window" | grep -qE "$DISCARD" || continue
+            printf '%s' "$window" | grep -E "$DISCARD" >/dev/null || continue
             if [ -n "$(awk -v n="$n" -f "$MARKER_UP" -v want=reason "$f")" ]; then
                 continue
             fi

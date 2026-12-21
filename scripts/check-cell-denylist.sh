@@ -101,7 +101,7 @@ $(dirname "$f")/$value/mod.rs"
         case "$testfiles" in *"
 $f"*) continue ;; esac
         report=$(awk -v mode=report -f "$STRIP" "$f")
-        if printf '%s\n' "$report" | grep -q '^unterminated'; then
+        if printf '%s\n' "$report" | grep '^unterminated' >/dev/null; then
             echo "DENY-LIST SCOPE ERROR: $f — a test-only module never closed at its own indent"
             echo "  (the stripper would have blanked the rest of the file; run cargo fmt or fix the module)"
             fail=1

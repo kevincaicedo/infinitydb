@@ -157,7 +157,7 @@ $f"*)
         continue
         ;;
     esac
-    if awk -v mode=report -f "$STRIP" "$f" | grep -Fqx 'unterminated 1'; then
+    if awk -v mode=report -f "$STRIP" "$f" | grep -Fx 'unterminated 1' >/dev/null; then
         echo "REPLY-OUTCOME SCOPE ERROR: $f — a test-only module never closed at its own indent"
         fail=1
         continue

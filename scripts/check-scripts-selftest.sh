@@ -38,6 +38,27 @@ unset CARGO_TARGET_DIR
 # shellcheck source=selftest-lib.sh
 . "$SCRIPT_DIR/selftest-lib.sh"
 
+# early_reader_forms <file>…: each line whose pipe ends in a reader that leaves early, as
+# `<file>:<line>: <text>`, and status 1; with none, a count line and status 0. `grep -q` leaves
+# at its first match and `head` at its last line: a writer still writing dies of SIGPIPE, and
+# under `pipefail` a match then reads as none, now and then, on a loaded box. `grep … >/dev/null`
+# reads to the end. A `head` with `|| true` behind it takes no verdict. Written for BSD awk.
+early_reader_forms() {
+    awk '
+        BEGIN {
+            quiet = "[|][ \t]*grep([ \t]+-[A-Za-z]+)*[ \t]+(-[A-Za-z]*q|--quiet|--silent)"
+            first = "[|][ \t]*head([ \t)]|$)"
+        }
+        /^[ \t]*#/ { next }
+        $0 ~ quiet || ($0 ~ first && $0 !~ /[|][|] true/) { found++; print FILENAME ":" FNR ": " $0 }
+        { lines++ }
+        END {
+            if (found) exit 1
+            print "early readers: " ARGC - 1 " files, " lines " lines, none"
+        }
+    ' "$@"
+}
+
 # walk_forms <file>…: each line of the gates' scripts that lists a tree in a form whose failure
 # reads as a shorter scan, as `<file>:<line>: <form>: <text>`, and status 1; with none, a count
 # line and status 0. Comment lines are not code. A walk is find, git ls-files (git's global
@@ -243,6 +264,35 @@ printf '%s\n' '# done < <(find "$DIR" -name x)' '    for here, dirs, files in os
     >>"$work/walk-form-ok.sh"
 expect green "self-test: a comment, an os.walk with onerror, git_listing and prose are not refused" \
     walk_forms "$work/walk-form-ok.sh"
+}
+
+group_early_readers() {
+# No script of the gates pipes into a reader that leaves before its writer ends. Every script of
+# scripts/ is read, this one among them, so a plant spells its option through a variable.
+er_scope=("$SCRIPT_DIR"/*.sh)
+expect green "early-readers: no script of the gates pipes into a reader that leaves early" \
+    early_reader_forms "${er_scope[@]}"
+expect_output "early-readers: the scan reads every script" \
+    "early readers: ${#er_scope[@]} files, " early_reader_forms "${er_scope[@]}"
+q=q
+hd=head
+er_n=0
+for er_line in "if printf '%s' \"\$tree\" | grep -$q '^inf-store v'; then" "a | grep -${q}E x" "a | grep -F${q}x x" \
+    "a |grep -i -$q x" "a | grep --${q}uiet x" "cite=\$(printf '%s' \"\$row\" | grep -o x | $hd -1)" "a | $hd"; do
+    er_n=$((er_n + 1))
+    printf '%s\n' "$er_line" >"$work/early-reader-$er_n.sh"
+    expect_red_because "early-readers: '$er_line' is refused (canary)" \
+        "early-reader-$er_n.sh:1: " early_reader_forms "$work/early-reader-$er_n.sh"
+done
+printf '%s\n' "# a | grep -$q x" "grep -$q x file" "a | grep -E x >/dev/null" "a | $hd -5 || true" \
+    "a | grep x-$q" >"$work/early-reader-ok.sh"
+expect green "early-readers: a comment, a file's own reader, a whole read and an unread status pass" \
+    early_reader_forms "$work/early-reader-ok.sh"
+# The race itself: a writer past a pipe's size, its match on the first line.
+early_race() { ( set -o pipefail; printf '%s\n' "$er_big" | grep "$@" '^match' >/dev/null ); }
+er_big=$(printf 'match\n'; awk 'BEGIN { for (i = 0; i < 200000; i++) print "a line of a dependency tree" }')
+expect red "early-readers: a match read as none, the writer killed (canary)" early_race "-$q"
+expect green "early-readers: the same match, read to the end" early_race -E
 }
 
 group_copies() {
@@ -574,8 +624,8 @@ expect_output "driver: two groups at once each see only their own fixture" \
 drv_own_log() { # each group's records hold its own labels only
     [ "$(cat "$work/drv-log/one/"* | grep -c '^label	one ')" -eq 2 ] &&
         [ "$(cat "$work/drv-log/two/"* | grep -c '^label	two ')" -eq 2 ] &&
-        ! cat "$work/drv-log/one/"* | grep -q '^label	two ' &&
-        ! cat "$work/drv-log/two/"* | grep -q '^label	one '
+        ! cat "$work/drv-log/one/"* | grep '^label	two ' >/dev/null &&
+        ! cat "$work/drv-log/two/"* | grep '^label	one ' >/dev/null
 }
 expect green "driver: two groups at once each write only their own case log" drv_own_log
 # A group's seconds come from the clock line its process prints; the OK line
