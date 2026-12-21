@@ -3153,9 +3153,9 @@ pub struct MatchStr"
 expect_red_because "raw-tier: a view that hashes" "\`MatchStr\` derives Hash" raw_run "$root"
 
 root=$(raw_fixture rawallow)
-raw_replace "$root" crates/inf-doc/src/path/eval.rs "fn advance<'a, J: Judge>(" \
+raw_replace "$root" crates/inf-doc/src/path/eval.rs "fn advance<'a>(" \
     '#[allow(clippy::disallowed_methods, reason = "raw: one more")]
-fn advance<'"'"'a, J: Judge>('
+fn advance<'"'"'a>('
 expect_red_because "raw-tier: an allow at a place the table does not name" \
     "a \`raw:\` allow at path/eval.rs::advance" raw_run "$root"
 root=$(raw_fixture rawmod)
