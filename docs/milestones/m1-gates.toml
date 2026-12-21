@@ -217,8 +217,8 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # slots, one exact allocation of 344 B slots: 352,256 B; the consumer's
 # step routes, (N−1) × 16 credits: 48 leaves × 32 B and 47 branches × 20 B,
 # one 64-slot chunk each: 3,328 B; 355,584 B a cell, 1.356 MiB.
-# Σ 160.413 MiB, to 0.01 MiB: VmRSS moves by 4 KiB, and no reading lies
-# between the sum and 160.41.
+# Σ 160.413 MiB, to 0.001 MiB: VmRSS moves by 4 KiB, and no reading lies
+# between the sum and 160.413.
 # In the per-cell remainder, reserved at each cell's boot: the fabric
 # drain's three rooms, one entry a drained frame, 1,528 each (the 1,024-frame
 # budget and 8 × 63 past it): the producer's answers 1,528 × 40 B =
@@ -234,7 +234,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
-threshold = 160.41
+threshold = 160.413
 comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
