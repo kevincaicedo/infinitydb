@@ -1925,7 +1925,8 @@ mod tests {
             }),
             2 => (path(), numeric(), numeric())
                 .prop_map(|(path, lo, hi)| Predicate::Between { path, lo, hi }),
-            2 => (path(), string()).prop_map(|(path, prefix)| Predicate::BeginsWith { path, prefix }),
+            2 => (path(), string())
+                .prop_map(|(path, prefix)| Predicate::BeginsWith { path, prefix }),
             4 => path().prop_map(|path| Predicate::Exists { path }),
             1 => (path(), proptest::collection::vec(numeric(), list))
                 .prop_map(|(path, members)| Predicate::In { path, members }),
