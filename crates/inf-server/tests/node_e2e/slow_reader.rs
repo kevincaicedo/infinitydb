@@ -67,6 +67,17 @@ impl Pipelined {
         self.assert_waits();
     }
 
+    /// Waits until the server executes no more of the pipeline: a command is
+    /// held, or the `SET` ran.
+    fn until_stopped(&mut self) {
+        let deadline = hang::Deadline::hang("the pipeline held or executed to its end");
+        while tripwire(&mut self.looker, "conn_reply_holds") == 0
+            && !ran(&mut self.looker, &self.done)
+        {
+            deadline.check(|| "the pipeline neither stopped nor ended".to_owned());
+        }
+    }
+
     fn assert_waits(&mut self) {
         assert!(
             !ran(&mut self.looker, &self.done),
@@ -119,12 +130,21 @@ fn an_output_limit_above_the_account_never_closes_a_paced_client() {
         .expect("write");
     read_exactly(&mut admin, b"+OK\r\n");
     let mut client = pipelined(&node, 60 << 10, 512);
-    client.until_held();
+    client.until_stopped();
+    let assert_kept = |looker: &mut TcpStream, when: &str| {
+        let stats = info_text(looker, b"stats");
+        let closed = info_field(&stats, "client_output_buffer_limit_disconnections");
+        assert_eq!(closed, 0, "limit-closed: the limit closed a client the account paces, {when}");
+    };
+    assert_kept(&mut client.looker, "unread");
     client.read_whole();
+    assert_kept(&mut client.looker, "read");
+    assert!(
+        tripwire(&mut client.looker, "conn_reply_holds") > 0,
+        "VACUOUS limit-unpaced: no command was held"
+    );
     let most = tripwire(&mut client.looker, "conn_reply_bytes_max");
     assert!(most <= ACCOUNT_BYTES, "reply-bound: {most} B charged, past {ACCOUNT_BYTES} B");
-    let closed = info_text(&mut client.looker, b"stats");
-    assert_eq!(info_field(&closed, "client_output_buffer_limit_disconnections"), 0, "{closed}");
     node.stop();
 }
 
