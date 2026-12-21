@@ -85,30 +85,16 @@ fn try_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_FAILED)));
     }
     let Some(table) = ks.tiered_store_mut(ns) else {
-        return Err(WriteBlock::Reply(error_bytes(
-            shared,
-            proto,
-            "ERR the selected namespace was dropped (INF.NS USE again)",
-        )));
+        return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_NS_DROPPED)));
     };
-    // F-L06-03 (review of 2026-08-30): the resolve that produced `old`
-    // suspended after its verification — re-verify under this borrow
-    // (no await separates this lookup from the apply below) and make
-    // the caller re-resolve on a mismatch. The RAM/cold arms pay
-    // nothing: they returned under the borrow that verified them.
-    if guard == WriteGuard::Reverify {
-        let current = table.lookup(key, hash, &[]);
-        let still = match old {
-            None => !matches!(current, TieredLookup::Ram(_)),
-            Some((addr, _, _)) => matches!(
-                current,
-                TieredLookup::Ram(now) | TieredLookup::Cold(now) if now == addr
-            ),
-        };
-        if !still {
-            table.note_write_replan();
-            return Err(WriteBlock::Replan);
-        }
+    // The resolve suspended after it verified `old` (an extent's fetch):
+    // whether that record still stands is asked in this borrow, which no
+    // await separates from the apply below. The other arms returned in the
+    // borrow that verified them and pay nothing.
+    if guard == WriteGuard::Reverify
+        && !old.is_some_and(|(addr, _, _)| table.still_at(key, hash, addr))
+    {
+        return Err(WriteBlock::Replan);
     }
     // Blob routing (ADR-0061 D1): the threshold is a plane decision; the
     // store refuses misrouted values typed.
@@ -312,7 +298,7 @@ pub(in crate::plane) async fn read_cold_record<
         let (wait, frames, skip) = {
             let tier = shared.tier.borrow();
             let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
-                return Err("ERR the selected namespace was dropped (INF.NS USE again)");
+                return Err(ERR_NS_DROPPED);
             };
             let Some(cold) = tier.as_ref().and_then(|t| t.cold.clone()) else {
                 return Err(ERR_COLD_IO);
@@ -650,7 +636,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
 ) -> Result<(u64, Option<Vec<u8>>), OwnedReply> {
     let hash = shared.hasher.hash(key);
     let deadline = stall_deadline(shared, ns);
-    let mut replans: u8 = 0;
+    let mut restarts: u8 = 0;
     // The writer's place in the extent-seal window's order: held from a
     // park until its blob write publishes, or dropped when it leaves.
     let mut turn: Option<ExtentTurn> = None;
@@ -675,12 +661,7 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         let value = compute(old_value.as_deref(), old.map(|(_, _, v)| v))?;
         match try_write(shared, ns, class, key, hash, &value, old, guard, proto, &mut turn) {
             Ok(seq) => return Ok((seq, old_value)),
-            Err(WriteBlock::Replan) => {
-                replans += 1;
-                if replans > WRITE_REPLAN_MAX {
-                    return Err(error_bytes(shared, proto, ERR_REPLAN_EXHAUSTED));
-                }
-            }
+            Err(WriteBlock::Replan) => restart(shared, ns, &mut restarts, proto)?,
             Err(WriteBlock::StagingFull) => {
                 park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
             }
@@ -691,6 +672,24 @@ async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             Err(WriteBlock::Reply(reply)) => return Err(reply),
         }
     }
+}
+
+/// Counts a restart of a write's or a delete's loop: the record it had chosen
+/// moved or died in a wait. Past the bound, the typed retry.
+fn restart<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    restarts: &mut u8,
+    proto: Protocol,
+) -> Result<(), OwnedReply> {
+    if let Some(table) = shared.store.borrow_mut().tiered_store_mut(ns) {
+        table.note_write_replan();
+    }
+    *restarts += 1;
+    if *restarts > KEY_RESTARTS_MAX {
+        return Err(error_bytes(shared, proto, ERR_KEY_KEPT_CHANGING));
+    }
+    Ok(())
 }
 
 /// Where a write attempt waits before it re-resolves, besides the
@@ -841,7 +840,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
 ) -> Result<(u64, Option<Vec<u8>>, bool), OwnedReply> {
     let hash = shared.hasher.hash(key);
     let deadline = stall_deadline(shared, ns);
-    let mut replans: u8 = 0;
+    let mut restarts: u8 = 0;
     // The writer's place in the extent-seal window's order (`write_value`).
     let mut turn: Option<ExtentTurn> = None;
     loop {
@@ -857,7 +856,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         let blind = !nx && !xx && shared.blind_overwrite_ceiling.get() && {
             let ks = shared.store.borrow();
             ks.tiered_store(ns).is_some_and(|table| {
-                matches!(table.lookup(key, hash, &[]), inf_store::TieredLookup::Cold(_))
+                matches!(KeySearch::new(key, hash).probe(table), Probed::Cold(_))
             })
         };
         #[cfg(not(feature = "bench-diagnostics"))]
@@ -918,12 +917,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         }
         match try_write(shared, ns, class, key, hash, value, old, guard, proto, &mut turn) {
             Ok(seq) => return Ok((seq, old_value, true)),
-            Err(WriteBlock::Replan) => {
-                replans += 1;
-                if replans > WRITE_REPLAN_MAX {
-                    return Err(error_bytes(shared, proto, ERR_REPLAN_EXHAUSTED));
-                }
-            }
+            Err(WriteBlock::Replan) => restart(shared, ns, &mut restarts, proto)?,
             Err(WriteBlock::StagingFull) => {
                 park_write(shared, ns, Park::Staging, deadline, &mut turn, proto).await?;
             }
@@ -1237,8 +1231,10 @@ async fn delete_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     want_value: bool,
 ) -> Result<Option<(u64, Option<Vec<u8>>)>, OwnedReply> {
     let hash = shared.hasher.hash(key);
+    let mut restarts: u8 = 0;
     loop {
-        let Some(target) = resolve_delete_target(shared, ns, key, hash, want_value, proto).await?
+        let Some(mut target) =
+            resolve_delete_target(shared, ns, key, hash, want_value, proto).await?
         else {
             return Ok(None);
         };
@@ -1270,11 +1266,12 @@ async fn delete_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             }
         }
         if stale {
+            restart(shared, ns, &mut restarts, proto)?;
             continue;
         }
-        match stage_delete(shared, ns, class, key, hash, &target, &mut twins, proto)? {
+        match stage_delete(shared, ns, class, key, hash, &mut target, &mut twins, proto)? {
             Staged::Applied(seq) => return Ok(Some((seq, target.value))),
-            Staged::Moved => continue,
+            Staged::Moved => restart(shared, ns, &mut restarts, proto)?,
             Staged::NoRoom => {
                 let wait = {
                     let durable = shared.durable.borrow();
@@ -1293,11 +1290,16 @@ const ERR_DEL_REGISTER: &str =
     "ERR DEL: displacement markers exceed the replay register (ADR-0093 A11)";
 
 /// The record a `DEL` resolved: its address, encoded length and — for
-/// GETDEL — its value.
+/// GETDEL — its value. A cold record's bytes and an extent's never change at
+/// their address, so the resolve's copy is the value deleted. An inline
+/// record in RAM is rewritten in place, so its value waits for the borrow
+/// that deletes it.
 struct DeleteTarget {
     addr: LogicalAddr,
     len: usize,
     value: Option<Vec<u8>>,
+    /// The value is still to be read from the RAM record at `addr`.
+    value_in_ram: bool,
 }
 
 /// `DEL`'s command scratch (ADR-0093 A13): the same-key twins one
@@ -1373,12 +1375,19 @@ async fn resolve_delete_target<O: PlaneObserver + 'static, F: SegmentFs + Clone 
             let ks = shared.store.borrow();
             let table = ks.tiered_store(ns).expect("resolved on this table");
             let parts = table.record(addr);
-            let value = want_value.then(|| parts.value.to_vec());
-            Some(DeleteTarget { addr, len: parts.encoded_len, value })
+            // Planted-bug canary (`scripts/sim-canaries.sh`): the value as
+            // the resolve found it answers.
+            let kept = want_value && cfg!(inf_canary_getdel_value_kept);
+            Some(DeleteTarget {
+                addr,
+                len: parts.encoded_len,
+                value: kept.then(|| parts.value.to_vec()),
+                value_in_ram: want_value && !kept,
+            })
         }
         Resolved::Cold { addr, value, encoded_len, .. }
         | Resolved::Extent { addr, value, encoded_len, .. } => {
-            Some(DeleteTarget { addr, len: encoded_len, value: Some(value) })
+            Some(DeleteTarget { addr, len: encoded_len, value: Some(value), value_in_ram: false })
         }
         Resolved::Fail(message) => return Err(error_bytes(shared, proto, message)),
     };
@@ -1434,8 +1443,8 @@ fn note_winner_ticket<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     }
 }
 
-/// The atomic block: fit check → identity recheck → markers + `Delete`.
-/// One store borrow, no suspension.
+/// The atomic block: fit check → identity recheck → the value → markers +
+/// `Delete`. One store borrow, no suspension.
 #[allow(clippy::too_many_arguments)]
 fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -1443,7 +1452,7 @@ fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     class: Option<FsyncClass>,
     key: &[u8],
     hash: u64,
-    target: &DeleteTarget,
+    target: &mut DeleteTarget,
     twins: &mut TwinScratch,
     proto: Protocol,
 ) -> Result<Staged, OwnedReply> {
@@ -1470,19 +1479,21 @@ fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         DurableAdmission::Refuse(line) => return Err(error_bytes(shared, proto, line)),
     }
     let Some(table) = ks.tiered_store_mut(ns) else {
-        return Err(error_bytes(
-            shared,
-            proto,
-            "ERR the selected namespace was dropped (INF.NS USE again)",
-        ));
+        return Err(error_bytes(shared, proto, ERR_NS_DROPPED));
     };
     // The resolve verified identity; a raced mutation re-resolves
     // (delete is index + accounting only).
-    match table.lookup(key, hash, &[]) {
-        TieredLookup::Ram(now) | TieredLookup::Cold(now) if now == target.addr => {}
-        TieredLookup::Ram(_) | TieredLookup::Cold(_) | TieredLookup::Miss => {
+    if !table.still_at(key, hash, target.addr) {
+        return Ok(Staged::Moved);
+    }
+    if target.value_in_ram {
+        // The value the delete ends. A winner is pinned in RAM by its
+        // tickets, the one wait before this; one that went cold all the same
+        // re-resolves, and its cold read brings the value.
+        if table.space().resolve(target.addr) == inf_store::AddrClass::Cold {
             return Ok(Staged::Moved);
         }
+        target.value = Some(table.record(target.addr).value.to_vec());
     }
     // Twins still slotted: one a MAINTAIN settle chained into the
     // winner's origins meanwhile is covered by the winner's list.

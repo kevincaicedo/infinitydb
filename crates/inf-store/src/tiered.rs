@@ -7,12 +7,12 @@
 //! This module is **mechanism**; suspension policy stays with the caller
 //! (L6): a lookup that lands on a cold candidate returns
 //! [`TieredLookup::Cold`] — the command layer (S04's steel thread, S08's
-//! hardened path) fetches the bytes through the tier store, verifies the
-//! key, and on the ≈2⁻²² fingerprint false positive retries with the
-//! address excluded. Nothing here reads a disk byte or holds anything
-//! across a suspension: every entry point takes and returns plain
-//! addresses, so the resumed command re-resolves by contract (the M0
-//! custody rule).
+//! hardened path) fetches the bytes through the tier store and settles the
+//! candidate by the key they name, through [`KeySearch`]: on the ≈2⁻²²
+//! fingerprint false positive it searches on with that record excluded.
+//! Nothing here reads a disk byte or holds anything across a suspension:
+//! every entry point takes and returns plain addresses, so the resumed
+//! command re-resolves by contract (the M0 custody rule).
 //!
 //! Mutation surface (S02 + S05/S06): insert / [`update`] (the routed
 //! entry — in-place above the ro-boundary, copy-to-tail below) /
@@ -47,9 +47,11 @@ use crate::write_accounting::WriteAccounting;
 mod extent;
 mod flush;
 mod seal_marks;
+mod search;
 pub mod select;
 
 pub use flush::SealedFiles;
+pub use search::{ColdCandidate, KeySearch, Probed, Standing};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -1074,11 +1076,10 @@ impl TieredTable {
         Some(target)
     }
 
-    /// Counts one write replan (review of 2026-08-30, F-L06-03): the
-    /// plane resolved a key, suspended on an extent read, and found the
-    /// key's slot moved by the time it was ready to write — the write
-    /// re-resolves instead of mutating through a stale address. Always
-    /// on; rendered in `INFO tiering`.
+    /// Counts one replan: the plane resolved a key for a write or a delete,
+    /// suspended, and found the record moved or dead by the time it was
+    /// ready — it re-resolves instead of mutating through a stale address.
+    /// Always on; rendered in `INFO tiering`.
     pub fn note_write_replan(&mut self) {
         self.space.note_write_replan();
     }

@@ -327,6 +327,17 @@ rows=(
   # inline without reading its type, so a GET beside a read that promoted
   # a blob's 24-byte reference serves the reference (phase 7d's pair).
   "inf_canary_promoted_extent_inline m4-tiered PROMOTED-EXTENT"
+  # A cold record's identity after a wait. The recheck of a write or a delete
+  # takes the first cold slot of the fingerprint for the key's: a key behind a
+  # neighbour of its hash is never deleted, only answered `BUSY`.
+  "inf_canary_recheck_first_candidate m4-tiered NEIGHBOUR"
+  "inf_canary_recheck_first_candidate crate-test inf-server lib a_cold_key_behind_its_neighbour_is_deleted a cold key took its neighbour for itself"
+  # A candidate that no longer stands first is excluded with its bytes unread:
+  # a neighbour that goes cold during the read hides the key.
+  "inf_canary_retry_excludes_unread m4-tiered NEIGHBOUR"
+  "inf_canary_retry_excludes_unread crate-test inf-server lib a_neighbour_that_goes_cold_inside_the_read_hides_no_key the key was hidden"
+  # GETDEL answers the value its resolve copied, not the one its delete ends.
+  "inf_canary_getdel_value_kept crate-test inf-server lib getdel_answers_the_value_its_delete_ends an acknowledged value was deleted unread"
   # ADR-0139 D2 rule 2 at the wire tier: the alias view is always empty,
   # so `DEL` of one alias takes the shared entry from the survivor — the
   # `m45-backfill` alias leg's from-scratch truth must see it.

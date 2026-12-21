@@ -28,11 +28,14 @@ const BLOB_THRESHOLD: u32 = 4 << 10;
 const LONG_THRESHOLD: u32 = 32 << 10;
 const LONG_BYTES: usize = 20_000;
 
+/// Swaps the grants a rig's tier cell runs on for those it lent.
+type LendBack = Box<dyn FnMut(&mut TierCell<SimDisk>)>;
+
 struct Rig {
     plane: ServerPlane<NoopObserver, SimDisk>,
     disk: SimDisk,
     /// Drops the lent grants' lane at the rig's end.
-    lend_back: Box<dyn FnMut(&mut TierCell<SimDisk>)>,
+    lend_back: LendBack,
 }
 
 impl Drop for Rig {
@@ -349,13 +352,14 @@ fn cold_key_warm_neighbour(rig: &Rig, value: &[u8]) -> (Pair, LogicalAddr) {
     (pair, neighbour_end)
 }
 
-/// Whether the cold slot `lookup` offers first for `key` is another's.
+/// Whether the cold slot the index offers first for each key is the same one.
 fn neighbour_first(rig: &Rig, pair: &Pair) -> bool {
     rig.table(|table| {
-        let hash = table.hash_key(&pair.behind);
-        let (front, behind) =
-            (table.lookup(&pair.front, hash, &[]), table.lookup(&pair.behind, hash, &[]));
-        matches!(front, TieredLookup::Cold(_)) && front == behind
+        let first = |key: &[u8]| match KeySearch::new(key, table.hash_key(key)).probe(table) {
+            Probed::Cold(candidate) => Some(candidate.at(0)),
+            Probed::Ram(_) | Probed::Miss => None,
+        };
+        first(&pair.front).is_some_and(|front| first(&pair.behind) == Some(front))
     })
 }
 

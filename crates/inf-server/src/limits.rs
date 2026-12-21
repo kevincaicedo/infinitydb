@@ -905,6 +905,16 @@ pub const OWNER_PUB_TASKS: Cap = Cap::entries::<1>("owner-pub-tasks", CapFill::A
 /// as [`NS_APPLY_TASKS`].
 pub const GATED_TASKS: Cap = Cap::entries::<1>("gated-tasks", CapFill::Assembly);
 
+/// Restarts of one key's loop inside one tiered command: a cold read, or a
+/// wait, during which another command or MAINTAIN moved or deleted the very
+/// record the command had chosen, so it begins again. Three loops count their
+/// own: the resolve's reads, a write's attempts, a delete's. A wait for
+/// staging room is no restart. Unit: restarts of one loop for one key. Owner:
+/// the command. Crossing: refuse — `BUSY`, with nothing of that key staged,
+/// for the client to retry; a write's and a delete's are counted in
+/// `tiering_write_replans`.
+pub const KEY_RESTARTS_MAX: u8 = 32;
+
 /// Tiered namespaces whose compaction one cell runs at once (ADR-0177 D2's
 /// `K`, ADR-0148 D1's lifetimes): 64. Unit: compaction chains per cell.
 /// Owner: MAINTAIN, which takes a namespace's compaction read only while

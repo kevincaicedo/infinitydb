@@ -259,9 +259,9 @@ pub struct TieringCounters {
     /// ADR-0059). Always-on; joins the S03 zero-assert set — a
     /// memory-mode run must never count one.
     pub compact_slices: u64,
-    /// Writes that re-resolved because the key's slot moved while the
-    /// write was suspended on an extent read (review of 2026-08-30,
-    /// F-L06-03) — a legal interleaving, counted so the race is
+    /// Writes and deletes that began again because the record they had
+    /// chosen moved or died while they were suspended (an extent's fetch, a
+    /// shadow twin's read) — a legal interleaving, counted so the race is
     /// observable (a green race test must have seen ≥ 1).
     pub write_replans: u64,
 }
@@ -1167,8 +1167,8 @@ impl AddressSpace {
         self.counters.cold_read_errors += 1;
     }
 
-    /// Counts one write replan (F-L06-03 — the plane's write funnel
-    /// found a stale address after an extent read and re-resolved).
+    /// Counts one replan of a write or a delete: its record's address was
+    /// stale after a wait, and it begins again.
     pub fn note_write_replan(&mut self) {
         self.counters.write_replans += 1;
     }

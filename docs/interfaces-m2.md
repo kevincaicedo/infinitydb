@@ -2259,8 +2259,9 @@ count the arrivals that found it full.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
      entry's threshold to the bound (`seed_normalized_thresholds`,
      reported by the boot).
-  4. **`INFO tiering`** gains `tiering_write_replans` (writes that
-     re-resolved because the slot moved under an extent read).
+  4. **`INFO tiering`** gains `tiering_write_replans` (writes and
+     deletes that began again because the record they had chosen moved
+     or died in a wait: an extent's fetch, a shadow twin's read).
   5. **`inf-runtime::cold`**: an intent joins a merged read only on
      the same descriptor (`file` *and* `fd`).
 - **ADR-0100 amendment (2026-09-01) — namespace catalog v4 + the `DROP`
