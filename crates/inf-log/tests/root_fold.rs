@@ -165,7 +165,7 @@ impl Reference {
                 }
             },
             Drawn::Create { section, start, namespace, partition } => Drawn::Create {
-                section: self.mark.map_or(0, |mark| mark + 1) + section % 2,
+                section: self.mark.map_or(1, |mark| mark + 1) + section % 2,
                 start,
                 namespace,
                 partition,
