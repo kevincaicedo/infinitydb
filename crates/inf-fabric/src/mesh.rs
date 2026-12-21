@@ -271,8 +271,9 @@ struct Inbound {
 }
 
 /// Always-on fabric counters. Snapshot via [`CellFabric::stats`]. Outside this
-/// crate only `drain_skip_streak_max` is read, by the simulator's
-/// drain-fairness oracle; no tripwire reads the spill count.
+/// crate only the simulator and tests read them: `drain_skip_streak_max` in the
+/// drain-fairness oracle, `orphan_replies` in the orphan leg. No tripwire reads
+/// the spill count.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FabricStats {
     /// Frames published across all flushes.

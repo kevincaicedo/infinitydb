@@ -1396,9 +1396,9 @@ impl SimClient {
             3 => vec![b"DEL".to_vec(), key],
             4 => vec![b"EXISTS".to_vec(), key, short],
             5 => vec![b"APPEND".to_vec(), short, value],
-            // H2's class on the memory path (ADR-0098): an over-bound pair
-            // anywhere makes the whole command a typed no-op on a single cell
-            // — the model and the node must agree there. A cross-cell `MSET`
+            // ADR-0098 on the memory path: an over-bound pair anywhere makes the
+            // whole command a typed no-op on a single cell — the model and the
+            // node must agree there. A cross-cell `MSET`
             // skips the bounds pre-pass: it applies each local pair whose
             // `SET` succeeds and, when none failed, sends each remote pair to
             // its owner, so it can answer an error after applying some of the

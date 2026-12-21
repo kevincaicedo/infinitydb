@@ -1308,9 +1308,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.boot = Some(BootRecovery {
             // Loop-resident boots defer boot-metadata fsyncs into driver
             // barriers (M2.5-S01), so those do not hold ready; blocking syncs
-            // remain on the boot path (the checkpoint cell's direct-I/O probe,
-            // a dropped namespace's residue sweep, a tiered replay's file
-            // creates).
+            // remain on the boot path, among them the checkpoint cell's
+            // direct-I/O probe, the re-seal of an unsealed tier file, a dropped
+            // namespace's residue sweep, and a tiered replay's file creates,
+            // barriers and seals.
             rec: Recovery::new(
                 fs.clone(),
                 cell_id,

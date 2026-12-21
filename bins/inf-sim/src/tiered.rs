@@ -175,9 +175,9 @@ pub struct TieredScenario {
     pub shadow: bool,
     /// Arm `tier_dir_open_fail` once — the first tier-file creation's
     /// directory hold is refused (an I/O error with no errno, standing in for
-    /// descriptor exhaustion). Pre-fix the round carried the dropped writer's
-    /// header write; the driver answered `EBADF` forever and the flush wedged.
-    /// The flush-liveness oracle and the command audit stand on it.
+    /// descriptor exhaustion). A round that kept the dropped writer's header
+    /// write would be answered `EBADF` at every retry and wedge the flush. The
+    /// flush-liveness oracle and the command audit stand on it.
     pub dir_open_fault: bool,
     /// ADR-0117 D2's generator widening (see `DurableScenario`): one
     /// seed in four walks under a 1 KiB section bound, so the tiered

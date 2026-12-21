@@ -22,8 +22,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_tier_header(data);
     let _ = parse_tier_footer(data);
     // Layer 2: the whole-image decoder `inspect_tier_bytes`. Recovery reads
-    // tier files through `probe_tier_file` and `recover_seal_existing`, which
-    // this target does not drive.
+    // tier files through `probe_tier_file` and `TierReseal`, which this target
+    // does not drive.
     if let Ok(summary) = inspect_tier_bytes(data) {
         if let Some(footer) = summary.sealed {
             let frames = footer.data_len.div_ceil(TIER_FRAME_DATA as u64);

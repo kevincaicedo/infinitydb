@@ -52,9 +52,9 @@
 //! `-LOADING` while it replays (L6: boot is a budgeted task, not a
 //! stop-the-world phase). `open_cell_log` is the same machine run to
 //! completion in one call (tests, benches, MemFs tiers) — one code path. The
-//! determinism sweep and the taxonomy suite run it in one step (a `u64::MAX`
-//! budget), so they exercise no yield; the stepped drive is exercised by the
-//! server's step tests and the sliced end-to-end tests.
+//! determinism sweep and the taxonomy suite run it with a `u64::MAX` step
+//! budget, so no step yields on its budget; the budgeted drive is exercised by
+//! the server's step tests and the sliced end-to-end tests.
 
 use std::io;
 use std::path::PathBuf;

@@ -214,8 +214,8 @@ fn spawn_durable_loaded(
             }
             Err(e) if attempt == 0 => {
                 m.note(format!(
-                    "SPAWN RETRY ({label}): {e} — post-S01 this tripwire must read zero; \
-                     a firing retry is a regression finding, not a disclosure (server \
+                    "SPAWN RETRY ({label}): {e} — a retry is a regression finding, not a \
+                     disclosure, and no gate row reads `tripwire:spawn_retries` (server \
                      stderr in the capture dir when INF_GATERUN_STDERR_DIR is set)"
                 ));
             }

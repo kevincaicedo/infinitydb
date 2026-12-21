@@ -28,9 +28,9 @@ fn boot_storm_ci_slice_is_green() {
 
 #[test]
 fn oracle_catches_the_synchronous_boot_path() {
-    // The planted-bug discipline (M2.5-S01 AC): the pre-fix boot path ran
-    // `create_cell_dirs` — four blocking dir-fsyncs — on the reactor
-    // thread before ready. This test calls `create_cell_dirs` against a
+    // The planted-bug discipline (M2.5-S01 AC): the oracle must catch a boot that
+    // ran `create_cell_dirs` — four blocking dir-fsyncs — on the reactor thread
+    // before ready. This test calls `create_cell_dirs` against a
     // SimDisk and asserts that it moves the blocking `sync_dir` count the
     // storm oracle reads, and that the deferred variant leaves the count
     // untouched; it does not run `run_boot_storm_scenario` on a reverted boot.
