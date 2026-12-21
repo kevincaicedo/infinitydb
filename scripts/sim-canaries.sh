@@ -2025,7 +2025,7 @@ ordered_rows=(
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
   # So is a commit half whose diff walks an alias group past its bound, `Over`.
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_over_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
-  # A start and a writer take the wait their lock was given (CR-A240-05). Planted, each takes the
+  # A start and a writer take the wait their lock was given (ADR-0240 D2). Planted, each takes the
   # box-wide lock's: 300 s, which its test's own bound meets, and 120 s.
   "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock a_foreign_exclusive_holder_times_a_start_out"
   "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock the_writers_deadline_frees_what_it_took ASK_WAITED_THE_DEFAULT:"
@@ -3320,7 +3320,7 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
-  # A tier flush that wedges ends the R3-exit legs (CR-A240-01): at the first -STALLED where every
+  # A tier flush that wedges ends the R3-exit legs (ADR-0240 A1.4): at the first -STALLED where every
   # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
   # round and no other.
   "inf_canary_tier_flush_wedges crate-test inf-server test:node_e2e two_backlogged_tiered_namespaces_at_the_256_cell_share_keep_every_acknowledged_write TIER_FILL_WEDGED:"
