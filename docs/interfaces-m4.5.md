@@ -496,13 +496,17 @@ one seam, every test's work on the command's meter.
   twin are one program. A command builds them before any read, once a
   distinct filter path text (`JSON.GET`'s paths through `CommandPaths`), at
   most `PATH_FILTERS_MAX` (4) a path, dropped at its end.
-- **One charge site:** the walk's `Filter(k)` arm visits a node's children
-  as `*` does, each charged, tests each, then charges the test's `fuel_used`
-  to the command's `EntryMeter`. Each test is handed the whole
+- **One charge site:** the walk steps through a `Filter(k)` op's children as
+  `*` does, each charged; its judge tests each, then charges the test's
+  `fuel_used` to the command's `EntryMeter`. Each test is handed the whole
   `QL_PREDICATE_FUEL`; past it the command answers `predicate fuel
   exhausted` and counts `json_path_filter_fuel_refused_cell`; the meter's
   stop stays `path examined too many entries`. Neither leaves a partial
   match set or writes anything.
+- **One step (type):** every walk takes `advance`, a plain function no judge
+  parameterizes, so a path with no filter runs the step it ran before the
+  seam. A `const` of a function-pointer type holds it: a generic `advance`
+  does not compile.
 - **Full image:** a write through a filter path logs the document's full
   image (`EditLog::Full`), never a delta, since a delta names a
   `PathProgram`; it never takes the in-place scalar lane, and the index
