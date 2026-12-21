@@ -21,7 +21,7 @@ use crate::lsn::Lsn;
 use crate::record::NsId;
 
 /// An object item's bytes in a list: `kind u8 · name u64`.
-pub(super) const OBJECT_ITEM_BYTES: u32 = 9;
+pub(crate) const OBJECT_ITEM_BYTES: u32 = 9;
 /// A section item's bytes in a list: `section u64`.
 pub(super) const SECTION_ITEM_BYTES: u32 = 8;
 /// A list's count: a `u32` ahead of its items.
@@ -236,7 +236,7 @@ pub enum RootEdit<'a> {
 
 /// A body's fixed part by tag: its length with every list empty. `None` for
 /// a tag outside the closed set.
-pub(super) const fn body_fixed_bytes(tag: u8) -> Option<u32> {
+pub(crate) const fn body_fixed_bytes(tag: u8) -> Option<u32> {
     Some(match tag {
         1 | 5 => 32,
         2 => 12,

@@ -1,13 +1,13 @@
-//! The root's fold against a reference written from the contract's page:
-//! plain integers and vectors, no type and no function of the fold's. The
-//! reference is given the drawn edits, the fold the frames the encoder
-//! writes for them, and after every frame each fact is compared.
+//! The root's fold against a reference written from the contract: plain
+//! integers and vectors, no function of the fold's. The reference is given
+//! the drawn edits, the fold the frames the encoder writes for them, and
+//! after every frame the verdict and each fact are compared.
 
 use std::cell::Cell;
 
 use inf_foundation::KeyHashId;
 use inf_log::root::{
-    FrameRead, LeaseClass, ObjectKind, ObjectList, ObjectName, ObjectRef, RootBatch,
+    FrameRead, LeaseClass, ObjectKind, ObjectList, ObjectName, ObjectRef, OutOfPlace, RootBatch,
     RootDecodeError, RootEdit, RootEpoch, RootFold, RootFrameBuffer, SectionId, SectionList,
     read_frame,
 };
@@ -89,21 +89,114 @@ impl Reference {
         }
     }
 
+    /// The refusal of `edit` at this place, and `None` where it stands.
+    /// `left` are the names the frame's earlier edits dropped.
+    fn refusal(&self, edit: &Drawn, left: &[Object]) -> Option<OutOfPlace> {
+        let Some((owner, ..)) = self.owner else { return Some(OutOfPlace::Unborn) };
+        let live = |id: u64| self.live.iter().find(|live| live.id == id);
+        let at = Lsn::from_u64;
+        match edit {
+            Drawn::Counted { epoch, end } => {
+                let taken = self.rows.iter().any(|row| row.0 >= *epoch || row.1 > *end);
+                (taken || epoch + 1 != owner)
+                    .then_some(OutOfPlace::CountedOrder { epoch: RootEpoch(*epoch), end: at(*end) })
+            }
+            Drawn::Create { section, .. } => self.mark.filter(|mark| mark >= section).map(|mark| {
+                OutOfPlace::SectionMinted { section: SectionId(*section), mark: SectionId(mark) }
+            }),
+            Drawn::Ckpt { section, adds, .. } => {
+                if live(*section).is_none() {
+                    return Some(OutOfPlace::SectionNotLive { section: SectionId(*section) });
+                }
+                let mut sorted = adds.clone();
+                sorted.sort();
+                let gone =
+                    |add: &Object| add.0 != 4 && (self.dropped.contains(add) || left.contains(add));
+                sorted
+                    .into_iter()
+                    .find(gone)
+                    .map(|add| OutOfPlace::AddsDropped { object: object(add) })
+            }
+            Drawn::Drop { section, .. } => live(*section)
+                .is_none()
+                .then_some(OutOfPlace::SectionNotLive { section: SectionId(*section) }),
+            Drawn::Segment { upto } => (*upto <= self.upto)
+                .then(|| OutOfPlace::SegmentNamed { upto: at(*upto), named: at(self.upto) }),
+            Drawn::Yield { epoch } => {
+                (*epoch != owner).then_some(OutOfPlace::YieldEpoch { epoch: RootEpoch(*epoch) })
+            }
+            Drawn::Unfolded { .. } => None,
+        }
+    }
+
+    /// The names `edit` drops at this place: its list, and for a `drop`
+    /// what its section names.
+    fn drops(&self, edit: &Drawn) -> Vec<Object> {
+        match edit {
+            Drawn::Ckpt { drops, .. } => drops.clone(),
+            Drawn::Drop { section, drops, .. } => {
+                let named = self.live.iter().filter(|live| live.id == *section);
+                named.flat_map(|live| live.objects.clone()).chain(drops.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The drawn edit moved to a place where it stands, so that a run lands
+    /// more than it refuses. One a life has no place for names a segment.
+    fn placed(&self, drawn: Drawn) -> Drawn {
+        let Some((owner, ..)) = self.owner else { return drawn };
+        let pick = |draw: u64| {
+            let count = self.live.len() as u64;
+            (count > 0).then(|| &self.live[(draw % count) as usize])
+        };
+        let above = |draw: u64| Drawn::Segment { upto: self.upto + 1 + draw };
+        match drawn {
+            Drawn::Counted { end, .. } => match self.rows.last() {
+                Some((epoch, _)) if epoch + 1 == owner => above(end),
+                last => {
+                    Drawn::Counted { epoch: owner - 1, end: last.map_or(0, |row| row.1) + end % 3 }
+                }
+            },
+            Drawn::Create { section, start, namespace, partition } => Drawn::Create {
+                section: self.mark.map_or(0, |mark| mark + 1) + section % 2,
+                start,
+                namespace,
+                partition,
+            },
+            Drawn::Ckpt { section, start, floor, adds, drops } => match pick(section) {
+                Some(live) => Drawn::Ckpt {
+                    section: live.id,
+                    start,
+                    floor,
+                    adds: adds.into_iter().filter(|add| !self.dropped.contains(add)).collect(),
+                    drops,
+                },
+                None => above(start),
+            },
+            Drawn::Drop { section, end, drops } => match pick(section) {
+                Some(live) => Drawn::Drop { section: live.id, end, drops },
+                None => above(end),
+            },
+            Drawn::Segment { upto } => above(upto),
+            Drawn::Yield { .. } => Drawn::Yield { epoch: owner },
+            Drawn::Unfolded { tag } => Drawn::Unfolded { tag },
+        }
+    }
+
     fn land(&mut self, edit: &Drawn) {
         match edit {
             Drawn::Counted { epoch, end } => self.rows.push((*epoch, *end)),
             Drawn::Create { section, start, namespace, partition } => {
-                if self.mark.is_none_or(|mark| *section > mark) {
-                    self.mark = Some(*section);
-                    self.live.push(Section {
-                        id: *section,
-                        namespace: *namespace,
-                        partition: *partition,
-                        start: *start,
-                        floor: 0,
-                        objects: Vec::new(),
-                    });
-                }
+                self.mark = Some(*section);
+                self.live.push(Section {
+                    id: *section,
+                    namespace: *namespace,
+                    partition: *partition,
+                    start: *start,
+                    floor: 0,
+                    objects: Vec::new(),
+                });
             }
             Drawn::Ckpt { section, start, floor, adds, drops } => {
                 if let Some(live) = self.live.iter_mut().find(|live| live.id == *section) {
@@ -305,7 +398,7 @@ fn agree(fold: &RootFold, reference: &Reference) {
 }
 
 fn drawn_objects() -> impl Strategy<Value = Vec<Object>> {
-    prop::collection::btree_set((1u8..=3, 0u64..6), 0..4).prop_map(|set| set.into_iter().collect())
+    prop::collection::btree_set((1u8..=4, 0u64..24), 0..4).prop_map(|set| set.into_iter().collect())
 }
 
 fn drawn_edit() -> impl Strategy<Value = Drawn> {
@@ -331,6 +424,7 @@ fn drawn_edit() -> impl Strategy<Value = Drawn> {
 /// A frame as drawn: a batch of edits, an `own`, or one the fold refuses.
 #[derive(Clone, Debug)]
 enum Frame {
+    Placed(Vec<Drawn>),
     Edits(Vec<Drawn>),
     Own,
     OwnOfFormat(u32),
@@ -342,7 +436,8 @@ enum Frame {
 fn drawn_frame() -> impl Strategy<Value = Frame> {
     let edits = || prop::collection::vec(drawn_edit(), 1..6);
     prop_oneof![
-        12 => edits().prop_map(Frame::Edits),
+        12 => edits().prop_map(Frame::Placed),
+        2 => edits().prop_map(Frame::Edits),
         3 => Just(Frame::Own),
         1 => (0u32..7).prop_map(Frame::OwnOfFormat),
         1 => (0u32..6).prop_map(Frame::OwnOfEpoch),
@@ -361,13 +456,23 @@ proptest! {
     #[test]
     fn the_fold_is_the_reference_after_every_frame(
         frames in prop::collection::vec(drawn_frame(), 1..24),
+        born in prop::bool::weighted(0.9),
     ) {
         let (mut fold, mut reference, mut at) = (RootFold::new(), Reference::default(), 0u64);
-        let (mut refused, mut landed) = (0, 0);
-        for frame in frames {
+        let birth = born.then_some(Frame::Own);
+        for frame in birth.into_iter().chain(frames) {
             let owner = reference.owner.map_or(0, |owner| owner.0);
             // The frame's epoch, its edits, and an `own` it states.
             let (epoch, mut edits, stated_own) = match frame {
+                Frame::Placed(drawn) => {
+                    let (mut ahead, mut edits) = (reference.clone(), Vec::new());
+                    for edit in drawn {
+                        let edit = ahead.placed(edit);
+                        ahead.land(&edit);
+                        edits.push(edit);
+                    }
+                    (owner, edits, None)
+                }
                 Frame::Edits(edits) => (owner, edits, None),
                 Frame::Own => (owner + 1, Vec::new(), Some((owner + 1, 4))),
                 Frame::OwnOfFormat(format) => (owner + 1, Vec::new(), Some((owner + 1, format))),
@@ -378,7 +483,7 @@ proptest! {
                     (owner, edits, None)
                 }
             };
-            // The reference's verdict, from the contract's three refusals.
+            // The reference's verdict, from the contract's refusals.
             let expected = match stated_own {
                 Some((stated, _)) if stated != owner + 1 => Err(RootDecodeError::FrameEpoch {
                     found: RootEpoch(stated),
@@ -391,13 +496,7 @@ proptest! {
                     found: RootEpoch(epoch),
                     expected: RootEpoch(owner),
                 }),
-                Some(_) | None => edits
-                    .iter()
-                    .position(|edit| matches!(edit, Drawn::Unfolded { .. }))
-                    .map_or(Ok(()), |edit| {
-                        let Drawn::Unfolded { tag } = edits[edit] else { unreachable!() };
-                        Err(RootDecodeError::UnfoldedKind { edit: edit as u32, tag })
-                    }),
+                Some(_) | None => first_refused(&reference, &edits),
             };
             let backing = lists(&edits);
             let mut frame_edits: Vec<RootEdit<'_>> =
@@ -411,10 +510,8 @@ proptest! {
             at += length;
             if expected.is_err() {
                 prop_assert_eq!(&fold, &before, "a refused frame changes nothing");
-                refused += 1;
                 continue;
             }
-            landed += 1;
             if let Some((stated, format)) = stated_own {
                 let nonce = [stated as u8; 16];
                 reference.owner = Some((stated, nonce, format, u64::from(stated) << 8));
@@ -426,8 +523,25 @@ proptest! {
             }
             agree(&fold, &reference);
         }
-        prop_assert!(landed + refused > 0);
     }
+}
+
+/// The first edit of a frame that is refused, by its kind or by its place
+/// behind the edits ahead of it.
+fn first_refused(reference: &Reference, edits: &[Drawn]) -> Result<(), RootDecodeError> {
+    let (mut ahead, mut left) = (reference.clone(), Vec::new());
+    for (edit, drawn) in (0u32..).zip(edits) {
+        if let Drawn::Unfolded { tag } = *drawn {
+            return Err(RootDecodeError::UnfoldedKind { edit, tag });
+        }
+        if let Some(why) = ahead.refusal(drawn, &left) {
+            let tag = stated(drawn, &lists(std::slice::from_ref(drawn))[0]).tag();
+            return Err(RootDecodeError::OutOfPlace { edit, tag, why });
+        }
+        left.extend(ahead.drops(drawn));
+        ahead.land(drawn);
+    }
+    Ok(())
 }
 
 fn created(fold: &mut RootFold, at: &mut u64, section: u64, start: u64) {
@@ -465,6 +579,10 @@ fn each_refusal_of_the_fold_is_reached_and_changes_nothing() {
     assert_eq!(apply(&mut fresh, 0, 1, &[own(2, 4)]).0, epoch(2, 1), "the edit's own epoch");
     assert_eq!(apply(&mut fresh, 0, 2, &[own(1, 4)]).0, epoch(2, 1), "the header's epoch");
     assert_eq!(apply(&mut fresh, 0, 1, &[RootEdit::Yield { epoch: RootEpoch(1) }]).0, epoch(1, 0));
+    // A frame of epoch 0 is no root's first either: nobody owns its edits.
+    let segment = RootEdit::Segment { upto: Lsn::from_u64(1 << 32) };
+    let unborn = RootDecodeError::OutOfPlace { edit: 0, tag: 14, why: OutOfPlace::Unborn };
+    assert_eq!(apply(&mut fresh, 0, 0, &[segment]).0, Err(unborn));
     for format in [0, 3, 5, u32::MAX] {
         let refusal = Err(RootDecodeError::FormatEpoch { found: format });
         assert_eq!(apply(&mut fresh, 0, 1, &[own(1, format)]).0, refusal);
@@ -475,7 +593,6 @@ fn each_refusal_of_the_fold_is_reached_and_changes_nothing() {
     let before = fold.clone();
     assert_eq!(apply(&mut fold, at, 1, &[own(1, 4)]).0, epoch(1, 2), "an own of the same epoch");
     assert_eq!(apply(&mut fold, at, 3, &[own(3, 4)]).0, epoch(3, 2), "an own two above");
-    let segment = RootEdit::Segment { upto: Lsn::from_u64(1 << 32) };
     for other in [0, 2, u32::MAX] {
         assert_eq!(apply(&mut fold, at, other, &[segment]).0, epoch(other, 1));
     }
@@ -530,11 +647,102 @@ fn a_name_is_held_dropped_only_once_no_live_section_names_it() {
     assert!(fold.seen_deleted(image(1)));
     assert!(!fold.seen_deleted(image(1)));
     assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(2)]);
-    // An ended id is never live again: its `create` and its `ckpt` change no fact.
-    created(&mut fold, &mut at, 1, 3);
-    landed(&mut fold, &mut at, &[ckpt(1, new, &[])]);
-    assert_eq!(fold.sections().count(), 0);
-    assert_eq!(fold.mark(), Some(SectionId(1)));
+}
+
+/// Each edit that cannot stand at its place, alone and behind edits of its
+/// own frame that can: refused, typed, and nothing of the frame lands.
+#[test]
+fn an_edit_out_of_its_place_refuses_its_frame() {
+    let position = Lsn::from_u64;
+    let object = |kind, counter| ObjectRef { kind, name: ObjectName::new(RootEpoch(1), counter) };
+    let image = |counter| [object(ObjectKind::Image, counter)];
+    let extent = [object(ObjectKind::Extent, 9)];
+    let (first, second, third, held) = (image(1), image(2), image(3), image(4));
+    let list = |objects| ObjectList::new(objects).unwrap();
+    let ckpt = |section, start, adds, drops| RootEdit::Ckpt {
+        section: SectionId(section),
+        start: position(start),
+        floor_unix_ms: 0,
+        adds: list(adds),
+        drops: list(drops),
+    };
+    let create = |section| RootEdit::Create {
+        section: SectionId(section),
+        start: position(5),
+        namespace: NsId(1),
+        partition: 0,
+    };
+    let end = |section| RootEdit::Drop {
+        section: SectionId(section),
+        end: position(9),
+        drops: ObjectList::EMPTY,
+    };
+    let counted = |epoch, end| RootEdit::Counted { epoch: RootEpoch(epoch), end: position(end) };
+    let segment = |upto| RootEdit::Segment { upto: position(upto) };
+    let (mut fold, mut at) = born();
+    landed(&mut fold, &mut at, &[counted(0, 4), create(3), create(4), segment(64)]);
+    landed(&mut fold, &mut at, &[ckpt(3, 6, &first, &[]), ckpt(4, 6, &second, &[])]);
+    landed(&mut fold, &mut at, &[ckpt(3, 7, &extent, &first), ckpt(3, 7, &held, &extent), end(4)]);
+    let (verdict, length) = apply(&mut fold, at, 2, &[own(2, 4)]);
+    assert_eq!(verdict, Ok(()));
+    at += length;
+
+    let minted = |section, mark| OutOfPlace::SectionMinted {
+        section: SectionId(section),
+        mark: SectionId(mark),
+    };
+    let not_live = |section| OutOfPlace::SectionNotLive { section: SectionId(section) };
+    let adds = |objects: &[ObjectRef]| OutOfPlace::AddsDropped { object: objects[0] };
+    let order =
+        |epoch, end| OutOfPlace::CountedOrder { epoch: RootEpoch(epoch), end: position(end) };
+    let named =
+        |upto, named| OutOfPlace::SegmentNamed { upto: position(upto), named: position(named) };
+    let cases: [(&[RootEdit<'_>], OutOfPlace); 21] = [
+        (&[create(4)], minted(4, 4)),
+        (&[create(0)], minted(0, 4)),
+        (&[create(5), create(5)], minted(5, 5)),
+        (&[ckpt(4, 9, &[], &[])], not_live(4)),
+        (&[ckpt(5, 9, &[], &[])], not_live(5)),
+        (&[end(4)], not_live(4)),
+        (&[end(3), end(3)], not_live(3)),
+        (&[end(3), ckpt(3, 9, &[], &[])], not_live(3)),
+        (&[ckpt(3, 7, &first, &[])], adds(&first)),
+        (&[ckpt(3, 7, &second, &[])], adds(&second)),
+        (&[create(5), end(3), ckpt(5, 7, &held, &[])], adds(&held)),
+        (
+            &[ckpt(3, 7, &third, &[]), ckpt(3, 7, &[], &third), ckpt(3, 7, &third, &[])],
+            adds(&third),
+        ),
+        (&[counted(0, 9)], order(0, 9)),
+        (&[counted(2, 9)], order(2, 9)),
+        (&[counted(1, 3)], order(1, 3)),
+        (&[counted(1, 4), counted(1, 4)], order(1, 4)),
+        (&[segment(64)], named(64, 64)),
+        (&[segment(63)], named(63, 64)),
+        (&[segment(65), segment(65)], named(65, 65)),
+        (
+            &[RootEdit::Yield { epoch: RootEpoch(1) }],
+            OutOfPlace::YieldEpoch { epoch: RootEpoch(1) },
+        ),
+        (
+            &[RootEdit::Yield { epoch: RootEpoch(3) }],
+            OutOfPlace::YieldEpoch { epoch: RootEpoch(3) },
+        ),
+    ];
+    let before = fold.clone();
+    for (edits, why) in cases {
+        let (last, ahead) = edits.split_last().unwrap();
+        let refusal =
+            RootDecodeError::OutOfPlace { edit: ahead.len() as u32, tag: last.tag(), why };
+        assert_eq!(apply(&mut fold, at, 2, edits).0, Err(refusal));
+    }
+    assert_eq!(fold, before, "nothing of a refused frame landed");
+    // The edges that stand: an equal start and end, the next id, and an
+    // extent added again after its drop.
+    let stands =
+        [counted(1, 4), create(5), ckpt(3, 7, &extent, &[]), ckpt(5, 5, &third, &[]), end(5)];
+    landed(&mut fold, &mut at, &stands);
+    assert_eq!(fold.mark(), Some(SectionId(5)));
 }
 
 #[test]
@@ -545,9 +753,17 @@ fn a_spent_counted_row_is_forgotten_at_the_landing_that_spends_it() {
         fold.counted().iter().map(|row| (row.epoch.0, row.end.to_u64())).collect()
     };
     let (mut fold, mut at) = born();
+    // Each life counts the one before it.
+    let life = |fold: &mut RootFold, at: &mut u64, end| {
+        let next = fold.epoch().0 + 1;
+        let (verdict, length) = apply(fold, *at, next, &[own(next, 4)]);
+        assert_eq!(verdict, Ok(()));
+        *at += length;
+        landed(fold, at, &[counted(next - 1, end)]);
+    };
     created(&mut fold, &mut at, 0, 5);
     landed(&mut fold, &mut at, &[counted(0, 10)]);
-    landed(&mut fold, &mut at, &[counted(1, 20)]);
+    life(&mut fold, &mut at, 20);
     assert_eq!(rows(&fold), [(0, 10), (1, 20)], "no row's end is below the live start");
     // The section ends: with no live start every row but the last is spent,
     // and a section created in the same frame, below both, brings none back.
@@ -562,9 +778,9 @@ fn a_spent_counted_row_is_forgotten_at_the_landing_that_spends_it() {
     landed(&mut fold, &mut at, &[end, create]);
     assert_eq!(rows(&fold), [(1, 20)]);
     // One row an end: the later row says all the earlier did.
-    landed(&mut fold, &mut at, &[counted(2, 20)]);
+    life(&mut fold, &mut at, 20);
     assert_eq!(rows(&fold), [(2, 20)]);
-    landed(&mut fold, &mut at, &[counted(3, 30)]);
+    life(&mut fold, &mut at, 30);
     assert_eq!(rows(&fold), [(2, 20), (3, 30)]);
     assert_eq!(fold.lowest_start(), Some(Lsn::from_u64(3)));
 }

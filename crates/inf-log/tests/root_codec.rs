@@ -196,14 +196,12 @@ fn a_list_is_bounded_by_the_body_that_holds_it() {
     assert_eq!(refused(&one(4, &ckpt)), body_len(4, 37));
 }
 
+fn drop_body(items: &[(u8, u64)]) -> Vec<u8> {
+    [vec![0; 16], list(items)].concat()
+}
+
 fn drop_of(items: &[(u8, u64)]) -> Vec<u8> {
-    let mut body = vec![0u8; 16];
-    body.extend((items.len() as u32).to_le_bytes());
-    for (kind, name) in items {
-        body.push(*kind);
-        body.extend(name.to_le_bytes());
-    }
-    one(9, &body)
+    one(9, &drop_body(items))
 }
 
 fn lease_of(class: u8, sections: &[u64]) -> Vec<u8> {
@@ -240,6 +238,70 @@ fn code_points_and_order_answer_at_each_edge() {
     assert_eq!(refused(&drop_of(&[(3, 4), (0, 3)])), RootDecodeError::BadKind { edit: 0, kind: 0 });
 }
 
+fn list(items: &[(u8, u64)]) -> Vec<u8> {
+    let mut bytes = (items.len() as u32).to_le_bytes().to_vec();
+    for (kind, name) in items {
+        bytes.push(*kind);
+        bytes.extend(name.to_le_bytes());
+    }
+    bytes
+}
+
+/// The rows of one edit in their order, over both lists of a `ckpt` and a
+/// `lease`'s class: each case fails two rows and the first answers.
+#[test]
+fn an_edit_s_rows_answer_in_order() {
+    let ckpt = |adds: &[(u8, u64)], drops: &[(u8, u64)]| {
+        one(4, &[vec![0; 24], list(adds), list(drops)].concat())
+    };
+    let unsorted = RootDecodeError::Unsorted { edit: 0 };
+    let bad = |kind| RootDecodeError::BadKind { edit: 0, kind };
+    let (good, descending) = ([(1, 1), (3, 1)], [(3, 1), (1, 1)]);
+    assert_eq!(whole(&ckpt(&good, &good)).len(), 1);
+    assert_eq!(refused(&ckpt(&descending, &good)), unsorted, "the first list's order");
+    assert_eq!(refused(&ckpt(&good, &descending)), unsorted, "the second list's order");
+    assert_eq!(refused(&ckpt(&[(9, 1)], &good)), bad(9), "the first list's kinds");
+    assert_eq!(refused(&ckpt(&good, &[(8, 1)])), bad(8), "the second list's kinds");
+    assert_eq!(refused(&ckpt(&descending, &[(8, 1)])), bad(8), "each kind, then each order");
+    // A lease's class is read behind its list's bound and its bytes.
+    let lease = |count: u32, items: &[u8]| {
+        let mut body = [vec![0; 17], count.to_le_bytes().to_vec(), items.to_vec()].concat();
+        body[8] = 9;
+        one(6, &body)
+    };
+    let body_len = RootDecodeError::BodyLen { edit: 0, tag: 6, body_len: 21 };
+    assert_eq!(refused(&lease(1, &[])), body_len);
+    let bound = RootDecodeError::PastBound { row: BoundRow::ListItems, count: 466_028 };
+    assert_eq!(refused(&lease(466_028, &[])), bound);
+    let descending = [5u64.to_le_bytes(), 4u64.to_le_bytes()].concat();
+    assert_eq!(refused(&lease(2, &descending)), RootDecodeError::BadClass { edit: 0, class: 9 });
+}
+
+/// The first faulty edit answers, by its first row, and names its place.
+#[test]
+fn a_refusal_names_its_edit() {
+    let retire = edit(16, &[]);
+    let faults: [(Vec<u8>, RootDecodeError); 5] = [
+        (edit(17, &[]), RootDecodeError::BadTag { edit: 1, tag: 17 }),
+        (edit(16, &[0]), RootDecodeError::BodyLen { edit: 1, tag: 16, body_len: 1 }),
+        (edit(9, &drop_body(&[(5, 1)])), RootDecodeError::BadKind { edit: 1, kind: 5 }),
+        (
+            edit(6, &[4; 21][..]),
+            RootDecodeError::PastBound { row: BoundRow::ListItems, count: 0x0404_0404 },
+        ),
+        (edit(9, &drop_body(&[(3, 1), (3, 1)])), RootDecodeError::Unsorted { edit: 1 }),
+    ];
+    for (fault, refusal) in faults {
+        // A later edit's earlier row does not answer ahead of it.
+        let edits = [retire.clone(), fault, edit(0, &[])].concat();
+        assert_eq!(refused(&frame(AT, 3, &edits)), refusal);
+    }
+    let mut lease = [0u8; 21];
+    lease[8] = 4;
+    let edits = [retire, edit(6, &lease)].concat();
+    assert_eq!(refused(&frame(AT, 2, &edits)), RootDecodeError::BadClass { edit: 1, class: 4 });
+}
+
 #[test]
 fn a_frame_s_own_rows_answer_in_order() {
     let retire = edit(16, &[]);
@@ -258,6 +320,9 @@ fn a_frame_s_own_rows_answer_in_order() {
     assert_eq!(refused(&frame(AT, 2, &pair)), RootDecodeError::OwnNotAlone);
     let pair = [retire.clone(), own].concat();
     assert_eq!(refused(&frame(AT, 2, &pair)), RootDecodeError::OwnNotAlone);
+    // Bytes behind the last edit answer ahead of an `own` that is not alone.
+    let behind = [pair, vec![0]].concat();
+    assert_eq!(refused(&frame(AT, 2, &behind)), RootDecodeError::Trailing { extra_bytes: 1 });
     let trailing = [retire.clone(), vec![0; 3]].concat();
     assert_eq!(refused(&frame(AT, 1, &trailing)), RootDecodeError::Trailing { extra_bytes: 3 });
     // The second edit's header runs past `len`.
@@ -389,6 +454,7 @@ fn a_lease_reads_the_same_frame_at_each_read() {
     let FrameRead::Whole(read) = read_frame(&first, lease.at()) else { panic!("whole") };
     assert_eq!(lease.frame(), read, "the landing's frame is the one a reader reads");
     assert_eq!(read.durable(), AT, "durable is the offset the frame is written at");
+    assert!(format!("{lease:?}").len() < 200, "a lease prints no byte of its buffer");
     assert_eq!(read.length_bytes() as usize, first.len());
 }
 

@@ -42,9 +42,10 @@ mod read;
 mod write;
 
 pub use edit::{ListRefused, ObjectList, RootEdit, SectionList};
+pub(crate) use edit::{OBJECT_ITEM_BYTES, body_fixed_bytes};
 pub use fold::{CountedRow, RootFold, RootOwner, RootSection};
 pub use read::{
-    BoundRow, FailedFrame, FrameRead, RootDecodeError, RootEdits, RootFrame, read_frame,
+    BoundRow, FailedFrame, FrameRead, OutOfPlace, RootDecodeError, RootEdits, RootFrame, read_frame,
 };
 pub use write::{
     PastFrame, RootBatch, RootBufferRefused, RootFrameBuffer, RootFrameBuilder, RootFrameLease,

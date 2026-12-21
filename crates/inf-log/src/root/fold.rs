@@ -9,14 +9,14 @@
 //! | `create` | a section above the mark, with no object; the mark rises |
 //! | `ckpt` | a live section's drops leave and its adds join; its start; its floor, never lowered |
 //! | `drop` | a live section ends |
-//! | `segment` | the tail's segments are named below `upto` |
+//! | `segment` | the tail's segments are named below `upto`, which ascends |
 //! | `yield` | none |
 //!
 //! A name is held dropped only once no live section names it, and stays
-//! until its file is seen deleted. An edit that names a section that is not
-//! live, and a `create` at or below the mark, change no fact: an id at or
-//! below the mark with no live section is ended. A kind this build does not
-//! fold refuses the frame, typed; it is never skipped.
+//! until its file is seen deleted. An id at or below the mark with no live
+//! section is ended. An edit that cannot stand at its place ([`OutOfPlace`])
+//! and a kind this build does not fold each refuse the frame, typed, ahead
+//! of any edit of it: neither is ever skipped.
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
 #![cfg_attr(
     not(test),
@@ -33,8 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use inf_foundation::KeyHashId;
 
 use super::{
-    ObjectList, ObjectRef, ROOT_FORMAT_EPOCH, RootDecodeError, RootEdit, RootEpoch, RootFrame,
-    SectionId,
+    ObjectKind, ObjectList, ObjectRef, OutOfPlace, ROOT_FORMAT_EPOCH, RootDecodeError, RootEdit,
+    RootEpoch, RootFrame, SectionId,
 };
 use crate::lsn::Lsn;
 use crate::record::NsId;
@@ -227,7 +227,7 @@ impl RootFold {
     /// Applies one whole frame: every edit of it, or none.
     ///
     /// # Errors
-    /// `FrameEpoch`, `FormatEpoch` or `UnfoldedKind`, with nothing changed.
+    /// [`RootFold::judge`]'s, with nothing changed.
     pub fn apply(&mut self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError> {
         self.judge(frame)?;
         for edit in frame.edits() {
@@ -236,29 +236,21 @@ impl RootFold {
         Ok(())
     }
 
-    /// The fold's three refusals, read over the whole frame before any
-    /// edit of it lands. A frame's epoch is the owner's at the frame's
-    /// place, and an `own`'s is one above it, 0 before a birth.
-    fn judge(&self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError> {
-        let owner = self.epoch();
-        let own = frame.edits().find_map(|edit| {
-            if let RootEdit::Own { epoch, .. } = edit { Some(epoch) } else { None }
-        });
-        let expected = match (own, owner.0.checked_add(1)) {
-            (None, _) => owner,
-            (Some(_), Some(next)) => RootEpoch(next),
-            // No epoch is one above the last: an `own` there is refused.
-            (Some(_), None) => {
-                return Err(RootDecodeError::FrameEpoch { found: frame.epoch(), expected: owner });
-            }
-        };
-        if frame.epoch() != expected {
-            return Err(RootDecodeError::FrameEpoch { found: frame.epoch(), expected });
-        }
-        if let Some(found) = own.filter(|stated| *stated != expected) {
-            return Err(RootDecodeError::FrameEpoch { found, expected });
-        }
-        for (edit, kind) in (0u32..).zip(frame.edits()) {
+    /// Whether the fold takes `frame`, read over the whole frame ahead of any
+    /// edit's landing. A sender asks it of its sealed frame before the push:
+    /// one frame is in flight, so this fold is the one the frame lands on,
+    /// and a frame an open would refuse is never written.
+    ///
+    /// # Errors
+    /// `FrameEpoch`, then edit by edit `FormatEpoch`, `UnfoldedKind` or
+    /// `OutOfPlace`. `Overrun` where the frame's edits end ahead of its
+    /// count, which no whole frame's do.
+    pub fn judge(&self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError> {
+        self.judge_epoch(frame)?;
+        let mut ahead = Ahead::of(self, frame);
+        let mut edits = frame.edits();
+        for edit in 0..frame.count() {
+            let kind = edits.next().ok_or(RootDecodeError::Overrun { edit })?;
             match kind {
                 RootEdit::Own { format, .. } if format != ROOT_FORMAT_EPOCH => {
                     return Err(RootDecodeError::FormatEpoch { found: format });
@@ -282,8 +274,39 @@ impl RootFold {
                     return Err(RootDecodeError::UnfoldedKind { edit, tag: kind.tag() });
                 }
             }
+            let tag = kind.tag();
+            ahead.place(edit, &kind).map_err(|why| RootDecodeError::OutOfPlace {
+                edit,
+                tag,
+                why,
+            })?;
         }
         Ok(())
+    }
+
+    /// A frame's epoch is the owner's at the frame's place, and an `own`'s is
+    /// one above it, 0 before a birth. An `own` is a frame alone, so it is
+    /// the first edit or none.
+    fn judge_epoch(&self, frame: &RootFrame<'_>) -> Result<(), RootDecodeError> {
+        let owner = self.epoch();
+        let own = frame.edits().next().and_then(|edit| {
+            if let RootEdit::Own { epoch, .. } = edit { Some(epoch) } else { None }
+        });
+        let expected = match (own, owner.0.checked_add(1)) {
+            (None, _) => owner,
+            (Some(_), Some(next)) => RootEpoch(next),
+            // No epoch is one above the last: an `own` there is refused.
+            (Some(_), None) => {
+                return Err(RootDecodeError::FrameEpoch { found: frame.epoch(), expected: owner });
+            }
+        };
+        if frame.epoch() != expected {
+            return Err(RootDecodeError::FrameEpoch { found: frame.epoch(), expected });
+        }
+        match own.filter(|stated| *stated != expected) {
+            Some(found) => Err(RootDecodeError::FrameEpoch { found, expected }),
+            None => Ok(()),
+        }
     }
 
     /// One edit durable at the root's end; then the fold's own step.
@@ -326,11 +349,8 @@ impl RootFold {
         self.forget_spent_rows();
     }
 
-    /// An id is minted once, above the mark.
+    /// `judge` held the id above the mark.
     fn create(&mut self, id: SectionId, section: RootSection) {
-        if self.mark.is_some_and(|mark| id <= mark) {
-            return;
-        }
         self.mark = Some(id);
         self.starts.insert((section.start, id));
         self.sections.insert(id, section);
@@ -344,6 +364,7 @@ impl RootFold {
         adds: &ObjectList<'_>,
         drops: &ObjectList<'_>,
     ) {
+        // `judge` held the section live here and in `end_section`.
         let Some(section) = self.sections.get_mut(&id) else { return };
         for object in drops.iter() {
             if section.objects.remove(&object) {
@@ -375,7 +396,8 @@ impl RootFold {
     /// A name is held dropped only once no live section names it.
     fn hold_dropped(&mut self, left: impl Iterator<Item = ObjectRef>) {
         for object in left {
-            if !self.names(object) {
+            // The plant drops by the edit's own section alone.
+            if cfg!(inf_canary_root_fold_drops_by_section) || !self.names(object) {
                 self.dropped.insert(object);
             }
         }
@@ -399,5 +421,156 @@ impl RootFold {
             }
             same
         });
+    }
+}
+
+/// A frame's edits read one behind another over the fold they would land on:
+/// what the earlier ones change is held here, so the fold is not touched
+/// until the whole frame has passed. Bounded by the frame's own rows.
+struct Ahead<'f> {
+    fold: &'f RootFold,
+    mark: Option<SectionId>,
+    counted: Option<CountedRow>,
+    upto: Lsn,
+    /// Whether each section an edit of the frame made or ended is live.
+    live: BTreeMap<SectionId, bool>,
+    /// The names the frame's earlier edits drop, kept only while a later
+    /// edit adds one.
+    dropped: BTreeSet<ObjectRef>,
+    /// The last edit that adds an object, `None` where none does.
+    last_add: Option<u32>,
+}
+
+impl<'f> Ahead<'f> {
+    fn of(fold: &'f RootFold, frame: &RootFrame<'_>) -> Ahead<'f> {
+        let adds =
+            |edit: &RootEdit<'_>| matches!(edit, RootEdit::Ckpt { adds, .. } if !adds.is_empty());
+        let last_add = (0u32..).zip(frame.edits()).filter(|(_, edit)| adds(edit)).last();
+        Ahead {
+            fold,
+            mark: fold.mark,
+            counted: fold.counted.last().copied(),
+            upto: fold.segments_upto,
+            live: BTreeMap::new(),
+            dropped: BTreeSet::new(),
+            last_add: last_add.map(|(edit, _)| edit),
+        }
+    }
+
+    /// A section live at this place, or the refusal.
+    fn section(&self, section: SectionId) -> Result<(), OutOfPlace> {
+        let landed = || self.fold.sections.contains_key(&section);
+        if self.live.get(&section).copied().unwrap_or_else(landed) {
+            return Ok(());
+        }
+        Err(OutOfPlace::SectionNotLive { section })
+    }
+
+    fn drops(&mut self, edit: u32, objects: impl Iterator<Item = ObjectRef>) {
+        if self.last_add.is_some_and(|last| edit < last) {
+            self.dropped.extend(objects);
+        }
+    }
+
+    /// Whether an add of `object` brings a dropped name back. An extent's
+    /// name may be dropped by one section and added by another that still
+    /// reads it from the tail.
+    fn is_gone(&self, object: &ObjectRef) -> bool {
+        object.kind != ObjectKind::Extent
+            && (self.fold.dropped.contains(object) || self.dropped.contains(object))
+    }
+
+    fn place(&mut self, edit: u32, kind: &RootEdit<'_>) -> Result<(), OutOfPlace> {
+        if let RootEdit::Own { .. } = kind {
+            return Ok(());
+        }
+        let owner = self.fold.owner.map(|owner| owner.epoch).ok_or(OutOfPlace::Unborn)?;
+        match *kind {
+            RootEdit::Counted { epoch, end } => self.count(owner, CountedRow { epoch, end }),
+            RootEdit::Create { section, .. } => {
+                if let Some(mark) = self.mark.filter(|mark| section <= *mark) {
+                    return Err(OutOfPlace::SectionMinted { section, mark });
+                }
+                self.mark = Some(section);
+                self.live.insert(section, true);
+                Ok(())
+            }
+            RootEdit::Ckpt { section, adds, drops, .. } => {
+                self.section(section)?;
+                if let Some(object) = adds.iter().find(|object| self.is_gone(object)) {
+                    return Err(OutOfPlace::AddsDropped { object });
+                }
+                self.drops(edit, drops.iter());
+                Ok(())
+            }
+            RootEdit::Drop { section, drops, .. } => {
+                self.section(section)?;
+                self.live.insert(section, false);
+                self.drops(edit, drops.iter());
+                if let Some(landed) = self.fold.section(section) {
+                    self.drops(edit, landed.objects());
+                }
+                Ok(())
+            }
+            RootEdit::Segment { upto } => {
+                if upto <= self.upto {
+                    return Err(OutOfPlace::SegmentNamed { upto, named: self.upto });
+                }
+                self.upto = upto;
+                Ok(())
+            }
+            RootEdit::Yield { epoch } if epoch != owner => Err(OutOfPlace::YieldEpoch { epoch }),
+            // The rest `judge` refused by their kind, ahead of their place.
+            RootEdit::Own { .. }
+            | RootEdit::Yield { .. }
+            | RootEdit::Fork { .. }
+            | RootEdit::Lease { .. }
+            | RootEdit::Release { .. }
+            | RootEdit::Expire { .. }
+            | RootEdit::Hold { .. }
+            | RootEdit::Unhold { .. }
+            | RootEdit::Reserve { .. }
+            | RootEdit::Swept { .. }
+            | RootEdit::Retire => Ok(()),
+        }
+    }
+
+    /// An owner's one `counted` closes the epoch before its own, at an end no
+    /// lower than the last row's: what a row states durable is never cut.
+    fn count(&mut self, owner: RootEpoch, row: CountedRow) -> Result<(), OutOfPlace> {
+        let behind = |last: CountedRow| row.epoch <= last.epoch || row.end < last.end;
+        if row.epoch.0.checked_add(1) != Some(owner.0) || self.counted.is_some_and(behind) {
+            return Err(OutOfPlace::CountedOrder { epoch: row.epoch, end: row.end });
+        }
+        self.counted = Some(row);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FrameRead, RootBatch, RootFrameBuffer, read_frame};
+    use super::*;
+
+    /// No epoch is one above the last, so no `own` stands behind it: not one
+    /// that wraps to 0, and not one that states the last again.
+    #[test]
+    fn no_own_stands_behind_the_last_epoch() {
+        let mut fold = RootFold::new();
+        let (nonce, key_hash) = ([7; 16], KeyHashId::from_u64(1));
+        let last = RootEpoch(u32::MAX);
+        fold.owner = Some(RootOwner { epoch: last, nonce, format: ROOT_FORMAT_EPOCH, key_hash });
+        let mut buffer = RootFrameBuffer::reserve().unwrap();
+        for epoch in [RootEpoch(0), last] {
+            let own = [RootEdit::Own { epoch, nonce, format: ROOT_FORMAT_EPOCH, key_hash }];
+            let mut builder = buffer.begin(0, epoch);
+            builder.append(&RootBatch::new(&own).unwrap()).unwrap();
+            let lease = builder.seal().unwrap();
+            let FrameRead::Whole(frame) = read_frame(lease.bytes(), 0) else { panic!("whole") };
+            let refusal = RootDecodeError::FrameEpoch { found: epoch, expected: last };
+            assert_eq!(fold.apply(&frame), Err(refusal));
+            assert_eq!(fold.epoch(), last);
+            buffer = lease.release();
+        }
     }
 }

@@ -15,6 +15,7 @@
 )]
 
 use std::collections::TryReserveError;
+use std::fmt;
 
 use inf_simd::crc32c;
 
@@ -108,9 +109,15 @@ const RESIDENT_FILL: u8 = 0xA5;
 /// bytes reserved and written once, so no page of it is first touched by a
 /// frame. A boxed slice never reallocates, so a lease's bytes keep their
 /// address from the seal to the release.
-#[derive(Debug)]
 pub struct RootFrameBuffer {
     bytes: Box<[u8]>,
+}
+
+// The three states print what they are and never the buffer's bytes.
+impl fmt::Debug for RootFrameBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootFrameBuffer").finish_non_exhaustive()
+    }
 }
 
 impl RootFrameBuffer {
@@ -153,7 +160,6 @@ impl RootFrameBuffer {
 
 /// A frame being built: its content is fixed batch by batch, and nothing
 /// reads it until its seal.
-#[derive(Debug)]
 pub struct RootFrameBuilder {
     bytes: Box<[u8]>,
     at: u64,
@@ -161,6 +167,15 @@ pub struct RootFrameBuilder {
     length: usize,
     count: u32,
     own: bool,
+}
+
+impl fmt::Debug for RootFrameBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let RootFrameBuilder { bytes: _, at, epoch, length, count, own: _ } = self;
+        let mut out = f.debug_struct("RootFrameBuilder");
+        out.field("at", at).field("epoch", epoch).field("length", length).field("count", count);
+        out.finish_non_exhaustive()
+    }
 }
 
 impl RootFrameBuilder {
@@ -231,14 +246,25 @@ fn sealed_len(length: u32) -> Option<u32> {
 /// A sealed frame: the lease on the buffer from the push to the landing.
 /// It has no writer and is not `Clone`, so each resend reads the same bytes
 /// at the same offset, and the landing hands the fold the frame the
-/// encoder took.
-#[derive(Debug)]
+/// encoder took. It owns the buffer: a lease dropped while a write of it is
+/// in flight frees the bytes the kernel still reads, so its holder keeps it
+/// until that write's terminal completion and then releases it.
+#[must_use = "a lease dropped while its write is in flight frees the bytes the kernel reads"]
 pub struct RootFrameLease {
     bytes: Box<[u8]>,
     at: u64,
     epoch: RootEpoch,
     length: usize,
     count: u32,
+}
+
+impl fmt::Debug for RootFrameLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let RootFrameLease { bytes: _, at, epoch, length, count } = self;
+        let mut out = f.debug_struct("RootFrameLease");
+        out.field("at", at).field("epoch", epoch).field("length", length).field("count", count);
+        out.finish_non_exhaustive()
+    }
 }
 
 impl RootFrameLease {

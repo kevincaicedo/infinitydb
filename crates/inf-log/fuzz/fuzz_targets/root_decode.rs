@@ -1,7 +1,10 @@
 //! Root frame fuzz target (ADR-0225 D2): the root is boot-path input, so
 //! the one reader of its frames and the fold behind it take arbitrary bytes
 //! without panic. The input is a file's bytes from a frame's place on; each
-//! whole frame's place is followed by the next. Oracles:
+//! whole frame's place is followed by the next. Each input is read twice, as
+//! it is and with every frame's checksum set true: a mutation keeps no
+//! checksum, so without the second read no edit lands behind an `own`.
+//! Oracles:
 //!
 //! 1. Every place answers a frame, a failed frame or a named error.
 //! 2. Canonicality: a frame that reads whole re-encodes to its own bytes,
@@ -11,19 +14,21 @@
 //!    bytes are refused, `DurableAhead`.
 //! 5. The fold takes each whole frame or refuses it with nothing changed,
 //!    and what it derives agrees with what it holds: the lowest live start,
-//!    each named object, one `counted` row an end.
+//!    each named object, one `counted` row an end, and no image, delta or
+//!    tier file both named and dropped.
 //!
 //! It shares the codec, so it is the codec's consistency; the evidence of
-//! the bytes is the hand-written vectors of `tests/root_vectors.rs`, which
-//! are this target's seeds.
+//! the bytes is the known answers of `tests/root_vectors.rs`, which are this
+//! target's seeds.
 #![no_main]
 
 use std::cell::Cell;
 
 use inf_log::root::{
-    FrameRead, ListRefused, ObjectList, ObjectRef, RootBatch, RootDecodeError, RootEdit, RootFold,
-    RootFrame, RootFrameBuffer, SectionId, SectionList, read_frame,
+    FrameRead, ListRefused, ObjectKind, ObjectList, ObjectRef, RootBatch, RootDecodeError,
+    RootEdit, RootFold, RootFrame, RootFrameBuffer, SectionId, SectionList, read_frame,
 };
+use inf_simd::crc32c;
 use libfuzzer_sys::fuzz_target;
 
 /// Frames one input is walked through: a bound on the work an input buys.
@@ -91,11 +96,33 @@ fn derived_agree(fold: &RootFold) {
     for (_, section) in fold.sections() {
         assert!(section.objects().all(|object| fold.names(object)), "a named object is named");
     }
+    for object in fold.dropped().filter(|object| object.kind != ObjectKind::Extent) {
+        assert!(!fold.names(object), "a dropped name is named");
+    }
     let rows = fold.counted();
     assert!(rows.windows(2).all(|pair| pair[0].end != pair[1].end), "one row an end");
 }
 
-fuzz_target!(|data: &[u8]| {
+/// The input with the checksum of each frame place set to its bytes' own, as
+/// far as the places' stated lengths lead.
+fn checksummed(data: &[u8]) -> Vec<u8> {
+    let mut bytes = data.to_vec();
+    let mut rest = &mut bytes[..];
+    for _ in 0..FRAMES_MAX {
+        let Some(len) = rest.get(4..8).and_then(|len| len.try_into().ok()) else { break };
+        let end = (u32::from_le_bytes(len) as usize).saturating_add(12);
+        if end > rest.len() {
+            break;
+        }
+        let (frame, behind) = std::mem::take(&mut rest).split_at_mut(end);
+        let crc = crc32c(&frame[12..]);
+        frame[8..12].copy_from_slice(&crc.to_le_bytes());
+        rest = behind;
+    }
+    bytes
+}
+
+fn walk(data: &[u8]) {
     let mut fold = RootFold::new();
     let mut rest = data;
     for _ in 0..FRAMES_MAX {
@@ -119,4 +146,9 @@ fuzz_target!(|data: &[u8]| {
         }
         rest = behind;
     }
+}
+
+fuzz_target!(|data: &[u8]| {
+    walk(data);
+    walk(&checksummed(data));
 });

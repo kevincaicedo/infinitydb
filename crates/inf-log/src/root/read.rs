@@ -17,10 +17,12 @@ use inf_simd::crc32c;
 
 use super::edit::{EditFault, parse_edit};
 use super::{
-    ROOT_EDIT_HEADER_BYTES, ROOT_FRAME_HEADER_BYTES, ROOT_FRAME_LEN_MAX, ROOT_FRAME_LEN_MIN,
-    ROOT_FRAME_MAGIC, ROOT_FRAME_UNCOUNTED_BYTES, RootEdit, RootEpoch,
+    ObjectRef, ROOT_EDIT_HEADER_BYTES, ROOT_FRAME_HEADER_BYTES, ROOT_FRAME_LEN_MAX,
+    ROOT_FRAME_LEN_MIN, ROOT_FRAME_MAGIC, ROOT_FRAME_UNCOUNTED_BYTES, RootEdit, RootEpoch,
+    SectionId,
 };
 use crate::limits::ROOT_FRAME_EDITS_MAX;
+use crate::lsn::Lsn;
 
 /// What stands where a frame begins.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -58,6 +60,31 @@ pub enum BoundRow {
     ListItems,
 }
 
+/// Why an edit cannot stand at its place, over the facts the edits ahead of
+/// it left. No writer sends one, so a frame that holds one is a writer's
+/// breach or bytes at another frame's place: the fold refuses it, and never
+/// reads it as an edit that changes nothing.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum OutOfPlace {
+    /// An edit ahead of the root's birth: the first edit of a root is an
+    /// `own`.
+    Unborn,
+    /// A `create` at or below the mark: an id is minted once, above it.
+    SectionMinted { section: SectionId, mark: SectionId },
+    /// A `ckpt` or a `drop` of a section that is not live.
+    SectionNotLive { section: SectionId },
+    /// A `ckpt` that adds an image, a delta or a tier file already dropped:
+    /// its file is a reclaimer's to delete. An extent is not judged.
+    AddsDropped { object: ObjectRef },
+    /// A `counted` of another epoch than the one before the owner's, of an
+    /// epoch a row already closed, or of an end below the last row's.
+    CountedOrder { epoch: RootEpoch, end: Lsn },
+    /// A `segment` that is not above the segments already named.
+    SegmentNamed { upto: Lsn, named: Lsn },
+    /// A `yield` of another epoch than the owner's.
+    YieldEpoch { epoch: RootEpoch },
+}
+
 /// Why a whole frame is refused: each a typed refusal of the open, with
 /// nothing read past it and nothing changed. `edit` is the edit's index in
 /// its frame.
@@ -93,6 +120,9 @@ pub enum RootDecodeError {
     UnfoldedKind { edit: u32, tag: u8 },
     /// The fold's: an `own` whose format epoch this build does not read.
     FormatEpoch { found: u32 },
+    /// The fold's: an edit that cannot stand at its place. It is never
+    /// skipped.
+    OutOfPlace { edit: u32, tag: u8, why: OutOfPlace },
 }
 
 /// A whole frame: its header's fields and its edits, read in place. Its
@@ -185,7 +215,8 @@ impl<'a> Iterator for RootEdits<'a> {
         self.left = self.left.checked_sub(1)?;
         let (tag, body, rest) = split_edit(self.rest)?;
         self.rest = rest;
-        // A whole frame's edits parsed once already: no fault is left.
+        // A whole frame's edits parsed once already: no fault is left. The
+        // fold refuses a walk that ends ahead of the frame's count.
         parse_edit(tag, body).ok()
     }
 }
@@ -210,7 +241,10 @@ fn split_edit(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// Reads the frame at a place. `bytes` are the file's bytes from that place
-/// to its end, and `at` is the place's offset in the file.
+/// to its end, and `at` is the place's offset in the file. A caller that
+/// reads the file by windows hands `ROOT_FRAME_BYTES_MAX` bytes or all that
+/// remain, whichever is fewer: a shorter window reads `LenPastEnd` over a
+/// whole frame, and the open would cut it as torn.
 #[must_use]
 pub fn read_frame(bytes: &[u8], at: u64) -> FrameRead<'_> {
     let frame = match framed(bytes) {

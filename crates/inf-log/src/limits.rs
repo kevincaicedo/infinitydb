@@ -2,7 +2,9 @@
 
 use inf_foundation::bounded::{Cap, CapFill};
 
-use crate::root::{ROOT_EDIT_HEADER_BYTES, ROOT_FRAME_HEADER_BYTES};
+use crate::root::{
+    OBJECT_ITEM_BYTES, ROOT_EDIT_HEADER_BYTES, ROOT_FRAME_HEADER_BYTES, body_fixed_bytes,
+};
 use crate::staging::MAX_FRAMES_IN_FLIGHT;
 use crate::tier::{ROUND_OPS_MAX, TIER_BATCH_FRAMES, TIER_BATCH_PAYLOAD_BYTES, TIER_FRAME_BYTES};
 
@@ -250,6 +252,13 @@ pub const SIM_DISK_CALLS_LOGGED_MAX: usize = 1 << 16;
 /// reader import it. Crossing: at the encoder a typed refusal,
 /// `PastFrame::Bytes`: no batch past it exists, and what its commander then
 /// does is that commander's. At the reader a failed frame, `FailedFrame::Len`.
+///
+/// It is also the bound of two steps that take a frame whole: the fold's
+/// landing of its edits, and the judge a sender asks of its sealed frame
+/// before the push. Each is one step of work in the frame's bytes, tens of
+/// milliseconds at the row for a list of names: a stated limit, this row's,
+/// until the fold keeps a section's names as one sorted run and lands a
+/// frame a slice at a time.
 pub const ROOT_FRAME_BYTES_MAX: u32 = 4 << 20;
 
 /// The edits one root frame holds (ADR-0225 D2). Owner: the root's codec.
@@ -257,8 +266,24 @@ pub const ROOT_FRAME_BYTES_MAX: u32 = 4 << 20;
 /// reader a typed refusal of the open, `PastBound` on the edits' row.
 pub const ROOT_FRAME_EDITS_MAX: u32 = 4_096;
 
+/// An edit's bytes with every list empty, by its tag: the edit table's own
+/// row, so a table that moves moves the rows below with it. A tag outside
+/// the closed set answers a length no row holds.
+const fn root_edit_bytes(tag: u8) -> u32 {
+    match body_fixed_bytes(tag) {
+        Some(body_bytes) => ROOT_EDIT_HEADER_BYTES + body_bytes,
+        None => u32::MAX,
+    }
+}
+
 /// A `drop` edit with no object: its header and its body's fixed part.
-const ROOT_DROP_EDIT_BYTES: u32 = ROOT_EDIT_HEADER_BYTES + 20;
+const ROOT_DROP_EDIT_BYTES: u32 = root_edit_bytes(9);
+
+/// An `own`: the largest edit that holds no list.
+const ROOT_OWN_EDIT_BYTES: u32 = root_edit_bytes(1);
+
+/// A `ckpt` that names one image in and one out.
+const ROOT_CKPT_IMAGES_EDIT_BYTES: u32 = root_edit_bytes(4) + 2 * OBJECT_ITEM_BYTES;
 
 /// The items one list of a root edit holds: the most a `drop` alone in a
 /// frame holds, nine bytes an object. Owner: the root's codec. Crossing: at
@@ -266,14 +291,15 @@ const ROOT_DROP_EDIT_BYTES: u32 = ROOT_EDIT_HEADER_BYTES + 20;
 /// no more; at the reader a typed refusal of the open, `PastBound` on the
 /// list's row.
 pub const ROOT_LIST_ITEMS_MAX: u32 =
-    (ROOT_FRAME_BYTES_MAX - ROOT_FRAME_HEADER_BYTES - ROOT_DROP_EDIT_BYTES) / 9;
+    (ROOT_FRAME_BYTES_MAX - ROOT_FRAME_HEADER_BYTES - ROOT_DROP_EDIT_BYTES) / OBJECT_ITEM_BYTES;
 
 const _: () = assert!(ROOT_LIST_ITEMS_MAX == 466_027, "the list row is the drop's own");
 const _: () = assert!(
-    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * 37 <= ROOT_FRAME_BYTES_MAX,
+    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * ROOT_OWN_EDIT_BYTES <= ROOT_FRAME_BYTES_MAX,
     "a frame of the largest fixed edit at every place is inside the byte row"
 );
 const _: () = assert!(
-    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * 55 <= ROOT_FRAME_BYTES_MAX,
+    ROOT_FRAME_HEADER_BYTES + ROOT_FRAME_EDITS_MAX * ROOT_CKPT_IMAGES_EDIT_BYTES
+        <= ROOT_FRAME_BYTES_MAX,
     "a commit that names an image in and out at every section is inside the byte row"
 );

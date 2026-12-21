@@ -1,4 +1,4 @@
-//! The root frame's known answers: byte strings written from the format's
+//! The root frame's known answers: byte strings composed from the format's
 //! table, field by field, and not by the encoder. The encoder must write
 //! each whole frame and the reader must answer each string. The test shares
 //! the format's consts with the codec and nothing else, so it is evidence of
@@ -17,8 +17,8 @@
 use inf_foundation::KeyHashId;
 use inf_log::root::{
     BoundRow, FailedFrame, FrameRead, LeaseClass, ListRefused, ObjectKind, ObjectList, ObjectName,
-    ObjectRef, RootBatch, RootDecodeError, RootEdit, RootEpoch, RootFrameBuffer, SectionId,
-    SectionList, read_frame,
+    ObjectRef, RootBatch, RootDecodeError, RootEdit, RootEpoch, RootFold, RootFrameBuffer,
+    SectionId, SectionList, read_frame,
 };
 use inf_log::{Lsn, NsId, SegmentId};
 
@@ -143,6 +143,34 @@ const WHOLE: &[Vector] = &[
         ),
     ),
 ];
+
+/// A root of nine frames and two lives, so a seed holds edits that land one
+/// behind another: a birth, two sections, two segments' names, two commits, a
+/// leave, and an open's batch that ends one section and makes another.
+const ROOT: Vector = (
+    "root",
+    0,
+    concat!(
+        "49524631350000007e17bb7d01000000000000000000000001000000012000000001000000000102",
+        "030405060708090a0b0c0d0e0f040000008877665544332211495246315b00000092994e30010000",
+        "00410000000000000003000000020c00000000000000000000000000000003180000000000000000",
+        "00000000000000000000001100000000000000031800000001000000000000000000000000000000",
+        "1200000000000000495246311d000000c789de6c01000000a800000000000000010000000e080000",
+        "0000000000010000004952463175000000a6d497d401000000d10000000000000002000000043200",
+        "0000000000000000000040000000000000000068e5cf8b0100000200000001000000000100000003",
+        "0100000001000000000000000429000000010000000000000040000000000000000068e5cf8b0100",
+        "000100000001000000000100000000000000495246311d00000068df825101000000520100000000",
+        "0000010000000e080000000000000002000000495246315000000047425094010000007b01000000",
+        "00000001000000043b00000000000000000000001000000001000000f469e5cf8b01000001000000",
+        "0102000000010000000200000001000000000100000003010000000100000049524631190000003b",
+        "20339101000000d701000000000000010000000f0400000001000000495246313500000032e02581",
+        "02000000fc0100000000000001000000012000000002000000000102030405060708090a0b0c0d0e",
+        "0f04000000887766554433221149524631600000004f3acb07020000003d02000000000000030000",
+        "00020c000000010000008000000001000000091d0000000100000000000000800000000100000001",
+        "00000003030000000100000003180000000200000000000000800000000100000012000000000000",
+        "00",
+    ),
+);
 
 const FAILED: &[Vector] = &[
     ("short-header", 4096, "495246311d0000000054bb89070000000010000000000000010000"),
@@ -410,13 +438,49 @@ fn the_vectors_hold_one_a_tag_one_a_failed_frame_and_one_a_named_error() {
 #[test]
 fn the_fuzz_seeds_are_the_vectors() {
     let seeds = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpora/root_decode");
-    let vectors = WHOLE.iter().chain(FAILED).chain(REFUSED);
+    let vectors = WHOLE.iter().chain([&ROOT]).chain(FAILED).chain(REFUSED);
     for &(name, _, hex) in vectors.clone() {
         let seed = std::fs::read(seeds.join(name)).unwrap_or_else(|e| panic!("seed {name}: {e}"));
         assert_eq!(seed, bytes(hex), "seed {name} is its vector");
     }
     let listed = std::fs::read_dir(&seeds).expect("the seed directory").count();
     assert_eq!(listed, vectors.count(), "a seed a vector and no other file");
+}
+
+/// The root's frames read whole one behind another, and the fold holds the
+/// facts their bytes state.
+#[test]
+fn the_root_s_frames_fold_to_what_their_bytes_state() {
+    let root = bytes(ROOT.2);
+    let (mut fold, mut at, mut frames) = (RootFold::new(), 0usize, 0);
+    while at < root.len() {
+        let FrameRead::Whole(frame) = read_frame(&root[at..], at as u64) else {
+            panic!("frame {frames}: {:?}", read_frame(&root[at..], at as u64));
+        };
+        assert_eq!(fold.apply(&frame), Ok(()), "frame {frames}");
+        at += frame.length_bytes() as usize;
+        frames += 1;
+    }
+    assert_eq!((frames, fold.edits_landed()), (9, 14));
+    assert_eq!(fold.epoch(), RootEpoch(2));
+    assert_eq!(fold.segments_upto(), position(2, 0));
+    let sections: Vec<_> = fold
+        .sections()
+        .map(|(id, section)| {
+            (id.0, section.namespace().0, section.start(), section.floor_unix_ms())
+        })
+        .collect();
+    assert_eq!(
+        sections,
+        [(0, 17, position(1, 0x10), 1_700_000_000_500), (2, 18, position(1, 0x80), 0)]
+    );
+    let image = |counter| object(ObjectKind::Image, 1, counter);
+    let file = |counter| object(ObjectKind::TierFile, 1, counter);
+    let named: Vec<_> = fold.sections().flat_map(|(_, section)| section.objects()).collect();
+    assert_eq!(named, [image(2)]);
+    assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(0), file(1), file(3)]);
+    let rows: Vec<_> = fold.counted().iter().map(|row| (row.epoch.0, row.end)).collect();
+    assert_eq!(rows, [(0, position(0, 0)), (1, position(1, 0x80))]);
 }
 
 /// An edit's lists as a sender holds them: items, not a frame's bytes.
