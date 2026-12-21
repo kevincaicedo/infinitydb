@@ -1320,6 +1320,70 @@ const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNE
 const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
 const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
 
+/// Edits a root frame of more than one batch holds (ADR-0220 D9's 64, read as nothing sent
+/// ahead of a barrier). A batch above it is a frame alone. Unit: edits in a frame. Owner: the
+/// root lane's content rule, a cell. Crossing: pacing, the next batch waits for the next frame.
+pub const ROOT_EDITS_IN_FLIGHT: u32 = 64;
+
+/// Bytes of a root frame encoded in one MAINTAIN slice: a build is bounded work a slice,
+/// 30 to 60 µs at 1 to 2 GB/s. A batch is appended whole, so a slice passes the row only by
+/// one batch that alone is above it. Unit: bytes a slice. Owner: the root lane, a cell.
+/// Crossing: a continuation, the build goes on in the next slice with no park between two.
+pub const ROOT_BUILD_BYTES_SLICE: u32 = 64 * 1024;
+
+/// MAINTAIN slices a failed root chain waits before its frame is pushed again: the swap's
+/// back-off, one const for both. Unit: slices. Owner: the root lane, a cell. Crossing: the
+/// lane is held, and its resend waits the hold's pace besides (`ROOT_HOLD_PROBE_MS`).
+pub const ROOT_BACKOFF_SLICES: u32 = crate::ckpt::RETRY_BACKOFF_SLICES;
+
+/// The least time between two pushes of a held root frame. The pace is the greater of this
+/// and twice the probe's charge at `Checkpoint`'s rate on each budgeted axis, so a held lane
+/// takes at most half the class's rate. Unit: milliseconds by the loop clock. Owner: the root
+/// lane, a cell. Crossing: pacing, the probe waits for the first slice past it; a hold
+/// outlasts the return of space by one pace and one park at most.
+pub const ROOT_HOLD_PROBE_MS: u64 = 1_000;
+
+/// Driver ops one root lane issues in a life: its token sequence, 56 bits of a completion
+/// token. Unit: ops a life of a cell. Owner: the root lane. Crossing: a fail-stop at the last
+/// value, never a reused token; 10⁵ years away at 3,300 ops a second.
+pub const ROOT_LANE_OPS_MAX: u64 = (1 << 56) - 1;
+
+/// The ring's shares, each bound its commander's own: the checkpoint's commit; the rotor's
+/// `segment`, one prealloc ahead and a rotation that catches it; a DDL's `create` under the
+/// node's one ticket; a `drop` for each live tombstone; the open's `own` and one batch at a
+/// time; a `yield`.
+const ROOT_COMMANDED_SHARES: [usize; 6] = [1, 2, 1, crate::control::DROPPED_NS_MAX, 2, 1];
+
+/// Batches commanded to a cell's root lane and not durable. Under the shares the ring is
+/// never full. Unit: batches a cell. Owner: the root lane's ring, built with it. Crossing: a
+/// typed refusal, `RootRefused::Full`, to the commander: nothing is queued and no ordinal is
+/// spent; `root_commanded_full` counts it.
+pub const ROOT_COMMANDED_MAX: u32 = 263;
+
+/// The ring's cap: `ROOT_COMMANDED_MAX` entries under the census name `root-commanded`,
+/// filled while the cell serves.
+pub const ROOT_COMMANDED: Cap =
+    Cap::entries::<ROOT_COMMANDED_MAX>("root-commanded", CapFill::Serving);
+
+const _: () = {
+    let mut sum = 0;
+    let mut index = 0;
+    while index < ROOT_COMMANDED_SHARES.len() {
+        sum += ROOT_COMMANDED_SHARES[index];
+        index += 1;
+    }
+    assert!(sum == ROOT_COMMANDED_MAX as usize, "the ring holds every commander's share");
+};
+// A frame of more than one batch is inside the edits' row, and a build slice inside a frame.
+const _: () = assert!(
+    ROOT_EDITS_IN_FLIGHT <= inf_log::limits::ROOT_FRAME_EDITS_MAX,
+    "a frame of several batches is inside the edits' row"
+);
+const _: () = assert!(
+    ROOT_BUILD_BYTES_SLICE <= inf_log::limits::ROOT_FRAME_BYTES_MAX,
+    "a build slice is inside a frame"
+);
+
 #[cfg(test)]
 mod tests {
     use super::ACK_WAKES_PER_TURN;

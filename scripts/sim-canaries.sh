@@ -3131,10 +3131,17 @@ ordered_rows=(
   # A root frame's `len` counts the bytes after `crc` (ADR-0225 D2). Planted, the encoder
   # counts it from `crc`, four bytes more: the hand-written vectors read another string.
   "inf_canary_root_frame_len crate-test inf-log test:root_vectors root_frame_vectors THE ENCODER WRITES ANOTHER STRING THAN THE TABLE HOLDS"
+  # A root frame of more than one batch holds at most 64 edits (ADR-0225 D5). Planted, the
+  # lane's content rule has no row: 65 single edits commanded together are one frame.
+  "inf_canary_root_lane_coalesce_past crate-test inf-server lib a_frame_of_several_batches_holds_at_most_the_row A FRAME OF SEVERAL BATCHES PASSED THE ROW"
   # A list's items ascend strictly, so a batch has one encoding (ADR-0225 D2). Planted, the
   # reader accepts a list in any order: the seed kept for it reads whole, and no sender's
   # edits encode to it.
   "inf_canary_root_list_descending crate-test inf-log test:root_vectors a_whole_frame_re_encodes_to_its_own_bytes A WHOLE FRAME RE-ENCODES TO OTHER BYTES"
+  # A root chain that fails outside the space class stops the node, and nothing is sent again
+  # (ADR-0225 D5). Planted, an EIO is classed as space, so its frame would be held and pushed
+  # again over a cache that is no evidence.
+  "inf_canary_root_stop_class_resent crate-test inf-server lib an_errno_has_one_class AN ERRNO OUTSIDE THE SPACE CLASS HOLDS"
   # A .SCAN statement is exact or restarts (ADR-0141 D5, A1.2): planted, a boundary position
   # is honoured across a replacement of its table.
   "inf_canary_scan_boundary_instance_ignored crate-test inf-store test:scan_exactness a_scan_statement_is_exact_or_restarts a position honoured by a table that did not issue it"

@@ -36,6 +36,10 @@ mod process_info;
 mod pubsub;
 mod readahead;
 mod recover;
+// No plane starts a lane until the swap's site is deleted: the attribute goes with the
+// first caller, and what the compiler then names unused is decided item by item.
+#[cfg_attr(not(test), expect(dead_code, reason = "no plane starts a root lane yet"))]
+mod root_lane;
 mod tier_cell;
 mod tier_retire;
 mod topology;

@@ -111,3 +111,31 @@ Verified by: the segment-lifecycle direct-mode tests (tempdir, real
 `O_DIRECT`), the `m2-durable` DST scenarios with `Direct` segments on
 the sim disk (zero-fill slices, barrier, power cuts in between), and the
 crash-matrix `fua_in_flight` rows.
+
+## `src/log_bytes.rs` — `root_frame` (ADR-0225 D5)
+
+Fifth `unsafe` block, same contract class: `StableBytes::new` over a
+sealed root frame for the `LogWrite` of the root lane's chain. The proof
+is the lease's custody in the lane's states:
+
+1. The bytes are one boxed slice (`inf_log::root::RootFrameBuffer`),
+   reserved whole at the lane's construction: it cannot reallocate, and
+   moving the lane's state never moves its heap storage.
+2. A sealed frame has no writer: `seal` consumes the builder, and
+   `RootFrameLease` offers no mutable access, so a resend pushes the same
+   bytes.
+3. The lease is freed only by `release`. The lane holds it by value in
+   `FrameSent` from the push to the sync token's completion, which is the
+   chain's last in every outcome, and in `FrameOwed` between two pushes,
+   with no op in flight. It frees it at a landing, and at a stop's close
+   of a held frame, which is taken from `FrameOwed` alone.
+4. A lane is dropped as its cell's plane is: no end of a cell's thread
+   frees the plane over an op in its ring (`zero_window`, point 3).
+
+No plane starts a lane yet, so point 4 has no site to read: the change
+that gives the lane its owner holds it in the plane, and says so here.
+
+Verified by: the lane's table test and its property test against a
+plain reference (`root_lane::tests`), which push every frame through
+this construction and read the op's length; no kernel reads the bytes
+until a plane starts a lane.
