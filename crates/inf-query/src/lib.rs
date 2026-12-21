@@ -23,6 +23,7 @@
 
 pub mod access;
 pub mod cursor;
+pub mod filter;
 pub mod leg;
 pub mod limits;
 pub mod merge;

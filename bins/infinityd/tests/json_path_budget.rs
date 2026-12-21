@@ -25,6 +25,8 @@
     reason = "test target: the node's stderr file, not cell code (ADR-0144 D5)"
 )]
 
+#[path = "support/info_cells.rs"]
+mod info_cells;
 #[path = "support/node.rs"]
 mod node;
 
@@ -142,22 +144,9 @@ impl Server {
     }
 
     /// The counter `name` of each cell, summed; `None` when a cell's `INFO`
-    /// has no such line. The counter is the cell's own, so one connection is
-    /// read on each cell; 64 tries a cell reach it.
+    /// has no such line.
     fn cells_summed(&self, name: &str) -> Option<u64> {
-        let mut counts = [None; CELLS];
-        for _ in 0..64 * CELLS {
-            let stats = self.connect().text(&[b"INFO"]);
-            let field = |name: &str| {
-                stats.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
-            };
-            let cell = usize::try_from(field("cell:").expect("INFO names its cell")).expect("cell");
-            counts[cell] = Some(field(name));
-            if counts.iter().all(Option::is_some) {
-                return counts.into_iter().map(|count| count.expect("read above")).sum();
-            }
-        }
-        panic!("256 connections left a cell unreached: {counts:?}");
+        info_cells::cells_summed::<CELLS>(name, || self.connect().text(&[b"INFO"]))
     }
 }
 

@@ -1,7 +1,8 @@
 //! JSONPath subset text parser (M3-S08): hand-rolled, single left-to-
 //! right pass, iterative — no recursion anywhere (the L9 decoder rule;
 //! `Descend` binds exactly one following selector, so nesting never
-//! exceeds one level and is handled by a flag, not a stack). Grammar
+//! exceeds one level and is handled by a flag, not a stack; a filter's
+//! nesting is `filter.rs`'s explicit stack). Grammar
 //! authority: `infinitydb/docs/jsonpath-subset.md`; typed errors carry
 //! the byte offset like `JsonParseError`.
 // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
@@ -16,37 +17,67 @@
 )]
 
 use super::ast::{Member, PathAst, Segment, SliceSpec};
+use super::filter::FilterAst;
 use super::{PathError, PathErrorKind, SEGMENTS_MAX, UNION_MEMBERS_MAX};
 
 fn err<T>(offset: usize, kind: PathErrorKind) -> Result<T, PathError> {
     Err(PathError { offset, kind })
 }
 
+/// What one step of the segment loop read: a plain segment, or a filter
+/// (`[?(…)]`, `..[?(…)]`) where the caller takes filters.
+pub(super) enum Piece {
+    Segment(Segment),
+    Filter { descend: bool, filter: FilterAst },
+}
+
 /// Parse `text` (already length-capped and UTF-8-validated by
 /// `compile`) into an AST. Mode detection per grammar §1.
+/// A filter is refused, `FilterNotAllowed`: `PathAst` has no filter variant.
 pub(crate) fn parse(text: &[u8]) -> Result<PathAst, PathError> {
+    let mut segments = Vec::new();
+    let legacy = parse_pieces(text, false, |at, piece| match piece {
+        Piece::Segment(segment) => {
+            segments.push(segment);
+            Ok(())
+        }
+        Piece::Filter { .. } => err(at, PathErrorKind::FilterNotAllowed),
+    })?;
+    Ok(PathAst { legacy, segments })
+}
+
+/// The segment loop both parses share: each piece is handed to `take` with
+/// its offset; `filters` says whether a `[?(` is read or refused. Returns
+/// the mode.
+pub(super) fn parse_pieces(
+    text: &[u8],
+    filters: bool,
+    mut take: impl FnMut(usize, Piece) -> Result<(), PathError>,
+) -> Result<bool, PathError> {
     let legacy = text.first() != Some(&b'$');
     let mut at = usize::from(!legacy);
-    let mut segments = Vec::new();
     // Legacy roots: "" and "." are the root itself.
     if legacy && (text.is_empty() || text == b".") {
-        return Ok(PathAst { legacy, segments });
+        return Ok(legacy);
     }
+    let mut count = 0usize;
     // A legacy path may open with a bare shorthand name ("foo.bar").
     if legacy && at == 0 && starts_shorthand(text[0]) {
         let (name, next) = take_shorthand(text, 0);
-        segments.push(Segment::Child(name));
+        take(0, Piece::Segment(Segment::Child(name)))?;
+        count = 1;
         at = next;
     }
     while at < text.len() {
-        if segments.len() == SEGMENTS_MAX {
+        if count == SEGMENTS_MAX {
             return err(at, PathErrorKind::PathTooDeep);
         }
-        let (segment, next) = parse_segment(text, at)?;
-        segments.push(segment);
+        let (piece, next) = parse_segment(text, at, filters)?;
+        take(at, piece)?;
+        count = count.saturating_add(1);
         at = next;
     }
-    Ok(PathAst { legacy, segments })
+    Ok(legacy)
 }
 
 /// One segment starting at `at`: `.name`, `.*`, `..sel`, or `[...]`.
@@ -55,40 +86,41 @@ pub(crate) fn parse(text: &[u8]) -> Result<PathAst, PathError> {
     reason = "bound: text[at] is indexed first, so at < text.len() <= isize::MAX and every \
               cursor here is at most at + 3"
 )]
-fn parse_segment(text: &[u8], at: usize) -> Result<(Segment, usize), PathError> {
+fn parse_segment(text: &[u8], at: usize, filters: bool) -> Result<(Piece, usize), PathError> {
     match text[at] {
-        b'[' => parse_bracket(text, at),
+        b'[' => parse_bracket(text, at, filters),
         b'.' if text.get(at + 1) == Some(&b'.') => {
             // Descend: exactly one selector follows.
             let sel_at = at + 2;
             let (inner, next) = match text.get(sel_at) {
                 None => return err(at, PathErrorKind::TrailingDescend),
-                Some(b'[') => parse_bracket(text, sel_at)?,
+                Some(b'[') => match parse_bracket(text, sel_at, filters)? {
+                    (Piece::Segment(inner), next) => (inner, next),
+                    (Piece::Filter { filter, .. }, next) => {
+                        return Ok((Piece::Filter { descend: true, filter }, next));
+                    }
+                },
                 Some(b'*') => (Segment::ChildAny, sel_at + 1),
                 Some(&b) if starts_shorthand(b) => {
                     let (name, next) = take_shorthand(text, sel_at);
                     (Segment::Child(name), next)
                 }
-                Some(b'?') if text.get(sel_at + 1) == Some(&b'(') => {
-                    return err(sel_at, PathErrorKind::FilterUnsupported);
-                }
                 Some(_) => return err(sel_at, PathErrorKind::UnexpectedChar),
             };
             debug_assert!(!matches!(inner, Segment::Descend(_)));
-            Ok((Segment::Descend(Box::new(inner)), next))
+            Ok((Piece::Segment(Segment::Descend(Box::new(inner))), next))
         }
         b'.' => {
             let sel_at = at + 1;
             match text.get(sel_at) {
-                Some(b'*') => Ok((Segment::ChildAny, sel_at + 1)),
+                Some(b'*') => Ok((Piece::Segment(Segment::ChildAny), sel_at + 1)),
                 Some(&b) if starts_shorthand(b) => {
                     let (name, next) = take_shorthand(text, sel_at);
-                    Ok((Segment::Child(name), next))
+                    Ok((Piece::Segment(Segment::Child(name)), next))
                 }
                 _ => err(sel_at.min(text.len()), PathErrorKind::UnexpectedChar),
             }
         }
-        b'?' if text.get(at + 1) == Some(&b'(') => err(at, PathErrorKind::FilterUnsupported),
         _ => err(at, PathErrorKind::UnexpectedChar),
     }
 }
@@ -99,15 +131,29 @@ fn parse_segment(text: &[u8], at: usize) -> Result<(Segment, usize), PathError> 
     reason = "bound: each `+ 1` is on a cursor text.get() has just returned Some for (open \
               included), so it is < text.len() <= isize::MAX"
 )]
-fn parse_bracket(text: &[u8], open: usize) -> Result<(Segment, usize), PathError> {
+fn parse_bracket(text: &[u8], open: usize, filters: bool) -> Result<(Piece, usize), PathError> {
     if text.get(open) != Some(&b'[') {
         return err(open, PathErrorKind::UnexpectedChar);
     }
     let mut at = skip_ws(text, open + 1);
+    if text.get(at) == Some(&b'?') && text.get(at + 1) == Some(&b'(') {
+        if !filters {
+            return err(at, PathErrorKind::FilterNotAllowed);
+        }
+        let (filter, next) = super::filter::parse_filter(text, at)?;
+        let close = skip_ws(text, next);
+        return match text.get(close) {
+            Some(b']') => Ok((Piece::Filter { descend: false, filter }, close + 1)),
+            // A filter is alone in its bracket (ADR-0246 D2).
+            Some(b',') => err(close, PathErrorKind::BadUnionMember),
+            None => err(open, PathErrorKind::Unterminated),
+            Some(_) => err(close, PathErrorKind::UnexpectedChar),
+        };
+    }
     if text.get(at) == Some(&b'*') {
         let close = skip_ws(text, at + 1);
         return match text.get(close) {
-            Some(b']') => Ok((Segment::ChildAny, close + 1)),
+            Some(b']') => Ok((Piece::Segment(Segment::ChildAny), close + 1)),
             // `[*ateral]`, `[*,…]` — the wildcard is only valid alone.
             Some(b',') => err(close, PathErrorKind::BadUnionMember),
             _ => err(close.min(text.len()), PathErrorKind::UnexpectedChar),
@@ -135,9 +181,9 @@ fn parse_bracket(text: &[u8], open: usize) -> Result<(Segment, usize), PathError
             Member::Index(i) => Segment::Index(i),
             Member::Slice(s) => Segment::Slice(s),
         };
-        return Ok((segment, next));
+        return Ok((Piece::Segment(segment), next));
     }
-    Ok((Segment::Union(members), next))
+    Ok((Piece::Segment(Segment::Union(members)), next))
 }
 
 /// One union-capable selector: quoted name, index, or slice.
@@ -153,7 +199,8 @@ fn parse_selector(text: &[u8], at: usize) -> Result<(Member, usize), PathError> 
             Ok((Member::Name(name), next))
         }
         Some(b'-') | Some(b'0'..=b'9') | Some(b':') => parse_index_or_slice(text, at),
-        Some(b'?') if text.get(at + 1) == Some(&b'(') => err(at, PathErrorKind::FilterUnsupported),
+        // `[0,?(…)]`: a filter is alone in its bracket (ADR-0246 D2).
+        Some(b'?') if text.get(at + 1) == Some(&b'(') => err(at, PathErrorKind::BadUnionMember),
         // `[0,*]` — the wildcard cannot be a union member (grammar §2).
         Some(b'*') => err(at, PathErrorKind::BadUnionMember),
         None => err(at, PathErrorKind::Unterminated),
@@ -198,7 +245,7 @@ fn parse_index_or_slice(text: &[u8], at: usize) -> Result<(Member, usize), PathE
               indexed — all < text.len() <= isize::MAX; `b - b'0'` is on a byte that guard \
               matched as b'0'..=b'9'"
 )]
-fn parse_opt_int(text: &[u8], at: usize) -> Result<(Option<i64>, usize), PathError> {
+pub(super) fn parse_opt_int(text: &[u8], at: usize) -> Result<(Option<i64>, usize), PathError> {
     let negative = text.get(at) == Some(&b'-');
     let digits_at = at + usize::from(negative);
     let mut i = digits_at;
@@ -242,7 +289,7 @@ fn parse_opt_int(text: &[u8], at: usize) -> Result<(Option<i64>, usize), PathErr
               escape length is a count of bytes push_unicode_escape read from text[escape_at..] \
               — every cursor stays <= text.len() <= isize::MAX"
 )]
-fn parse_quoted(text: &[u8], open: usize) -> Result<(Vec<u8>, usize), PathError> {
+pub(super) fn parse_quoted(text: &[u8], open: usize) -> Result<(Vec<u8>, usize), PathError> {
     let quote = text[open];
     let mut name = Vec::new();
     let mut i = open + 1;
@@ -330,14 +377,14 @@ fn parse_hex4(digits: &[u8]) -> Option<u32> {
     reason = "bound: `at += 1` runs only under the loop's text.get(at) guard, so at < \
               text.len() <= isize::MAX"
 )]
-fn skip_ws(text: &[u8], mut at: usize) -> usize {
+pub(super) fn skip_ws(text: &[u8], mut at: usize) -> usize {
     while matches!(text.get(at), Some(b' ') | Some(b'\t')) {
         at += 1;
     }
     at
 }
 
-fn starts_shorthand(b: u8) -> bool {
+pub(super) fn starts_shorthand(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
@@ -347,7 +394,7 @@ fn starts_shorthand(b: u8) -> bool {
     reason = "bound: text[at] is indexed first and `i += 1` runs only under the loop's \
               text.get(i) guard, so both cursors are < text.len() <= isize::MAX"
 )]
-fn take_shorthand(text: &[u8], at: usize) -> (Vec<u8>, usize) {
+pub(super) fn take_shorthand(text: &[u8], at: usize) -> (Vec<u8>, usize) {
     let first = text[at];
     debug_assert!(starts_shorthand(first));
     let mut i = at + 1;
@@ -381,7 +428,7 @@ mod tests {
     #[test]
     fn bracket_parser_checks_its_open_before_advancing() {
         for text in [b"x".as_slice(), b"".as_slice()] {
-            let error = parse_bracket(text, 0).unwrap_err();
+            let Err(error) = parse_bracket(text, 0, true) else { panic!("refused") };
             assert_eq!((error.offset, error.kind), (0, PathErrorKind::UnexpectedChar));
         }
     }

@@ -65,7 +65,7 @@ ALLOWED = {
     # one that writes the output, the request's operand, and O(1) wraps
     "apply.rs::patch_scalar_in_place", "apply.rs::locate_child", "apply.rs::arr_len",
     "apply.rs::arr_nth_offset", "apply.rs::locate_all", "apply.rs::build_output",
-    "apply.rs::array_operand", "apply.rs::check_depth", "apply.rs::apply",
+    "apply.rs::array_operand", "apply.rs::check_depth", "apply.rs::plan_located",
     "apply.rs::merge_absent_document",
     # the located twins and the copy a write is planned with, each charged
     "apply.rs::element_range", "apply.rs::member_range", "apply/repl.rs::window",

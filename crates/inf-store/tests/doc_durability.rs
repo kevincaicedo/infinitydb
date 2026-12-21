@@ -447,6 +447,54 @@ fn replay_rejects_root_delete_atomically() {
     assert_eq!(ks.ns_store(NS).expect("store").doc_domain(), before_domain);
 }
 
+/// A delta whose program bytes hold the in-memory filter op `0x08`, which
+/// no writer logs (ADR-0246 D1): replay refuses it typed, at the program's
+/// decode, and leaves the document as it was. The
+/// `inf_canary_filter_op_persisted` plant admits the op, and this row goes red.
+#[test]
+fn replay_refuses_a_delta_whose_program_holds_a_filter() {
+    let initial = JsonParser::new().parse(br#"{"a":[{"b":1},{"b":5}]}"#).expect("fixture");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    // `$.a[?(f)].b`: `Root`, `Child("a")`, `Filter(0)`, `Child("b")`.
+    let program = [1u8, 0, 0x01, 0x02, 0x01, b'a', 0x08, 0x00, 0x02, 0x01, b'b'];
+    let mut ks = durable_keyspace();
+    inf_store::drive_record(
+        &mut ks,
+        &RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 1, idoc: &initial },
+        NOW,
+        ANCHOR,
+        &mut NoSpill,
+        u64::MAX,
+    )
+    .expect("initial image");
+    let before = ks.state_digest(NOW);
+    let error = inf_store::drive_record(
+        &mut ks,
+        &RecordView::DocDelta {
+            ns: NS,
+            key: b"doc",
+            lineage: LINEAGE,
+            base_version: 1,
+            match_count: 1,
+            post_len: initial.len() as u32,
+            opcode,
+            program: &program,
+            operand: &operand,
+        },
+        NOW,
+        ANCHOR,
+        &mut NoSpill,
+        u64::MAX,
+    )
+    .expect_err("0x08 is not bytecode v1");
+    let ReplayError::InvalidPathProgram(error) = error else {
+        panic!("replay answered {error:?}, not the program's refusal");
+    };
+    assert_eq!(error.kind, inf_doc::PathErrorKind::BadOpcode);
+    assert_eq!(ks.state_digest(NOW), before, "the document is as it was");
+}
+
 #[test]
 fn checkpoint_walk_and_digest_use_canonical_bytes_and_version() {
     let idoc = JsonParser::new().parse(br#"{"n":40}"#).expect("fixture");

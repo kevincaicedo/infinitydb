@@ -602,7 +602,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         };
         let max_path_bytes = self.store.borrow().db(0)?.doc_max_path_bytes();
         let mut cache = self.node.path_cache.borrow_mut();
-        let program = cache.get_or_compile(text, max_path_bytes).ok()?.clone();
+        // A filter path never prunes: the bracket evaluates it in full
+        // (ADR-0246 I11).
+        let program = match cache.get_or_compile(text, max_path_bytes).ok()? {
+            inf_doc::path::CompiledPath::Plain(program) => program.clone(),
+            inf_doc::path::CompiledPath::Filtered(_) => return None,
+        };
         Some(PathMutation { program, class })
     }
 

@@ -63,8 +63,6 @@ Status: **Done** (built, tested, and its exit gates run), **In progress**, or
   in-place path updates.
 - Durable documents through delta log records, crash-atomic updates and
   per-document memory accounting.
-- JSONPath filter expressions (`?(@...)`) moved to M4, where the query engine
-  lands.
 
 ## M4: Beyond RAM, indexes and query, first public alpha (In progress)
 
@@ -78,8 +76,8 @@ Status: **Done** (built, tested, and its exit gates run), **In progress**, or
 - **Secondary indexes and a PartiQL subset (in progress):** the ordered index,
   index maintenance and backfill, the predicate VM and the query compiler are
   built and tested, and so is their command surface: index DDL (`INF.IDX`),
-  paged statements (`INF.QL`) and `EXPLAIN`. JSONPath filter expressions
-  come next.
+  paged statements (`INF.QL`) and `EXPLAIN`, and JSONPath filter
+  expressions (`[?(…)]`) judged by the same predicate VM.
 - **Trust and safety (planned):** bind-address control with a protected
   default, `AUTH`/`requirepass`, an end-to-end request envelope (output,
   request-size and work limits with typed refusal causes), and published

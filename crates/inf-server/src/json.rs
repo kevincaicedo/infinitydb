@@ -28,12 +28,13 @@
 //! [`EntryMeter`] (ADR-0217 D6), which the reply carries; a spent meter is
 //! the command's error, before anything is written.
 
+mod path;
 mod reply;
 
 use std::num::NonZeroU32;
 
-use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, apply};
-use inf_doc::path::{EntryMeter, EvalError, EvalLimits, Evaluation, PathProgram, Segment, eval};
+use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number};
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits, Evaluation, FilteredError, PathProgram};
 use inf_doc::ser::{Reply, ReplyTooLarge, SerializeOpts};
 use inf_doc::{
     CanonicalDoc, DeltaOpcode, MatchArr, MatchObj, MatchValue, TapeDoc, encode_apply_op,
@@ -44,6 +45,7 @@ use inf_store::{
     SetExpire, StoreMut,
 };
 use inf_wire::{CommandId, Domain, Protocol, Refusal, RespWriter};
+use path::{CommandPaths, EditLog, JsonPath};
 
 use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
 use crate::limits::FixedShape;
@@ -236,6 +238,8 @@ pub(crate) fn execute_json(
     fold_reply_refusals(&cx.node, settled.refusals(), settled.refused_bytes());
     let walks_refused = &cx.node.json_path_walks_refused_cell;
     walks_refused.set(walks_refused.get().saturating_add(settled.walks_refused()));
+    let fuel_refused = &cx.node.json_path_filter_fuel_refused_cell;
+    fuel_refused.set(fuel_refused.get().saturating_add(settled.filter_fuel_refused()));
 }
 
 /// The one fold of a reply's refusal figures into this cell's counters
@@ -281,19 +285,40 @@ fn answer<'w, 'b>(
     reply.settle(built)
 }
 
-/// Compile through the per-cell cache (S10), cloning the program out of
-/// the cache borrow. `PathProgram` owns cell-local `Rc` bytes, so a cache
-/// hit clone is allocation-free without holding the `RefCell` guard across
-/// later command work (ADR-0043 D1).
-fn compile(
-    store: &CellStore,
-    cx: &ConnCx,
-    text: &[u8],
-) -> Result<PathProgram, ReplyError<'static>> {
+/// Compile through the per-cell cache (S10), cloning the path out of the
+/// cache borrow. A program owns cell-local `Rc` bytes, so a cache hit clone
+/// is allocation-free without holding the `RefCell` guard across later
+/// command work (ADR-0043 D1); a filter path's VMs are built here, before
+/// any read, once a distinct filter path a command (`CommandPaths`,
+/// ADR-0246 D3).
+fn compile(store: &CellStore, cx: &ConnCx, text: &[u8]) -> Result<JsonPath, ReplyError<'static>> {
     let mut cache = cx.node.path_cache.borrow_mut();
     match cache.get_or_compile(text, store.doc_max_path_bytes()) {
-        Ok(program) => Ok(program.clone()),
+        Ok(compiled) => JsonPath::new(compiled),
         Err(error) => Err(ReplyError::Path(error)),
+    }
+}
+
+/// The scalar lane's one-match delta: only a plain program reaches it.
+fn capture_probed(cx: &ConnCx, program: &JsonPath, op: &ApplyOp<'_>) {
+    match program.log() {
+        EditLog::Delta(program) => capture_delta(cx, program, op, NonZeroU32::MIN),
+        EditLog::Full => capture_full(cx),
+    }
+}
+
+/// The scalar patch lane (ADR-0043 D1) over a plain program; a filter path
+/// takes the general apply, as an `Unsupported` probe does.
+fn scalar_probe(
+    store: &mut StoreMut<'_>,
+    key: &[u8],
+    program: &JsonPath,
+    op: &ApplyOp<'_>,
+    now: Nanos,
+) -> Result<Option<JsonScalarPatch>, OpError> {
+    match program.plain() {
+        Some(program) => store.json_patch_scalar(key, program, op, now),
+        None => Ok(Some(JsonScalarPatch::Unsupported(inf_doc::Unapplied::not_probed()))),
     }
 }
 
@@ -347,7 +372,8 @@ fn frozen_doc(
 /// One planned path edit, ready to commit.
 struct PathEdit<'e> {
     key: &'e [u8],
-    program: &'e PathProgram,
+    /// A delta's program, or a filter path's full image (ADR-0246 I4).
+    log: EditLog<'e>,
     op: &'e ApplyOp<'e>,
     outcome: &'e ApplyOutcome,
 }
@@ -376,9 +402,11 @@ fn commit(store: &mut StoreMut<'_>, edit: &PathEdit<'_>, cx: &ConnCx, now: Nanos
             // post-image, the other record D5 allows for a path edit and
             // the one the fit check above admitted.
             let match_count = u32::try_from(edit.outcome.results.len()).ok();
-            match match_count.and_then(NonZeroU32::new) {
-                Some(match_count) => capture_delta(cx, edit.program, edit.op, match_count),
-                None => capture_full(cx),
+            match (edit.log, match_count.and_then(NonZeroU32::new)) {
+                (EditLog::Delta(program), Some(match_count)) => {
+                    capture_delta(cx, program, edit.op, match_count);
+                }
+                (EditLog::Delta(_), None) | (EditLog::Full, _) => capture_full(cx),
             }
             CommitOutcome::Committed
         }
@@ -446,8 +474,8 @@ fn set(
     let settled = match parse_value(store, cx, argv.arg(3), &mut buf) {
         Ok(idoc) if program.is_root() => set_root(reply, store, key, cond, &idoc, cx, now),
         Ok(idoc) => {
-            let target = SetTarget { key, path, program: &program, cond, idoc: &idoc };
-            set_path(reply, store, &target, cx, now)
+            let target = SetTarget { key, path, cond, idoc: &idoc };
+            set_path(reply, store, &target, program, cx, now)
         }
         Err(error) => reply.decline(error),
     };
@@ -496,7 +524,6 @@ fn set_root(
 struct SetTarget<'t> {
     key: &'t [u8],
     path: &'t [u8],
-    program: &'t PathProgram,
     cond: SetCond,
     idoc: &'t CanonicalDoc<'t>,
 }
@@ -506,6 +533,7 @@ fn set_path(
     mut reply: JsonReply<'_, '_>,
     store: &mut StoreMut<'_>,
     target: &SetTarget<'_>,
+    mut program: JsonPath,
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
@@ -515,9 +543,9 @@ fn set_path(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let limits = eval_limits(store);
-    let matches = match eval(target.program, doc.root(), &limits, reply.meter()) {
+    let matches = match program.eval(doc.root(), &limits, reply.meter()) {
         Ok(matches) => matches,
-        Err(error) => return reply.decline(ReplyError::Eval(error)),
+        Err(error) => return reply.decline(error.into()),
     };
     let skipped = match target.cond {
         SetCond::IfAbsent => !matches.is_empty(),
@@ -530,22 +558,15 @@ fn set_path(
     let fragment = target.idoc.body();
     if !matches.is_empty() {
         let op = ApplyOp::SetReplace { fragment };
-        return set_apply(reply, store, target, &doc, target.program, &op, cx, now);
+        return set_apply(reply, store, target, &doc, &mut program, &op, cx, now);
     }
     // Creation: only a plain final child name creates, on every matched
-    // parent object (ADR-0041 D6).
-    let ast = inf_doc::path::parse_ast(target.path).expect("compile above accepted this text");
-    let Some(Segment::Child(name)) = ast.segments.last() else {
+    // parent object (ADR-0041 D6), the parent a cut of the compiled path.
+    let Some((mut parent, name)) = program.into_parent() else {
         return reply.decline(ReplyError::PathMissing(target.path));
     };
-    let parent = inf_doc::path::encode_ast(&inf_doc::path::PathAst {
-        legacy: ast.legacy,
-        segments: ast.segments[..ast.segments.len() - 1].to_vec(),
-    })
-    .expect("a prefix of an accepted program encodes under the ceiling");
-    let name = name.clone();
     let op = ApplyOp::SetMember { key: &name, fragment };
-    set_apply(reply, store, target, &doc, &parent, &op, cx, now)
+    set_apply(reply, store, target, &doc, &mut parent, &op, cx, now)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,21 +575,21 @@ fn set_apply(
     store: &mut StoreMut<'_>,
     target: &SetTarget<'_>,
     doc: &TapeDoc<'_>,
-    program: &PathProgram,
+    program: &mut JsonPath,
     op: &ApplyOp<'_>,
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
     let limits = eval_limits(store);
-    match apply(doc, program, op, &limits, store.doc_limits(), reply.meter()) {
+    match program.apply(doc, op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) if outcome.document.is_some() => {
-            let edit = PathEdit { key: target.key, program, op, outcome: &outcome };
+            let edit = PathEdit { key: target.key, log: program.log(), op, outcome: &outcome };
             commit_delta(reply, &edit, store, cx, now, |reply| Ok(reply.ok()?))
         }
         // No eligible site (every parent skipped): the frozen
         // path-does-not-exist arm.
         Ok(_) => reply.decline(ReplyError::PathMissing(target.path)),
-        Err(error) => reply.decline(ReplyError::Apply(error)),
+        Err(error) => reply.decline(error.into()),
     }
 }
 
@@ -663,10 +684,11 @@ fn get_build<'a>(
         GetForm::Paths(paths) => paths,
     };
     // Compile every path before touching the store (cheap misses beat a
-    // half-evaluated command), collecting owned programs.
-    let mut programs = Vec::with_capacity(paths.len());
-    for path in paths {
-        programs.push(compile(store, cx, path)?);
+    // half-evaluated command), collecting owned programs; a repeated filter
+    // path reads the VMs its first occurrence built (ADR-0246 D3).
+    let mut programs = CommandPaths::with_capacity(paths.len());
+    for &path in paths {
+        programs.add(path, || compile(store, cx, path))?;
     }
     match open_stream(&args, store, argv.arg(1), cx, now) {
         Some(WholeOpen::Opened) => return Ok(()),
@@ -679,9 +701,10 @@ fn get_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(programs.len());
-    for (program, path) in programs.iter().zip(paths) {
-        let evaluation = eval(program, read.root, &limits, reply.meter())?;
+    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(paths.len());
+    for (at, path) in paths.iter().enumerate() {
+        let program = programs.argument(at);
+        let evaluation = program.eval(read.root, &limits, reply.meter())?;
         let Some(tree) = path_reply(program, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
         };
@@ -721,7 +744,7 @@ fn open_stream(
 
 /// One path's reply subtree: `$` mode wraps every match in an array;
 /// legacy answers the first match (reads — ADR-0041 D7), and none has none.
-fn path_reply<'a>(program: &PathProgram, evaluation: Evaluation<'a>) -> Option<Reply<'a>> {
+fn path_reply<'a>(program: &JsonPath, evaluation: Evaluation<'a>) -> Option<Reply<'a>> {
     let mut values = evaluation.into_values().into_iter().map(Reply::Value);
     match program.is_legacy() {
         true => values.next(),
@@ -741,7 +764,8 @@ fn mget(
         Ok(program) => program,
         Err(error) => return reply.decline(error),
     };
-    let built = mget_build(argv, store, &program, now, &mut reply);
+    let mut program = program;
+    let built = mget_build(argv, store, &mut program, now, &mut reply);
     reply.settle(built)
 }
 
@@ -752,7 +776,7 @@ fn mget(
 fn mget_build(
     argv: &(impl Argv + ?Sized),
     store: &mut StoreMut<'_>,
-    program: &PathProgram,
+    program: &mut JsonPath,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
 ) -> ReplyBuild<'static> {
@@ -764,12 +788,17 @@ fn mget_build(
         // match, `$` paths the full match array ("[]" when none). A null
         // is content, not a refusal.
         let element = match store.json_get(argv.arg(i), now) {
-            Ok(Some(read)) => match eval(program, read.root, &limits, reply.meter()) {
+            Ok(Some(read)) => match program.eval(read.root, &limits, reply.meter()) {
                 Ok(evaluation) => path_reply(program, evaluation),
                 // The cell's keys share one meter: its end is the command's
-                // (ADR-0217 D6), never one key's null.
-                Err(error @ EvalError::TooManyEntries) => return Err(error.into()),
-                Err(EvalError::TooManyMatches) => None,
+                // (ADR-0217 D6), never one key's null; so is a filter test's
+                // fuel stop (ADR-0246 D4).
+                Err(
+                    error @ (FilteredError::Eval(EvalError::TooManyEntries) | FilteredError::Fuel),
+                ) => {
+                    return Err(error.into());
+                }
+                Err(FilteredError::Eval(EvalError::TooManyMatches)) => None,
             },
             Ok(None) | Err(_) => None,
         };
@@ -792,7 +821,7 @@ fn del(
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
-    let program = match compile(store, cx, path) {
+    let mut program = match compile(store, cx, path) {
         Ok(program) => program,
         Err(error) => return reply.decline(error),
     };
@@ -807,13 +836,13 @@ fn del(
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let op = ApplyOp::Del;
     let limits = eval_limits(store);
-    match apply(&doc, &program, &op, &limits, store.doc_limits(), reply.meter()) {
+    match program.apply(&doc, &op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => {
             let applied = i64::from(outcome.applied);
-            let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
+            let edit = PathEdit { key, log: program.log(), op: &op, outcome: &outcome };
             commit_delta(reply, &edit, store, cx, now, |reply| Ok(reply.int(applied)?))
         }
-        Err(error) => reply.decline(ReplyError::Apply(error)),
+        Err(error) => reply.decline(error.into()),
     }
 }
 
@@ -868,12 +897,12 @@ fn type_of_build<'a>(
     reply: &mut JsonReply<'_, '_>,
 ) -> ReplyBuild<'a> {
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
-    let program = compile(store, cx, path)?;
+    let mut program = compile(store, cx, path)?;
     let limits = eval_limits(store);
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
     let values = evaluation.values();
     match (reply.protocol(), program.is_legacy()) {
         (Protocol::Resp2, true) => match values.first() {
@@ -939,7 +968,7 @@ fn num_op(
         CommandId::JsonNumIncrBy => ApplyOp::NumIncrBy(operand),
         _ => ApplyOp::NumMultBy(operand),
     };
-    let program = match compile(store, cx, path) {
+    let mut program = match compile(store, cx, path) {
         Ok(program) => program,
         Err(error) => return reply.decline(error),
     };
@@ -948,9 +977,9 @@ fn num_op(
         FixedReservation::Refused(settled) => return settled,
     };
     let legacy = program.is_legacy();
-    let unapplied = match store.json_patch_scalar(key, &program, &op, now) {
+    let unapplied = match scalar_probe(store, key, &program, &op, now) {
         Ok(Some(JsonScalarPatch::Number(number))) => {
-            capture_delta(cx, &program, &op, NonZeroU32::MIN);
+            capture_probed(cx, &program, &op);
             return fixed.write(FixedValue::Number { legacy, number });
         }
         Ok(Some(JsonScalarPatch::Missing)) if legacy => {
@@ -969,11 +998,11 @@ fn num_op(
         Err(error) => return fixed.decline(ReplyError::Op(error)),
     };
     let mut reply = fixed.reopen(unapplied);
-    let outcome = match mutate_with(store, key, &program, &op, now, reply.meter()) {
+    let outcome = match mutate_with(store, key, &mut program, &op, now, reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(error),
     };
-    let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
+    let edit = PathEdit { key, log: program.log(), op: &op, outcome: &outcome };
     commit_delta(reply, &edit, store, cx, now, |reply| {
         number_reply(reply, path, legacy, &outcome.results)
     })
@@ -1136,12 +1165,12 @@ fn int_read_build<'a>(
     (path, noun): (&'a [u8], &'static str),
     project: impl Fn(&MatchValue<'_>, &mut EntryMeter) -> Result<Option<u64>, EvalError>,
 ) -> ReplyBuild<'a> {
-    let program = compile(store, cx, path)?;
+    let mut program = compile(store, cx, path)?;
     let limits = eval_limits(store);
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
     let values = evaluation.values();
     if program.is_legacy() {
         let Some(first) = values.first() else {
@@ -1180,7 +1209,7 @@ fn toggle(
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
     let op = ApplyOp::Toggle;
-    let program = match compile(store, cx, path) {
+    let mut program = match compile(store, cx, path) {
         Ok(program) => program,
         Err(error) => return reply.decline(error),
     };
@@ -1189,9 +1218,9 @@ fn toggle(
         FixedReservation::Refused(settled) => return settled,
     };
     let legacy = program.is_legacy();
-    let unapplied = match store.json_patch_scalar(key, &program, &op, now) {
+    let unapplied = match scalar_probe(store, key, &program, &op, now) {
         Ok(Some(JsonScalarPatch::Toggled(value))) => {
-            capture_delta(cx, &program, &op, NonZeroU32::MIN);
+            capture_probed(cx, &program, &op);
             return fixed.write(FixedValue::Toggled { legacy, value });
         }
         Ok(Some(JsonScalarPatch::Missing)) if legacy => {
@@ -1208,11 +1237,11 @@ fn toggle(
         Err(error) => return fixed.decline(ReplyError::Op(error)),
     };
     let mut reply = fixed.reopen(unapplied);
-    let outcome = match mutate_with(store, key, &program, &op, now, reply.meter()) {
+    let outcome = match mutate_with(store, key, &mut program, &op, now, reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(error),
     };
-    let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
+    let edit = PathEdit { key, log: program.log(), op: &op, outcome: &outcome };
     commit_delta(reply, &edit, store, cx, now, |reply| {
         toggle_reply(reply, path, legacy, &outcome.results)
     })
@@ -1266,7 +1295,7 @@ fn clear(
         Err(error) => return reply.decline(error),
     };
     let applied = i64::from(outcome.applied);
-    let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
+    let edit = PathEdit { key, log: program.log(), op: &op, outcome: &outcome };
     commit_delta(reply, &edit, store, cx, now, |reply| Ok(reply.int(applied)?))
 }
 
@@ -1358,7 +1387,7 @@ fn arr_pop(
         };
         index = parsed;
     }
-    let program = match compile(store, cx, path) {
+    let mut program = match compile(store, cx, path) {
         Ok(program) => program,
         Err(error) => return reply.decline(error),
     };
@@ -1369,12 +1398,12 @@ fn arr_pop(
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let op = ApplyOp::ArrPop { index };
     let limits = eval_limits(store);
-    let outcome = match apply(&doc, &program, &op, &limits, store.doc_limits(), reply.meter()) {
+    let outcome = match program.apply(&doc, &op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => outcome,
-        Err(error) => return reply.decline(ReplyError::Apply(error)),
+        Err(error) => return reply.decline(error.into()),
     };
     let legacy = program.is_legacy();
-    let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
+    let edit = PathEdit { key, log: program.log(), op: &op, outcome: &outcome };
     // The popped elements serialize from the frozen pre-image (`Popped`
     // offsets are meaningful only against it — ADR-0042 D4), inside
     // `commit_delta` and so before the pop commits (ADR-0099 A1).
@@ -1529,12 +1558,12 @@ fn arr_index_build<'a>(
     search: &ArraySearch<'_>,
 ) -> ReplyBuild<'a> {
     let (key, path) = (argv.arg(1), argv.arg(2));
-    let program = compile(store, cx, path)?;
+    let mut program = compile(store, cx, path)?;
     let limits = eval_limits(store);
     let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
-    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
     let values = evaluation.values();
     if program.is_legacy() {
         let Some(first) = values.first() else {
@@ -1630,12 +1659,12 @@ fn obj_keys_build<'a>(
     reply: &mut JsonReply<'_, '_>,
 ) -> ReplyBuild<'a> {
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
-    let program = compile(store, cx, path)?;
+    let mut program = compile(store, cx, path)?;
     let limits = eval_limits(store);
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
     let values = evaluation.values();
     if program.is_legacy() {
         let Some(first) = values.first() else {
@@ -1687,7 +1716,7 @@ fn merge(
     };
     let mut buf = cx.node.json_ingest_buf.take();
     let settled = match parse_value(store, cx, argv.arg(3), &mut buf) {
-        Ok(idoc) => merge_parsed(reply, store, key, path, &program, &idoc, cx, now),
+        Ok(idoc) => merge_parsed(reply, store, key, path, program, &idoc, cx, now),
         Err(error) => reply.decline(error),
     };
     cx.node.json_ingest_buf.replace(buf);
@@ -1704,7 +1733,7 @@ fn merge_parsed(
     store: &mut StoreMut<'_>,
     key: &[u8],
     path: &[u8],
-    program: &PathProgram,
+    mut program: JsonPath,
     idoc: &CanonicalDoc<'_>,
     cx: &ConnCx,
     now: Nanos,
@@ -1722,36 +1751,23 @@ fn merge_parsed(
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let target = MergeTarget { key, path, doc: &doc };
     let limits = eval_limits(store);
-    let matches = match eval(program, doc.root(), &limits, reply.meter()) {
+    let matches = match program.eval(doc.root(), &limits, reply.meter()) {
         Ok(matches) => matches,
-        Err(error) => return reply.decline(ReplyError::Eval(error)),
+        Err(error) => return reply.decline(error.into()),
     };
     if !matches.is_empty() {
-        return merge_apply(
-            reply,
-            store,
-            &target,
-            program,
-            &ApplyOp::Merge { patch: fragment },
-            cx,
-            now,
-        );
+        let op = ApplyOp::Merge { patch: fragment };
+        return merge_apply(reply, store, &target, &mut program, &op, cx, now);
     }
     // The SET parent-creation rule (ADR-0041 D6), with the merged-against-
-    // absent value (nulls stripped through object chains).
-    let ast = inf_doc::path::parse_ast(path).expect("compile above accepted this text");
-    let Some(Segment::Child(name)) = ast.segments.last() else {
+    // absent value (nulls stripped through object chains); the parent is a
+    // cut of the compiled path.
+    let Some((mut parent, name)) = program.into_parent() else {
         return reply.decline(ReplyError::PathMissing(path));
     };
-    let parent = inf_doc::path::encode_ast(&inf_doc::path::PathAst {
-        legacy: ast.legacy,
-        segments: ast.segments[..ast.segments.len() - 1].to_vec(),
-    })
-    .expect("a prefix of an accepted program encodes under the ceiling");
-    let name = name.clone();
     let created = inf_doc::merge_absent_document(fragment);
     let op = ApplyOp::SetMember { key: &name, fragment: created.body() };
-    merge_apply(reply, store, &target, &parent, &op, cx, now)
+    merge_apply(reply, store, &target, &mut parent, &op, cx, now)
 }
 
 /// `MERGE`'s root create is a post-image whose reply is known only after
@@ -1800,22 +1816,22 @@ fn merge_apply(
     mut reply: JsonReply<'_, '_>,
     store: &mut StoreMut<'_>,
     target: &MergeTarget<'_>,
-    program: &PathProgram,
+    program: &mut JsonPath,
     op: &ApplyOp<'_>,
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
     let limits = eval_limits(store);
-    match apply(target.doc, program, op, &limits, store.doc_limits(), reply.meter()) {
+    match program.apply(target.doc, op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => {
             if matches!(op, ApplyOp::SetMember { .. }) && outcome.document.is_none() {
                 // Zero eligible parents: the oracle's path error arm.
                 return reply.decline(ReplyError::PathMissing(target.path));
             }
-            let edit = PathEdit { key: target.key, program, op, outcome: &outcome };
+            let edit = PathEdit { key: target.key, log: program.log(), op, outcome: &outcome };
             commit_delta(reply, &edit, store, cx, now, |reply| Ok(reply.ok()?))
         }
-        Err(error) => reply.decline(ReplyError::Apply(error)),
+        Err(error) => reply.decline(error.into()),
     }
 }
 
@@ -1850,9 +1866,9 @@ fn mutate(
     op: &ApplyOp<'_>,
     now: Nanos,
     meter: &mut EntryMeter,
-) -> Result<(PathProgram, ApplyOutcome), ReplyError<'static>> {
-    let program = compile(store, cx, path)?;
-    let outcome = mutate_with(store, key, &program, op, now, meter)?;
+) -> Result<(JsonPath, ApplyOutcome), ReplyError<'static>> {
+    let mut program = compile(store, cx, path)?;
+    let outcome = mutate_with(store, key, &mut program, op, now, meter)?;
     Ok((program, outcome))
 }
 
@@ -1862,15 +1878,15 @@ fn mutate(
 fn mutate_with(
     store: &mut StoreMut<'_>,
     key: &[u8],
-    program: &PathProgram,
+    program: &mut JsonPath,
     op: &ApplyOp<'_>,
     now: Nanos,
     meter: &mut EntryMeter,
 ) -> Result<ApplyOutcome, ReplyError<'static>> {
     let frozen = frozen_doc(store, key, now, MISSING_KEY)?;
     let doc = TapeDoc::from_validated_bytes(&frozen);
-    apply(&doc, program, op, &eval_limits(store), store.doc_limits(), meter)
-        .map_err(ReplyError::Apply)
+    let limits = eval_limits(store);
+    Ok(program.apply(&doc, op, &limits, store.doc_limits(), meter)?)
 }
 
 /// How a counting mutation (`STRAPPEND`, `ARRAPPEND`, `ARRINSERT`,
@@ -1898,7 +1914,7 @@ fn mutate_counting(
         Err(error) => return reply.decline(error),
     };
     let legacy = program.is_legacy();
-    let edit = PathEdit { key, program: &program, op, outcome: &outcome };
+    let edit = PathEdit { key, log: program.log(), op, outcome: &outcome };
     commit_delta(reply, &edit, store, cx, now, |reply| {
         int_per_match(reply, path, legacy, &outcome.results, count)
     })
@@ -2387,6 +2403,229 @@ mod tests {
         assert_eq!(answers[2], SPENT, "{} at V - 1: {}", row.command, shown(&answers[2]));
     }
 
+    /// ADR-0246 F2 at the store tier: every path-taking `JSON.*` command has
+    /// one filter row. At v = V it answers as with no limit; at V − 1 it
+    /// answers the meter's error, counts one refused walk, and writes and
+    /// logs nothing. A test's fuel is on the meter, so a walk that drops it
+    /// (the `inf_canary_filter_uncharged` plant) answers at V − 1, red.
+    #[test]
+    fn a_filter_row_answers_at_its_own_charge() {
+        let rows = charges::FILTER_CHARGES;
+        let family: Vec<&str> = inf_wire::COMMANDS
+            .iter()
+            .filter(|meta| meta.keys.first == 1 && meta.name.starts_with("JSON."))
+            .map(|meta| meta.name)
+            .collect();
+        for name in &family {
+            let count = rows.iter().filter(|row| row.command == *name).count();
+            assert_eq!(count, 1, "{name}: one row of FILTER_CHARGES");
+        }
+        assert_eq!(rows.len(), family.len(), "no row names a command outside the family");
+        for row in rows {
+            let argv: Vec<&[u8]> = row.argv().into_iter().map(str::as_bytes).collect();
+            let v = row.entries;
+            assert!(v >= 2, "{}: V - 1 must be a limit", row.command);
+            let document = charges::FILTER_DOCUMENT;
+            let (mut keyspace, cx) = limited_stores(&[None, Some(v), Some(v - 1)], document);
+            let now = Nanos::from_millis(3);
+            let mut answers = Vec::new();
+            for id in [16, 17, 18] {
+                let mut store = keyspace.ns_store_mut(inf_store::NsId(id)).expect("store");
+                let before = store.json_freeze(b"d", now).unwrap().expect("the document");
+                let refused = cx.node.json_path_walks_refused_cell.get();
+                answers.push(run(&argv, &mut store, &cx, now));
+                let counted = cx.node.json_path_walks_refused_cell.get() - refused;
+                assert_eq!(counted, u64::from(id == 18), "{}: ns {id}", row.command);
+                let after = store.json_freeze(b"d", now).unwrap().expect("the document");
+                assert!(after == before, "{}: the document changed at ns {id}", row.command);
+                let intent = &cx.node.doc_log.borrow().intent;
+                assert!(matches!(intent, DocLogIntent::None), "{}: logged {intent:?}", row.command);
+            }
+            let shown = String::from_utf8_lossy(&answers[1]).into_owned();
+            assert_eq!(answers[1], answers[0], "{} at V: {shown}", row.command);
+            assert_ne!(answers[0], SPENT, "{}: the ceiling answers", row.command);
+            assert_eq!(answers[2], SPENT, "{} at V - 1", row.command);
+        }
+    }
+
+    /// ADR-0246 F2's write leg at the store tier: a filter write that changes
+    /// the document commits and logs its full image at v = V, and at V − 1
+    /// answers the meter's error with the document unchanged and nothing
+    /// logged. Both selected elements change at V, so a stop between them
+    /// would show as one changed element.
+    #[test]
+    fn a_committing_filter_write_answers_at_its_own_charge() {
+        let row = &charges::FILTER_WRITE;
+        let argv = row.argv.map(str::as_bytes);
+        let v = row.entries;
+        assert!(v >= 2, "V - 1 must be a limit");
+        let (mut keyspace, cx) =
+            limited_stores(&[None, Some(v), Some(v - 1)], charges::FILTER_DOCUMENT);
+        let now = Nanos::from_millis(3);
+        let mut written = Vec::new();
+        for (id, admitted) in [(16, true), (17, true), (18, false)] {
+            let mut store = keyspace.ns_store_mut(inf_store::NsId(id)).expect("store");
+            let before = store.json_freeze(b"d", now).unwrap().expect("the document");
+            let refused = cx.node.json_path_walks_refused_cell.get();
+            let reply = run(&argv, &mut store, &cx, now);
+            let shown = String::from_utf8_lossy(&reply).into_owned();
+            let want: &[u8] = if admitted { b"+OK\r\n" } else { SPENT };
+            assert_eq!(reply, want, "ns {id}: {shown}");
+            let counted = cx.node.json_path_walks_refused_cell.get() - refused;
+            assert_eq!(counted, u64::from(!admitted), "ns {id}: refusals counted");
+            let after = store.json_freeze(b"d", now).unwrap().expect("the document");
+            assert_eq!(after != before, admitted, "ns {id}: the document changed");
+            {
+                let intent = &cx.node.doc_log.borrow().intent;
+                match admitted {
+                    true => assert!(matches!(intent, DocLogIntent::Full), "ns {id}: {intent:?}"),
+                    false => assert!(matches!(intent, DocLogIntent::None), "ns {id}: {intent:?}"),
+                }
+            }
+            cx.node.doc_log.borrow_mut().clear();
+            written.push(run(&[b"JSON.GET", b"d", b"$.a[*].p"], &mut store, &cx, now));
+        }
+        assert_eq!(written[0], b"$7\r\n[0,9,9]\r\n", "both selected elements change");
+        assert_eq!(written[1], written[0], "V commits as with no limit");
+        assert_eq!(written[2], b"$7\r\n[0,2,3]\r\n", "V - 1 changes no element");
+    }
+
+    /// ADR-0246 I4: a write through a filter logs its full image, where the
+    /// same edit named plainly logs a delta (the `inf_canary_filter_delta`
+    /// plant logs a delta, red).
+    #[test]
+    fn a_filter_write_logs_its_full_image() {
+        let document = r#"{"a":[{"b":1},{"b":5}]}"#;
+        let (mut keyspace, cx) = limited_stores(&[None], document);
+        let now = Nanos::from_millis(3);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        for (path, full) in [("$.a[1].c", false), ("$.a[?(@.b>1)].c", true)] {
+            let argv: [&[u8]; 4] = [b"JSON.SET", b"d", path.as_bytes(), b"1"];
+            assert_eq!(run(&argv, &mut store, &cx, now), b"+OK\r\n", "{path}");
+            {
+                let intent = &cx.node.doc_log.borrow().intent;
+                match full {
+                    true => assert!(matches!(intent, DocLogIntent::Full), "{path}: {intent:?}"),
+                    false => {
+                        assert!(matches!(intent, DocLogIntent::Delta { .. }), "{path}: {intent:?}");
+                    }
+                }
+            }
+            cx.node.doc_log.borrow_mut().clear();
+        }
+    }
+
+    /// ADR-0246 D4: a test past `QL_PREDICATE_FUEL` refuses the
+    /// command with INF.QL's text and its own counter, the meter's unmoved;
+    /// `JSON.MGET` refuses whole, no element. The `inf_canary_filter_fuel_uncapped`
+    /// plant answers it, red.
+    #[test]
+    fn a_test_past_the_fuel_cap_refuses_the_command() {
+        // Past the cap whatever it is: one fuel a node the walk visits, so a
+        // test over cap + 2 values spends more than the cap.
+        let count = usize::try_from(inf_query::limits::QL_PREDICATE_FUEL).expect("a count") + 2;
+        let tags = vec!["0"; count].join(",");
+        let document = format!(r#"[{{"t":[{tags}]}}]"#);
+        let (mut keyspace, cx) = limited_stores(&[None], &document);
+        let now = Nanos::from_millis(3);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let small: [&[u8]; 4] = [b"JSON.SET", b"s", b"$", br#"[{"t":[0,1]}]"#];
+        assert_eq!(run(&small, &mut store, &cx, now), b"+OK\r\n");
+        let path = b"$[?(@.t[*] == 1)]".as_slice();
+        let fuel = b"-ERR predicate fuel exhausted\r\n".as_slice();
+        for argv in [vec![b"JSON.GET".as_slice(), b"d", path], vec![b"JSON.MGET", b"s", b"d", path]]
+        {
+            let (fuel_before, walks_before) = (
+                cx.node.json_path_filter_fuel_refused_cell.get(),
+                cx.node.json_path_walks_refused_cell.get(),
+            );
+            assert_eq!(run(&argv, &mut store, &cx, now), fuel, "{argv:?}");
+            assert_eq!(cx.node.json_path_filter_fuel_refused_cell.get(), fuel_before + 1);
+            assert_eq!(cx.node.json_path_walks_refused_cell.get(), walks_before);
+        }
+        let read: [&[u8]; 3] = [b"JSON.GET", b"s", path];
+        assert_eq!(run(&read, &mut store, &cx, now), b"$13\r\n[{\"t\":[0,1]}]\r\n");
+    }
+
+    /// ADR-0246 D3: a `JSON.GET` builds a filter path's VMs once a distinct
+    /// text. A repeated filter argument reads its first occurrence's build and
+    /// never reaches the path cache, where a repeated plain path is a cache hit
+    /// an argument; every argument answers. Building per argument (each its
+    /// own lookup and VMs) counts three more hits, red.
+    #[test]
+    fn a_repeated_filter_path_builds_once_a_command() {
+        let (mut keyspace, cx) = limited_stores(&[None], r#"{"a":[{"p":1},{"p":5}]}"#);
+        let now = Nanos::from_millis(3);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let filter = b"$.a[?(@.p > 1)]".as_slice();
+        let plain = b"$.a[0].p".as_slice();
+        let argv: [&[u8]; 7] = [b"JSON.GET", b"d", filter, plain, filter, filter, plain];
+        let counts = || {
+            let cache = cx.node.path_cache.borrow();
+            (cache.hits(), cache.misses())
+        };
+        let (hits, misses) = counts();
+        let reply = run(&argv, &mut store, &cx, now);
+        let text = String::from_utf8_lossy(&reply);
+        assert_eq!(text.matches(r#"[{"p":5}]"#).count(), 3, "each filter argument: {text}");
+        assert_eq!(text.matches("[1]").count(), 2, "each plain argument: {text}");
+        assert_eq!(counts(), (hits + 1, misses + 2), "one lookup a distinct filter text");
+    }
+
+    /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
+    /// `CommandPaths` allocates one list, the one a command's paths always
+    /// took (`JSON.GET k` is the whole path's), and every argument reads its
+    /// own path. The count is this thread's, from the counting allocator the
+    /// crate's test binary installs, proven live first; a slot list made up
+    /// front counts two, red. Paths compile before the count, as `get_build`
+    /// compiles them through the cache.
+    #[test]
+    fn a_command_path_list_allocates_once_until_a_filter_repeats() {
+        let (mut keyspace, cx) = limited_stores(&[None], "{}");
+        let store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let counter = inf_alloc::CountingAllocator::new();
+        let before = counter.thread_allocations();
+        drop(std::hint::black_box(Vec::<u8>::with_capacity(1)));
+        assert_eq!(counter.thread_allocations() - before, 1, "the counter is live");
+        let filter = b"$.a[?(@.p > 1)]".as_slice();
+        let cases: [(&[&[u8]], Option<u64>); 6] = [
+            (&[WHOLE_PATH], Some(1)),
+            (&[b"$.a"], Some(1)),
+            (&[b"$.a", b"$.b", b"$.a"], Some(1)),
+            (&[filter, b"$.a"], None),
+            (&[filter, filter, b"$.a"], None),
+            (&[b"$.a", filter, b"$.b", filter, b"$.a"], None),
+        ];
+        // A plain argument's program bytes, so a slot read off by one is red.
+        let own = |path: &JsonPath| match path {
+            JsonPath::Plain(program) => Some(program.as_bytes().to_vec()),
+            JsonPath::Filtered(_) => None,
+        };
+        for (texts, allocations) in cases {
+            let compiled = |text: &&[u8]| {
+                let Ok(path) = compile(&store, &cx, text) else { panic!("{text:?} compiles") };
+                path
+            };
+            let wanted: Vec<_> = texts.iter().map(|text| own(&compiled(text))).collect();
+            let mut ready: Vec<_> = texts.iter().map(|text| Some(compiled(text))).collect();
+            let before = counter.thread_allocations();
+            let mut paths = CommandPaths::with_capacity(texts.len());
+            for (at, &text) in texts.iter().enumerate() {
+                let added = paths.add(text, || ready[at].take().ok_or(at));
+                assert_eq!(added, Ok(()), "{texts:?}: argument {at}");
+            }
+            let counted = counter.thread_allocations() - before;
+            if let Some(allocations) = allocations {
+                assert_eq!(counted, allocations, "{texts:?}: the one path list");
+            }
+            for (at, text) in texts.iter().enumerate() {
+                let path = paths.argument(at);
+                assert_eq!(matches!(path, JsonPath::Filtered(_)), *text == filter, "{texts:?}");
+                assert_eq!(own(path), wanted[at], "{texts:?}: argument {at} reads its own path");
+            }
+        }
+    }
+
     /// The write the node replays after a restart (ADR-0244 F3's wire leg)
     /// at the store tier, its V the least limit it is admitted at: at v = V
     /// it changes the document and logs it, at V − 1 it answers the meter's
@@ -2552,7 +2791,7 @@ mod tests {
         };
         assert!(outcome.document.is_some(), "the fixture edit applies");
         outcome.results.clear();
-        let edit = PathEdit { key: b"doc", program: &program, op: &op, outcome: &outcome };
+        let edit = PathEdit { key: b"doc", log: program.log(), op: &op, outcome: &outcome };
         let committed = commit(&mut store, &edit, &cx, now);
         assert!(matches!(committed, CommitOutcome::Committed), "the edit commits");
         let intent = &cx.node.doc_log.borrow().intent;

@@ -25,6 +25,12 @@ inf-log.workspace = true
 # The wire's fuel test reads the residual's cap off the query limits it is
 # built from (ADR-0245 D7.4); the shipping binary names no query const.
 inf-query.workspace = true
+# The filter suite builds a filter's program as `JSON.*` does, to hold it
+# byte-equal to its statement twin's (ADR-0246 F1).
+inf-doc.workspace = true
+# The filter suite's reference evaluator, over values independent of the
+# engine's documents; never a shipping dependency.
+serde_json.workspace = true
 
 [features]
 # M4.5-S37 step 1: the blind-overwrite ceiling instrument

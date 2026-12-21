@@ -87,9 +87,10 @@ const VALID: &[(&str, &str)] = &[
 /// focused subset below (exact-offset discipline, the S05 pattern).
 #[rustfmt::skip]
 const INVALID: &[(&str, K)] = &[
-    // Filters: the documented M4.5 cut line.
-    ("$[?(@.a > 1)]", K::FilterUnsupported), ("$.a[?(@.b)]", K::FilterUnsupported),
-    ("$..?(@.a)", K::FilterUnsupported),
+    // Filters: `compile` takes none (ADR-0246 D1); `compile_filtered` does.
+    ("$[?(@.a > 1)]", K::FilterNotAllowed), ("$.a[?(@.b)]", K::FilterNotAllowed),
+    ("$..[?(@.a)]", K::FilterNotAllowed), ("$..?(@.a)", K::UnexpectedChar),
+    ("$?(@.a)", K::UnexpectedChar), ("$[0,?(@.a)]", K::BadUnionMember),
     // Structure.
     ("$.", K::UnexpectedChar), ("$.a.", K::UnexpectedChar), ("$..", K::TrailingDescend),
     ("$...a", K::UnexpectedChar), ("$.a..", K::TrailingDescend),

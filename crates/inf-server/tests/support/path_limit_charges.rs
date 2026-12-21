@@ -152,3 +152,69 @@ pub const QL_CHARGES: &[LegCharge] = &[
     LegCharge { leg: Leg::ScanPage, entries: 1_002 },
     LegCharge { leg: Leg::ScanCount, entries: 1_002 },
 ];
+
+/// The filter rows' path (ADR-0246 F2): a filter whose tests charge the
+/// meter, then a descend that matches nothing, so no write changes the
+/// document and no `JSON.SET` or `JSON.MERGE` creates (a descend binds its
+/// name: no parent).
+pub const FILTER_PATH: &str = "$.a[?(@.p > 1)]..zz";
+
+/// The filter rows' document: three elements, two selected.
+pub const FILTER_DOCUMENT: &str =
+    r#"{"a":[{"p":0,"q":[1,2,3]},{"p":2,"q":[4,5,6]},{"p":3,"q":{"r":1}}]}"#;
+
+/// One command over [`KEY`] and [`FILTER_PATH`], and the entries it charges,
+/// each test's fuel included.
+pub struct FilterCharge {
+    pub command: &'static str,
+    pub tail: &'static [&'static str],
+    pub entries: u64,
+}
+
+impl FilterCharge {
+    pub fn argv(&self) -> Vec<&'static str> {
+        let mut argv = vec![self.command, KEY, FILTER_PATH];
+        argv.extend_from_slice(self.tail);
+        argv
+    }
+}
+
+/// One filter row a path-taking `JSON.*` command of the registry, its V the
+/// least limit it answers at as with none.
+pub const FILTER_CHARGES: &[FilterCharge] = &[
+    FilterCharge { command: "JSON.SET", tail: &["1"], entries: 36 },
+    FilterCharge { command: "JSON.GET", tail: &[], entries: 37 },
+    FilterCharge { command: "JSON.MGET", tail: &[], entries: 37 },
+    FilterCharge { command: "JSON.DEL", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.FORGET", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.TYPE", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.NUMINCRBY", tail: &["1"], entries: 37 },
+    FilterCharge { command: "JSON.NUMMULTBY", tail: &["2"], entries: 37 },
+    FilterCharge { command: "JSON.STRAPPEND", tail: &["\"x\""], entries: 37 },
+    FilterCharge { command: "JSON.STRLEN", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.TOGGLE", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.CLEAR", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.ARRAPPEND", tail: &["1"], entries: 36 },
+    FilterCharge { command: "JSON.ARRINSERT", tail: &["0", "1"], entries: 36 },
+    FilterCharge { command: "JSON.ARRINDEX", tail: &["1"], entries: 36 },
+    FilterCharge { command: "JSON.ARRLEN", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.ARRPOP", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.ARRTRIM", tail: &["0", "1"], entries: 36 },
+    FilterCharge { command: "JSON.OBJKEYS", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.OBJLEN", tail: &[], entries: 36 },
+    FilterCharge { command: "JSON.MERGE", tail: &["{}"], entries: 36 },
+];
+
+/// The committing filter row (ADR-0246 F2's write leg): a write through the
+/// filter that changes both selected elements, and V, the entries it charges
+/// to its end, each test's fuel included. At V it commits; at V − 1 the
+/// meter stops it before any element changes, which a write that tested and
+/// edited element by element would not do.
+pub const FILTER_WRITE: FilterWrite =
+    FilterWrite { argv: ["JSON.SET", KEY, "$.a[?(@.p > 1)].p", "9"], entries: 30 };
+
+/// A write over [`FILTER_DOCUMENT`] and the entries it charges.
+pub struct FilterWrite {
+    pub argv: [&'static str; 4],
+    pub entries: u64,
+}
