@@ -231,7 +231,10 @@ pub struct Scenario {
     /// server-side connection unwound): this many plain clients send one
     /// `PING` and go silent, and as many subscribers `SUBSCRIBE` and go
     /// silent. Under `timeout_secs` every plain one must be closed by the
-    /// server at its deadline and every subscriber must survive it.
+    /// server at its deadline and every subscriber must survive it. Beside
+    /// them four clients ask for a document past what their socket holds:
+    /// the three that read nothing must be closed, the one that reads slowly
+    /// kept (ADR-0229 D10).
     pub idle_clients: usize,
     /// Wheel nodes each store may hold (`--wheel-nodes-max`; `None` = the
     /// width bound). A small budget refuses placements, so records are
@@ -608,6 +611,11 @@ pub struct SimReport {
     pub refused_clients: u64,
     pub idle_closed: u64,
     pub idle_survived: u64,
+    /// Clients the server closed at their deadline while a send waited on
+    /// their read, and the ones that read slowly and were kept to their
+    /// reply's end (ADR-0229 D10).
+    pub unread_closed: u64,
+    pub unread_sipped: u64,
 }
 
 impl SimReport {
@@ -1789,6 +1797,8 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         refused_clients: 0,
         idle_closed: 0,
         idle_survived: 0,
+        unread_closed: 0,
+        unread_sipped: 0,
     };
     let mut violations = Violations::new();
     // `m1-pub-cross`'s plan; a cell its load cannot reach is the run's
@@ -2063,6 +2073,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             clients.iter().all(|c| c.closed)
                 && subs.iter().all(|s| s.state == SubState::Closed)
                 && cells.iter().all(|(_, plane)| plane.connections() == 0),
+            &|cell| cells[cell].1.reply_streams_for_sim().0,
             &mut report,
             &mut violations,
         );

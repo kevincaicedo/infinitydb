@@ -1,5 +1,9 @@
 //! The idle-phase driver (F-L11-04/N17 regimes): idle clients, park
-//! deadlines, and the idle timeout oracle.
+//! deadlines, and the idle timeout oracle; and clients whose reply is past
+//! what their socket holds, which `timeout` judges by what the head of
+//! their pipeline waits for (ADR-0229 D10).
+
+use inf_store::SlotRouter;
 
 use super::*;
 use crate::driver::{Clause, Violations};
@@ -37,9 +41,280 @@ struct IdleClient {
     rx: Vec<u8>,
 }
 
+// ---- clients whose reply is past what their socket holds (ADR-0229 D10) -------
+
+/// What a reader's socket holds unread, and the text it asks for: three
+/// chunks and more, so it stops inside the second and the reply's last chunk
+/// is never the one that waits.
+const READ_WINDOW_BYTES: usize = 100_000;
+const TEXT_BYTES: usize = 220_000;
+
+/// What the client that reads slowly takes at once: its reply lasts about
+/// four sips.
+const SIP_BYTES: usize = 40_000;
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Reads {
+    /// Nothing: must be closed at the deadline after its last send.
+    Nothing,
+    /// A sip each half timeout: must be kept to its reply's end.
+    Sips,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ReaderState {
+    /// Storing its document.
+    Storing,
+    /// Asked for it at `at`: no send held yet.
+    Asked { at: Nanos },
+    /// A send of its reply waits on its read since `since`; its next sip is
+    /// due at `sip`.
+    Unread { since: Nanos, sip: Nanos },
+    /// Closed by the server, or by itself once its reply was whole.
+    Closed,
+}
+
+/// A client that asks for a document past [`READ_WINDOW_BYTES`].
+struct Reader {
+    /// Its kind, as a violation names it.
+    name: &'static str,
+    /// The clause of one kept past its deadline.
+    kept: &'static str,
+    cell: usize,
+    fd: RawFd,
+    /// The cell that owns its document: another's reply is a stream.
+    owner: usize,
+    reads: Reads,
+    /// A `PING` is queued behind the document's reply.
+    behind: bool,
+    state: ReaderState,
+    key: Vec<u8>,
+    rx: Vec<u8>,
+}
+
+/// The document's text.
+fn text() -> Vec<u8> {
+    [b"\"".as_slice(), &vec![b'x'; TEXT_BYTES], b"\""].concat()
+}
+
+impl Reader {
+    /// The readers of a scenario of `cells` cells, each connected and its
+    /// document's `JSON.SET` sent: the three streams' owners are three cells
+    /// at three cells, so each owner's count of open streams is one reader's.
+    fn all(cells: u16, nets: &[Rc<RefCell<CellNet>>]) -> Vec<Reader> {
+        let remote = |cell: usize| (cell, (cell + 1) % usize::from(cells));
+        let (stream, queue) = ("unread-kept", "unread-queue-kept");
+        [
+            ("a client that reads nothing", stream, remote(0), Reads::Nothing, false),
+            ("one with a PING behind", queue, remote(1), Reads::Nothing, true),
+            ("one that reads slowly", stream, remote(2 % usize::from(cells)), Reads::Sips, true),
+            ("one of its own cell's reply", stream, (0, 0), Reads::Nothing, false),
+        ]
+        .into_iter()
+        .map(|(name, kept, (cell, owner), reads, behind)| {
+            let router = SlotRouter::new_contiguous(cells);
+            let key = (0u32..)
+                .map(|n| format!("unread:{cell}:{owner}:{n}").into_bytes())
+                .find(|key| usize::from(router.cell_of(SlotRouter::slot_of(key)).0) == owner)
+                .expect("every cell owns a key");
+            let mut net = nets[cell].borrow_mut();
+            let fd = net.connect();
+            net.client_send(
+                fd,
+                &encode(&[b"JSON.SET".to_vec(), key.clone(), b"$".to_vec(), text()]),
+            );
+            let state = ReaderState::Storing;
+            Reader { name, kept, cell, fd, owner, reads, behind, state, key, rx: Vec::new() }
+        })
+        .collect()
+    }
+
+    /// The bytes it is owed once it asked.
+    fn expected(&self) -> Vec<u8> {
+        let text = text();
+        let mut whole = format!("${}\r\n", text.len()).into_bytes();
+        whole.extend_from_slice(&text);
+        whole.extend_from_slice(b"\r\n");
+        if self.behind {
+            whole.extend_from_slice(b"+PONG\r\n");
+        }
+        whole
+    }
+
+    /// Asks for the document once it is stored, its window set first.
+    fn ask(&mut self, net: &mut CellNet, now: Nanos, violations: &mut Violations) {
+        self.rx.extend_from_slice(&net.client_recv(self.fd));
+        if self.rx.len() < b"+OK\r\n".len() {
+            return;
+        }
+        if self.rx != b"+OK\r\n" {
+            let read = String::from_utf8_lossy(&self.rx);
+            let name = self.name;
+            violations.push(Clause::here(), format!("unread-unstored: {name} read {read:?}"));
+        }
+        self.rx.clear();
+        net.set_read_window(self.fd, READ_WINDOW_BYTES);
+        let mut request = encode(&[b"JSON.GET".to_vec(), self.key.clone()]);
+        if self.behind {
+            request.extend_from_slice(&encode(&[b"PING".to_vec()]));
+        }
+        net.client_send(self.fd, &request);
+        self.state = ReaderState::Asked { at: now };
+    }
+
+    /// One step's reading, `streams` the streams its document's owner has
+    /// open. A close or a deadline is judged on the injected clock.
+    fn step(&mut self, net: &mut CellNet, at: &ReaderAt, streams: u32, out: &mut Judged<'_>) {
+        let ReaderAt { now, timeout, lower, upper } = *at;
+        let closed = net.closed(self.fd);
+        match self.state {
+            ReaderState::Storing => self.ask(net, now, out.violations),
+            ReaderState::Asked { at } => {
+                // Engagement: its reply's send waits on its read, and a
+                // reply of another cell is a stream its owner holds open.
+                let remote = self.owner != self.cell;
+                if net.send_held(self.fd) && (!remote || streams > 0) {
+                    self.state = ReaderState::Unread { since: now, sip: half_after(now, timeout) };
+                } else if closed || now.0.saturating_sub(at.0) > upper.0 {
+                    self.end(
+                        net,
+                        out,
+                        format!(
+                            "VACUOUS unread-unheld: no send of {} waited on its read with its \
+                         stream open, closed {closed}, {streams} streams",
+                            self.name
+                        ),
+                    );
+                }
+            }
+            ReaderState::Unread { since, sip } => {
+                let held_for = Nanos(now.0.saturating_sub(since.0));
+                match self.reads {
+                    Reads::Nothing if closed => {
+                        self.state = ReaderState::Closed;
+                        if held_for < lower {
+                            out.violations.push(
+                                Clause::here(),
+                                format!(
+                                    "unread-early: {} closed {} ns after its last send, before its \
+                                 {} ns deadline",
+                                    self.name, held_for.0, timeout.0
+                                ),
+                            );
+                        }
+                        out.report.unread_closed += 1;
+                    }
+                    Reads::Nothing if held_for > upper => self.end(
+                        net,
+                        out,
+                        format!(
+                            "{}: {} still open {} ns past its {} ns deadline",
+                            self.kept,
+                            self.name,
+                            held_for.0 - timeout.0,
+                            timeout.0
+                        ),
+                    ),
+                    Reads::Nothing => {}
+                    Reads::Sips if closed => self.end(
+                        net,
+                        out,
+                        format!(
+                            "unread-sipper-closed: {} closed {} ns after its first held send, {} B \
+                         read",
+                            self.name,
+                            held_for.0,
+                            self.rx.len()
+                        ),
+                    ),
+                    Reads::Sips if now >= sip => {
+                        // With no send held its socket has the rest, and no
+                        // later read of it is one the server sees.
+                        let sip = if net.send_held(self.fd) { SIP_BYTES } else { usize::MAX };
+                        self.rx.extend_from_slice(&net.client_recv_some(self.fd, sip));
+                        self.state = ReaderState::Unread { since, sip: half_after(now, timeout) };
+                        self.judge_sipped(net, held_for, timeout, out);
+                    }
+                    Reads::Sips => {}
+                }
+            }
+            ReaderState::Closed => {}
+        }
+    }
+
+    /// The slow client's bytes once its reply is whole: the document's text
+    /// and the `PING`'s answer, read over longer than `timeout`.
+    fn judge_sipped(
+        &mut self,
+        net: &mut CellNet,
+        held_for: Nanos,
+        timeout: Nanos,
+        out: &mut Judged<'_>,
+    ) {
+        let expected = self.expected();
+        if self.rx.len() < expected.len() {
+            return;
+        }
+        if self.rx != expected {
+            self.end(net, out, format!("unread-bytes: {} read another reply", self.name));
+        } else if held_for <= timeout {
+            self.end(
+                net,
+                out,
+                format!(
+                    "VACUOUS unread-sipped-fast: {} read its reply in {} ns, under the timeout",
+                    self.name, held_for.0
+                ),
+            );
+        } else {
+            net.client_close(self.fd);
+            self.state = ReaderState::Closed;
+            out.report.unread_sipped += 1;
+        }
+    }
+
+    /// Its end by a violation: it leaves, so the run ends.
+    fn end(&mut self, net: &mut CellNet, out: &mut Judged<'_>, violation: String) {
+        out.violations.push(Clause::here(), violation);
+        net.client_reset(self.fd);
+        self.state = ReaderState::Closed;
+    }
+
+    /// Monotone, for the stall detector: its state and the bytes it read.
+    fn progress(&self) -> u64 {
+        let state = match self.state {
+            ReaderState::Storing => 0,
+            ReaderState::Asked { .. } => 1,
+            ReaderState::Unread { .. } => 2,
+            ReaderState::Closed => 3,
+        };
+        state + if state > 0 { self.rx.len() as u64 } else { 0 }
+    }
+}
+
+/// Half a timeout after `now`.
+fn half_after(now: Nanos, timeout: Nanos) -> Nanos {
+    Nanos(now.0 + timeout.0 / 2)
+}
+
+/// A step's instant and the window a close falls in.
+struct ReaderAt {
+    now: Nanos,
+    timeout: Nanos,
+    lower: Nanos,
+    upper: Nanos,
+}
+
+/// Where a reader's step writes what it judged.
+struct Judged<'a> {
+    report: &'a mut SimReport,
+    violations: &'a mut Violations,
+}
+
 pub(super) struct IdlePhase {
     wanted: usize,
     clients: Vec<IdleClient>,
+    readers: Vec<Reader>,
     /// The hot raise past the boot capacity, on a scenario that boots one.
     raise: Option<HotRaise>,
     started: bool,
@@ -140,6 +415,8 @@ impl IdlePhase {
             matches!(c.state, IdleState::Active { .. } | IdleState::Closed { .. })
         };
         out.extend(self.clients.iter().filter(replied).map(|c| (c.cell, c.fd)));
+        let stored = self.readers.iter().filter(|r| r.state != ReaderState::Storing);
+        out.extend(stored.map(|r| (r.cell, r.fd)));
         if let Some(raise) = &self.raise
             && raise.answered > 0
         {
@@ -148,7 +425,14 @@ impl IdlePhase {
     }
 
     pub(super) fn new(wanted: usize) -> IdlePhase {
-        IdlePhase { wanted, clients: Vec::new(), raise: None, started: false, done: wanted == 0 }
+        IdlePhase {
+            wanted,
+            clients: Vec::new(),
+            readers: Vec::new(),
+            raise: None,
+            started: false,
+            done: wanted == 0,
+        }
     }
 
     /// A monotone step counter for the stall detector: state transitions
@@ -157,6 +441,7 @@ impl IdlePhase {
     pub(super) fn progress(&self) -> u64 {
         let raise = self.raise.as_ref().map_or(0, |raise| raise.answered as u64);
         raise
+            + self.readers.iter().map(Reader::progress).sum::<u64>()
             + self
                 .clients
                 .iter()
@@ -182,6 +467,7 @@ pub(super) fn drive_idle_phase(
     clock: &Rc<VirtualClock>,
     rng: &mut SplitMix64,
     regular_unwound: bool,
+    streams_open: &dyn Fn(usize) -> u32,
     report: &mut SimReport,
     violations: &mut Violations,
 ) -> bool {
@@ -198,6 +484,7 @@ pub(super) fn drive_idle_phase(
         if scenario.maxclients != 0 {
             idle.raise = Some(HotRaise::start(nets, scenario.maxclients));
         }
+        idle.readers = Reader::all(scenario.cells, nets);
         for i in 0..idle.wanted * 2 {
             let kind = if i % 2 == 0 { IdleKind::Plain } else { IdleKind::Subscriber };
             let cell = (rng.next_u64() % u64::from(scenario.cells)) as usize;
@@ -295,10 +582,17 @@ pub(super) fn drive_idle_phase(
             IdleState::Refused | IdleState::Closed { .. } => {}
         }
     }
+    let at = ReaderAt { now, timeout, lower, upper };
+    for reader in &mut idle.readers {
+        let mut net = nets[reader.cell].borrow_mut();
+        let streams = streams_open(reader.owner);
+        reader.step(&mut net, &at, streams, &mut Judged { report, violations });
+    }
     if let Some(raise) = idle.raise.as_mut() {
         raise.step(nets, violations);
     }
     idle.done = idle.raise.as_ref().is_none_or(HotRaise::done)
+        && idle.readers.iter().all(|r| r.state == ReaderState::Closed)
         && idle
             .clients
             .iter()
