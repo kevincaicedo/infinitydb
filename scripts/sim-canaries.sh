@@ -1248,7 +1248,7 @@ rows=(
 # below are ordered by cfg name (byte order, a cfg's rows together), and a
 # new row joins them in its cfg's place, so two changes that each add a row
 # touch different lines and merge without a conflict.
-historical_rows=294
+historical_rows=293
 ordered_rows=(
   # A first poll's compare is the watermark gate's proof of coverage: Ready only when the
   # watermark is at or above the wait's LSN (ADR-0177 D5). Planted, the compare answers covered
@@ -1454,6 +1454,10 @@ ordered_rows=(
   # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_interval_is_due_still RefusedRename seed 0: the ended attempt was not counted"
+  # A `ckpt` states the greater of its image's begin and its section's own start: a section
+  # created inside the walk keeps its `create`'s (ADR-0225 D5). Planted, every `ckpt` of a
+  # commit states the begin.
+  "inf_canary_ckpt_start_by_begin crate-test inf-server lib each_descriptor_states_its_batch A CKPT STATED A START BELOW ITS SECTION'S OWN"
   # A checkpoint asks for the log's sync once, at its footer's push (ADR-0221 D2).
   # Planted, every walk slice asks.
   "inf_canary_ckpt_sync_each_slice crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick the checkpoint asked for"
@@ -1488,6 +1492,9 @@ ordered_rows=(
   # instead: its guard's exit closes the index, the leg's next write is refused, and the census leg
   # counts the lost bracket after the inline entry.
   "inf_canary_commit_forgotten m45-backfill inline-entry:"
+  # ADR-0247 D3: a commit seals each file below its walk's watermark before its unit names
+  # it. Planted (the model's `CommitNoSeal`), no file is marked: the request asks nothing.
+  "inf_canary_commit_no_seal crate-test inf-server lib a_commit_over_an_active_file_names_it_sealed_and_whole the commit asks one seal"
   # ADR-0156 D1: a file a landed swap retired keeps its owner until its
   # unlink answers. Planted, the commit drops the owner, and the life after
   # the cut's R0 file is on the disk when its window closes.
@@ -2278,6 +2285,12 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # A whole frame above a root's failed frame whose `durable` is past it states it durable:
+  # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
+  "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
+  # An open restores one image, and a fold whose live sections name two refuses it
+  # (ADR-0225 D5). Planted, the newest of the two is restored.
+  "inf_canary_open_takes_newest_image crate-test inf-log test:root_fold a_fold_of_two_images_refuses_the_open_s_restore THE NEWEST OF TWO IMAGES WAS RESTORED"
   # A bracket's per-index loops walk the set's ordinals alone, so one indexed write costs the
   # indexes it names. Planted, the walk visits every slot up to the set's highest ordinal.
   "inf_canary_ordinals_every_slot crate-test inf-store lib the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order visits exactly the ordinals of its set"
@@ -2764,6 +2777,11 @@ ordered_rows=(
   # ADR-0202 D3: a listing may return a removed name beside a fresh one in one batch. Planted,
   # the dropped namespace's sweep steps over the name after a `Gone`, and that name stays.
   "inf_canary_recover_sweep_gone_steps_over crate-test inf-server test:recover_replay_steps the_sweep_removes_a_fresh_name_beside_a_repeat_in_one_batch MIXED: DROPPED"
+  # ADR-0247 D4.2: nothing is recovered unsealed. Planted (`RecoverUnsealed`), a named file
+  # with no footer is taken at the section's length.
+  "inf_canary_recover_unsealed crate-test inf-store lib a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing NO REFUSAL"
+  # ADR-0247 D4.4: each ref lies below the origin. Planted, a ref is replayed unchecked.
+  "inf_canary_ref_past_origin crate-test inf-store lib a_ref_at_or_above_the_origin_refuses_the_boot DANGLING REF"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
   # dropped and the driver is given a pin.
   "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"
@@ -3142,23 +3160,15 @@ ordered_rows=(
   # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
   # each slice starts its sum over: a frame built in two slices seals another checksum.
   "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
+  # A batch is stated once, when its frame's content is fixed (ADR-0225 D2). Planted, the
+  # cell's fix states it again at each slice of the frame's build.
+  "inf_canary_root_fix_states_again crate-test inf-server lib a_fact_moved_between_two_slices_leaves_the_frame_s_bytes A FACT MOVED BETWEEN TWO SLICES MOVED THE FRAME"
   # A name is held dropped only once no live section names it (ADR-0220 D5). Planted, the
   # fold drops by the edit's own section: an image a second section names is a reclaimer's.
   "inf_canary_root_fold_drops_by_section crate-test inf-log test:root_fold a_name_is_held_dropped_only_once_no_live_section_names_it a live section names the image"
   # An edit that cannot stand at its place refuses its frame (ADR-0225 D2). Planted, the
   # fold has no place test: such an edit lands, or changes nothing.
   "inf_canary_root_fold_lands_out_of_place crate-test inf-log test:root_fold an_edit_out_of_its_place_refuses_its_frame AN EDIT OUT OF ITS PLACE STOOD"
-  # A whole frame above a root's failed frame whose `durable` is past it states it durable:
-  # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
-  "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"
-  # ADR-0247 D3: a commit seals each file below its walk's watermark before its unit names
-  # it. Planted (the model's `CommitNoSeal`), no file is marked: the request asks nothing.
-  "inf_canary_commit_no_seal crate-test inf-server lib a_commit_over_an_active_file_names_it_sealed_and_whole the commit asks one seal"
-  # ADR-0247 D4.2: nothing is recovered unsealed. Planted (`RecoverUnsealed`), a named file
-  # with no footer is taken at the section's length.
-  "inf_canary_recover_unsealed crate-test inf-store lib a_unit_that_names_an_unsealed_file_refuses_the_open_and_repairs_nothing NO REFUSAL"
-  # ADR-0247 D4.4: each ref lies below the origin. Planted, a ref is replayed unchecked.
-  "inf_canary_ref_past_origin crate-test inf-store lib a_ref_at_or_above_the_origin_refuses_the_boot DANGLING REF"
   # A root begins with its `own` (ADR-0225 D2). Planted, the fold takes a frame of epoch 0
   # while it has no owner.
   "inf_canary_root_fold_ownerless crate-test inf-log test:root_fold each_refusal_of_the_fold_is_reached_and_changes_nothing A FRAME AHEAD OF ANY OWN WAS TAKEN"

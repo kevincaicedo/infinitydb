@@ -8,9 +8,9 @@ use std::cell::Cell;
 use inf_foundation::KeyHashId;
 use inf_log::limits::ROOT_FRAME_BYTES_MAX;
 use inf_log::root::{
-    FrameRead, LeaseClass, ObjectKind, ObjectList, ObjectName, ObjectRef, OutOfPlace, RootBatch,
-    RootBuild, RootContent, RootDecodeError, RootEdit, RootEpoch, RootFold, RootFrameBuffer,
-    SectionId, SectionList, read_frame,
+    CellImage, FrameRead, LeaseClass, ObjectKind, ObjectList, ObjectName, ObjectRef, OutOfPlace,
+    RootBatch, RootBuild, RootContent, RootDecodeError, RootEdit, RootEpoch, RootFold,
+    RootFrameBuffer, SectionId, SectionList, TwoImages, read_frame,
 };
 use inf_log::{Lsn, NsId};
 use proptest::prelude::*;
@@ -165,7 +165,7 @@ impl Reference {
                 }
             },
             Drawn::Create { section, start, namespace, partition } => Drawn::Create {
-                section: self.mark.map_or(0, |mark| mark + 1) + section % 2,
+                section: self.mark.map_or(1, |mark| mark + 1) + section % 2,
                 start,
                 namespace,
                 partition,
@@ -666,6 +666,49 @@ fn a_name_is_held_dropped_only_once_no_live_section_names_it() {
     assert!(fold.seen_deleted(image(1)));
     assert!(!fold.seen_deleted(image(1)));
     assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(2)]);
+}
+
+/// An open restores one image: two live sections on two images refuse it,
+/// and a section the catalog tombstones is passed ahead of the test.
+#[test]
+fn a_fold_of_two_images_refuses_the_open_s_restore() {
+    let image = |counter| ObjectRef {
+        kind: ObjectKind::Image,
+        name: ObjectName::new(RootEpoch(1), counter),
+    };
+    let ckpt = |section, adds: &'static [ObjectRef], drops: &'static [ObjectRef]| RootEdit::Ckpt {
+        section: SectionId(section),
+        start: Lsn::from_u64(5),
+        floor_unix_ms: 0,
+        adds: ObjectList::new(adds).unwrap(),
+        drops: ObjectList::new(drops).unwrap(),
+    };
+    let (old, new): (&'static [ObjectRef], &'static [ObjectRef]) =
+        (Box::leak(Box::new([image(1)])), Box::leak(Box::new([image(2)])));
+    let none = |_: SectionId| false;
+    let (mut fold, mut at) = born();
+    assert_eq!(fold.cell_image(none).map(CellImage::name), Ok(None));
+    for section in [16, 17, 18] {
+        created(&mut fold, &mut at, section, 1);
+    }
+    assert_eq!(fold.cell_image(none).map(CellImage::name), Ok(None), "no section names one");
+    landed(&mut fold, &mut at, &[ckpt(16, old, &[]), ckpt(17, old, &[])]);
+    assert_eq!(fold.cell_image(none).map(CellImage::name), Ok(Some(image(1).name)));
+    // One section alone on a second image, beside its first and then in its
+    // place: two images in the fold either way.
+    let two = TwoImages { low: image(1).name, high: image(2).name };
+    landed(&mut fold, &mut at, &[ckpt(17, new, &[])]);
+    assert_eq!(fold.cell_image(none), Err(two), "THE NEWEST OF TWO IMAGES WAS RESTORED");
+    assert_eq!(fold.cell_image(|section| section == SectionId(16)), Err(two));
+    landed(&mut fold, &mut at, &[ckpt(17, &[], old)]);
+    assert_eq!(fold.cell_image(none), Err(two));
+    // The same fold with the second image's one section tombstoned, then
+    // with every section of the first.
+    let one = fold.cell_image(|section| section == SectionId(17));
+    assert_eq!(one.map(CellImage::name), Ok(Some(image(1).name)));
+    let other = fold.cell_image(|section| section == SectionId(16));
+    assert_eq!(other.map(CellImage::name), Ok(Some(image(2).name)));
+    assert_eq!(fold.cell_image(|_| true).map(CellImage::name), Ok(None));
 }
 
 /// Each edit that cannot stand at its place, alone and behind edits of its

@@ -33,8 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use inf_foundation::KeyHashId;
 
 use super::{
-    ObjectKind, ObjectList, ObjectRef, OutOfPlace, ROOT_FORMAT_EPOCH, RootDecodeError, RootEdit,
-    RootEpoch, RootFrame, SectionId,
+    ObjectKind, ObjectList, ObjectName, ObjectRef, OutOfPlace, ROOT_FORMAT_EPOCH, RootDecodeError,
+    RootEdit, RootEpoch, RootFrame, SectionId,
 };
 use crate::lsn::Lsn;
 use crate::record::NsId;
@@ -101,6 +101,31 @@ impl RootSection {
     pub fn names(&self, object: ObjectRef) -> bool {
         self.objects.contains(&object)
     }
+}
+
+/// The one image a cell's open restores: the name the fold's live sections
+/// hold, or none. Its one constructor is [`RootFold::cell_image`], so a
+/// restore that takes it reads no second image.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct CellImage(Option<ObjectName>);
+
+impl CellImage {
+    /// The image's name; `None` where no live section names one, and each
+    /// is its tail from its start.
+    #[must_use]
+    pub fn name(self) -> Option<ObjectName> {
+        self.0
+    }
+}
+
+/// A fold whose live sections name more than one image: the least and the
+/// greatest of the names. A commit moves every section its walk held to one
+/// image in one frame, so no crash leaves this fold, and the open refuses
+/// it ahead of any restore.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct TwoImages {
+    pub low: ObjectName,
+    pub high: ObjectName,
 }
 
 /// The root's fold. Its memory is what the frames it applied state: a
@@ -192,6 +217,36 @@ impl RootFold {
     #[must_use]
     pub fn lowest_start(&self) -> Option<Lsn> {
         self.starts.first().map(|(start, _)| *start)
+    }
+
+    /// The image an open restores: the one name among the images of the
+    /// live sections that `tombstoned` does not answer for. A tombstoned
+    /// section is restored by no open and owes its `drop`, so the image it
+    /// still names is not read (ADR-0230 D10).
+    ///
+    /// # Errors
+    /// [`TwoImages`] where those sections name more than one image.
+    pub fn cell_image(
+        &self,
+        tombstoned: impl Fn(SectionId) -> bool,
+    ) -> Result<CellImage, TwoImages> {
+        let image = |name| ObjectRef { kind: ObjectKind::Image, name: ObjectName::from_u64(name) };
+        let images = image(u64::MIN)..=image(u64::MAX);
+        let mut named: Option<(ObjectName, ObjectName)> = None;
+        for (_, section) in self.sections.iter().filter(|(id, _)| !tombstoned(**id)) {
+            for object in section.objects.range(images.clone()) {
+                let (low, high) = named.unwrap_or((object.name, object.name));
+                named = Some((low.min(object.name), high.max(object.name)));
+            }
+        }
+        match named {
+            // The plant restores the newest of two images.
+            Some((low, high)) if low != high && !cfg!(inf_canary_open_takes_newest_image) => {
+                Err(TwoImages { low, high })
+            }
+            Some((_, high)) => Ok(CellImage(Some(high))),
+            None => Ok(CellImage(None)),
+        }
     }
 
     /// Whether a live section names `object`.

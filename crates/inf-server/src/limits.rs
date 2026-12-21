@@ -1335,6 +1335,13 @@ const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_
 /// root lane's content rule, a cell. Crossing: pacing, the next batch waits for the next frame.
 pub const ROOT_EDITS_IN_FLIGHT: u32 = 64;
 
+/// Batches a cell's fix keeps as it stated them, from a frame's fix to each one's last slice: a
+/// frame of several batches holds at most `ROOT_EDITS_IN_FLIGHT` edits, so as many batches, and
+/// the fix states one more, the batch that did not join. Each is inside the codec's rows, so the
+/// bytes kept are a frame's content and one batch more. Unit: batches. Owner: the cell's fix.
+/// Crossing: none, the lane's content rule ends a fix at the batch that does not join.
+pub const ROOT_FIX_KEPT_MAX: usize = ROOT_EDITS_IN_FLIGHT as usize + 1;
+
 /// Bytes of a root frame's edits encoded and summed in one MAINTAIN slice: a build is bounded
 /// work a slice, 30 to 60 µs at 1 to 2 GB/s. No slice passes it: a batch is cut at a cursor,
 /// between two edits or between two items of a list, and the frame's header is apart. Unit:

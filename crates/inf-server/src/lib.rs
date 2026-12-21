@@ -38,6 +38,10 @@ mod process_info;
 mod pubsub;
 mod readahead;
 mod recover;
+// What commands the lane and lands its frames. Nothing constructs it while the swap's site is
+// the unit's authority: the attribute goes with the first plane that owns a root.
+#[cfg_attr(not(test), expect(dead_code, reason = "no plane commands a root yet"))]
+mod root_cell;
 // No plane starts a lane until the swap's site is deleted: the attribute goes with the
 // first caller, and what the compiler then names unused is decided item by item.
 #[cfg_attr(not(test), expect(dead_code, reason = "no plane starts a root lane yet"))]

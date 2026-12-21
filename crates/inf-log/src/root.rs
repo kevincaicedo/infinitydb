@@ -44,7 +44,7 @@ mod write;
 
 pub use edit::{ListRefused, ObjectList, RootEdit, SectionList};
 pub(crate) use edit::{OBJECT_ITEM_BYTES, body_fixed_bytes};
-pub use fold::{CountedRow, RootFold, RootOwner, RootSection};
+pub use fold::{CellImage, CountedRow, RootFold, RootOwner, RootSection, TwoImages};
 pub use open::{
     OpenRefused, RootFileRead, RootKeptFrame, RootOpenRead, RootReadStep, RootWants, RootWindow,
     Stated,
@@ -188,4 +188,101 @@ impl LeaseClass {
 pub struct ObjectRef {
     pub kind: ObjectKind,
     pub name: ObjectName,
+}
+
+/// An object a `ckpt` adds, made behind the receipt of what it names: an
+/// image whose name its directory's barrier covers and whose end the tail is
+/// durable through, a tier file sealed and named (ADR-0225 D5, ADR-0226 D1).
+/// This crate names neither receipt, so the constructor is a lint's
+/// (`clippy.toml`): each site that calls it is a function of a receipt.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct RootAdd(ObjectRef);
+
+impl RootAdd {
+    /// The add of the object `name` of `kind`.
+    #[must_use]
+    pub const fn new(kind: ObjectKind, name: ObjectName) -> RootAdd {
+        RootAdd(ObjectRef { kind, name })
+    }
+
+    /// The object, as a `ckpt`'s list holds it.
+    #[must_use]
+    pub const fn object(self) -> ObjectRef {
+        self.0
+    }
+}
+
+/// An epoch's names are spent: its owner mints no object more. A restart
+/// mints under a new epoch.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct NamesExhausted {
+    pub epoch: RootEpoch,
+}
+
+/// A group's one counter of object names, under its owner's epoch: an
+/// image, a tier file and a checkpoint attempt each take the next name
+/// (ADR-0225 D2). It is 0 at each open and reads no name, named or dropped,
+/// so no cursor has an origin there. [`mint`](Self::mint) is its only
+/// writer: a name given is spent, and none is given twice.
+///
+/// Width: 2³² names an epoch. Past the last, `mint` refuses, typed, and its
+/// caller makes no object.
+#[derive(Debug)]
+pub struct NameCounter {
+    epoch: RootEpoch,
+    /// The next name's counter; `None` once the last is given.
+    next: Option<u32>,
+}
+
+impl NameCounter {
+    /// The counter of the life `owner` began, with no name given.
+    #[must_use]
+    pub fn under(owner: &RootOwner) -> NameCounter {
+        NameCounter { epoch: owner.epoch, next: Some(0) }
+    }
+
+    /// The next name: above every name this counter gave, and above every
+    /// name of an earlier epoch.
+    ///
+    /// # Errors
+    /// [`NamesExhausted`] once the epoch's 2³² names are given.
+    pub fn mint(&mut self) -> Result<ObjectName, NamesExhausted> {
+        let counter = self.next.ok_or(NamesExhausted { epoch: self.epoch })?;
+        self.next = counter.checked_add(1);
+        Ok(ObjectName::new(self.epoch, counter))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inf_foundation::KeyHashId;
+
+    use super::*;
+
+    fn owner(epoch: u32) -> RootOwner {
+        RootOwner {
+            epoch: RootEpoch(epoch),
+            nonce: [3; 16],
+            format: ROOT_FORMAT_EPOCH,
+            key_hash: KeyHashId::from_u64(1),
+        }
+    }
+
+    /// Each name is above the one before it, a life's first is above every
+    /// name of the life before, and the name behind an epoch's last is a
+    /// refusal that stands.
+    #[test]
+    fn a_name_is_given_once_and_none_behind_the_last() {
+        let mut names = NameCounter::under(&owner(7));
+        let first = names.mint().unwrap();
+        assert_eq!(first, ObjectName::new(RootEpoch(7), 0));
+        assert!(names.mint().unwrap() > first, "A NAME WAS GIVEN TWICE");
+        let mut before = NameCounter { epoch: RootEpoch(6), next: Some(u32::MAX) };
+        let last = before.mint().unwrap();
+        assert_eq!(last, ObjectName::new(RootEpoch(6), u32::MAX));
+        assert!(last < first, "a life's first name is above the life before's last");
+        for _ in 0..2 {
+            assert_eq!(before.mint(), Err(NamesExhausted { epoch: RootEpoch(6) }));
+        }
+    }
 }
