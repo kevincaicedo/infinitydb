@@ -84,8 +84,8 @@ impl Rig {
         disk.create_dir_all(&log).expect("the log directory");
         disk.create_dir_all("/data/shard-0/ckpt".as_ref()).expect("the checkpoint directory");
         let geometry = LogGeometry::new(
-            StagingConfig::with_capacity(64 << 10),
-            SegmentConfig { segment_bytes: 1 << 20, ..Default::default() },
+            StagingConfig::with_capacity(1 << 20),
+            SegmentConfig { segment_bytes: 4 << 20, ..Default::default() },
         )
         .expect("a legal geometry");
         let rotor =
@@ -172,7 +172,7 @@ impl Rig {
             }
             let mut ops = Vec::new();
             cold.drain(|op| ops.push(op));
-            assert_eq!(ops.len(), 1, "the command waits on one cold read");
+            assert_eq!(ops.len(), 1, "the command waits on one cold read ({read} before it)");
             held(read);
             let Some(IoOp::TierRead { fd, offset, buf, token }) = ops.pop() else {
                 panic!("a cold read drains as a tier read")
@@ -432,13 +432,8 @@ fn a_long_record_is_read_once_when_a_neighbour_goes_cold_between_its_windows() {
     assert_eq!(reads, 2, "two windows hold the record");
 }
 
-/// `GETDEL` reads its value, then waits for the read of a cold twin. A write
-/// of the key at the same length meanwhile keeps the record's address: the
-/// value it answers is the one its delete ends.
-#[test]
-fn getdel_answers_the_value_its_delete_ends() {
-    let rig = Rig::new(BLOB_THRESHOLD);
-    let key: &[u8] = b"twin";
+/// `key` holds `2222` in RAM over its cold record, a twin no one has read.
+fn cold_twin(rig: &Rig, key: &[u8]) {
     rig.ok(&[b"SET", key, b"1111"]);
     let end = rig.tail();
     rig.flush();
@@ -446,6 +441,16 @@ fn getdel_answers_the_value_its_delete_ends() {
     rig.table(|table| table.set_shadow_enabled(true));
     rig.ok(&[b"SET", key, b"2222"]);
     assert_eq!(rig.table(|table| table.shadow_unverified()), 1, "VACUOUS: no cold twin to read");
+}
+
+/// `GETDEL` reads its value, then waits for the read of a cold twin. A write
+/// of the key at the same length meanwhile keeps the record's address: the
+/// value it answers is the one its delete ends.
+#[test]
+fn getdel_answers_the_value_its_delete_ends() {
+    let rig = Rig::new(BLOB_THRESHOLD);
+    let key: &[u8] = b"twin";
+    cold_twin(&rig, key);
     let mut rewritten = false;
     let reply = rig.run(&[b"GETDEL", key], |read| {
         assert_eq!(read, 0, "the twin's read alone");
@@ -456,4 +461,61 @@ fn getdel_answers_the_value_its_delete_ends() {
     assert!(rewritten, "VACUOUS: the write did not keep the record's address");
     assert_eq!(reply, bulk(b"3333"), "an acknowledged value was deleted unread");
     assert_eq!(rig.reply(&[b"GET", key]), "$-1\r\n", "deleted");
+}
+
+/// Reads a command makes when each one's record moves inside it.
+const MOVED_READS: usize = 1 + KEY_RESTARTS_MAX as usize;
+
+/// The key's cold record moves, and is cold again, inside every read of it:
+/// past [`KEY_RESTARTS_MAX`] restarts the resolve answers the typed retry.
+#[test]
+fn a_record_that_moves_inside_every_read_is_a_typed_retry() {
+    let rig = Rig::new(BLOB_THRESHOLD);
+    let key: &[u8] = b"moving";
+    let value = |turn: usize| [b'a' + turn as u8; 100];
+    let chill = || {
+        let end = rig.tail();
+        rig.flush();
+        rig.demote_below(end);
+    };
+    rig.ok(&[b"SET", key, &value(0)]);
+    chill();
+    let mut reads = 0;
+    let reply = rig.run(&[b"GET", key], |read| {
+        reads = read + 1;
+        // Moved in the table: a client's `SET` would wait for the read held.
+        rig.table(|table| {
+            let hash = table.hash_key(key);
+            let Probed::Cold(record) = KeySearch::new(key, hash).probe(table) else {
+                panic!("VACUOUS: the record is not cold");
+            };
+            let len = TieredTable::RECORD_HEADER_LEN + key.len() + value(0).len();
+            table.update(key, &value(reads), hash, record.at(0), len, 0).expect("room");
+        });
+        chill();
+    });
+    assert_eq!((reply, reads), (format!("-{ERR_KEY_KEPT_CHANGING}\r\n"), MOVED_READS));
+    assert_eq!(rig.reply(&[b"GET", key]), bulk(&value(reads)), "the last value stands");
+}
+
+/// The key is rewritten at another length while its cold twin is read, so its
+/// record moves: the delete begins again, once and counted, on the new record.
+#[test]
+fn a_delete_begins_again_when_its_record_moves_inside_the_twins_read() {
+    let key: &[u8] = b"twin";
+    let new: &[u8] = b"a longer value";
+    for (verb, want) in [(b"DEL".as_slice(), ":1\r\n".to_owned()), (b"GETDEL", bulk(new))] {
+        let what = String::from_utf8_lossy(verb);
+        let rig = Rig::new(BLOB_THRESHOLD);
+        cold_twin(&rig, key);
+        let mut reads = 0;
+        let reply = rig.run(&[verb, key], |read| {
+            reads = read + 1;
+            rig.ok(&[b"SET", key, new]);
+        });
+        assert_eq!((reply, reads), (want, 1), "{what}: the twin is read once");
+        let replans = rig.table(|table| table.space().counters().write_replans);
+        assert_eq!(replans, 1, "{what}: counted in tiering_write_replans");
+        assert_eq!(rig.reply(&[b"GET", key]), "$-1\r\n", "{what}: deleted");
+    }
 }
