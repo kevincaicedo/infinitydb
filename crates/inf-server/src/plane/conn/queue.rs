@@ -91,6 +91,10 @@ impl core::ops::Deref for HeldCmd {
 }
 
 impl ConnQueue {
+    /// What an admitted connection's queue reserves: its cap's entries.
+    pub(in crate::plane) const RESERVED_BYTES: usize =
+        crate::limits::CONN_QUEUE_ENTRIES_HIGH_WATER * size_of::<Queued>();
+
     /// An admitted connection's queue, empty; an error when the allocator
     /// refuses its backing.
     pub(in crate::plane) fn build(census: &Rc<CapCensus>) -> Result<ConnQueue, CapError> {

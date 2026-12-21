@@ -625,3 +625,31 @@ fn a_pass_that_completes_no_command_is_work() {
     assert_eq!((cuts, ran.commands, ran.reaped), (3, 0, 0), "engagement: a cut pass alone");
     assert!(ran.had_work, "feed-is-work: the loop saw none");
 }
+
+/// An accept whose queue cannot be built is answered and closed as one past `maxclients` is, and
+/// keeps nothing: no slot, no pump, no gate units. A row of another cap under the queue's name
+/// stands in for the allocator's refusal: both are `ConnQueue::build`'s error.
+#[test]
+fn an_accept_whose_queue_is_refused_is_answered_and_leaves_nothing() {
+    use inf_foundation::bounded::{Cap, CapFill, CappedDeque, Reserve};
+    const ACCEPTS: core::ops::Range<RawFd> = 51..54;
+    let mut rig = Rig::new(2);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let held = |rig: &Rig| {
+        let tasks = rig.cells[0].reactor.executor().live_tasks();
+        (rig.cells[0].plane.connections(), tasks, shared.gate.borrow().units_free())
+    };
+    let before = held(&rig);
+    let planted = Cap::entries::<7>(CONN_QUEUE.name(), CapFill::Serving);
+    let row = CappedDeque::<u8, Reserve>::new(planted, &shared.census).expect("a fresh row");
+    for fd in ACCEPTS {
+        rig.offer(0, fd);
+        rig.rounds(3);
+        assert_eq!(rig.written(0, fd), MAXCLIENTS_REFUSAL, "queue-refused: answered");
+        assert_eq!(rig.recv_arms(0, fd), 0, "queue-refused: no receive");
+    }
+    assert_eq!(rig.closed(0), ACCEPTS.collect::<Vec<_>>(), "queue-refused: one close each");
+    assert_eq!(held(&rig), before, "queue-refused: nothing is kept");
+    assert_eq!(node(&rig).conn_queue_refused.get(), 3, "queue-refused: each counted");
+    drop(row);
+}

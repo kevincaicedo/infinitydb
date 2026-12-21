@@ -141,7 +141,10 @@ pub(super) fn admit_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 ) -> Option<ConnKey> {
     let permit = granted(executor.reserve(shared.tasks.conn.0))?;
     let units = shared.gate.borrow().units(GATE_UNITS_PER_CONN_TASK)?;
-    let queue = ConnQueue::build(&shared.census).ok()?;
+    let Ok(queue) = ConnQueue::build(&shared.census) else {
+        shared.node.conn_queue_refused.set(shared.node.conn_queue_refused.get() + 1);
+        return None;
+    };
     shared.conns.borrow_mut().insert_with(|key| {
         let pump_shared = Rc::clone(shared);
         conn(permit.spawn_local(move || pump(pump_shared, key, units)), queue)

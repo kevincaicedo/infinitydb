@@ -219,6 +219,13 @@ pub(super) fn queue_flood_leg(seed: u64, spin_iters: u32) -> Rig {
         let text = format!("resume-owed-park: cell {X} parked {parks} times over an owed pass");
         rig.violate(Clause::here(), text);
     }
+    // A loop that never spins asks to park in every iteration without work, so a pass owed past
+    // one meets the veto; a loop that spins runs it first.
+    let vetoes = rig.drain_count("resume_park_vetoes", |n| n.resume_park_vetoes.get());
+    if spin_iters == 0 && vetoes == 0 && parks == 0 {
+        let text = "VACUOUS park-veto-unengaged: no park was asked for with a pass owed";
+        rig.violate(Clause::here(), text.to_string());
+    }
     rig
 }
 

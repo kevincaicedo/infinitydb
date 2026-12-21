@@ -1506,6 +1506,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // veto under a stall too.
         let spins = cfg!(inf_canary_park_veto_while_stalled) && self.shared.resume_owed.get();
         if (self.resume_due() && !cfg!(inf_canary_park_veto_dropped)) || spins {
+            let node = &self.shared.node;
+            node.resume_park_vetoes.set(node.resume_park_vetoes.get() + 1);
             return true;
         }
         // A registered checkpoint waiter keeps the cell unparked while its
@@ -2101,6 +2103,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.connections.set((conns.live() - draining) as u64);
         node.draining_connections.set(draining as u64);
         node.conn_state_bytes.set(bytes as u64);
+        node.conn_queue_reserved_bytes.set((conns.live() * ConnQueue::RESERVED_BYTES) as u64);
         drop(conns);
         // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
         // running sums maintained at the push/pop sites, flushed here.
