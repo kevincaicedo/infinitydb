@@ -62,7 +62,7 @@ impl CompiledStatement {
     /// Active command references after eviction are a separate population.
     pub fn heap_bytes(&self) -> usize {
         let bytes = inf_foundation::rc_allocation_bytes(self)
-            .saturating_add(self.program.heap_bytes())
+            .saturating_add(self.program.heap_bytes_beside(&self.access))
             .saturating_add(self.access.heap_bytes());
         bytes.saturating_add(
             self.vm
