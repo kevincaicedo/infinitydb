@@ -3882,9 +3882,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 log=$work/planted.log
 control=$work/control.log
-# The tick of every timed wait (groups_end, run_deadline): a FIFO nobody
-# writes, each reader opening it both ways, so a read never meets an end of
-# file and lasts its whole timeout.
+# The tick of every timed wait (groups_end, run_deadline): a FIFO the lane
+# never writes, each reader opening it both ways, so a read never meets an end
+# of file and lasts its whole timeout. A line written there ends the wait in
+# progress as its timeout would: the self-test's clock (pass_deadline).
 mkfifo "$work/tick" || { echo "sim-canaries: mkfifo failed"; exit 2; }
 # The job pool at K > 1: J - K one-byte tokens in a FIFO the lane holds open
 # both ways, so a token given back never blocks and a take never reads an end

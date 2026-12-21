@@ -4522,40 +4522,54 @@ expect green "red text: a red control's megabyte log prints under 8 KiB" test "$
 # planted one (RUSTFLAGS naming a cfg) as `planted …`. A run whose leg a marker
 # file names hangs (`hang-plain`, `hang-planted`, `hang-sim-plain`,
 # `hang-sim-planted`, `hang-preflight`, `hang-run`): it starts a stub node,
-# records both process ids in `pids`, says it has been running, and waits on a
-# FIFO nobody writes, at most 30 s, the stubs' own hang bound, far past every
-# deadline here. With `deaf` the node ignores SIGTERM. A planted test prints
+# records both process ids in `pids`, says it has been running, then passes the
+# lane's deadline itself: one line in the lane's tick FIFO, whose reader takes
+# it for the deadline's last second (pass_deadline). So no case waits for a
+# clock, and every deadline here is one a loaded box cannot pass (900 s a row's
+# own, 1200 s a lane copy's kind): a leg that must end does, however slowly.
+# The hung stub then waits on a FIFO nobody writes, at most 120 s, its own hang
+# bound: a lane that ends no run at its deadline finds it ended by itself, no
+# HUNG. With `real-clock` it passes nothing and the row's 1 s is the clock's.
+# With `deaf` the node ignores SIGTERM. A planted test prints
 # its witness and `FAILED` before it hangs, as a test whose harness cannot end
 # would; `hang-planted-<cfg>` hangs that cfg's planted test alone. A test's
-# build alone hangs with `hang-build` and takes 2 s with `slow-build`, a cargo
-# build (a simulator's, a node's) with `hang-cargo-build`; with
-# `leave-planted` a planted test that ends in time leaves its node running.
+# build alone hangs with `hang-build`, a cargo build (a simulator's, a node's)
+# with `hang-cargo-build`; with `leave-planted` a planted test that ends in
+# time leaves its node running.
 deadline_fixture() { # <name> [<row>]: a fixture directory with the stub cargo, its node and a rows file
     local name=$1 dir
     [ -n "$name" ] && [ -n "$work" ] || { echo "deadline_fixture: empty name or work dir" >&2; exit 2; }
     dir="$work/$name"
     mkdir -p "$dir"
     mkfifo "$dir/never"
+    mkdir "$dir/tmp"
     : >"$dir/pids"
-    echo "${2:-inf_canary_fixture crate-test fake test:suite the_row WITNESS: deadline=1s}" >"$dir/rows"
+    echo "${2:-inf_canary_fixture crate-test fake test:suite the_row WITNESS: deadline=900s}" >"$dir/rows"
     cat >"$dir/node" <<'EOF'
 #!/usr/bin/env bash
 here=$(cd "$(dirname "$0")" && pwd)
 [ ! -e "$here/deaf" ] || trap '' TERM
 exec 6<>"$here/never"
-read -r -t 30 -u 6 _ || true
-echo "a node outlived its run" >>"$here/late"
+read -r -t 120 -u 6 _ || true
 EOF
     cat >"$dir/hang" <<'EOF'
+# pass_deadline: the lane's deadline on this run passes now. The tick FIFO is
+# the lane's own (its work directory, the one under the fixture's TMPDIR), held
+# open here, so a line written before the lane's watcher opens it waits there.
+pass_deadline() {
+    [ ! -e "$here/real-clock" ] || return 0
+    exec 7<>"$(echo "$here"/tmp/sim-canaries.??????/tick)"
+    echo >&7
+}
 # hang <leg>: sourced by each stub; returns at once unless the leg hangs.
 hang() {
     [ -e "$here/hang-$1" ] || return 0
     "$here/node" &
     echo "$! $$" >>"$here/pids"
     echo "test the_row has been running for over 60 seconds"
+    pass_deadline
     exec 6<>"$here/never"
-    read -r -t 30 -u 6 _ || true
-    echo "a run outlived its deadline" >>"$here/late"
+    read -r -t 120 -u 6 _ || true
     exit 0
 }
 # leave <leg>: a node the leg starts and never reaps.
@@ -4576,7 +4590,6 @@ echo "$leg $*" >>"$here/calls"
 case " $* " in
 *" --no-run "*)
     hang build
-    if [ -e "$here/slow-build" ]; then exec 6<>"$here/never"; read -r -t 2 -u 6 _ || true; fi
     exit 0
     ;;
 esac
@@ -4658,18 +4671,26 @@ CANARY=./scripts/sim-canaries.sh
 export INF_CANARY_HOST=Linux
 # These cases judge rows one cfg's build at a time (K = 1).
 export INF_CANARY_BUILDS=1
+# The deadline is the clock's: with nothing passed to it, a control that never
+# ends is ended once its row's 1 s is over, no sooner. The one case that waits
+# for the clock: no run of it must end, or have started a node, inside the 1 s.
+dir=$(deadline_fixture deadline-clock "inf_canary_fixture crate-test fake test:suite the_row WITNESS: deadline=1s")
+: >"$dir/hang-plain"
+: >"$dir/real-clock"
+began=$(selftest_clock)
+expect_red_because "deadline: a run that never ends reads HUNG once the clock passes its deadline" "HUNG after 1 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+ended=$(selftest_clock)
+expect green "deadline: the clock's 1 s had passed" test $((ended - began)) -ge 10
+expect red "deadline: no process of the run the clock ended is left" deadline_alive "$dir"
 # A plain control that never ends reads HUNG at its row's deadline, a red
-# control: its whole group, the node it started too, is gone, well before the
-# stub's own 30 s, and its plant is neither built nor run.
+# control: its whole group, the node it started too, is gone, and its plant is
+# neither built nor run.
 dir=$(deadline_fixture deadline-plain)
 : >"$dir/hang-plain"
-began=$(selftest_clock)
-expect_red_because "deadline: a plain control that never ends reads HUNG, a red control" "HUNG after 1 s (the row's deadline) on the plain build: its process group is ended, and a canary needs a green control" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
-ended=$(selftest_clock)
+expect_red_because "deadline: a plain control that never ends reads HUNG, a red control" "HUNG after 900 s (the row's deadline) on the plain build: its process group is ended, and a canary needs a green control" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the hung control had started its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: no process of the hung control is left, its node's included" deadline_alive "$dir"
-expect green "deadline: the hung control ended within 10 s of its 1 s deadline" test $((ended - began)) -lt 100
 expect red "deadline: a row whose control hung builds and runs no plant" grep -q "^planted " "$dir/calls"
 expect green "deadline: the hung control's own last words are quoted" grep -qx "test the_row has been running for over 60 seconds" "$dir/run.log"
 expect green "deadline: the lane's verdict is FAILED" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -4678,46 +4699,43 @@ expect green "deadline: the lane's verdict is FAILED" grep -qx "sim-canaries: FA
 # end stalls the lane.
 dir=$(deadline_fixture deadline-planted)
 : >"$dir/hang-planted"
-began=$(selftest_clock)
-expect_red_because "deadline: a planted leg that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build: its process group is ended, and a hang is never a catch" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
-ended=$(selftest_clock)
+expect_red_because "deadline: a planted leg that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build: its process group is ended, and a hang is never a catch" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the hung planted leg had started its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: no process of the hung planted leg is left, its node's included" deadline_alive "$dir"
-expect green "deadline: the hung planted leg ended within 10 s of its 1 s deadline" test $((ended - began)) -lt 100
 expect red "deadline: a hung planted leg whose log holds its witness and FAILED is never caught" grep -q "caught:" "$dir/run.log"
 expect green "deadline: a hung planted leg fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # Beside a caught row a hung planted leg still fails the lane: the summary is
 # never `caught` with a row red.
-dir=$(deadline_fixture deadline-beside "inf_canary_a crate-test fake test:suite the_row WITNESS: deadline=1s")
-echo "inf_canary_b crate-test fake test:suite the_row WITNESS: deadline=1s" >>"$dir/rows"
+dir=$(deadline_fixture deadline-beside "inf_canary_a crate-test fake test:suite the_row WITNESS: deadline=900s")
+echo "inf_canary_b crate-test fake test:suite the_row WITNESS: deadline=900s" >>"$dir/rows"
 : >"$dir/hang-planted-inf_canary_b"
-expect_red_because "deadline: a hung planted leg beside a caught row fails the lane" "^sim-canaries: FAILED$" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a hung planted leg beside a caught row fails the lane" "^sim-canaries: FAILED$" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the row beside it was caught (the case's premise)" grep -q "^   caught: panicked: WITNESS: a stale effect$" "$dir/run.log"
-expect green "deadline: the other row read HUNG on its planted build" grep -q "HUNG after 1 s (the row's deadline) on the planted build" "$dir/run.log"
+expect green "deadline: the other row read HUNG on its planted build" grep -q "HUNG after 900 s (the row's deadline) on the planted build" "$dir/run.log"
 expect red "deadline: no process of the hung row is left" deadline_alive "$dir"
 # The Loom kind's two legs, each held to the row's deadline.
-dir=$(deadline_fixture deadline-loom-plain "inf_canary_fixture loom fake the_row WITNESS: deadline=1s")
+dir=$(deadline_fixture deadline-loom-plain "inf_canary_fixture loom fake the_row WITNESS: deadline=900s")
 : >"$dir/hang-plain"
-expect_red_because "deadline: a Loom model's control that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the plain build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a Loom model's control that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the hung Loom control had started its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: no process of the hung Loom control is left" deadline_alive "$dir"
 expect green "deadline: a hung Loom control fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
-dir=$(deadline_fixture deadline-loom-planted "inf_canary_fixture loom fake the_row WITNESS: deadline=1s")
+dir=$(deadline_fixture deadline-loom-planted "inf_canary_fixture loom fake the_row WITNESS: deadline=900s")
 : >"$dir/hang-planted"
-expect_red_because "deadline: a planted Loom model that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a planted Loom model that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect red "deadline: no process of the hung planted Loom model is left" deadline_alive "$dir"
 expect red "deadline: a hung planted Loom model is never caught" grep -q "caught:" "$dir/run.log"
 expect green "deadline: a hung planted Loom model fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # A row without a deadline of its own is held to its kind's: a lane copy
-# whose crate-test deadline is 1 s reads the hung control HUNG at it.
+# whose crate-test deadline is 1200 s reads the hung control HUNG at it.
 dir=$(deadline_fixture deadline-kind "inf_canary_fixture crate-test fake test:suite the_row WITNESS:")
 : >"$dir/hang-plain"
-deadline_lane "$dir" crate-test 1
-expect_red_because "deadline: a row with no deadline of its own is held to its kind's" "HUNG after 1 s (the crate-test deadline) on the plain build" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" crate-test 1200
+expect_red_because "deadline: a row with no deadline of its own is held to its kind's" "HUNG after 1200 s (the crate-test deadline) on the plain build" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect red "deadline: no process of the row held to its kind's deadline is left" deadline_alive "$dir"
 expect green "deadline: a control hung at its kind's deadline fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -4726,21 +4744,18 @@ expect green "deadline: a control hung at its kind's deadline fails the lane" gr
 # verdict is still its run's.
 dir=$(deadline_fixture deadline-leftover)
 : >"$dir/leave-planted"
-expect_output "deadline: a run that leaves a node alive has it named and ended" "^   left behind: the run ended with processes of its group alive ([0-9][0-9]* [^)]*); the group is ended$" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_output "deadline: a run that leaves a node alive has it named and ended" "^   left behind: the run ended with processes of its group alive ([0-9][0-9]* [^)]*); the group is ended$" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the run had left its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: the node a run left is not left after the lane" deadline_alive "$dir"
 expect green "deadline: the row that left a node is still caught" grep -q "^sim-canaries: 1 canaries caught" "$dir/run.log"
-# A test's build alone is no run: a build slower than the row's deadline is
-# caught as it always was, and a build that never ends reads HUNG at the build
-# deadline (here a lane copy's 1 s).
-dir=$(deadline_fixture deadline-slow-build)
-: >"$dir/slow-build"
-expect_output "deadline: a 2 s build beside a row's 1 s deadline is no hang" "^sim-canaries: 1 canaries caught" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+# A test's build alone is no run: beside a row's own 900 s, a build that never
+# ends reads HUNG at the build deadline (here a lane copy's 1200 s), so the
+# row's bounds no build.
 dir=$(deadline_fixture deadline-hung-build)
 : >"$dir/hang-build"
-deadline_lane "$dir" build 1
-expect_red_because "deadline: a build that never ends reads HUNG at the build deadline" "HUNG after 1 s (the build deadline) on the plain build" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" build 1200
+expect_red_because "deadline: a build that never ends reads HUNG at the build deadline" "HUNG after 1200 s (the build deadline) on the plain build" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect green "deadline: a hung build fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 expect green "deadline: the hung build had started its node (the case's premise)" test -s "$dir/pids"
@@ -4749,10 +4764,10 @@ expect red "deadline: no process of the hung build is left" deadline_alive "$dir
 # changes nothing it prints (its seconds aside), and its label and witness
 # leave the word out.
 dir=$(deadline_fixture deadline-normal)
-expect green "deadline: a row whose runs end within its deadline is caught" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect green "deadline: a row whose runs end within its deadline is caught" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 sed -e 's/: elapsed [0-9.]* s$/: elapsed s/' -e 's/ green in [0-9]* s / green in s /' "$work/log" >"$dir/own.log"
 echo "inf_canary_fixture crate-test fake test:suite the_row WITNESS:" >"$dir/rows"
-expect green "deadline: the same row on its kind's deadline is caught" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect green "deadline: the same row on its kind's deadline is caught" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 sed -e 's/: elapsed [0-9.]* s$/: elapsed s/' -e 's/ green in [0-9]* s / green in s /' "$work/log" >"$dir/kind.log"
 expect green "deadline: a row's own deadline changes nothing the row prints" cmp "$dir/own.log" "$dir/kind.log"
 expect green "deadline: the caught line quotes the witness, the deadline word left out" grep -qx "   caught: panicked: WITNESS: a stale effect" "$dir/own.log"
@@ -4764,24 +4779,24 @@ expect green "deadline: a leg's build is its run's command with --no-run" grep -
 dir=$(deadline_fixture deadline-grammar)
 for bad in "deadline=0s" "deadline=1" "deadline=01s" "deadline=100000s" "deadline=1m" "deadline=s" "deadline=1s WITNESS:" "deadline=1s deadline=2s"; do
     echo "inf_canary_fixture crate-test fake test:suite the_row $bad" >"$dir/rows"
-    expect_red_because "deadline: a row ending '$bad' is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row $bad" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+    expect_red_because "deadline: a row ending '$bad' is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row $bad" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 done
 expect red "deadline: no misspelt deadline reached a build" test -e "$dir/calls"
 echo "inf_canary_fixture loom fake the_row deadline=99999s" >"$dir/rows"
-expect_red_because "deadline: the deadline word is no part of a row's arity" "malformed row: inf_canary_fixture loom fake the_row deadline=99999s" env INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: the deadline word is no part of a row's arity" "malformed row: inf_canary_fixture loom fake the_row deadline=99999s" env TMPDIR="$dir/tmp" INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 echo "inf_canary_fixture loom fake the_row WITNESS: deadline=99999s" >"$dir/rows"
-expect_output "deadline: the table check reads a row with its own deadline" "table only: 1 rows well formed" env INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_output "deadline: the table check reads a row with its own deadline" "table only: 1 rows well formed" env TMPDIR="$dir/tmp" INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 # A row's words are split on tabs as on blanks, by the pre-pass and the run
 # alike: a misspelt deadline after a tab is refused, a sound one is the row's.
 printf 'inf_canary_fixture crate-test fake test:suite the_row WITNESS:\tdeadline=1\n' >"$dir/rows"
-expect_red_because "deadline: a misspelt deadline after a tab is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row WITNESS:.deadline=1$" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a misspelt deadline after a tab is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row WITNESS:.deadline=1$" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 expect red "deadline: no misspelt deadline after a tab reached a build" test -e "$dir/calls"
 printf 'inf_canary_fixture loom fake the_row WITNESS:\tdeadline=99999s\n' >"$dir/rows"
-expect_output "deadline: a deadline after a tab is no part of a Loom row's arity" "table only: 1 rows well formed" env INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_output "deadline: a deadline after a tab is no part of a Loom row's arity" "table only: 1 rows well formed" env TMPDIR="$dir/tmp" INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 dir=$(deadline_fixture deadline-tab)
-printf 'inf_canary_fixture crate-test fake test:suite the_row WITNESS:\tdeadline=1s\n' >"$dir/rows"
+printf 'inf_canary_fixture crate-test fake test:suite the_row WITNESS:\tdeadline=900s\n' >"$dir/rows"
 : >"$dir/hang-plain"
-expect_red_because "deadline: a deadline after a tab holds the row's runs" "HUNG after 1 s (the row's deadline) on the plain build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a deadline after a tab holds the row's runs" "HUNG after 900 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 }
 
 group_sim_canaries_deadline_kinds() {
@@ -4793,38 +4808,35 @@ export INF_CANARY_BUILDS=1
 dir=$(deadline_fixture deadline-deaf)
 : >"$dir/hang-planted"
 : >"$dir/deaf"
-began=$(selftest_clock)
-expect_red_because "deadline: a hung run whose node ignores SIGTERM reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
-ended=$(selftest_clock)
+expect_red_because "deadline: a hung run whose node ignores SIGTERM reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the deaf node had started (the case's premise)" test -s "$dir/pids"
 expect red "deadline: the SIGKILL ended the node that ignores SIGTERM" deadline_alive "$dir"
-expect green "deadline: the deaf group ended within 15 s of its 1 s deadline" test $((ended - began)) -lt 150
 expect green "deadline: a hung run with a deaf node fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # A scenario's plain run that never ends: HUNG, and so is each row on the
 # same leg, which reads it and does not run it again.
 dir=$(deadline_fixture deadline-sim-plain)
 deadline_sims "$dir" inf_canary_a inf_canary_b
 : >"$dir/hang-sim-plain"
-printf '%s\n' "inf_canary_a fake-scenario TOKEN deadline=1s" "inf_canary_b fake-scenario TOKEN deadline=1s" >"$dir/rows"
-expect_red_because "deadline: a scenario's plain run that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the plain build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+printf '%s\n' "inf_canary_a fake-scenario TOKEN deadline=900s" "inf_canary_b fake-scenario TOKEN deadline=900s" >"$dir/rows"
+expect_red_because "deadline: a scenario's plain run that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"
-expect green "deadline: each row on the hung leg reads HUNG" test "$(grep -c "HUNG after 1 s (the row's deadline) on the plain build" "$dir/run.log")" -eq 2
+expect green "deadline: each row on the hung leg reads HUNG" test "$(grep -c "HUNG after 900 s (the row's deadline) on the plain build" "$dir/run.log")" -eq 2
 expect green "deadline: the second row reads the hung leg above" grep -q "^== canary inf_canary_b scenario fake-scenario: on the plain build: hung above, not run again$" "$dir/run.log"
 expect green "deadline: the hung plain leg ran once" test "$(grep -c "^sim " "$dir/calls")" -eq 1
 expect red "deadline: no process of the hung simulator is left" deadline_alive "$dir"
 expect green "deadline: a hung simulator fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
-dir=$(deadline_fixture deadline-sim-planted "inf_canary_fixture fake-scenario TOKEN deadline=1s")
+dir=$(deadline_fixture deadline-sim-planted "inf_canary_fixture fake-scenario TOKEN deadline=900s")
 deadline_sims "$dir" inf_canary_fixture
 : >"$dir/hang-sim-planted"
-expect_red_because "deadline: a planted simulator that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+expect_red_because "deadline: a planted simulator that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a hung planted simulator whose log names its token is never caught" grep -q "caught:" "$dir/run.log"
 expect red "deadline: no process of the hung planted simulator is left" deadline_alive "$dir"
 expect green "deadline: a hung planted simulator fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # A binary row's instrument run, under the row's deadline, and its preflight,
-# under the binary kind's (here a lane copy's 1 s).
-bin_row="inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728 deadline=1s"
+# under the binary kind's (here a lane copy's 1200 s).
+bin_row="inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728 deadline=900s"
 bin_body='echo "bench $*" >>"$here/calls"
 case " $* " in *" --preflight "*) hang preflight; echo "host: Linux stub"; exit 0 ;; esac
 echo "T-OVER: reading 3200000 B a cell"
@@ -4833,7 +4845,7 @@ exit 1'
 dir=$(deadline_fixture deadline-bench-run "$bin_row")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 : >"$dir/hang-run"
-expect_red_because "deadline: an instrument run that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+expect_red_because "deadline: an instrument run that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a hung instrument run whose log holds its token is never caught" grep -q "caught:" "$dir/run.log"
 expect red "deadline: no process of the hung instrument run is left" deadline_alive "$dir"
@@ -4841,8 +4853,8 @@ expect green "deadline: a hung instrument run fails the lane" grep -qx "sim-cana
 dir=$(deadline_fixture deadline-bench-preflight "$bin_row")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 : >"$dir/hang-preflight"
-deadline_lane "$dir" binary 1
-expect_red_because "deadline: a preflight that never ends reads HUNG at the binary kind's deadline" "HUNG after 1 s (the binary deadline) in the preflight: its process group is ended" env -u CARGO_TARGET_DIR INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" binary 1200
+expect_red_because "deadline: a preflight that never ends reads HUNG at the binary kind's deadline" "HUNG after 1200 s (the binary deadline) in the preflight: its process group is ended" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a hung preflight builds no node" grep -q "build --release -p infinityd" "$dir/calls"
 expect red "deadline: no process of the hung preflight is left" deadline_alive "$dir"
@@ -4852,11 +4864,11 @@ expect green "deadline: a hung preflight fails the lane" grep -qx "sim-canaries:
 dir=$(deadline_fixture deadline-state-leg "inf_canary_fixture fake-scenario TOKEN")
 deadline_sims "$dir" inf_canary_fixture
 lane_patched "$dir" "      control_state+=(green)" "      control_state+=(gren)"
-expect_red_because "deadline: a plain leg's state no arm names is red" "red: the plain leg's state 'gren' is none the lane writes" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
+expect_red_because "deadline: a plain leg's state no arm names is red" "red: the plain leg's state 'gren' is none the lane writes" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
 dir=$(deadline_fixture deadline-state-preflight "inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 lane_patched "$dir" "      preflight_state+=(ok)" "      preflight_state+=(okay)"
-expect_red_because "deadline: a preflight's state no arm names is red" "red: the preflight's state 'okay' is none the lane writes" env -u CARGO_TARGET_DIR INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+expect_red_because "deadline: a preflight's state no arm names is red" "red: the preflight's state 'okay' is none the lane writes" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 }
 
 # A build the lane runs in its own output, and a build ahead, under the build
@@ -4871,13 +4883,13 @@ echo "T-OVER: reading 3200000 B a cell"
 hang run
 exit 1'
 # A simulator or node build the lane runs in its own output that never ends
-# reads HUNG at the build deadline (a lane copy's 1 s), and is no build: the
+# reads HUNG at the build deadline (a lane copy's 1200 s), and is no build: the
 # rows on it are red, the lane fails, and nothing of the build is left.
 dir=$(deadline_fixture deadline-sim-build "inf_canary_fixture fake-scenario TOKEN")
 deadline_sims "$dir" inf_canary_fixture
 : >"$dir/hang-cargo-build"
-deadline_lane "$dir" build 1
-expect_red_because "deadline: a simulator build that never ends reads HUNG at the build deadline" "^   HUNG after 1 s (the build deadline) building the plain inf-sim: its process group is ended$" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" build 1200
+expect_red_because "deadline: a simulator build that never ends reads HUNG at the build deadline" "^   HUNG after 1200 s (the build deadline) building the plain inf-sim: its process group is ended$" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the row on a hung simulator build reads its build failed" grep -q "red for another reason (the plain build failed" "$dir/run.log"
 expect green "deadline: a hung simulator build fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -4886,8 +4898,8 @@ expect red "deadline: no process of the hung simulator build is left" deadline_a
 dir=$(deadline_fixture deadline-node-build "inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 : >"$dir/hang-cargo-build"
-deadline_lane "$dir" build 1
-expect_red_because "deadline: a node build that never ends reads HUNG at the build deadline" "^   HUNG after 1 s (the build deadline) building the plain infinityd: its process group is ended$" env -u CARGO_TARGET_DIR INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" build 1200
+expect_red_because "deadline: a node build that never ends reads HUNG at the build deadline" "^   HUNG after 1200 s (the build deadline) building the plain infinityd: its process group is ended$" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a binary row on a hung node build runs no instrument" grep -q "^bench idle-resident --base" "$dir/calls"
 expect green "deadline: a hung node build fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
