@@ -802,6 +802,34 @@ mod tests {
         assert_eq!((fold.epoch, fold.named, fold.edits_landed), (1, 4, 12));
     }
 
+    /// A name two live sections hold: a `drop` of one section, and a `ckpt`
+    /// that takes it from one, leave it named, so it is not dropped; it is
+    /// dropped once the last section that names it ends.
+    #[test]
+    fn a_name_a_live_section_still_holds_is_not_dropped() {
+        let mut fold = RootFold::default();
+        fold.land(&frame(1, vec![own(1)])).expect("a birth");
+        let create = |section| Edit::Create { section, start: 1, namespace: 16, partition: 0 };
+        let ckpt = |section, adds, drops| Edit::Ckpt { section, start: 1, floor: 0, adds, drops };
+        let (shared, other) = (image(1, 0), image(1, 1));
+        let held = vec![
+            create(0),
+            create(1),
+            create(2),
+            ckpt(0, vec![shared], vec![]),
+            ckpt(1, vec![shared, other], vec![]),
+            ckpt(2, vec![shared], vec![]),
+            Edit::Drop { section: 0, end: 1, drops: vec![] },
+            ckpt(2, vec![], vec![shared]),
+        ];
+        fold.land(&frame(1, held)).expect("a batch");
+        assert!(fold.dropped.is_empty(), "section 1 names it still: {:?}", fold.dropped);
+        fold.land(&frame(1, vec![Edit::Drop { section: 1, end: 1, drops: vec![] }]))
+            .expect("a drop");
+        let dropped: Vec<String> = fold.dropped.iter().map(|object| object_word(*object)).collect();
+        assert_eq!(dropped, ["1.0.i", "1.1.i"]);
+    }
+
     /// The rows the fold keeps: the last whose end is below every live
     /// section's start and those after it, one row an end. A row whose end
     /// is a start is not below it.
