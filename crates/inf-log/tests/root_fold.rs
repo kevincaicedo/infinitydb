@@ -709,6 +709,13 @@ fn a_fold_of_two_images_refuses_the_open_s_restore() {
     let other = fold.cell_image(|section| section == SectionId(16));
     assert_eq!(other.map(CellImage::name), Ok(Some(image(2).name)));
     assert_eq!(fold.cell_image(|_| true).map(CellImage::name), Ok(None));
+    // A tier file beside the image is no image, whatever its name.
+    let name = ObjectName::new(RootEpoch(1), 9);
+    let file: &'static [ObjectRef] =
+        Box::leak(Box::new([ObjectRef { kind: ObjectKind::TierFile, name }]));
+    landed(&mut fold, &mut at, &[ckpt(16, file, &[])]);
+    let one = fold.cell_image(|section| section == SectionId(17));
+    assert_eq!(one.map(CellImage::name), Ok(Some(image(1).name)));
 }
 
 /// Each edit that cannot stand at its place, alone and behind edits of its

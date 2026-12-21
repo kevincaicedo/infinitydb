@@ -334,6 +334,7 @@ fn each_descriptor_states_its_batch() {
     rig.states(&open, &[counted, ended, created(19, 950), created(20, 950)]);
     // A run states the owed edits there are, and none past the last.
     let further = RootCommand::Owed(OwedRun { from: 4, edits: 9 });
+    assert_eq!(further.framing(), RootFraming::Alone, "a batch of an open is a frame alone");
     rig.states(&further, &[created(19, 950), created(20, 950)]);
 
     // A commit: a `ckpt` a walked section that is live, the image added and
@@ -493,6 +494,36 @@ fn a_batch_that_did_not_join_is_stated_again() {
     rig.run();
     let start = |section| rig.fold.borrow().section(SectionId(section)).map(RootSection::start);
     assert_eq!(start(94), Some(at(2_000)), "the value of the fix that built it");
+}
+
+/// Two commits in one frame leave each section the second one's image: the
+/// first one's is an image beside it in the commanded prefix, and a fold of
+/// two images refuses every later open.
+#[test]
+fn a_commit_behind_a_commit_drops_the_image_ahead() {
+    let mut rig = Rig::grown();
+    rig.facts.walk(&[16, 17, 18]);
+    rig.command(commit(image(5), 500), 3);
+    rig.command(commit(image(6), 800), 3);
+    rig.run();
+    let fold = rig.fold.borrow();
+    let one = fold.cell_image(|_| false).map(CellImage::name);
+    assert_eq!(one, Ok(Some(image(6).name)), "A FRAME OF TWO COMMITS NAMES TWO IMAGES");
+    assert_eq!(fold.dropped().collect::<Vec<_>>(), [image(1), image(5)]);
+    assert_eq!(*read_back(&rig.disk.file).fold(), *fold);
+}
+
+/// A frame the cell's fold refuses is judged ahead of its push: the cell
+/// stops with no byte of it written.
+#[test]
+fn a_frame_the_fold_refuses_is_never_pushed() {
+    let mut rig = Rig::grown();
+    let upto = at(1 << 32);
+    rig.command(RootCommand::Segment { upto }, 0);
+    rig.command(RootCommand::Segment { upto }, 0);
+    let refused = panicked(|| rig.step());
+    assert!(refused.contains("a root frame its fold refuses was sealed"), "{refused}");
+    assert!(rig.disk.flight.is_none(), "A FRAME THE FOLD REFUSES WAS PUSHED");
 }
 
 /// From a birth to a commit: `own`, `counted` with a `create` a section,
