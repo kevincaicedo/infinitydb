@@ -115,6 +115,7 @@
 //! - `conn_stash_reserve_fail` — a stopped connection's stash, where it grows — the allocator
 //!   refuses the bytes received after the stop (ADR-0229 D7): the connection closes unanswered,
 //!   counted, and the commands read before the stop run
+//!   (crash-matrix row `stash-refused-closes-queue-ran`)
 //!
 //! The sync-tier seal fsync has its own point (`inf_log::fault::FSYNC_ERR`);
 //! this one exists because the reactor tier defers the seal fsync through
