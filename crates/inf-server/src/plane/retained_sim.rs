@@ -1,5 +1,5 @@
-//! The harness reads and setters: the bytes stopped readers keep
-//! (ADR-0229 D7), and the retained account's (ADR-0229 A2), the
+//! The harness reads and setters: the bytes stopped readers keep and
+//! the resume pass a cell owes (ADR-0229 D7), and the retained account's (ADR-0229 A2), the
 //! effect log armed, the account read between
 //! iterations, the test's cap and turn, a key's death hash. Under
 //! `test-support` alone; tooling, never the data plane.
@@ -47,5 +47,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             kept += reader.map_or(0, |reader| reader.buffered());
         });
         kept
+    }
+
+    /// Whether this cell owes a resume pass (ADR-0229 D7): a DST schedule that
+    /// holds PARSE while one is owed proves it (tooling, never the data plane).
+    pub fn resume_owed_for_sim(&self) -> bool {
+        self.shared.resume_owed.get()
     }
 }

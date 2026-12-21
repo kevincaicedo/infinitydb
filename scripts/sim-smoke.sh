@@ -101,6 +101,8 @@ rows=(
   "m0-capacity --close-leg queued-quit-stopped --verify-determinism"
   "m0-capacity --close-leg queue-flood --verify-determinism"
   "m0-capacity --close-leg queue-flood-spin0 --verify-determinism"
+  "m0-capacity --close-leg queue-stall --verify-determinism"
+  "m0-capacity --close-leg queue-small-pool --verify-determinism"
   "m1-cache"
   "m2-durable"
   "m2-clean-stop"

@@ -125,17 +125,25 @@ pub enum CloseLeg {
     /// The same with 1,500 `SET`s, a `QUIT` and 2,000 more: the `QUIT` runs
     /// from bytes the readers kept, and none of the 2,000 does.
     QueuedQuitStopped,
-    /// 5,000 `SET`s behind a held `DEL`: the reader stops and resumes, and
-    /// every reply is read in order.
+    /// 20,000 `SET`s behind a held `DEL`, on a net that holds and reorders
+    /// its receive and cancel completions: the reader stops and resumes
+    /// several times, and every reply is read in order.
     QueueFlood,
     /// The same on loops that never spin, where the park's veto alone runs
     /// an owed pass at once: no cell parks over one.
     QueueFloodSpin0,
+    /// A `DEBUG SLEEP` the pump runs behind the held `DEL` stalls the cell
+    /// before the pops that resume the reader: the pass waits for the
+    /// stall's end, and the cell parks meanwhile.
+    QueueStall,
+    /// The flood on a pool of 64 buffers of 512 B, which its tail fills: no
+    /// stash passes the pool, and none is armed over.
+    QueueSmallPool,
 }
 
 impl CloseLeg {
     /// Every leg, in the order the help text lists them.
-    pub const ALL: [CloseLeg; 27] = [
+    pub const ALL: [CloseLeg; 29] = [
         CloseLeg::Tasks,
         CloseLeg::TasksLowered,
         CloseLeg::Fan,
@@ -163,6 +171,8 @@ impl CloseLeg {
         CloseLeg::QueuedQuitStopped,
         CloseLeg::QueueFlood,
         CloseLeg::QueueFloodSpin0,
+        CloseLeg::QueueStall,
+        CloseLeg::QueueSmallPool,
     ];
 
     /// The legs red at this tree. Each runs in one ignored test of `reds`,
@@ -202,6 +212,8 @@ impl CloseLeg {
             CloseLeg::QueuedQuitStopped => "queued-quit-stopped",
             CloseLeg::QueueFlood => "queue-flood",
             CloseLeg::QueueFloodSpin0 => "queue-flood-spin0",
+            CloseLeg::QueueStall => "queue-stall",
+            CloseLeg::QueueSmallPool => "queue-small-pool",
         }
     }
 
@@ -311,6 +323,9 @@ struct Rig {
     held: Option<usize>,
     /// Each cell's loop iterations the harness ran.
     iterations: Vec<u64>,
+    /// Each cell's run of iterations that polled, neither parked nor working, up to its last one,
+    /// and the longest such run.
+    idle_polls: Vec<(u32, u32)>,
     clients: Vec<Client>,
     steps: u64,
     trace: Vec<u8>,
@@ -408,6 +423,7 @@ impl Rig {
             step_ns_max,
             held: None,
             iterations: vec![0; usize::from(CELLS)],
+            idle_polls: vec![(0, 0); usize::from(CELLS)],
             clients: Vec::new(),
             steps: 0,
             trace: Vec::new(),
@@ -452,8 +468,11 @@ impl Rig {
                 continue;
             }
             let (cell_loop, plane) = &mut self.cells[index];
-            cell_loop.run_iteration(plane).expect("sim iteration");
+            let ran = cell_loop.run_iteration(plane).expect("sim iteration");
             self.iterations[index] += 1;
+            let (run, most) = &mut self.idle_polls[index];
+            *run = if ran.parked || ran.had_work { 0 } else { *run + 1 };
+            *most = (*most).max(*run);
         }
         if let Some(most) = self.tasks_most.as_mut() {
             for (cell, (cell_loop, _)) in self.cells.iter().enumerate() {
@@ -829,10 +848,10 @@ pub fn run_capacity_scenario(scenario: &CapacityScenario) -> CapacityReport {
         CloseLeg::Orphan => orphan::orphan_leg(seed),
         CloseLeg::HalfCloseStopped => reader::half_close_stopped_leg(seed),
         CloseLeg::QueuedQuitStopped => reader::queued_quit_stopped_leg(seed),
-        CloseLeg::QueueFlood => reader::queue_flood_leg(seed, Shape::SMALL),
-        CloseLeg::QueueFloodSpin0 => {
-            reader::queue_flood_leg(seed, Shape { spin_iters: 0, ..Shape::SMALL })
-        }
+        CloseLeg::QueueFlood => reader::queue_flood_leg(seed, Shape::SMALL.spin_iters),
+        CloseLeg::QueueFloodSpin0 => reader::queue_flood_leg(seed, 0),
+        CloseLeg::QueueStall => reader::queue_stall_leg(seed),
+        CloseLeg::QueueSmallPool => reader::queue_small_pool_leg(seed),
     };
     rig.report(leg)
 }

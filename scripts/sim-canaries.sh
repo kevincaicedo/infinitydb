@@ -2378,6 +2378,8 @@ ordered_rows=(
   "inf_canary_park_veto_dropped m0-capacity resume-owed-park --close-leg queue-flood-spin0"
   # ADR-0229 D7: a stalled cell parks, the pass owed. Planted, the veto spins it for the sleep.
   "inf_canary_park_veto_while_stalled crate-test inf-server lib a_pass_owed_under_a_stall_runs_at_its_end stall-spun"
+  # ADR-0229 D7: the same on a node, its sleep run by the pump that resumes the reader.
+  "inf_canary_park_veto_while_stalled m0-capacity stall-spun --close-leg queue-stall"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
@@ -2760,6 +2762,8 @@ ordered_rows=(
   "inf_canary_rearm_after_eof m0-capacity recv-armed-after-eof --close-leg half-close"
   # ADR-0229 D7: a receive is armed once the kept bytes ran out. Planted, over a stash.
   "inf_canary_rearm_on_resume crate-test inf-server lib a_pipeline_past_the_count_stops_there_and_resumes_in_order a receive armed over a stash"
+  # ADR-0229 D7: the same on a node, over a tail near its pool's bytes: the kept bytes are lost.
+  "inf_canary_rearm_on_resume m0-capacity STALL --close-leg queue-small-pool"
   # No leaf under a parent but the rightmost is left below its minimum (ADR-0139 D5); the
   # tree's `validate` reads the floor. Planted, a leaf a removal left short is not rebalanced.
   "inf_canary_rebalance_skipped crate-test inf-store lib no_leaf_but_the_rightmost_is_left_below_its_minimum Occupancy"
