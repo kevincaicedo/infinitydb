@@ -236,9 +236,11 @@ pub const LISTING_NAME_BYTES_MAX: usize = 1 << 10;
 const _: () = assert!(LISTING_NAME_BYTES_MAX <= LISTING_BATCH_BYTES, "a name fits an empty batch");
 const _: () = assert!(LISTING_BATCH_BYTES <= u16::MAX as usize, "a name end fits 16 bits");
 
-/// Calls the simulated disk's call log holds: the checkpoint staging creates
-/// and `MANIFEST` renames an oracle reads, a few per second of injected time
-/// a cell. Owner: the simulated disk. Crossing: a call past it is counted
+/// Calls the simulated disk's call log holds at once: those logged and not
+/// yet passed by every open cursor (`CallCursor`), since the harness
+/// releases the rest once a step. Owner: the simulated disk. Crossing: a
+/// call made while the log holds this many is counted
 /// (`SimDisk::calls_unlogged`), not kept, so an oracle reading the log finds
-/// it incomplete and refuses to judge it.
-pub const SIM_DISK_CALLS_LOGGED_MAX: usize = 1 << 16;
+/// it incomplete and refuses to judge it; a reader that never takes its
+/// entries reaches it however short the run's steps.
+pub const SIM_DISK_CALLS_UNREAD_MAX: usize = 1 << 16;

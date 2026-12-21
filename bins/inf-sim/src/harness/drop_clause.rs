@@ -23,7 +23,7 @@
 use std::path::Path;
 
 use inf_foundation::time::Nanos;
-use inf_log::fs::sim::{DiskCall, DiskPhase, SimDisk};
+use inf_log::fs::sim::{CallCursor, DiskCall, DiskPhase, SimDisk};
 
 use crate::driver::Clause;
 
@@ -33,12 +33,11 @@ use crate::driver::Clause;
 const UNLINKS_PER_STEP_MAX: u64 = 8;
 
 /// The drops whose `+OK` the harness read, and what the judge has read.
-#[derive(Default)]
 pub(crate) struct DropClause {
     /// `(namespace id, injected time the reply was read at)`.
     drops: Vec<(u32, Nanos)>,
-    /// The disk log's next entry to read.
-    next: usize,
+    /// The clause's place in the disk's call log.
+    cursor: CallCursor,
     /// Worker-marked unlinks of a dropped namespace's tier file after its
     /// reply: the clause's engagement.
     engaged: u64,
@@ -71,14 +70,25 @@ impl DropClause {
     /// A drop clause that also judges O3's per-step clause; the caller
     /// judges once a step and calls [`recovered`](Self::recovered) once a
     /// life has recovered.
-    pub(crate) fn per_step() -> DropClause {
-        DropClause { per_step: Some(PerStep::default()), ..DropClause::default() }
+    pub(crate) fn per_step(disk: &SimDisk) -> DropClause {
+        DropClause { per_step: Some(PerStep::default()), ..DropClause::new(disk) }
+    }
+
+    /// A drop clause that reads the disk's log from its oldest entry held:
+    /// every call since the disk was made, or since the last step's release.
+    pub(crate) fn new(disk: &SimDisk) -> DropClause {
+        DropClause {
+            drops: Vec::new(),
+            cursor: disk.call_cursor_oldest(),
+            engaged: 0,
+            per_step: None,
+        }
     }
 
     /// Every cell of the life has recovered: from the disk's next entry on,
     /// its tier-file unlinks are judged.
-    pub(crate) fn recovered(&mut self, disk: &SimDisk) {
-        self.next = disk.logged_calls(0).len();
+    pub(crate) fn recovered(&mut self) {
+        self.cursor.skip();
         if let Some(step) = self.per_step.as_mut() {
             step.judging = true;
         }
@@ -152,8 +162,7 @@ impl DropClause {
     /// mark. Returns each breach, and a log that overflowed, each under the
     /// clause of the line that decides it.
     pub(crate) fn judge(&mut self, disk: &SimDisk) -> Vec<(Clause, String)> {
-        let entries = disk.logged_calls(self.next);
-        self.next += entries.len();
+        let entries = self.cursor.take();
         let mut breaches = Vec::new();
         if disk.calls_unlogged() > 0 {
             let text = format!(

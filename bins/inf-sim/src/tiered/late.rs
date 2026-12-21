@@ -1406,7 +1406,7 @@ fn phase_9(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
     }
     // The drop clause (ADR-0156 D3): from this reply on, the namespace's
     // tier files are unlinked only by the control thread's worker.
-    let mut clause = crate::harness::drop_clause::DropClause::default();
+    let mut clause = crate::harness::drop_clause::DropClause::new(cx.disk);
     clause.note_drop(super::DROPPED_NS_ID, cx.clock.now());
     drain_race(cx, node, &mut racer, in_flight)?;
     // The audit connection sits on the dropped namespace: its PING must

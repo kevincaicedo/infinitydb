@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use inf_log::fs::sim::{DiskCall, SimDisk};
+use inf_log::fs::sim::{CallCursor, DiskCall, SimDisk};
 
 /// The files a window must end and the steps it has.
 pub(crate) struct WindowBill {
@@ -34,8 +34,8 @@ pub(crate) struct WindowBill {
 pub(crate) struct RetireWindow {
     root: PathBuf,
     cells: u16,
-    /// The disk log's next entry to read.
-    next: usize,
+    /// The window's place in the disk's call log.
+    cursor: CallCursor,
     named: BTreeSet<PathBuf>,
     /// Each shard's latest MANIFEST's names.
     latest: BTreeMap<u16, BTreeSet<PathBuf>>,
@@ -53,8 +53,9 @@ pub(crate) fn ns_of(path: &Path) -> Option<u32> {
 }
 
 impl RetireWindow {
-    pub(crate) fn new(root: PathBuf, cells: u16) -> RetireWindow {
-        RetireWindow { root, cells, next: 0, named: BTreeSet::new(), latest: BTreeMap::new() }
+    pub(crate) fn new(disk: &SimDisk, root: PathBuf, cells: u16) -> RetireWindow {
+        let cursor = disk.call_cursor_oldest();
+        RetireWindow { root, cells, cursor, named: BTreeSet::new(), latest: BTreeMap::new() }
     }
 
     /// A life recovered: its names begin with every shard's MANIFEST now.
@@ -62,15 +63,14 @@ impl RetireWindow {
     pub(crate) fn begin_life(&mut self, disk: &SimDisk) -> Vec<String> {
         self.named.clear();
         self.latest.clear();
-        self.next = disk.logged_calls(0).len();
+        self.cursor.skip();
         (0..self.cells).filter_map(|shard| self.read_shard(disk, shard)).collect()
     }
 
     /// Reads the renames onto a `MANIFEST` logged since the last call, each
     /// shard's names re-read from the file the rename published.
     pub(crate) fn observe(&mut self, disk: &SimDisk) -> Vec<String> {
-        let entries = disk.logged_calls(self.next);
-        self.next += entries.len();
+        let entries = self.cursor.take();
         let shards: BTreeSet<u16> = entries
             .iter()
             .filter(|entry| entry.call == DiskCall::ManifestRename)

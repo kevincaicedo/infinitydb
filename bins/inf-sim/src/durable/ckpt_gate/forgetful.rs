@@ -479,6 +479,8 @@ impl Rig {
     }
 
     pub(super) fn step(&mut self) -> io::Result<()> {
+        // As the node's step does: the disk's call log keeps unread entries only.
+        self.fs.disk.release_calls();
         self.fs.disk.mark(inf_log::fs::sim::DiskPhase::Cell(CellId(0)), self.clock.now());
         let (cell_loop, plane) = &mut self.cell;
         cell_loop.run_iteration(plane).expect("sim iteration");
