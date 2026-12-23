@@ -1975,6 +1975,39 @@ mod tests {
         );
     }
 
+    /// A commit waits for the seals of the files below its watermark and for
+    /// no other (ADR-0247 D3): a staged seal and the active file each count
+    /// from the first address past their base.
+    #[test]
+    fn a_commit_is_owed_the_seals_below_its_watermark_alone() {
+        let disk = SimDisk::new();
+        let mut flush = sim_pipeline(&disk, 1000);
+        stage(&mut flush, span(0, 600, None), &[0xA0; 600]).expect("file A");
+        let effects = run_round(&disk, &mut flush);
+        apply(&mut flush, &effects);
+        stage(&mut flush, span(600, 600, None), &[0xA1; 600]).expect("A's seal, and file B");
+        let mut owed_at =
+            |watermark| flush.request_commit_seal(LogicalAddr::from_raw(watermark).expect("fits"));
+        assert_eq!(owed_at(0), 0, "the staged seal's base is the watermark");
+        assert_eq!(owed_at(1), 1, "the staged seal holds an address below it");
+        assert_eq!(owed_at(600), 1, "the active file's base is the watermark");
+        assert_eq!(owed_at(601), 2, "and the active file is marked");
+    }
+
+    /// The seam drive keeps a marked file's rule too (ADR-0247 D3): the next
+    /// range seals it for the commit and opens a file.
+    #[test]
+    fn a_marked_file_takes_no_append_on_the_seam_drive() {
+        let mut flush = pipeline(&MemFs::new(), 1 << 20);
+        flush.append_range(LogicalAddr::ZERO, &[0xA0; 600]).expect("append");
+        let next = LogicalAddr::ZERO.advanced(600).expect("fits");
+        assert_eq!(flush.request_commit_seal(next), 1, "the commit asks one seal");
+        flush.append_range(next, &[0xA1; 600]).expect("append");
+        let sealed: Vec<_> = flush.sealed().iter().map(|m| (m.data_len, m.reason)).collect();
+        assert_eq!(sealed, [(600, SealReason::Commit)], "sealed at the length it was marked at");
+        assert_eq!((flush.commit_seals_owed(), flush.append_cursor()), (0, Some(1200)));
+    }
+
     /// A ring-top gap stages `SealCommit` before `GapCross` — `flushed`
     /// may cross the hole only after the covering seal's barrier
     /// (ADR-0052 D2, completion-gated).

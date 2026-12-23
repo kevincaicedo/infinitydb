@@ -1146,6 +1146,27 @@ mod tests {
         assert_eq!(names.map(|name| fs.contents(&cold.join(name))), before, "nothing repaired");
     }
 
+    /// A named file whose header names another cell or namespace refuses the
+    /// open: its bytes are not this namespace's.
+    #[test]
+    fn a_named_file_of_another_cell_or_namespace_refuses_the_open() {
+        use inf_log::tier::TierWriter;
+        let data = inf_log::tier::TIER_FRAME_DATA as u64;
+        for (cell, ns, refused) in [(0, 17, false), (1, 17, true), (0, 18, true)] {
+            let fs = inf_log::fs::mem::MemFs::new();
+            let shard = std::path::Path::new("shard-0/ns-17");
+            let (at, mode) = (LogicalAddr::ZERO, inf_log::TierIoMode::Buffered);
+            let mut writer = TierWriter::create(&fs, shard, 0, cell, inf_log::NsId(ns), at, mode)
+                .expect("create");
+            writer.append(at, &vec![7; data as usize]).expect("append");
+            writer.seal(SealReason::Capacity).expect("seal");
+            let files = vec![TierFileRange { id: 0, base: 0, durable_len: data }];
+            let err = built(&fs, &TierNsManifest { ns: 17, flushed: data, files }).err();
+            assert_eq!(err.is_some(), refused, "cell {cell}, namespace {ns}: {err:?}");
+            assert!(err.is_none_or(|e| e.to_string().contains("on disk")), "refused by the header");
+        }
+    }
+
     /// A named file whose own range begins below the end of the file named
     /// before it refuses the open (ADR-0247 I6): no address is filed in two
     /// named files. An earlier build's unit can hold one: a file sealed

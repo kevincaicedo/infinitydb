@@ -686,7 +686,11 @@ mod tests {
     #[test]
     fn a_file_longer_than_its_entry_restores_the_entry_and_the_bytes_past_it() {
         let mut live = LiveSet::new(1 << 20);
-        live.seed_recovered(&[meta(0, 0, 4096), meta(1, 4096, 2048)], 1 << 20, 7);
+        live.seed_recovered(
+            &[meta(0, 0, 4096), meta(1, 4096, 2048), meta(2, 6144, 1024)],
+            1 << 20,
+            7,
+        );
         live.restore_entry(&LiveSetFileEntry {
             file_id: 0,
             data_len: 3000,
@@ -699,6 +703,12 @@ mod tests {
             dead_bytes: 512,
             byte_exact: true,
         });
+        live.restore_entry(&LiveSetFileEntry {
+            file_id: 2,
+            data_len: 1024,
+            dead_bytes: 1024,
+            byte_exact: false,
+        });
         live.note_ref(64);
         let partly = &live.files()[0];
         assert_eq!(partly.dead_bytes, 1000 + (4096 - 3000));
@@ -706,6 +716,7 @@ mod tests {
         let wholly = &live.files()[1];
         assert_eq!(wholly.dead_bytes, 2048);
         assert!(wholly.byte_exact && wholly.is_dead(), "nothing live below the entry's end");
+        assert!(!live.files()[2].byte_exact, "an entry that was a bound restores a bound");
     }
 
     /// A live-set entry finds its file by its id, the files' order: 10⁴ entries over 10⁴ files

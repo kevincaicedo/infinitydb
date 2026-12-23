@@ -3585,3 +3585,42 @@ fn a_listing_fault_refuses_the_tier_map_typed() {
             .unwrap_or_else(|e| panic!("{point}: {e}"));
     }
 }
+
+/// A checkpoint's refs replay only into a namespace its unit names (ADR-0247
+/// D4): the same checkpoint under a unit without the tier section refuses the
+/// boot, and with it boots.
+#[test]
+fn a_ref_section_of_a_namespace_the_unit_does_not_name_refuses_the_boot() {
+    let cfg = step_cfg();
+    for named in [true, false] {
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let fs = MemFs::new();
+        let mut log = Log::new(&fs, &cfg);
+        let begin = log.begin_marker(1);
+        let life = first_life(&fs, &cfg, END_KEYS);
+        assert!(!life.refs.is_empty(), "VACUOUS: the checkpoint holds no ref");
+        drop(log);
+        make_durable(&fs, &cfg);
+        publish_tiered_checkpoint(&fs, &cfg, life, begin, &[], false);
+        let shard = cfg.data_dir.join(format!("shard-{CELL}"));
+        let mut unit = inf_log::read_manifest(&fs, &shard).expect("a unit").expect("published");
+        if !named {
+            unit.tiers.clear();
+        }
+        inf_log::write_manifest(&fs, &shard, &unit).expect("the unit, rewritten");
+        let mut ks = start_keyspace();
+        let mut recovery = Recovery::unpinned(fs, CELL, &cfg, anchor(), now(), census);
+        // Bound: the boot's steps.
+        let end = loop {
+            match recovery.step(&mut ks, 256 << 10) {
+                Ok(RecoveryProgress::Working) => {}
+                Ok(_) => break Ok(()),
+                Err(err) => break Err(err.to_string()),
+            }
+        };
+        match end {
+            Ok(()) => assert!(named, "NO REFUSAL: refs replayed for an un-named namespace"),
+            Err(err) => assert!(!named && err.contains("unmanifested tier ns"), "{named}: {err}"),
+        }
+    }
+}

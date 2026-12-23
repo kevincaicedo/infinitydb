@@ -453,6 +453,7 @@ fn retirement_requires_a_covering_checkpoint_and_survives_abort() {
         section.files.iter().all(|f| f.id != first.id),
         "the retiring file is excluded from the manifest"
     );
+    assert_eq!(section.files.len(), rig.flush.sealed().len() - 1, "and it alone");
     // The swap fails — a counted abort: the old unit still names the
     // file, so the mark rolls back and the manifest names it again.
     rig.table.abort_retirement();
