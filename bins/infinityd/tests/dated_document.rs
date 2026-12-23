@@ -6,7 +6,10 @@
 //! version drops the first patch and refuses the log at the second.
 //!
 //! `INF_DATED_WRITER_BIN` names another build to write every life but the
-//! last: the log an earlier build wrote, read by this one.
+//! last: the log an earlier build wrote, read by this one. Such a build
+//! dropped the first patch behind each dated image at its own restarts, so
+//! what this one serves then, and says it met, is its own column (ADR-0043
+//! A1.3).
 //!
 //! Every clock here ends a hang and decides nothing (ADR-0200 D7).
 #![cfg(target_os = "linux")]
@@ -54,23 +57,51 @@ struct History {
     lives: &'static [&'static [Command]],
     /// `JSON.GET KEY $.qty $.b` after the last restart.
     wanted: &'static str,
+    /// The dated document's where an earlier build wrote every other life,
+    /// and [`MET`]'s counts.
+    from_earlier: (&'static str, [u64; 4]),
 }
+
+/// What a boot says it met of an earlier build's log, in `INFO persistence`.
+const MET: [&str; 4] = [
+    "doc_replay_rebased_docs",
+    "doc_replay_merged_docs",
+    "doc_replay_unfit_deltas",
+    "doc_deltas_dropped",
+];
 
 const HISTORIES: &[History] = &[
     History {
         name: "a patch after the dated document's checkpoint",
         lives: &[&[SET, EXPIRE, CHECKPOINT, ADD]],
         wanted: r#"{"$.qty":[555],"$.b":[]}"#,
+        from_earlier: (r#"{"$.qty":[555],"$.b":[]}"#, [0; 4]),
     },
     History {
         name: "two patches of the log alone, the first of another length",
         lives: &[&[SET, EXPIRE, MEMBER, ONE]],
         wanted: r#"{"$.qty":[8],"$.b":[2]}"#,
+        from_earlier: (r#"{"$.qty":[8],"$.b":[2]}"#, [0; 4]),
     },
     History {
         name: "a patch in each of two lives",
         lives: &[&[SET, EXPIRE, ONE], &[ONE]],
         wanted: r#"{"$.qty":[9],"$.b":[]}"#,
+        from_earlier: (r#"{"$.qty":[9],"$.b":[]}"#, [0, 1, 0, 0]),
+    },
+    History {
+        name: "a deadline, a restart, a patch",
+        lives: &[&[SET, EXPIRE], &[ONE]],
+        wanted: r#"{"$.qty":[8],"$.b":[]}"#,
+        from_earlier: (r#"{"$.qty":[8],"$.b":[]}"#, [1, 0, 0, 0]),
+    },
+    // The begin marker's segment opens with the first life's frames. An
+    // earlier build's second life images the document without its patch.
+    History {
+        name: "a checkpoint of the second life, then two patches",
+        lives: &[&[SET, EXPIRE, ONE], &[CHECKPOINT, ONE, ADD]],
+        wanted: r#"{"$.qty":[557],"$.b":[]}"#,
+        from_earlier: (r#"{"$.qty":[556],"$.b":[]}"#, [0; 4]),
     },
 ];
 
@@ -115,9 +146,19 @@ fn boot(binary: NodeBinary, dir: &Path, life: usize) -> Result<(Node, Client), S
     }
 }
 
+/// [`MET`]'s counts as the node says them.
+fn met(client: &mut Client) -> [u64; 4] {
+    let info = client.call(&[b"INFO", b"persistence"]);
+    let info = String::from_utf8_lossy(&info);
+    MET.map(|name| {
+        let line = info.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+        line.unwrap_or_else(|| panic!("no {name}")).trim().parse().expect("a count")
+    })
+}
+
 /// Runs one history on a document and an undated twin and returns what
-/// `JSON.GET` answers for each after the last kill.
-fn run(row: usize, history: &History) -> Result<[String; 2], String> {
+/// `JSON.GET` answers for each after the last kill, and [`met`]'s counts.
+fn run(row: usize, history: &History) -> Result<([String; 2], [u64; 4]), String> {
     let dir = scratch(row);
     let pad = "x".repeat(200);
     for (life, commands) in history.lives.iter().enumerate() {
@@ -154,25 +195,22 @@ fn run(row: usize, history: &History) -> Result<[String; 2], String> {
         String::from_utf8_lossy(&reply).lines().nth(1).unwrap_or_default().to_owned()
     };
     let served = [read(&mut client, b"dated"), read(&mut client, b"undated")];
+    let met = met(&mut client);
     node.kill().expect("SIGKILL");
-    Ok(served)
+    Ok((served, met))
 }
 
 #[test]
 fn an_acknowledged_patch_of_a_dated_document_outlives_a_kill() {
     let mut wrong = Vec::new();
+    let earlier = std::env::var_os(WRITER_BIN).is_some();
     for (row, history) in HISTORIES.iter().enumerate() {
+        let (dated, met) = if earlier { history.from_earlier } else { (history.wanted, [0; 4]) };
+        let wanted = Ok(([dated.to_owned(), history.wanted.to_owned()], met));
         let served = run(row, history);
-        if served
-            .as_ref()
-            .is_ok_and(|[dated, undated]| dated == history.wanted && undated == history.wanted)
-        {
-            continue;
+        if served != wanted {
+            wrong.push(format!("{}:\n  wanted {wanted:?}\n  served {served:?}", history.name));
         }
-        wrong.push(format!(
-            "{}: wanted {}, [dated, undated] {served:?}",
-            history.name, history.wanted
-        ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

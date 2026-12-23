@@ -99,7 +99,7 @@ impl Hands<'_> {
             let findings = node.plane(cell).keyspace().replay_findings().clone();
             if !findings.is_empty() {
                 return Err(format!(
-                    "REPLAY FINDINGS VIOLATION seed {:#x} cell {cell} after {after}: {findings:?}",
+                    "REPLAY-FINDINGS VIOLATION seed {:#x} cell {cell} after {after}: {findings:?}",
                     self.scenario.seed
                 ));
             }
