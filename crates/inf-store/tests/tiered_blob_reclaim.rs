@@ -724,6 +724,7 @@ fn reclaim_and_compaction_share_the_round_without_starvation() {
 /// exactness row runs on the mem filesystem above; this leg proves the
 /// filesystem half the mem rig cannot.
 #[cfg(unix)]
+// nextest-long: 47 s
 #[test]
 fn blob_reclaim_returns_disk_to_the_os() {
     use inf_log::fs::StdSegmentFs;

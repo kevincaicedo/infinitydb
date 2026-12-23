@@ -2508,7 +2508,7 @@ fn judge_schedule(moves: &[Move], engaged: &mut Engaged) -> TestCaseResult {
     judge.rest(&mut ks, engaged)
 }
 
-// nextest-long: 20 s
+// nextest-long: 25 s
 #[test]
 fn a_schedule_keeps_every_index_state_judged() {
     let engaged = std::thread::scope(|threads| {

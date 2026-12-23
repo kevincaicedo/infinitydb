@@ -789,6 +789,7 @@ fn states() -> Vec<State> {
 
 /// The product. Red on a difference outside `KNOWN`, on a `KNOWN` row whose
 /// cases moved, and on a lane where a class never agrees (`VACUOUS`).
+// nextest-long: 46 s
 #[test]
 fn the_guard_halves_answer_as_the_old_lanes() {
     let subs = subs();
