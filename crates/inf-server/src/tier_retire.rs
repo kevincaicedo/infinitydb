@@ -1044,39 +1044,29 @@ impl<J> CellPart<J> {
 /// One step of a test host's retirement of a cell's transport.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RetireStep {
-    /// A job is out, the worker's lane is not yet released, or a block is
-    /// left.
-    Pending,
+    /// What the stop stands at: a job out, the worker's lane not yet
+    /// released, or a block left.
+    Pending(crate::plane::StopHold),
     /// Both backings retired.
     Retired,
 }
 
 /// Retires a threaded test fixture's cell transport at its hard end, on
 /// the cell's own thread before its closure returns: `step` until
-/// `Retired`, and after each `Pending` the caller's `wait(attempt)`, its own
-/// clock (about a millisecond in every fixture). The worker keeps running
-/// meanwhile and releases the lane. Panics naming `cell` when `wait`
-/// answers `false` or the attempts reach `RETIRE_ATTEMPTS_MAX`, its
-/// backings kept.
+/// `Retired`, and after each `Pending` the caller's `wait(hold)`. The
+/// worker keeps running meanwhile and releases the lane, but only between
+/// two of the control thread's messages, and one may be a catalog swap,
+/// whose fsyncs take as long as the device's queue. So the wait is a hang's:
+/// `wait` sleeps about a millisecond and fails the test, naming the cell
+/// and the hold, past the one hang bound of the workspace's tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn retire_with(
-    cell: u16,
     mut step: impl FnMut() -> RetireStep,
-    mut wait: impl FnMut(u32) -> bool,
+    mut wait: impl FnMut(crate::plane::StopHold),
 ) {
-    use crate::limits::RETIRE_ATTEMPTS_MAX;
-    for attempt in 0..RETIRE_ATTEMPTS_MAX {
-        if step() == RetireStep::Retired {
-            return;
-        }
-        if !wait(attempt) {
-            break;
-        }
+    while let RetireStep::Pending(hold) = step() {
+        wait(hold);
     }
-    // A job out, or the worker's lane not released.
-    panic!(
-        "cell {cell}: its tier-file transport was not retired after {RETIRE_ATTEMPTS_MAX} waits"
-    );
 }
 
 /// The custody of a cut: every value found queued, each dropped as the

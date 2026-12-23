@@ -1226,13 +1226,6 @@ pub const TIER_RETIRE_VISITS_PER_TURN: u32 = 64;
 /// its catalog's end or its list's pass, for the next turn.
 pub const TIER_RETIRE_OFFERS_PER_TURN: u32 = 8;
 
-/// Waits a threaded test fixture's retirement of one cell's transport takes
-/// at most, each the caller's own (about a millisecond in every fixture).
-/// Owner: `retire_with`, which alone waits on it. Crossing: the fixture's
-/// test fails naming the cell, and its backings are not dropped.
-#[cfg(any(test, feature = "test-support"))]
-pub const RETIRE_ATTEMPTS_MAX: u32 = 5_000;
-
 /// A pool of wait nodes for a test's own gates and lists.
 #[cfg(test)]
 pub(crate) const TEST_WAIT_NODES: Cap = Cap::entries::<64>("test-wait-nodes", CapFill::Serving);

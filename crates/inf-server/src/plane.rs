@@ -2312,7 +2312,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         match Self::transport_step(&self.shared, &mut self.held_part, now) {
             Ok(()) => crate::tier_retire::RetireStep::Retired,
-            Err(_) => crate::tier_retire::RetireStep::Pending,
+            Err(hold) => crate::tier_retire::RetireStep::Pending(hold),
         }
     }
 
