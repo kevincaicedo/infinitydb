@@ -177,8 +177,11 @@ fn second_storm_holds(
         && check(run, node, clients, life, (ns, row, &Carried::default())).is_some()
 }
 
-pub(super) fn drawn(rng: &mut SplitMix64) -> usize {
-    below(rng, STAGES.len())
+/// A seed's stage, by a mix of it apart from the run's draws: a change that
+/// moves a life's steps moves where its cut lands, never the stage a seed of
+/// the corpus is kept for.
+pub(super) fn drawn(seed: u64) -> usize {
+    below(&mut SplitMix64::new(seed ^ 0x57A6_E0C7), STAGES.len())
 }
 
 /// The life run to its cut's stage: whether the cut lands inside the stage's

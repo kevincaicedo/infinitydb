@@ -293,9 +293,12 @@ pub fn decode(text: &[u8], scope: &CursorScope) -> Result<Cursor, CursorError> {
     let (frame, _) = bytes.split_last_chunk::<TRAILER_BYTES>().ok_or(Cause::BytesTooShort.bad())?;
     let token = parse_frame(frame, scope).map_err(Cause::bad)?;
     live_cause(&token, scope).map_or(Ok(()), |cause| Err(cause.stale()))?;
+    // The plant: the pair's key alone is read back, so the documents under it
+    // are repeated or lost by where no document's reference sorts.
+    let pk: &[u8] = if cfg!(inf_canary_ql_cursor_key_alone) { &[] } else { token.pk };
     Ok(Cursor {
         key: token.key.to_vec(),
-        pk: token.pk.to_vec(),
+        pk: pk.to_vec(),
         limit_remaining: token.limit_remaining,
         cell: token.cell,
     })
