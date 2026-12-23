@@ -2463,13 +2463,14 @@ fn unmoved(before: &Phases, after: &Phases) -> bool {
     })
 }
 
-/// Judges `share`'s cases: what they reached, in sum.
-fn judge_share(share: u32) -> Engaged {
+/// Judges `share`'s cases: which they are, and what they reached, in sum.
+fn judge_share(share: u32) -> (Vec<u32>, Engaged) {
     let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     let mut runner = TestRunner::new_with_rng(config, rng);
     let engaged = RefCell::new(Engaged::default());
     let (drawn, red) = (Cell::new(0), Cell::new(false));
+    let judged_cases = RefCell::new(Vec::new());
     let schedule = prop::collection::vec(arb_move(), 1..=MOVES_MAX);
     runner
         .run(&schedule, |moves| {
@@ -2480,12 +2481,13 @@ fn judge_share(share: u32) -> Engaged {
                 red.set(false);
                 return Ok(());
             }
+            judged_cases.borrow_mut().push(case);
             let judged = judge_schedule(&moves, &mut engaged.borrow_mut());
             red.set(shrinks || judged.is_err());
             judged
         })
         .expect("every move judged");
-    engaged.into_inner()
+    (judged_cases.into_inner(), engaged.into_inner())
 }
 
 /// One case: its moves on a new keyspace, each judged, then the rest.
@@ -2512,13 +2514,18 @@ fn a_schedule_keeps_every_index_state_judged() {
     let engaged = std::thread::scope(|threads| {
         let shares: Vec<_> =
             (0..SHARES).map(|share| threads.spawn(move || judge_share(share))).collect();
-        let mut sum = Engaged::default();
+        let (mut cases, mut sum) = (Vec::new(), Engaged::default());
         for share in shares {
             match share.join() {
-                Ok(engaged) => sum.add(&engaged),
+                Ok((judged, engaged)) => {
+                    cases.extend(judged);
+                    sum.add(&engaged);
+                }
                 Err(red) => std::panic::resume_unwind(red),
             }
         }
+        cases.sort_unstable();
+        assert!(cases.into_iter().eq(0..CASES), "the shares judge each case once");
         sum
     });
     let floors = [
