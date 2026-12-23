@@ -584,11 +584,20 @@ struct Boot {
     /// The matches a path may have in a document, where the boot's
     /// configuration lowers them.
     matches: Option<u32>,
+    /// The stores stand before the boot opens, or its first record makes each.
+    met: bool,
 }
 
 impl Boot {
     fn at(clock_ms: i16) -> Boot {
-        Boot { clock_ms, fresh_origin: true, wheel: vec![None], narrow: None, matches: None }
+        Boot {
+            clock_ms,
+            fresh_origin: true,
+            wheel: vec![None],
+            narrow: None,
+            matches: None,
+            met: false,
+        }
     }
 }
 
@@ -695,6 +704,11 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
     let entries = node.ks.idx_registry().iter().cloned().collect();
     let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
     ks.seed_catalog(&node.ks.export_catalog(100).with_index(index), &census).expect("seed");
+    if boot.met {
+        for ns in STORES {
+            let _ = ks.ns_store_mut(ns).expect("registered");
+        }
+    }
     let mut booting = Booting { ks, boot, anchor, now, running: now, steps: 0 };
     let mut loader = SidecarLoader::open(&mut booting.ks, now, anchor);
     if let Some((bounds, bits)) = boot.narrow {
@@ -742,6 +756,9 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
         }
     };
     assert_eq!(charges, reconciled.report().charges, "the units' charges");
+    // A row's ref is eight bytes, beside its key: no row is read for free.
+    assert!(bytes > 8 * reconciled.report().rows_read || bytes == 0, "{bytes} bytes read");
+    assert_eq!(bytes == 0, reconciled.report().rows_read == 0, "{bytes} bytes read");
     booting.tick();
     let report = reconciled.report();
     let found = booting.ks.replay_findings();
@@ -1139,6 +1156,23 @@ fn a_boot_one_millisecond_before_the_cut_loads_no_section() {
     }
 }
 
+/// A store that stands before the boot opens is in the boot from its first
+/// image too, whichever of the cell's it is.
+#[test]
+fn a_store_made_before_the_boot_notes_its_dead() {
+    let mut steps = Vec::new();
+    // A key of its own each: one ref in both would be noted by either store.
+    for store in 0..STORES.len() {
+        steps.extend([Step::Set(store, 2 + store, 7, "a"), Step::Expire(store, 2 + store, 10)]);
+    }
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    let booted = boot(&play(&steps), &Boot { met: true, ..Boot::at(50) });
+    assert_eq!(booted.verdict, Ok(()));
+    assert_eq!(reasons(&booted), [None; 4]);
+    assert_eq!((booted.report.refs_taken, booted.report.rows_put_back), (2, 0));
+}
+
 /// An evaluation's charges count beside the rows it moves: a document of
 /// 1,000 elements under an index of one row pays for its walk.
 #[test]
@@ -1201,11 +1235,12 @@ fn clocks() -> impl Strategy<Value = Boot> {
         // The bounds' leg: stores stop in either half.
         2 => (1u64..6, 20u64..900).prop_map(|(refs, charges)| narrow(refs, charges)),
     ];
-    (-60i16..90, any::<bool>(), wheel, bounds).prop_map(
-        |(clock_ms, fresh_origin, wheel, narrow)| Boot {
+    (-60i16..90, any::<bool>(), any::<bool>(), wheel, bounds).prop_map(
+        |(clock_ms, fresh_origin, met, wheel, narrow)| Boot {
             fresh_origin,
             wheel,
             narrow,
+            met,
             ..Boot::at(clock_ms)
         },
     )
