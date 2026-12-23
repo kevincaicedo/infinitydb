@@ -1733,6 +1733,9 @@ ordered_rows=(
   # ADR-0216 D7: a word stands only for a converged, unvetoed, open tree.
   # Planted, a vetoed tree keeps its word.
   "inf_canary_ddl_word_kept_on_veto crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word the word leaves the board at the veto"
+  # A replayed death's extent goes behind the boot's barriers (ADR-0243 D2). Planted, the reclaim
+  # epoch is open from the start, so a cut takes the DEL back and leaves the unlink.
+  "inf_canary_death_before_boot_durable crate-test inf-sim lib a_replayed_deaths_extent_goes_behind_the_boots_barriers A LIVE KEY'S VALUE IS GONE"
   # A MAINTAIN tick's wheel, sweep and eviction share its one run of deaths (ADR-0223 D15).
   # Planted, each loop starts a budget of its own, and a tick spends past twice it.
   "inf_canary_death_run_a_loop crate-test inf-store test:index_maint_meter a_run_of_deaths_is_one_budget_a_tick a budget a loop: 2 × 2²² exceeded"

@@ -66,6 +66,11 @@ impl SegmentRun {
         run
     }
 
+    /// The segments left in the run.
+    fn count(&self) -> u32 {
+        self.last.0.saturating_sub(self.next.0).saturating_add(1)
+    }
+
     /// The oldest segment, taken off the run; `None` past its last.
     fn take_oldest(run: &mut Option<SegmentRun>) -> Option<SegmentId> {
         let SegmentRun { next, last } = run.take()?;
@@ -102,6 +107,12 @@ impl<File> Unattested<File> {
         self.replayed_end
     }
 
+    /// The un-attested segments, open and not.
+    pub(crate) fn segments(&self) -> u32 {
+        let open = self.oldest.iter().flatten().count() as u32; // at most two
+        open.saturating_add(self.rest.as_ref().map_or(0, SegmentRun::count))
+    }
+
     /// The run's oldest segments, open, and the segments behind them.
     pub(crate) fn into_parts(
         self,
@@ -116,6 +127,10 @@ impl<File> Unattested<File> {
 pub(crate) struct UnsyncedRest(Option<SegmentRun>);
 
 impl UnsyncedRest {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub(crate) fn take_oldest(&mut self) -> Option<SegmentId> {
         SegmentRun::take_oldest(&mut self.0)
     }

@@ -1855,6 +1855,13 @@ count the arrivals that found it full.
   `log_writes_per_iter` tripwire numerator over `raw_iterations`) and
   `log_staging_bytes` (staging domain resident bytes, 2 × buffer capacity
   by construction — the L5 attribution term the S22 durable fill leg sums).
+- The boot's barriers in `INFO persistence`, node scope (ADR-0243 D2):
+  `boot_durable` is 0 until every cell's have returned and 1 from then on;
+  until then a durable acknowledgment, the unlink of a dead extent and a
+  checkpoint wait. `boot_durable_ms` counts from the arm, by the loop's
+  clock, and stands at the return (the longest cell's). `boot_run_segments`
+  is the most replayed segments one cell found past the greatest stamp. On a
+  node with no durable plane they read 1, 0 and 0.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The

@@ -134,6 +134,8 @@ pub struct CellRecoverySlot {
     /// did and the liveness counters — in
     /// [`StepFacts::FIELDS`](crate::recover::StepFacts::FIELDS) order.
     step_facts: [AtomicU64; crate::recover::STEP_FACT_FIELDS],
+    /// This cell's boot barriers, as `INFO persistence` shows them.
+    boot: boot::BootSlot,
     /// Recovery phase about to run (M2.5-S01): published *before* each
     /// step so a step stalled inside the kernel names itself — the
     /// ADR-0022 D7 wedge was invisible precisely because nothing was
@@ -2913,6 +2915,7 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
     }
 }
 
+mod boot;
 mod commit;
 mod index;
 use index::{ControlQueue, IndexCounters, IndexRequest};

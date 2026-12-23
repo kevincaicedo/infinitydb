@@ -232,6 +232,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ddl_waiter_key_extra)',
     'cfg(inf_canary_ddl_word_before_sync)',
     'cfg(inf_canary_ddl_word_kept_on_veto)',
+    'cfg(inf_canary_death_before_boot_durable)',
     'cfg(inf_canary_death_run_a_loop)',
     'cfg(inf_canary_death_run_unbounded)',
     'cfg(inf_canary_death_scratch_kept)',

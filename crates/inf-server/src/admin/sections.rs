@@ -943,6 +943,16 @@ fn recycle_gauge_lines(text: &mut String, node: &NodeInfo) {
 
 /// `INFO` — the recover gauge lines.
 fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
+    // ADR-0243 D2, node scope: the boot's barriers. Until `boot_durable` is
+    // 1 a durable acknowledgment, an unlink and a checkpoint wait on them;
+    // `boot_durable_ms` counts up to then and stands from there.
+    let boot = node.recovery_board.borrow().as_ref().map_or_else(
+        || crate::durable::boot::BootReport { durable: true, ..Default::default() },
+        |board| board.boot(),
+    );
+    push(text, &format!("boot_durable:{}", u8::from(boot.durable)));
+    push(text, &format!("boot_durable_ms:{}", boot.ms));
+    push(text, &format!("boot_run_segments:{}", boot.run_segments));
     // M4.5-S39d: the boot's recovery decomposed by phase (bytes read
     // and loop-clock µs; the µs sum to `recover_total_us` exactly).
     let phases = node.recover_phases.get();

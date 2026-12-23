@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::durable::ack_class::{AckClass, AckClasses};
+use crate::durable::boot::BootDurable;
 use inf_foundation::FileOffset;
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::fault::FaultSpec;
@@ -1637,6 +1638,7 @@ fn a_dropped_planned_last_passes_the_plan_to_the_first_id_above_it() {
 struct HeldWatermark {
     staged: u64,
     class_of: fn(u64, u64) -> AckClass,
+    boot: BootDurable,
 }
 
 impl AckClasses for HeldWatermark {
@@ -1650,6 +1652,10 @@ impl AckClasses for HeldWatermark {
 
     fn ack_class(&self, seq: u64) -> AckClass {
         (self.class_of)(seq, self.staged)
+    }
+
+    fn boot_durable(&self) -> Option<&BootDurable> {
+        Some(&self.boot)
     }
 }
 
@@ -1688,7 +1694,7 @@ fn tick_marks(class_of: fn(u64, u64) -> AckClass, ticks: u64) -> (Standalone<Mem
         table
             .stage_wal(&mut ring, &inf_log::MutationEffect::Delete { ns: NsId(16), key: b"k" })
             .expect("room");
-        let durable = HeldWatermark { staged, class_of };
+        let durable = HeldWatermark { staged, class_of, boot: BootDurable::of_no_log() };
         cell.maintain_ns(
             &mut ks,
             0,
@@ -1738,7 +1744,7 @@ fn fifteen_and_sixteen_sealed_ticks_keep_one_mark_each_and_cross_nothing() {
         );
         let row = cell.census.row("epoch-marks").expect("the marks' row");
         assert_eq!((u64::from(row.high_water), row.crossings), (ticks, 0));
-        assert_eq!(cell.nth(0).epoch_marks.durable_epoch(), 0, "nothing durable yet");
+        assert_eq!(cell.nth(0).epoch_marks.durable_epoch(), Some(0), "nothing durable yet");
     }
 }
 

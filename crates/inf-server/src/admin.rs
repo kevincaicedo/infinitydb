@@ -1120,6 +1120,7 @@ pub(crate) fn debug(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::boot::BootReport;
     use crate::exec::execute;
     use inf_store::{EvictionPolicy, SetExpire, SetOptions, StoreConfig};
     use inf_wire::{ConnParser, Parsed, ParserLimits, ReplyStream};
@@ -1342,6 +1343,39 @@ mod tests {
         }
         assert!(text.contains("loop_histogram_samples:1\r\n"));
         assert!(text.contains("loop_histogram_submits:1\r\n"));
+    }
+
+    /// ADR-0243 D2: the node's boot is durable once every cell's barriers have
+    /// returned, and the two numbers are the greatest of a cell's. A node with
+    /// no durable plane owes none.
+    #[test]
+    fn info_persistence_folds_the_cells_boot_barriers() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut shows = |cx: &mut ConnCx, want: [u64; 3]| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let names = ["boot_durable:", "boot_durable_ms:", "boot_run_segments:"];
+            let read = names.map(|name| {
+                let value = text.lines().find_map(|line| line.strip_prefix(name));
+                value.unwrap_or_else(|| panic!("no {name} in {text}")).parse::<u64>()
+            });
+            assert_eq!(read, want.map(Ok));
+        };
+        shows(&mut cx, [1, 0, 0]);
+        let board = std::sync::Arc::new(crate::control::RecoveryBoard::new(2, 0));
+        *cx.node.recovery_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        shows(&mut cx, [0, 0, 0]);
+        let cell = |durable, ms, run_segments| BootReport { durable, ms, run_segments };
+        board.slot(0).publish_boot(cell(true, 7, 1));
+        shows(&mut cx, [0, 7, 1]);
+        board.slot(1).publish_boot(cell(false, 3, 4));
+        shows(&mut cx, [0, 7, 4]);
+        board.slot(1).publish_boot(cell(true, 9, 4));
+        shows(&mut cx, [1, 9, 4]);
     }
 
     /// Batch 50 (review 2026-08-30, F-L15-10): a section name this build

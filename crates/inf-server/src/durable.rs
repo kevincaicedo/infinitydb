@@ -51,7 +51,7 @@ use crate::log_bytes;
 
 pub(crate) mod ack_class;
 mod admission;
-mod boot;
+pub(crate) mod boot;
 mod ckpt;
 mod extent_window;
 #[cfg(inf_canary_stage_past_footer)]
@@ -745,8 +745,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// The zero-fill barrier's ticket while in flight: its `Synced` makes
     /// the next segment ready.
     zero_fill_ticket: Option<FsyncTicket>,
-    /// The un-attested segments whose boot syncs are out or owed.
-    boot_run: boot::BootRun,
+    /// The boot's barriers, and the receipt once they have all returned.
+    boot: boot::BootBarriers,
     /// Tripwire state (ADR-0086 D7): the probed reference and the number
     /// of consecutive everysec windows over 3× it.
     fua_p50_us_probed: u64,
@@ -910,7 +910,7 @@ impl<F: SegmentFs> DurableCell<F> {
             sentinel_window: AlignedBox::new(FRAME_ALIGN as usize),
             sentinel_builder: FrameBuilder::with_capacity(FRAME_ALIGN as usize),
             zero_fill_ticket: None,
-            boot_run: boot::BootRun::default(),
+            boot: boot::BootBarriers::default(),
             fua_p50_us_probed,
             fua_degraded_windows: 0,
             fua_tick_count_prev: 0,
@@ -1596,6 +1596,7 @@ impl<F: SegmentFs> DurableCell<F> {
             return;
         }
         let watermark = self.commit.on_fsync_complete(ticket, cx.now);
+        self.settle_boot_barriers(cx.now);
         // Canary: the fold hands its freed units out at once.
         #[cfg(inf_canary_extent_window_handout_at_fold)]
         self.extent_waiters.hand_out(self.commit.extent_window_len());

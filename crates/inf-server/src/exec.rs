@@ -799,6 +799,9 @@ pub struct NodeState {
     /// assembly when a control plane exists. `None` in bare harnesses,
     /// where `INFO` renders cell scope and labels it.
     pub memory_board: RefCell<Option<std::sync::Arc<crate::control::MemoryBoard>>>,
+    /// The boot's board, set when this cell's recovery begins; `None` on a
+    /// node with no durable plane, whose boot owes no barrier.
+    pub recovery_board: RefCell<Option<std::sync::Arc<crate::control::RecoveryBoard>>>,
     /// Read-only process gauges; the process supervisor alone samples the OS.
     /// Bare deterministic harnesses render zeros until they attach a board.
     pub process_board: RefCell<Option<std::sync::Arc<crate::ProcessBoard>>>,

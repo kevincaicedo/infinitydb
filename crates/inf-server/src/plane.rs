@@ -1298,6 +1298,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let control = control.as_ref().expect("set_control before begin_recovery");
             Arc::clone(control.recovery_board())
         };
+        *self.shared.node.recovery_board.borrow_mut() = Some(Arc::clone(&board));
         self.loading_board = Some(board);
         self.shared.loading.set(true);
         if let Err(refused) = crate::data_dir_lock::still_owned(pinned, &cfg.data_dir) {
