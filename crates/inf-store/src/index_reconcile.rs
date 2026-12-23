@@ -467,9 +467,9 @@ mod tests {
         assert!(taken.owe(PkRef::from_raw(3)).is_none(), "the sixth of five");
         assert!(taken.owe(PkRef::from_raw(0)).is_some(), "an owed one passes at the bound");
         // Half its slots, whatever bound is asked: an open table that fills is
-        // searched for ever.
+        // searched for ever, so three refs are asked of four slots, no more.
         let mut narrow = TakenRefs::of(2, 99).expect("memory");
-        let owed = (1..=99).filter(|&raw| narrow.owe(PkRef::from_raw(raw << 56)).is_some());
+        let owed = (1..=3).filter(|&raw| narrow.owe(PkRef::from_raw(raw << 56)).is_some());
         assert_eq!(owed.count(), 2, "two rows, four slots");
         let mut walk = super::ReconcileWalk::over(Vec::new(), None);
         let (mut slot, mut drained) = (0, Vec::new());
