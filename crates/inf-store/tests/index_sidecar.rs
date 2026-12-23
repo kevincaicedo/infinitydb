@@ -1388,8 +1388,6 @@ fn booted_past_a_deadline(
 /// and the boot that loads both reads the deadline as past: the document is
 /// gone, and each of its rows with it, whatever the tail holds of it.
 #[test]
-#[ignore = "red, finding equiv-reds: the boot keeps the rows of a document its clock ends; the ADR \
-            that supersedes ADR-0078 turns it on"]
 fn a_deadline_past_at_the_boot_takes_the_documents_rows() {
     // On the boot's clock, and before its origin.
     let anchors = [ANCHOR, WallAnchor { internal_ms: 0, unix_ms: 2_000 }];
@@ -1425,8 +1423,6 @@ fn a_deadline_past_at_the_boot_takes_the_documents_rows() {
 /// it held before the boot denotes it, so a range over them passes it by. A
 /// read takes a row's lone member to hold the row's value.
 #[test]
-#[ignore = "red, finding equiv-reds: the boot keeps the rows of a document its clock ends; the ADR \
-            that supersedes ADR-0078 turns it on"]
 fn a_key_written_again_is_not_read_under_a_value_it_held_before_the_boot() {
     let key = key_of(3);
     let qty = IndexId(3);
