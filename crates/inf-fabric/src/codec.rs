@@ -2754,6 +2754,15 @@ mod tests {
             assert_eq!(out[2..4], flags, "slot {slot}, program {program}");
             assert_eq!((&out[..2], &out[4..]), (&bare[..2], &bare[4..]), "the flags alone move");
         }
+        // The fuzz corpus starts from both ends of the number's range.
+        let seeds: [(&[u8], u32, bool); 2] = [
+            (include_bytes!("../fuzz/seeds/fabric_codec/apply_ns_lane"), 1, false),
+            (include_bytes!("../fuzz/seeds/fabric_codec/apply_ns_lane_last_program"), last, true),
+        ];
+        for (seed, slot, origin) in seeds {
+            let Ok(Op::ApplyNs { lane, program, .. }) = decode(seed) else { panic!("{seed:?}") };
+            assert_eq!((lane, program), (LaneNumber::of_slot(slot), origin));
+        }
         assert_eq!(LaneNumber::of_slot(last + 1), LaneNumber::of_slot(0));
         assert_eq!(LaneNumber::of_slot(last + 2).get(), 1);
         assert_eq!(LaneNumber::of_slot(u32::MAX).get(), last as u16);
