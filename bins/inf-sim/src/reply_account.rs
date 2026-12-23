@@ -649,10 +649,12 @@ fn streams(run: &mut Run, cell: usize) {
     for client in [draws, silent, gone] {
         let (mut request, mut reply) = (Vec::new(), Vec::new());
         for _ in 0..STREAMS_ASKED {
-            // One that streams, and behind one in four of them one that comes whole.
+            // One that streams, and for the client that reads, behind one in four of them one
+            // that comes whole: its entry returns at once, so the others' budgets stay full.
             let draw = run.rng.next_u64() as usize;
-            let narrow = (draw >> 8).is_multiple_of(4).then_some(&documents[2 + draw % 2]);
-            run.reached.narrow += u64::from(client != gone && narrow.is_some());
+            let narrow = client == draws && (draw >> 8).is_multiple_of(4);
+            let narrow = narrow.then_some(&documents[2 + draw % 2]);
+            run.reached.narrow += u64::from(narrow.is_some());
             for (document, text) in [Some(&documents[draw % 2]), narrow].into_iter().flatten() {
                 request.extend(wire(&[b"JSON.GET", document]));
                 reply.extend(bulk(text));
