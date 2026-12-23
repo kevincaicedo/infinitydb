@@ -3587,12 +3587,12 @@ fn a_listing_fault_refuses_the_tier_map_typed() {
 }
 
 /// A checkpoint's refs replay only into a namespace its unit names (ADR-0247
-/// D4): the same checkpoint under a unit without the tier section refuses the
-/// boot, and with it boots.
+/// D4): the same checkpoint under a unit without the tier section, or with
+/// a dropped namespace's, refuses the boot, and with its own boots.
 #[test]
 fn a_ref_section_of_a_namespace_the_unit_does_not_name_refuses_the_boot() {
     let cfg = step_cfg();
-    for named in [true, false] {
+    for (named, other) in [(true, false), (false, false), (false, true)] {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let fs = MemFs::new();
         let mut log = Log::new(&fs, &cfg);
@@ -3605,8 +3605,13 @@ fn a_ref_section_of_a_namespace_the_unit_does_not_name_refuses_the_boot() {
         let shard = cfg.data_dir.join(format!("shard-{CELL}"));
         let mut unit = inf_log::read_manifest(&fs, &shard).expect("a unit").expect("published");
         if !named {
-            unit.tiers.clear();
+            unit.tiers.truncate(usize::from(other));
+            unit.tiers.iter_mut().for_each(|tier| {
+                tier.ns = DROPPED_NS.0;
+                tier.files.clear();
+            });
         }
+        assert_eq!(unit.tiers.is_empty(), !(named || other), "the unit's tier sections");
         inf_log::write_manifest(&fs, &shard, &unit).expect("the unit, rewritten");
         let mut ks = start_keyspace();
         let mut recovery = Recovery::unpinned(fs, CELL, &cfg, anchor(), now(), census);
