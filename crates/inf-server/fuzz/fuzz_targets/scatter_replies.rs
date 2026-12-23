@@ -12,7 +12,8 @@
 //! high bit), so a count that matches the header is reached. The `PUBSUB
 //! NUMSUB` leg decoder reads the same bytes after the same draw, its count
 //! of counts, and a `Some` re-encodes to a reply that decodes to the same
-//! counts.
+//! counts. Its `LIVE` leg decoder reads them too, the draw the name asked
+//! after or none, and a `Some`'s names ascend from it to the page's stop.
 #![no_main]
 
 use inf_wire::{OpenReply, OwnedReply, Protocol, ReplyOutcome};

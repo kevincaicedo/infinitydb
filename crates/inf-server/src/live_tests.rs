@@ -1,7 +1,8 @@
 //! `PUBSUB CHANNELS` and `NUMPAT` (ADR-0248 D4, D5, D14): a name is listed when some cell counts a
-//! receiver for it at the step that reads that cell, whatever the routing index holds. Each test drives the cells
-//! of one node on one thread; a frozen cell runs no iteration, so what its peers sent it stays in
-//! flight. The oracle is Redis's reply to the same order of commands, written here.
+//! receiver for it at the step that reads that cell, whatever the routing index holds. Each test
+//! drives the cells of one node on one thread; a frozen cell runs no iteration, so what its peers
+//! sent it stays in flight. The oracle is Redis's reply to the same order of commands, written
+//! here.
 
 use super::numsub_tests::{half_closed, reserved_names};
 use super::push_order_tests::{Client, bulk, exchange, settle};
@@ -446,5 +447,68 @@ fn a_pattern_filters_every_page() {
             let read = asked(&mut rig, &mut asker, ask);
             assert!(read == listed(SubKind::Channel, &live), "{pattern}, {cells}: {read:.60}");
         }
+    }
+}
+
+/// Every page of every peer is listed however few units the command has: behind 30 and 31 `GET`s to
+/// a frozen owner the legs settle their oldest to go out, one page at a time and in no peer's favor,
+/// and each peer holds two pages of names no other does. Control: no `GET`, a unit for each leg.
+#[test]
+fn a_full_window_lists_every_page() {
+    const OWNER: usize = 1;
+    for kind in KINDS {
+        for gets in [31usize, 30, 0] {
+            let leg = format!("{kind:?} behind {gets} GETs");
+            let mut rig = Rig::new(4);
+            let mut all: Vec<Vec<u8>> = Vec::new();
+            for cell in 0..4 {
+                let mut client =
+                    Client::connect(&mut rig, cell, 100 + cell as RawFd, Protocol::Resp3);
+                let names: Vec<Vec<u8>> =
+                    (0..300).map(|n| format!("n{n:03}:{cell}").into_bytes()).collect();
+                subscribed(&mut rig, &mut client, kind, &names);
+                all.extend(names);
+            }
+            all.sort();
+            let all: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+            let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
+            let key = rig.key_on(1, "k");
+            let get: &[&[u8]] = &[b"GET", &key];
+            let ask = lists(kind);
+            let mut pipeline = vec![get; gets];
+            pipeline.push(&ask);
+            rig.freeze(OWNER, true);
+            assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "engagement: {leg}");
+            rig.freeze(OWNER, false);
+            rig.rounds(NAMES_ROUNDS);
+            let read = asker.taken(&rig);
+            let want = asker.nil().repeat(gets) + &listed(kind, &all);
+            assert!(read == want, "window-lost-a-page: {leg}: {} of {} B", read.len(), want.len());
+        }
+    }
+}
+
+/// A cell that cannot answer a page is the list's error, whole: a list whose number is past its
+/// members (which no transition makes) refuses its leg, and its own cell's command. Control: the
+/// list as it was.
+#[test]
+fn a_cell_without_a_page_is_the_lists_error() {
+    const NEAR: usize = 1;
+    for (asker_cell, overcounted) in [(0, true), (NEAR, true), (0, false), (NEAR, false)] {
+        let leg = format!("asker on {asker_cell}, overcounted: {overcounted}");
+        let mut rig = Rig::new(2);
+        let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut asker = Client::connect(&mut rig, asker_cell, 101, Protocol::Resp2);
+        exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", b"broken", b"sound"]]);
+        if overcounted {
+            rig.cells[NEAR].plane.shared.pubsub.borrow_mut().overcount_for_test(b"broken");
+        }
+        let read = exchange(&mut rig, &mut asker, &[&lists(SubKind::Channel)]);
+        let want = if overcounted {
+            "-ERR cross-cell execution failed\r\n".to_owned()
+        } else {
+            listed(SubKind::Channel, &[b"broken", b"sound"])
+        };
+        assert_eq!(read, want, "live-shortened: {leg}");
     }
 }

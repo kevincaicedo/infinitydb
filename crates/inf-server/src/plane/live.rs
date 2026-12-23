@@ -315,6 +315,7 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
             YieldOnce::default().await;
         }
     }
+    window.merge.walks.into_iter().for_each(|walk| shared.recycle_reply_buf(walk.bytes));
     let Some(body) = body else { return int_reply(shared, proto, listed as i64) };
     let body = body.finish();
     let mut reply = OpenReply::new(shared.take_reply_buf());
@@ -325,9 +326,9 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
     reply.finish()
 }
 
-/// A `LIVE` leg's answer, `<kind> <from> [<pattern>]` (ADR-0248 D14): the name the page stopped at, or null at
-/// the walk's end, then its live names. A refusal where a list's number is past its members, never
-/// a shorter page.
+/// A `LIVE` leg's answer, `<kind> <from> [<pattern>]` (ADR-0248 D14): the name the page stopped at,
+/// or null at the walk's end, then its live names. A refusal where a list's number is past its
+/// members, never a shorter page.
 pub(super) fn answer_live_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     asked: &[&[u8]],

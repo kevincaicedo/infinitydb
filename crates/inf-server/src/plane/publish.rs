@@ -2,6 +2,8 @@
 //! cells, the owner-side publish pump, local delivery, and the output cap.
 
 use core::convert::Infallible;
+#[cfg(test)]
+use core::pin::pin;
 
 use inf_wire::Refusal;
 
@@ -599,6 +601,8 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
         let answer = program_numsub(shared, units, key, proto, &argv[2..]);
         #[cfg(test)]
+        let answer = pin!(answer);
+        #[cfg(test)]
         let answer = poll_meter::each_poll(answer);
         answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
@@ -620,6 +624,8 @@ async fn program_list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     listing: Listing<'_>,
 ) -> OwnedReply {
     let answer = program_live(shared, units, asker, proto, listing);
+    #[cfg(test)]
+    let answer = pin!(answer);
     #[cfg(test)]
     let answer = poll_meter::each_poll(answer);
     answer.await
@@ -702,7 +708,7 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 pub(in crate::plane) mod poll_meter {
     use core::cell::Cell;
     use core::future::{Future, poll_fn};
-    use core::pin::pin;
+    use core::pin::Pin;
 
     /// What one poll took, or the most any of them did.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -722,8 +728,9 @@ pub(in crate::plane) mod poll_meter {
         static MOST: Cell<PollReads> = const { Cell::new(NOTHING) };
     }
 
-    pub(in crate::plane) async fn each_poll<T>(answer: impl Future<Output = T>) -> T {
-        let mut answer = pin!(answer);
+    /// Awaits `answer`, whose task holds it once: the strides a test build reads are the shipped
+    /// build's.
+    pub(in crate::plane) async fn each_poll<T>(mut answer: Pin<&mut impl Future<Output = T>>) -> T {
         poll_fn(|cx| {
             POLL.set(NOTHING);
             answer.as_mut().poll(cx)

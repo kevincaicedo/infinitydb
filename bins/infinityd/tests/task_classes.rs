@@ -368,11 +368,12 @@ impl Churn<'_> {
 /// a refused client reads the frame and then the end; once the last
 /// subscribers close and the node is quiet, `INFO stats`' `pubsub_patterns`,
 /// where a lost 1→0 shows (ADR-0248 D12), reads 0 on each cell, above 0
-/// (VACUOUS otherwise) before they do, and each admits `C − 1` clients again; and each cell's `conn-tasks`
-/// row reports a cap of `C = max(1, maxclients / cells)` (the class is the
-/// boot share, ADR-0123 A1), a high water of `C` (the class full, VACUOUS
-/// otherwise) and no crossing: the accept refuses at the share, which counts
-/// draining slots, before the class, its backstop, would (ADR-0177 D2).
+/// (VACUOUS otherwise) before they do, and each admits `C − 1` clients again;
+/// and each cell's `conn-tasks` row reports a cap of
+/// `C = max(1, maxclients / cells)` (the class is the boot share,
+/// ADR-0123 A1), a high water of `C` (the class full, VACUOUS otherwise) and
+/// no crossing: the accept refuses at the share, which counts draining slots,
+/// before the class, its backstop, would (ADR-0177 D2).
 #[test]
 fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
     /// `B`: a share of 8 connections a cell, which the churn fills.
