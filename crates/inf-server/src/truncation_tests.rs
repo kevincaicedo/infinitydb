@@ -136,6 +136,7 @@ impl Rig {
 
     /// The files of the covered segments that stand.
     fn covered(&self) -> usize {
+        #[allow(clippy::disallowed_methods, reason = "listing: test-only, the disk's own names")]
         let names = self.disk.list_dir(LOG.as_ref()).expect("the log directory");
         let ids = names.iter().filter_map(|name| inf_log::parse_segment_file_name(name));
         ids.filter(|id| *id < SegmentId(SEALED as u32)).count()
@@ -177,6 +178,7 @@ fn a_forgotten_segments_file_goes_with_its_slice() {
 fn a_file_the_full_queue_refused_goes_when_there_is_room() {
     let mut rig = Rig::new(true);
     let handle = Arc::clone(&rig.control.as_ref().expect("a worker").handle);
+    #[allow(clippy::disallowed_methods, reason = "unlink: test-only, a name of no file")]
     let filler = || DueUnlink::of("/data/no-file".into());
     while handle.request_unlink(filler()) {}
     for _ in 0..SEALED {
