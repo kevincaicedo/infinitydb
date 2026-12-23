@@ -211,6 +211,9 @@ pub struct Keyspace {
     /// Expiry rotation cursor over the same position space as `hand_db`:
     /// the first store the previous slice left unserved (F-L05-03).
     expire_hand: usize,
+    /// The clock of the last expiry tick.
+    #[cfg(inf_canary_sidecar_clock_running)]
+    pub(crate) expiry_ran_at: Nanos,
     /// The charges a run of deaths spends: `DEATH_RUN_CHARGES_MAX`, or a
     /// test's lowered value (ADR-0223 D15).
     death_run_charges: u64,
@@ -272,7 +275,7 @@ pub struct Keyspace {
     backfill_docs_total: u64,
     backfill_inserted_total: u64,
     backfill_ticks_cut: u64,
-    /// This boot's sidecar load fold (M4.5-S06, ADR-0078 D6) — written
+    /// This boot's sidecar load fold (M4.5-S06, ADR-0250 D6) — written
     /// once by the loader's commit, rendered by `INFO stats`.
     sidecar_info: crate::index_sidecar::SidecarBootInfo,
     /// Drop tombstones as the boot catalog carried them (ADR-0100 D6):
@@ -451,6 +454,8 @@ impl Keyspace {
             over_limit: false,
             hand_db: 0,
             expire_hand: 0,
+            #[cfg(inf_canary_sidecar_clock_running)]
+            expiry_ran_at: Nanos(0),
             death_run_charges: crate::limits::DEATH_RUN_CHARGES_MAX,
             death_runs_cut: 0,
             tiered_va_limit_bytes: TIERED_VA_LIMIT_DEFAULT,
@@ -640,6 +645,11 @@ impl Keyspace {
         let retired = self.idx_reclaim_memory();
         total.idx_tree_bytes += retired.idx_tree_bytes;
         total.idx_slack_bytes += retired.idx_slack_bytes;
+        // A boot's reconciliation is the cell's, no store's.
+        #[cfg(feature = "doc")]
+        {
+            total.doc_scratch_bytes += self.idx_boot_scratch_bytes();
+        }
         total
     }
 
@@ -767,6 +777,10 @@ impl Keyspace {
         budget: ExpiryBudget,
         run: &mut DeathRun,
     ) -> ExpiryStats {
+        #[cfg(inf_canary_sidecar_clock_running)]
+        {
+            self.expiry_ran_at = now;
+        }
         let mut total = ExpiryStats::default();
         let mut left = budget;
         let rotation = DEFAULT_DBS + self.stores.named().len();
@@ -1767,7 +1781,7 @@ impl Keyspace {
                 };
                 // Replay maintenance (ADR-0072 D4): a string image over a
                 // document key is an overwrite death — the same bracket,
-                // the same code path, dialed by the store's replay mode.
+                // the same code path, where the store's boot phase brackets.
                 #[cfg(feature = "doc")]
                 let maint = store.idx_replay_begin(key);
                 let outcome = store.replay_set(key, value, now);

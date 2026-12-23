@@ -4,11 +4,11 @@
 )]
 //! M4.5-S06 recovery-gate re-proof (plan §7: a 10 GB node with 4
 //! declared indexes boots < 15 s **on the sidecar path**; the rebuild
-//! fallback is timed informationally beside it — ADR-0078).
+//! fallback is timed informationally beside it — ADR-0250).
 //!
 //! The real boot path end to end: `open_cell_log` over `StdSegmentFs` —
 //! manifest → presize → `.ick` stream (images + tag-0x06 sidecar load
-//! through the ascending append path) → tail replay under `CatchUp` →
+//! through the ascending append path) → tail replay →
 //! converged/cell-Ready commit. Three shard variants, one corpus:
 //!
 //!   sidecar   images + 4 index sidecars; boot must load all 4 and walk

@@ -290,13 +290,25 @@ impl MaintScratch {
         index: &mut Measured<'_>,
         meter: &mut StateMeter,
         hash: u64,
+        state: (MatchValue<'_>, &EvalLimits),
+    ) -> Result<(), EvalStop> {
+        self.collect_keys(index, meter, hash, state, Skips::Counted)
+    }
+
+    /// One stored document's keys into the death scratch, sorted.
+    pub(super) fn collect_keys(
+        &mut self,
+        index: &mut Measured<'_>,
+        meter: &mut StateMeter,
+        hash: u64,
         (root, limits): (MatchValue<'_>, &EvalLimits),
+        skips: Skips,
     ) -> Result<(), EvalStop> {
         self.death_bytes.clear();
         self.death_entries.clear();
         let MaintScratch { death_bytes, death_entries, key_buf, .. } = self;
         let (mut sums, caps) = (PhaseSums::default(), MaintLimits::SHIPPED);
-        eval_keys(index, meter, root, limits, key_buf, Skips::Counted, |encoded| {
+        eval_keys(index, meter, root, limits, key_buf, skips, |encoded| {
             push_entry((death_bytes, death_entries), (&mut sums, &caps), encoded, 0, hash)
         })?;
         let bytes = &self.death_bytes;

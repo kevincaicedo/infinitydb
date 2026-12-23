@@ -79,6 +79,9 @@ pub enum StopCause {
     Sweep,
     /// A lost bracket (ADR-0227 D13), which closes the index too.
     Loss,
+    /// The walk that reconciles a loaded tree with the documents could not
+    /// end (ADR-0250 D9): the cause of a boot's discard alone.
+    Unreconciled,
 }
 
 impl StopCause {
@@ -91,7 +94,11 @@ impl StopCause {
     pub(crate) fn leaves_kept(self) -> bool {
         match self {
             StopCause::OwnMeasure => false,
-            StopCause::Shortage | StopCause::Over | StopCause::Sweep | StopCause::Loss => true,
+            StopCause::Shortage
+            | StopCause::Over
+            | StopCause::Sweep
+            | StopCause::Loss
+            | StopCause::Unreconciled => true,
         }
     }
 }
@@ -385,8 +392,8 @@ impl AttachTable {
     }
 
     fn serves(&self, ord: usize) -> bool {
-        // The plant: the gate reads no state, so a closed index serves.
-        if cfg!(inf_canary_page_closed_serves) {
+        // The plants: the gate reads no state, so a closed index serves.
+        if cfg!(any(inf_canary_page_closed_serves, inf_canary_ql_serves_unready)) {
             return true;
         }
         let open = self.lost & (1u64 << ord) == 0;
@@ -693,15 +700,25 @@ impl AttachTable {
     }
 
     /// `commit_ready`: a tree the tail vetoed is queued again, emptied,
-    /// *kept* as the seed set it. `true` iff it was vetoed.
-    pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
-        let Some(at) = self.find(id) else { return false };
-        if !matches!(self.states.state(at), AttachState::Vetoed(_)) {
-            return false;
-        }
+    /// *kept* as the seed set it. Answers the veto's cause, if it had one.
+    pub(crate) fn discharge(
+        &mut self,
+        id: IndexId,
+        issuer: &mut InstanceIssuer,
+    ) -> Option<StopCause> {
+        let at = self.find(id)?;
+        let AttachState::Vetoed(cause) = self.states.state(at) else { return None };
         self.entries[at].empty(issuer);
         self.states.set_state(at, AttachState::Queued);
-        true
+        Some(cause)
+    }
+
+    /// The loaded trees, by ordinal.
+    pub(crate) fn loaded_mask(&self) -> u64 {
+        self.states
+            .states()
+            .enumerate()
+            .fold(0, |mask, (ord, state)| mask | (u64::from(state == AttachState::Loaded) << ord))
     }
 
     /// A loaded tree's stop is every loaded tree's (ADR-0227 D19): the
@@ -934,7 +951,7 @@ impl AttachTable {
     }
 
     /// The sidecar's body-class discard: a queued tree emptied, its state as
-    /// it was (ADR-0078 D6).
+    /// it was (ADR-0250 D6).
     pub(crate) fn empty_queued(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
         if let Some(at) = self.find(id) {
             let state = self.states.state(at);

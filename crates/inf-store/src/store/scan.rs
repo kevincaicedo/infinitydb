@@ -5,6 +5,14 @@ use super::StoreMut;
 use super::*;
 
 impl CellStore {
+    /// The live table's stamp, as a `.SCAN` position carries it (ADR-0141
+    /// A1.1).
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn table_stamp(&self) -> core::num::NonZeroU64 {
+        self.index.instance_value()
+    }
+
     /// M2-S13 (ADR-0018): read-only sibling of
     /// [`scan_post_images`](Self::scan_post_images) for the recovery state
     /// digest — emits each live entry's `(key, value, expire_at_ms)`

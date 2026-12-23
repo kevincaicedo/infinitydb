@@ -42,8 +42,8 @@ use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
 use inf_store::limits::INDEX_GROUP_SLOTS;
 use inf_store::{
-    IndexBinding, IndexReadRefusal, Lent, NsId, OpError, ScanPos, ScanRestart, ScanView,
-    ScanWithin, ScanWork, SlotRouter,
+    IndexBindError, IndexBinding, IndexReadRefusal, IndexState, Lent, NsId, OpError, ScanPos,
+    ScanRestart, ScanView, ScanWithin, ScanWork, SlotRouter,
 };
 
 use super::scan_cell::{PeerArrival, Restarted};
@@ -1026,12 +1026,22 @@ fn seek_of(seek: QuerySeek) -> Seek {
 }
 
 /// A gate's refusal as the leg's typed class: the binding gone is
-/// `Unbound`; a window's by its reply class (`exec::index_refusal`); an
-/// alias walk past a limit `LimitReached`, the index left open. `Err`: the
-/// internal line, for a window no read meets.
+/// `Unbound`, an index on its way out among them, and one this cell has yet
+/// to flip to `Ready` is `NotReady`; a window's by its reply class
+/// (`exec::index_refusal`); an alias walk past a limit `LimitReached`, the
+/// index left open. `Err`: the internal line, for a window no read meets.
 fn leg_refusal(refusal: IndexReadRefusal) -> Result<LegRefusal, &'static str> {
     Ok(match refusal {
-        IndexReadRefusal::Binding(_) => LegRefusal::Unbound,
+        // The plant: an index not ready yet is answered as one that moved.
+        IndexReadRefusal::Binding(_) if cfg!(inf_canary_ql_unready_as_moved) => LegRefusal::Unbound,
+        IndexReadRefusal::Binding(
+            IndexBindError::UnknownIndex
+            | IndexBindError::StaleGeneration { .. }
+            | IndexBindError::NotReady(IndexState::Ready | IndexState::Dropping),
+        ) => LegRefusal::Unbound,
+        IndexReadRefusal::Binding(IndexBindError::NotReady(
+            IndexState::Declared | IndexState::Backfilling,
+        )) => LegRefusal::NotReady,
         IndexReadRefusal::AliasOver { .. } => LegRefusal::LimitReached,
         IndexReadRefusal::Window(window) => match crate::exec::index_refusal(window) {
             Refusal::CapacityBusy(_) => LegRefusal::CapacityBusy,

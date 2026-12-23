@@ -1,4 +1,4 @@
-//! Sidecar boot loader (M4.5-S06, ADR-0078 D6): consumes validated tag
+//! Sidecar boot loader (M4.5-S06, ADR-0250 D6): consumes validated tag
 //! 0x06 sections during checkpoint load, appends pairs into the attach
 //! trees through the ascending fast path, and resolves the per-index
 //! rebuild-vs-load decision. Every failure past the file's framing is
@@ -12,10 +12,10 @@
 //! the pair are ignored). At checkpoint end, `Accepting` means the
 //! writer abandoned the stream mid-emission or an unattributed damaged
 //! section swallowed part of it — either way `Incomplete`, discarded
-//! (the ADR-0078 D4 resolution of unattributable damage). At end of
+//! (the ADR-0250 D4 resolution of unattributable damage). At end of
 //! replay a `Loaded` tree commits `Ready` only if its cell-local veto
-//! is still clear: a trip in the `CatchUp` tail commits as `Rebuilt {
-//! Degraded }` (ADR-0078 A1) — the veto is never laundered by a reboot.
+//! is still clear: a trip in the replayed tail commits as `Rebuilt {
+//! Degraded }` (ADR-0250 D6) — the veto is never laundered by a reboot.
 //!
 //! Ordering across sections needs no bookkeeping: the tree starts
 //! empty at boot and replay maintenance is unarmed until
@@ -24,13 +24,19 @@
 //! cross-section canon.
 
 #[cfg(feature = "doc")]
+use inf_foundation::time::Nanos;
+#[cfg(feature = "doc")]
 use inf_log::IckIdxSidecarSection;
 use inf_log::NsId;
 
 #[cfg(feature = "doc")]
 use crate::index_key::INDEX_KEY_ENCODING_VERSION;
 #[cfg(feature = "doc")]
-use crate::index_maint::{IDX_MAINT_RULES, MaintMode};
+use crate::index_maint::{IDX_MAINT_RULES, IndexReplay, StopCause};
+#[cfg(feature = "doc")]
+use crate::index_reconcile::{
+    NotedRefs, ReconcileBounds, ReconcileStep, ReconcileWalk, Reconciled,
+};
 use crate::index_registry::{IndexId, SidecarBootDecision};
 #[cfg(feature = "doc")]
 use crate::index_registry::{IndexState, SidecarRebuildReason};
@@ -38,8 +44,10 @@ use crate::index_registry::{IndexState, SidecarRebuildReason};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
 use crate::ordered::AppendError;
+#[cfg(feature = "doc")]
+use crate::wall::WallAnchor;
 
-/// Cell-scope INFO fold of this boot's decisions (ADR-0078 D6;
+/// Cell-scope INFO fold of this boot's decisions (ADR-0250 D6;
 /// rendered as `idx_sidecar_*` — cumulative per boot like the S04/S05
 /// `idx_*` lines).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +61,12 @@ pub struct SidecarBootInfo {
     pub damaged_sections: u64,
     /// Pairs appended across every loaded index.
     pub entries_loaded: u64,
+    /// Refs whose rows the reconciliation took (ADR-0250 D9).
+    pub reconcile_refs: u64,
+    /// Rows it took less the rows it put back.
+    pub rows_removed: u64,
+    /// Rows it put back, of documents that stand.
+    pub rows_put_back: u64,
 }
 
 /// One per-index outcome row — the caller logs these (the decision
@@ -83,17 +97,59 @@ struct LoadRec {
 
 /// The per-boot loader — owned by the recovery driver, one per cell.
 #[cfg(feature = "doc")]
-#[derive(Default)]
 pub struct SidecarLoader {
     records: Vec<LoadRec>,
     damaged_sections: u64,
-    /// Namespaces armed `CatchUp` at `finish_load` (disarmed at commit).
+    /// Namespaces in their tail from `finish_load` to the commit.
     armed: Vec<NsId>,
     finished: bool,
+    /// The walk under way.
+    walk: Option<ReconcileWalk>,
+    /// Tests: bounds other than the shipped ones.
+    bounds: Option<ReconcileBounds>,
+    /// The clock replay judges deadlines by, and its wall time.
+    now: Nanos,
+    anchor: WallAnchor,
 }
 
 #[cfg(feature = "doc")]
 impl SidecarLoader {
+    /// The loader of one boot, opened before its first image: from here a
+    /// document that dies has its ref noted (ADR-0250 D6), so no boot loads
+    /// a sidecar whose deaths nobody noted. `now` and `anchor` are replay's:
+    /// the clock it judges each deadline by.
+    #[must_use]
+    pub fn open(ks: &mut Keyspace, now: Nanos, anchor: WallAnchor) -> SidecarLoader {
+        let stores: Vec<NsId> = ks.idx_registry().iter().map(|spec| spec.ns).collect();
+        for ns in stores {
+            ks.idx_set_replay(ns, IndexReplay::Images);
+        }
+        ks.idx_set_unmet_replay(IndexReplay::Images);
+        SidecarLoader {
+            records: Vec::new(),
+            damaged_sections: 0,
+            armed: Vec::new(),
+            finished: false,
+            walk: None,
+            bounds: None,
+            now,
+            anchor,
+        }
+    }
+
+    /// Tests: the walk's bounds, and a filter of `2^bits` bits, so that refs
+    /// nobody noted are taken too; `None`, one whose memory was refused.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reconcile_for_tests(
+        &mut self,
+        ks: &Keyspace,
+        bounds: ReconcileBounds,
+        bits: Option<u32>,
+    ) {
+        self.bounds = Some(bounds);
+        *ks.idx_noted_refs().borrow_mut() = bits.map_or(NotedRefs::Lost, NotedRefs::with_bits);
+    }
+
     /// Consumes one validated section. Infallible by design: every
     /// verdict is a state-machine transition, never a boot error.
     pub fn apply_section(&mut self, ks: &mut Keyspace, section: &IckIdxSidecarSection<'_>) {
@@ -145,7 +201,7 @@ impl SidecarLoader {
         }
     }
 
-    /// Binding checks against the seeded registry (ADR-0073 D5, ADR-0078
+    /// Binding checks against the seeded registry (ADR-0073 D5, ADR-0250
     /// D6) plus the contiguity canon. `None` = the section may load.
     fn section_reason(
         &self,
@@ -169,10 +225,25 @@ impl SidecarLoader {
         if section.maint_rules != IDX_MAINT_RULES && !cfg!(inf_canary_sidecar_rules_ignored) {
             return Some(SidecarRebuildReason::MaintenanceRules);
         }
+        if self.clock_behind(ks, section.cut_unix_ms) && !cfg!(inf_canary_sidecar_clock_ignored) {
+            return Some(SidecarRebuildReason::ClockBehind);
+        }
         if section.entries_before != loaded {
             return Some(SidecarRebuildReason::NonContiguous);
         }
         None
+    }
+
+    /// Whether a document reaped before the section was sealed can stand
+    /// again in this boot (ADR-0250 D10). The clock is replay's, which is
+    /// the one that brings it back: the running one is past it, and would
+    /// load a section whose dead replay still holds.
+    fn clock_behind(&self, ks: &Keyspace, cut_unix_ms: Option<u64>) -> bool {
+        #[cfg(not(inf_canary_sidecar_clock_running))]
+        let (judged_by, _) = (self.now, ks);
+        #[cfg(inf_canary_sidecar_clock_running)]
+        let judged_by = self.now.max(ks.expiry_ran_at);
+        cut_unix_ms.is_none_or(|cut| cut > self.anchor.unix_from_internal(judged_by))
     }
 
     /// Appends a section's pairs through the ascending fast path. The
@@ -199,7 +270,7 @@ impl SidecarLoader {
         Ok(appended)
     }
 
-    /// Body-class discard (ADR-0078 D6): reset the tree, freeze the
+    /// Body-class discard (ADR-0250 D6): reset the tree, freeze the
     /// reason. The declaration itself is untouched — the S05 machine
     /// rebuilds it without knowing sidecars exist.
     fn discard(&mut self, ks: &mut Keyspace, at: usize, reason: SidecarRebuildReason) {
@@ -209,18 +280,17 @@ impl SidecarLoader {
     }
 
     /// A well-framed section whose body failed CRC or canon — counted,
-    /// unattributed (ADR-0078 D4; per-index outcomes resolve through
+    /// unattributed (ADR-0250 D4; per-index outcomes resolve through
     /// the completeness rules at [`finish_load`](Self::finish_load)).
     pub fn note_damaged(&mut self) {
         self.damaged_sections += 1;
     }
 
-    /// Checkpoint end (the reader's `Done`): discard every stream still
-    /// open, then arm `CatchUp` tail-replay maintenance on every
-    /// namespace with a loaded index (ADR-0078 D6) — before the first
-    /// tail record applies. Idempotent: a no-checkpoint boot reaches
-    /// [`commit_ready`](Self::commit_ready) without an ick phase, and
-    /// the commit path finishes an untouched loader itself.
+    /// Checkpoint end (the reader's `Done`), or a log read from its start:
+    /// discard every stream still open, then bracket the tail's records on every
+    /// namespace with a loaded index (ADR-0250 D6) — before the first
+    /// tail record applies. Idempotent: [`reconcile`](Self::reconcile), whose
+    /// proof the commit takes, finishes a loader nobody finished.
     pub fn finish_load(&mut self, ks: &mut Keyspace) {
         if self.finished {
             return;
@@ -236,33 +306,69 @@ impl SidecarLoader {
             if !matches!(rec.state, LoadState::Loaded { .. }) {
                 continue;
             }
-            // Marked before `CatchUp` is armed: the loaded trees are the
+            // Marked before the tail opens: the loaded trees are the
             // tail's holders, no strict assert armed (ADR-0223 D19).
             ks.idx_mark_loaded(rec.ns, rec.id);
             if !self.armed.contains(&rec.ns) {
                 self.armed.push(rec.ns);
             }
         }
-        for &ns in &self.armed {
-            ks.idx_set_replay_maintenance(ns, Some(MaintMode::CatchUp));
+        let stores: Vec<NsId> = ks.idx_registry().iter().map(|spec| spec.ns).collect();
+        for ns in stores {
+            let loaded = self.armed.contains(&ns);
+            ks.idx_set_replay(ns, if loaded { IndexReplay::Tail } else { IndexReplay::Off });
         }
+        ks.idx_set_unmet_replay(IndexReplay::Off);
+        // No tree is loaded: no row can stand for a document that is gone.
+        if self.armed.is_empty() {
+            *ks.idx_noted_refs().borrow_mut() = NotedRefs::None;
+        }
+    }
+
+    /// One unit of the reconciliation, after the last record of the tail: the
+    /// caller calls again until it answers [`ReconcileStep::Done`], whose
+    /// proof [`commit_ready`](Self::commit_ready) takes. Where nothing is
+    /// noted the first call answers it.
+    pub fn reconcile(&mut self, ks: &mut Keyspace) -> ReconcileStep {
+        self.finish_load(ks);
+        let walk = self.walk.get_or_insert_with(|| {
+            let died = !matches!(*ks.idx_noted_refs().borrow(), NotedRefs::None);
+            // The plant: the proof is made without the walk.
+            let walked = died && !cfg!(inf_canary_reconcile_walk_skipped);
+            let stores = if walked { self.armed.clone() } else { Vec::new() };
+            ReconcileWalk::over(stores, self.bounds)
+        });
+        walk.step(ks)
     }
 
     /// End of tail replay: loaded trees are caught up — commit them
     /// (converged + cell `Ready`; the ADR-0216 D7 completion protocol,
     /// entered sideways), disarm replay maintenance, and record every
     /// index's decision (L10). A loaded tree whose veto rose during the
-    /// tail commits as `Rebuilt { Degraded }` instead (ADR-0078 A1): it
-    /// stopped tracking the tail at the trip, so `Ready` would launder
-    /// the veto through the reboot. Returns the rows for the caller's
-    /// boot log; the fold lands on the keyspace for `INFO stats`.
-    pub fn commit_ready(mut self, ks: &mut Keyspace) -> Vec<SidecarBootRow> {
-        self.finish_load(ks);
+    /// tail or the reconciliation commits as `Rebuilt` instead (ADR-0250
+    /// D6): its rows are not the documents', so `Ready` would launder the
+    /// veto through the reboot. Returns the rows for the caller's boot log;
+    /// the fold lands on the keyspace for `INFO stats`.
+    ///
+    /// `reconciled` is the walk's proof: a boot that forgets the walk does
+    /// not compile.
+    pub fn commit_ready(
+        mut self,
+        ks: &mut Keyspace,
+        reconciled: Reconciled,
+    ) -> Vec<SidecarBootRow> {
         for ns in self.armed.drain(..) {
-            ks.idx_set_replay_maintenance(ns, None);
+            ks.idx_set_replay(ns, IndexReplay::Off);
         }
-        let mut info =
-            SidecarBootInfo { damaged_sections: self.damaged_sections, ..Default::default() };
+        *ks.idx_noted_refs().borrow_mut() = NotedRefs::None;
+        let walked = reconciled.report();
+        let mut info = SidecarBootInfo {
+            damaged_sections: self.damaged_sections,
+            reconcile_refs: walked.refs_taken,
+            rows_removed: walked.rows_taken.saturating_sub(walked.rows_put_back),
+            rows_put_back: walked.rows_put_back,
+            ..Default::default()
+        };
         let specs: Vec<(NsId, IndexId)> = ks.idx_registry().iter().map(|s| (s.ns, s.id)).collect();
         let mut rows = Vec::with_capacity(specs.len());
         for (ns, id) in specs {
@@ -287,15 +393,22 @@ impl SidecarLoader {
                 }
                 None => SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::NoSidecar },
             };
-            // The commit gate (ADR-0078 A1): a veto raised by the tail
+            // The commit gate (ADR-0250 D6): a veto raised by the tail
             // outranks the load. Discharge into the boot-fresh state —
             // empty tree, veto clear — and let S05 walk from zero; a
             // veto on a discarded or absent tree discharges the same
             // way (the from-zero walk covers it, the reason stands).
-            if ks.idx_sidecar_discharge_veto(ns, id)
-                && matches!(decision, SidecarBootDecision::Loaded { .. })
-            {
-                decision = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+            let veto = ks.idx_sidecar_discharge_veto(ns, id);
+            if let (Some(cause), SidecarBootDecision::Loaded { .. }) = (veto, decision) {
+                let reason = match cause {
+                    StopCause::Unreconciled => SidecarRebuildReason::Unreconciled,
+                    StopCause::OwnMeasure
+                    | StopCause::Shortage
+                    | StopCause::Over
+                    | StopCause::Sweep
+                    | StopCause::Loss => SidecarRebuildReason::Degraded,
+                };
+                decision = SidecarBootDecision::Rebuilt { reason };
             }
             if let SidecarBootDecision::Loaded { entries } = decision {
                 info.loaded += 1;
