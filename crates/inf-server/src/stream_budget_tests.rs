@@ -73,23 +73,34 @@ fn rig_of_n() -> Rig {
 }
 
 /// As shipped a connection has one stream open: the second streamed reply of its pipeline, and what
-/// is behind it, wait for the first, and once the client reads each comes whole, in order.
+/// is behind it, wait for the first, and once the client reads each comes whole, in order. A
+/// subscriber's too: no command of its waits for room, and each waits for the entry.
 #[test]
 fn a_connection_ships_with_one_stream_at_a_time() {
     assert_eq!(crate::limits::CONN_STREAMS_MAX, 1, "one entry until a waiting stream is kept");
-    let mut rig = Rig::new(2);
-    let (key, reply) = stored(&mut rig);
-    rig.accept(0, CLIENT);
-    rig.hold_sends(0, CLIENT, true);
-    let get = frame(&[b"JSON.GET", &key]);
-    rig.send(0, CLIENT, &[get.repeat(2), frame(&[b"PING"]), get].concat());
-    rig.rounds(256);
-    assert_eq!(streams(&rig), (1, 1), "stream-order: the second is not opened beside the first");
-    rig.hold_sends(0, CLIENT, false);
-    let want = [&reply[..], &reply, b"+PONG\r\n", &reply].concat();
-    read_whole(&mut rig, CLIENT, &want);
-    assert_eq!(streams(&rig), (0, 3), "each stream ended at its last chunk");
-    assert_eq!(rig.cells[0].plane.shared.node.conn_streams_max.get(), 1, "one at a time");
+    for subscribed in [false, true] {
+        let mut rig = Rig::new(2);
+        let (key, reply) = stored(&mut rig);
+        rig.accept(0, CLIENT);
+        if subscribed {
+            let begin = [frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat();
+            rig.send(0, CLIENT, &begin);
+            rig.rounds(8);
+        }
+        let before = rig.written(0, CLIENT);
+        rig.hold_sends(0, CLIENT, true);
+        let get = frame(&[b"JSON.GET", &key]);
+        rig.send(0, CLIENT, &[get.repeat(2), frame(&[b"PING"]), get].concat());
+        rig.rounds(256);
+        let leg = format!("subscribed: {subscribed}");
+        assert_eq!(streams(&rig), (1, 1), "stream-order: a second beside the first, {leg}");
+        rig.hold_sends(0, CLIENT, false);
+        let want = [&before[..], &reply, &reply, b"+PONG\r\n", &reply].concat();
+        read_whole(&mut rig, CLIENT, &want);
+        assert_eq!(streams(&rig), (0, 3), "each reply was a stream, to its last chunk, {leg}");
+        let most = rig.cells[0].plane.shared.node.conn_streams_max.get();
+        assert_eq!(most, 1, "one at a time, {leg}");
+    }
 }
 
 /// The budget at N: of 33 remote `JSON.GET`s written before a byte is read, 32 are open at their
