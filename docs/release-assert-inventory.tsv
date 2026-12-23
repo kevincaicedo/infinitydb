@@ -287,6 +287,7 @@ I	1	crates/inf-log/src/geometry.rs	panic	the shipped log geometry is legal	const
 I	1	crates/inf-log/src/fs.rs	expect	length fits usize	u64 → usize is lossless on every supported (64-bit) target
 I	2	crates/inf-log/src/fs.rs	expect	offset fits usize	u64 → usize is lossless on every supported (64-bit) target
 I	1	crates/inf-log/src/fs.rs	expect	prealloc fits usize	u64 → usize is lossless on every supported (64-bit) target
+I	1	crates/inf-log/src/fs/sim.rs	assert	a truncated file with clean unwritten bytes: no model	the simulated disk's own state: it holds no image of a file cut short over bytes a failed sync marked clean, and an error there would read as the device's, which an engine handles (DST-only drive)
 I	1	crates/inf-log/src/fs/sim.rs	assert_eq	direct write length {len} is not {align}-aligned	the simulator's O_DIRECT oracle: a misaligned direct write is the ADR-0091 invariant the sim exists to catch (DST-only drive)
 I	1	crates/inf-log/src/fs/sim.rs	assert_eq	direct write offset {offset} is not {align}-aligned	the simulator's O_DIRECT oracle: a misaligned direct write is the ADR-0091 invariant the sim exists to catch (DST-only drive)
 I	1	crates/inf-log/src/fs/sim.rs	expect	ino_of resolved the inode	sim-fs inode / fd table invariants (DST-only drive; handles pin their inodes)
