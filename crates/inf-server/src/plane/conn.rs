@@ -13,7 +13,9 @@ mod reader;
 mod slot;
 
 use super::stream_budget::{EntryTaken, OpenEntry};
-pub(super) use account::{ConnReplyBytes, ReplyGrant, ReplySink, Wants};
+pub(super) use account::{
+    ConnReplyBytes, OpenNext, ReplyGrant, ReplyRun, ReplySink, RunReplies, Wants,
+};
 pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
 pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
 pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, SlotMut, StepAt};
