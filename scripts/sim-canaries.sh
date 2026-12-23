@@ -2781,6 +2781,11 @@ ordered_rows=(
   "inf_canary_ql_unpaid_consumed crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a match lost"
   "inf_canary_ql_unpaid_counted crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next the summed ScannedCount"
   "inf_canary_ql_unpaid_meter_uncharged crate-test inf-query test:leg an_unpaid_records_meter_is_charged_with_its_handoff an unpaid record's meter uncharged"
+  # A boot's cells flip an index to `Ready` one after another, and a leg on one not there yet
+  # refuses as not ready (ADR-0216 D7). Planted, it refuses as moved, and a statement of an index
+  # that did not move is told to be issued again.
+  "inf_canary_ql_unready_as_moved m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_ql_unready_as_moved m45-index-equiv equiv-window: --sweep 96 --seed 0xD5EE0000"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
   # and one client's 64 KiB SETs queue past the mark and one frame.
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"

@@ -583,6 +583,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_unpaid_consumed)',
     'cfg(inf_canary_ql_unpaid_counted)',
     'cfg(inf_canary_ql_unpaid_meter_uncharged)',
+    'cfg(inf_canary_ql_unready_as_moved)',
     'cfg(inf_canary_queue_bytes_unmarked)',
     'cfg(inf_canary_queue_held_uncharged)',
     'cfg(inf_canary_queued_is_live)',

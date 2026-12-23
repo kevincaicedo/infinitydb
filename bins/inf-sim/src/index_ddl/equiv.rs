@@ -49,6 +49,7 @@ use crate::driver::{Clause, Violations};
 use crate::durable::TraceObserver;
 use crate::index_truth::{Met, Row, Typed, difference, tree_rows, truth};
 use crate::ql_dst::Page;
+use crate::ql_dst::lines::{Class, allowed, line_of};
 
 const NS: &[u8] = b"ex";
 const CELLS: u16 = 2;
@@ -299,9 +300,9 @@ const OVERFLOW: &[u8] = b"-ERR arithmetic overflows a 64-bit integer\r\n";
 const NO_DOCUMENT: &[u8] = b"-ERR could not perform this operation on a key that doesn't exist\r\n";
 /// A statement at a cell whose boot has not recovered it.
 const LOADING: &[u8] = b"-LOADING Redis is loading the dataset in memory\r\n";
-/// What a statement answers on an index `?` some cell does not serve: its
-/// own cell's state, its absence between a `DROP` and the `CREATE`, or a
-/// leg's refusal of the binding.
+/// What a statement answers on an index `?` a DDL moves beside it: its own
+/// cell's state, its absence between a `DROP` and the `CREATE`, or a leg's
+/// refusal of the binding.
 const REFUSED_UNREADY: [&str; 5] = [
     "-ERR index '?' is declared; only ready indexes serve queries\r\n",
     "-ERR index '?' is backfilling; only ready indexes serve queries\r\n",
@@ -832,7 +833,7 @@ fn storm(
     let mut left = commands;
     let mut waiting: [Option<usize>; 4] = [None; 4];
     let moves = !moving.commands.is_empty();
-    let mut standing = moves.then(|| Standing::on(node, moving.index));
+    let mut standing = moves.then(|| Standing::on(node, moving.index, true));
     for _ in 0..STEPS_MAX {
         for (writer, waiting) in clients.writers.iter_mut().zip(&mut waiting) {
             if waiting.is_none() && left > 0 {
@@ -1318,7 +1319,7 @@ fn rebuild_window(
         book.index.entries.into_iter().map(|e| (e.name, (e.id, e.generation))).collect();
     let kept = |index: &&Index| read.contains_key(index.name.as_bytes());
     let mut open: Vec<Standing<'_>> =
-        INDEXES.iter().filter(kept).map(|index| Standing::on(node, index)).collect();
+        INDEXES.iter().filter(kept).map(|index| Standing::on(node, index, false)).collect();
     let mut early = carried.early(node);
     for _ in 0..STEPS_MAX {
         open.iter_mut().for_each(|standing| standing.send(node, ns));
@@ -1337,6 +1338,9 @@ fn rebuild_window(
 /// served the index at some step of its own bracket.
 struct Standing<'a> {
     index: &'a Index,
+    /// A DDL runs beside it; else a boot, whose cells flip the index the cut
+    /// left where it was.
+    moves: bool,
     client: MiniClient,
     statement: String,
     sent: bool,
@@ -1345,11 +1349,12 @@ struct Standing<'a> {
 }
 
 impl<'a> Standing<'a> {
-    fn on(node: &mut Node, index: &'a Index) -> Standing<'a> {
+    fn on(node: &mut Node, index: &'a Index, moves: bool) -> Standing<'a> {
         let edge = literal(&edges(index.key_type)[0]);
         let statement = format!("SELECT * FROM ex.{} WHERE {} = {edge}", index.name, index.spelled);
         Standing {
             index,
+            moves,
             client: MiniClient::connect(node, 0),
             statement,
             sent: false,
@@ -1370,8 +1375,13 @@ impl<'a> Standing<'a> {
         let Some(reply) = self.client.recv(node) else { return false };
         self.sent = false;
         let name = self.index.name;
-        let refused = REFUSED_UNREADY.map(|line| line.replace('?', name));
-        if refused.iter().any(|line| line.as_bytes() == reply) {
+        let refused = if self.moves {
+            let lines = REFUSED_UNREADY.map(|line| line.replace('?', name));
+            lines.iter().any(|line| line.as_bytes() == reply)
+        } else {
+            line_of(&reply, "ex", name).is_some_and(|line| allowed(&[Class::BootKept], false, line))
+        };
+        if refused {
             life.tally.refused_unready += 1;
             return false;
         }

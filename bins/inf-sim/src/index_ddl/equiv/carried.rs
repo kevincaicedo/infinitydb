@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use inf_store::{IndexId, IndexState, NsId};
+use inf_store::{IndexId, NsId};
 
 use super::{
     Asked, CELLS, Clients, INDEXES, Index, Item, LOADING, Life, MiniClient, Node, PAGES_MAX, Page,
@@ -32,9 +32,6 @@ pub(super) enum Count {
     EarlyRefused,
     /// The same, answered by a page once its index served.
     EarlyPaged,
-    /// The same, refused as moved between two cells' flips to `Ready`: its
-    /// index did not move.
-    EarlyFlips,
     /// A rest drained at rest that served a row.
     ExactRests,
     /// The same, its first row under the key the cursor stands on.
@@ -50,11 +47,10 @@ pub(super) enum Count {
     CorpusRows,
 }
 
-const COUNTS: [(Count, &str); 11] = [
+const COUNTS: [(Count, &str); 10] = [
     (Count::CursorsKept, "cursors_kept"),
     (Count::EarlyRefused, "early_refused"),
     (Count::EarlyPaged, "early_paged"),
-    (Count::EarlyFlips, "early_flips"),
     (Count::ExactRests, "exact_rests"),
     (Count::SharedKeyRests, "shared_key_rests"),
     (Count::StaleCursors, "stale_cursors"),
@@ -88,10 +84,10 @@ impl CutTally {
         COUNTS.map(|(_, name)| name).into_iter().zip(self.0)
     }
 
-    /// The counts a shard owes once each: every one but the early answers a
+    /// The counts a shard owes once each: every one but the early page a
     /// boot's timing alone decides.
     pub(super) fn of_a_shard(&self) -> impl Iterator<Item = (&'static str, u64)> {
-        self.printed().filter(|(name, _)| !["early_paged", "early_flips"].contains(name))
+        self.printed().filter(|(name, _)| *name != "early_paged")
     }
 
     #[cfg(test)]
@@ -289,11 +285,6 @@ pub(super) struct Early<'a> {
     kept: &'a Kept,
     client: MiniClient,
     sent: bool,
-    /// The cells that read the index `Ready` at the last step's end.
-    ready: usize,
-    /// Whether a cell flipped it to `Ready` since the cursor was sent, or one
-    /// had and another had not.
-    flipping: bool,
     /// The rest at the first step of the bracket every cell served the index
     /// at, `None` before one.
     before: Option<Vec<Row>>,
@@ -302,14 +293,8 @@ pub(super) struct Early<'a> {
 impl Carried {
     /// Each cursor's first request to a boot, on a connection of its own.
     pub(super) fn early(&self, node: &mut Node) -> Vec<Early<'_>> {
-        let connected = |kept| Early {
-            kept,
-            client: MiniClient::connect(node, 1),
-            sent: false,
-            ready: 0,
-            flipping: false,
-            before: None,
-        };
+        let connected =
+            |kept| Early { kept, client: MiniClient::connect(node, 1), sent: false, before: None };
         self.kept.iter().map(connected).collect()
     }
 
@@ -471,16 +456,6 @@ impl Kept {
     }
 }
 
-/// The cells that read `index` as `Ready`.
-fn ready_cells(node: &Node, ns: NsId, index: &Index) -> usize {
-    let ready = |cell: &usize| {
-        let ks = node.plane(*cell).keyspace();
-        let spec = ks.idx_registry().get(ns, index.name.as_bytes());
-        spec.is_some_and(|spec| spec.state == IndexState::Ready)
-    };
-    (0..usize::from(CELLS)).filter(ready).count()
-}
-
 impl Early<'_> {
     pub(super) fn send(&mut self, node: &mut Node) {
         if !self.sent {
@@ -499,19 +474,15 @@ impl Early<'_> {
         life: &mut Life,
         (ns, read): (NsId, &BTreeMap<Vec<u8>, (IndexId, u64)>),
     ) -> bool {
-        if let Reads::Index { index, probe, on, .. } = &self.kept.reads {
-            // Two cells may flip in one step, so an edge counts as well as a
-            // step's end between them.
-            let ready = ready_cells(node, ns, index);
-            self.flipping |= ready != self.ready || (1..usize::from(CELLS)).contains(&ready);
-            self.ready = ready;
-            if self.before.is_none() && served(node, ns, index) {
-                self.before = Some(rest_of(run, node, ns, (index, probe, on)));
-            }
+        if let Reads::Index { index, probe, on, .. } = &self.kept.reads
+            && self.before.is_none()
+            && served(node, ns, index)
+        {
+            self.before = Some(rest_of(run, node, ns, (index, probe, on)));
         }
         let Some(reply) = self.client.recv(node) else { return false };
         if reply == LOADING {
-            (self.sent, self.flipping) = (false, false);
+            self.sent = false;
             return false;
         }
         match &self.kept.reads {
@@ -519,19 +490,14 @@ impl Early<'_> {
             Reads::Index { index, probe, bound, on } => {
                 let class = match read.get(index.name.as_bytes()) {
                     None => Class::BootGone,
-                    Some(pair) if pair == bound && self.flipping => Class::BootFlipping,
                     Some(pair) if pair == bound => Class::BootKept,
                     Some(_) => Class::BootMoved,
                 };
                 if self.kept.is_line_of(class, &reply) {
-                    let stale = self.kept.is_line_of(Class::MovedServing, &reply);
-                    let flipped = class == Class::BootFlipping && stale;
-                    let count = if flipped { Count::EarlyFlips } else { Count::EarlyRefused };
-                    life.tally.cut.add(count, 1);
+                    life.tally.cut.add(Count::EarlyRefused, 1);
                     return true;
                 }
-                let kept = matches!(class, Class::BootKept | Class::BootFlipping);
-                let page = Page::parse(&reply).filter(|_| kept);
+                let page = Page::parse(&reply).filter(|_| class == Class::BootKept);
                 let after = rest_of(run, node, ns, (index, probe, on));
                 let right = page
                     .zip(self.before.as_ref())

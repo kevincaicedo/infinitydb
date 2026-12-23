@@ -34,12 +34,10 @@ pub(crate) enum Class {
     MovedServing,
     /// `INF.NS DROP` sent.
     NsDropped,
-    /// A cursor sent to the boot after a power cut, before its index serves:
-    /// the boot read the index at the cursor's generation.
+    /// A statement or a cursor sent to the boot after a power cut, before its
+    /// index serves on every cell: the boot read the index at the cursor's
+    /// generation, which no flip to `Ready` moves.
     BootKept,
-    /// The same, as the cells flip the index to `Ready` one after another: a
-    /// cell not there refuses its leg, which answers as a moved binding's.
-    BootFlipping,
     /// The boot's index of that name is at another generation.
     BootMoved,
     /// A cursor whose index the boot did not read.
@@ -57,7 +55,6 @@ const ALLOWED: &[(Class, &[Line])] = &[
     (Class::MovedServing, &[Line::Stale]),
     (Class::NsDropped, &[Line::Stale, Line::UnknownNs]),
     (Class::BootKept, &[Line::NotReady("backfilling")]),
-    (Class::BootFlipping, &[Line::Stale, Line::NotReady("backfilling")]),
     (Class::BootMoved, &[Line::Stale, Line::NotReady("backfilling")]),
     (Class::BootGone, &[Line::Stale, Line::UnknownIndex]),
     (Class::RunEnded, &[Line::ScanRestarted]),

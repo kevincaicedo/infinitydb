@@ -201,13 +201,7 @@ fn match_one_ready_index<'c, C: CatalogView>(
     match ready.len() {
         1 => Ok(ready[0]),
         0 => match not_ready.as_slice() {
-            [only] => err(
-                0,
-                QlErrorKind::IndexNotReady {
-                    name: name_string(&only.name),
-                    state: only.state.name(),
-                },
-            ),
+            [only] => Err(QlError::index_not_ready(&only.name, only.state)),
             _ => err(0, QlErrorKind::NoAccessPath),
         },
         _ => {
@@ -237,10 +231,7 @@ fn resolve_named_index<C: CatalogView>(
         return err(0, QlErrorKind::UnknownIndex(name_string(index)));
     };
     if spec.state != IndexState::Ready && !cfg!(inf_canary_ql_serves_unready) {
-        return err(
-            0,
-            QlErrorKind::IndexNotReady { name: name_string(&spec.name), state: spec.state.name() },
-        );
+        return Err(QlError::index_not_ready(&spec.name, spec.state));
     }
     fold_index_bounds(conjuncts, spec, true)
 }
