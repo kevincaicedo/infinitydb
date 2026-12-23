@@ -1542,13 +1542,16 @@ and the walk goes on by name, so a change of the set between two pages
 neither repeats nor passes a name that stands. The asking cell reads its own
 pages in place, its asker's names among them where that one's own `PUBLISH`
 alone counts it, one list's page a turn of the cell where no leg is out, has
-one page out a peer, asked once the last is spent, and merges by name: `CHANNELS` lists each name once in the order of the names'
-bytes, `NUMPAT` counts them. A page that fails, or whose names do not ascend
-from `from`, is the reply's error, never a shorter list (ADR-0248 D4, D5,
-D14). The cells are read at different instants: a name handed from one
-cell's subscriber to another's inside the command can be missed. The routing
-index answers the fan and `INFO stats`' `pubsub_channels` and
-`pubsub_patterns` alone (ADR-0248 D12). **ADR-0101 (2026-09-01):** `INF.PUB`
+one page out a peer, asked once the last is spent, and merges by name:
+`CHANNELS` lists each name once in the order of the names' bytes, `NUMPAT`
+counts them. A pattern past `LIVE_LEG_PATTERN_BYTES` (32 KiB) is in no leg:
+the asking cell matches it against each name it merges. A page that fails, or
+whose names do not ascend from `from`, is the reply's error, never a shorter
+list (ADR-0248 D4, D5, D14). The cells are read at different instants: a name
+handed from one cell's subscriber to another's inside the command can be
+missed. The routing index answers the fan and `INFO stats`' `pubsub_channels`
+and `pubsub_patterns` alone (ADR-0248 D12). **ADR-0101 (2026-09-01):**
+`INF.PUB`
 and the owner's `INF.PUBFAN` leg *to the origin cell* carry two optional
 trailing arguments — the publisher tag `conn seq` (the origin's packed
 connection key and its remote-publish sequence, decimal, opaque to the

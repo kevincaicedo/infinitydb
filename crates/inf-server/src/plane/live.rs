@@ -9,7 +9,8 @@ use super::publish::poll_meter;
 use super::pumps::YieldOnce;
 use super::scatter::{LivePageSpans, parse_live_page, read_leg};
 use super::*;
-use crate::limits::LIVE_PAGE_NAMES;
+use crate::glob::glob_match;
+use crate::limits::{LIVE_LEG_PATTERN_BYTES, LIVE_PAGE_NAMES};
 use crate::pubsub::{Listing, LivePage};
 
 /// Where a walk's next page goes on.
@@ -295,6 +296,9 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
 ) -> OwnedReply {
     let peers = if shared.route_local_only { Vec::new() } else { peer_cells(shared) };
     let merge = LiveMerge::of(OWN + 1 + peers.len());
+    // A pattern longer than the names a page may carry stays here: each page's leg would carry it.
+    let kept = listing.pattern.filter(|pattern| pattern.len() > LIVE_LEG_PATTERN_BYTES);
+    let listing = Listing { pattern: listing.pattern.filter(|_| kept.is_none()), ..listing };
     let mut window = PagesWindow { listing, legs: Legs::new(), asked: Vec::new(), merge, proto };
     let mut listed: usize = 0;
     let mut body = match listing.kind {
@@ -313,6 +317,10 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
             match window.merge.next() {
                 Next::Name(name) => {
                     taken += 1;
+                    if kept.is_some_and(|pattern| !glob_match(pattern, name, false)) {
+                        continue;
+                    }
+                    listed += 1;
                     if let Some(body) = &mut body {
                         RespWriter::new(body.reply(), proto).bulk(name);
                     }
@@ -320,7 +328,6 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
                 stop @ (Next::Waits | Next::Ended) => break stop,
             }
         };
-        listed += taken;
         #[cfg(test)]
         poll_meter::merged(taken);
         if next == Next::Ended {

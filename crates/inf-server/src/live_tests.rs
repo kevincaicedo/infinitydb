@@ -513,6 +513,29 @@ fn a_pattern_filters_every_page() {
     }
 }
 
+/// A pattern longer than a page's names goes out with no page: the asker matches it, and lists what
+/// the same pattern a byte shorter lists, which each page's leg carries.
+#[test]
+fn a_long_pattern_stays_with_its_asker() {
+    const SENT: usize = crate::limits::LIVE_LEG_PATTERN_BYTES;
+    let names: Vec<Vec<u8>> = (0..600).map(|n| format!("n{n:03}").into_bytes()).collect();
+    let live: Vec<&[u8]> = names[500..].iter().map(Vec::as_slice).collect();
+    for (length, sent) in [(SENT, true), (SENT + 1, false)] {
+        let mut rig = Rig::new(2);
+        for cell in 0..2 {
+            let fd = 100 + cell as RawFd;
+            let mut client = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
+            subscribed(&mut rig, &mut client, SubKind::Channel, &names);
+        }
+        let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
+        let pattern = [&b"n5"[..], &vec![b'*'; length - 2]].concat();
+        let read = asked(&mut rig, &mut asker, &[b"PUBSUB", b"CHANNELS", &pattern]);
+        assert!(read == listed(SubKind::Channel, &live), "live-pattern: {length}: {read:.60}");
+        let (_, most) = rig.cells[0].plane.shared.fabric.borrow().request_bytes();
+        assert_eq!(most > SENT as u64, sent, "live-pattern-sent: {length}: {most} B out");
+    }
+}
+
 /// Every page of every peer is listed however few units the command has: behind 30 and 31 `GET`s to
 /// a frozen owner a leg goes out once the oldest is settled. Each cell holds two pages of names,
 /// each asked for once; the last two cells hold the same, so their second pages are asked for
