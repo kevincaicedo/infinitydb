@@ -68,6 +68,7 @@ use inf_runtime::{
 };
 use inf_store::{Keyspace, LogicalAddr, TierSpec, TieredTable};
 
+use crate::ckpt::RETRY_BACKOFF_SLICES;
 use crate::control::RetireWake;
 use crate::durable::ack_class::AckClasses;
 use crate::limits::{TIER_ISSUE_OPS_PER_TURN, TIER_PLANS_PER_TURN};
@@ -889,6 +890,13 @@ impl<F: SegmentFs> TierCell<F> {
     /// reads it; a namespace dropped since took its seals with it.
     pub fn commit_seals_owed(&self) -> u32 {
         self.live().map(|t| t.flush.commit_seals_owed()).sum()
+    }
+
+    /// The errno the device refused an owed seal's round with, until that
+    /// round's writes land: the first Live namespace's that has one.
+    pub fn commit_seal_refused(&self) -> Option<i32> {
+        let owed = self.live().filter(|t| t.flush.commit_seals_owed() > 0);
+        owed.filter_map(|t| t.round.as_ref()).find_map(|round| round.refused)
     }
 
     /// Every owner the cell holds, Live and Draining.
@@ -1750,7 +1758,7 @@ fn visit_namespace<F: SegmentFs>(
     // A planted canary: a retry group reaches the driver with no
     // offer — the grant every emit needs (the accounting oracle's
     // equality must go red on the retry arm).
-    let granted = if cfg!(inf_canary_tier_retry_ungranted) && round.retry {
+    let granted = if cfg!(inf_canary_tier_retry_ungranted) && round.refused.is_some() {
         Some(GrantedGroup { first: group.first, end: group.end, ops: group.ops })
     } else {
         offer_group(admission, &group)
@@ -1893,6 +1901,7 @@ fn advance_round<F: SegmentFs>(
     now_us: u64,
 ) -> Result<(), TierFlushError> {
     let Some(round) = &mut t.round else { return Ok(()) };
+    round.step_hold(now_us);
     if let Some(errno) = round.fatal {
         // A failed durability barrier freezes the watermark exactly
         // where the last good round left it (ADR-0056 D4).
@@ -1921,8 +1930,12 @@ fn advance_round<F: SegmentFs>(
                 // The failed writes lie below the old cursor: the cursor
                 // is placed from the round's start, at the first of them.
                 round.place_cursor(0, &t.flush);
-                round.ready_since_us = Some(now_us);
-                round.retry = true;
+                // A commit waits for this round's seal and asks at each slice:
+                // the retry takes the back-off of the swap's refused steps
+                // (ADR-0221 D4). A flush no commit waits for is asked at every
+                // pass (ADR-0063 D4).
+                let waited_for = t.flush.commit_seals_owed() > 0;
+                round.refuse(errno, if waited_for { RETRY_BACKOFF_SLICES } else { 0 }, now_us);
                 return Ok(());
             }
             let state = |index| t.flush.round_op_state(index);
@@ -1935,7 +1948,7 @@ fn advance_round<F: SegmentFs>(
             if all_done || (cfg!(inf_canary_tier_barrier_early) && all_sent) {
                 round.enter_barriers(&t.flush);
                 round.ready_since_us = Some(now_us);
-                round.retry = false;
+                round.refused = None;
             }
             Ok(())
         }

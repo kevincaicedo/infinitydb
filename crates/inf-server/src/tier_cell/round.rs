@@ -31,9 +31,11 @@ pub(crate) struct FlushRound {
     /// in microseconds: the open, a grant that left unsent ops, a retry,
     /// the barrier phase. `None` while nothing is unsent.
     pub(super) ready_since_us: Option<u64>,
-    /// The unsent ops are a retry of failed writes (the ungranted-retry
-    /// plant reads it).
-    pub(super) retry: bool,
+    /// The errno of the write the device last refused, until every write is
+    /// done: the unsent ops are its retry.
+    pub(super) refused: Option<i32>,
+    /// MAINTAIN passes the retry still waits. No group is ready meanwhile.
+    hold: u32,
     pub(super) round_seq: u32,
     pub(super) staged_at_us: u64,
     /// Worst write error of the current attempt (ENOSPC dominates).
@@ -57,7 +59,8 @@ impl FlushRound {
             phase: RoundPhase::Writes,
             next_unsent: 0,
             ready_since_us: Some(staged_at_us),
-            retry: false,
+            refused: None,
+            hold: 0,
             round_seq,
             staged_at_us,
             write_error: None,
@@ -94,9 +97,13 @@ impl FlushRound {
     }
 
     /// The first unsent op of the current phase's range — the cursor, by
-    /// the rule its writers keep — or `None` once the phase is spent.
+    /// the rule its writers keep — or `None` once the phase is spent or
+    /// while its retry is held back.
     /// One primitive for "is a group ready" and "where does it start".
     pub(super) fn first_unsent<F: SegmentFs>(&self, flush: &TierFlush<F>) -> Option<usize> {
+        if self.hold > 0 {
+            return None;
+        }
         let range = self.phase_range(flush.round_write_count(), flush.round_op_count());
         let first = range.clone().find(|&index| unsent(flush, index));
         debug_assert_eq!(
@@ -105,6 +112,21 @@ impl FlushRound {
             "the op at the cursor is unsent, or the phase is spent"
         );
         first
+    }
+
+    /// A write was refused with `errno`: its retry waits `hold` passes.
+    pub(super) fn refuse(&mut self, errno: i32, hold: u32, now_us: u64) {
+        self.refused = Some(errno);
+        self.hold = hold;
+        self.ready_since_us = (hold == 0).then_some(now_us);
+    }
+
+    /// One MAINTAIN pass of a held retry; the last makes its group ready.
+    pub(super) fn step_hold(&mut self, now_us: u64) {
+        if self.hold > 0 {
+            self.hold -= 1;
+            self.ready_since_us = (self.hold == 0).then_some(now_us);
+        }
     }
 
     /// Whether an unsent op lies in the current phase's range: a group

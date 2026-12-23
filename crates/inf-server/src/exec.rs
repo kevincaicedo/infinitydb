@@ -754,6 +754,8 @@ pub struct NodeState {
     pub ckpt_gate_waits: Cell<u64>,
     pub ckpt_gate_wait_ns_max: Cell<u64>,
     pub ckpt_gate_wait_ns_sum: Cell<u64>,
+    /// Tier files the commit in flight waits to have sealed (ADR-0247 D3).
+    pub ckpt_commit_seals_owed: Cell<u64>,
     pub manifest_abandoned: Cell<u64>,
     pub ckpts_aborted: Cell<u64>,
     pub ckpt_last_unix_ms: Cell<u64>,

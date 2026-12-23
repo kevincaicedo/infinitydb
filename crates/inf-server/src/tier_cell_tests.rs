@@ -2642,25 +2642,31 @@ fn a_commit_over_an_active_file_names_it_sealed_and_whole() {
     assert_eq!(table.tier_manifest(16, &t.flush).files, section.files, "the commit leaves it");
 }
 
-/// A seal whose write fails keeps its commit waiting and lands by the
-/// round's retry, as any tier write does: nothing is named meanwhile, and
-/// the unit names the file once the retried round's barrier is done.
+/// A seal whose write fails keeps its commit waiting, names its refusal, and
+/// lands by the round's retry, which the back-off holds: nothing of the round
+/// is offered meanwhile, and the unit names the file once the retried round's
+/// barrier is done.
 #[test]
 fn a_failed_seal_write_holds_the_commit_until_its_retry_lands() {
     let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
     assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
     let retries_before = cell.flush_stats.write_retries;
+    assert_eq!(cell.commit_seal_refused(), None, "nothing is refused before a write is");
     seal_pass(&mut cell, &mut ks, &mut admission, 0, Some(0));
-    for index in 1..4 {
+    // The pass after the refusal reads it; the retry then waits its slices.
+    let hold = u64::from(RETRY_BACKOFF_SLICES);
+    for index in 1..=hold {
+        let (writes, _, barriers) = seal_pass(&mut cell, &mut ks, &mut admission, index, None);
+        assert_eq!((writes, barriers), (0, 0), "pass {index}: a held retry offers nothing");
         assert_eq!(cell.commit_seals_owed(), 1, "pass {index}: the seal is owed until its barrier");
+        assert!(cell.commit_seal_refused().is_some(), "pass {index}: the refusal is named");
+    }
+    let (writes, ..) = seal_pass(&mut cell, &mut ks, &mut admission, hold + 1, None);
+    assert!(writes > 0, "the back-off over, the retry is offered");
+    for index in hold + 2..hold + 8 {
         seal_pass(&mut cell, &mut ks, &mut admission, index, None);
     }
-    for index in 4..12 {
-        if cell.commit_seals_owed() == 0 {
-            break;
-        }
-        seal_pass(&mut cell, &mut ks, &mut admission, index, None);
-    }
+    assert_eq!(cell.commit_seal_refused(), None, "the writes landed");
     assert_eq!(cell.flush_stats.write_retries, retries_before + 1, "engagement: one retry");
     assert_eq!(cell.commit_seals_owed(), 0, "the retried seal landed");
     let t = cell.nth(0);

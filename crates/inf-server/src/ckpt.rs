@@ -851,9 +851,11 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
     /// That barrier in flight.
     IckDirQueued(Queued<PendingImage, File>),
     /// The name durable: the gate (ADR-0221 D1), and since when it waits.
+    /// After `slices` it is asked: a seal the device refused sets them.
     Named {
         image: NamedImage,
         since: Option<Nanos>,
+        slices: u32,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
     StageQueued(Queued<StagedImage, File>),
@@ -998,7 +1000,7 @@ impl<F: SegmentFs> ManifestCell<F> {
     pub fn on_synced(&mut self, landed: Landed) -> Option<&NamedImage> {
         self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
             SwapPhase::IckDirQueued(queued) => {
-                SwapPhase::Named { image: queued.landed(landed).named(), since: None }
+                SwapPhase::Named { image: queued.landed(landed).named(), since: None, slices: 0 }
             }
             SwapPhase::StageQueued(queued) => SwapPhase::StageSynced(queued.landed(landed)),
             SwapPhase::DirQueued(queued) => SwapPhase::DirSynced(queued.landed(landed)),
@@ -1120,25 +1122,35 @@ impl<F: SegmentFs> ManifestCell<F> {
                 self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
                 0
             }
+            SwapPhase::Named { image, since, slices } if slices > 0 => {
+                self.phase = SwapPhase::Named { image, since, slices: slices - 1 };
+                0
+            }
             // A unit names no unsealed tier file (ADR-0247 D3): the gate
             // waits for the seals this commit asked, whose rounds the tier
-            // turn admits and whose failed barrier stops the cell.
-            SwapPhase::Named { image, since }
+            // turn admits and whose failed barrier stops the cell. A seal
+            // the device refused is a refused step of the swap.
+            SwapPhase::Named { image, since, .. }
                 if tier.as_deref().is_some_and(|tc| tc.commit_seals_owed() > 0) =>
             {
-                self.phase = SwapPhase::Named { image, since };
-                0
+                let refused = tier.as_deref().and_then(|tc| tc.commit_seal_refused());
+                let Some(errno) = refused else {
+                    self.phase = SwapPhase::Named { image, since, slices: 0 };
+                    return 0;
+                };
+                let owed = SwapPhase::Named { image, since, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("commit's tier seal", &io::Error::from_raw_os_error(errno), owed)
             }
             // The kill between a commit's last seal and its unit (ADR-0247
             // D7): the sealed files stay un-named, and the driver stops.
-            SwapPhase::Named { image, since }
+            SwapPhase::Named { image, since, slices }
                 if inf_foundation::fault::fire(inf_log::fault::CKPT_COMMIT_SEAL_CUT) =>
             {
                 self.seal_cut = true;
-                self.phase = SwapPhase::Named { image, since };
+                self.phase = SwapPhase::Named { image, since, slices };
                 0
             }
-            SwapPhase::Named { image, since } => match image.cover(durable) {
+            SwapPhase::Named { image, since, slices } => match image.cover(durable) {
                 Ok(image) => {
                     self.stats.gate_waited(since, cx.now);
                     self.stage(cx, image, ks, tier)
@@ -1146,7 +1158,7 @@ impl<F: SegmentFs> ManifestCell<F> {
                 Err(image) => {
                     self.stats.gate_waits += u64::from(since.is_none());
                     let since = since.or(Some(cx.now));
-                    self.phase = SwapPhase::Named { image, since };
+                    self.phase = SwapPhase::Named { image, since, slices };
                     0
                 }
             },

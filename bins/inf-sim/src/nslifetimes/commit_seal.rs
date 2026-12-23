@@ -8,7 +8,7 @@
 //! `MANIFEST` and each file it names from the file itself.
 
 use inf_foundation::fault;
-use inf_log::fault::TIER_WRITE_NOSPACE;
+use inf_log::fault::{CKPT_CREATE_FAIL, TIER_WRITE_NOSPACE};
 use inf_log::manifest::{MANIFEST_FILE, Manifest};
 use inf_log::tier::{SealReason, TierFooterV1, probe_tier_file};
 use inf_server::{StopHold, StopPhase};
@@ -23,6 +23,11 @@ const LEG: LifetimesLeg = LifetimesLeg::Disk;
 /// Steps a held seal is watched: about 1 s of the clock, some fifty of the
 /// device's 20 ms barriers and more than any back-off of the swap.
 const HELD_STEPS: u32 = 2_000;
+/// Loop iterations a refused step of a checkpoint waits before it is tried
+/// again (`RETRY_BACKOFF_SLICES`); a step of the clock runs at most one.
+const BACKOFF_STEPS: u64 = 64;
+/// Tries `HELD_STEPS` have room for, the first among them.
+const TRIES_MAX: u64 = HELD_STEPS as u64 / BACKOFF_STEPS + 1;
 /// Steps the fill's last flush round lands in: a barrier is 20 ms.
 const FLUSH_IDLE_STEPS: u32 = 512;
 const NS: &[u8] = b"a00";
@@ -161,6 +166,14 @@ impl Rig {
         assert!(reply.is_none(), "INF.CKPT WAIT answered over an owed seal: {reply:?}");
     }
 
+    /// A counter of cell 0's `INFO` section.
+    fn info(&mut self, section: &[u8], name: &str) -> u64 {
+        let reply = self.run.call(&mut self.client, &[b"INFO", section]).expect("a reply");
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        let value = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+        value.and_then(|value| value.trim().parse().ok()).unwrap_or_else(|| panic!("no {name}"))
+    }
+
     /// Every acknowledged key reads its value.
     fn reads_every_key(&mut self) {
         let value = bulk(&[b'v'; INLINE_BYTES]);
@@ -232,9 +245,10 @@ fn a_commit_publishes_no_unit_while_a_seal_it_asked_is_owed() {
 }
 
 /// A seal a full device refuses (ADR-0063 D4, ADR-0247 D3): the commit
-/// waits as long as the device is full, its round's write tried again at
-/// each turn. Reads go on, a new record is refused `DISKFULL` though no
-/// flush of a record failed, and the first write that lands ends both.
+/// waits as long as the device is full, and `INFO` says so: a seal is owed,
+/// and each try, one a back-off, is one refused round and one counted step
+/// of the publication. Reads go on, a new record is refused `DISKFULL` though
+/// no flush of a record failed, and the first write that lands ends both.
 #[test]
 fn a_seal_a_full_device_refuses_holds_the_commit_until_space_returns() {
     let mut rig = Rig::new();
@@ -243,9 +257,17 @@ fn a_seal_a_full_device_refuses_holds_the_commit_until_space_returns() {
     rig.admin.send(&mut rig.run.node, &[b"INF.CKPT", b"WAIT"]);
     let refused = |_: &Run| fault::fired(TIER_WRITE_NOSPACE) > 0;
     rig.run.step_until("a refused seal", refused).expect("the commit's seal is refused");
+    let aborted = |rig: &mut Rig| rig.info(b"persistence", "manifests_aborted");
+    let rounds = |rig: &mut Rig| rig.info(b"tiering", "tiering_flush_write_retries");
+    let (aborted0, rounds0) = (aborted(&mut rig), rounds(&mut rig));
     rig.held(before.as_ref(), Rig::unanswered);
-    let tries = fault::fired(TIER_WRITE_NOSPACE);
-    assert!(tries > 2, "VACUOUS: the refused seal was never tried again ({tries} writes)");
+    for (what, tries) in [
+        ("refused rounds", rounds(&mut rig) - rounds0),
+        ("counted steps", aborted(&mut rig) - aborted0),
+    ] {
+        assert!((2..=TRIES_MAX).contains(&tries), "{tries} {what} in {HELD_STEPS} steps");
+    }
+    assert_eq!(rig.info(b"persistence", "ckpt_commit_seals_owed"), 1, "the wait shows");
     rig.reads_every_key();
     let refused = [b"refused".to_vec()];
     let value = [b'v'; INLINE_BYTES];
@@ -254,6 +276,7 @@ fn a_seal_a_full_device_refuses_holds_the_commit_until_space_returns() {
     rig.unanswered();
     fault::disarm(TIER_WRITE_NOSPACE);
     assert_eq!(rig.run.reply(&mut rig.admin).expect("the commit's answer"), OK);
+    assert_eq!(rig.info(b"persistence", "ckpt_commit_seals_owed"), 0, "the wait is over");
     rig.names_whole();
     rig.write(1);
     rig.reads_every_key();
@@ -279,13 +302,39 @@ fn a_stop_during_a_commits_seal_waits_for_it_and_drains() {
 /// drains once a write lands.
 #[test]
 fn a_stop_over_a_full_device_names_its_checkpoint_until_space_returns() {
+    stop_over(TIER_WRITE_NOSPACE, "manifests_aborted");
+}
+
+/// The rule that stop keeps: one whose image's file is refused holds at the
+/// same place, counts each try and drains the same way.
+#[test]
+fn a_stop_over_a_refused_image_holds_and_drains_the_same_way() {
+    stop_over(CKPT_CREATE_FAIL, "ckpts_aborted");
+}
+
+/// A stop whose checkpoint `point` refuses a step of: held at its checkpoint
+/// with no unit published, each try counted in `counter`, one a back-off,
+/// and drained once the point is lifted.
+fn stop_over(point: &'static str, counter: &str) {
     let mut rig = Rig::new();
     let before = rig.unit();
-    fault::arm(TIER_WRITE_NOSPACE, FaultSpec::Always);
+    fault::arm(point, FaultSpec::Always);
     rig.stop_until_its_checkpoint();
-    let refused = |_: &Run| fault::fired(TIER_WRITE_NOSPACE) > 0;
-    rig.run.step_until("a refused seal", refused).expect("the stop's own seal is refused");
-    rig.held(before.as_ref(), |rig| assert!(waits_for_its_checkpoint(&rig.run)));
-    fault::disarm(TIER_WRITE_NOSPACE);
+    rig.run.step_until("a refused step", |_| fault::fired(point) > 0).expect("refused");
+    let counted = |rig: &Rig| {
+        let plane = rig.run.node.plane(0);
+        let ckpts = plane.ckpt_stats().expect("the checkpoint's counters").aborted;
+        let swaps = plane.manifest_stats().expect("the swap's counters").aborted;
+        if counter == "ckpts_aborted" { ckpts } else { swaps }
+    };
+    let from = counted(&rig);
+    for _ in 0..HELD_STEPS {
+        assert!(waits_for_its_checkpoint(&rig.run), "the stop left its checkpoint");
+        assert_eq!(rig.unit(), before, "a unit was published over a refused step");
+        rig.run.step().expect("a step");
+    }
+    let tries = counted(&rig) - from;
+    assert!((2..=TRIES_MAX).contains(&tries), "{tries} {counter} in {HELD_STEPS} steps");
+    fault::disarm(point);
     rig.drains_and_serves();
 }
