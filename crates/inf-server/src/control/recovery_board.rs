@@ -337,3 +337,67 @@ impl RecoveryBoard {
         self.start_unix_ms
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use inf_log::{Lsn, SegmentId};
+
+    use super::{CellRecoverySlot, RecoveredResidue, RecoveredTail};
+    use crate::recover::{RecoverPhases, StepFacts, TierReplayStats};
+
+    /// Each field is read back as it was published: every value is its own,
+    /// so a field left out, or stored in another's place, shows by name.
+    #[test]
+    fn every_published_field_is_read_back_by_name() {
+        let slot = CellRecoverySlot::default();
+        slot.publish(1, 2, 3, 4);
+        slot.publish_phase(5);
+        assert_eq!((slot.bytes(), slot.segments(), slot.phase()), ((1, 2), (3, 4), 5));
+
+        let tiered = TierReplayStats::from_array(std::array::from_fn(|field| 100 + field as u64));
+        slot.publish_tier_replay(tiered);
+        assert_eq!(slot.tier_replay(), tiered);
+        let steps = StepFacts::from_array(std::array::from_fn(|field| 200 + field as u64));
+        slot.publish_step_facts(steps);
+        assert_eq!(slot.step_facts(), steps);
+
+        let torn_at = Lsn::new(SegmentId(6), 7);
+        let tail = RecoveredTail { torn_truncated_at: Some(torn_at), frames_discarded: 8 };
+        let residue = RecoveredResidue {
+            segment_residue_stops: 9,
+            recycled_residue_slacks: 10,
+            stale_residue_slacks: 11,
+        };
+        let phases = RecoverPhases {
+            start_ns: 12,
+            ckpt_ns: 13,
+            replay_ns: 14,
+            audit_ns: 15,
+            finish_ns: 16,
+            ckpt_bytes: 17,
+            replay_bytes: 18,
+            audit_bytes: 19,
+            ..RecoverPhases::default()
+        };
+        assert!(!slot.ready());
+        slot.mark_ready(20, tail, residue, phases, 21);
+        assert!(slot.ready());
+        assert_eq!(slot.records(), 20);
+        assert_eq!(slot.records_skipped_unknown_ns(), 21);
+        assert_eq!(slot.torn_truncated_at(), Some(torn_at));
+        assert_eq!(slot.frames_discarded(), 8);
+        assert_eq!(slot.residue(), residue);
+        assert_eq!(slot.phases(), ([12, 13, 14, 15, 16], [17, 18, 19]));
+    }
+
+    /// A log torn at its first byte is no whole one.
+    #[test]
+    fn a_tail_torn_at_the_logs_first_byte_is_told_from_none() {
+        for torn_truncated_at in [None, Some(Lsn::new(SegmentId(0), 0))] {
+            let slot = CellRecoverySlot::default();
+            let tail = RecoveredTail { torn_truncated_at, frames_discarded: 0 };
+            slot.mark_ready(0, tail, RecoveredResidue::default(), RecoverPhases::default(), 0);
+            assert_eq!(slot.torn_truncated_at(), torn_truncated_at);
+        }
+    }
+}
