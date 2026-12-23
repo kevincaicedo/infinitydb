@@ -2,7 +2,7 @@
 //! one header a chunk, inline, in one allocation whose room is a power of
 //! two. It alone says how a tree's backing grows, is refused and is cut. A
 //! growth past the room makes the larger allocation aside, takes the chunks
-//! into it, and moves the old headers once every chunk is held: a refusal
+//! into it, and moves the old headers when every chunk is held: a refusal
 //! leaves the table as it was and has moved none. What moves is a header, so
 //! a chunk stays where it is, and what names it, an id or an address, holds.
 //!
@@ -146,8 +146,9 @@ impl<C> Table<C> {
     }
 
     /// Takes the next `count` chunks, `chunk` making the one of each index.
-    /// At most one allocation past theirs, and at most one move of the headers
-    /// held, after the last chunk. A refusal gives back what this call took.
+    /// At most one allocation past theirs. The headers held move after the
+    /// last chunk or not at all, each by the append and by the turn. A refusal
+    /// gives back what this call took.
     pub(super) fn grow(
         &mut self,
         count: u32,
@@ -389,7 +390,7 @@ mod tests {
                     }
                     self.last = count;
                     if self.model.room > found.room {
-                        assert!(2 * found.chunks <= self.model.room, "over half the new room");
+                        assert!(2 * found.chunks <= self.model.room, "over half the new room held");
                         self.reached.moved += u64::from(found.chunks > 0);
                         self.reached.longest_move = self.reached.longest_move.max(found.chunks);
                     }
@@ -638,10 +639,11 @@ mod tests {
         assert!(pair.reached.cut_refused > 0, "VACUOUS");
     }
 
-    /// A table grown to the pool's limit moves half its last room at most:
-    /// 32,768 headers, 786 KB, whatever the growths' sizes.
+    /// A growth that makes a larger table finds at most half the limit's
+    /// headers held, whatever the growths' sizes: 32,768, 786 KB, which its
+    /// append and its turn each move.
     #[test]
-    fn no_growth_moves_over_half_the_limit() {
+    fn no_growth_finds_over_half_the_limit_held() {
         let mut longest = 0;
         for stride in [1, 7, 4_095] {
             let mut table: Table<Vec<u8>> = Table::new();
@@ -656,7 +658,7 @@ mod tests {
             }
             assert_eq!(table.bytes(), 65_536 * 24, "the limit's room and no more");
         }
-        assert_eq!(longest, 32_768, "VACUOUS: no growth met the limit's last doubling");
+        assert_eq!(longest, 32_768, "the most headers a growth found held");
         assert_eq!(u64::from(longest) * 24, 786_432);
     }
 
