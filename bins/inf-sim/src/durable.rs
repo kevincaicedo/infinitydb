@@ -1396,6 +1396,9 @@ pub struct DurableReport {
     /// and documents byte-compared — a dead oracle must be visible.
     pub equivalence_checks: u64,
     pub documents_compared: u64,
+    /// Deltas the oracle's replays met right behind their document's
+    /// deadline (ADR-0043 D6), a delta once a check that reads it.
+    pub dated_deltas: u64,
     /// Fuzz-corpus documents that entered the workload (M3-S24).
     pub corpus_documents_used: u64,
     /// Cut-boundary classes observed on the surviving image (ADR-0045

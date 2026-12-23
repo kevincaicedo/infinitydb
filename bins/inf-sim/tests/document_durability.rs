@@ -38,6 +38,7 @@ fn document_power_cut_ci_slice_is_atomic_and_replay_equivalent() {
     let mut double_cuts = 0u32;
     let mut equivalence_checks = 0u64;
     let mut documents_compared = 0u64;
+    let mut dated_deltas = 0u64;
     let mut corpus_documents = 0u64;
     let mut cut_classes: BTreeSet<&'static str> = BTreeSet::new();
     for offset in 0..seeds {
@@ -66,6 +67,7 @@ fn document_power_cut_ci_slice_is_atomic_and_replay_equivalent() {
         );
         equivalence_checks += report.equivalence_checks;
         documents_compared += report.documents_compared;
+        dated_deltas += report.dated_deltas;
         corpus_documents += report.corpus_documents_used;
         cut_classes.extend(report.cut_classes.iter().copied());
     }
@@ -77,6 +79,7 @@ fn document_power_cut_ci_slice_is_atomic_and_replay_equivalent() {
         "the slice must reach mid-run equivalence instants ({equivalence_checks} checks)"
     );
     assert!(documents_compared >= seeds, "per-document comparison must have teeth");
+    assert!(dated_deltas >= seeds, "patches of dated documents must be replayed ({dated_deltas})");
     assert!(corpus_documents > 0, "fuzz-corpus documents must enter the workload (M3-S24)");
     // ADR-0045 D4: cut coverage is measured, never assumed — the slice
     // must cut adjacent to both document record classes.
