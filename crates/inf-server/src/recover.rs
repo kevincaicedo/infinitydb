@@ -1921,6 +1921,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         reader: ReplayReader<BootFile<F>>,
         budget: &mut StepBudget,
     ) -> io::Result<RecoveryProgress> {
+        // Canary: the indexes' walk is over before the log's first record.
+        #[cfg(feature = "doc")]
+        if cfg!(inf_canary_reconcile_before_the_tail)
+            && let Some(sidecar) = self.sidecar.as_mut()
+        {
+            while matches!(sidecar.reconcile(ks), inf_store::ReconcileStep::Working { .. }) {}
+        }
         // ADR-0031 D5: replay already ended at an epoch-regressed frame —
         // every later segment is discarded-life residue. Record an empty
         // end (offset 0) so the audit scans it whole as slack evidence.

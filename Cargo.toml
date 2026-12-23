@@ -616,6 +616,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_receipt_id_blind)',
     'cfg(inf_canary_receipt_jobs_out_ignored)',
     'cfg(inf_canary_recheck_first_candidate)',
+    'cfg(inf_canary_reconcile_before_the_tail)',
     'cfg(inf_canary_reconcile_bound_ignored)',
     'cfg(inf_canary_reconcile_charges_ignored)',
     'cfg(inf_canary_reconcile_death_unnoted)',

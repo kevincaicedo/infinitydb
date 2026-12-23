@@ -28,16 +28,18 @@ mod receipt;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use inf_doc::JsonParser;
+use inf_doc::apply::{ApplyOp, Number};
 use inf_doc::path::compile;
+use inf_doc::{JsonParser, encode_apply_op};
 use inf_foundation::KeyHasher;
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{SyncIckWriter, ick_file_name, ick_staging_file_name};
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    CkptConfig, DocLineage, IdxSidecarMeta, Manifest, MutationEffect, NsId, RecordView,
-    SegmentConfig, SegmentRotor, StagingRing, create_cell_dirs, segment_file_name, write_manifest,
+    CkptConfig, DocLineage, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp,
+    IdxSidecarMeta, Lsn, Manifest, MutationEffect, NsId, RecordView, SegmentConfig, SegmentId,
+    SegmentRotor, StagingRing, create_cell_dirs, segment_file_name, write_manifest,
 };
 use inf_server::{DurableConfig, Recovery, RecoveryProgress, UnitPhase, open_cell_log};
 use inf_store::{
@@ -182,16 +184,37 @@ fn build_shard(fs: &MemFs, tail_ops: u64) -> Vec<u8> {
 /// [`build_shard`], the first `dated` documents with a deadline one second
 /// before the boot, and the sections sealed at `sealed_unix_ms`.
 fn build_dated_shard(fs: &MemFs, tail_ops: u64, dated: u64, sealed_unix_ms: u64) -> Vec<u8> {
-    build_expired_shard(fs, (tail_ops, 0), dated, sealed_unix_ms)
+    let shape = Shape { dated, sealed_unix_ms, ..Shape::of(tail_ops) };
+    build_shaped_shard(fs, &shape)
 }
 
-/// The same, the first `expired` documents of the tail dead by the boot.
-fn build_expired_shard(
-    fs: &MemFs,
-    (tail_ops, expired): (u64, usize),
+/// What a shard holds beside its documents.
+struct Shape {
+    tail_ops: u64,
+    /// The first documents of the tail, dead by the boot.
+    expired: usize,
+    /// The first documents imaged with a deadline one second before the boot.
     dated: u64,
     sealed_unix_ms: u64,
-) -> Vec<u8> {
+    /// A document whose rows are those of [`patched`]: a delta of the tail
+    /// went before the sections' cut.
+    patched: Option<u64>,
+}
+
+impl Shape {
+    fn of(tail_ops: u64) -> Shape {
+        Shape { tail_ops, expired: 0, dated: 0, sealed_unix_ms: 0, patched: None }
+    }
+}
+
+/// Document `i` after its delta, one more on its price.
+fn patched(i: u64) -> Vec<u8> {
+    let json = format!(r#"{{"price":{}.5,"tag":"t{}"}}"#, i % 23 + 1, i % 7);
+    JsonParser::new().parse(json.as_bytes()).expect("valid doc")
+}
+
+fn build_shaped_shard(fs: &MemFs, shape: &Shape) -> Vec<u8> {
+    let &Shape { tail_ops, expired, dated, sealed_unix_ms, .. } = shape;
     let config = cfg();
     let dirs = create_cell_dirs(fs, Path::new(SHARD)).expect("dirs");
     let mut rotor =
@@ -268,7 +291,8 @@ fn build_expired_shard(
             maint_rules: inf_store::IDX_MAINT_RULES,
         };
         let mut entries: BTreeSet<(Vec<u8>, u64)> = BTreeSet::new();
-        for (key, idoc) in &corpus {
+        for (i, (key, idoc)) in (0..).zip(&corpus) {
+            let idoc = if shape.patched == Some(i) { &patched(i) } else { idoc };
             entries.extend(entries_of(idoc, key, path, key_type));
         }
         for (ordinal, (key, entry_ref)) in entries.iter().enumerate() {
@@ -290,6 +314,60 @@ fn build_expired_shard(
     )
     .expect("manifest");
     fs.contents(&ckpt_dir.join(ick_file_name(1))).expect("published bytes")
+}
+
+/// Continues the shard's log past its one frame. Its life goes on: document 7
+/// is dated, then patched, a frame each. Then a hole, with a dead life's frame
+/// past it, and a later life's segment, which writes 7 again and dates 1. The
+/// first finish meets the hole, reads the later epoch and lifts it, so the
+/// log's last records come after that finish.
+fn continue_and_lift(fs: &MemFs) {
+    let log = Path::new(SHARD).join("log");
+    let write = |segment: SegmentId, at: u32, record: &[RecordView<'_>], epoch, seq| {
+        let mut frame = FrameBuilder::new();
+        record.iter().for_each(|record| {
+            frame.append(record);
+        });
+        let first = Lsn::new(segment, at + FRAME_HEADER_LEN as u32);
+        let stamp = FrameStamp { epoch, seq, covered_lsn: 0 };
+        let bytes = frame.finalize(first, stamp, FrameLayout::Packed);
+        let mut file = fs.open_write(&log.join(segment_file_name(segment))).expect("segment");
+        file.write_at(u64::from(at), bytes).expect("write");
+        file.sync_data().expect("fdatasync");
+        at + u32::try_from(bytes.len()).expect("a frame's length")
+    };
+    let (own, later) = (SegmentId(0), SegmentId(1));
+    let (one, seven, again) = (key_of(1), key_of(7), doc_of(900));
+    let dated = |key, before_ms| {
+        let at_unix_ms = anchor().unix_ms - before_ms;
+        RecordView::ExpireAt { ns: NS, at_unix_ms, key }
+    };
+    let (program, mut operand) = (compile(b"$.price").expect("path"), Vec::new());
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let delta = RecordView::DocDelta {
+        ns: NS,
+        key: &seven,
+        lineage: DocLineage::FIRST,
+        base_version: 1,
+        match_count: 1,
+        post_len: patched(7).len() as u32,
+        opcode,
+        program: program.as_bytes(),
+        operand: &operand,
+    };
+    let written = RecordView::DocFull {
+        ns: NS,
+        key: &seven,
+        lineage: DocLineage::FIRST,
+        version: 3,
+        idoc: &again,
+    };
+    let head = fs.contents(&log.join(segment_file_name(own))).expect("segment 0");
+    let end = u32::from_le_bytes(head[4..8].try_into().expect("a frame's length"));
+    let end = write(own, end, &[dated(&seven, 1_000)], 1, 2);
+    let end = write(own, end, &[delta], 1, 3);
+    write(own, end + 63, &[dated(&one, 900)], 1, 5);
+    write(later, 0, &[written, dated(&one, 500)], 2, 1);
 }
 
 fn tree_len(ks: &Keyspace, id: IndexId) -> u64 {
@@ -440,6 +518,46 @@ fn mid_sidecar_write_orphan_is_harmless_and_collected() {
     assert!(!names.iter().any(|n| n.ends_with(".ick.new")), "no orphan survives boot");
 }
 
+/// The reconciliation reads the documents after the log's last record
+/// (ADR-0250 D9), at a boot in one step a phase and at one cut into steps of a
+/// byte: the row of a delta lost to a deadline is met in the log's own life,
+/// and the finish sends the boot back to its replay over a hole it lifts.
+#[test]
+fn the_walk_reads_the_documents_after_the_logs_last_record() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    for budget in [u64::MAX, 1] {
+        let fs = MemFs::new();
+        build_shaped_shard(&fs, &Shape { patched: Some(7), ..Shape::of(3) });
+        continue_and_lift(&fs);
+        let (config, mut ks) = (cfg(), booted_keyspace());
+        let census = std::rc::Rc::clone(&census);
+        let mut recovery = Recovery::unpinned(fs, CELL, &config, anchor(), now(), census);
+        let (mut phases, mut walked) = (Vec::new(), 0);
+        while recovery.step(&mut ks, budget).expect("boot") != RecoveryProgress::Complete {
+            let phase = recovery.unit_row().phase;
+            walked += u64::from(phase == UnitPhase::Reconcile);
+            if phases.last() != Some(&phase) {
+                phases.push(phase);
+            }
+        }
+        // Every step of the walk after every step of the replay.
+        let replayed = phases.iter().rposition(|&phase| phase == UnitPhase::Replay);
+        let walk = phases.iter().position(|&phase| phase == UnitPhase::Reconcile);
+        assert!(replayed.is_some() && replayed < walk, "{phases:?}");
+        let finishes = phases.iter().filter(|&&phase| phase == UnitPhase::Finish).count();
+        assert_eq!(finishes, 2, "VACUOUS: the boot met no hole it lifts: {phases:?}");
+        assert!(budget > 1 || walked > 1, "VACUOUS: {walked} steps of the walk at one byte");
+        assert_eq!(recovery.finish().stats.stale_residue_slacks, 1);
+        let info = ks.idx_sidecar_info();
+        assert_eq!((info.loaded, info.rebuilt), (2, 0));
+        for &(id, path, key_type) in INDEXES {
+            assert_eq!(ks.idx_registry().cell_state(IndexId(id)), Some(IndexState::Ready));
+            assert_tree_matches_store(&ks, id, path, key_type);
+        }
+        assert_eq!((info.reconcile_refs, info.rows_removed), (1, 1), "the patched price of 7");
+    }
+}
+
 /// A log with no checkpoint loads no tree, so a document that dies in its
 /// replay is noted by nobody and the boot takes no memory for it (ADR-0250
 /// D9); over a checkpoint the same log's deaths are noted.
@@ -448,7 +566,7 @@ fn a_death_in_a_log_with_no_checkpoint_is_not_noted() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     for published in [true, false] {
         let fs = MemFs::new();
-        build_expired_shard(&fs, (3, 2), 0, 0);
+        build_shaped_shard(&fs, &Shape { expired: 2, ..Shape::of(3) });
         if !published {
             fs.remove_file(&Path::new(SHARD).join("MANIFEST")).expect("unpublish");
             let file = Path::new(SHARD).join("ckpt").join(ick_file_name(1));

@@ -2890,6 +2890,7 @@ ordered_rows=(
   # What dies in a boot leaves no row in a loaded index, and what stands lacks none (ADR-0250
   # D9): a death unnoted in the images, the tail or by the wheel, the walk or a half of it left
   # out, a bound unread, a stopped store's trees committed.
+  "inf_canary_reconcile_before_the_tail crate-test crash-matrix test:sidecar the_walk_reads_the_documents_after_the_logs_last_record"
   "inf_canary_reconcile_bound_ignored crate-test inf-store test:index_reconcile a_bound_crossed_commits_no_tree_of_its_store"
   "inf_canary_reconcile_charges_ignored crate-test inf-store test:index_reconcile a_document_s_evaluation_counts_among_the_charges"
   "inf_canary_reconcile_death_unnoted crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
