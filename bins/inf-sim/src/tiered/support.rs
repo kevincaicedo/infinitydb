@@ -530,6 +530,20 @@ pub(super) fn scan_all_keys(
     scenario: &TieredScenario,
     report: &mut TieredNodeReport,
 ) -> Result<Vec<Vec<u8>>, String> {
+    walk_cells(node, rng, clock, disk, scenario, report, 0)
+}
+
+/// [`scan_all_keys`], with each page's command whole at its cell only
+/// `held_steps` steps after its send (0: as the net delivers it).
+pub(super) fn walk_cells(
+    node: &mut Node,
+    rng: &mut SplitMix64,
+    clock: &Rc<VirtualClock>,
+    disk: &SimDisk,
+    scenario: &TieredScenario,
+    report: &mut TieredNodeReport,
+    held_steps: u64,
+) -> Result<Vec<Vec<u8>>, String> {
     struct FirstWalk {
         keys: Vec<Vec<u8>>,
         set: BTreeSet<Vec<u8>>,
@@ -544,7 +558,7 @@ pub(super) fn scan_all_keys(
     );
     let mut first: Option<FirstWalk> = None;
     for cell in 0..usize::from(scenario.cells) {
-        let keys = walk_cell(node, rng, clock, disk, scenario, report, cell)?;
+        let keys = walk_cell(node, rng, clock, disk, scenario, report, cell, held_steps)?;
         let set: BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
         match &first {
             None => first = Some(FirstWalk { keys, set }),
@@ -565,6 +579,7 @@ pub(super) fn scan_all_keys(
 
 /// One cell's `SCAN` walk, its pages of [`SCAN_PAGE_SLOTS`] each judged by the
 /// batching oracle as they answer: every key it names, in its order.
+#[allow(clippy::too_many_arguments)] // one call site's plumbing, like MiniClient::call
 fn walk_cell(
     node: &mut Node,
     rng: &mut SplitMix64,
@@ -573,6 +588,7 @@ fn walk_cell(
     scenario: &TieredScenario,
     report: &mut TieredNodeReport,
     cell: usize,
+    held_steps: u64,
 ) -> Result<Vec<Vec<u8>>, String> {
     let mut probe = MiniClient::connect(node, cell);
     let use_ns: &[&[u8]] = &[b"INF.NS", b"USE", NS_NAME];
@@ -599,7 +615,7 @@ fn walk_cell(
         let guard_before = node.cell_tier_reads(cell) - at_guard;
         let stalled = || format!("SCAN on cell {cell} stalled after {STALL_STEPS} steps");
         let page = probe
-            .round_trip(node, rng, clock, disk, scenario.step_ns_max, scan)
+            .round_trip(node, rng, clock, disk, scenario.step_ns_max, scan, held_steps)
             .map_err(|e| format!("SCAN on cell {cell}: {e}"))?
             .ok_or_else(stalled)?;
         let at_reply = node.cell_tier_reads(cell);
@@ -611,7 +627,10 @@ fn walk_cell(
             report.scan_cold_pages += 1;
             report.scan_cold_reads += cold;
         }
-        count_page(report, cell, cursor, cold, PageReads::around(guard_before, &page, guard_after));
+        let reads = PageReads::around(guard_before, &page, guard_after);
+        count_page(report, cell, cursor, cold, reads);
+        let slow = page.steps >= reads.cell_reads;
+        report.scan_pages_slow += u64::from(slow && judge(reads) == PageVerdict::Batched);
         let (next, named) = parse_scan_reply(&page.reply)
             .ok_or_else(|| format!("SCAN on cell {cell}: unparsable {}", preview(&page.reply)))?;
         keys.extend(named);
@@ -957,6 +976,7 @@ mod tests {
             cell_reads_before,
             cell_reads: 16,
             cell_read_steps: 16,
+            steps: 16,
         };
         // (guard before, the round trip's before, guard after, verdict)
         let rows = [

@@ -1237,11 +1237,9 @@ rows=(
   "inf_canary_cold_ready_left_seven_turns m4-tiered cold-burst-unvisited --seed 0x51ee0630"
   # m4-tiered's SCAN batching oracle judges a page that put 16 tier reads or more at its cell's
   # device once the cell held the whole command, no other reader's among them, and is red when
-  # every driver entry that took a read took one. Planted, a page awaits each cold key before it
-  # names the next. At the seed the plain build judges 6 pages and sets 3 aside (the corpus test
-  # the_scan_batching_oracle_judges_pages_and_sets_others_aside holds both), and planted, its
-  # judged pages are red.
-  "inf_canary_scan_chunk_of_one m4-tiered scan-one-read-an-entry --seed 0x51ee082e"
+  # every driver entry that took a read took one. Phase 6e gives it such a page on each cell at
+  # every seed. Planted, a page awaits each cold key before it names the next, and those are red.
+  "inf_canary_scan_chunk_of_one m4-tiered scan-one-read-an-entry"
 )
 # The rows above keep the order they were added in and take no new row:
 # `historical_rows` counts them, and falls only as one is deleted. The rows
@@ -3336,6 +3334,10 @@ ordered_rows=(
   "inf_canary_scan_pace_unit_before_park m45-scan-pace pace.unit"
   # A scan leg ends at its items inside a home group. Planted, it rounds up to the group's end.
   "inf_canary_scan_quota_to_group_end crate-test inf-query test:leg a_scan_leg_ends_at_its_items_inside_one_home_group a page over its items"
+  # Every m4-tiered seed owes the SCAN batching oracle a page to judge on each cell and one to set
+  # aside for another reader (phase 6e). Planted, the records between the phase's keys stay live,
+  # as filler a phase leaves behind does: no file is compacted beside the walk, or the reads merge.
+  "inf_canary_scan_row_gaps_live m4-tiered scan-oracle-vacuous"
   # A boundary or a cell start is never a leg's start (ADR-0245 D7.3). Planted, a leg's first
   # record is at its start wherever it was sent, handed the cap past its work.
   "inf_canary_scan_start_flag_at_boundary crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a boundary leg consumes the record past its quota"

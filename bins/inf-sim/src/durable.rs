@@ -2753,6 +2753,9 @@ pub(crate) struct RoundTrip {
     /// The steps among those in which the driver took a read or more, so at
     /// most `cell_reads`.
     pub(crate) cell_read_steps: u64,
+    /// The steps from the send through the one whose end found the reply
+    /// framed.
+    pub(crate) steps: u64,
 }
 
 /// Where a pumped command stands at its cell, read after each step.
@@ -2829,10 +2832,13 @@ impl MiniClient {
     /// and steps the node to its framed reply, and after each step reads the
     /// tier reads the cell's driver took in it and this connection's bytes
     /// the cell has not taken. It takes no draw and sends nothing beyond
-    /// `argv`, so a run's trace is `call`'s. A verdict reads the reply and the
-    /// [`RoundTrip`]'s readings, never the steps: they count the net's chunks
-    /// of the command and the reply's own, so they stay here as the hang
-    /// bound. `None` is a stall after [`STALL_STEPS`] steps, as `call`'s.
+    /// `argv`, so a run's trace is `call`'s; with `held_steps` its last byte
+    /// is sent only that many steps in. A verdict reads the reply and the
+    /// [`RoundTrip`]'s reads, never its steps: they count the net's chunks of
+    /// the command, the hold and the reply's own, so they are the hang bound
+    /// and the witness that no verdict counts them. `None` is a stall after
+    /// [`STALL_STEPS`] steps, as `call`'s.
+    #[allow(clippy::too_many_arguments)] // one call site's plumbing, like MiniClient::call
     pub(crate) fn round_trip(
         &mut self,
         node: &mut Node,
@@ -2841,17 +2847,24 @@ impl MiniClient {
         disk: &SimDisk,
         step_ns_max: u64,
         argv: &[&[u8]],
+        held_steps: u64,
     ) -> std::io::Result<Option<RoundTrip>> {
-        node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
+        let bytes = encode(argv);
+        let (sent, held) = bytes.split_at(bytes.len() - usize::from(held_steps > 0));
+        node.nets[self.cell].borrow_mut().client_send(self.fd, sent);
         let mut arrival = Arrival::Sent;
         let mut taken = node.cell_tier_reads(self.cell);
         let mut terms = StepReads::default();
-        for _ in 0..STALL_STEPS {
+        for steps in 1..=STALL_STEPS {
+            if steps == held_steps {
+                node.nets[self.cell].borrow_mut().client_send(self.fd, held);
+            }
             node.step(rng, clock, disk, step_ns_max)?;
             let now = node.cell_tier_reads(self.cell);
             let took = now - taken;
             taken = now;
-            let whole = node.nets[self.cell].borrow().unread(self.fd) == Some(0);
+            let whole =
+                steps >= held_steps && node.nets[self.cell].borrow().unread(self.fd) == Some(0);
             arrival = arrival.fold(&mut terms, took, whole);
             let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
             self.rx.extend_from_slice(&bytes);
@@ -2868,6 +2881,7 @@ impl MiniClient {
                     cell_reads_before,
                     cell_reads,
                     cell_read_steps,
+                    steps,
                 }));
             }
         }
