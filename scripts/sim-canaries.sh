@@ -3460,6 +3460,11 @@ ordered_rows=(
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter an_over_vetoed_served_index_keeps_its_bit an Over-vetoed served index's write was admitted"
   # Planted, the gate hook's sweep takes it from a kept builder, which stops counting.
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_hook_sweep_keeps_the_kept_builder_counted a write the kept builder cannot hold admitted after the hook's sweep"
+  # ADR-0020 D6: a barrier makes durable what stood on its file when it was sent, and the
+  # ledger credits it with that prefix alone. Planted, a sync is credited with the prefix
+  # written at its end, so a frame that landed while it was at the device is acknowledged under
+  # it, and the cut at this seed takes an acknowledged `always` write.
+  "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee0030"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.

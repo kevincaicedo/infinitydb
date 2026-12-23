@@ -855,6 +855,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_swap_stage_believed)',
     'cfg(inf_canary_sweep_owed_by_own_refusals)',
     'cfg(inf_canary_sweep_strikes_kept)',
+    'cfg(inf_canary_sync_covers_late_writes)',
     'cfg(inf_canary_table_walk_free)',
     'cfg(inf_canary_tail_counts_live)',
     'cfg(inf_canary_tail_forgets_kept)',
