@@ -94,7 +94,7 @@ fn mutate(ks: &mut Keyspace, staging: &mut StagingRing, rng: &mut SplitMix64) {
                 100_000 + rng.next_u64() % 1_000_000
             };
             store.replay_set(&key, &value, NOW).expect("set");
-            store.replay_expire_at(&key, At(Nanos::from_millis(at_ms)), NOW);
+            store.replay_expire_at(&key, At(Nanos::from_millis(at_ms)), NOW).expect("the deadline");
             staging
                 .stage(&MutationEffect::StringSet { ns, key: &key, value: &value })
                 .expect("stage");

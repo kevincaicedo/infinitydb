@@ -1714,9 +1714,7 @@ impl Keyspace {
     ///
     /// # Errors
     /// Arena/bounds failures from the store and the typed replay refusals of a
-    /// tiered namespace (recovery fail-stop), except on the `ExpireAt` arm:
-    /// `replay_expire_at` discards `expire`'s result, so an arena write
-    /// failure there is answered `Applied`.
+    /// tiered namespace (recovery fail-stop).
     pub fn apply_record(
         &mut self,
         rec: &LogRecordView<'_>,
@@ -1781,7 +1779,7 @@ impl Keyspace {
                 };
                 let never = InternalDeadline::At(crate::record::saturating_deadline(u64::MAX));
                 let at = anchor.internal_from_unix(at_unix_ms).unwrap_or(never);
-                store.replay_expire_at(key, at, now);
+                store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;
                 Ok(ReplayOutcome::Applied)
             }
             // Reserved in M2: the catalog is META-owned; no NsOp records

@@ -741,7 +741,7 @@ fn hostile_legs() -> [HostileLeg; 13] {
             keys: 1,
             step: |s, i, now| {
                 s.replay_set(b"k", b"v", now).expect("replay set");
-                s.replay_expire_at(b"k", At(ms(10_000 + i)), now);
+                s.replay_expire_at(b"k", At(ms(10_000 + i)), now).expect("the deadline");
             },
         },
         HostileLeg {
