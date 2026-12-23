@@ -1832,7 +1832,17 @@ struct TurnShapeCell {
     thief_entries: u64,
     thief_later_writes_max: u64,
     thief_later_bytes_max: u64,
+    /// Its later entries above one batch and its tail: a commit's seal beside
+    /// them is all that takes one there.
+    thief_sealing_entries: u64,
+    /// The cell's published commits at the first entry folded.
+    commits_before: Option<u64>,
     victim_group: bool,
+}
+
+/// The checkpoints `cell` has published.
+fn commits_of(node: &Node, cell: usize) -> u64 {
+    node.plane(cell).durable_stats().map_or(0, |stats| stats.manifests_published)
 }
 
 impl TurnShape {
@@ -1841,8 +1851,10 @@ impl TurnShape {
     /// writes of at most 17 frames; and once a commit the seal of the file
     /// before it (ADR-0247 D3), three writes of a frame each: that file's
     /// tail, its footer and the next file's header.
-    const THIEF_WRITES_MAX: u64 = 2 + 3;
-    const THIEF_BYTES_MAX: u64 = 69_632 + 3 * 4_096;
+    const THIEF_BATCH_WRITES: u64 = 2;
+    const THIEF_BATCH_BYTES: u64 = 69_632;
+    const THIEF_WRITES_MAX: u64 = Self::THIEF_BATCH_WRITES + 3;
+    const THIEF_BYTES_MAX: u64 = Self::THIEF_BATCH_BYTES + 3 * 4_096;
     /// The second namespace's write group: two writes or more, 256 KiB to
     /// one group's bytes.
     const VICTIM_WRITES_MIN: u64 = 2;
@@ -1865,6 +1877,7 @@ impl TurnShape {
                 continue;
             }
             read.entry_seen = tally.entries;
+            read.commits_before.get_or_insert_with(|| commits_of(node, cell));
             if read.dirs.is_none() {
                 read.dirs = tier_budget_dirs(&node.plane(cell).keyspace());
             }
@@ -1875,6 +1888,9 @@ impl TurnShape {
                     if read.thief_entries > 1 {
                         read.thief_later_writes_max = read.thief_later_writes_max.max(row.writes);
                         read.thief_later_bytes_max = read.thief_later_bytes_max.max(row.bytes);
+                        let sealing = row.writes > Self::THIEF_BATCH_WRITES
+                            || row.bytes > Self::THIEF_BATCH_BYTES;
+                        read.thief_sealing_entries += u64::from(sealing);
                     }
                 } else if row.ns == victim
                     && row.writes >= Self::VICTIM_WRITES_MIN
@@ -1902,6 +1918,9 @@ impl TurnShape {
             if record.is_none_or(|record| record.group_wait_ns_max > bound_ns) {
                 continue;
             }
+            // The commits that began in the traffic: those it published, and
+            // the one under way at either end.
+            let commits = commits_of(node, cell) - read.commits_before.unwrap_or(0) + 1;
             let tally = node.cells[cell].0.driver().tier_dirs();
             let unnamed = tally.map_or(0, |tally| tally.unnamed_writes);
             let why = if unnamed > 0 {
@@ -1928,6 +1947,12 @@ impl TurnShape {
                     read.thief_later_bytes_max,
                     Self::THIEF_WRITES_MAX,
                     Self::THIEF_BYTES_MAX
+                )
+            } else if read.thief_sealing_entries > commits {
+                format!(
+                    "{} entries of the first namespace carried more than a batch and its tail, \
+                     and {commits} commit(s) sealed a file of it",
+                    read.thief_sealing_entries
                 )
             } else {
                 continue;
