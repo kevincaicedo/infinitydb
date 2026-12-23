@@ -222,8 +222,12 @@ pub enum SidecarRebuildReason {
     /// The cell-local veto rose during the replayed tail (ADR-0139
     /// D5/D7): the loaded tree stopped tracking the tail at the trip,
     /// so it commits as a rebuild, never as converged + `Ready`
-    /// (ADR-0078 A1; review F-L07-04).
+    /// (ADR-0250 D6).
     Degraded,
+    /// The walk that takes a dead document's rows out of the loaded trees
+    /// could not end within its bounds, so none of its store's is served
+    /// (ADR-0250 D9).
+    Unreconciled,
 }
 
 impl SidecarRebuildReason {
@@ -242,6 +246,7 @@ impl SidecarRebuildReason {
             SidecarRebuildReason::AfterFinal => "after-final",
             SidecarRebuildReason::TotalMismatch => "total-mismatch",
             SidecarRebuildReason::Degraded => "degraded",
+            SidecarRebuildReason::Unreconciled => "unreconciled",
         }
     }
 }
@@ -481,6 +486,14 @@ impl IndexTree {
         match &mut self.0 {
             TreeScheme::Fixed8(map) => map.remove(key, aliases),
             TreeScheme::Var(map) => map.remove(key, aliases),
+        }
+    }
+
+    #[cfg(feature = "doc")]
+    pub(crate) fn take(&mut self, key: &[u8], owed: &crate::index_reconcile::OwedRef) -> bool {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.take(key, owed),
+            TreeScheme::Var(map) => map.take(key, owed),
         }
     }
 

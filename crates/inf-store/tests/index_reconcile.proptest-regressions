@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 3cb4ff7691b025d3a7f18212a4ee5b109109d20f7faf8402df1e647f2196d849 # shrinks to before = [Text(0, 0)], during = [Set(0, 0, 0, "")], tail = [], clocks = Boot { clock_ms: 0, fresh_origin: false, wheel: [None] }
 cc 5b019dd3f79b6330fa6c6e654cfe7680e446e570ad38480976179c9997195669 # shrinks to before = [Add(0, 0, 1), Wait(1), Set(1, 3, 0, "")], during = [Images(1), Images(1), Expire(1, 3, 1), Set(0, 0, 0, ""), Add(1, 3, 1)], tail = [], clocks = Boot { clock_ms: 0, fresh_origin: false, wheel: [None, None, None, None, None, None, None, None, Some(2)] }
+cc 2984b4c4875bfc1fdcc688bc415f884bc1c61319bfa6c343799e2122292c5fe3 # shrinks to before = [Set(0, 1, 0, ""), Expire(0, 1, 1)], during = [], tail = [], clocks = Boot { clock_ms: 0, fresh_origin: false, wheel: [Some(1)], narrow: None }
+cc fcd0744911d1efffd690342900e9d1b13e6ccfead172680a873cd941f4cb1b13 # shrinks to before = [Begin, Images(1), Set(1, 2, 0, "")], during = [Images(1), Expire(1, 2, 1), Wait(2), Expire(1, 2, 1)], tail = [], clocks = Boot { clock_ms: -1, fresh_origin: false, wheel: [None], narrow: None }

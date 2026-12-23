@@ -36,6 +36,7 @@ use crate::store::{CellStore, CopyResult, OpError, StoreMut, record_at};
 
 mod count;
 mod read;
+mod reconcile;
 mod requests;
 mod scratch;
 mod walk;
@@ -350,7 +351,7 @@ impl AliasCtx<'_> {
         }
     }
 
-    fn doc_root(&self, addr: inf_alloc::ArenaAddr) -> Option<MatchValue<'_>> {
+    pub(crate) fn doc_root(&self, addr: inf_alloc::ArenaAddr) -> Option<MatchValue<'_>> {
         let len = record_at(self.arena, addr).encoded_len();
         doc::doc_root_at(self.arena, self.docs, addr, len)
     }
@@ -681,10 +682,12 @@ impl CellIndexes {
         self.active
     }
 
-    /// Makes this store one of `cell`'s: their guard is one.
+    /// Makes this store one of `cell`'s: their guard is one, and a boot's
+    /// phase is the store's own from here.
     pub(crate) fn join_cell(&mut self, cell: &CellTrees) {
         debug_assert!(!self.guard_entered, "a store joins its cell before any bracket");
         self.cell = cell.clone();
+        self.replay = cell.unmet_replay().get();
     }
 
     /// Coverage for a record dying **anywhere but an eviction entry
@@ -927,8 +930,17 @@ impl CellIndexes {
         self.table.commit_loaded(id);
     }
 
-    pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
+    pub(crate) fn discharge(
+        &mut self,
+        id: IndexId,
+        issuer: &mut InstanceIssuer,
+    ) -> Option<StopCause> {
         self.table.discharge(id, issuer)
+    }
+
+    /// Every loaded tree of the store vetoed with `cause` (ADR-0227 D19).
+    pub(crate) fn discard_loaded(&mut self, cause: StopCause) {
+        self.table.discard_loaded(cause);
     }
 
     /// Tests and benches: `id` converges at once.

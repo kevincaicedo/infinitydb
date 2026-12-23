@@ -30,7 +30,11 @@ use inf_log::NsId;
 #[cfg(feature = "doc")]
 use crate::index_key::INDEX_KEY_ENCODING_VERSION;
 #[cfg(feature = "doc")]
-use crate::index_maint::{IDX_MAINT_RULES, IndexReplay};
+use crate::index_maint::{IDX_MAINT_RULES, IndexReplay, StopCause};
+#[cfg(feature = "doc")]
+use crate::index_reconcile::{
+    NotedRefs, ReconcileBounds, ReconcileStep, ReconcileWalk, Reconciled,
+};
 use crate::index_registry::{IndexId, SidecarBootDecision};
 #[cfg(feature = "doc")]
 use crate::index_registry::{IndexState, SidecarRebuildReason};
@@ -53,6 +57,10 @@ pub struct SidecarBootInfo {
     pub damaged_sections: u64,
     /// Pairs appended across every loaded index.
     pub entries_loaded: u64,
+    /// Refs whose rows the reconciliation took (ADR-0250 D9).
+    pub reconcile_refs: u64,
+    /// Rows it took less the rows it put back.
+    pub rows_removed: u64,
 }
 
 /// One per-index outcome row — the caller logs these (the decision
@@ -83,17 +91,53 @@ struct LoadRec {
 
 /// The per-boot loader — owned by the recovery driver, one per cell.
 #[cfg(feature = "doc")]
-#[derive(Default)]
 pub struct SidecarLoader {
     records: Vec<LoadRec>,
     damaged_sections: u64,
     /// Namespaces in their tail from `finish_load` to the commit.
     armed: Vec<NsId>,
     finished: bool,
+    /// The walk under way.
+    walk: Option<ReconcileWalk>,
+    /// Tests: bounds other than the shipped ones.
+    bounds: Option<ReconcileBounds>,
 }
 
 #[cfg(feature = "doc")]
 impl SidecarLoader {
+    /// The loader of one boot, opened before its first image: from here a
+    /// document that dies has its ref noted (ADR-0250 D6), so no boot loads
+    /// a sidecar whose deaths nobody noted.
+    #[must_use]
+    pub fn open(ks: &mut Keyspace) -> SidecarLoader {
+        let stores: Vec<NsId> = ks.idx_registry().iter().map(|spec| spec.ns).collect();
+        for ns in stores {
+            ks.idx_set_replay(ns, IndexReplay::Images);
+        }
+        ks.idx_set_unmet_replay(IndexReplay::Images);
+        SidecarLoader {
+            records: Vec::new(),
+            damaged_sections: 0,
+            armed: Vec::new(),
+            finished: false,
+            walk: None,
+            bounds: None,
+        }
+    }
+
+    /// Tests: the walk's bounds, and a filter of `2^bits` bits, so that refs
+    /// nobody noted are taken too; `None`, one whose memory was refused.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reconcile_for_tests(
+        &mut self,
+        ks: &Keyspace,
+        bounds: ReconcileBounds,
+        bits: Option<u32>,
+    ) {
+        self.bounds = Some(bounds);
+        *ks.idx_noted_refs().borrow_mut() = bits.map_or(NotedRefs::Lost, NotedRefs::with_bits);
+    }
+
     /// Consumes one validated section. Infallible by design: every
     /// verdict is a state-machine transition, never a boot error.
     pub fn apply_section(&mut self, ks: &mut Keyspace, section: &IckIdxSidecarSection<'_>) {
@@ -215,8 +259,8 @@ impl SidecarLoader {
         self.damaged_sections += 1;
     }
 
-    /// Checkpoint end (the reader's `Done`): discard every stream still
-    /// open, then bracket the tail's records on every
+    /// Checkpoint end (the reader's `Done`), or a log read from its start:
+    /// discard every stream still open, then bracket the tail's records on every
     /// namespace with a loaded index (ADR-0078 D6) — before the first
     /// tail record applies. Idempotent: a no-checkpoint boot reaches
     /// [`commit_ready`](Self::commit_ready) without an ick phase, and
@@ -243,26 +287,61 @@ impl SidecarLoader {
                 self.armed.push(rec.ns);
             }
         }
-        for &ns in &self.armed {
-            ks.idx_set_replay(ns, IndexReplay::Tail);
+        let stores: Vec<NsId> = ks.idx_registry().iter().map(|spec| spec.ns).collect();
+        for ns in stores {
+            let loaded = self.armed.contains(&ns);
+            ks.idx_set_replay(ns, if loaded { IndexReplay::Tail } else { IndexReplay::Off });
         }
+        ks.idx_set_unmet_replay(IndexReplay::Off);
+        // No tree is loaded: no row can stand for a document that is gone.
+        if self.armed.is_empty() {
+            *ks.idx_noted_refs().borrow_mut() = NotedRefs::None;
+        }
+    }
+
+    /// One unit of the reconciliation, after the last record of the tail: the
+    /// caller calls again until it answers [`ReconcileStep::Done`], whose
+    /// proof [`commit_ready`](Self::commit_ready) takes. Where nothing is
+    /// noted the first call answers it.
+    pub fn reconcile(&mut self, ks: &mut Keyspace) -> ReconcileStep {
+        self.finish_load(ks);
+        let walk = self.walk.get_or_insert_with(|| {
+            let died = !matches!(*ks.idx_noted_refs().borrow(), NotedRefs::None);
+            // The plant: the proof is made without the walk.
+            let walked = died && !cfg!(inf_canary_reconcile_walk_skipped);
+            let stores = if walked { self.armed.clone() } else { Vec::new() };
+            ReconcileWalk::over(stores, self.bounds)
+        });
+        walk.step(ks)
     }
 
     /// End of tail replay: loaded trees are caught up — commit them
     /// (converged + cell `Ready`; the ADR-0216 D7 completion protocol,
     /// entered sideways), disarm replay maintenance, and record every
     /// index's decision (L10). A loaded tree whose veto rose during the
-    /// tail commits as `Rebuilt { Degraded }` instead (ADR-0078 A1): it
-    /// stopped tracking the tail at the trip, so `Ready` would launder
-    /// the veto through the reboot. Returns the rows for the caller's
-    /// boot log; the fold lands on the keyspace for `INFO stats`.
-    pub fn commit_ready(mut self, ks: &mut Keyspace) -> Vec<SidecarBootRow> {
-        self.finish_load(ks);
+    /// tail or the reconciliation commits as `Rebuilt` instead (ADR-0250
+    /// D6): its rows are not the documents', so `Ready` would launder the
+    /// veto through the reboot. Returns the rows for the caller's boot log;
+    /// the fold lands on the keyspace for `INFO stats`.
+    ///
+    /// `reconciled` is the walk's proof: a boot that forgets the walk does
+    /// not compile.
+    pub fn commit_ready(
+        mut self,
+        ks: &mut Keyspace,
+        reconciled: Reconciled,
+    ) -> Vec<SidecarBootRow> {
         for ns in self.armed.drain(..) {
             ks.idx_set_replay(ns, IndexReplay::Off);
         }
-        let mut info =
-            SidecarBootInfo { damaged_sections: self.damaged_sections, ..Default::default() };
+        *ks.idx_noted_refs().borrow_mut() = NotedRefs::None;
+        let walked = reconciled.report();
+        let mut info = SidecarBootInfo {
+            damaged_sections: self.damaged_sections,
+            reconcile_refs: walked.refs_taken,
+            rows_removed: walked.rows_taken.saturating_sub(walked.rows_put_back),
+            ..Default::default()
+        };
         let specs: Vec<(NsId, IndexId)> = ks.idx_registry().iter().map(|s| (s.ns, s.id)).collect();
         let mut rows = Vec::with_capacity(specs.len());
         for (ns, id) in specs {
@@ -292,10 +371,17 @@ impl SidecarLoader {
             // empty tree, veto clear — and let S05 walk from zero; a
             // veto on a discarded or absent tree discharges the same
             // way (the from-zero walk covers it, the reason stands).
-            if ks.idx_sidecar_discharge_veto(ns, id)
-                && matches!(decision, SidecarBootDecision::Loaded { .. })
-            {
-                decision = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+            let veto = ks.idx_sidecar_discharge_veto(ns, id);
+            if let (Some(cause), SidecarBootDecision::Loaded { .. }) = (veto, decision) {
+                let reason = match cause {
+                    StopCause::Unreconciled => SidecarRebuildReason::Unreconciled,
+                    StopCause::OwnMeasure
+                    | StopCause::Shortage
+                    | StopCause::Over
+                    | StopCause::Sweep
+                    | StopCause::Loss => SidecarRebuildReason::Degraded,
+                };
+                decision = SidecarBootDecision::Rebuilt { reason };
             }
             if let SidecarBootDecision::Loaded { entries } = decision {
                 info.loaded += 1;

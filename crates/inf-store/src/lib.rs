@@ -31,6 +31,8 @@ mod index_key;
 mod index_maint;
 #[cfg(feature = "doc")]
 mod index_read;
+#[cfg(feature = "doc")]
+mod index_reconcile;
 mod index_registry;
 mod index_sidecar;
 #[cfg(feature = "doc")]
@@ -104,6 +106,8 @@ pub use index_maint::{MaintLimits, PathMutation, WriteClass};
 pub use index_read::{
     IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, PointRead, PointView, Resolved,
 };
+#[cfg(feature = "doc")]
+pub use index_reconcile::{ReconcileBounds, ReconcileReport, ReconcileStep, Reconciled};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{

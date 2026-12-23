@@ -626,7 +626,24 @@ impl StoreMut<'_> {
         let hasher = self.store.cfg.hasher;
         let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
         let ctx = AliasCtx { arena, index, docs, hasher };
+        if cfg!(inf_canary_reconcile_wheel_unnoted) && ctx.doc_root(addr).is_some() {
+            idx.note_dead(hash);
+        }
         idx.remove_doc_entries(&ctx, hash, addr, hook, max_matches)
+    }
+
+    /// One taken ref asked of the documents that stand (ADR-0250 D9).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_put_back(
+        &mut self,
+        entry_ref: crate::ordered::PkRef,
+        offered: &mut crate::death::EntryCharges,
+    ) -> Result<crate::index_reconcile::PutBack, crate::index_reconcile::Unreconciled> {
+        let max_matches = self.store.cfg.doc_max_path_matches;
+        let hasher = self.store.cfg.hasher;
+        let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
+        let ctx = AliasCtx { arena, index, docs, hasher };
+        idx.put_back(&ctx, entry_ref, max_matches, offered)
     }
 
     /// The death transition (ADR-0008 A1 rule 2): the record leaves the

@@ -1122,9 +1122,33 @@ impl Keyspace {
     /// The loader's commit gate (ADR-0078 A1): a tree the tail vetoed is
     /// queued again, empty; `true` iff it was vetoed.
     #[cfg(feature = "doc")]
-    pub(crate) fn idx_sidecar_discharge_veto(&mut self, ns: NsId, id: IndexId) -> bool {
+    pub(crate) fn idx_sidecar_discharge_veto(
+        &mut self,
+        ns: NsId,
+        id: IndexId,
+    ) -> Option<crate::index_maint::StopCause> {
         self.existing_store_and_issuer(ns)
-            .is_some_and(|(mut store, issuer)| store.idx_mut().discharge(id, issuer))
+            .and_then(|(mut store, issuer)| store.idx_mut().discharge(id, issuer))
+    }
+
+    /// Every loaded tree of `ns` vetoed with `cause` (ADR-0227 D19).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_discard_loaded(&mut self, ns: NsId, cause: crate::index_maint::StopCause) {
+        if let Some(mut store) = self.existing_store_mut(ns) {
+            store.idx_mut().discard_loaded(cause);
+        }
+    }
+
+    /// The phase of the stores no record has made yet (ADR-0250 D6).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_set_unmet_replay(&mut self, phase: crate::index_maint::IndexReplay) {
+        self.trees.unmet_replay().set(phase);
+    }
+
+    /// The cell's filter of the refs that died in this boot (ADR-0250 D9).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_noted_refs(&self) -> &std::cell::RefCell<crate::index_reconcile::NotedRefs> {
+        self.trees.noted()
     }
 
     /// `finish_load`: a complete stream's tree holds the tail (ADR-0223 D19).
@@ -1265,7 +1289,7 @@ mod tests {
         ("a sidecar's discard", false, |ks, ns| ks.idx_sidecar_reset(ns, ID)),
         ("a boot veto's discharge", false, |ks, ns| {
             ks.existing_store_mut(ns).expect("a store").idx_mut().veto_all_for_test();
-            assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
+            assert!(ks.idx_sidecar_discharge_veto(ns, ID).is_some(), "the veto was set");
         }),
         ("a catalog seed", false, |ks, _| {
             let census = CapCensus::new(inf_foundation::CellId(0)).0;

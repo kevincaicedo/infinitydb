@@ -1176,7 +1176,18 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// seen, does not compile. Whether a member still holds `key` is the
     /// caller's evaluation — the tree cannot read documents.
     pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
-        let entry_ref = aliases.pk_ref().0;
+        self.remove_pair(key, aliases.pk_ref())
+    }
+
+    /// Takes a pair on behalf of no document, as a flush does (ADR-0250 D9):
+    /// the whole ref goes, and what its documents yield is put back before
+    /// the tree is read. `owed` is the witness that the ref will be asked.
+    #[cfg(feature = "doc")]
+    pub(crate) fn take(&mut self, key: &[u8], owed: &crate::index_reconcile::OwedRef) -> bool {
+        self.remove_pair(key, owed.pk_ref())
+    }
+
+    fn remove_pair(&mut self, key: &[u8], PkRef(entry_ref): PkRef) -> bool {
         if self.root == NONE {
             return false;
         }
@@ -1665,6 +1676,12 @@ impl OrderedCursor {
     /// Cursor over the whole tree, in `(key, ref)` order.
     pub fn from_start() -> OrderedCursor {
         OrderedCursor { pos: CursorPos::Start, key_buf: Vec::new(), entry_ref: 0, hint: None }
+    }
+
+    /// Whether no pair was read through it yet.
+    #[cfg(feature = "doc")]
+    pub(crate) fn is_at_start(&self) -> bool {
+        matches!(self.pos, CursorPos::Start)
     }
 
     /// Cursor from `key`: `inclusive` starts at the first pair whose

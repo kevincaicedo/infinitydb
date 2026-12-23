@@ -105,9 +105,10 @@ pub enum RebuildRecheck {
 /// The phase of a store's indexes in a boot (ADR-0250 D6), one value a
 /// store. An op's found and fresh checks read the tree's state and not this:
 /// they are armed over a converged tree alone, and no boot replays over one.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum IndexReplay {
     /// No replay: a record applied opens no bracket, and a command's is its own.
+    #[default]
     Off,
     /// Before the checkpoint's footer: no tree is a holder yet, so a record
     /// opens no bracket.
@@ -123,6 +124,17 @@ impl IndexReplay {
         match self {
             IndexReplay::Tail => true,
             IndexReplay::Off | IndexReplay::Images => false,
+        }
+    }
+
+    /// Whether the death hook notes the ref of a document its bracket does
+    /// not cover (ADR-0250 D9).
+    pub(crate) fn notes(self) -> bool {
+        match self {
+            // The plants: a death in the phase is noted by nobody.
+            IndexReplay::Images => !cfg!(inf_canary_reconcile_death_unnoted),
+            IndexReplay::Tail => !cfg!(inf_canary_reconcile_tail_unnoted),
+            IndexReplay::Off => false,
         }
     }
 }

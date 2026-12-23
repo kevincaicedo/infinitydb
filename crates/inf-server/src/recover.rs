@@ -462,6 +462,7 @@ unit_phases! {
         Finish,
         Settle,
         HandOver,
+        Reconcile,
         Resume,
         Complete,
     }
@@ -566,6 +567,12 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         unit: "one parked replay death stamped, one listed or quarantined extent id seeded, one \
                revive rename, one probe group the ticket rebuild scans, with the slot it returns \
                settled, or one machine's hand-over with its drain's seal",
+    },
+    RecoveryUnit {
+        phase: UnitPhase::Reconcile,
+        entry: UnitEntry::None,
+        budgeted: true,
+        unit: "a run of 256 rows of one loaded index, or the documents of one ref whose rows it took",
     },
     RecoveryUnit {
         phase: UnitPhase::Resume,
@@ -784,6 +791,21 @@ pub enum RecoveryProgress {
     Complete,
 }
 
+/// The proof the index commit takes; a build with no document support loads
+/// no index and owes none.
+#[cfg(feature = "doc")]
+type IndexesReconciled = inf_store::Reconciled;
+#[cfg(not(feature = "doc"))]
+type IndexesReconciled = ();
+
+/// What the resume step finds.
+enum Resume {
+    /// A replayed log whose loaded indexes are the documents' own.
+    Log(IndexesReconciled),
+    /// A fresh cell, nothing replayed.
+    FreshCell,
+}
+
 /// Recovery phase (each `step` performs one bounded unit of the phase),
 /// over the filesystem `F`: its readers hold the boot readers' files.
 enum Phase<F: SegmentFs> {
@@ -843,10 +865,13 @@ enum Phase<F: SegmentFs> {
         stage: HandOverStage,
         then: ResumeFrom,
     },
+    /// The rows of the documents that died in this boot out of the loaded
+    /// index trees (ADR-0250 D9), under the step budget.
+    Reconcile,
     /// The sidecar commit, then the torn-tail resolution, begin guard,
     /// boot GC and rotor reopen — or a fresh cell's first segment; one step.
     Resume {
-        from: ResumeFrom,
+        from: Resume,
     },
     Complete,
 }
@@ -989,7 +1014,8 @@ pub struct Recovery<F: SegmentFs> {
     /// Sidecar boot loader (M4.5-S06, ADR-0078 D6): consumes tag-0x06
     /// sections during the ick phase, brackets the tail's records, and
     /// commits loaded trees at end of replay. Taken (once) on entering
-    /// the audit — the commit point.
+    /// the resume — the commit point. Opened before the first image, or the
+    /// first record of a log with no checkpoint; a fresh cell has none.
     #[cfg(feature = "doc")]
     sidecar: Option<inf_store::SidecarLoader>,
 }
@@ -1168,7 +1194,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             recovered_tiers: Vec::new(),
             tier_replay_checked: false,
             #[cfg(feature = "doc")]
-            sidecar: Some(inf_store::SidecarLoader::default()),
+            sidecar: None,
         }
     }
 
@@ -1213,9 +1239,11 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             // The end settle, the hand-over and the resume finish replay's
             // state: their time is the finish phase's (the board and `INFO`
             // decompose five phases).
-            Phase::Finish | Phase::Settle | Phase::HandOver { .. } | Phase::Resume { .. } => {
-                RecoverPhase::Finish
-            }
+            Phase::Finish
+            | Phase::Settle
+            | Phase::HandOver { .. }
+            | Phase::Reconcile
+            | Phase::Resume { .. } => RecoverPhase::Finish,
             Phase::Complete => RecoverPhase::Complete,
         }
     }
@@ -1270,6 +1298,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             Phase::Finish
             | Phase::Settle
             | Phase::HandOver { .. }
+            | Phase::Reconcile
             | Phase::Resume { .. }
             | Phase::Complete => self.segments.len() as u64,
         };
@@ -1346,6 +1375,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             Phase::Finish => self.step_finish(ks),
             Phase::Settle => self.step_settle(ks, budget_ref).map(|()| RecoveryProgress::Working),
             Phase::HandOver { stage, then } => self.step_hand_over(ks, stage, then, budget_ref),
+            Phase::Reconcile => {
+                self.step_reconcile(ks, budget_ref).map(|()| RecoveryProgress::Working)
+            }
             // The resume step reports `Working` and the *next* step
             // `Complete` (M4.5-S39d): the driver samples its clock around
             // every step, so its time is only attributable once a later
@@ -1398,6 +1430,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             Phase::Finish => UnitPhase::Finish,
             Phase::Settle => UnitPhase::Settle,
             Phase::HandOver { .. } => UnitPhase::HandOver,
+            Phase::Reconcile => UnitPhase::Reconcile,
             Phase::Resume { .. } => UnitPhase::Resume,
             Phase::Complete => UnitPhase::Complete,
         }
@@ -1528,13 +1561,14 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             MapThen::Replay
         };
         self.scan = Some(scan);
+        self.open_index_replay(ks, then);
         let walk = self.tier_map_walk(ks, then)?;
         if !walk.is_empty() {
             self.phase = Phase::TierMap { walk: Box::new(walk) };
             return Ok(RecoveryProgress::Working);
         }
         if then == MapThen::FreshCell {
-            self.step_resume(ks, ResumeFrom::FreshCell)?;
+            self.step_resume(ks, Resume::FreshCell)?;
             return Ok(RecoveryProgress::Complete);
         }
         self.phase = self.finish_tier_map(ks, walk.then())?;
@@ -1677,13 +1711,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// The step after the hand-over (one unit, outside the step budget): a
     /// recovered log commits the sidecar loader and resumes at its resume
     /// point; a fresh cell creates its first segment.
-    fn step_resume(&mut self, ks: &mut Keyspace, from: ResumeFrom) -> io::Result<()> {
+    fn step_resume(&mut self, ks: &mut Keyspace, from: Resume) -> io::Result<()> {
         match from {
-            ResumeFrom::Log => {
-                self.finish_index_replay(ks);
+            Resume::Log(reconciled) => {
+                self.finish_index_replay(ks, reconciled);
                 self.resume_log()
             }
-            ResumeFrom::FreshCell => {
+            Resume::FreshCell => {
                 let fs = self.fs.take().expect("fs present");
                 let rotor = if self.defer_boot_sync {
                     SegmentRotor::create_fresh_deferred(fs, self.log_dir.clone(), self.cfg.geometry)
@@ -1697,18 +1731,86 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
     }
 
-    /// End-of-replay sidecar commit (M4.5-S06, ADR-0078 D6), run once
+    /// The index loader, before the first image: from here a document that
+    /// dies has its ref noted (ADR-0250 D6). A log with no checkpoint loads
+    /// no tree, so its load ends at once and nothing is noted.
+    fn open_index_replay(&mut self, ks: &mut Keyspace, then: MapThen) {
+        #[cfg(feature = "doc")]
+        {
+            let mut sidecar = match then {
+                MapThen::FreshCell => return,
+                MapThen::Ckpt | MapThen::Replay => inf_store::SidecarLoader::open(ks),
+            };
+            if then == MapThen::Replay {
+                sidecar.finish_load(ks);
+            }
+            self.sidecar = Some(sidecar);
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            let _ = (ks, then);
+        }
+    }
+
+    /// Units of the index reconciliation under `budget`, then its proof to
+    /// the resume (ADR-0250 D9). A boot in which no document died ends here
+    /// at once.
+    #[cfg(feature = "doc")]
+    fn step_reconcile(&mut self, ks: &mut Keyspace, budget: &mut StepBudget) -> io::Result<()> {
+        use crate::limits::RECONCILE_CHARGE_BYTES;
+        let Some(sidecar) = self.sidecar.as_mut() else {
+            return Err(io_msg("a replayed log has no index loader".into()));
+        };
+        // Bound: each turn reads a run of rows or asks one ref, both finite.
+        loop {
+            match sidecar.reconcile(ks) {
+                inf_store::ReconcileStep::Working { bytes, charges } => {
+                    budget.charge(bytes.saturating_add(charges * RECONCILE_CHARGE_BYTES));
+                    if budget.spent() {
+                        self.phase = Phase::Reconcile;
+                        return Ok(());
+                    }
+                }
+                inf_store::ReconcileStep::Done(reconciled) => {
+                    let did = reconciled.report();
+                    if did.rows_read > 0 {
+                        inf_runtime::lines::say(format!(
+                            "cell {}: indexes reconciled with the documents that died in this boot: \
+                             {} rows read, {} refs taken, {} rows taken, {} put back, {} charges",
+                            self.cell,
+                            did.rows_read,
+                            did.refs_taken,
+                            did.rows_taken,
+                            did.rows_put_back,
+                            did.charges
+                        ));
+                    }
+                    self.phase = Phase::Resume { from: Resume::Log(reconciled) };
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// A build with no document support loads no index.
+    #[cfg(not(feature = "doc"))]
+    fn step_reconcile(&mut self, _: &mut Keyspace, _: &mut StepBudget) -> io::Result<()> {
+        self.phase = Phase::Resume { from: Resume::Log(()) };
+        Ok(())
+    }
+
+    /// End-of-replay sidecar commit (M4.5-S06, ADR-0250 D6), run once
     /// after the last replayed record: loaded trees are tail-caught-up — mark
     /// them converged + cell `Ready`, disarm replay maintenance, and
     /// log every per-index rebuild-vs-load decision (the was-ready
     /// downgrade loudly — L10). No-checkpoint boots commit an empty
     /// loader: every declaration records `rebuilt (no-sidecar)`.
-    fn finish_index_replay(&mut self, ks: &mut Keyspace) {
+    fn finish_index_replay(&mut self, ks: &mut Keyspace, reconciled: IndexesReconciled) {
         #[cfg(feature = "doc")]
         use inf_runtime::lines::say;
         #[cfg(feature = "doc")]
         if let Some(sidecar) = self.sidecar.take() {
-            for row in sidecar.commit_ready(ks) {
+            for row in sidecar.commit_ready(ks, reconciled) {
                 match row.decision {
                     inf_store::SidecarBootDecision::Loaded { entries } => say(format!(
                         "cell {}: index {}/{} sidecar loaded ({entries} entries; tail caught up)",
@@ -1730,7 +1832,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
         #[cfg(not(feature = "doc"))]
         {
-            let _ = ks;
+            let _ = (ks, reconciled);
         }
     }
 

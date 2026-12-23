@@ -150,6 +150,13 @@ impl CellIndexes {
             DeathHook::Masked(mask) => HookSet::Masked(mask),
         };
         let Some(root) = ctx.doc_root(dying) else { return DeathCharges::default() };
+        // Before the group's walk, which may end `Over`: in the images no
+        // tree is a holder, so that stop would stop nothing and the note be
+        // lost. The plant: `run_death_hook` notes, which the wheel's reap
+        // does not call.
+        if !cfg!(inf_canary_reconcile_wheel_unnoted) {
+            self.note_dead(hash);
+        }
         // The plant: a death stops the trees it should take its rows from.
         if cfg!(inf_canary_death_stops_trees) {
             self.hook_over();
@@ -171,6 +178,14 @@ impl CellIndexes {
         // above precede the first fill.
         self.scratch.release_death();
         spent
+    }
+
+    /// A document of `hash` dies in a boot, its bracket not covering it: its
+    /// ref is noted, whoever killed it (ADR-0250 D9).
+    pub(crate) fn note_dead(&mut self, hash: u64) {
+        if self.replay.notes() {
+            self.cell.noted().borrow_mut().note(PkRef::from_key_hash(hash));
+        }
     }
 
     /// A hook's `Over` (ADR-0227 D9): nothing can be decided on it, so every
@@ -398,7 +413,7 @@ fn walk_commit(
 
 /// The walked document's sorted keys into the tree, drawing what its
 /// reservation owns; every one is offered and weighed, a duplicate too.
-fn insert_walked(
+pub(super) fn insert_walked(
     index: &mut Measured<'_>,
     scratch: &MaintScratch,
     hash: u64,

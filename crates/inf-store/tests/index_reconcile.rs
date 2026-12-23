@@ -31,8 +31,10 @@ use inf_store::{
     AttachState, BackfillBudget, CheckpointImage, DeathRun, ExpireCond, ExpiryBudget,
     INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec,
     IndexState, InternalDeadline, JsonLogDecision, JsonScalarPatch, JsonSetOptions, KeyHasher,
-    Keyspace, LogFullImage, NoSpill, NsMode, NsSpec, OrderedCursor, SetOptions, SidecarBootRow,
-    SidecarLoader, StoreConfig, StoreMut, WalkCursor, WallAnchor, drive_record, index_key_encode,
+    Keyspace, LogFullImage, NoSpill, NsMode, NsSpec, OrderedCursor, ReconcileBounds,
+    ReconcileReport, ReconcileStep, SetOptions, SidecarBootDecision, SidecarBootRow, SidecarLoader,
+    SidecarRebuildReason, StoreConfig, StoreMut, WalkCursor, WallAnchor, drive_record,
+    index_key_encode,
 };
 use proptest::prelude::*;
 
@@ -49,14 +51,18 @@ const ORIGIN_MS: u64 = 1_000;
 /// have their own.
 const KEYS: usize = 4;
 
+/// Ids from here on share one ref, another than 0's and 1's.
+const FAMILY: usize = 100;
+
 fn key(id: usize) -> Vec<u8> {
-    if id >= 2 {
+    if (2..FAMILY).contains(&id) {
         return format!("k:{id}").into_bytes();
     }
+    let member = if id >= FAMILY { id - FAMILY } else { id };
     let mut key = inf_store::COLLISION_KEY_PREFIX.to_vec();
     key.extend_from_slice(&0x9E37_79B9_7F4A_7C15u64.to_le_bytes());
-    key.extend_from_slice(&7u64.to_le_bytes());
-    key.extend_from_slice(&[b'a' + id as u8; 16]);
+    key.extend_from_slice(&(id / FAMILY).to_le_bytes());
+    key.extend_from_slice(&[b'a' + member as u8; 16]);
     key
 }
 
@@ -245,7 +251,9 @@ struct Writer {
 struct Node {
     ks: Keyspace,
     now_ms: u64,
-    log: Vec<Vec<u8>>,
+    /// The life that stages, as its frames' epoch says.
+    life: u32,
+    log: Vec<(u32, Vec<u8>)>,
     writer: Option<Writer>,
     file: Option<File>,
 }
@@ -262,7 +270,7 @@ fn full_of(decision: JsonLogDecision) -> (Value, Option<u64>) {
 impl Node {
     fn new() -> Node {
         let (ks, log) = (live_keyspace(), Vec::new());
-        Node { ks, now_ms: ORIGIN_MS, log, writer: None, file: None }
+        Node { ks, now_ms: ORIGIN_MS, life: 1, log, writer: None, file: None }
     }
 
     fn now(&self) -> Nanos {
@@ -272,7 +280,7 @@ impl Node {
     fn stage(&mut self, record: &RecordView<'_>) {
         let mut bytes = Vec::new();
         record.encode_into(&mut bytes);
-        self.log.push(bytes);
+        self.log.push((self.life, bytes));
     }
 
     /// A write as its command runs it: bracketed, the guard held around it.
@@ -570,12 +578,20 @@ struct Boot {
     /// Before the boot's step `i`, the running clock moves by this many
     /// milliseconds and the wheel fires; `None`, neither. Read in a circle.
     wheel: Vec<Option<u8>>,
+    /// Bounds and filter bits other than the shipped ones.
+    narrow: Option<(ReconcileBounds, Option<u32>)>,
 }
 
 impl Boot {
     fn at(clock_ms: i16) -> Boot {
-        Boot { clock_ms, fresh_origin: true, wheel: vec![None] }
+        Boot { clock_ms, fresh_origin: true, wheel: vec![None], narrow: None }
     }
+}
+
+/// Units of one row over a filter of 64 bits, so that refs nobody noted are
+/// taken too: `refs` a store and `charges` a cell at most.
+fn narrow(refs: u64, charges: u64) -> Option<(ReconcileBounds, Option<u32>)> {
+    Some((ReconcileBounds { refs, charges, run_rows: 1 }, Some(6)))
 }
 
 /// A boot under way: replay's clock is fixed, the running one moves.
@@ -639,9 +655,18 @@ fn sections_of(file: &File) -> (MemFs, std::path::PathBuf) {
     (fs, dir.join(ick_file_name(1)))
 }
 
+/// What a boot decided, what its walk did, and SC2 with SC3.
+struct Booted {
+    rows: Vec<SidecarBootRow>,
+    report: ReconcileReport,
+    /// Documents of ADR-0043 A1's three readings.
+    findings: (u64, u64, u64),
+    verdict: Result<(), String>,
+}
+
 /// Boots `node`'s file and log, and judges each tree at its commit, after
 /// the rebuilds the boot asked, and once every dated document has died.
-fn boot(node: &Node, boot: &Boot) -> (Vec<SidecarBootRow>, Result<(), String>) {
+fn boot(node: &Node, boot: &Boot) -> Booted {
     let none = File::default();
     let file = node.file.as_ref().unwrap_or(&none);
     let unix_ms = node.now_ms.saturating_add_signed(i64::from(boot.clock_ms));
@@ -656,7 +681,10 @@ fn boot(node: &Node, boot: &Boot) -> (Vec<SidecarBootRow>, Result<(), String>) {
     let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
     ks.seed_catalog(&node.ks.export_catalog(100).with_index(index), &census).expect("seed");
     let mut booting = Booting { ks, boot, anchor, now, running: now, steps: 0 };
-    let mut loader = SidecarLoader::default();
+    let mut loader = SidecarLoader::open(&mut booting.ks);
+    if let Some((bounds, bits)) = boot.narrow {
+        loader.reconcile_for_tests(&booting.ks, bounds, bits);
+    }
     for image in &file.images {
         booting.replay(image);
     }
@@ -681,12 +709,24 @@ fn boot(node: &Node, boot: &Boot) -> (Vec<SidecarBootRow>, Result<(), String>) {
     .expect("the file loads");
     booting.tick();
     loader.finish_load(&mut booting.ks);
-    for record in &node.log[file.begin..] {
+    // The begin marker heads the tail, in the checkpoint's own life.
+    booting.ks.replay_frame(1);
+    for (life, record) in &node.log[file.begin..] {
+        booting.ks.replay_frame(*life);
         booting.replay(record);
     }
+    let reconciled = loop {
+        booting.tick();
+        if let ReconcileStep::Done(reconciled) = loader.reconcile(&mut booting.ks) {
+            break reconciled;
+        }
+    };
     booting.tick();
-    let rows = loader.commit_ready(&mut booting.ks);
-    (rows, judge(booting))
+    let report = reconciled.report();
+    let found = booting.ks.replay_findings();
+    let findings = (found.rebased_docs, found.merged_docs, found.unfit_deltas);
+    let rows = loader.commit_ready(&mut booting.ks, reconciled);
+    Booted { rows, report, findings, verdict: judge(booting) }
 }
 
 fn judge(booting: Booting<'_>) -> Result<(), String> {
@@ -783,13 +823,209 @@ fn each_named_history_boots_to_the_documents_rows() {
         steps.iter().for_each(|step| node.step(step));
         assert!(node.file.is_some(), "{name}: the checkpoint was published");
         for fresh_origin in [true, false] {
-            let (_, verdict) = boot(&node, &Boot { fresh_origin, ..clocks.clone() });
-            if let Err(fault) = verdict {
-                red.push(format!("{name}, a fresh origin {fresh_origin}: {fault}"));
+            for narrow in [None, narrow(u64::MAX, u64::MAX)] {
+                let booted = boot(&node, &Boot { fresh_origin, narrow, ..clocks.clone() });
+                if let Err(fault) = booted.verdict {
+                    let filter = if narrow.is_some() { "narrow" } else { "shipped" };
+                    red.push(format!(
+                        "{name}, a fresh origin {fresh_origin}, the filter {filter}: {fault}"
+                    ));
+                }
             }
         }
     }
     assert!(red.is_empty(), "{} red: {}", red.len(), red.join("\n"));
+}
+
+fn play(steps: &[Step]) -> Node {
+    let mut node = Node::new();
+    steps.iter().for_each(|step| node.step(step));
+    node
+}
+
+fn reasons(booted: &Booted) -> Vec<Option<SidecarRebuildReason>> {
+    let reason = |row: &SidecarBootRow| match row.decision {
+        SidecarBootDecision::Loaded { .. } => None,
+        SidecarBootDecision::Rebuilt { reason } => Some(reason),
+    };
+    booted.rows.iter().map(reason).collect()
+}
+
+/// A file of this build, its tail continued by an earlier build that had
+/// dropped a patch (ADR-0043 A1.3): its deltas name the versions and lengths
+/// of documents that build held, and replay makes others of them. The rows
+/// are the documents' that replay makes, whether they stand or die.
+#[test]
+fn a_tail_an_earlier_build_continued_leaves_the_documents_rows() {
+    // The shape, whether life 1 patched the document behind its image, and
+    // life 2's delta: its path, and the versions it names past the image's.
+    let shapes = [
+        ("a deadline counted as a version", false, "$.n", 1, (1, 0, 0)),
+        ("a patch dropped, the next applied", true, "$.n", 1, (0, 1, 0)),
+        ("a patch dropped, the next unfit", true, "$.gone", 1, (0, 1, 1)),
+    ];
+    for (name, patched, path, past, findings) in shapes {
+        let mut steps = vec![Step::Set(0, 2, 7, "a"), Step::Expire(0, 2, 200), Step::Begin];
+        steps.extend([Step::Images(9), Step::Images(9)]);
+        steps.extend(vec![Step::Rows(9); 4]);
+        if patched {
+            steps.push(Step::Add(0, 2, 100));
+        }
+        let mut node = play(&steps);
+        let image = node.file.as_ref().expect("published").images[0].clone();
+        let (record, _) = decode_record(&image).expect("staged");
+        let RecordView::DocFull { ns, key, lineage, version, idoc } = record else {
+            panic!("the document's image: {record:?}")
+        };
+        let program = compile(path.as_bytes()).expect("path");
+        let mut operand = Vec::new();
+        let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+        node.life = 2;
+        node.stage(&RecordView::DocDelta {
+            ns,
+            key,
+            lineage,
+            base_version: version + past,
+            match_count: 1,
+            post_len: idoc.len() as u32,
+            opcode,
+            program: program.as_bytes(),
+            operand: &operand,
+        });
+        for clock_ms in [0, 300] {
+            let booted = boot(&node, &Boot::at(clock_ms));
+            assert_eq!(booted.verdict, Ok(()), "{name}, {clock_ms} ms on");
+            if clock_ms == 0 {
+                assert_eq!(booted.findings, findings, "VACUOUS: {name}");
+            }
+            assert_eq!(reasons(&booted), [None; 4], "{name}");
+        }
+    }
+}
+
+/// A dead document's ref can be a live one's: the row both held stays, the
+/// row the dead one held alone goes, and every member that stands gets its
+/// own rows back.
+#[test]
+fn a_dead_document_leaves_its_live_aliases_their_rows() {
+    let cut = [Step::Begin, Step::Images(9), Step::Images(9)];
+    let rows = vec![Step::Rows(9); 4];
+    // The living alias holds the dead one's value, or another.
+    for (alias, gone) in [(7, 0), (8, 1)] {
+        let mut steps = vec![Step::Set(0, 0, 7, "a"), Step::Expire(0, 0, 10)];
+        steps.push(Step::Set(0, 1, alias, "a"));
+        steps.extend(cut.iter().chain(&rows).cloned());
+        let booted = boot(&play(&steps), &Boot::at(50));
+        assert_eq!(booted.verdict, Ok(()), "the alias holds {alias}");
+        let ReconcileReport { refs_taken, rows_taken, rows_put_back, .. } = booted.report;
+        assert_eq!(refs_taken, 1);
+        assert_eq!(rows_taken - rows_put_back, gone, "the alias holds {alias}");
+    }
+    // Two living members of a ref the narrow filter takes for a dead one.
+    let mut steps = vec![Step::Set(0, 0, 1, "ab"), Step::Set(0, 1, 2, "bc")];
+    steps.extend([Step::Set(1, 0, 3, "a"), Step::Expire(1, 0, 10)]);
+    steps.extend(cut.iter().chain(&rows).cloned());
+    let booted = boot(&play(&steps), &Boot { narrow: narrow(99, 9_999), ..Boot::at(50) });
+    assert_eq!(booted.verdict, Ok(()), "both members stand");
+    assert_eq!((booted.report.refs_taken, booted.report.rows_put_back), (2, 5));
+}
+
+/// A group past its enumeration's bound: the death is noted before the
+/// enumeration refuses, so the walk stops that store and commits none of its
+/// trees; and where the wheel's own hook stops it first, its cause stands.
+#[test]
+fn a_group_too_large_to_ask_commits_no_tree_of_its_store() {
+    use SidecarRebuildReason::{Degraded, Unreconciled};
+    const MEMBERS: usize = 10;
+    let mut stopped = 0;
+    for dated in 0..MEMBERS {
+        let mut steps = vec![Step::Set(0, 2, 90, "a"), Step::Expire(0, 2, 10)];
+        for member in 0..MEMBERS {
+            steps.push(Step::Set(0, FAMILY + member, member as i8, "a"));
+        }
+        steps.push(Step::Expire(0, FAMILY + dated, 20));
+        steps.extend([Step::Begin, Step::Images(99), Step::Images(99)]);
+        steps.extend(vec![Step::Rows(99); 4]);
+        let node = play(&steps);
+        let booted = boot(&node, &Boot::at(50));
+        assert_eq!(booted.verdict, Ok(()), "member {dated} dies at its image");
+        assert_eq!(reasons(&booted), [Some(Unreconciled), Some(Unreconciled), None, None]);
+        // The wheel reaps it in the walk: before its images, 26 records, the
+        // four sections, the footer and the tail's 0 records.
+        let steps_before = node.file.as_ref().expect("published").images.len() + 4 + 1 + 1;
+        let mut wheel = vec![None; 64];
+        wheel[steps_before] = Some(15);
+        let booted = boot(&node, &Boot { wheel, narrow: narrow(99, 9_999), ..Boot::at(12) });
+        assert_eq!(booted.verdict, Ok(()), "member {dated} dies in the walk");
+        stopped += u32::from(reasons(&booted)[0] == Some(Degraded));
+    }
+    assert_eq!(stopped, MEMBERS as u32, "VACUOUS: the wheel's hook stopped no store");
+}
+
+/// Falsifier 1's bounds, each at its edge: the store that crosses one is
+/// rebuilt whole, and the store after it is walked on its own.
+#[test]
+fn a_bound_crossed_commits_no_tree_of_its_store() {
+    use SidecarRebuildReason::Unreconciled;
+    let mut steps = Vec::new();
+    for id in 2..7 {
+        steps.extend([Step::Set(0, id, id as i8, "ab"), Step::Expire(0, id, 10)]);
+    }
+    steps.extend([Step::Set(1, 2, 1, "a"), Step::Expire(1, 2, 10)]);
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(99); 4]);
+    let node = play(&steps);
+    let with = |refs, charges| {
+        let bounds = ReconcileBounds { refs, charges, run_rows: 256 };
+        let booted = boot(&node, &Boot { narrow: Some((bounds, Some(26))), ..Boot::at(50) });
+        assert_eq!(booted.verdict, Ok(()), "refs {refs}, charges {charges}");
+        booted
+    };
+    let whole = with(5, u64::MAX);
+    assert_eq!(reasons(&whole), [None; 4], "five refs are at the bound");
+    assert_eq!((whole.report.refs_taken, whole.report.rows_put_back), (6, 0));
+    let refs = with(4, u64::MAX);
+    assert_eq!(reasons(&refs), [Some(Unreconciled), Some(Unreconciled), None, None]);
+    let charges = with(5, whole.report.charges - 1);
+    assert_eq!(reasons(&charges), [None, None, Some(Unreconciled), Some(Unreconciled)]);
+    // The filter's memory refused: which documents died is unknown.
+    let bounds = ReconcileBounds { refs: 99, charges: u64::MAX, run_rows: 256 };
+    let lost = boot(&node, &Boot { narrow: Some((bounds, None)), ..Boot::at(50) });
+    assert_eq!(lost.verdict, Ok(()));
+    assert_eq!(reasons(&lost), [Some(Unreconciled); 4]);
+}
+
+/// An evaluation's charges count beside the rows it moves: a document of
+/// 1,000 elements under an index of one row pays for its walk.
+#[test]
+fn a_document_s_evaluation_counts_among_the_charges() {
+    let mut node = Node::new();
+    let tags: Vec<String> = (0..1_000).map(|tag| format!("\"{tag:04}\"")).collect();
+    node.set_document(STORES[0], &key(0), &json(&format!(r#"{{"n":1,"t":[{}]}}"#, tags.join(","))));
+    node.step(&Step::Set(0, 1, 2, "a"));
+    node.step(&Step::Expire(0, 1, 10));
+    node.publish();
+    let booted = boot(&node, &Boot { narrow: narrow(99, u64::MAX), ..Boot::at(50) });
+    assert_eq!(booted.verdict, Ok(()));
+    let ReconcileReport { refs_taken, rows_taken, rows_put_back, charges, .. } = booted.report;
+    assert_eq!((rows_taken, rows_put_back), (1_003, 1_001));
+    // A key of at most 16 bytes weighs 21, a ref asked 20.
+    let moved = 21 * (rows_taken + rows_put_back) + 20 * refs_taken;
+    assert!(charges >= moved + 1_000, "{charges} charges, {moved} for the rows moved");
+}
+
+/// A boot in which no document died, or only by a record whose bracket covers
+/// it, notes nothing and walks nothing.
+#[test]
+fn a_death_its_bracket_covers_is_not_noted() {
+    let mut steps = vec![Step::Set(0, 2, 7, "a"), Step::Set(0, 3, 8, "b"), Step::Begin];
+    steps.extend([Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    steps.extend([Step::Delete(0, 2), Step::Set(0, 3, 9, "c"), Step::Expire(0, 3, 200)]);
+    let booted = boot(&play(&steps), &Boot::at(50));
+    assert_eq!(booted.verdict, Ok(()));
+    assert_eq!(reasons(&booted), [None; 4]);
+    assert_eq!(booted.report, ReconcileReport::default(), "a walk over trees nobody left stale");
 }
 
 // ---- the draws -------------------------------------------------------------
@@ -815,11 +1051,15 @@ fn step() -> impl Strategy<Value = Step> {
 
 fn clocks() -> impl Strategy<Value = Boot> {
     let wheel = prop::collection::vec(prop::option::weighted(0.4, 0u8..30), 1..24);
-    (-60i16..90, any::<bool>(), wheel).prop_map(|(clock_ms, fresh_origin, wheel)| Boot {
-        clock_ms,
-        fresh_origin,
-        wheel,
-    })
+    let bounds = prop_oneof![
+        1 => Just(None),
+        2 => Just(narrow(u64::MAX, u64::MAX)),
+        // The bounds' leg: stores stop in either half.
+        2 => (1u64..6, 20u64..900).prop_map(|(refs, charges)| narrow(refs, charges)),
+    ];
+    (-60i16..90, any::<bool>(), wheel, bounds).prop_map(
+        |(clock_ms, fresh_origin, wheel, narrow)| Boot { clock_ms, fresh_origin, wheel, narrow },
+    )
 }
 
 proptest! {
@@ -840,7 +1080,7 @@ proptest! {
             node.publish();
         }
         tail.iter().for_each(|step| node.step(step));
-        let (_, verdict) = boot(&node, &clocks);
-        prop_assert!(verdict.is_ok(), "{}", verdict.unwrap_err());
+        let booted = boot(&node, &clocks);
+        prop_assert!(booted.verdict.is_ok(), "{}", booted.verdict.unwrap_err());
     }
 }

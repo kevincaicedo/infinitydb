@@ -516,6 +516,7 @@ fn step_under_budget(budget: u64) -> Vec<String> {
             | UnitPhase::CkptEnd
             | UnitPhase::Audit
             | UnitPhase::Probe
+            | UnitPhase::Reconcile
             | UnitPhase::Resume
             | UnitPhase::Complete => {
                 assert_eq!(
