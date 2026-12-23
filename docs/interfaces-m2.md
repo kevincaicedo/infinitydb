@@ -1881,7 +1881,10 @@ count the arrivals that found it full.
   this boot discarded behind a hole or a gap in a cell's log, summed over the
   cells (`RecoverStats::beyond_frames_discarded`; ADR-0031 D4, ADR-0243 D6).
   No surviving frame says a barrier covered them. The cell's recovered line
-  says its own count beside "torn tail truncated at". The next boot reads 0.
+  says its own count beside "torn tail truncated at". Frames behind
+  a gap go with their segment, so the next boot reads 0. Frames behind a hole
+  in the segment the log resumes in stay until a write stands over them: a
+  boot ahead of that counts them again.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The
