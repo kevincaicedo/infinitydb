@@ -12,9 +12,10 @@
 //!    second meets the count's clause and must be refused, 40 s long. Then one client, drawn,
 //!    falls silent, and 16 s and a Keep's way later an open must be served.
 //! 2. **Bytes.** One client, as slow, waits behind its own head for a document that is then set
-//!    again, so its streams hold the old version, charged to the retained account; an open a
-//!    second asks for bytes of its own that fit only over that version, and must be refused, 40 s
-//!    long. The client then reads its replies whole.
+//!    again, so its streams hold the old version, charged to the retained account, whose cap is
+//!    that charge; an open a second whose options are bytes of its own fits only in that
+//!    version's place and must be refused, 40 s long. The client then reads its replies whole. The
+//!    same open is served first over an empty account.
 //!
 //! The oracles read the sockets and nothing of the design: `stream.live_reader_kept`, no
 //! connection whose client took a send within 10 s is closed, no open is served over it, and its
@@ -58,9 +59,6 @@ const GAP_MS: u64 = 9_900;
 /// A Keep's way there and its answer's back with every slot held, and one pause in each.
 const WAY_MS: u64 = 4_000;
 const HELD_MS: u64 = 40_000;
-/// The retained schedule's cap over the held version, less than an open's own bytes.
-const ROOM_BYTES: u64 = 8 << 10;
-
 type Plane = ServerPlane<NoopObserver, StdSegmentFs>;
 
 /// What the schedules reached.
@@ -330,30 +328,61 @@ fn count(run: &mut Run, key: &[u8], reply: &[u8], opener: RawFd) {
     run.judge_live(reply);
 }
 
-/// The retained bytes' clause: a version set again under a client's waiting streams.
-fn bytes(run: &mut Run, key: &[u8], (old, new): (&[u8], &[u8]), sockets: (RawFd, RawFd)) {
-    let (writer, opener) = sockets;
-    run.next_pause_ms = u64::MAX;
+/// Two replies of `key`, whose version is `old`, asked for by one slow client, and the document set
+/// to `new` under them; the bytes the owner charges for the version they hold.
+fn held(run: &mut Run, key: &[u8], new: &[u8], writer: RawFd) -> u64 {
     run.slow_clients(1, 2, key);
     let set = run.ask(OWNER, writer, &[b"JSON.SET", key, b"$", new], 5);
-    let charged = run.cells[OWNER].plane.reply_retained_for_sim().charge_bytes;
-    if set != b"+OK\r\n" || charged < old.len() as u64 {
-        return run.red("VACUOUS nothing-held", format!("{charged} bytes charged"));
+    if set != b"+OK\r\n" {
+        run.red("VACUOUS not-set", String::from_utf8_lossy(&set).into_owned());
     }
-    run.cells[OWNER].plane.set_reply_retained_cap_for_sim(charged + ROOM_BYTES);
-    run.next_pause_ms = run.stall_ms + run.rng.next_u64() % 4_000;
-    run.refused_for(opener, &[b"JSON.GET", key, b"INDENT", b"  "], old, 1);
-    // It reads all: its replies are the version it asked for, whole.
-    for _ in 0..400 {
+    run.cells[OWNER].plane.reply_retained_for_sim().charge_bytes
+}
+
+/// Every client reads all it is sent, each its two replies of `reply`, until the owner holds
+/// nothing.
+fn read_whole(run: &mut Run, reply: &[u8]) {
+    for _ in 0..1_000 {
         for client in &mut run.clients {
             client.next_ms = client.next_ms.map(|_| 0);
         }
         run.step();
     }
-    run.judge_live(old);
-    let read = run.clients.last().map_or(0, |client| client.read.len());
-    if run.violations.is_empty() && read != 2 * old.len() {
-        run.red("stream.live_reader_kept", format!("{read} bytes read of two replies"));
+    run.judge_live(reply);
+    let charged = run.cells[OWNER].plane.reply_retained_for_sim().charge_bytes;
+    let read: usize = run.clients.iter().map(|client| client.read.len()).sum();
+    if run.violations.is_empty() && (read, charged) != (2 * reply.len(), 0) {
+        let text = format!("{read} bytes read of two replies, {charged} charged at their end");
+        run.red("stream.live_reader_kept", text);
+    }
+    run.clients.clear();
+}
+
+/// The retained bytes' clause: a version set again under a client's waiting streams.
+fn bytes(run: &mut Run, key: &[u8], docs: [&(Vec<u8>, Vec<u8>); 2], sockets: (RawFd, RawFd)) {
+    let ([(old, reply), (new, _)], (writer, opener)) = (docs, sockets);
+    let own: [&[u8]; 4] = [b"JSON.GET", key, b"INDENT", b"        "];
+    let charge = held(run, key, new, writer);
+    read_whole(run, reply);
+    run.ask(OWNER, writer, &[b"JSON.SET", key, b"$", old], 5);
+    if charge < old.len() as u64 || !run.violations.is_empty() {
+        return run.red("VACUOUS nothing-held", format!("{charge} bytes charged"));
+    }
+    run.cells[OWNER].plane.set_reply_retained_cap_for_sim(charge);
+    if run.ask(0, opener, &own, reply.len()) != *reply {
+        return run.red("VACUOUS never-served", "the open is refused by an empty account".into());
+    }
+    while run.cells[OWNER].plane.reply_retained_for_sim().charge_bytes > 0 {
+        run.step();
+    }
+    let charged = held(run, key, new, writer);
+    if charged != charge {
+        return run.red("VACUOUS room-left", format!("{charged} bytes charged of {charge}"));
+    }
+    run.next_pause_ms = run.stall_ms + run.rng.next_u64() % 4_000;
+    run.refused_for(opener, &own, reply, 1);
+    if run.violations.is_empty() {
+        read_whole(run, reply);
     }
 }
 
@@ -365,23 +394,21 @@ pub fn run_reply_keep_scenario(seed: u64) -> ReplyKeepReport {
     let mut keys = (0..).map(|i| format!("kept-{i}").into_bytes());
     let key =
         keys.find(|key| router.cell_of(SlotRouter::slot_of(key)) == CellId(1)).expect("a key");
-    let ((old, reply), (new, _)) = (document('o'), document('n'));
+    let (old, new) = (document('o'), document('n'));
     let (writer, opener) = (run.connect(OWNER), run.connect(0));
     for fd in [writer, opener] {
         let cell = if fd == writer { OWNER } else { 0 };
         run.cells[cell].net.borrow_mut().set_read_window(fd, usize::MAX);
     }
-    let set = run.ask(OWNER, writer, &[b"JSON.SET", &key, b"$", &old], 5);
+    let set = run.ask(OWNER, writer, &[b"JSON.SET", &key, b"$", &old.0], 5);
     if set != b"+OK\r\n" {
         run.red("VACUOUS not-stored", String::from_utf8_lossy(&set).into_owned());
     }
     // The bytes' schedule first: the count's leaves S streams open.
-    bytes(&mut run, &key, (&reply, &new), (writer, opener));
+    bytes(&mut run, &key, [&old, &new], (writer, opener));
     if run.violations.is_empty() {
-        run.clients.clear();
         run.next_pause_ms = u64::MAX;
-        let (_, reply) = document('n');
-        count(&mut run, &key, &reply, opener);
+        count(&mut run, &key, &new.1, opener);
     }
     run.reached.keeps = run.cells[0].node.reply_stream_keeps.get();
     let KeepReached { keeps, refused_late, pauses, .. } = run.reached;
