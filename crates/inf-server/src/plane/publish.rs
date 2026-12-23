@@ -1213,15 +1213,14 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let caps = shared.knobs.get().cob_pubsub;
     let mut conns = shared.conns.borrow_mut();
     let Some(receiver) = conns.receiver(target) else { return false };
-    let delivery = match receiver.delivery(defer) {
-        // The client closes at the sweep of its mark: nothing more is held
-        // for it, and it counts until then, as Redis counts a client to be
-        // closed (ADR-0249 D10).
-        Delivery::Push | Delivery::HoldOwn if to_be_killed(&shared.node, &receiver) => {
-            Delivery::CountedUnwritten
-        }
-        delivery => delivery,
-    };
+    let mut delivery = receiver.delivery(defer);
+    let written = matches!(delivery, Delivery::Push | Delivery::HoldOwn);
+    // The client closes at the sweep of its mark: nothing more is held for
+    // it, and it counts until then, as Redis counts a client to be closed
+    // (ADR-0249 D10).
+    if written && to_be_killed(&shared.node, &receiver) {
+        delivery = Delivery::CountedUnwritten;
+    }
     match delivery {
         Delivery::Gone => {}
         Delivery::HoldOwn => receiver.hold_own(deferred, write),
