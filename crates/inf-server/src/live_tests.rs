@@ -515,36 +515,30 @@ fn a_full_window_lists_every_page() {
     }
 }
 
-/// A list gives every buffer it took back to the asking cell's pool: its own walk's pages, its
-/// peers' last ones and its two bodies. Control: the same cell's `GET`s.
+/// A list gives back to the asking cell's pool every buffer it took: its walk's spent pages, the
+/// last one, and its body. The pool begins with more than a list takes, or a buffer lost would be
+/// made anew at the next take and the level read the same.
 #[test]
 fn a_list_gives_its_buffers_back() {
+    const POOLED: usize = 64;
     for kind in KINDS {
-        for cells in [1u16, 2] {
-            let mut rig = Rig::new(cells);
-            for cell in 0..usize::from(cells) {
-                let mut client =
-                    Client::connect(&mut rig, cell, 100 + cell as RawFd, Protocol::Resp3);
-                // Short of a pooled buffer's bound, all of them.
-                let names: Vec<Vec<u8>> =
-                    (0..300).map(|n| format!("{n:03}").into_bytes()).collect();
-                subscribed(&mut rig, &mut client, kind, &names);
-            }
-            let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
-            let ask = lists(kind);
-            let get: &[&[u8]] = &[b"GET", b"k"];
-            let pooled = [ask.as_slice(), get].map(|command| {
-                let mut pooled = || {
-                    asked(&mut rig, &mut asker, command);
-                    rig.cells[0].plane.shared.reply_pool.borrow().len()
-                };
-                let warm = (0..4).map(|_| pooled()).last();
-                (warm, (0..8).map(|_| pooled()).last())
-            });
-            for (warm, after) in pooled {
-                assert_eq!(warm, after, "live-buffer-lost: {kind:?}, {cells} cells");
-            }
+        let mut rig = Rig::new(1);
+        let mut client = Client::connect(&mut rig, 0, 100, Protocol::Resp3);
+        // Two pages, and a reply within a pooled buffer's bound.
+        let names: Vec<Vec<u8>> = (0..300).map(|n| format!("{n:03}").into_bytes()).collect();
+        subscribed(&mut rig, &mut client, kind, &names);
+        let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
+        asked(&mut rig, &mut asker, &lists(kind));
+        for _ in 0..POOLED {
+            rig.cells[0].plane.shared.recycle_reply_buf(Vec::with_capacity(16));
         }
+        let level = |rig: &Rig| rig.cells[0].plane.shared.reply_pool.borrow().len();
+        let before = level(&rig);
+        assert!(before >= POOLED, "engagement: {before}");
+        for _ in 0..8 {
+            asked(&mut rig, &mut asker, &lists(kind));
+        }
+        assert_eq!(level(&rig), before, "live-buffer-lost: {kind:?}");
     }
 }
 
