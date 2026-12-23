@@ -614,8 +614,9 @@ fn main() {
             println!(
                 "inf-sim: m4-recovery seed {seed:#x}: {} lives, {} refs, {} images, {} tail \
                  records, {} cut-before-publish, {} flush-lag, {} keys audited, {} live-set \
-                 entries ({} restored onto a longer file), {} relocations, {} retired, {} unlinked, {} left-to-boot-gc, \
-                 {} blobs, {} orphans-planted, {} blob-reclaims, shadow {} opened / {} open at a \
+                 entries ({} restored onto a longer file), {} relocations, {} retired, {} \
+                 unlinked, {} left-to-boot-gc, {} blobs, {} orphans-planted, {} blob-reclaims, \
+                 shadow {} opened / {} open at a \
                  cut / {} re-formed / {} same-key / {} collision, {} collide-ops, {} \
                  settled-at-boot, \
                  {} drain-checks, {} multi-ticket winners / {} DELs, {} twin-origin rows / {} \
@@ -1718,9 +1719,10 @@ impl Fold for RecoveryFold {
         format!(
             "refs={refs} images={images} cut_before_publish={cuts_before} \
              flush_lag_lives={flush_lag} live_set_entries={live_entries} \
-             longer_files_restored={longer_files} relocations={relocations} files_retired={files_retired} \
-             files_unlinked={files_unlinked} unlinks_boot_gc={boot_gc} \
-             blobs={blobs} blob_orphans={blob_orphans} blob_reclaims={blob_reclaims} \
+             longer_files_restored={longer_files} relocations={relocations} \
+             files_retired={files_retired} files_unlinked={files_unlinked} \
+             unlinks_boot_gc={boot_gc} blobs={blobs} blob_orphans={blob_orphans} \
+             blob_reclaims={blob_reclaims} \
              shadow_opened={shadow_opened} shadow_at_cut={shadow_at_cut} \
              shadow_reformed={shadow_reformed} shadow_same_key={shadow_same_key} \
              shadow_collision={shadow_collision} shadow_collide_ops={shadow_collide_ops} \

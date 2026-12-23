@@ -1950,7 +1950,8 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
 /// as a ref) and bucket the slots by catalogue file. A recovered file's
 /// slot count must equal its bucket exactly, and its dead bytes lie between
 /// what its entry in the published image gives and what the records its slots
-/// name leave (ADR-0247 A1; restored byte-exact means fully dead). A file a demoting boot sealed (ADR-0174 D5) answers by bytes:
+/// name leave (ADR-0247 A1; restored byte-exact means fully dead). A file a
+/// demoting boot sealed (ADR-0174 D5) answers by bytes:
 /// byte-exact, its live bytes equal to the lengths of the records its
 /// slots name, read from the tier bytes — the dead-byte census. A boot
 /// that wrote no tier file walks from the manifested watermark; one that
