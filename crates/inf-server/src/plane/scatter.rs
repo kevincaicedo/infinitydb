@@ -2,6 +2,7 @@
 //! `KEYS`, `SCAN`, `RANDOMKEY`, `MSETNX`, the cross-cell `MOVE` (ADR-0110)
 //! — and the typed reply parsers the folds and `exec` share.
 
+use super::stream_consumer::HeldEntry;
 use super::*;
 
 // ---- fabric-program helpers (M1-S02) -------------------------------------------
@@ -356,10 +357,10 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     db: u16,
     scope: ScatterScope,
     argv: &[&[u8]],
-    opener: Option<Opener>,
+    entry: Option<HeldEntry<'_, O, F>>,
 ) -> PendingReply<'u> {
-    let sent = match opener {
-        Some(opener) => send_streamed(shared, units, owner, proto, db, scope, argv, opener).await,
+    let sent = match entry {
+        Some(entry) => send_streamed(shared, units, owner, proto, db, scope, argv, entry).await,
         None => scatter_send(shared, units, owner, proto, db, scope, argv).await,
     };
     match sent {

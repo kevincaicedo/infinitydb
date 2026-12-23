@@ -15,7 +15,7 @@ use inf_wire::{Domain, Refusal};
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather};
 use super::scatter::send_whole;
-use super::stream_consumer::{give_back_entry, take_entry};
+use super::stream_consumer::HeldEntry;
 use super::*;
 use crate::control::{CkptCredit, CkptTarget, DdlNotice, DdlTicket};
 
@@ -265,9 +265,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
             let streamed = meta.flags.contains(CmdFlags::STREAMED);
-            let opener = if streamed { take_entry(shared, key) } else { None };
+            let entry = streamed.then(|| HeldEntry::take(shared, key));
             pending
-                .push_back(send_whole(shared, units, owner, proto, db, scope, argv, opener).await);
+                .push_back(send_whole(shared, units, owner, proto, db, scope, argv, entry).await);
             return true;
         }
     }
@@ -1536,7 +1536,7 @@ pub(super) async fn send_apply_ns<
 /// Ships `argv` whole to its owner `to` with the stream entry its connection
 /// took for it, in a numbered database or a named namespace: the one send
 /// whose reply may open a stream (ADR-0229 D5), else [`send_apply`]'s and
-/// [`send_apply_ns`]'s. An op that did not leave gives its entry back.
+/// [`send_apply_ns`]'s.
 #[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
 pub(super) async fn send_streamed<
     'u,
@@ -1550,10 +1550,9 @@ pub(super) async fn send_streamed<
     db: u16,
     scope: ScatterScope,
     argv: &[&[u8]],
-    opener: Opener,
+    mut entry: HeldEntry<'_, O, F>,
 ) -> Sent<'u> {
     let Some(args) = ApplyArgs::new(argv) else {
-        give_back_entry(shared, Some(opener));
         return Err(SendRefused::Reply(too_many_args_reply(proto)));
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
@@ -1567,10 +1566,8 @@ pub(super) async fn send_streamed<
             (PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, false), Hop::Unrecorded)
         }
     };
-    let mut op = op.with_opener(Some(opener));
-    let sent = send_op(shared, units, to, proto, hop, Staging::Point(&mut op)).await;
-    give_back_entry(shared, op.take_opener());
-    sent
+    let mut op = op.with_opener(Some(entry.opener()));
+    send_op(shared, units, to, proto, hop, Staging::Point(&mut op)).await
 }
 
 /// Outcome of a synchronous [`try_send_apply`] first attempt (de-async
@@ -1590,8 +1587,7 @@ pub(super) enum SendNow<'u> {
 /// Synchronous first-attempt [`send_apply`]: one [`attempt`], the waiter
 /// registered only after a successful stage. A general send: refused while
 /// it would take the publish fan's reserved credit, it answers
-/// [`SendNow::NoCredit`]. An op that did not leave gives back the stream
-/// entry its connection took for it.
+/// [`SendNow::NoCredit`].
 #[allow(clippy::too_many_arguments)] // the send funnel's one context
 pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
@@ -1601,20 +1597,18 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     proto: Protocol,
     db: u16,
     argv: &[&[u8]],
-    opener: Option<Opener>,
+    mut entry: Option<HeldEntry<'_, O, F>>,
 ) -> SendNow<'u> {
     let program = origin == ApplyOrigin::Program;
     let Some(args) = ApplyArgs::new(argv) else {
-        give_back_entry(shared, opener);
         return SendNow::Refused(too_many_args_reply(proto));
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
     let op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
-    let mut op = op.with_opener(opener);
+    let mut op = op.with_opener(entry.as_mut().map(HeldEntry::opener));
     let mut stage = Staging::Point(&mut op);
     let (hop, now) = (apply_hop(argv), shared.now.get());
     let sent = attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage);
-    give_back_entry(shared, op.take_opener());
     match sent {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
         Attempt::NoHolders => {
@@ -1694,8 +1688,7 @@ pub(super) async fn send_idx_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 
 /// Sends one leg of an `INF.QL` page to `to` (ADR-0141 D3, D4) through the
 /// one send, and hands back its reply's wait. A fetch, whose reply is no
-/// fixed shape, carries its page's stream entry, given back here if the leg
-/// did not leave.
+/// fixed shape, carries its page's stream entry.
 #[cfg(feature = "query")]
 pub(super) async fn send_query_leg<
     'u,
@@ -1706,13 +1699,12 @@ pub(super) async fn send_query_leg<
     units: &'u GateUnits,
     to: CellId,
     leg: inf_fabric::QueryLeg<'_>,
-    opener: Option<Opener>,
+    entry: Option<&mut HeldEntry<'_, O, F>>,
 ) -> Sent<'u> {
+    let opener = entry.map(HeldEntry::opener);
     let mut op = PointOp::query_leg(FabricToken(0), leg).with_opener(opener);
     let stage = Staging::Point(&mut op);
-    let sent = send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, stage).await;
-    give_back_entry(shared, op.take_opener());
-    sent
+    send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, stage).await
 }
 
 /// `Apply`'s `cmd` byte: `{db:4 | proto:4}` (ADR-0009) — SELECT travels

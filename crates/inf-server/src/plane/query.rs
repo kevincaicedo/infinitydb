@@ -51,7 +51,7 @@ use self::query_leg::{ERR_LEG_INTERNAL, HereRead, fetch_here, run_here};
 use super::ns_ddl::{SendRefused, send_query_leg};
 use super::scatter::{CROSS_CELL_EXECUTION_FAILED, error_reply};
 use super::stream_budget::OpenEntry;
-use super::stream_consumer::{Opened, PageEntry, RelayHead};
+use super::stream_consumer::{HeldEntry, Opened, RelayHead};
 use super::stream_producer::WithinReplyLimit;
 use super::*;
 use crate::exec::{QueryCounters, RejectClass};
@@ -105,7 +105,7 @@ pub(super) async fn ql<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
     let first = matches!(argv, [_, _]);
     // Taken before the page's first leg, and given back here at every end
     // but a stream's.
-    let mut entry = PageEntry::take(shared, conn);
+    let mut entry = HeldEntry::take(shared, conn);
     let answered = statement(shared, units, &mut entry, proto, argv).await;
     drop(entry);
     let page = match answered {
@@ -683,7 +683,7 @@ impl CatalogView for Catalog<'_> {
 async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    entry: &mut PageEntry<'_, O, F>,
+    entry: &mut HeldEntry<'_, O, F>,
     proto: Protocol,
     argv: &[&[u8]],
 ) -> Result<Page, Broken> {
@@ -806,7 +806,7 @@ fn point_owner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 async fn point_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    (entry, proto): (&mut PageEntry<'_, O, F>, Protocol),
+    (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
     program: &[u8],
     key: &[u8],
 ) -> Result<Page, Broken> {
@@ -1181,7 +1181,7 @@ impl Gather {
         &mut self,
         shared: &Rc<Shared<O, F>>,
         units: &GateUnits,
-        (entry, proto): (&mut PageEntry<'_, O, F>, Protocol),
+        (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
         ask: &Ask<'_>,
         merge: &mut Merge,
     ) -> Result<Merged, Broken> {
@@ -1246,7 +1246,7 @@ impl Gather {
         &mut self,
         shared: &Rc<Shared<O, F>>,
         units: &GateUnits,
-        (entry, proto): (&mut PageEntry<'_, O, F>, Protocol),
+        (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
         (cell, into): (CellId, AdmitAt),
         program: &[u8],
         at: FetchAt<'_>,
@@ -1274,7 +1274,7 @@ impl Gather {
         }
         // Its reply is no fixed shape: the page's entry goes with the leg,
         // and its first outcome gives it back or opens it (ADR-0229 D5).
-        let outcome = match send_query_leg(shared, units, cell, leg, entry.lend()).await {
+        let outcome = match send_query_leg(shared, units, cell, leg, Some(entry)).await {
             Ok(waiter) => waiter.await,
             Err(refused) => return Err(QlFailure::Send(refused.into_reply(shared, proto))),
         };

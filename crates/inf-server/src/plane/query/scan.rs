@@ -44,7 +44,7 @@ pub(super) struct Statement<'s> {
 pub(super) async fn scan_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    (entry, proto): (&mut PageEntry<'_, O, F>, Protocol),
+    (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
     statement: Statement<'_>,
     token: Option<&[u8]>,
 ) -> Result<Page, Broken> {
@@ -112,7 +112,7 @@ async fn count_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 async fn rows_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    (entry, proto): (&mut PageEntry<'_, O, F>, Protocol),
+    (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
     program: &[u8],
     (scope, from): (&ScanScope, &ScanResume),
 ) -> Result<Page, Broken> {

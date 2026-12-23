@@ -249,7 +249,8 @@ impl PlaneFabric {
         let to = turn.to();
         self.keep_reserve(to)?;
         self.admit_general(turn, &op.charge)?;
-        self.charge_and_send(to, &op.op, &op.charge, Lane::General, &mut op.opener)?;
+        let opener = op.opener.as_deref_mut();
+        self.charge_and_send(to, &op.op, &op.charge, Lane::General, opener)?;
         // A point op cost one credit, so the reserve is still free. This
         // reads it on a stage made at the floor; the unit test reads that
         // each stage costs exactly one at any count.
@@ -308,7 +309,7 @@ impl PlaneFabric {
         op: &Op<'_>,
         charge: &PairCharge,
         lane: Lane,
-        opener: &mut Option<Opener>,
+        opener: Option<&mut Option<Opener>>,
     ) -> Result<(), Paced> {
         let PlaneFabric { fabric, pairs, charges, request_bytes, request_bytes_max, .. } = self;
         // Canary: the op is sent with no bytes charged.
@@ -330,7 +331,7 @@ impl PlaneFabric {
             Ok(()) => {}
             Err(SendError::NoCredit { .. }) => return Err(Paced::NoCredit),
         }
-        slot.publish(InFlight { bytes, lane, to, opener: opener.take() });
+        slot.publish(InFlight { bytes, lane, to, opener: opener.and_then(Option::take) });
         let pair = &mut pairs[usize::from(to.0)];
         match lane {
             Lane::General => pair.general += bytes,
@@ -515,7 +516,7 @@ impl PlaneFabric {
     #[cfg(not(inf_canary_pair_fan_leg_general))]
     fn stage_leg(&mut self, to: CellId, op: &FanLegOp<'_>) -> Result<(), Paced> {
         debug_assert_eq!(self.pairs[usize::from(to.0)].fan, 0, "one fan leg a peer in flight");
-        self.charge_and_send(to, &op.op, &op.charge, Lane::Fan, &mut None)
+        self.charge_and_send(to, &op.op, &op.charge, Lane::Fan, None)
     }
 
     /// Canary: a fan leg draws on the general bytes and, refused there,
@@ -523,7 +524,7 @@ impl PlaneFabric {
     #[cfg(inf_canary_pair_fan_leg_general)]
     fn stage_leg(&mut self, to: CellId, op: &FanLegOp<'_>) -> Result<(), Paced> {
         self.admit_general(Turn::Fresh(to), &op.charge)?;
-        self.charge_and_send(to, &op.op, &op.charge, Lane::General, &mut None)
+        self.charge_and_send(to, &op.op, &op.charge, Lane::General, None)
     }
 
     pub(super) fn next_token(&mut self) -> FabricToken {
@@ -618,9 +619,10 @@ impl PlaneFabric {
 pub(super) struct PointOp<'a> {
     op: Op<'a>,
     charge: PairCharge,
-    /// The stream entry the op took, its send's to carry: one whose reply is
-    /// a fixed shape has none, and its reply opens no stream (ADR-0229 D5).
-    opener: Option<Opener>,
+    /// Where the stream entry taken for the op is held until its stage takes
+    /// it (ADR-0249 D5): one whose reply is a fixed shape has none, and its
+    /// reply opens no stream.
+    opener: Option<&'a mut Option<Opener>>,
 }
 
 impl<'a> PointOp<'a> {
@@ -629,14 +631,10 @@ impl<'a> PointOp<'a> {
         PointOp { op, charge, opener: None }
     }
 
-    /// The op with the stream entry its connection took for it.
-    pub(super) fn with_opener(self, opener: Option<Opener>) -> PointOp<'a> {
+    /// The op with the stream entry its connection took for it, left where
+    /// it is held: the stage that sends the op alone takes it out.
+    pub(super) fn with_opener(self, opener: Option<&'a mut Option<Opener>>) -> PointOp<'a> {
         PointOp { opener, ..self }
-    }
-
-    /// The entry of an op that did not leave.
-    pub(super) fn take_opener(&mut self) -> Option<Opener> {
-        self.opener.take()
     }
 
     pub(super) fn apply(

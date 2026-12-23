@@ -9,7 +9,7 @@ use core::convert::Infallible;
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
 use super::scatter::send_whole;
-use super::stream_consumer::{Opened, RelayHead, relay, settle_orphans, take_entry};
+use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay, settle_orphans};
 use super::*;
 
 /// A reply slot awaiting its in-order turn on the wire. Each remote leg it
@@ -905,8 +905,8 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             // Single-owner remote command: the hot arm. A `STREAMED` row
             // takes a stream entry of its connection before its send, which
             // gives it back unsent.
-            let opener =
-                if m.flags.contains(CmdFlags::STREAMED) { take_entry(shared, key) } else { None };
+            let streamed = m.flags.contains(CmdFlags::STREAMED);
+            let entry = streamed.then(|| HeldEntry::take(shared, key));
             return match try_send_apply(
                 shared,
                 units,
@@ -915,7 +915,7 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
                 proto,
                 db,
                 argv,
-                opener,
+                entry,
             ) {
                 SendNow::Sent(waiter) => {
                     pending.push_back(PendingReply::Remote { waiter, proto });
@@ -1645,9 +1645,9 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             // computed in the routing pass above.
             let scope = ScatterScope::Db;
             let streamed = meta.flags.contains(CmdFlags::STREAMED);
-            let opener = if streamed { take_entry(shared, key) } else { None };
+            let entry = streamed.then(|| HeldEntry::take(shared, key));
             let to = first_owner;
-            pending.push_back(send_whole(shared, units, to, proto, db, scope, argv, opener).await);
+            pending.push_back(send_whole(shared, units, to, proto, db, scope, argv, entry).await);
         }
         // The fork at the pump: a name the registry missed runs in the table
         // lane when the table holds it (ADR-0143 A1.5).

@@ -3,6 +3,10 @@
 //! early, and a close with streams open in every entry state leaves no producer slot in use and
 //! no connection slot occupied. The judge of what is open is the owner's own table.
 
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
+use super::stream_consumer::HeldEntry;
 use super::wire_rig::{Rig, frame};
 use super::*;
 
@@ -368,10 +372,10 @@ fn one_connection(rig: &Rig) -> ConnKey {
 fn send_orphan(rig: &Rig, conn: ConnKey, key: &[u8]) {
     let shared = &rig.cells[0].plane.shared;
     let units = shared.gate.borrow().units(4).expect("a task's units");
-    let opener = stream_consumer::take_entry(shared, conn);
+    let entry = Some(HeldEntry::take(shared, conn));
     let argv: [&[u8]; 2] = [b"JSON.GET", key];
     let (client, resp2) = (ApplyOrigin::Client, Protocol::Resp2);
-    let sent = try_send_apply(shared, &units, CellId(1), client, resp2, 0, &argv, opener);
+    let sent = try_send_apply(shared, &units, CellId(1), client, resp2, 0, &argv, entry);
     let SendNow::Sent(waiter) = sent else { panic!("staged on a free pair") };
     drop(waiter);
 }
@@ -397,6 +401,71 @@ fn an_orphans_stream_is_cancelled_and_its_slot_retires_after_it() {
         assert_eq!(streams(&rig), (0, u64::from(opens)), "stream-leaked: the orphan's slot");
         assert_eq!(rig.cells[0].plane.shared.conns.borrow().live(), 0, "slot-kept: {opens}");
     }
+}
+
+/// A streamed op refused before its send, its argv past the codec's cap, gives its connection the
+/// stream entry back (ADR-0249 D5), on the fast path and on the waiting one: a connection has one
+/// entry as shipped, and one that kept it runs no later command. The parser's cap is the codec's
+/// today, so the sends are called here and not from the wire.
+#[test]
+fn a_refused_streamed_op_gives_its_entry_back() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, CLIENT);
+    let (conn, key) = (one_connection(&rig), rig.key_on(1, "absent"));
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = shared.gate.borrow().units(4).expect("a task's units");
+    let mut wide: Vec<&[u8]> = vec![b"JSON.GET", &key];
+    wide.resize(inf_fabric::MAX_APPLY_ARGS + 1, b"$");
+    let (client, resp2, to) = (ApplyOrigin::Client, Protocol::Resp2, CellId(1));
+    let entry = Some(HeldEntry::take(&shared, conn));
+    let first = try_send_apply(&shared, &units, to, client, resp2, 0, &wide, entry);
+    assert!(matches!(first, SendNow::Refused(_)), "engagement: refused on the fast path");
+    assert_eq!(entries_out(&rig), 0, "entry-kept: by a refused first attempt");
+    let entry = HeldEntry::take(&shared, conn);
+    assert_eq!(entries_out(&rig), 1, "engagement: the send holds its entry");
+    let send = send_streamed(&shared, &units, to, resp2, 0, ScatterScope::Db, &wide, entry);
+    let step = pin!(send).poll(&mut Context::from_waker(Waker::noop()));
+    let refused = matches!(step, Poll::Ready(Err(SendRefused::Reply(_))));
+    assert!(refused, "engagement: refused on the waiting path");
+    assert_eq!(entries_out(&rig), 0, "entry-kept: by a refused send");
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+    read_whole(&mut rig, CLIENT, b"$-1\r\n");
+}
+
+/// A streamed op that did not leave gives its connection the stream entry back (ADR-0249 D5), at
+/// each end its send has without a waiter: the first attempt paced, the waiting send refused, and
+/// the waiting send dropped, which holds the entry while it waits.
+#[test]
+fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    let conn = one_connection(&rig);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let units = |count| shared.gate.borrow().units(count).expect("a task's units");
+    let (none, some) = (units(0), units(4));
+    let argv: [&[u8]; 2] = [b"JSON.GET", &key];
+    let (client, resp2, to) = (ApplyOrigin::Client, Protocol::Resp2, CellId(1));
+    // A waiter ahead in the pair's FIFO paces each fresh send.
+    let ahead = shared.fabric.borrow_mut().join(to).expect("the pair's head");
+    let entry = Some(HeldEntry::take(&shared, conn));
+    let first = try_send_apply(&shared, &some, to, client, resp2, 0, &argv, entry);
+    assert!(matches!(first, SendNow::NoCredit), "engagement: the first attempt is paced");
+    assert_eq!(entries_out(&rig), 0, "entry-kept: by a paced first attempt");
+    for (units, waits) in [(&none, false), (&some, true)] {
+        let entry = HeldEntry::take(&shared, conn);
+        let scope = ScatterScope::Db;
+        let send = send_streamed(&shared, units, to, resp2, 0, scope, &argv, entry);
+        let mut send = Box::pin(send);
+        let step = send.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(step.is_pending(), waits, "engagement: refused with no unit, else it waits");
+        assert_eq!(entries_out(&rig), u32::from(waits), "entry-kept: by a refused send");
+        drop((step, send));
+        assert_eq!(entries_out(&rig), 0, "entry-kept: by a send dropped as it waits");
+    }
+    shared.fabric.borrow_mut().leave_head(ahead);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+    read_whole(&mut rig, CLIENT, &reply);
 }
 
 /// A command held behind an orphan whose Cancel found no turn as its stream opened (ADR-0249 D5):

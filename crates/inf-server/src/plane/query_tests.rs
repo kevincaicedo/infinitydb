@@ -1100,7 +1100,7 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut rig = three_cells();
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let mut entry = PageEntry::take(&shared, ConnKey { slot: 0, generation: 0 });
+    let mut entry = HeldEntry::take(&shared, ConnKey { slot: 0, generation: 0 });
     let pk = rig.keys_on(1, "doc", 2).remove(0);
     let k = v_key(2);
     write_doc(&rig, 1, &pk, &format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(70_000)), None);
@@ -1181,7 +1181,7 @@ fn fetch_own(
 ) -> (Answered, Option<(Vec<u8>, String)>) {
     let shared = &rig.cells[usize::from(cell)].plane.shared;
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let mut entry = PageEntry::take(shared, ConnKey { slot: 0, generation: 0 });
+    let mut entry = HeldEntry::take(shared, ConnKey { slot: 0, generation: 0 });
     let at = FetchAt { sent: Some(record), record };
     let mut gather = gather(&node(), 3);
     let fetched = {

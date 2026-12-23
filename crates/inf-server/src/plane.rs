@@ -139,7 +139,7 @@ use conn::{
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
-    FanLegs, FanReserve, Opener, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
+    FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{

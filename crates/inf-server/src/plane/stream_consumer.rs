@@ -273,30 +273,43 @@ pub(super) async fn settle_orphans<O: PlaneObserver + 'static, F: SegmentFs + Cl
     park().await;
 }
 
-/// A stream entry, taken for a remote op whose reply is no fixed shape,
-/// before its send (ADR-0229 D5), which carries it into its pair's charge.
-/// `None` for a vacant slot: the pump dispatches a command only with an
-/// entry free, so a dispatched op finds one.
-pub(super) fn take_entry<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    key: ConnKey,
-) -> Option<Opener> {
-    // Canary: the op leaves with no entry.
-    if cfg!(inf_canary_reply_entry_untaken) {
-        return None;
-    }
-    let taken = shared.with_conn(key, Conn::take_entry);
-    debug_assert!(!matches!(taken, Some(None)), "a command is dispatched with an entry free");
-    Some(Opener { conn: key, entry: taken.flatten()? })
+/// A stream entry taken for a remote op whose reply is no fixed shape,
+/// before its send, and for an `INF.QL` page before its first leg, so its one
+/// fetch waits for none inside dispatch (ADR-0249 D5). The stage that sends
+/// the op takes the entry out, into its pair's charge. Dropped, it gives back
+/// what it still holds: a refusal, an op that did not leave, a page that sent
+/// no fetch and a send dropped as it waits each return the entry by that one
+/// path.
+pub(super) struct HeldEntry<'s, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> {
+    shared: &'s Shared<O, F>,
+    held: Option<Opener>,
 }
 
-/// An op that did not leave gives its entry back.
-pub(super) fn give_back_entry<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    opener: Option<Opener>,
-) {
-    if let Some(Opener { conn, entry }) = opener {
-        let _ = shared.with_conn(conn, |conn| conn.streams.give_back(entry));
+impl<'s, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> HeldEntry<'s, O, F> {
+    /// Holds none for a vacant slot: the pump dispatches a command only with
+    /// an entry free, so a dispatched op finds one.
+    pub(super) fn take(shared: &'s Shared<O, F>, key: ConnKey) -> HeldEntry<'s, O, F> {
+        // Canary: the op leaves with no entry.
+        if cfg!(inf_canary_reply_entry_untaken) {
+            return HeldEntry { shared, held: None };
+        }
+        let taken = shared.with_conn(key, Conn::take_entry);
+        debug_assert!(!matches!(taken, Some(None)), "a command is dispatched with an entry free");
+        let held = taken.flatten().map(|entry| Opener { conn: key, entry });
+        HeldEntry { shared, held }
+    }
+
+    /// Where the entry is held, for the op about to be sent.
+    pub(super) fn opener(&mut self) -> &mut Option<Opener> {
+        &mut self.held
+    }
+}
+
+impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for HeldEntry<'_, O, F> {
+    fn drop(&mut self) {
+        if let Some(Opener { conn, entry }) = self.held.take() {
+            let _ = self.shared.with_conn(conn, |conn| conn.streams.give_back(entry));
+        }
     }
 }
 
@@ -514,34 +527,5 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
             self.shared.fabric.borrow_mut().close_frees_for_plant(self.key);
         }
         park().await;
-    }
-}
-
-/// An `INF.QL` page's stream entry (ADR-0229 D5), held from before the
-/// page's first leg to its one fetch, so that fetch waits for none inside
-/// dispatch. Dropped, it gives back what it holds: a page that sent no fetch
-/// kept it.
-#[cfg(feature = "query")]
-pub(super) struct PageEntry<'s, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> {
-    shared: &'s Shared<O, F>,
-    held: Option<Opener>,
-}
-
-#[cfg(feature = "query")]
-impl<'s, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> PageEntry<'s, O, F> {
-    pub(super) fn take(shared: &'s Shared<O, F>, conn: ConnKey) -> PageEntry<'s, O, F> {
-        PageEntry { shared, held: take_entry(shared, conn) }
-    }
-
-    /// The entry, for the fetch about to be sent.
-    pub(super) fn lend(&mut self) -> Option<Opener> {
-        self.held.take()
-    }
-}
-
-#[cfg(feature = "query")]
-impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for PageEntry<'_, O, F> {
-    fn drop(&mut self) {
-        give_back_entry(self.shared, self.held.take());
     }
 }
