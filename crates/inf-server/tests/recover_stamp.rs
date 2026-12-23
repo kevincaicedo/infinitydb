@@ -12,6 +12,7 @@
     reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
 )]
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use inf_foundation::KeyHasher;
@@ -61,6 +62,8 @@ struct HandLog {
     fs: MemFs,
     log_dir: PathBuf,
     offset: u32,
+    /// The greatest epoch a frame placed here carries.
+    top_epoch: Cell<u32>,
 }
 
 impl HandLog {
@@ -69,7 +72,7 @@ impl HandLog {
         let rotor = SegmentRotor::create_fresh(fs.clone(), dirs.log.clone(), cfg().geometry)
             .expect("rotor");
         drop(rotor);
-        HandLog { fs: fs.clone(), log_dir: dirs.log, offset: 0 }
+        HandLog { fs: fs.clone(), log_dir: dirs.log, offset: 0, top_epoch: Cell::new(0) }
     }
 
     fn poke(&self, offset: u32, bytes: &[u8]) {
@@ -125,6 +128,7 @@ impl HandLog {
         let first = Lsn::new(segment, offset + FRAME_HEADER_LEN as u32);
         let bytes = b.finalize(first, stamp, FrameLayout::Packed).to_vec();
         self.poke_in(segment, offset, &bytes);
+        self.top_epoch.set(self.top_epoch.get().max(stamp.epoch));
         u32::try_from(bytes.len()).expect("fits u32")
     }
 
@@ -542,6 +546,15 @@ fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
         ("a later life", prefix, |log| _ = c_at(log, S1, stamp(3, 1, 0)), Serves(b"abc", 0)),
         ("its first missing", prefix, |log| _ = c_at(log, S1, stamp(3, 2, 0)), Serves(b"ab", 1)),
         (
+            "a later life attesting past the prefix's end",
+            prefix,
+            |log| {
+                let covered = Lsn::new(SegmentId(0), log.offset + 1).to_u64();
+                c_at(log, S1, stamp(3, 1, covered));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
             "a later life behind a gap, attesting nothing past it",
             prefix,
             |log| {
@@ -672,6 +685,9 @@ fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
                 }
                 assert_eq!(get(&mut ks, b"foreign"), None, "{what}");
                 assert_eq!(stats.beyond_frames_discarded, *discarded, "{what}");
+                // A discarded frame that comes back is of a dead life: no
+                // epoch the log held is taken again.
+                assert_eq!(rotor.resume_epoch(), log.top_epoch.get() + 1, "{what}");
                 if *discarded > 0 && !keys.contains(&b'c') {
                     // The log goes on at the prefix's end, ahead of the gap.
                     assert_eq!(rotor.active_segment(), SegmentId(0), "{what}");

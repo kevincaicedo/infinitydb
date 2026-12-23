@@ -371,6 +371,14 @@ impl Rig {
         value.parse().expect("a number")
     }
 
+    /// Reads `INFO` until the boot's barriers have returned; a read takes some
+    /// steps of its own.
+    fn until_boot_durable(&mut self) {
+        const READS: u32 = 100;
+        let returned = (0..READS).any(|_| self.info_number("boot_durable") == 1);
+        assert!(returned, "boot_durable is 0 after {READS} reads");
+    }
+
     /// A life, not stepped yet.
     fn begin(&mut self) {
         self.directory_syncs = 0;
@@ -775,6 +783,26 @@ fn a_frame_sealed_inside_the_boots_barriers_attests_nothing() {
         rig.kill(&[old, mid]);
         rig.boot_under_cuts(&[OLD, MID])
     });
+}
+
+/// Once the boot's barriers have returned, a life's first frame swears to what
+/// the boot read: the next boot syncs that life's own segment and no older one.
+#[test]
+fn a_life_behind_its_boots_barriers_attests_what_the_boot_read() {
+    for io_mode in [SegmentIoMode::Buffered, SegmentIoMode::Direct] {
+        let mut rig = one_segment_left(io_mode);
+        rig.boot();
+        rig.connect();
+        rig.settle();
+        assert_eq!(rig.info_number("boot_run_segments"), 1, "VACUOUS: the kill left none");
+        rig.until_boot_durable();
+        rig.disk.hold_barriers(Some(any_segment));
+        let own = rig.write_landed(MID);
+        rig.until("a next segment", |rig| rig.segment(own.next()).is_some());
+        rig.kill(&[own]);
+        rig.boot();
+        assert_eq!(rig.info_number("boot_run_segments"), 1, "{io_mode:?}: read and synced again");
+    }
 }
 
 /// A rotation's seal still out at the kill leaves two segments: both are

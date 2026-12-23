@@ -88,11 +88,7 @@ fn shown_while_held(held_file: fn(&Path) -> bool) {
     assert_eq!(rig.info_number("boot_durable"), 0, "a boot sync is out");
     assert_eq!(rig.info_number("boot_run_segments"), 1);
     rig.disk.hold_barriers(None);
-    for _ in 0..STEPS_MAX {
-        if rig.info_number("boot_durable") == 1 {
-            break;
-        }
-    }
+    rig.until_boot_durable();
     let stands = rig.info_number("boot_durable_ms");
     assert!(stands >= held, "{stands} after {held}");
     for _ in 0..STEPS_AFTER {

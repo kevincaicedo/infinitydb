@@ -204,9 +204,10 @@ pub enum LogEnd {
 /// It holds where a directory's removals become durable in their order.
 /// XFS's design says so of its log ("checkpoint sequence order is maintained
 /// during log replay", its delayed logging document, 1.9.3). ext4's journal
-/// page says that a transaction is replayed whole or not at all, up to the
-/// last commit record; that no later one stands without an earlier is read
-/// into it, not said there.
+/// replays whole transactions and ends at the first block whose sequence is
+/// not the next one's (`do_one_pass`, `fs/jbd2/recovery.c`, Linux 6.12), so
+/// no later one stands without an earlier. A filesystem with no journal
+/// promises neither: there a cut may leave a log the scan refuses.
 pub fn cut_segments<F: SegmentFs>(
     fs: &F,
     log_dir: &Path,

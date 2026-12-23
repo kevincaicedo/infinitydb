@@ -127,6 +127,8 @@ mod tests {
         lock: bool,
         calls: Vec<String>,
         stop: Option<usize>,
+        /// A call of this boot failed: the boot ends there, asking nothing more.
+        failed: bool,
         /// The parent this process may not open.
         closed: Option<PathBuf>,
         broken: bool,
@@ -142,7 +144,9 @@ mod tests {
         }
 
         fn call(&mut self, what: String) -> io::Result<()> {
+            assert!(!self.failed, "{what} after a call that failed");
             if self.stop == Some(self.calls.len()) {
+                self.failed = true;
                 return Err(io::Error::other("stopped"));
             }
             self.calls.push(what);
@@ -151,6 +155,7 @@ mod tests {
 
         /// The boot up to its `LOCK`: no entry is in doubt as it is made.
         fn boot(&mut self) -> io::Result<DataDirNamed> {
+            self.failed = false;
             let named = DataDirNamed::of(self, Path::new(DIR))?;
             self.call("lock".into())?;
             let in_doubt: Vec<_> = self.live.difference(&self.durable).collect();
@@ -179,6 +184,7 @@ mod tests {
             }
             self.call(format!("sync {}/..", dir.display()))?;
             if self.broken {
+                self.failed = true;
                 return Err(io::Error::other("the sync failed"));
             }
             let parent = dir.parent().unwrap_or(dir);
