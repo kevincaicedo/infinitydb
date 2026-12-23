@@ -349,7 +349,12 @@ fn fill_cold(rig: &mut Rig, keys: u64) {
 fn a_unit_leaves_a_file_sealed_past_its_walk_to_the_next_commit() {
     let mut rig = Rig::new();
     fill_cold(&mut rig, 4500);
-    let watermark = rig.table.begin_ckpt_walk(1).to_raw();
+    rig.table.begin_ckpt_walk(1);
+    rig.table.end_ckpt_walk();
+    commit_section(&mut rig.table, &mut rig.flush, NS);
+    // The second walk begins where the first commit's seal ended a file, so
+    // the next file's base is its watermark itself.
+    let watermark = rig.table.begin_ckpt_walk(2).to_raw();
     rig.table.end_ckpt_walk();
     rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
     for i in 0..2_000 {
@@ -360,12 +365,13 @@ fn a_unit_leaves_a_file_sealed_past_its_walk_to_the_next_commit() {
     }
     let later: Vec<u32> =
         rig.flush.sealed().iter().filter(|m| m.base.to_raw() >= watermark).map(|m| m.id).collect();
-    assert!(!later.is_empty(), "VACUOUS: no file was sealed past the walk");
+    let at_it = rig.flush.sealed().iter().any(|m| m.base.to_raw() == watermark);
+    assert!(at_it, "VACUOUS: no file begins at the walk's watermark");
     let named = rig.table.tier_manifest(NS.0, &rig.flush).files;
     assert!(!named.is_empty(), "VACUOUS: the commit names no file");
     assert!(named.iter().all(|f| f.base < watermark), "a file past the watermark is named");
 
-    rig.table.begin_ckpt_walk(2);
+    rig.table.begin_ckpt_walk(3);
     rig.table.end_ckpt_walk();
     let named = commit_section(&mut rig.table, &mut rig.flush, NS).files;
     assert!(later.iter().all(|id| named.iter().any(|f| f.id == *id)), "the next commit names it");
