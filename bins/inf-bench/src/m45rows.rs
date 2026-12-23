@@ -1123,10 +1123,16 @@ const S36_DEFAULT_OFFERED_OPS: u64 = 100_000;
 /// histogram holds.
 const S36_OFFERED_ACHIEVED_MIN: f64 = 0.9;
 
+/// The most of its operations a leg may have refused, in percent, for its
+/// worst latency to be the engine's: a full log defers a write and does not
+/// refuse it (ADR-0081 D5), and a refused one's wait is in no latency.
+const S36_REFUSED_MAX_PCT: f64 = 0.05;
+
 /// The worst latency at the offered rate, in ms, where the leg measured it:
 /// the 50 ms bar binds at the comparators' rate (ADR-0088 D9), so a leg
-/// offered less, or one that sent under [`S36_OFFERED_ACHIEVED_MIN`] of what
-/// it was offered, answers why its figure is not the bar's.
+/// offered less, one that sent under [`S36_OFFERED_ACHIEVED_MIN`] of what it
+/// was offered, or one refused more than [`S36_REFUSED_MAX_PCT`] answers why
+/// its figure is not the bar's.
 fn offered_rate_max_ms(offered: u64, leg: &S36Leg) -> Result<f64, String> {
     let (achieved, max_ms) = (leg.ops_per_sec, leg.max_us / 1000.0);
     if offered < S36_DEFAULT_OFFERED_OPS {
@@ -1140,6 +1146,13 @@ fn offered_rate_max_ms(offered: u64, leg: &S36Leg) -> Result<f64, String> {
              saturation figure"
         ));
     }
+    if leg.refused_pct > S36_REFUSED_MAX_PCT {
+        return Err(format!(
+            "{:.2} % of the leg's writes were refused -BUSY, over {S36_REFUSED_MAX_PCT}; its worst \
+             of {max_ms:.1} ms is of the rest",
+            leg.refused_pct
+        ));
+    }
     Ok(max_ms)
 }
 
@@ -1148,6 +1161,8 @@ struct S36Leg {
     ops_per_sec: f64,
     p99_us: f64,
     max_us: f64,
+    /// `-BUSY` replies, percent of all.
+    refused_pct: f64,
     /// Server CPU across the leg, percent of one core (400 = four cores
     /// flat out).
     cpu_pct: f64,
@@ -1255,9 +1270,14 @@ fn s36_device_budget_row(
     let paced = s36_write_leg(&server, port, cells, duration, Some(offered))?;
     raw.push_str(&format!(
         "device offered-rate c32 P16 target={offered} everysec achieved ops/s={:<8.0} \
-         p99_us={:<7.0} max_us={:<8.0} server_cpu_pct={:<5.0} parked={}
+         p99_us={:<7.0} max_us={:<8.0} refused_pct={:.2} server_cpu_pct={:<5.0} parked={}
 ",
-        paced.ops_per_sec, paced.p99_us, paced.max_us, paced.cpu_pct, paced.parked
+        paced.ops_per_sec,
+        paced.p99_us,
+        paced.max_us,
+        paced.refused_pct,
+        paced.cpu_pct,
+        paced.parked
     ));
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1404,6 +1424,8 @@ fn s36_write_leg(
         ops_per_sec: report.ops_per_sec,
         p99_us: report.p99_us as f64,
         max_us: report.max_us as f64,
+        refused_pct: report.busy_retryable as f64 * 100.0
+            / (report.ops + report.errors).max(1) as f64,
         cpu_pct: ticks as f64 / crate::gaterun::CLOCK_TICKS_PER_S as f64 / elapsed * 100.0,
         parked: sum_field(&after, "log_admission_parked_total")
             .saturating_sub(sum_field(&before, "log_admission_parked_total")),
@@ -1747,24 +1769,25 @@ fn write_leg(
 mod tests {
     use super::*;
 
-    fn leg(ops_per_sec: f64, max_us: f64) -> S36Leg {
+    fn leg(ops_per_sec: f64, max_us: f64, refused_pct: f64) -> S36Leg {
         let (p99_us, cpu_pct, parked, write_stall_p99_us) = (0.0, 0.0, 0, 0);
-        S36Leg { ops_per_sec, p99_us, max_us, cpu_pct, parked, write_stall_p99_us }
+        S36Leg { ops_per_sec, p99_us, max_us, refused_pct, cpu_pct, parked, write_stall_p99_us }
     }
 
     /// The bar is read at the comparators' rate or above it, and only where
-    /// the leg sent it: at its edges, and never for a leg under either.
+    /// the leg sent it and the node took it: at its edges, and never past one.
     #[test]
     fn the_bar_is_read_at_the_comparators_rate_alone() {
         let rate = S36_DEFAULT_OFFERED_OPS;
-        assert_eq!(offered_rate_max_ms(rate, &leg(90_000.0, 6_300.0)), Ok(6.3));
-        assert_eq!(offered_rate_max_ms(2 * rate, &leg(200_000.0, 51_000.0)), Ok(51.0));
+        assert_eq!(offered_rate_max_ms(rate, &leg(90_000.0, 6_300.0, 0.05)), Ok(6.3));
+        assert_eq!(offered_rate_max_ms(2 * rate, &leg(200_000.0, 51_000.0, 0.0)), Ok(51.0));
         let refused = |offered, leg: &S36Leg, said: &str| {
             let why = offered_rate_max_ms(offered, leg).expect_err(said);
             assert!(why.contains(said), "{why}");
         };
-        refused(rate - 1, &leg(99_999.0, 1_000.0), "offered 99999 ops/s");
-        refused(rate, &leg(89_999.0, 1_000.0), "sent 89999 of 100000");
+        refused(rate - 1, &leg(99_999.0, 1_000.0, 0.0), "offered 99999 ops/s");
+        refused(rate, &leg(89_999.0, 1_000.0, 0.0), "sent 89999 of 100000");
+        refused(rate, &leg(95_000.0, 1_000.0, 0.06), "0.06 % of the leg's writes were refused");
     }
 
     #[test]
