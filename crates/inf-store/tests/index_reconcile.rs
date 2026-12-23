@@ -1122,6 +1122,23 @@ fn a_store_that_takes_no_row_commits_past_the_cells_charges() {
     assert_eq!(reasons(&booted), [Some(Unreconciled), Some(Unreconciled), None, None]);
 }
 
+/// The clock's edge: a document reaped at its deadline, the file sealed in the
+/// same millisecond. A boot one before it lets the document stand, so the file
+/// is behind it; a boot at it does not, and loads the file.
+#[test]
+fn a_boot_one_millisecond_before_the_cut_loads_no_section() {
+    use SidecarRebuildReason::ClockBehind;
+    let mut steps = vec![Step::Set(0, 2, 7, "a"), Step::Expire(0, 2, 10)];
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9), Step::Wait(10), Step::Wheel]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    let node = play(&steps);
+    for (clock_ms, reason) in [(-1, Some(ClockBehind)), (0, None)] {
+        let booted = boot(&node, &Boot::at(clock_ms));
+        assert_eq!(booted.verdict, Ok(()), "at {clock_ms} ms");
+        assert_eq!(reasons(&booted), [reason; 4], "at {clock_ms} ms");
+    }
+}
+
 /// An evaluation's charges count beside the rows it moves: a document of
 /// 1,000 elements under an index of one row pays for its walk.
 #[test]

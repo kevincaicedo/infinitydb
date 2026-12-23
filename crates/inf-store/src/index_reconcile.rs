@@ -434,18 +434,19 @@ mod tests {
     use super::{Drained, NotedRefs, TakenRefs};
     use crate::ordered::PkRef;
 
-    /// Every ref owed is drained once, the ref 0 and refs of one slot among
-    /// them, and one past the bound is refused while one already owed is not.
+    /// Every ref owed is drained once, the ref 0, refs of one slot and two of
+    /// the last slot, whose probe goes on from the first, among them; and one
+    /// past the bound is refused while one already owed is not.
     #[test]
     fn the_taken_refs_are_a_set_up_to_their_bound() {
-        let mut taken = TakenRefs::of(100, 4).expect("memory");
-        let refs = [0, 1, 2, u64::MAX];
+        let mut taken = TakenRefs::of(100, 5).expect("memory");
+        let refs = [0, 1, 2, u64::MAX - 1, u64::MAX];
         for raw in refs {
             let (owed, fresh) = taken.owe(PkRef::from_raw(raw)).expect("under the bound");
             assert_eq!((owed.pk_ref().to_raw(), fresh), (raw, true));
             assert!(!taken.owe(PkRef::from_raw(raw)).expect("owed already").1);
         }
-        assert!(taken.owe(PkRef::from_raw(3)).is_none(), "the fifth of four");
+        assert!(taken.owe(PkRef::from_raw(3)).is_none(), "the sixth of five");
         assert!(taken.owe(PkRef::from_raw(0)).is_some(), "an owed one passes at the bound");
         let mut walk = super::ReconcileWalk::over(Vec::new(), None);
         let (mut slot, mut drained) = (0, Vec::new());
