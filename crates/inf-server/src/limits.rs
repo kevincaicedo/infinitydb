@@ -576,8 +576,8 @@ pub const BOOT_FILE_OP_CHARGE_BYTES: u64 = 128 << 10;
 /// window for each failed retry.
 pub const ACCEPT_RETRY: Nanos = Nanos::from_millis(100);
 
-/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0218
-/// A2). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
+/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0248
+/// D4). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
 /// leg, or the next poll, takes the rest.
 // Canary: one leg asks a whole command's names.
 pub const NUMSUB_LEG_NAMES: usize =
@@ -791,6 +791,24 @@ pub fn conn_streams(cells: u16) -> u32 {
 /// a larger one is freed with its last byte, and a kept one when a
 /// reservation needs its room.
 pub const CONN_OUT_KEEP_BYTES: usize = 65_536;
+
+/// The most one connection's subscriptions make its node hold (ADR-0248 D8):
+/// a channel's copies on its connection, in its cell's list and at its owner,
+/// a pattern's first two and one on every cell, each with its overhead. Unit:
+/// bytes a connection, by the charge of `pubsub::Subscriptions`; the node's
+/// sum over its connections has no bound. Owner: the connection's
+/// `Subscriptions`. Crossing: refuse. A `SUBSCRIBE` or `PSUBSCRIBE` that
+/// would pass it answers `-ERR subscription limit reached` whole, before any
+/// name changes; one of names held already is served.
+pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
+
+/// The names one step of a closing connection's removal from its cell's
+/// registries ends (ADR-0248 D1). Unit: names a step, of both kinds together.
+/// Owner: `plane::publish::unsubscribe_closed_conn`. Crossing: a
+/// continuation. The names left wait for the cell's next turn, one connection
+/// a turn, so the cell serves its other clients between two steps; no client
+/// sees it, since a closing connection receives nothing.
+pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the

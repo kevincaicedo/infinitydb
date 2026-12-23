@@ -408,14 +408,28 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "the whole reply is version art (nothing byte-comparable by design)",
     ),
-    d("SUBSCRIBE", Status::Full, "M1", ""),
+    d(
+        "SUBSCRIBE",
+        Status::Partial,
+        "M1",
+        "what a node holds for one connection's subscriptions is bounded at 64 MiB, a fixed charge \
+         a name and its bytes at each copy: a command that would pass it answers \
+         `-ERR subscription limit reached` whole, before any of its names changes, and the \
+         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8)",
+    ),
     d(
         "UNSUBSCRIBE",
         Status::Full,
         "M1",
-        "bare-form confirmations emit in subscription order (Redis: dict order)",
+        "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
+         differs from one server to the next)",
     ),
-    d("PSUBSCRIBE", Status::Full, "M1", ""),
+    d(
+        "PSUBSCRIBE",
+        Status::Partial,
+        "M1",
+        "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
+    ),
     d("PUNSUBSCRIBE", Status::Full, "M1", "same bare-form ordering note as UNSUBSCRIBE"),
     d("PUBLISH", Status::Full, "M1", ""),
     d(

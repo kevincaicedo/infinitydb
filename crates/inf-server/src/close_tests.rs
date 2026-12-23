@@ -1029,14 +1029,20 @@ fn idle_rows() -> Vec<IdleRow> {
         ),
         row(
             "a subscriber",
-            |rig| on_conn(rig, |conn| conn.cx.sub_channels.push(b"news".to_vec())),
+            |rig| {
+                on_conn(rig, |conn| conn.cx.subscriptions.hold_for_test(SubKind::Channel, b"news"))
+            },
             9_000,
             SECOND_MS,
             Judged::Exempt,
         ),
         row(
             "a pattern subscriber",
-            |rig| on_conn(rig, |conn| conn.cx.sub_patterns.push(b"news.*".to_vec())),
+            |rig| {
+                on_conn(rig, |conn| {
+                    conn.cx.subscriptions.hold_for_test(SubKind::Pattern, b"news.*")
+                })
+            },
             9_000,
             SECOND_MS,
             Judged::Exempt,

@@ -572,7 +572,8 @@ pub(super) enum Popped {
     /// pump waits for PARSE's next take, then reads the slot again.
     TakeWait,
     /// A draining slot read empty with no parser: the local registries
-    /// dropped the connection in this step, and these are its 1→0 deltas.
+    /// dropped the first slice of its subscriptions in this step, and these
+    /// are its 1→0 deltas.
     Retire(SubNotes),
     /// The slot is vacant or another generation's: the pump ends.
     Finished,
@@ -635,9 +636,9 @@ fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 
 /// The pump's empty read with nothing pending, by the slot's state: a
 /// `Peer` slot runs its run-out first (ADR-0196 D2, A1.1); a draining slot
-/// with no parser drops the connection from the local registries, in this
-/// borrow after its last dequeue, so a queued `SUBSCRIBE`'s 0→1 precedes
-/// the close's 1→0 in one task (ADR-0177 D2); any other parks.
+/// with no parser begins to drop the connection from the local registries,
+/// in this borrow after its last dequeue, so a queued `SUBSCRIBE`'s 0→1
+/// precedes the close's 1→0 in one task (ADR-0177 D2); any other parks.
 fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
@@ -932,10 +933,11 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 
 /// A connection's pump (ADR-0177 D2): made in the step that admits the
 /// connection, it serves the connection in every occupied state, running
-/// the queue to its end at a close (ADR-0123 A2); at a draining slot's
-/// last empty read it ships the connection's 1→0 subscription deltas, so
-/// one task sends the connection's subscribes and their undoing in order,
-/// then vacates the slot and returns: the slot and its task free together.
+/// the queue to its end at a close (ADR-0123 A2); from a draining slot's
+/// last empty read it ends the connection's subscriptions and ships their
+/// 1→0 deltas, a slice a turn (ADR-0248 D1), so one task sends the
+/// connection's subscribes and their undoing in order, then vacates the
+/// slot and returns: the slot and its task free together.
 pub(super) async fn pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: Rc<Shared<O, F>>,
     key: ConnKey,
@@ -946,7 +948,7 @@ pub(super) async fn pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     // stop's barrier stops counting it with its deltas in flight.
     #[cfg(inf_canary_draining_vacates_before_acks)]
     let _ = shared.conns.borrow_mut().remove(key);
-    flush_sub_deltas(&shared, &units, notes).await;
+    end_closed_conn(&shared, &units, key, notes).await;
     #[cfg(not(inf_canary_draining_vacates_before_acks))]
     let slot = shared.conns.borrow_mut().remove(key);
     #[cfg(not(inf_canary_draining_vacates_before_acks))]
@@ -968,8 +970,9 @@ pub(super) async fn pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
 /// ADR-0177 D4), emit replies strictly in command order. Suspends on the
 /// front reply's gate, on fabric credits, and parked when the queue is
 /// empty with nothing pending; out-of-order completions
-/// park in the gate until their turn. Returns a draining slot's deltas once
-/// its queue is empty, or `None` when the slot is vacant.
+/// park in the gate until their turn. Returns the deltas of a draining
+/// slot's first slice once its queue is empty, or `None` when the slot is
+/// vacant.
 async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
@@ -1487,7 +1490,15 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     }
                     #[cfg(not(inf_canary_push_confirm_before_ack))]
                     SubVerb::Subscribe => {
-                        subscribe(shared, units, key, kind, &argv[1..], drained).await
+                        match subscribe(shared, units, key, kind, &argv[1..], drained).await {
+                            Subscribed::Confirmed => true,
+                            Subscribed::Vacant => false,
+                            Subscribed::Refused(refusal) => {
+                                let reply = error_reply(shared, proto, refusal.render());
+                                pending.push_back(PendingReply::Done(reply));
+                                true
+                            }
+                        }
                     }
                     // Canary: out of the lists at its dispatch, confirmed
                     // behind its deltas' acks.
@@ -1897,8 +1908,12 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // Cold path: HELLO/SELECT execute under the live
             // subscription view (the RESP2 subscriber restriction
             // applies to HELLO exactly as in Redis).
-            sub_channels: c.cx.sub_channels.clone(),
-            sub_patterns: c.cx.sub_patterns.clone(),
+            // Lent, and put back below: this step runs to its end.
+            #[cfg(not(inf_canary_subs_mirror_copies))]
+            subscriptions: core::mem::take(&mut c.cx.subscriptions),
+            // Canary: the set copied.
+            #[cfg(inf_canary_subs_mirror_copies)]
+            subscriptions: c.cx.subscriptions.copied(),
             node: Rc::clone(&shared.node),
             close_requested: Cell::new(false),
             program: false,
@@ -1923,6 +1938,7 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             c.cx.proto = live.proto;
             c.cx.db = live.db;
             c.cx.ns = live.ns;
+            c.cx.subscriptions = live.subscriptions;
         });
     } else {
         let close =

@@ -3484,6 +3484,19 @@ ordered_rows=(
   # A strike is the walk's that made it, a token never reissued (ADR-0223 D18). Planted, a later
   # walk takes the first's token, and its end takes the bit the parked walk struck.
   "inf_canary_strike_token_reused crate-test inf-store test:index_maint_meter a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none a struck bit taken by a later walk"
+  # ADR-0248 D8, D12: a name costs O(log S), MAINTAIN reads none, and a
+  # command past the connection's bound is refused whole.
+  "inf_canary_subs_gauges_walk crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-gauge-reads"
+  "inf_canary_subs_member_scan crate-test inf-server lib a_connection_leaves_a_list_unwalked subs-member-scan"
+  "inf_canary_subs_mirror_copies crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-mirror-reads"
+  "inf_canary_subs_refusal_partial crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-refusal-partial"
+  "inf_canary_subs_scan crate-test inf-server lib a_names_work_does_not_grow_with_the_names_held subs-work-superlinear"
+  "inf_canary_subs_slice_parks crate-test inf-server lib closes_together_take_turns subs-slice-parks"
+  "inf_canary_subs_slice_wakes_all crate-test inf-server lib closes_together_take_turns subs-slice-turns"
+  "inf_canary_subs_slice_whole crate-test inf-server lib a_close_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_yields crate-test inf-server lib a_close_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_sweep_sums crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-sweep-reads"
+  "inf_canary_subs_unbounded crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-bound"
   # ADR-0139 A1.2: the need charges a heap block an insert. Planted, it
   # charges none, and a long key's insert draws past its need.
   "inf_canary_suffix_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge blocks drawn"

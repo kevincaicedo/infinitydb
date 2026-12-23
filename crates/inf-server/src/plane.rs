@@ -158,8 +158,8 @@ use ns_ddl::{
     send_apply_ns, send_fan_leg, send_streamed, try_send_apply,
 };
 use publish::{
-    SubNotes, dispatch_pubsub, enforce_output_cap, flush_sub_deltas, handle_pubsub_apply,
-    owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
+    SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
+    handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
 use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
 use scatter::{
@@ -209,7 +209,10 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
-use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
+use crate::pubsub::{
+    self, HeldOn, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind, SubVerb,
+    Subscriptions,
+};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -370,7 +373,9 @@ const _: () = assert!(
     "a gated verdict fits a parked entry"
 );
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+/// A connection's place in its cell's slab. Its order, the slot's then the
+/// generation's, is that of a name's connections (ADR-0248 D3).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct ConnKey {
     slot: u32,
     generation: u32,
@@ -536,6 +541,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The pumps whose `Peer` run-out found no take since its stamp, each
     /// waiting for PARSE's next take, which wakes them all.
     reader_waiters: WaitList<()>,
+    /// The closing connections with names left to end, each at its slice's
+    /// end: MAINTAIN wakes one a turn (ADR-0248 D1).
+    slice_waiters: WaitList<()>,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
@@ -1112,6 +1120,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let ckpt_waiters = WaitList::keyed(&wait_nodes, ckpt_keys, &census, ckpt_keys_held)
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
+        let slice_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
@@ -1179,6 +1188,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 peer_pumps: core::cell::OnceCell::new(),
                 inbox_takes: Cell::new(0),
                 reader_waiters,
+                slice_waiters,
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
                 resume_cursor: Cell::new(0),
@@ -2103,8 +2113,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 program: false,
                 stream: crate::exec::StreamOrigin::default(),
                 ns,
-                sub_channels: Vec::new(),
-                sub_patterns: Vec::new(),
+                subscriptions: Subscriptions::default(),
                 node,
                 close_requested: Cell::new(false),
             };
@@ -2533,14 +2542,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// Names this cell holds reserved for a subscription not yet confirmed
-    /// (ADR-0218 D1): between two of its iterations, one whose delta a peer
+    /// (ADR-0248 D1): between two of its iterations, one whose delta a peer
     /// has not acknowledged. The simulator's engagement counter reads it.
     pub fn pubsub_reserved_names_for_sim(&self) -> usize {
         self.shared.pubsub.borrow().reserved_names()
     }
 
     /// How far this cell's delivery lists stand from its connections
-    /// (ADR-0218 A2), read whole between two iterations: the lists whose
+    /// (ADR-0248 D4), read whole between two iterations: the lists whose
     /// number is not their uncounted members', each connection's names out of
     /// their list or reserved set, and the connections' members their
     /// contexts do not name. A member whose connection is gone counts as
@@ -2887,6 +2896,10 @@ mod numsub_tests;
 #[cfg(test)]
 #[path = "reply_account_tests.rs"]
 mod reply_account_tests;
+
+#[cfg(test)]
+#[path = "pubsub_cost_tests.rs"]
+mod pubsub_cost_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_budget_tests.rs"]

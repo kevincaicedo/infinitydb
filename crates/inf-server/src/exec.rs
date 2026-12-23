@@ -1077,12 +1077,10 @@ pub struct ConnCx {
     /// Selected namespace route. The ordinary memory path is `Default`;
     /// `RequiredUnavailable` refuses data instead of silently using db0.
     pub ns: ConnNamespace,
-    /// Subscribed channels, in subscription order (M1-S10). Empty vectors
-    /// never allocate, so a non-subscriber connection pays two length
-    /// loads at most.
-    pub sub_channels: Vec<Vec<u8>>,
-    /// Subscribed glob patterns, in subscription order.
-    pub sub_patterns: Vec<Vec<u8>>,
+    /// The channels and glob patterns subscribed to, one bounded set
+    /// ordered by name (ADR-0248 D8). Empty, it holds no heap, so a
+    /// non-subscriber connection pays two length loads at most.
+    pub subscriptions: crate::pubsub::Subscriptions,
     /// Shared node stats for `INFO` (zeroed default outside a node).
     pub node: Rc<NodeInfo>,
     /// Set by `QUIT`: reply `+OK`, then the plane closes the connection after
@@ -1116,8 +1114,10 @@ impl ConnCx {
         if self.program {
             return;
         }
-        let sub = u32::try_from(self.sub_channels.len()).unwrap_or(u32::MAX);
-        let psub = u32::try_from(self.sub_patterns.len()).unwrap_or(u32::MAX);
+        let sub = u32::try_from(self.subscriptions.names(pubsub::SubKind::Channel).len())
+            .unwrap_or(u32::MAX);
+        let psub = u32::try_from(self.subscriptions.names(pubsub::SubKind::Pattern).len())
+            .unwrap_or(u32::MAX);
         self.node.clients.borrow_mut().note_conn_state(self.id, self.db, sub, psub);
     }
 }
@@ -1136,8 +1136,7 @@ impl ConnCx {
             id: 1,
             db: 0,
             ns: ConnNamespace::Default,
-            sub_channels: Vec::new(),
-            sub_patterns: Vec::new(),
+            subscriptions: pubsub::Subscriptions::default(),
             node,
             close_requested: Cell::new(false),
             program: false,
@@ -1318,7 +1317,10 @@ pub fn execute(
                 pubsub::SubKind::Pattern
             };
             let names: Vec<&[u8]> = (1..argv.len()).map(|i| argv.arg(i)).collect();
-            pubsub::apply_subscribe(&names, kind, cx, out);
+            let held_on = pubsub::HeldOn::ContextAlone;
+            if let Err(refusal) = pubsub::apply_subscribe(&names, kind, held_on, cx, out) {
+                RespWriter::new(out, cx.proto).error(refusal.render());
+            }
         }
         CommandId::Unsubscribe | CommandId::Punsubscribe => {
             let kind = if meta.id == CommandId::Unsubscribe {
@@ -3415,7 +3417,7 @@ mod tests {
         assert!(cx.close_requested.get(), "QUIT must request a connection close");
         // QUIT is allowed in RESP2 subscriber mode (Redis), unlike normal
         // commands, which get the subscriber-restriction error there.
-        cx.sub_channels.push(b"chan".to_vec());
+        cx.subscriptions.hold_for_test(pubsub::SubKind::Channel, b"chan");
         cx.close_requested.set(false);
         assert_eq!(run(&mut cx, &mut store, &[b"QUIT"]), b"+OK\r\n");
         assert!(cx.close_requested.get());

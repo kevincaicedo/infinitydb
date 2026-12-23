@@ -287,35 +287,18 @@ impl Conn {
 
     /// The fall of every confirmed subscription, conns borrowed, then pubsub.
     fn uncount(&self, at: StepAt<'_>) {
-        if self.cx.sub_channels.is_empty() && self.cx.sub_patterns.is_empty() {
+        if self.cx.subscriptions.is_empty() {
             return;
         }
         let mut registry = at.registry.borrow_mut();
         for kind in [SubKind::Channel, SubKind::Pattern] {
-            let (confirmed, reserved) = self.split_reserved(kind);
-            registry.uncount(kind, confirmed, at.key);
-            // Canary: the names of an open reservation fall too, in lists that do not hold it.
-            if cfg!(inf_canary_numsub_uncount_takes_reserved) {
-                registry.uncount(kind, reserved, at.key);
-            }
-        }
-    }
-
-    /// The connection's names of `kind`: those confirmed, then those its open reservation holds.
-    pub(super) fn split_reserved(&self, kind: SubKind) -> (&[Vec<u8>], &[Vec<u8>]) {
-        let names = match kind {
-            SubKind::Channel => &self.cx.sub_channels,
-            SubKind::Pattern => &self.cx.sub_patterns,
-        };
-        let reserved = match self.reserving {
-            Some((reserving, count)) if reserving == kind => count as usize,
-            Some(_) | None => 0,
-        };
-        let confirmed = names.len().checked_sub(reserved);
-        debug_assert!(confirmed.is_some(), "a reservation's names are the context's last");
-        match confirmed {
-            Some(confirmed) => names.split_at(confirmed),
-            None => (&[], names),
+            let names = self.cx.subscriptions.names(kind);
+            let confirmed = names.first(names.len()).filter(|(_, standing)| match standing {
+                Standing::Confirmed => true,
+                // Canary: the names of an open reservation fall too, in lists that do not hold it.
+                Standing::Reserved => cfg!(inf_canary_numsub_uncount_takes_reserved),
+            });
+            registry.uncount(kind, confirmed.map(|(name, _)| name), at.key);
         }
     }
 }

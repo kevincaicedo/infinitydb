@@ -2,6 +2,8 @@
 //! token model, so a stale completion never touches a reused slot), the
 //! deferred-command carrier a pump owns, and the accept-refusal shapes.
 
+use inf_wire::Refusal;
+
 use super::*;
 
 mod account;
@@ -168,11 +170,6 @@ pub(super) struct Conn {
     /// made with its task and freed with it: FABRIC-IN reaches one by key
     /// and index, and the slot retires with every one free.
     pub(super) streams: StreamBudget,
-    /// Its open reservation's names: the kind, and how many of its context's
-    /// names of that kind are theirs, the last ones. Set in the borrow that
-    /// adds them and cleared by [`Conn::confirm`], so the step that ends its
-    /// count passes them over.
-    reserving: Option<(SubKind, u32)>,
     /// Private to this file: it moves by [`Conn::step`] alone, whose fall no
     /// caller can drop.
     slot: Slot,
@@ -576,7 +573,6 @@ impl Conn {
             head: HeadWait::Server,
             publish_seq: 0,
             streams,
-            reserving: None,
             slot: Slot::admitted(link, parser),
             #[cfg(inf_canary_closing_slot_sends)]
             closing_fd: None,
@@ -608,21 +604,17 @@ impl Conn {
         self.side() == Side::Uncounted && self.slot().delivery(true).counted()
     }
 
-    /// A subscription's dispatch (ADR-0218 D1): the context gains the names,
-    /// the last of its kind, which the reservation its caller makes holds.
+    /// A subscription's dispatch (ADR-0248 D1): the context gains the names
+    /// `Reserved`, which the reservation its caller makes holds until
+    /// [`Conn::confirm`]. Refused, it gains none.
     pub(super) fn subscribe_names(
         &mut self,
         names: &[&[u8]],
         kind: SubKind,
+        cells: u16,
         out: &mut ReplyBuf,
-    ) -> Vec<pubsub::SubChange> {
-        let changes = pubsub::apply_subscribe(names, kind, &mut self.cx, out);
-        // Canary's: its names stand in the lists from their dispatch.
-        if !cfg!(inf_canary_push_confirm_queued) {
-            let added = changes.iter().map(|(_, added)| u32::from(*added)).sum();
-            self.reserving = Some((kind, added));
-        }
-        changes
+    ) -> Result<Vec<Vec<u8>>, Refusal> {
+        pubsub::apply_subscribe(names, kind, HeldOn::Node { cells }, &mut self.cx, out)
     }
 
     /// The names of the connection that stand where its context says none:
@@ -634,13 +626,16 @@ impl Conn {
     ) -> (usize, usize, usize) {
         let (mut drifted, mut received, mut reserved) = (0, 0, 0);
         for kind in [SubKind::Channel, SubKind::Pattern] {
-            let (confirmed, reserving) = self.split_reserved(kind);
-            let misplaced = |names: &[Vec<u8>], want| {
-                names.iter().filter(|name| registry.holds(kind, name, key) != want).count()
-            };
-            drifted += misplaced(confirmed, (true, false)) + misplaced(reserving, (false, true));
-            received += confirmed.len();
-            reserved += reserving.len();
+            let names = self.cx.subscriptions.names(kind);
+            for (name, standing) in names.first(names.len()) {
+                let stands = match standing {
+                    Standing::Confirmed => (true, false),
+                    Standing::Reserved => (false, true),
+                };
+                drifted += usize::from(registry.holds(kind, name, key) != stands);
+                received += usize::from(stands.0);
+                reserved += usize::from(stands.1);
+            }
         }
         (drifted, received, reserved)
     }
@@ -660,8 +655,7 @@ impl Conn {
             + slot
             + self.streams.bytes()
             + self.queue.iter().map(Queued::mem).sum::<usize>()
-            + self.cx.sub_channels.iter().map(|c| c.len() + 24).sum::<usize>()
-            + self.cx.sub_patterns.iter().map(|p| p.len() + 24).sum::<usize>()
+            + self.cx.subscriptions.own_bytes()
     }
 
     /// The descriptor and staged output of a slot that can still send.
@@ -868,8 +862,14 @@ impl Conn {
     ) -> (Emitted, SubNotes) {
         match step {
             ConfirmStep::Subscribe { reservation, frames } => {
+                // Canary's: its names were confirmed at their dispatch.
+                if !cfg!(inf_canary_push_confirm_queued) {
+                    let kind = reservation.kind();
+                    for name in reservation.names() {
+                        self.cx.subscriptions.confirm(kind, name);
+                    }
+                }
                 registry.commit(reservation, permit);
-                self.reserving = None;
                 match self.slot.confirm_link() {
                     Some(_) => (self.emit(grant, frames), SubNotes::new()),
                     None => (Emitted::Dropped, SubNotes::new()),
@@ -879,8 +879,8 @@ impl Conn {
                 let mut notes = SubNotes::new();
                 let cx = &mut self.cx;
                 let mut leave = |out: &mut ReplyBuf| {
-                    for (name, removed) in pubsub::apply_unsubscribe(names, kind, cx, out) {
-                        if removed && registry.leave(kind, &name, key, permit) {
+                    for name in pubsub::apply_unsubscribe(names, kind, cx, out) {
+                        if registry.leave(kind, &name, key, permit) {
                             notes.push((kind, name, -1));
                         }
                     }
@@ -1113,13 +1113,23 @@ impl Conn {
     /// The pump's idle park, after an empty read of its queue with nothing
     /// pending: the head waits for nothing until a take.
     pub(super) fn park_idle(&mut self) {
-        // An active slot's alone: one that closes for a stream cut short keeps
-        // the pushes behind its frame until its link is dropped.
         debug_assert!(
-            !matches!(self.slot(), ConnSlot::Active { link, .. } if !link.replies.owes_nothing()),
+            self.owes_nothing(),
             "reply-charge-kept: a pump that owes nothing left a charge in its connection's account",
         );
         self.head = HeadWait::None;
+    }
+
+    /// Whether an active slot's account holds no charge but its output's. An
+    /// active slot's alone: one that closes for a stream cut short keeps the
+    /// pushes behind its frame until its link is dropped.
+    pub(super) fn owes_nothing(&self) -> bool {
+        match self.slot() {
+            ConnSlot::Active { link, .. } => link.replies.owes_nothing(),
+            ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => {
+                true
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1337,8 +1347,6 @@ impl Conn {
             publish_seq: _,
             // Out only while its pump runs the stream, which `head` reads.
             streams: _,
-            // Open only while its pump runs the command, which `head` reads.
-            reserving: _,
             slot,
             #[cfg(inf_canary_closing_slot_sends)]
                 closing_fd: _,
@@ -1422,14 +1430,13 @@ fn subscribed(cx: &ConnCx) -> bool {
         id: _,
         db: _,
         ns: _,
-        sub_channels,
-        sub_patterns,
+        subscriptions,
         node: _,
         close_requested: _,
         program: _,
         stream: _,
     } = cx;
-    !sub_channels.is_empty() || !sub_patterns.is_empty()
+    !subscriptions.is_empty()
 }
 
 /// The grant of a command whose connection's account has no room for it: a
