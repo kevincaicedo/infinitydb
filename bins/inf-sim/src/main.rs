@@ -1413,6 +1413,9 @@ fn run_extent_window(seed: u64, leg: ExtentWindowLeg, verify: Verify) -> Exit {
                 row.high_water, row.entries_max, row.crossings
             );
         }
+        if report.victim_steps_max > 0 {
+            println!("inf-sim: extent window victim: {} steps at most", report.victim_steps_max);
+        }
         print_census(report.cap_rows_checked, report.cap_rows_crossed);
         Ok(())
     })

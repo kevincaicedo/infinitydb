@@ -46,8 +46,12 @@
 //! The cold leg ([`cold`]) paces writers that overwrite cold keys, whose
 //! every resolve is a cold read: there a reply that is `BUSY` is red
 //! (`extent-reply-busy`).
+//!
+//! The peer legs ([`peer`]) have two cells: what the owner's apply pump holds
+//! while the device withholds an extent.
 
 mod cold;
+mod peer;
 
 use crate::driver::{Clause, Violations};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,8 +66,8 @@ use inf_log::fs::sim::SimDisk;
 use inf_server::StallConfig;
 
 use crate::durable::{
-    DurableScenario, DurableWorkload, MiniClient, Node, STALL_STEPS, TraceObserver, WakeLeg, boot,
-    build_disk, encode,
+    DurableScenario, DurableWorkload, MiniClient, Node, STALL_STEPS, TraceObserver, WakeLeg,
+    boot_meshed, build_disk, encode,
 };
 use crate::net::Plant;
 use crate::resp::reply_len;
@@ -108,11 +112,29 @@ pub enum ExtentWindowLeg {
     /// a key in RAM, arrives while the first handout's turns resolve
     /// ([`cold`]).
     Cold,
+    /// Two cells, 48 writers of the other one that overwrite blobs, and a
+    /// victim beside them, every extent barrier and read withheld ([`peer`]).
+    Peer,
+    /// The same victim beside 32 connections with 32 blob writes in flight
+    /// each, the whole of the pair's credits ([`peer`]).
+    PeerCredits,
 }
 
 impl ExtentWindowLeg {
-    pub const ALL: [ExtentWindowLeg; 3] =
-        [ExtentWindowLeg::Burst, ExtentWindowLeg::Cap, ExtentWindowLeg::Cold];
+    pub const ALL: [ExtentWindowLeg; 5] = [
+        ExtentWindowLeg::Burst,
+        ExtentWindowLeg::Cap,
+        ExtentWindowLeg::Cold,
+        ExtentWindowLeg::Peer,
+        ExtentWindowLeg::PeerCredits,
+    ];
+
+    /// The legs that read red at this tree: a defect that is known, with its
+    /// one seed. Each has no row of `scripts/sim-smoke.sh` and is run by the
+    /// test beside [`peer`], which is red once a leg reads green, so a leg
+    /// leaves this table in the change that mends it.
+    pub const PINNED_RED: &'static [ExtentWindowLeg] =
+        &[ExtentWindowLeg::Peer, ExtentWindowLeg::PeerCredits];
 
     /// The leg's name on the command line.
     pub fn name(self) -> &'static str {
@@ -120,6 +142,8 @@ impl ExtentWindowLeg {
             ExtentWindowLeg::Burst => "burst",
             ExtentWindowLeg::Cap => "cap",
             ExtentWindowLeg::Cold => "cold",
+            ExtentWindowLeg::Peer => "peer",
+            ExtentWindowLeg::PeerCredits => "peer-credits",
         }
     }
 
@@ -133,6 +157,8 @@ impl ExtentWindowLeg {
             ExtentWindowLeg::Burst => 3 * WINDOW_ENTRIES,
             ExtentWindowLeg::Cap => WINDOW_ENTRIES,
             ExtentWindowLeg::Cold => cold::WRITERS,
+            // The peer legs' clients are their own.
+            ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => 0,
         }
     }
 
@@ -143,13 +169,17 @@ impl ExtentWindowLeg {
             ExtentWindowLeg::Burst => 3,
             ExtentWindowLeg::Cap => 4,
             ExtentWindowLeg::Cold => 1,
+            ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => 0,
         }
     }
 
     /// Max virtual nanoseconds per scheduler step.
     fn step_ns_max(self) -> u64 {
         match self {
-            ExtentWindowLeg::Burst | ExtentWindowLeg::Cap => STEP_NS_MAX,
+            ExtentWindowLeg::Burst
+            | ExtentWindowLeg::Cap
+            | ExtentWindowLeg::Peer
+            | ExtentWindowLeg::PeerCredits => STEP_NS_MAX,
             ExtentWindowLeg::Cold => cold::STEP_NS_MAX,
         }
     }
@@ -160,11 +190,31 @@ impl ExtentWindowLeg {
     /// timeline too.
     fn stall(self) -> StallConfig {
         match self {
-            ExtentWindowLeg::Burst | ExtentWindowLeg::Cap => {
+            ExtentWindowLeg::Burst
+            | ExtentWindowLeg::Cap
+            | ExtentWindowLeg::Peer
+            | ExtentWindowLeg::PeerCredits => {
                 StallConfig { base_ns: SYNC_NS, write_base_ns: 8_000, ..StallConfig::instant() }
             }
             ExtentWindowLeg::Cold => cold::stall(),
         }
+    }
+
+    /// The peer legs have a second cell, whose clients reach the first over
+    /// the shipped mesh.
+    fn peer(self) -> bool {
+        match self {
+            ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => true,
+            ExtentWindowLeg::Burst | ExtentWindowLeg::Cap | ExtentWindowLeg::Cold => false,
+        }
+    }
+
+    fn cells(self) -> u16 {
+        if self.peer() { peer::CELLS } else { 1 }
+    }
+
+    fn mesh(self) -> inf_fabric::MeshConfig {
+        if self.peer() { crate::harness::BINARY_MESH } else { crate::harness::FROZEN_MESH }
     }
 }
 
@@ -206,6 +256,8 @@ pub struct ExtentWindowReport {
     pub extent_parks: u64,
     pub extent_parked: u64,
     pub extent_turns_out: u64,
+    /// The most steps a victim of the peer legs waited for a reply.
+    pub victim_steps_max: u64,
 }
 
 impl ExtentWindowReport {
@@ -327,7 +379,7 @@ impl ExtentWindowScenario {
         DurableScenario {
             seed: self.seed,
             workload: DurableWorkload::KeyValue,
-            cells: 1,
+            cells: self.leg.cells(),
             always_writers: 0,
             esec_think_ns_max: 0,
             always_think_ns_max: 0,
@@ -399,14 +451,18 @@ fn run_observed(scenario: &ExtentWindowScenario, observer: &TraceObserver) -> Ex
     let disk = build_disk(scenario.seed, harness.stall.as_ref());
     let mut rng = SplitMix64::new(scenario.seed ^ 0xE57E_A11D);
     let mut report = ExtentWindowReport::default();
-    let mut node = match boot(&harness, PathBuf::from("node"), &disk, &clock, observer) {
+    let booted =
+        boot_meshed(&harness, scenario.leg.mesh(), PathBuf::from("node"), &disk, &clock, observer);
+    let mut node = match booted {
         Ok(node) => node,
         Err(err) => {
             report.violations.push(Clause::here(), format!("boot failed: {err}"));
             return report;
         }
     };
-    node.nets[0].borrow_mut().deliver_whole();
+    for net in &node.nets {
+        net.borrow_mut().deliver_whole();
+    }
     if let Err(what) = create_namespace(&mut node, &mut rng, &clock, &disk, scenario.leg) {
         report.violations.push(Clause::here(), what);
         return report;
@@ -421,10 +477,13 @@ fn run_observed(scenario: &ExtentWindowScenario, observer: &TraceObserver) -> Ex
             drive(&mut run, &mut writers, &mut creations, &mut report);
         }
         ExtentWindowLeg::Cold => cold::run(&mut run, &mut writers, &mut creations, &mut report),
+        ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => {
+            peer::run(&mut run, &mut creations, &mut report);
+        }
     }
     report.handles_peak = creations.handles_peak;
     report.files_created = creations.seen.len();
-    report.sets_acked = writers.iter().map(|w| w.replied_at.len() as u64).sum();
+    report.sets_acked += writers.iter().map(|w| w.replied_at.len() as u64).sum::<u64>();
     scrape(&node, &mut report);
     judge(scenario, &writers, &creations, &mut report);
     drop(node);
@@ -725,9 +784,10 @@ fn judge(
     }
     // The cap row's fill and the hold rule are the burst's and the cap's:
     // the cold leg's pacing is its own, and its writers overwrite one key
-    // each.
-    if scenario.leg == ExtentWindowLeg::Cold {
-        return;
+    // each; the peer legs judge a victim.
+    match scenario.leg {
+        ExtentWindowLeg::Cold | ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => return,
+        ExtentWindowLeg::Burst | ExtentWindowLeg::Cap => {}
     }
     hold_oracle(seed, writers, creations, report);
     if report.frame_waits_extent < HOLD_RULE_HOLDS_MIN {
@@ -793,7 +853,7 @@ fn window_row_oracle(scenario: &ExtentWindowScenario, report: &mut ExtentWindowR
                 );
             }
         }
-        ExtentWindowLeg::Cold => {}
+        ExtentWindowLeg::Cold | ExtentWindowLeg::Peer | ExtentWindowLeg::PeerCredits => {}
     }
 }
 
