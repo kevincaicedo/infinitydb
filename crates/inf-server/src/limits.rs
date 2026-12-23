@@ -54,9 +54,9 @@ pub const ACK_MAP: Cap = Cap::entries::<ACK_MAP_ENTRIES>("ack-map", CapFill::Ser
 /// Its reason is a batch's time, a sift a wake: 1,024 woken read 0.13 to 0.41 ms with up to
 /// 50,000 waits queued. At least one by its type, as a zero budget would strand every
 /// acknowledgment; at most the loop's default `exec_budget`, as waking more than one EXECUTE
-/// pass polls runs no task sooner (a test holds both). The durable config carries it, so a
-/// test may lower it. Unit: waits between two LOG steps of a cell. Owner: the cell's
-/// `DurableCell`. Crossing: pacing, the later LOG steps waking the rest in LSN order.
+/// pass polls runs no task sooner, at one pass a turn (a test holds both). The durable config
+/// carries it, so a test may lower it. Unit: waits between two LOG steps of a cell. Owner: the
+/// cell's `DurableCell`. Crossing: pacing, the later LOG steps waking the rest in LSN order.
 // 1,024 built from the least non-zero count: a construction with no refusal to handle.
 pub const ACK_WAKES_PER_TURN: NonZeroU32 = NonZeroU32::MIN.saturating_add(1_024 - 1);
 
@@ -1387,8 +1387,8 @@ mod tests {
     use super::ACK_WAKES_PER_TURN;
 
     /// The wake budget's two bounds (ADR-0177 A2.1): at most the loop's default EXECUTE budget,
-    /// which polls that many tasks a pass, so waking more runs nothing sooner; and the value the
-    /// limit's doc reasons from.
+    /// which polls that many tasks a pass, so at one pass a turn waking more runs nothing sooner;
+    /// and the value the limit's doc reasons from.
     #[test]
     fn the_wake_budget_is_at_most_one_execute_pass() {
         let exec_budget = inf_runtime::LoopConfig::default().exec_budget;
