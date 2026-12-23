@@ -14,30 +14,28 @@
 //! The oracle is the S05 "ready only with verified contents" rule made
 //! executable: the **first moment** any cell's catalog entry reads
 //! `ready`, that cell's tree must equal the from-scratch derivation off
-//! its own recovered documents (the read-only digest walk — independent
-//! of the maintenance/backfill code), and the final boot verifies every
-//! cell × index the same way. `--verify-determinism` runs the scenario
+//! its own recovered documents (the read-only digest walk, evaluated by
+//! the harness's own evaluator: [`crate::index_truth`]), and the final boot
+//! verifies every cell × index the same way. `--verify-determinism` runs the scenario
 //! twice and requires `trace_hash` identity (L7).
 
 use crate::driver::{Clause, Violations};
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
-use inf_doc::{MatchValue, PathProgram, TapeDoc};
+use inf_doc::path::compile;
 use inf_foundation::CellId;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{SimDisk, StallConfig};
 use inf_store::{
-    CheckpointImage, IndexId, IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, IndexSpec,
-    IndexState, Keyspace, MaintLimits, NsId, OrderedCursor, SlotRouter, index_key_encode,
+    IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, MaintLimits, NsId, SlotRouter,
 };
 
 use crate::durable::{
     DurableScenario, DurableWorkload, MiniClient, Node, TraceObserver, WakeLeg, boot, build_disk,
 };
+use crate::index_truth::{difference, tree_rows, truth_rows};
 use crate::net::Plant;
 
 mod admit_wire;
@@ -178,70 +176,6 @@ fn doc_of(i: u64) -> Vec<u8> {
     format!(r#"{{"price":{price},"tag":"t{}"}}"#, i % 17).into_bytes()
 }
 
-/// From-scratch truth for one `(cell, index)`: the read-only digest walk
-/// over the cell's recovered documents, evaluated + encoded through
-/// public APIs — independent of the hook and the walk (shared with the
-/// S06 sidecar scenario).
-pub(crate) fn cell_truth(
-    ks: &Keyspace,
-    ns: NsId,
-    program: &PathProgram,
-    key_type: IndexKeyType,
-    now: Nanos,
-) -> BTreeSet<(Vec<u8>, u64)> {
-    let mut out = BTreeSet::new();
-    // A numbered database's store is not a named namespace's.
-    let numbered = || usize::try_from(ns.0).ok().and_then(|db| ks.db(db));
-    let Some(store) = ks.ns_store(ns).or_else(numbered) else { return out };
-    let mut buf = IndexKeyBuf::new();
-    let mut cursor = 0u64;
-    loop {
-        cursor = store.digest_checkpoint_images(cursor, 128, now, |key, image, _expire| {
-            let CheckpointImage::JsonDoc { idoc, .. } = image else { return };
-            let tape = TapeDoc::from_validated_bytes(idoc);
-            #[allow(clippy::disallowed_methods, reason = "meter: one a document of the truth scan")]
-            let mut meter = EntryMeter::new();
-            let Ok(evaluation) = eval(program, tape.root(), &EvalLimits::default(), &mut meter)
-            else {
-                return;
-            };
-            let hash = ks.hasher().hash(key);
-            for &value in evaluation.values() {
-                let key = match value {
-                    MatchValue::Null => index_key_encode(key_type, IndexScalar::Null, &mut buf),
-                    MatchValue::Bool(b) => {
-                        index_key_encode(key_type, IndexScalar::Bool(b), &mut buf)
-                    }
-                    MatchValue::I64(v) => index_key_encode(key_type, IndexScalar::I64(v), &mut buf),
-                    MatchValue::F64(f) => index_key_encode(key_type, IndexScalar::F64(f), &mut buf),
-                    MatchValue::Str(text) => {
-                        let mut sink = IndexKeySink::new(key_type, &mut buf);
-                        let Ok(key) = text.text_into(&mut sink, &mut meter) else { return };
-                        key
-                    }
-                    MatchValue::Obj(_) | MatchValue::Arr(_) => continue,
-                };
-                if key.is_ok() {
-                    out.insert((buf.as_bytes().to_vec(), hash));
-                }
-            }
-        });
-        if cursor == 0 {
-            return out;
-        }
-    }
-}
-
-pub(crate) fn cell_tree(ks: &Keyspace, ns: NsId, id: IndexId) -> BTreeSet<(Vec<u8>, u64)> {
-    let mut out = BTreeSet::new();
-    let Some(tree) = ks.idx_tree(ns, id) else { return out };
-    let mut cursor = OrderedCursor::from_start();
-    while let Some((key, entry_ref)) = tree.cursor_next(&mut cursor) {
-        out.insert((key.to_vec(), entry_ref.to_raw()));
-    }
-    out
-}
-
 /// The tree's own check of its nodes, separators and heap, beside the oracle
 /// that compares what it holds. Answers the trees walked.
 pub(crate) fn walk_tree(
@@ -272,21 +206,18 @@ fn verify_cell_index(
 ) {
     let (id, path, key_type) = spec;
     let id = IndexId(id);
-    let program = compile(path.as_bytes()).expect("valid index path");
     let ks = node.plane(cell).keyspace();
-    let truth = cell_truth(&ks, ns, &program, key_type, now);
-    let tree = cell_tree(&ks, ns, id);
+    let truth = truth_rows(&ks, ns, path, key_type, now);
+    let tree = tree_rows(&ks, ns, id, key_type);
     report.ready_checks += 1;
     report.tree_walks += walk_tree(&ks, cell, ns, id, context, &mut report.violations);
     if tree != truth {
         report.violations.push_named(
             context,
             format!(
-                "cell {cell} index {} tree ≠ scan-derived truth \
-             ({} tree entries vs {} derived)",
+                "cell {cell} index {} tree ≠ scan-derived truth ({})",
                 id.0,
-                tree.len(),
-                truth.len()
+                difference(&truth, &tree)
             ),
         );
     }
@@ -666,8 +597,8 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         no_removal_degraded(&node, scenario.cells, "final", &mut report.violations);
         for cell in 0..usize::from(scenario.cells) {
             let ks = node.plane(cell).keyspace();
-            for &(id, ..) in INDEXES {
-                let entries = cell_tree(&ks, ns, IndexId(id)).len() as u64;
+            for &(id, _, key_type) in INDEXES {
+                let entries = tree_rows(&ks, ns, IndexId(id), key_type).len() as u64;
                 trace.extend_from_slice(&entries.to_le_bytes());
             }
         }
@@ -813,19 +744,17 @@ fn db0_against_truth(
     context: &str,
     report: &mut BackfillReport,
 ) -> usize {
-    let program = compile(TRIM_PATH.as_bytes()).expect("valid index path");
     let mut owner_truth = 0;
     for cell in 0..usize::from(cells) {
         let ks = node.plane(cell).keyspace();
-        let truth = cell_truth(&ks, NsId(0), &program, IndexKeyType::Utf8, now);
-        let tree = cell_tree(&ks, NsId(0), TRIM_INDEX);
+        let truth = truth_rows(&ks, NsId(0), TRIM_PATH, IndexKeyType::Utf8, now);
+        let tree = tree_rows(&ks, NsId(0), TRIM_INDEX, IndexKeyType::Utf8);
         if tree != truth {
             report.violations.push(
                 Clause::here(),
                 format!(
-                    "census leg: {context}: cell {cell} tree ≠ truth ({} missing, {} stale)",
-                    truth.difference(&tree).count(),
-                    tree.difference(&truth).count()
+                    "db0-tree: {context}: cell {cell} tree ≠ truth ({})",
+                    difference(&truth, &tree)
                 ),
             );
         }

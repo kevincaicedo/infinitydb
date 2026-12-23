@@ -371,6 +371,10 @@ A paging client can assume:
   text). Once the index serves again, under a new generation or as a
   new index or namespace of the same name, it answers the stale error
   alone. Pages already returned stand.
+- A restart moves no index. Until every cell serves it again, a page, one
+  resumed under a cursor among them, answers `index '<name>' is
+  backfilling; only ready indexes serve queries`; then the cursor answers
+  its next page.
 - `TRYAGAIN index capacity in use` and `ERR index limit reached` return
   no page; pages already returned stand, and the statement may be
   issued again.

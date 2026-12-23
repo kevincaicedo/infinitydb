@@ -38,6 +38,9 @@ dst = [
     # The node's custody of the tier-file transport at a life's end
     # (`cut_tier_part`, `DetachedTier`'s cutting drop; ADR-0157 D3).
     "inf-server/test-support",
+    # The reference model's decode, for the index truth's own evaluator: a
+    # non-default forwarder, as the fence admits (ADR-0107 D1, ADR-0217 D8).
+    "inf-doc/test-support",
 ]
 
 [dependencies]

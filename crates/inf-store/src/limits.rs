@@ -169,6 +169,24 @@ pub const PRUNE_COUNT_BYTES_MAX: u64 = 65_536;
 /// this and one unit's (`idx_walk_ticks_cut`); a client observes pacing.
 pub const WALK_TICK_CHARGES_MAX: u64 = 1 << 22;
 
+/// The bits of a boot's filter of dead refs, 8 MiB a cell (ADR-0250 D9),
+/// taken at the first document that dies in a boot and dropped at the commit
+/// of its trees. No crossing: noting twice is noting once.
+pub const IDX_RECONCILE_FILTER_BITS: u32 = 26;
+
+/// The refs a store's walk takes before it serves (ADR-0250 D9; INF): twice
+/// as many 8-byte slots, 16 MiB. Crossing: that store's loaded trees are
+/// rebuilt after the cell serves, their statements refused meanwhile.
+pub const IDX_RECONCILE_REFS_MAX: u64 = 1 << 20;
+
+/// The charges a cell's walk spends before it serves, evaluations, refs asked
+/// and rows moved (ADR-0250 D9; INF 0.4 to 0.9 s). Crossing: the same, for
+/// the store under the walk and each later one that takes a row.
+pub const IDX_RECONCILE_CHARGES_MAX: u64 = 1 << 25;
+
+/// The rows one unit of that walk reads.
+pub const IDX_RECONCILE_RUN_ROWS: u32 = 256;
+
 /// The units an entry offered to a tree weighs, and a record reaped
 /// (ADR-0227 D20 rule 1; INF: S05's walked document, 578 ns, over a charge's
 /// 29 ns).

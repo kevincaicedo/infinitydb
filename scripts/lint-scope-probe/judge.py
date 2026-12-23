@@ -117,8 +117,9 @@ def listing(path):
 # ADR-0217 D6: the entry meter's `scratch` is crate-private, so no probe names
 # it either; its entry must be in the config and resolve. So must each entry
 # of inf-doc's raw tier (D8), all crate-private: check-raw-tier.sh holds that
-# list, so the census below counts none of it.
-RESOLVED_ONLY = {"libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv",
+# list, so the census below counts none of it. `libc::fsync`, macOS's barrier
+# that ends at the drive's cache, is libc's too and stands the same way.
+RESOLVED_ONLY = {"libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv", "libc::fsync",
                  "inf_doc::path::EntryMeter::scratch", *HOLD_THIRD_PARTY}
 
 
@@ -128,6 +129,10 @@ def meter(path):
 
 def environment(path):
     return path.startswith("std::env::") or re.fullmatch(r"libc::\w*env\w*", path) is not None
+
+
+def barrier(path):
+    return path == "libc::fsync"
 
 
 # The handle of standard error's one writer, and the exit that leaves a queued
@@ -167,6 +172,7 @@ CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
           ("disallowed-methods", "disallowed_methods", hold, "directory hold", 6),
+          ("disallowed-methods", "disallowed_methods", barrier, "weak barrier", 1),
           ("disallowed-types", "disallowed_types", filesystem, "filesystem", 5),
           ("disallowed-types", "disallowed_types", hold, "directory hold", 3),
           ("disallowed-types", "disallowed_types", container, "container", 3),
@@ -189,7 +195,7 @@ for key, lint, family, label, count in CENSUS:
     for path in sorted(resolved_only - set(paths)):
         errors.append(f"resolved-only path {path} has no config entry")
     for path in sorted(witnesses & resolved_only):
-        errors.append(f"plant path {path} names a resolved-only entry: libc's four and the hold's seven "
+        errors.append(f"plant path {path} names a resolved-only entry: libc's five and the hold's seven "
                       "third-party entries take no plant in a probe that names no third-party crate "
                       "(ADR-0209 A1), nor does a crate-private method")
     for path in sorted(set(paths) - witnesses - unstable - resolved_only):
@@ -330,7 +336,7 @@ print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
       f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, eleven "
       "unlinks and renames, two MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
       "eight "
-      f"std::env functions (four libc environment entries resolved-only), two of a directory hold's "
+      f"std::env functions (four libc environment entries resolved-only), libc's fsync (resolved-only), two of a directory hold's "
       f"(its seven third-party entries resolved-only), five filesystem types, "
       f"three containers and 11 slot types across an await covered{disclosed}")
 print("lint-scopes unstable probe OK: 1/1 pinned-stable refusal (E0658 fs_set_times); "

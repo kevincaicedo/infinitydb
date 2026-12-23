@@ -753,7 +753,7 @@ interface-freeze discipline). The token *layout* is unchanged; `TokenClass` gain
   both written and covered (a sync that raced a short write is superseded
   internally); a failed write cancels it (`Error{ECANCELED}` on
   `fsync_token` — no sync-past-failed-write). kqueue executes
-  `WriteThrough` as write + fsync (the correctness tier).
+  `WriteThrough` as write + `F_FULLFSYNC` (the correctness tier).
 - `TokenClass::ZeroFillWrite = 13` (routing-only, ADR-0086 D4): a plain
   `LogWrite` zero-filling a preallocated next segment; its completion
   advances `SegmentRotor`'s zero cursor, never the staging lease.

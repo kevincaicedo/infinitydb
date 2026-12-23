@@ -130,7 +130,7 @@ pub enum WriteBarrier {
     /// Write-through (`RWF_DSYNC` on an `O_DIRECT` fd — the FUA class):
     /// `LogWritten` is delivered only once the bytes are on stable media.
     /// The durability fact for this frame; no `Synced` follows. Fallback
-    /// tiers (kqueue) execute it as write + fdatasync — same promise,
+    /// tiers (kqueue) execute it as write + `F_FULLFSYNC` — same promise,
     /// FLUSH-class cost (the correctness tier, ADR-0086 D1).
     WriteThrough,
     /// Linked fdatasync (the FLUSH class, ADR-0013 D1): `Synced` on

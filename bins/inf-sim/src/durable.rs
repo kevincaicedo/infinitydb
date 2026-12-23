@@ -57,8 +57,10 @@ use crate::lift::LiftNs;
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
 use crate::root_judge::trace::{StepFacts, TraceWriter};
+pub(crate) use boot_shape::BootShape;
 
 mod audit;
+mod boot_shape;
 #[cfg(test)]
 mod ckpt_gate;
 mod commit;
@@ -2356,7 +2358,7 @@ pub(crate) fn boot(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
-    boot_meshed(scenario, crate::harness::FROZEN_MESH, data_dir, disk, clock, observer)
+    boot_shaped(scenario, BootShape::default(), data_dir, disk, clock, observer)
 }
 
 /// [`boot`] over `mesh`: a leg whose oracle reads a peer's credits
@@ -2369,10 +2371,23 @@ pub(crate) fn boot_meshed(
     clock: &Rc<VirtualClock>,
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
+    let shape = BootShape { mesh, ..BootShape::default() };
+    boot_shaped(scenario, shape, data_dir, disk, clock, observer)
+}
+
+/// [`boot`], as `shape` says.
+pub(crate) fn boot_shaped(
+    scenario: &DurableScenario,
+    shape: BootShape,
+    data_dir: PathBuf,
+    disk: &SimDisk,
+    clock: &Rc<VirtualClock>,
+    observer: &TraceObserver,
+) -> std::io::Result<Node> {
     // The step trace's `boot` line is written before any cell exists, and
     // a boot the node refuses ends that life in its `boot-end` line.
     observer.root_trace(|trace| trace.boot(disk, &data_dir, scenario.cells));
-    let node = boot_cells(scenario, mesh, data_dir, disk, clock, observer);
+    let node = boot_cells(scenario, shape, data_dir, disk, clock, observer);
     if let Err(err) = &node {
         observer.root_trace(|trace| trace.boot_refused(err.kind()));
     }
@@ -2382,7 +2397,7 @@ pub(crate) fn boot_meshed(
 /// The boot itself: the node with every cell built and its recovery begun.
 fn boot_cells(
     scenario: &DurableScenario,
-    mesh: inf_fabric::MeshConfig,
+    shape: BootShape,
     data_dir: PathBuf,
     disk: &SimDisk,
     clock: &Rc<VirtualClock>,
@@ -2443,7 +2458,8 @@ fn boot_cells(
         tier,
         hold_retire: 0,
     };
-    let fabrics = Mesh::new(scenario.cells, mesh);
+    let fabrics = Mesh::new(scenario.cells, shape.mesh);
+    let run_id = run::run_id_of_boot(scenario.seed, clock.now());
     for (i, fabric) in fabrics.into_iter().enumerate() {
         let net = CellNet::new(i as u16, scenario.seed, scenario.plant);
         // The clock rides into the driver for the stall device (M2.5-S14);
@@ -2458,6 +2474,7 @@ fn boot_cells(
         let (node_info, admission) = node_info(scenario.seed, inf_server::ConfigStore::default());
         let node_info = Rc::new(node_info);
         node_info.rng_state.set(scenario.seed ^ (0xA11D_0000 + i as u64));
+        node_info.run_id.set(run_id);
         node.nodes.push(Rc::clone(&node_info));
         // The node's keyspace is cataloged (ADR-0189 D4), as `infinityd`'s,
         // and the plane builds it from this seed on its cell's census.
@@ -2493,7 +2510,16 @@ fn boot_cells(
         node.cells.push((cell_loop, plane));
         node.iter_stats.push(None);
         let (cell_loop, plane) = node.cells.last_mut().expect("the cell just pushed");
-        let cfg = durable_config(scenario, &data_dir);
+        let mut cfg = durable_config(scenario, &data_dir);
+        if let Some(bytes) = shape.step_bytes {
+            cfg.recover.step_bytes = bytes;
+        }
+        // Every other boot's wall clock is its virtual one: the anchor (0, 0).
+        if shape.wall_back_ms > 0 {
+            let now_ms = clock.now().as_millis();
+            let anchor = (now_ms, now_ms - shape.wall_back_ms);
+            node.nodes[i].wall_anchor.set(anchor);
+        }
         let issuer = cell_issuers.next().ok_or_else(|| {
             std::io::Error::other("the partition minted one checkpoint issuer per cell")
         })?;

@@ -772,9 +772,9 @@ fn replay_maintenance_matches_live() {
     });
     bracketed(&mut live, ns, &[b"k2".as_slice()], None, |s| s.del(b"k2", now));
     // Replay side: the same history as DocFull/Delete records, dial
-    // armed Strict (rebuild-from-scratch replay).
+    // armed as a tail's, over trees converged here.
     let mut replayed = durable_fixture(ns);
-    replayed.idx_set_replay_maintenance(ns, Some(inf_store::MaintMode::Strict));
+    replayed.idx_set_replay_for_tests(ns, inf_store::IndexReplay::Tail);
     let mut version = 0u32;
     for (key, json) in docs {
         version += 1;
@@ -830,7 +830,7 @@ fn replay_maintenance_matches_live() {
 fn replay_of_an_earlier_builds_log_keeps_every_entry() {
     use inf_doc::apply::{ApplyOp, Number};
     use inf_log::{DocLineage, RecordView};
-    use inf_store::{MaintMode, WallAnchor};
+    use inf_store::{IndexReplay, WallAnchor};
 
     let ns = NsId(16);
     let now = Nanos(1_000_000_000);
@@ -858,7 +858,7 @@ fn replay_of_an_earlier_builds_log_keeps_every_entry() {
     for (patches, after, met) in rows {
         let armed = || {
             let mut ks = durable_fixture(ns);
-            ks.idx_set_replay_maintenance(ns, Some(MaintMode::Strict));
+            ks.idx_set_replay_for_tests(ns, IndexReplay::Tail);
             ks
         };
         let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
