@@ -90,6 +90,8 @@ USAGE:
     inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
                    [--pressure-mb 2048] [--data-root DIR] [--ready-timeout-s 10]
                    [--pin-start N] [--artifacts-root DIR]
+                   [--life-before none|clean|idle|busy]
+                   [--barrier-class flush|fua]
                    (M2.5-S01 wedge regression; data-root must not be tmpfs)
     inf-bench blob-set --data-root DIR [--infinityd-bin PATH]
                    [--cells N] [--pin-start N]
