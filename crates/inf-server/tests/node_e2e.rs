@@ -5794,9 +5794,7 @@ fn wait_tier_round_completed(c: &mut TcpStream) {
 /// `MAINTAIN-SLICE 8mb` — eight full batches above the tier cap plus the
 /// pool — is issued in groups of at most one group's bytes and ops, each
 /// offered at its exact size, so no tier offer is above the class cap
-/// and the groups wait for refills. Before the groups, the round was
-/// offered whole and issued by the overrun, which the counter read as an
-/// unattainable offer.
+/// and none is issued by the overrun, as a round offered whole would be.
 #[test]
 fn a_tier_round_above_the_class_cap_is_issued() {
     let dir = temp_data_dir("tier-overrun");
@@ -5812,10 +5810,11 @@ fn a_tier_round_above_the_class_cap_is_issued() {
         "no tier offer is above the class cap: {info}"
     );
     assert_eq!(info_field(&info, "io_budget_overrun_bytes_tier_flush"), 0, "{info}");
-    assert!(
-        info_field(&info, "io_budget_deferrals_tier_flush") >= 1,
-        "engagement: a group waited for a refill: {info}"
-    );
+    // More than one cap's bytes, so more than one group: 24 MiB went through
+    // a window that holds a fraction of it, at any speed. That a group waits
+    // for a refill is `a_tier_offer_past_the_boot_credit_is_deferred`'s.
+    let spent = info_field(&info, "io_budget_bytes_tier_flush");
+    assert!(spent > 1 << 20, "engagement: {spent} B issued through the class: {info}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
@@ -5867,7 +5866,8 @@ fn a_tier_rounds_spend_is_the_device_bytes_it_wrote() {
 /// tier offer — nothing at the cursor means no plan and no group. Before
 /// the gate, an idle namespace offered its whole slice on every pass.
 /// Then the gate opens on work: R3's writes are issued in groups, none
-/// above the cap, some waiting for a refill.
+/// above the cap, and the round completes. Whether a group waited is no
+/// verdict here: a client slower than the refill never makes one wait.
 #[test]
 fn an_idle_tiered_namespace_makes_no_tier_offer() {
     let dir = temp_data_dir("tier-idle-offer");
@@ -5886,7 +5886,42 @@ fn an_idle_tiered_namespace_makes_no_tier_offer() {
     wait_tier_round_completed(&mut c);
     let info = info_text(&mut c, b"persistence");
     assert_eq!(info_field(&info, "io_budget_unattainable_tier_flush"), 0, "{info}");
-    assert!(info_field(&info, "io_budget_deferrals_tier_flush") >= 1, "{info}");
+    let spent = info_field(&info, "io_budget_bytes_tier_flush");
+    assert!(spent > 0, "the gate opened, a round completed: {info}");
+    drop(c);
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The tier class holds one group's credit at boot, and a device of 1 B/s
+/// a cell refills none of it: of 4 MiB open to the flush under a window the
+/// writes never fill, the first group is issued and each later offer is
+/// deferred, however slow the client, the box or the disk (ADR-0178 D3).
+#[test]
+fn a_tier_offer_past_the_boot_credit_is_deferred() {
+    let dir = temp_data_dir("tier-deferred");
+    let model = inf_runtime::DeviceModel { write_bytes_per_s: 2, ..overrun_test_model() };
+    let node = Node::start_durable_with_device_model(2, &dir, model);
+    let mut c = conn_on_cell(&node, 0);
+    let options: [&[u8]; 4] = [b"MEM-BUDGET", b"8mb", b"MUTABLE-FRACTION", b"200"];
+    c.write_all(&tiered_ns_create(b"t", &options)).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    let mut c = conn_on_cell_use(&node, 0, b"t");
+    // 6 MiB of an 8 MiB window: no write waits for the flush.
+    fill_tier_cell0(&mut c, 96);
+    let deadline = hang::Deadline::hang("a deferred tier offer");
+    let info = loop {
+        let info = info_text(&mut c, b"persistence");
+        if info_field(&info, "io_budget_deferrals_tier_flush") >= 1 {
+            break info;
+        }
+        deadline.check(|| format!("no tier offer was deferred: {info}"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(info_field(&info, "io_budget_unattainable_tier_flush"), 0, "{info}");
+    let spent = info_field(&info, "io_budget_bytes_tier_flush");
+    assert!(spent > 0 && spent < 4 << 20, "the credit alone was issued, {spent} B: {info}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
