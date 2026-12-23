@@ -272,3 +272,55 @@ fn the_check_cfg_order_check_sees_a_swap_and_a_repeat() {
 fn two_check_cfg_names_on_one_line_are_refused() {
     check_cfg_names("x = { check-cfg = [\n    'cfg(inf_a)', 'cfg(inf_b)',\n] }\n");
 }
+
+/// Every package of ours that `Cargo.toml` builds optimized in the dev profile
+/// carries the two tests of `tests/build_profile.rs`, which are red when the
+/// build drops debug assertions or overflow checks.
+#[test]
+fn every_optimized_package_checks_its_build_profile() {
+    let cargo = read("../../Cargo.toml");
+    let mut ours = 0;
+    for name in optimized_dev_packages(&cargo) {
+        let Some(dir) = ["crates", "bins", "tests"].into_iter().find(|dir| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../{dir}/{name}/Cargo.toml"))
+                .is_file()
+        }) else {
+            continue;
+        };
+        ours += 1;
+        let root = read(&format!("../../{dir}/{name}/src/lib.rs"));
+        assert!(
+            includes_build_profile(&root),
+            "{dir}/{name} has a [profile.dev.package.{name}] opt-level and its src/lib.rs does not \
+             include tests/build_profile.rs under cfg(test)"
+        );
+    }
+    assert!(ours > 0, "VACUOUS: no package of ours has an opt-level in [profile.dev.package.*]");
+}
+
+/// The packages `[profile.dev.package.<name>]` tables name.
+fn optimized_dev_packages(cargo: &str) -> Vec<&str> {
+    cargo
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("[profile.dev.package.")?.strip_suffix(']'))
+        .collect()
+}
+
+/// The three lines, together and in this order: the tests are compiled.
+fn includes_build_profile(root: &str) -> bool {
+    root.contains(
+        "\n#[cfg(test)]\n#[path = \"../../../tests/build_profile.rs\"]\nmod build_profile;\n",
+    )
+}
+
+#[test]
+fn an_optimized_package_without_the_two_tests_is_seen() {
+    let table = "[profile.dev.package.inf-a]\nopt-level = 1\n[profile.dev.package.\"*\"]\n";
+    assert_eq!(optimized_dev_packages(table), ["inf-a", "\"*\""]);
+    let with =
+        "\n#[cfg(test)]\n#[path = \"../../../tests/build_profile.rs\"]\nmod build_profile;\n";
+    assert!(includes_build_profile(with));
+    assert!(!includes_build_profile(&with.replace("#[cfg(test)]\n", "")));
+    assert!(!includes_build_profile(&with.replace("mod build", "// mod build")));
+}

@@ -118,3 +118,7 @@ pub use tier::{
     parse_tier_header, probe_tier_file, tier_extract, tier_file_name, tier_frame_offset,
     tier_frame_span,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;
