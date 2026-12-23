@@ -1504,8 +1504,9 @@ ordered_rows=(
   # counts the lost bracket after the inline entry.
   "inf_canary_commit_forgotten m45-backfill inline-entry:"
   # ADR-0247 D3: a commit seals each file below its walk's watermark before its unit names
-  # it. Planted (the model's `CommitNoSeal`), no file is marked: the request asks nothing.
-  "inf_canary_commit_no_seal crate-test inf-server lib a_commit_over_an_active_file_names_it_sealed_and_whole the commit asks one seal"
+  # it. Planted (the model's `CommitNoSeal`), no file is marked: the image holds refs into a
+  # file its unit does not name.
+  "inf_canary_commit_no_seal crate-test inf-store test:tiered_recovery unified_recovery_round_trips_all_classes the unit names every address below the walk's watermark"
   # ADR-0156 D1: a file a landed swap retired keeps its owner until its
   # unlink answers. Planted, the commit drops the owner, and the life after
   # the cut's R0 file is on the disk when its window closes.
