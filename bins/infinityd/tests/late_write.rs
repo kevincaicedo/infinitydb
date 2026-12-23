@@ -37,17 +37,14 @@ use resp_client::{Client, resp};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use inf_log::fs::StdSegmentFs;
-use inf_log::{
-    SegmentId, TIER_FOOTER_BYTES, TIER_FRAME_BYTES, TIER_FRAME_DATA, TIER_HEADER_BYTES,
-    parse_tier_footer, read_manifest, segment_file_name, tier_file_name,
-};
+use inf_log::{SegmentId, TIER_HEADER_BYTES, read_manifest, segment_file_name, tier_file_name};
 
 const SEGMENT_BYTES: &str = "16777216";
 /// How a boot says that the dead owner's rings still hold the directory.
@@ -667,26 +664,29 @@ fn five_killed_lives_of_four_cells_under_everysec_lose_nothing_and_bring_nothing
     five_lives("lives-4-everysec", 4, "everysec");
 }
 
-/// The tier file a boot of `dir` cuts: the last one its manifest names, and
-/// the end of what it keeps of it. Past that are the blocks of flush rounds no
-/// manifest names.
-fn named_last(dir: &Path) -> Option<(PathBuf, u64)> {
+/// The tier file a boot of `dir` removes (ADR-0247 D4): the one the rounds
+/// since the last commit write. That commit sealed the last file its manifest
+/// names, so they opened the next.
+fn unnamed_next(dir: &Path) -> Option<PathBuf> {
     let shard = dir.join("shard-0");
     let manifest = read_manifest(&StdSegmentFs, &shard).expect("MANIFEST")?;
     let tier = manifest.tiers.first()?;
-    let range = tier.files.last()?;
-    let frames = range.durable_len.div_ceil(TIER_FRAME_DATA as u64);
-    let cut = TIER_HEADER_BYTES as u64 + frames * TIER_FRAME_BYTES as u64;
-    let cold = shard.join(format!("ns-{}/cold", tier.ns));
-    Some((cold.join(tier_file_name(range.id)), cut))
+    let next = tier.files.last()?.id + 1;
+    let file = shard.join(format!("ns-{}/cold", tier.ns)).join(tier_file_name(next));
+    file.exists().then_some(file)
 }
 
-/// A life killed under its tier's flush rounds, and the blocks of that file
-/// past what a boot keeps.
+/// The bytes flush rounds wrote to that file, behind its header.
+fn rounds_bytes(dir: &Path) -> Vec<u8> {
+    let Some(file) = unnamed_next(dir) else { return Vec::new() };
+    std::fs::read(&file).expect("the tier file").split_off(TIER_HEADER_BYTES)
+}
+
+/// A life killed under its tier's flush rounds: the file they wrote, held
+/// open as the dead ring holds it, and the blocks it still has in flight.
 struct TierRound {
     dir: PathBuf,
-    file: PathBuf,
-    cut: u64,
+    late: std::fs::File,
     kept_back: Vec<u8>,
     wrote: Vec<Wrote>,
 }
@@ -705,39 +705,32 @@ impl TierRound {
         ]
         .concat());
         let loading = Loading::on(&server, "t", 0);
-        let deadline = hang::Deadline::hang("a round past a checkpoint's end");
-        // Until a round has written past what the last checkpoint named: where
-        // that fell on a file's end, the next one names another.
+        let deadline = hang::Deadline::hang("a round past a checkpoint's commit");
+        // Until a round has written to a file no unit names.
         loop {
             c.ok(&[b"INF.CKPT", b"WAIT"]);
             std::thread::sleep(Duration::from_millis(20));
-            if rounds_past(&dir) >= BLOCK {
+            if rounds_bytes(&dir).len() >= BLOCK {
                 break;
             }
-            deadline.check(|| "VACUOUS: no round wrote past a checkpoint's end".to_owned());
+            deadline.check(|| "VACUOUS: no round wrote past a checkpoint's commit".to_owned());
         }
         let wrote = loading.killed(server);
         // What the kernel still had of life 1 has ended: the test places the rest.
         DeadRing::over(&dir).end();
-        let (file, cut) = named_last(&dir).expect("a manifest");
-        let kept_back = std::fs::read(&file).expect("the tier file")[cut as usize..].to_vec();
-        let kept_back = kept_back[..kept_back.len().min(rounds_past(&dir))].to_vec();
-        assert!(kept_back.len() >= BLOCK, "VACUOUS: no block of a round past the durable length");
-        let crash = TierRound { dir, file, cut, kept_back, wrote };
-        crash.open().set_len(cut).expect("the round's blocks are with the device");
-        crash.open().sync_all().expect("sync");
-        crash
+        let kept_back = rounds_bytes(&dir);
+        assert!(kept_back.len() >= BLOCK, "VACUOUS: the last commit names every round's block");
+        let file = unnamed_next(&dir).expect("the rounds' file");
+        let late = std::fs::OpenOptions::new().write(true).open(file).expect("the tier file");
+        late.set_len(TIER_HEADER_BYTES as u64).expect("the round's blocks are with the device");
+        late.sync_all().expect("sync");
+        TierRound { dir, late, kept_back, wrote }
     }
 
-    fn open(&self) -> std::fs::File {
-        std::fs::OpenOptions::new().write(true).open(&self.file).expect("the tier file")
-    }
-
-    /// The device finishes the round's blocks.
+    /// The device finishes the round's blocks, in the file they were sent to.
     fn land(&self) {
-        let file = self.open();
-        file.write_all_at(&self.kept_back, self.cut).expect("place");
-        file.sync_all().expect("sync");
+        self.late.write_all_at(&self.kept_back, TIER_HEADER_BYTES as u64).expect("place");
+        self.late.sync_all().expect("sync");
     }
 
     /// A boot serves each value life 1 acknowledged, the cold ones too.
@@ -753,30 +746,26 @@ impl TierRound {
     }
 }
 
-/// The bytes flush rounds wrote past what a boot of `dir` keeps. A footer is
-/// no round's: its file had sealed, by a system call, after them.
-fn rounds_past(dir: &Path) -> usize {
-    let Some((file, cut)) = named_last(dir) else { return 0 };
-    let bytes = std::fs::read(&file).expect("the tier file");
-    let past = &bytes[usize::try_from(cut).expect("a length").min(bytes.len())..];
-    let sealed =
-        past.last_chunk::<TIER_FOOTER_BYTES>().is_some_and(|last| parse_tier_footer(last).is_ok());
-    past.len() - if sealed { TIER_FOOTER_BYTES } else { 0 }
-}
-
+/// A flush round a dead life left in flight lands in a file no unit names
+/// (ADR-0247 D4): the boot waits for it, removes that file and serves its
+/// records from the log.
 #[test]
-fn a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed() {
+fn a_tier_round_still_in_flight_at_the_boot_lands_in_a_file_the_boot_removes() {
     let crash = TierRound::of("late-round");
     let life = |server: &Server| {
         crash.assert_served(server, 2);
-        std::fs::read(&crash.file).expect("the tier file")
+        // The removal is queued at readiness (ADR-0247 D4).
+        let deadline = hang::Deadline::hang("the dead life's file removed");
+        while crash.late.metadata().expect("the held file").nlink() > 0 {
+            deadline.check(|| "boot 2 kept the file no unit names".to_owned());
+            std::thread::sleep(Duration::from_millis(5));
+        }
     };
-    let (sealed, waited) = second_life(&crash.dir, || crash.land(), life);
-    let now = std::fs::read(&crash.file).expect("the tier file");
-    assert!(sealed == now, "boot 2's tier file changed after it was sealed");
+    let ((), waited) = second_life(&crash.dir, || crash.land(), life);
     assert!(waited, "boot 2 waited for the dead ring");
-    let cut = usize::try_from(crash.cut).expect("the file's length");
-    assert_eq!(sealed.len(), cut + TIER_FOOTER_BYTES, "boot 2 cut the round off and sealed");
+    let landed = crash.late.metadata().expect("the held file").len();
+    let whole = TIER_HEADER_BYTES + crash.kept_back.len();
+    assert_eq!(landed, whole as u64, "VACUOUS: the round never landed");
     let (server, _) = spawn(&crash.dir).expect("third boot");
     crash.assert_served(&server, 3);
     drop(server);
