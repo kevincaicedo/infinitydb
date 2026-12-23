@@ -267,14 +267,18 @@ impl Run {
             if next_ms.is_none() {
                 continue;
             }
-            let whole = read.iter().zip(reply.iter().cycle()).all(|(got, want)| got == want);
+            let other = read.iter().zip(reply.iter().cycle()).position(|(got, want)| got != want);
+            let text = other.map(|at| {
+                let got = String::from_utf8_lossy(&read[at..read.len().min(at + 48)]).into_owned();
+                format!("{got:?} at its byte {at} of {}", read.len())
+            });
             if self.cells[0].net.borrow().closed(fd) {
                 self.red(
                     "stream.live_reader_kept",
                     format!("client {at}, which reads, was closed"),
                 );
-            } else if !whole {
-                self.red("stream.live_reader_kept", format!("client {at} read another reply"));
+            } else if let Some(text) = text {
+                self.red("stream.live_reader_kept", format!("client {at} read {text}"));
             }
         }
     }
@@ -332,6 +336,10 @@ fn count(run: &mut Run, key: &[u8], reply: &[u8], opener: RawFd) {
 /// to `new` under them; the bytes the owner charges for the version they hold.
 fn held(run: &mut Run, key: &[u8], new: &[u8], writer: RawFd) -> u64 {
     run.slow_clients(1, 2, key);
+    let in_use = run.cells[OWNER].node.reply_streams_in_use.get();
+    if in_use != 2 {
+        run.red("VACUOUS one-stream-held", format!("{in_use} streams"));
+    }
     let set = run.ask(OWNER, writer, &[b"JSON.SET", key, b"$", new], 5);
     if set != b"+OK\r\n" {
         run.red("VACUOUS not-set", String::from_utf8_lossy(&set).into_owned());
@@ -365,7 +373,10 @@ fn bytes(run: &mut Run, key: &[u8], docs: [&(Vec<u8>, Vec<u8>); 2], sockets: (Ra
     let charge = held(run, key, new, writer);
     read_whole(run, reply);
     run.ask(OWNER, writer, &[b"JSON.SET", key, b"$", old], 5);
-    if charge < old.len() as u64 || !run.violations.is_empty() {
+    if !run.violations.is_empty() {
+        return;
+    }
+    if charge < old.len() as u64 {
         return run.red("VACUOUS nothing-held", format!("{charge} bytes charged"));
     }
     run.cells[OWNER].plane.set_reply_retained_cap_for_sim(charge);
