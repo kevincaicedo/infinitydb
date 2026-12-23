@@ -281,6 +281,52 @@ fn replay_rule_handles_wrap_stale_missing_and_gap() {
     ));
 }
 
+/// A delta behind its document is quiet only where the checkpoint's image may
+/// hold it: the walk that took the image passed the delta, in the same life
+/// (ADR-0043 A1.4). Every other is an acknowledged write lost, and said.
+#[test]
+fn a_stale_delta_is_quiet_only_behind_a_checkpoints_image_in_its_life() {
+    const CHECKPOINT: u32 = 3;
+    let quiet = ReplayOutcome::SkippedDocDeltaStale;
+    let lost = ReplayOutcome::DroppedDocDelta;
+    let rows: [(&str, Option<u32>, u32, ReplayOutcome); 4] = [
+        ("the checkpoint's image, its own life", None, CHECKPOINT, quiet),
+        ("the checkpoint's image, a later life", None, CHECKPOINT + 1, lost),
+        ("a tail image, one life", Some(CHECKPOINT), CHECKPOINT, lost),
+        ("a tail image, a later life", Some(CHECKPOINT), CHECKPOINT + 1, lost),
+    ];
+    let document = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
+    let program = compile(b"$.n").expect("path");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let image =
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 5, idoc: &document };
+    let behind = RecordView::DocDelta {
+        ns: NS,
+        key: b"doc",
+        lineage: LINEAGE,
+        base_version: 4,
+        match_count: 1,
+        post_len: document.len() as u32,
+        opcode,
+        program: program.as_bytes(),
+        operand: &operand,
+    };
+    for (name, image_life, delta_life, wanted) in rows {
+        let mut ks = durable_keyspace();
+        if let Some(life) = image_life {
+            ks.replay_frame(life);
+        }
+        inf_store::drive_record(&mut ks, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap();
+        ks.replay_frame(CHECKPOINT);
+        ks.replay_frame(delta_life);
+        let outcome =
+            inf_store::drive_record(&mut ks, &behind, NOW, ANCHOR, &mut NoSpill, u64::MAX);
+        assert_eq!(outcome.unwrap(), wanted, "{name}");
+        assert_eq!(ks.replay_findings().dropped_deltas, u64::from(wanted == lost), "{name}");
+    }
+}
+
 #[test]
 fn replay_skips_prior_incarnation_instead_of_binding_by_version() {
     let current = JsonParser::new().parse(br#"{"other":true}"#).expect("fixture");
