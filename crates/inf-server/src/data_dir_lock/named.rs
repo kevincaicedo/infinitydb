@@ -13,6 +13,8 @@ pub(super) trait Names {
     fn there(&mut self, path: &Path) -> io::Result<bool>;
     /// Makes the directory `path`.
     fn make(&mut self, path: &Path) -> io::Result<()>;
+    /// Whether this process may open the directory `path`, as its sync asks.
+    fn openable(&mut self, path: &Path) -> io::Result<()>;
     /// Syncs the directory that holds `dir`'s entry, opened as its `..`: no
     /// spelling of the path, and no link in it, names another.
     fn sync_parent(&mut self, dir: &Path) -> io::Result<()>;
@@ -39,7 +41,9 @@ impl DataDirNamed {
     ///
     /// # Errors
     /// Any call's; each refuses the boot, but for the parent of the found
-    /// directory where this process may not open it.
+    /// directory where this process may not open it. Nothing is made in a
+    /// directory whose sync could not be asked, so each boot there refuses:
+    /// one that made its own would leave the next a directory found.
     pub(super) fn of(names: &mut impl Names, data_dir: &Path) -> io::Result<DataDirNamed> {
         let mut missing: Vec<&Path> = Vec::new();
         let mut found = Path::new(".");
@@ -66,6 +70,8 @@ impl DataDirNamed {
             }
         }
         for component in missing.into_iter().rev() {
+            let holder = component.parent().filter(|path| !path.as_os_str().is_empty());
+            names.openable(holder.unwrap_or(Path::new(".")))?;
             match names.make(component) {
                 Ok(()) => {}
                 // `a/..` where `a` was missing too.
@@ -94,6 +100,10 @@ impl Names for Host {
         #[allow(clippy::disallowed_methods, reason = "boot: data-directory lock before serving")]
         let made = std::fs::create_dir(path);
         made
+    }
+
+    fn openable(&mut self, path: &Path) -> io::Result<()> {
+        inf_runtime::open_directory(path).map(drop)
     }
 
     fn sync_parent(&mut self, dir: &Path) -> io::Result<()> {
@@ -129,7 +139,7 @@ mod tests {
         stop: Option<usize>,
         /// A call of this boot failed: the boot ends there, asking nothing more.
         failed: bool,
-        /// The parent this process may not open.
+        /// The directory this process may write in and not open.
         closed: Option<PathBuf>,
         broken: bool,
         mounted: Option<PathBuf>,
@@ -178,8 +188,17 @@ mod tests {
             Ok(())
         }
 
+        fn openable(&mut self, path: &Path) -> io::Result<()> {
+            assert!(self.live.contains(path), "{} is not there", path.display());
+            if self.closed.as_deref() == Some(path) {
+                self.failed = true;
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+
         fn sync_parent(&mut self, dir: &Path) -> io::Result<()> {
-            if self.closed.as_deref() == Some(dir) {
+            if self.closed.as_deref() == Some(dir.parent().unwrap_or(dir)) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             self.call(format!("sync {}/..", dir.display()))?;
@@ -269,14 +288,20 @@ mod tests {
     #[test]
     fn a_found_directorys_closed_parent_alone_is_excused() {
         let closed = |path: &str| Some(PathBuf::from(path));
-        let mut names = Recorder { closed: closed("/srv/a/b/c"), ..Recorder::holding(DIR) };
+        let mut names = Recorder { closed: closed("/srv/a/b"), ..Recorder::holding(DIR) };
         let named = names.boot().expect("its maker's");
         assert_eq!(named.of_its_maker, closed("/srv/a/b/c"));
 
-        let mut names = Recorder { closed: closed("/srv/a/b/c"), ..Recorder::holding("/srv/a/b") };
-        let refused = names.boot().err().expect("the boot made it");
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        assert!(!names.lock);
+        // Each boot alike: none makes the directory the next would find.
+        for found in ["/srv/a/b", "/srv/a"] {
+            let mut names = Recorder { closed: closed(found), ..Recorder::holding(found) };
+            for boot in ["first", "second", "third"] {
+                let refused = names.boot().err().unwrap_or_else(|| panic!("the {boot} went on"));
+                assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(names.live, Recorder::holding(found).live, "the {boot} boot made one");
+                assert!(!names.lock);
+            }
+        }
 
         for found in [DIR, "/srv/a"] {
             let mut names = Recorder { broken: true, ..Recorder::holding(found) };
