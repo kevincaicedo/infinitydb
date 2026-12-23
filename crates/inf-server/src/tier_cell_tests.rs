@@ -2660,8 +2660,42 @@ fn a_marked_file_takes_no_span_that_is_due_beside_its_seal() {
     let (next, next_base, ..) = flush.active().expect("engagement: the span is in a file");
     assert_ne!(next, marked, "the marked file took the span");
     assert_eq!(next_base.to_raw(), base.to_raw() + len, "the span begins where the mark ended");
-    assert_eq!(flush.sealed().last().map(|m| (m.id, m.data_len)), Some((marked, len)));
+    let sealed = flush.sealed().last().map(|m| (m.id, m.data_len, m.reason));
+    assert_eq!(sealed, Some((marked, len, inf_log::tier::SealReason::Commit)));
     assert_eq!(cell.commit_seals_owed(), 0, "and the commit waits no longer");
+}
+
+/// A retry's wait for the budget is counted from the pass that made it
+/// ready: the refusal's own where no commit waits, the back-off's last where
+/// one does.
+#[test]
+fn a_retrys_wait_for_the_budget_begins_when_it_is_ready() {
+    const PASS_US: u64 = 10_000;
+    for (commit, hold) in [(false, 0), (true, u64::from(RETRY_BACKOFF_SLICES))] {
+        let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
+        if commit {
+            assert_eq!(cell.request_commit_seal(&ks, 1), 1, "the commit asks one seal");
+        } else {
+            fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "waits", 2);
+        }
+        seal_pass(&mut cell, &mut ks, &mut admission, 0, Some(0));
+        for index in 1..=hold {
+            seal_pass(&mut cell, &mut ks, &mut admission, index, None);
+        }
+        assert!(cell.flush_stats.group_wait_us_max < 2 * PASS_US, "engagement: no longer wait yet");
+        let mut refused = Scripted { grant: |_| false, offers: 0 };
+        for index in hold + 1..hold + 3 {
+            let now_us = ((1 << 40) + index * PASS_US * 1_000) / 1_000;
+            assert!(
+                pass(&mut cell, &mut ks, now_us, &mut refused).is_empty(),
+                "nothing is granted"
+            );
+        }
+        assert!(refused.offers > 0, "VACUOUS: the retry was never offered");
+        let (writes, ..) = seal_pass(&mut cell, &mut ks, &mut admission, hold + 3, None);
+        assert!(writes > 0, "the budget back, the retry is written");
+        assert_eq!(cell.flush_stats.group_wait_us_max, 2 * PASS_US, "a commit waits: {commit}");
+    }
 }
 
 /// A refused flush no commit waits for is tried again at the next pass
@@ -2703,7 +2737,10 @@ fn a_failed_seal_write_holds_the_commit_until_its_retry_lands() {
     let (writes, ..) = seal_pass(&mut cell, &mut ks, &mut admission, hold + 1, None);
     assert!(writes > 0, "the back-off over, the retry is offered");
     assert_eq!(cell.flush_stats.group_wait_us_max, waited, "a back-off is no wait for the budget");
-    for index in hold + 2..hold + 8 {
+    let (_, _, barriers) = seal_pass(&mut cell, &mut ks, &mut admission, hold + 2, None);
+    assert_eq!((barriers, cell.commit_seals_owed()), (1, 1), "the barrier's completion is unread");
+    assert_eq!(cell.commit_seal_refused(), None, "a seal whose writes landed is not refused");
+    for index in hold + 3..hold + 8 {
         seal_pass(&mut cell, &mut ks, &mut admission, index, None);
     }
     assert_eq!(cell.commit_seal_refused(), None, "the writes landed");

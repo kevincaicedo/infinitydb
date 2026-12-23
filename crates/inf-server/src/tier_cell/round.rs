@@ -114,18 +114,19 @@ impl FlushRound {
         first
     }
 
-    /// A write was refused with `errno`: its retry waits `hold` passes.
+    /// A write was refused with `errno`: its retry waits `hold` passes. The
+    /// retry's wait for the budget begins here, or at the last held pass.
     pub(super) fn refuse(&mut self, errno: i32, hold: u32, now_us: u64) {
         self.refused = Some(errno);
         self.hold = hold;
-        self.ready_since_us = (hold == 0).then_some(now_us);
+        self.ready_since_us = Some(now_us);
     }
 
     /// One MAINTAIN pass of a held retry; the last makes its group ready.
     pub(super) fn step_hold(&mut self, now_us: u64) {
         if self.hold > 0 {
             self.hold -= 1;
-            self.ready_since_us = (self.hold == 0).then_some(now_us);
+            self.ready_since_us = Some(now_us);
         }
     }
 
