@@ -312,7 +312,7 @@ pub(crate) struct EquivalenceStats {
     pub(crate) second_life_dated: u64,
 }
 
-/// One document's layout-independent identity: §3.4 R3's currency, and its
+/// One document's identity, whatever its layout (ADR-0043 D6), and its
 /// deadline.
 struct DocImage {
     lineage: u64,
