@@ -330,13 +330,15 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         let padded = u64::from(frame.padded_len());
         // The begin segment's earlier frames may be an earlier life's: the
         // first frame past the begin LSN is the marker's, and its life the
-        // checkpoint's. An unstamped frame names none and stands for the first.
+        // checkpoint's. The marker stands a header past its frame's base, so no
+        // frame ends on it. An unstamped frame names no life and stands for the
+        // first.
         let first = frame.first_lsn();
         let through = u64::from(base) + padded;
-        if self.begin_lsn.is_none_or(|begin| {
-            first.segment > begin.segment
-                || (first.segment == begin.segment && through > u64::from(begin.offset))
-        }) {
+        if self
+            .begin_lsn
+            .is_none_or(|begin| (first.segment, through) > (begin.segment, u64::from(begin.offset)))
+        {
             let life = self.max_prefix_epoch.max(1);
             // The planted canary takes the frame's place in its life for the
             // life itself.

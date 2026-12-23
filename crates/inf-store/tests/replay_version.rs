@@ -948,7 +948,7 @@ fn an_earlier_builds_restart_is_read_as_the_log_orders_it() {
         run(&mut node, &Op::Restart(Build::This)).unwrap_or_else(|why| panic!("{name}: {why}"));
         let said = node.ks.replay_findings().clone();
         assert_eq!((said.rebased_docs, said.merged_docs, said.unfit_deltas), met, "{name}");
-        assert_eq!(said.keys.len(), usize::from(met != (0, 0, 0)), "{name}: {said:?}");
+        assert_eq!(said.read_keys.len(), usize::from(met != (0, 0, 0)), "{name}: {said:?}");
         let now = node.now();
         let (Value::Document { idoc, .. }, _) = &state(&mut node.ks, now)[&key(0)] else {
             panic!("{name}: no document")

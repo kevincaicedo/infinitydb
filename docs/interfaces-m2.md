@@ -1860,8 +1860,9 @@ count the arrivals that found it full.
   observable facts, never silent replay drops. ADR-0043 A1.5 adds
   `doc_replay_rebased_docs`, `doc_replay_merged_docs`,
   `doc_replay_unfit_deltas` and `doc_deltas_dropped`: 0 on every log a
-  build with A1 wrote, and the boot line names one that is not, with its
-  first keys. All six are the node's fold over its cells, once ready.
+  build with A1 wrote, and the boot line names one that is not, with the
+  first four keys a cell met of it, 64 bytes of each, a dropped delta's
+  apart. All six are the node's fold over its cells, once ready.
 - M2-S22 additions to `INFO persistence` (additive, campaign observables):
   `log_frames_queued` (cumulative frames handed to the LOG writev — the
   `log_writes_per_iter` tripwire numerator over `raw_iterations`) and

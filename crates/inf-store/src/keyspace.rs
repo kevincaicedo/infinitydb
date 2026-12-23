@@ -2079,15 +2079,21 @@ impl Keyspace {
         match outcome {
             DocReplayOutcome::Applied
             | DocReplayOutcome::SkippedStale
-            | DocReplayOutcome::SkippedMissing => return,
-            DocReplayOutcome::Rebased => findings.rebased_docs += 1,
+            | DocReplayOutcome::SkippedMissing => {}
+            DocReplayOutcome::Rebased => {
+                findings.rebased_docs += 1;
+                findings.name_read(key);
+            }
             DocReplayOutcome::Merged { fits, first } => {
                 findings.merged_docs += u64::from(first);
                 findings.unfit_deltas += u64::from(!fits);
+                findings.name_read(key);
             }
-            DocReplayOutcome::Dropped => findings.dropped_deltas += 1,
+            DocReplayOutcome::Dropped => {
+                findings.dropped_deltas += 1;
+                findings.name_dropped(key);
+            }
         }
-        findings.name(key);
     }
 
     /// Whether `ns` names a materialized tiered table on this cell.
