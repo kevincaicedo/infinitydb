@@ -499,7 +499,7 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     stage_bytes: &mut Vec<u8>,
     origin: ExecOrigin,
     conn_cx: &mut ConnCx,
-    out: &mut ReplyStream,
+    out: &mut ReplySink<'_>,
 ) {
     if stage.is_empty() {
         return;
@@ -517,40 +517,40 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     }
     let now = shared.now.get();
     let mut argv_buf: [&[u8]; PARSE_STAGE_MAX_ARGS] = [b""; PARSE_STAGE_MAX_ARGS];
-    for e in stage.iter() {
+    for e in stage.drain(..) {
         let argc = read_argv_block(stage_bytes, e.off, &mut argv_buf);
         let argv = &argv_buf[..argc];
         // Staged commands are never conn-state, so the scope before and
         // after execution is the same one.
         let scope = ExecScope::of(conn_cx);
-        // One reply per staged command, each opened at the stream's end, so
-        // its start and outcome are its own (ADR-0190 A1.3).
-        let reply = out.open();
+        // One reply per staged command, opened as its grant is spent, so its
+        // start and outcome are its own (ADR-0190 A1.3, ADR-0229 D8).
         shared.parse_stage_commands.set(shared.parse_stage_commands.get() + 1);
         let (db, proto) = (conn_cx.db, conn_cx.proto);
-        #[cfg(not(inf_canary_entry_skips_bracket))]
-        shared.with_index_bracket(db, e.meta, argv, proto, &mut *reply, |reply| {
-            execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+        out.write(e.grant, |reply| {
+            #[cfg(not(inf_canary_entry_skips_bracket))]
+            shared.with_index_bracket(db, e.meta, argv, proto, &mut *reply, |reply| {
+                execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+            });
+            // Canary: the parse stage writes an indexed database unbracketed.
+            #[cfg(inf_canary_entry_skips_bracket)]
+            {
+                let _ = (db, e.meta, proto);
+                execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+            }
+            shared.observer.execute(
+                &shared.store,
+                crate::plane::RetainedStep::Command,
+                shared.cell,
+                (origin, scope),
+                (argv, reply.bytes()),
+                now,
+            );
         });
-        // Canary: the parse stage writes an indexed database unbracketed.
-        #[cfg(inf_canary_entry_skips_bracket)]
-        {
-            let _ = (db, e.meta, proto);
-            execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
-        }
-        shared.observer.execute(
-            &shared.store,
-            crate::plane::RetainedStep::Command,
-            shared.cell,
-            (origin, scope),
-            (argv, reply.bytes()),
-            now,
-        );
         // QUIT and DEBUG are stage barriers; a staged command can neither
         // request a close nor a stall.
         debug_assert!(!conn_cx.close_requested.get(), "QUIT is a parse-stage barrier");
     }
-    stage.clear();
     stage_bytes.clear();
 }
 
@@ -750,7 +750,7 @@ pub(super) fn staged_outcome<'a>(scratch: &'a [u8], reply: &StagedReply) -> Outc
 /// The origin's owned copy of a leg's outcome. A reply owns its parked
 /// bytes via the reply pool — no per-reply heap traffic on the steady-state
 /// path — and its outcome from the wire's variant (ADR-0190 D3).
-fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+pub(super) fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     outcome: Outcome<'_>,
 ) -> OwnedOutcome {
@@ -762,20 +762,19 @@ fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Outcome::Nil => OwnedOutcome::Nil,
         Outcome::Bool(b) => OwnedOutcome::Bool(b),
         Outcome::Err(code) => OwnedOutcome::Err(code),
-        Outcome::StreamReady { stream, length: inf_fabric::StreamLength::Measured(length) } => {
-            OwnedOutcome::Stream { stream, length }
-        }
-        // Every `JSON.*` producer measures its stream (ADR-0229 D4): an
-        // unmeasured one is a peer's fault, refused.
-        Outcome::StreamReady { length: inf_fabric::StreamLength::Unmeasured, .. } => {
+        // A stream opens at its entry before its outcome is owned (ADR-0229
+        // D5): one here answers an op sent with none, or is unmeasured,
+        // which no `JSON.*` producer's is (D4). Refused.
+        Outcome::StreamReady { .. } => {
             note_stream_unowned(shared);
             OwnedOutcome::Err(ErrCode::Unknown(0))
         }
     }
 }
 
-/// Counts a progress-lane frame that reached a cell with no stream table.
-fn note_stream_unowned<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// Counts a stream's frame that reached a cell with no place for it: a
+/// progress-lane op with no stream table, or a `StreamReady` with no entry.
+pub(super) fn note_stream_unowned<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
 ) {
     shared.stream_ops_unowned.set(shared.stream_ops_unowned.get().saturating_add(1));

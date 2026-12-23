@@ -324,6 +324,10 @@ pub struct NodeState {
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
+    /// The stream opens this cell refused with every slot held by a reader
+    /// that is not stalled (ADR-0229 D9, D11), over its life, flushed by
+    /// MAINTAIN: each answered `-TRYAGAIN reply capacity in use`.
+    pub reply_stream_opens_refused: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole
@@ -454,6 +458,18 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
+    /// The most bytes any connection's reply account of this cell was
+    /// charged since boot (ADR-0229 D8; cell scope, `# Tripwires`): its
+    /// output's blocks, its promised receivers and its waiting frames.
+    pub conn_reply_bytes_max: Cell<u64>,
+    /// The most stream entries any connection of this cell has had out since
+    /// boot, each reserved for a remote op or its stream's (ADR-0229 D5; cell
+    /// scope, `# Tripwires`).
+    pub conn_streams_max: Cell<u64>,
+    /// Commands and queued replies this cell's pumps held outside dispatch
+    /// for want of room in their connection's reply account (ADR-0229 D8;
+    /// cell scope, `# Tripwires`).
+    pub conn_reply_holds: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
@@ -1066,12 +1082,10 @@ pub struct ConnCx {
     /// Selected namespace route. The ordinary memory path is `Default`;
     /// `RequiredUnavailable` refuses data instead of silently using db0.
     pub ns: ConnNamespace,
-    /// Subscribed channels, in subscription order (M1-S10). Empty vectors
-    /// never allocate, so a non-subscriber connection pays two length
-    /// loads at most.
-    pub sub_channels: Vec<Vec<u8>>,
-    /// Subscribed glob patterns, in subscription order.
-    pub sub_patterns: Vec<Vec<u8>>,
+    /// The channels and glob patterns subscribed to, one bounded set
+    /// ordered by name (ADR-0248 D8). Empty, it holds no heap, so a
+    /// non-subscriber connection pays two length loads at most.
+    pub subscriptions: crate::pubsub::Subscriptions,
     /// Shared node stats for `INFO` (zeroed default outside a node).
     pub node: Rc<NodeInfo>,
     /// Set by `QUIT`: reply `+OK`, then the plane closes the connection after
@@ -1105,8 +1119,10 @@ impl ConnCx {
         if self.program {
             return;
         }
-        let sub = u32::try_from(self.sub_channels.len()).unwrap_or(u32::MAX);
-        let psub = u32::try_from(self.sub_patterns.len()).unwrap_or(u32::MAX);
+        let sub = u32::try_from(self.subscriptions.names(pubsub::SubKind::Channel).len())
+            .unwrap_or(u32::MAX);
+        let psub = u32::try_from(self.subscriptions.names(pubsub::SubKind::Pattern).len())
+            .unwrap_or(u32::MAX);
         self.node.clients.borrow_mut().note_conn_state(self.id, self.db, sub, psub);
     }
 }
@@ -1125,8 +1141,7 @@ impl ConnCx {
             id: 1,
             db: 0,
             ns: ConnNamespace::Default,
-            sub_channels: Vec::new(),
-            sub_patterns: Vec::new(),
+            subscriptions: pubsub::Subscriptions::default(),
             node,
             close_requested: Cell::new(false),
             program: false,
@@ -1307,7 +1322,10 @@ pub fn execute(
                 pubsub::SubKind::Pattern
             };
             let names: Vec<&[u8]> = (1..argv.len()).map(|i| argv.arg(i)).collect();
-            pubsub::apply_subscribe(&names, kind, cx, out);
+            let held_on = pubsub::HeldOn::ContextAlone;
+            if let Err(refusal) = pubsub::apply_subscribe(&names, kind, held_on, cx, out) {
+                RespWriter::new(out, cx.proto).error(refusal.render());
+            }
         }
         CommandId::Unsubscribe | CommandId::Punsubscribe => {
             let kind = if meta.id == CommandId::Unsubscribe {
@@ -1316,8 +1334,7 @@ pub fn execute(
                 pubsub::SubKind::Pattern
             };
             let names: Vec<&[u8]> = (1..argv.len()).map(|i| argv.arg(i)).collect();
-            let names = if names.is_empty() { None } else { Some(names.as_slice()) };
-            pubsub::apply_unsubscribe(names, kind, cx, out);
+            pubsub::apply_unsubscribe(pubsub::Ends::whole(&names), kind, cx, out);
         }
         CommandId::Publish => pubsub::publish_fallback(argv.arg(1), argv.arg(2), cx, out),
         CommandId::Pubsub => {
@@ -3404,7 +3421,7 @@ mod tests {
         assert!(cx.close_requested.get(), "QUIT must request a connection close");
         // QUIT is allowed in RESP2 subscriber mode (Redis), unlike normal
         // commands, which get the subscriber-restriction error there.
-        cx.sub_channels.push(b"chan".to_vec());
+        cx.subscriptions.hold_for_test(pubsub::SubKind::Channel, b"chan");
         cx.close_requested.set(false);
         assert_eq!(run(&mut cx, &mut store, &[b"QUIT"]), b"+OK\r\n");
         assert!(cx.close_requested.get());

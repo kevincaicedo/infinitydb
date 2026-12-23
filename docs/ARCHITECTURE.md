@@ -1461,10 +1461,11 @@ enters the delivery lists and is confirmed in one step, so no push of a
 subscription precedes its confirmation and a later `PUBLISH` reaches it. (A
 subscription to a name another connection of its cell is still waiting on
 sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
-the lists and is confirmed in one step, before its notifications go out. A
-push to a confirmed subscription is written at once, ahead of any later
-command's reply. Delivery appends complete RESP messages directly to the
-subscriber's output, and `client-output-buffer-limit` disconnects
+the lists and is confirmed in one step, before its notifications go out; a bare
+one ends at most 1,024 names in such a step and takes the next on a later turn
+of its cell. A push to a confirmed subscription is written at once, ahead of
+any later command's reply. Delivery appends complete RESP messages directly to
+the subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so
 delivery order never depends on a hash seed.
 
@@ -1530,17 +1531,22 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Log staging | (K + 1) × 4 MiB | durable writes wait; oversized records refused |
 | Segment size | 256 MiB | below two of the largest frame the staging ring can seal, the recycle wait's bound and one 4 KiB block: the node refuses to start |
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
-| Output buffer | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
+| Output buffer | A client's replies: 2 MiB, or 64 KiB a cell above 32 cells | later commands wait unexecuted until it reads |
+| Streamed replies | 1 open a connection; 1,024 at the cell that serves them | later commands of the connection wait; at a full cell a new reply takes the place of one whose reader pulled nothing for 10 s, else it is refused `-TRYAGAIN reply capacity in use` and its connection goes on |
+| Output buffer limit | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |
 | Document depth / body size / reply | 128 containers / 16,777,192 bytes / 128 MiB | typed error; nothing changes |
 
 One thing is unbounded by default:
 
-- **A normal client's output buffer.** As in Redis, the default
-  `client-output-buffer-limit` puts no cap on clients that are not
-  subscribed. A client that pipelines many requests and never reads its
-  replies grows its output buffer until it reads or disconnects. Set a
-  `normal` limit with `CONFIG SET client-output-buffer-limit` to bound it.
+- **One reply over 64 KiB that is rendered whole.** A client's replies are
+  held to 2 MiB (64 KiB a cell above 32 cells): past that its later commands
+  wait unexecuted until it reads. A reply over 64 KiB that does not stream
+  (every one but a whole-document `JSON.GET` from another cell) enters the
+  output at its own length, up to 32 of them at once, and nothing more runs
+  until they drain. As in Redis, the default `client-output-buffer-limit`
+  puts no cap on clients that are not subscribed: set a `normal` limit with
+  `CONFIG SET client-output-buffer-limit` to close such a client instead.
 
 ## Observability
 

@@ -520,6 +520,13 @@ impl Keyspace {
         Ok(ks)
     }
 
+    /// The counters of the caps an open meets and of a writer's step at the
+    /// retained cap, over the cell's life (ADR-0229 D9).
+    #[must_use]
+    pub fn reply_counts(&self) -> crate::ReplyCounts {
+        self.holds.counts()
+    }
+
     /// A pass's one reading of the cell's clock and how its FABRIC-IN
     /// ended: the hold table's stall clock (ADR-0229 D9).
     pub fn reply_pass(&mut self, now: inf_foundation::time::Nanos, fabric_in: FabricIn) {

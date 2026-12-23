@@ -171,15 +171,24 @@ fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
     assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 0, 1), "the stream ended lost");
 }
 
-/// A stream keeps its pipeline's order (ADR-0229 D5, one entry a
-/// connection): `PING`, a streamed `JSON.GET`, a `SET` its owner executes,
-/// `SELECT 1`, the same `JSON.GET` in database 1 and `PING` arrive in one
-/// read. While the stream's entry is out the connection dispatches nothing
-/// more, so the `SET` is not sent and `SELECT` waits behind it; the client
-/// then reads each reply in command order, the frame whole between them.
+/// A stream keeps its pipeline's order (ADR-0249 D5): `PING`, a streamed
+/// `JSON.GET`, a `SET` its owner executes, `SELECT 1`, a second `JSON.GET`
+/// and `PING` in one write to a reader that is held. The open stream holds
+/// one entry of the connection's budget: with another free the `SET` behind
+/// it is sent and runs, its reply waiting its turn, and with none it waits.
+/// `SELECT` waits for every reply before it; the client then reads each reply
+/// in command order, the frame whole between them.
 #[test]
 fn a_stream_keeps_its_pipelines_order() {
+    for (entries, ran) in [(crate::limits::CONN_STREAMS_MAX, 1), (2, 2)] {
+        keeps_order(entries, ran);
+    }
+}
+
+/// `ran` keys stand at the owner while the stream is open.
+fn keeps_order(entries: u32, ran: u64) {
     let mut rig = Rig::new(2);
+    rig.cells[0].plane.set_conn_streams_for_sim(entries);
     rig.accept(0, REMOTE);
     rig.accept(1, LOCAL);
     let (key, local) = stored(&mut rig);
@@ -200,17 +209,16 @@ fn a_stream_keeps_its_pipelines_order() {
     rig.rounds(256);
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened), (1, 1), "engagement: the stream is open, its reader held");
-    assert_eq!(keys(&rig), 1, "the SET behind the stream's entry is not sent");
+    assert_eq!(keys(&rig) as u64, ran, "keys at the owner, {entries} entries");
     let mut dbs = Vec::new();
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| dbs.push(conn.cx.db));
-    assert_eq!(dbs, [0], "SELECT waits behind the stream's entry");
+    assert_eq!(dbs, [0], "SELECT waits behind the stream's reply");
     rig.hold_sends(0, REMOTE, false);
     let mut want = b"+PONG\r\n".to_vec();
     want.extend_from_slice(&local);
     want.extend_from_slice(b"+OK\r\n+OK\r\n$-1\r\n+PONG\r\n");
     let wire = read_reply(&mut rig, 0, REMOTE, 0, want.len());
     assert!(wire == want, "the replies in command order, the stream's frame whole");
-    assert_eq!(keys(&rig), 2, "the SET ran once the stream ended");
 }
 
 /// A stream's open asks own bytes for what its emitter keeps (ADR-0229 D9,
@@ -424,10 +432,18 @@ fn the_head_waits_on_its_client_while_a_chunk_is_in_out() {
     assert_eq!(remote_head(&rig), HeadWait::Server, "its first outcome is the owner's to send");
     rig.freeze(1, false);
     rig.rounds(256);
-    assert_eq!(remote_head(&rig), HeadWait::Destination, "a chunk is in `out`, its client asleep");
+    assert_eq!(
+        remote_head(&rig),
+        HeadWait::Destination(Awaits::Chunk),
+        "a chunk is in `out`, its client asleep"
+    );
     rig.send(0, REMOTE, &frame(&[b"PING"]));
     rig.rounds(16);
-    assert_eq!(remote_head(&rig), HeadWait::Destination, "a command behind the head moves nothing");
+    assert_eq!(
+        remote_head(&rig),
+        HeadWait::Destination(Awaits::Chunk),
+        "a command behind the head moves nothing"
+    );
     rig.freeze(1, true);
     rig.hold_sends(0, REMOTE, false);
     rig.rounds(64);

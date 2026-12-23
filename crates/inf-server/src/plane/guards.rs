@@ -46,7 +46,7 @@ pub(super) struct ConnState {
 
 impl ConnState {
     pub(super) fn of(cx: &ConnCx) -> ConnState {
-        let subscribed = !(cx.sub_channels.is_empty() && cx.sub_patterns.is_empty());
+        let subscribed = !cx.subscriptions.is_empty();
         ConnState { proto: cx.proto, ns: cx.ns, subscribed }
     }
 }

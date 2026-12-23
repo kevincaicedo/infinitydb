@@ -576,8 +576,8 @@ pub const BOOT_FILE_OP_CHARGE_BYTES: u64 = 128 << 10;
 /// window for each failed retry.
 pub const ACCEPT_RETRY: Nanos = Nanos::from_millis(100);
 
-/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0218
-/// A2). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
+/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0248
+/// D4). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
 /// leg, or the next poll, takes the rest.
 // Canary: one leg asks a whole command's names.
 pub const NUMSUB_LEG_NAMES: usize =
@@ -754,6 +754,64 @@ pub(crate) const fn step_routes(
         },
     }
 }
+
+/// A connection's reply account in receivers of one reply chunk (ADR-0229
+/// D8), times [`inf_fabric::limits::REPLY_CHUNK_BYTES_MAX`] its bytes: 2 MiB
+/// on a node of up to 32 cells. One receiver a gate unit of its task, or one
+/// for every cell where there are more, so a gather with a leg at every cell
+/// fits an empty account. Unit: receivers per connection. Owner: the
+/// connection's `ConnReplyBytes`. Crossing: pace. A command whose receivers
+/// do not fit waits unexecuted with every command behind it until the client
+/// reads; past [`CONN_QUEUE_BYTES_HIGH_WATER`] its receive stops, so a client
+/// that writes on without reading blocks in its write. A push passes it, and
+/// so does a reply over a chunk rendered whole.
+#[must_use]
+pub fn conn_reply_receivers(cells: u16) -> u32 {
+    // Canary: an account of eight receivers.
+    if cfg!(inf_canary_reply_account_short) {
+        return 8;
+    }
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
+}
+
+/// The streams one connection may have open, its budget's entries (ADR-0249
+/// D5). One until a stream that waits its turn is kept (ADR-0249 D8 (d)): it
+/// reads as stalled after 10 s behind its connection's earlier output, and an
+/// open at a full cell then closes a client that reads. Unit: entries per
+/// connection. Owner: the connection's `StreamBudget`. Crossing: pace. With
+/// none free the pump dispatches nothing more until a stream ends, and keeps
+/// emitting.
+pub const CONN_STREAMS_MAX: u32 = 1;
+
+/// The largest empty output block a connection keeps for its next reply
+/// (ADR-0249 D8). Unit: bytes of one buffer's capacity per connection.
+/// Owner: the connection's `ConnReplyBytes`. Crossing: none a client sees;
+/// a larger one is freed with its last byte, and a kept one when a
+/// reservation needs its room.
+pub const CONN_OUT_KEEP_BYTES: usize = 65_536;
+
+/// The most one connection's subscriptions make its node hold (ADR-0248 D8):
+/// a channel's copies on its connection, in its cell's list and at its owner,
+/// a pattern's first two and one on every cell, each with its overhead. Unit:
+/// bytes a connection, by the charge of `pubsub::Subscriptions`; the node's
+/// sum over its connections has no bound. Owner: the connection's
+/// `Subscriptions`. Crossing: refuse. A `SUBSCRIBE` or `PSUBSCRIBE` that
+/// would pass it answers `-ERR subscription limit reached` whole, before any
+/// name changes; one of names held already is served.
+pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
+
+/// The names one step of a bare `UNSUBSCRIBE` or `PUNSUBSCRIBE`, or of a
+/// closing connection's removal from its cell's registries, ends (ADR-0248
+/// D1). Unit: names a step, a close's of both kinds together. Owner:
+/// `plane::publish`, its `unsubscribe` and `unsubscribe_closed_conn`.
+/// Crossing: a continuation. The names left wait for the cell's next turn,
+/// one connection a turn and one more for each step's worth of names the
+/// cell's clients gained in it, so the cell serves its other clients between
+/// two steps. The client of a bare form past it may read a message between two
+/// confirmations, for a name not yet ended. A closing connection receives
+/// nothing; its slot stands until its last name's end, so a cell at its boot
+/// share refuses an accept until then (ADR-0123 A1).
+pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
@@ -1597,6 +1655,18 @@ mod tests {
             return Err("declared twice");
         }
         value.parse().map_err(|_| "not a number")
+    }
+
+    /// A connection's receivers follow its node's cells (ADR-0249 D8): one a gate unit of its task,
+    /// and one for every cell past those, so the widest gather, a leg at every cell, fits an empty
+    /// account at any cell count.
+    #[test]
+    fn a_connections_receivers_follow_the_cell_count() {
+        for (cells, receivers) in
+            [(1, 32), (4, 32), (32, 32), (33, 33), (64, 64), (1_024, 1_024), (u16::MAX, 65_535)]
+        {
+            assert_eq!(super::conn_reply_receivers(cells), receivers, "receivers at {cells} cells");
+        }
     }
 
     /// A page's receivers (ADR-0241 D2.3), read from the one count the

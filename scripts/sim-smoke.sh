@@ -179,6 +179,10 @@ rows=(
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under
   # 1mb, maximum publishes parked; each to quiescence.
   "m45-request-bytes --verify-determinism"
+  # ADR-0229 D8 and D10: three pipelines past a connection's reply account, pushes behind an open
+  # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
+  "m45-reply-account --verify-determinism"
+  "m45-reply-account --cells 33 --verify-determinism"
   # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
   "m45-reply-retained --verify-determinism"
   "m45-scan-pace --verify-determinism"

@@ -491,6 +491,59 @@ fn a_namespace_bound_reset_runs_its_queue() {
     assert_all_land(&server, Some(b"queued"), &names, "the bound client's SETs");
 }
 
+/// A document past what both sockets hold, asked for from the other cell by a
+/// client that does not read, `GET`s of a 60 KB value and a `QUIT` behind it.
+/// `FLUSHALL` once its first byte arrived takes the document from under its
+/// stream: the client reads a prefix of the document, then the end, and no
+/// byte of the replies behind it, which its frame would count in (ADR-0249
+/// D4). `DEL` there leaves every reply whole.
+#[test]
+fn a_document_flushed_under_its_reader_ends_at_its_cut() {
+    const DOCUMENT_BYTES: usize = 12_000_000;
+    let server = Server::spawn(2, "cut-stream");
+    // Each place of the text names itself.
+    let text: String = (0..DOCUMENT_BYTES / 8).map(|at| format!("{at:07} ")).collect();
+    let document = format!("\"{text}\"").into_bytes();
+    let value = vec![b'Z'; 60_000];
+    for (taker, whole) in [(&[&b"FLUSHALL"[..]][..], false), (&[b"DEL", b"foo", b"bar"], true)] {
+        let mut writer = server.connect();
+        for key in [&b"foo"[..], b"bar"] {
+            let set = call(&mut writer, &[b"JSON.SET", key, b"$", &document]);
+            assert_eq!(set, b"+OK\r\n", "the document is set");
+        }
+        assert_eq!(call(&mut writer, &[b"SET", b"value", &value]), b"+OK\r\n");
+        let mut client = server.connect();
+        // Far under the document, and room enough that a whole reply is read fast.
+        small_receive_buffer(&client, 1 << 18);
+        let id = String::from_utf8(call(&mut client, &[b"CLIENT", b"ID"])).expect("text");
+        let id = id.trim_start_matches(':').trim_end().parse::<u64>().expect("a client id");
+        // `foo` is cell 1's and `bar` cell 0's.
+        let remote: &[u8] = if id >> 48 == 0 { b"foo" } else { b"bar" };
+        let mut request = wire(&[b"JSON.GET", remote]);
+        request.extend(wire(&[b"GET", b"value"]).repeat(4));
+        request.extend(wire(&[b"QUIT"]));
+        client.write_all(&request).expect("write");
+        let mut first = [0u8; 1];
+        hang::read_reply(&mut client, &mut first);
+        call(&mut writer, taker);
+        let (mut delivered, end) = read_to_end(&mut client, "the client");
+        delivered.splice(0..0, first);
+        let mut own = format!("${}\r\n", document.len()).into_bytes();
+        own.extend([&document[..], b"\r\n"].concat());
+        let same = own.iter().zip(&delivered).take_while(|(own, read)| own == read).count();
+        let next = String::from_utf8_lossy(&delivered[same..delivered.len().min(same + 24)]);
+        if whole {
+            assert_eq!(same, own.len(), "a deleted document's reply is whole, not {next:?} next");
+            assert!(delivered.ends_with(b"Z\r\n+OK\r\n"), "the replies behind it follow");
+        } else {
+            assert!(same > 60_000, "engagement: a chunk was read, and not {same} B");
+            assert!(same < own.len(), "engagement: the document is past both sockets");
+            assert_eq!(delivered.len(), same, "cut-stream-followed: {next:?} at byte {same}");
+        }
+        assert_eq!(end, End::Fin, "closed by a FIN");
+    }
+}
+
 /// The stall variant, one cell: client A sends `DEBUG SLEEP 1`; 0.2 s in,
 /// client B sends `CLIENT SETNAME ghost`, 100 `SET`s and its FIN, and
 /// client C sends `CLIENT SETNAME ghost2`, 100 `SET`s and a reset. After

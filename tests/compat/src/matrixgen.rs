@@ -377,7 +377,16 @@ pub static DECLARED: &[Declared] = &[
              `tcp-keepalive` applies to connections accepted after the change (ADR-0123); \
              `client-output-buffer-limit` \
              enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 \
-             replicas exist; `save`/`appendonly` are accepted and inert (no RDB/AOF); \
+             replicas exist; a client's replies are paced where Redis buffers them all: \
+             past 2 MiB unread (64 KiB a cell above 32 cells) its later commands wait \
+             unexecuted until it reads, so a `normal` limit at or above that never closes it, \
+             but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
+             writes its whole pipeline before it reads can block in its write for good at \
+             `timeout` 0; \
+             a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
+             commands run and not answered, those that waited for its read among them, where \
+             Redis closes at the limit and runs no command behind it \
+             (ADR-0229 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
              `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; \
              0 disables caching), set by `--doc-path-cache-size`; larger boot requests \
              are refused and slim builds omit the key (ADR-0146)",
@@ -399,15 +408,32 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "the whole reply is version art (nothing byte-comparable by design)",
     ),
-    d("SUBSCRIBE", Status::Full, "M1", ""),
+    d(
+        "SUBSCRIBE",
+        Status::Partial,
+        "M1",
+        "what a node holds for one connection's subscriptions is bounded at 64 MiB, a fixed charge \
+         a name and its bytes at each copy: a command that would pass it answers \
+         `-ERR subscription limit reached` whole, before any of its names changes, and the \
+         connection and its other subscriptions stand (Redis bounds none; ADR-0248 D8)",
+    ),
     d(
         "UNSUBSCRIBE",
-        Status::Full,
+        Status::Partial,
         "M1",
-        "bare-form confirmations emit in subscription order (Redis: dict order)",
+        "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
+         differs from one server to the next); a bare form over more than 1,024 names ends them \
+         1,024 a turn of its cell, so a message for a name not yet ended can come between two of \
+         its confirmations, never one for an ended name (Redis ends them all in one step; \
+         ADR-0248 D1, D10)",
     ),
-    d("PSUBSCRIBE", Status::Full, "M1", ""),
-    d("PUNSUBSCRIBE", Status::Full, "M1", "same bare-form ordering note as UNSUBSCRIBE"),
+    d(
+        "PSUBSCRIBE",
+        Status::Partial,
+        "M1",
+        "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
+    ),
+    d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
     d("PUBLISH", Status::Full, "M1", ""),
     d(
         "PUBSUB",
@@ -553,7 +579,11 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "S21 corpus exact except documented large-exponent f64 text and module-specific \
          WRONGTYPE wording; INDENT/NEWLINE/SPACE covered; path match sets capped by \
-         doc-max-path-matches",
+         doc-max-path-matches; a reply over 64 KiB from another cell is streamed as the client \
+         reads it, one at a time on a connection, the commands behind it waiting, and 1,024 at \
+         the cell that serves them: 1,024 clients that read nothing can hold them all, and until \
+         one ends, or has pulled nothing for 10 seconds, the next such read there answers \
+         -TRYAGAIN reply capacity in use, its connection kept",
     ),
     d(
         "JSON.MGET",

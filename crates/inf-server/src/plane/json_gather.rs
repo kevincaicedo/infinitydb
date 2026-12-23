@@ -152,7 +152,7 @@ pub(super) async fn json_gather<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         }
         OwnerSplit::One(owner) => {
             let GatherTarget { proto, db, scope, .. } = target;
-            return send_whole(shared, units, owner, proto, db, scope, argv).await;
+            return send_whole(shared, units, owner, proto, db, scope, argv, None).await;
         }
         OwnerSplit::Many(plan) => plan,
     };
