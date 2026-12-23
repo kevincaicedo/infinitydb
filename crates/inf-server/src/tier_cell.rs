@@ -88,6 +88,12 @@ pub use walk::TierQuiescence;
 const ENOSPC: i32 = 28;
 const EIO: i32 = 5;
 
+/// Whether a write's `errno` says its device or its quota has no room: the
+/// one class the admission latch reads (ADR-0063 D4).
+fn storage_exhausted(errno: i32) -> bool {
+    inf_log::is_storage_exhausted(&std::io::Error::from_raw_os_error(errno))
+}
+
 /// Cold-read pool window: 4 tier frames (16 KiB) per buffer — covers a
 /// typical record in one read; oversized records stage through chunked
 /// continuation windows (the S08 `cold_hardened` shape).
@@ -1709,8 +1715,10 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         match errno {
             None => {}
             Some(e) if is_barrier => round.fatal = Some(e),
-            // ENOSPC dominates: it must reach the admission latch.
-            Some(e) if e == ENOSPC || round.write_error.is_none() => round.write_error = Some(e),
+            // A lack of room dominates: it must reach the admission latch.
+            Some(e) if storage_exhausted(e) || round.write_error.is_none() => {
+                round.write_error = Some(e);
+            }
             Some(_) => {}
         }
     }
@@ -1923,7 +1931,7 @@ fn advance_round<F: SegmentFs>(
             if round.pending == 0
                 && let Some(errno) = round.write_error.take()
             {
-                if errno == ENOSPC {
+                if storage_exhausted(errno) {
                     table.note_flush_device_full();
                 }
                 stats.write_retries += 1;
