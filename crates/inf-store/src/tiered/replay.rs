@@ -1301,10 +1301,13 @@ impl TieredTable {
     /// `apply_ref_section`'s, over the section's facts.
     ///
     /// # Panics
-    /// Debug-panics when `addr` is not below this life's origin — the
-    /// `.ick` reader already refused anything at or above its watermark.
+    /// Debug-panics when `addr` is not below this life's origin: the
+    /// section's replay refused it (ADR-0247 D4.4).
     pub fn replay_ref(&mut self, hash: u64, addr: LogicalAddr) {
-        debug_assert!(addr < self.space.life_origin(), "refs name pre-life addresses");
+        debug_assert!(
+            addr < self.space.life_origin() || cfg!(inf_canary_ref_past_origin),
+            "refs name pre-life addresses"
+        );
         if self.index.contains_pair(hash, addr) {
             return;
         }
