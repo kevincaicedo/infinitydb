@@ -1078,8 +1078,7 @@ fn trees_hold(
                 life.tally.cut.add(Count::CorpusRows, truth.rows.len() as u64);
             }
             documents += truth.docs;
-            if tree != truth.rows {
-                let parts = difference(&truth.rows, &tree);
+            if let Some(parts) = tree_fault(&truth.rows, &tree) {
                 let text =
                     format!("{row}: cell {cell}'s {} is not its documents': {parts}", index.name);
                 violation(run, "equiv-tree", text);
@@ -1091,6 +1090,29 @@ fn trees_hold(
     life.tally.trees_compared += compared;
     life.owes("trees_compared", row, compared, 8);
     (truths, documents)
+}
+
+/// How a tree, its rows in its own order, is not its documents' rows in
+/// theirs; `None` where it is.
+fn tree_fault(truth: &[Row], tree: &[Row]) -> Option<String> {
+    (tree != truth).then(|| difference(truth, tree))
+}
+
+/// How a drained statement's items are not the ones wanted, each a document's
+/// key and text in its place; `None` where they are.
+fn items_fault(items: &[Item], wanted: &[Item]) -> Option<String> {
+    if items == wanted {
+        return None;
+    }
+    let at = items.iter().zip(wanted).take_while(|(a, b)| a == b).count();
+    let pair = |items: &[Item]| items.get(at).map(|(key, text)| (lossy(key), lossy(text)));
+    Some(format!(
+        "{} items, {} of the documents; at {at} {:?}, not {:?}",
+        items.len(),
+        wanted.len(),
+        pair(items),
+        pair(wanted)
+    ))
 }
 
 /// A document as the wire answers it: its key, and its text or its reply.
@@ -1280,18 +1302,8 @@ fn run_probe(
     life.tally.pages += u64::from(pages);
     life.tally.multi_page += u64::from(pages > 1);
     life.tally.items_served += items.len() as u64;
-    let wanted = asked.wanted();
-    if items != wanted {
-        let at = items.iter().zip(&wanted).take_while(|(a, b)| a == b).count();
-        let pair = |items: &[Item]| items.get(at).map(|(key, text)| (lossy(key), lossy(text)));
-        let text = format!(
-            "{short:?}: {} items, {} of the documents; at {at} {:?}, not {:?}",
-            items.len(),
-            wanted.len(),
-            pair(&items),
-            pair(&wanted)
-        );
-        violation(run, "equiv-probe", text);
+    if let Some(parts) = items_fault(&items, &asked.wanted()) {
+        violation(run, "equiv-probe", format!("{short:?}: {parts}"));
     }
 }
 
@@ -1597,7 +1609,10 @@ impl crate::driver::Fold for EquivFold {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arm, CutTally, EquivFold, EquivReport, EquivTally, SHARD_SEEDS_JUDGED};
+    use super::{
+        Arm, CutTally, EquivFold, EquivReport, EquivTally, Item, Row, SHARD_SEEDS_JUDGED, Typed,
+        items_fault, tree_fault,
+    };
     use crate::driver::Fold;
 
     fn report(short: &[&'static str], tally: EquivTally) -> EquivReport {
@@ -1615,6 +1630,46 @@ mod tests {
                 assert!(drawn, "shard {shard}/8 never draws {arm:?}");
             }
         }
+    }
+
+    /// A tree holding exactly its documents' rows, two of them out of place,
+    /// is a wrong tree: by value, and by document under one value.
+    #[test]
+    fn a_trees_order_is_its_rows_own() {
+        let row = |value: i64, at: u64| -> Row { (Typed::I64(value), at) };
+        let truth = [row(-1, 7), row(3, 2), row(3, 9)];
+        assert_eq!(tree_fault(&truth, &truth), None);
+        for (a, b) in [(0, 1), (1, 2)] {
+            let mut tree = truth.clone();
+            tree.swap(a, b);
+            let parts = tree_fault(&truth, &tree).expect("a tree out of its order");
+            assert!(parts.starts_with("0 missing, 0 stale;"), "{parts}");
+        }
+    }
+
+    /// A statement that serves as many items as its documents, one of them
+    /// another document, another text, one twice or two out of order, is
+    /// wrong: the items are compared, never their count.
+    #[test]
+    fn a_probes_items_are_compared_and_not_their_count() {
+        let item = |key: &str, text: &str| -> Item { (key.into(), text.into()) };
+        let wanted = [item("d:1", "{}"), item("d:2", r#"{"i":1}"#), item("d:3", r#"{"i":1}"#)];
+        assert_eq!(items_fault(&wanted, &wanted), None);
+        let with = |at: usize, other: Item| {
+            let mut items = wanted.clone();
+            items[at] = other;
+            items
+        };
+        let mut swapped = wanted.clone();
+        swapped.swap(1, 2);
+        let another = with(2, item("d:4", r#"{"i":1}"#));
+        let texts = with(2, item("d:3", r#"{"i":2}"#));
+        let twice = with(2, wanted[1].clone());
+        for items in [another, texts, twice, swapped] {
+            let parts = items_fault(&items, &wanted).expect("not the documents' items");
+            assert!(parts.starts_with("3 items, 3 of the documents;"), "{parts}");
+        }
+        assert!(items_fault(&wanted[..2], &wanted).is_some(), "one short");
     }
 
     /// One seed short of a count is a shard's allowance and a second is red;

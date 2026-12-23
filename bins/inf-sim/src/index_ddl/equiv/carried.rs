@@ -20,7 +20,7 @@ use inf_store::{IndexId, NsId};
 
 use super::{
     Asked, CELLS, Clients, INDEXES, Index, Item, LOADING, Life, MiniClient, Node, PAGES_MAX, Page,
-    Probe, Quiet, Row, Run, Typed, bulk_text, evicts, lossy, served, truth, violation,
+    Probe, Quiet, Row, Run, Typed, bulk_text, evicts, items_fault, lossy, served, truth, violation,
 };
 use crate::ql_dst::lines::{Class, allowed, line_of};
 
@@ -439,20 +439,9 @@ impl Kept {
     }
 
     fn judge(&self, run: &mut Run<'_>, clause: &'static str, items: &[Item], wanted: &[Item]) {
-        if items == wanted {
-            return;
+        if let Some(parts) = items_fault(items, wanted) {
+            violation(run, clause, format!("the rest of {:?}: {parts}", self.statement));
         }
-        let at = items.iter().zip(wanted).take_while(|(a, b)| a == b).count();
-        let pair = |items: &[Item]| items.get(at).map(|(key, text)| (lossy(key), lossy(text)));
-        let text = format!(
-            "the rest of {:?}: {} items, {} of the documents; at {at} {:?}, not {:?}",
-            self.statement,
-            items.len(),
-            wanted.len(),
-            pair(items),
-            pair(wanted)
-        );
-        violation(run, clause, text);
     }
 }
 
