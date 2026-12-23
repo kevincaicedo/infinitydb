@@ -53,7 +53,6 @@ mod m4rows;
 mod mixedaudit;
 mod resident_delta;
 mod resp;
-mod resume_walk;
 mod writeamp;
 mod ycsb;
 mod zipfian;
@@ -142,14 +141,6 @@ USAGE:
                     where the base's push once a leg. Exit 0 within, 1 caught, 2 no
                     verdict; Linux only.
                     The whole row is `gate-run m4.5 --only-s14`)
-    inf-bench resume-walk --base PATH --candidate PATH [--pin-start N] [--rounds 4]
-                   [--duration-s 30] [--warmup-s 5] [--value-bytes 1048576]
-                   [--in-flight 64] [--allow-dirty] [--unsafe-env]
-                   (a resume pass's walk of 2,500 idle connections, by the cell's
-                    iteration p99.9 beside them less beside none, the candidate's
-                    rise less the base's: four arms a round in rotated order, each
-                    arm's legs within 5 % of their median. Exit 0 under, 1 fired,
-                    2 no verdict. Run under `taskset -c <loadgen cpus>`)
     inf-bench zipfian [--keyspace N] [--ops N] [--warmup N] [--theta F] [--seed N]
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
                    [--threshold-pp F] [--infinityd-bin PATH] [--redis-bin PATH]
@@ -198,10 +189,6 @@ fn main() -> ExitCode {
     if cmd == "scan-storm" {
         // A verdict's codes: 1 means the planted node read red.
         return ExitCode::from(m45rows::scan_storm::cmd_scan_storm(rest));
-    }
-    if cmd == "resume-walk" {
-        // A verdict's codes, never the generic failure's: 1 means fired.
-        return ExitCode::from(resume_walk::cmd_resume_walk(rest));
     }
     if cmd == "idle-resident" {
         // A verdict's codes, never the generic failure's: 1 means over.

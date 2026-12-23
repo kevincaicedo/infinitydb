@@ -391,9 +391,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let begin = self.shared.resume_cursor.get();
         let mut spend = ResumeSpend::default();
         let (mut cut, mut visits) = (false, 0);
-        // Canary: a lap walks the slab ten times, for one time's readers.
-        let steps = if cfg!(inf_canary_resume_lap_tenfold) { 10 * indices } else { indices };
-        for step in 0..steps {
+        for step in 0..indices {
             visits += 1;
             let index = (begin + step) % indices;
             if self.resume_slot(cx, index, &mut spend, staging) == Visit::Cut {
