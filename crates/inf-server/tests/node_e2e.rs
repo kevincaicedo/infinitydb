@@ -11723,6 +11723,14 @@ mod timeout_unread;
 mod stash_refused;
 
 // ---------------------------------------------------------------------
+// ADR-0249 D4 — a stream whose receiver is refused answers its line alone.
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "doc")]
+#[path = "node_e2e/receiver_refused.rs"]
+mod receiver_refused;
+
+// ---------------------------------------------------------------------
 // ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
 // ---------------------------------------------------------------------
 
