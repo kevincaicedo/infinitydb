@@ -39,7 +39,7 @@ use inf_log::{
     CkptConfig, DocLineage, IdxSidecarMeta, Manifest, MutationEffect, NsId, RecordView,
     SegmentConfig, SegmentRotor, StagingRing, create_cell_dirs, segment_file_name, write_manifest,
 };
-use inf_server::{DurableConfig, open_cell_log};
+use inf_server::{DurableConfig, Recovery, RecoveryProgress, UnitPhase, open_cell_log};
 use inf_store::{
     FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
     IndexSpec, IndexState, Keyspace, NsCatalog, NsMode, NsSpec, OrderedCursor, SidecarBootDecision,
@@ -176,6 +176,12 @@ fn entries_of(idoc: &[u8], key: &[u8], path: &str, key_type: IndexKeyType) -> Ve
 /// published sidecar-bearing `ckpt-000001.ick`, and the MANIFEST naming
 /// it. Returns the published ick's bytes for the damage rows.
 fn build_shard(fs: &MemFs, tail_ops: u64) -> Vec<u8> {
+    build_dated_shard(fs, tail_ops, 0, 0)
+}
+
+/// [`build_shard`], the first `dated` documents with a deadline one second
+/// before the boot, and the sections sealed at `sealed_unix_ms`.
+fn build_dated_shard(fs: &MemFs, tail_ops: u64, dated: u64, sealed_unix_ms: u64) -> Vec<u8> {
     let config = cfg();
     let dirs = create_cell_dirs(fs, Path::new(SHARD)).expect("dirs");
     let mut rotor =
@@ -232,7 +238,12 @@ fn build_shard(fs: &MemFs, tail_ops: u64) -> Vec<u8> {
             idoc,
         })
         .expect("image");
+        if *key < key_of(dated) {
+            let at_unix_ms = anchor().unix_ms - 1_000;
+            w.append(&RecordView::ExpireAt { ns: NS, at_unix_ms, key }).expect("deadline");
+        }
     }
+    w.at_wall(sealed_unix_ms);
     for &(id, path, key_type) in INDEXES {
         let meta = IdxSidecarMeta {
             ns: NS.0,
@@ -338,6 +349,60 @@ fn named_sidecar_unit_boots_loads_and_catches_up() {
     }
 }
 
+/// Documents that expired while the node was down, five of them written
+/// again since: the boot loads each index and serves no row of a document
+/// that is gone (ADR-0250). At a budget of one byte every unit of the
+/// reconciliation is a step of its own, and at none it is one step.
+#[test]
+fn a_deadline_past_at_the_boot_serves_no_row() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut steps = Vec::new();
+    for budget in [u64::MAX, 1] {
+        let fs = MemFs::new();
+        build_dated_shard(&fs, 5, 20, anchor().unix_ms - 2_000);
+        let (config, mut ks) = (cfg(), booted_keyspace());
+        let census = std::rc::Rc::clone(&census);
+        let mut recovery = Recovery::unpinned(fs, CELL, &config, anchor(), now(), census);
+        let mut reconciling = 0;
+        while recovery.step(&mut ks, budget).expect("boot") != RecoveryProgress::Complete {
+            reconciling += u64::from(recovery.unit_row().phase == UnitPhase::Reconcile);
+        }
+        steps.push(reconciling);
+        let info = ks.idx_sidecar_info();
+        assert_eq!((info.loaded, info.rebuilt), (2, 0));
+        // Twenty documents died, a row of each in either tree; the rows of
+        // the five written again went back.
+        assert_eq!((info.reconcile_refs, info.rows_removed), (20, 20 * 2));
+        for &(id, path, key_type) in INDEXES {
+            assert_eq!(ks.idx_registry().cell_state(IndexId(id)), Some(IndexState::Ready));
+            assert_tree_matches_store(&ks, id, path, key_type);
+        }
+    }
+    assert_eq!(steps[0], 1, "no budget, one step");
+    assert!(steps[1] > 20, "VACUOUS: {} steps at one byte", steps[1]);
+}
+
+/// A boot whose clock is behind the one an index section was sealed at: a
+/// document reaped before the seal can stand again without its rows, so the
+/// index is rebuilt (ADR-0250 D10).
+#[test]
+fn a_clock_behind_the_seal_rebuilds_the_index() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let fs = MemFs::new();
+    build_dated_shard(&fs, 5, 20, anchor().unix_ms + 60_000);
+    let mut ks = booted_keyspace();
+    open_cell_log(fs, &mut ks, CELL, &cfg(), anchor(), now(), &census).expect("boot");
+    for &(id, ..) in INDEXES {
+        assert_eq!(
+            ks.idx_registry().sidecar_boot(IndexId(id)),
+            Some(SidecarBootDecision::Rebuilt {
+                reason: inf_store::SidecarRebuildReason::ClockBehind
+            })
+        );
+        assert_eq!(tree_len(&ks, IndexId(id)), 0, "nothing of the sections is kept");
+    }
+}
+
 #[test]
 fn mid_sidecar_write_orphan_is_harmless_and_collected() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -422,10 +487,10 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let fs = MemFs::new();
     let published = build_shard(&fs, 2);
-    // Flip one byte inside the first 0x06 body (past the 36-byte meta):
+    // Flip one byte inside the first 0x06 body (past the 44-byte meta):
     // the section CRC catches it, the boot continues, that index
     // rebuilds, the neighbor loads (ADR-0073 D6 / ADR-0078 D4).
-    let at = find_idx_block(&published) + 9 + 36 + 3;
+    let at = find_idx_block(&published) + 9 + 44 + 3;
     let path = Path::new(SHARD).join("ckpt").join(ick_file_name(1));
     let mut image = published.clone();
     image[at] ^= 0x40;
