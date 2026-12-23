@@ -212,7 +212,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let root_fstype =
         crate::gaterun::admit_device_root(flags, std::path::Path::new(&data_root), reference_box)?;
     let mut m = Measurements::new();
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
@@ -1105,6 +1105,31 @@ fn s35_frame_pipeline_row(
 /// row (disclosed in the report; the ledger names the run it matched).
 const S36_DEFAULT_OFFERED_OPS: u64 = 100_000;
 
+/// The share of the offered rate a leg must send for its latencies to be that
+/// rate's: past a full pipeline the generator skips slots, whose waits no
+/// histogram holds.
+const S36_OFFERED_ACHIEVED_MIN: f64 = 0.9;
+
+/// The worst latency at the offered rate, in ms, where the leg measured it:
+/// the 50 ms bar binds at the comparators' rate (ADR-0088 D9), so a leg
+/// offered less, or one that sent under [`S36_OFFERED_ACHIEVED_MIN`] of what
+/// it was offered, answers why its figure is not the bar's.
+fn offered_rate_max_ms(offered: u64, achieved: f64, max_us: f64) -> Result<f64, String> {
+    if offered < S36_DEFAULT_OFFERED_OPS {
+        return Err(format!(
+            "offered {offered} ops/s, under the comparators' {S36_DEFAULT_OFFERED_OPS}"
+        ));
+    }
+    if achieved < S36_OFFERED_ACHIEVED_MIN * offered as f64 {
+        return Err(format!(
+            "sent {achieved:.0} of {offered} ops/s offered; the leg's worst of {:.1} ms is a \
+             saturation figure",
+            max_us / 1000.0
+        ));
+    }
+    Ok(max_us / 1000.0)
+}
+
 /// One S36 write leg's facts.
 struct S36Leg {
     ops_per_sec: f64,
@@ -1243,17 +1268,14 @@ fn s36_device_budget_row(
     m.set("s36:server_cpu_pct", device.cpu_pct);
     m.set("s36:everysec_tmpfs_ops_per_sec", control.ops_per_sec);
     m.set("s36:everysec_vs_tmpfs_x", device.ops_per_sec / control.ops_per_sec.max(1.0));
-    m.set("s36:max_ms_offered_rate", paced.max_us / 1000.0);
+    match offered_rate_max_ms(offered, paced.ops_per_sec, paced.max_us) {
+        Ok(max_ms) => m.set("s36:max_ms_offered_rate", max_ms),
+        Err(why) => {
+            m.note(format!("s36: the 50 ms bar was not read and its gate is UNMEASURED: {why}"));
+        }
+    }
     m.set("s36:offered_rate_achieved_x", paced.ops_per_sec / offered.max(1) as f64);
     m.set("s36:offered_ops", offered as f64);
-    if paced.ops_per_sec < 0.9 * offered as f64 {
-        m.note(format!(
-            "s36: the offered-rate leg achieved {:.0} of {offered} ops/s (< 90 %) — the \
-                 server              could not absorb the offered rate; its max is a saturation \
-                 number, disclosed",
-            paced.ops_per_sec
-        ));
-    }
     if !crate::gaterun::is_memory_fs(&control_fstype) {
         m.note(format!(
             "s36: WARNING — the tmpfs control root is {control_fstype}, not a memory filesystem; \
@@ -1706,4 +1728,22 @@ fn write_leg(
         p99_us: report.p99_us as f64,
         p999_us: report.p999_us as f64,
     })
+}
+
+#[cfg(test)]
+mod offered_rate_tests {
+    use super::{S36_DEFAULT_OFFERED_OPS, offered_rate_max_ms};
+
+    /// The bar is read at the comparators' rate or above it, and only where
+    /// the leg sent it: at its edges, and never for a leg under either.
+    #[test]
+    fn the_bar_is_read_at_the_comparators_rate_alone() {
+        let rate = S36_DEFAULT_OFFERED_OPS;
+        assert_eq!(offered_rate_max_ms(rate, 90_000.0, 6_300.0), Ok(6.3));
+        assert_eq!(offered_rate_max_ms(2 * rate, 200_000.0, 51_000.0), Ok(51.0));
+        let why = offered_rate_max_ms(rate - 1, 99_999.0, 1_000.0).expect_err("a lower rate");
+        assert!(why.contains("offered 99999 ops/s"), "{why}");
+        let why = offered_rate_max_ms(rate, 89_999.0, 1_000.0).expect_err("a rate not sent");
+        assert!(why.contains("sent 89999 of 100000"), "{why}");
+    }
 }

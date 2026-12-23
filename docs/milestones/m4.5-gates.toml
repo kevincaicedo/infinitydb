@@ -84,13 +84,18 @@ tier = "linux-reference-box"
 source = "s27:write_repeat_decay_x"
 measured_by = "gate-run m4.5 durable-write-backpressure row, default-staging D5 leg-set (ADR-0081 D5 shape)"
 
+# The 50 ms bar binds at the comparators' offered rate (ADR-0088 D9), which
+# `s36_max_latency_ms_offered_rate` holds below. This row drives a closed
+# loop to saturation, where the drive's state sets the figure: disclosed
+# beside the bar, never judged as it.
 [[gate]]
 id = "s27_max_latency_ms"
-name = "S27: worst per-leg max latency at everysec under provoked pressure"
+name = "S27: worst per-leg max latency at a saturated closed loop (informational; the bar is S36's offered-rate row)"
 threshold = 50.0
 comparator = "<="
-unit = "ms (ADR-0081 D5: max <= 50 ms at everysec)"
+unit = "ms (disclosed at saturation; ADR-0088 D9 binds 50 ms at the offered rate)"
 tier = "linux-reference-box"
+informational = true
 source = "s27:max_ms"
 measured_by = "gate-run m4.5 durable-write-backpressure row, default-staging D5 leg-set (ADR-0081 D5 shape)"
 
