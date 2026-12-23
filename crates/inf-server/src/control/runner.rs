@@ -299,6 +299,24 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
     ));
 }
 
+/// What the boot has replayed. A share and an estimate are of a whole that is
+/// known: neither is given while a cell still booting has not read how much
+/// its log holds (`unsized_cells`), nor an estimate before the first byte.
+fn replayed(done: u64, total: u64, unsized_cells: usize, elapsed_s: f64) -> String {
+    if unsized_cells > 0 {
+        return format!("{done}/{total} bytes, {unsized_cells} cells yet to size their logs");
+    }
+    if total == 0 {
+        return "no log to replay".into();
+    }
+    let share = done as f64 * 100.0 / total as f64;
+    if done == 0 {
+        return format!("{done}/{total} bytes ({share:.1}%), eta unknown");
+    }
+    let eta = (elapsed_s * total.saturating_sub(done) as f64 / done as f64).ceil();
+    format!("{done}/{total} bytes ({share:.1}%), eta {eta:.0}s")
+}
+
 /// The boot's aggregate progress line (segments/bytes/ETA) and, after 5 s,
 /// each cell not yet ready with the phase it published.
 fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::Instant) {
@@ -308,17 +326,15 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
         reason = "clock: boot narration, never oracle input (ADR-0015 D3)"
     )]
     let elapsed = boot_started.elapsed().as_secs_f64();
-    let eta = if done > 0 {
-        (elapsed * (total.saturating_sub(done)) as f64 / done as f64).ceil()
-    } else {
-        0.0
-    };
+    let unsized_cells = (0..cells)
+        .map(|cell| board.slot(cell))
+        .filter(|slot| !slot.ready() && slot.bytes().1 == 0)
+        .count();
     say(format!(
-        "control: recovery {}/{} cells ready, {done}/{total} bytes ({:.1}%), eta \
-             {eta:.0}s",
+        "control: recovery {}/{} cells ready, {}",
         board.ready_cells(),
         board.cell_count(),
-        if total > 0 { done as f64 * 100.0 / total as f64 } else { 100.0 },
+        replayed(done, total, unsized_cells, elapsed),
     ));
     // Stuck-cell narration (M2.5-S01): after 5 s, name each
     // not-ready cell and the phase it published before its
@@ -343,6 +359,18 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
 mod tests {
     use super::*;
     use crate::control::RecoveredTail;
+
+    /// A boot that has read no log's size is not done: no `100.0%` and no
+    /// `eta 0s` before the whole is known, one cell's silence enough.
+    #[test]
+    fn a_boots_progress_claims_no_share_of_an_unknown_whole() {
+        assert_eq!(replayed(0, 0, 4, 2.0), "0/0 bytes, 4 cells yet to size their logs");
+        assert_eq!(replayed(50, 50, 1, 2.0), "50/50 bytes, 1 cells yet to size their logs");
+        assert_eq!(replayed(0, 200, 0, 2.0), "0/200 bytes (0.0%), eta unknown");
+        assert_eq!(replayed(50, 200, 0, 2.0), "50/200 bytes (25.0%), eta 6s");
+        assert_eq!(replayed(200, 200, 0, 8.0), "200/200 bytes (100.0%), eta 0s");
+        assert_eq!(replayed(0, 0, 0, 1.0), "no log to replay");
+    }
     use crate::recover::RecoverPhases;
 
     fn turn_ready(board: &RecoveryBoard, cell: u16) {
