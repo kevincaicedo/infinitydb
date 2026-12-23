@@ -99,15 +99,7 @@ fn measured(unit: Unit, command: f64, rest: &[&str]) -> Result<ExitCode, String>
         let path = directory.join(format!("{}.md", unit.name()));
         std::fs::write(&path, &report).map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    let showed = |seen| planted.iter().any(|plant| plant.seen == seen);
-    let unread = readings.iter().any(|reading| reading.cost.is_err());
-    Ok(ExitCode::from(if showed(Seen::No) {
-        1
-    } else if showed(Seen::Loud) || unread {
-        2
-    } else {
-        0
-    }))
+    Ok(ExitCode::from(reading::exit_code(&planted, &readings)))
 }
 
 fn report(unit: Unit, command: f64, planted: &[reading::Plant], readings: &[Reading]) -> String {

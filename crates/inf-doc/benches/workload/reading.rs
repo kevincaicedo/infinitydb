@@ -189,6 +189,19 @@ pub fn judge(unit: Unit, a: &[f64], b: &[f64]) -> Result<Cost, Unread> {
     Ok(Cost { value, control, spread })
 }
 
+/// What a run ends with: 1 a plant was not seen, so no figure of it counts; 2
+/// a plant or a point was not read, so the run is taken again.
+pub fn exit_code(planted: &[Plant], readings: &[Reading]) -> u8 {
+    let showed = |seen| planted.iter().any(|plant| plant.seen == seen);
+    if showed(Seen::No) {
+        1
+    } else if showed(Seen::Loud) || readings.iter().any(|reading| reading.cost.is_err()) {
+        2
+    } else {
+        0
+    }
+}
+
 fn median(samples: &mut [f64]) -> f64 {
     samples.sort_by(f64::total_cmp);
     let middle = samples.len() / 2;

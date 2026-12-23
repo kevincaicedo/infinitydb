@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "test target: meters, processes and files outside cell code (ADR-0144 D5)"
+)]
 //! The workload bench's rules, where a check runs them: what its two legs
 //! refuse, which dispositions its table can give, and that its points answer
 //! as `serde_json` does. The bench itself is built by a check and never run.
@@ -179,6 +184,20 @@ fn a_plant_is_seen_missed_or_drowned() {
     let wide = [900.0, 900.0, 900.0, 1_000.0, 1_000.0, 1_100.0, 1_100.0, 1_100.0];
     assert_eq!(seen(&even, &wide), Seen::Loud);
     assert_eq!(seen(&wide, &even), Seen::Loud);
+}
+
+/// A missed plant is red whatever else was read; a loud box or a point with
+/// no cost is no verdict.
+#[test]
+fn a_run_ends_red_unread_or_green() {
+    let whole = readings(REWRITTEN);
+    let mut short = readings(REWRITTEN);
+    short[0].cost = Err(Unread::Answers);
+    let plant = |seen| Plant { name: "a plant", seen, said: String::new() };
+    let ends = |seen, read: &[Reading]| reading::exit_code(&[plant(Seen::Yes), plant(seen)], read);
+    assert_eq!([ends(Seen::Yes, &whole), ends(Seen::Yes, &short)], [0, 2]);
+    assert_eq!([ends(Seen::Loud, &whole), ends(Seen::Loud, &short)], [2, 2]);
+    assert_eq!([ends(Seen::No, &whole), ends(Seen::No, &short)], [1, 1]);
 }
 
 /// The points under a mebibyte: the 8 MiB ones answer in each run of the
