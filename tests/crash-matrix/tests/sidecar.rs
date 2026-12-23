@@ -509,7 +509,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
     assert!(info.loaded >= 1, "one section's damage never spreads to the neighbor");
 }
 
-/// F-L07-04 (full-codebase review, lane L07; ADR-0250 D6) at the
+/// ADR-0250 D6's commit gate at the
 /// recovery-driver tier: a trip during the replayed tail — planted
 /// through `idx_apply_trip`, the ADR-0139 D5 post-half backstop, in the
 /// first replayed bracket — turns the load into a rebuild. The cell
@@ -544,7 +544,7 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
         assert_ne!(
             state,
             Some(IndexState::Ready),
-            "F-L07-04: index {} committed cell-Ready over a vetoed tree (veto {veto:?}, \
+            "index {} committed cell-Ready over a vetoed tree (veto {veto:?}, \
              decision {decision:?})",
             id.0
         );

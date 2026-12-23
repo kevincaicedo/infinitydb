@@ -22,7 +22,7 @@
 //! - 12 — damaged-section notes — counted in the INFO fold, never fatal
 //! - 13 — a veto raised by the replayed tail (the post-half eval overflow, client-reachable) —
 //!   `Rebuilt{degraded}`, tree empty, veto clear, cell stays `Backfilling`; S05 rebuild converges
-//!   (ADR-0250 D6, F-L07-04)
+//!   (ADR-0250 D6)
 //!
 //! `TotalMismatch` is reachable only from hand-forged bytes (the writer
 //! asserts the total, and `NonContiguous` fires first on every writer-
@@ -1171,8 +1171,8 @@ fn damaged_sections_count_into_the_info_fold() {
 
 // ---- leg 13: a veto raised by the tail outranks the load -----------------
 
-/// F-L07-04 (full-codebase review, lane L07; ADR-0250 D6): a loaded
-/// index whose tail replay raises the degraded veto commits
+/// ADR-0250 D6: a loaded index whose tail replay raises the degraded veto
+/// commits
 /// as a rebuild, never as converged + cell-`Ready`. The trip here is
 /// replay's: a `JSON.SET` after the checkpoint written under the default
 /// `doc_max_path_matches` and replayed by a node booted with a smaller
@@ -1244,7 +1244,7 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
         assert_ne!(
             state,
             Some(IndexState::Ready),
-            "F-L07-04: index {id} committed cell-Ready with the veto {veto:?} \
+            "index {id} committed cell-Ready with the veto {veto:?} \
              ({tree} tree entries vs {truth} derived)"
         );
     }

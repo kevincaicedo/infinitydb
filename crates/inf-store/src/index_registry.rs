@@ -256,8 +256,8 @@ impl SidecarRebuildReason {
     }
 }
 
-/// The per-boot rebuild-vs-load decision (ADR-0250 D6 — the plan's S06
-/// "recorded per index per boot" requirement as data).
+/// The per-boot rebuild-vs-load decision, recorded for each index at every
+/// boot (ADR-0250 D6).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SidecarBootDecision {
     /// The sidecar loaded whole and tail catch-up will finish the job.

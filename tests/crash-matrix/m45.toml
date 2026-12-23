@@ -123,7 +123,7 @@ tier = "node"
 test = "inf-store::index_prospect::a_released_create_leaves_the_cell_as_it_was"
 expect = "validate-refusal-leaves-no-trace"
 
-# The sidecar boot's commit gate (ADR-0250 D6; review F-L07-04): a trip
+# The sidecar boot's commit gate (ADR-0250 D6): a trip
 # in the replayed tail turns a loaded index into a rebuild — never a
 # cell-Ready over a vetoed tree.
 #   degraded-tail-rebuilds   — the tripped index commits `rebuilt{degraded}`,
