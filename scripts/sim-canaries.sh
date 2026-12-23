@@ -2865,6 +2865,7 @@ ordered_rows=(
   "inf_canary_reconcile_death_unnoted m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_first_member crate-test inf-store test:index_reconcile a_dead_document_leaves_its_live_aliases_their_rows SC3"
   "inf_canary_reconcile_nothing_put_back crate-test inf-store test:index_reconcile a_dead_document_leaves_its_live_aliases_their_rows SC3"
+  "inf_canary_reconcile_nothing_put_back m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_one_index crate-test inf-store test:index_reconcile a_dead_document_leaves_its_live_aliases_their_rows SC3"
   "inf_canary_reconcile_slice_skips_a_row crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
   "inf_canary_reconcile_stop_commits crate-test inf-store test:index_reconcile a_bound_crossed_commits_no_tree_of_its_store"
@@ -3414,6 +3415,7 @@ ordered_rows=(
   # A boot at a clock before an index section's seal rebuilds the index (ADR-0250 D10): the
   # compare dropped, made with the running clock, or the seal's clock read at the section's open.
   "inf_canary_sidecar_clock_ignored crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC3"
+  "inf_canary_sidecar_clock_ignored m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_sidecar_clock_running crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC3"
   "inf_canary_sidecar_cut_at_open crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC3"
   # A holder's removal stops on its meter only under a lowered start (ADR-0223 D15), and every
