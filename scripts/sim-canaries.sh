@@ -313,12 +313,6 @@ rows=(
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).
   "inf_canary_foreign_segment m2-recycle RESIDUE --sweep 64 --out target/canary-out"
-  # ADR-0247 A1: an entry restores onto a file longer than itself. Planted, it restores only onto
-  # one of its own length, so the file a commit seals under load starts its life with no dead byte.
-  "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
-  # The same plant in the DST: the byte oracle reads the published entry against the file, at a
-  # seed that draws a longer one.
-  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x0"
   # F-L19-04: GET answers the stored value with one byte appended. The
   # shared-store replay cannot see it (both sides run the same code); the
   # shadow model (bins/inf-sim/src/harness/shadow.rs) must.
@@ -2064,6 +2058,12 @@ ordered_rows=(
   # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
+  # ADR-0247 A1: an entry restores onto a file longer than itself. Planted, it restores only onto
+  # one of its own length, so the file a commit seals under load starts its life with no dead byte.
+  "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
+  # The same plant in the DST: the byte oracle reads the published entry against the file, at a
+  # seed that draws a longer one.
+  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST --seed 0x0"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
