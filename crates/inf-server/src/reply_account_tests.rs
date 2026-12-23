@@ -652,3 +652,57 @@ fn a_subscribers_receiver_past_the_bound_is_charged() {
     }
     assert!(opened, "engagement: the stream's receiver stood past the bound");
 }
+
+/// A subscriber's staged commands wait for no room (ADR-0249 D8, deviation (c)), and each receiver
+/// they are promised past the bound is charged until its reply is written: behind unread messages
+/// that fill its account three `GET`s of one feed run through PARSE's stage, answered in order.
+#[test]
+fn a_subscribers_staged_commands_run_behind_a_full_account() {
+    let mut rig = Rig::new(1);
+    rig.cells[0].plane.shared.parse_prefetch.set(true);
+    rig.accept(0, OTHER);
+    send_whole(&mut rig, 0, OTHER, &frame(&[b"SET", b"k", b"small"]));
+    rig.accept(0, CLIENT);
+    rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat());
+    rig.rounds(4);
+    let before = rig.written(0, CLIENT).len();
+    rig.hold_sends(0, CLIENT, true);
+    while rig.cells[0].plane.conn_reply_bytes_for_sim() <= bound(1) {
+        rig.send(0, OTHER, &frame(&[b"PUBLISH", b"news", &[b'm'; 4_000]]));
+        rig.rounds(1);
+    }
+    let staged = rig.cells[0].plane.parse_stage_commands();
+    rig.send(0, CLIENT, &frame(&[b"GET", b"k"]).repeat(3));
+    rig.rounds(2);
+    let staged = rig.cells[0].plane.parse_stage_commands() - staged;
+    assert_eq!(staged, 3, "subscriber-held: its commands wait behind messages it must read first");
+    rig.hold_sends(0, CLIENT, false);
+    let want = b"$5\r\nsmall\r\n".repeat(3);
+    let mut rounds = 0;
+    while !rig.written(0, CLIENT)[before..].ends_with(&want) {
+        assert!(rounds < 4_096, "reply-order: the replies are not behind the messages");
+        rig.rounds(1);
+        rounds += 1;
+    }
+}
+
+/// Commands reaped with their client's reset run through PARSE's stage, their replies dropped
+/// (ADR-0196 D2, ADR-0249 D10): both writes stand, and nothing is written to the client.
+#[test]
+fn staged_commands_reaped_with_a_reset_run_unanswered() {
+    let mut rig = Rig::new(1);
+    rig.cells[0].plane.shared.parse_prefetch.set(true);
+    rig.accept(0, CLIENT);
+    rig.accept(0, OTHER);
+    let staged = rig.cells[0].plane.parse_stage_commands();
+    rig.send(0, CLIENT, &[frame(&[b"SET", b"n", b"1"]), frame(&[b"INCR", b"n"])].concat());
+    rig.reset(0, CLIENT);
+    rig.rounds(8);
+    let staged = rig.cells[0].plane.parse_stage_commands() - staged;
+    assert_eq!(staged, 2, "engagement: both commands were staged");
+    assert!(rig.closed(0).contains(&CLIENT), "engagement: the client's reset closed it");
+    assert!(rig.written(0, CLIENT).is_empty(), "a reset client is answered nothing");
+    send_whole(&mut rig, 0, OTHER, &frame(&[b"GET", b"n"]));
+    rig.rounds(2);
+    assert_eq!(rig.written(0, OTHER), b"$1\r\n2\r\n", "staged-write-lost: reaped, never run");
+}
