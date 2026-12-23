@@ -9247,6 +9247,28 @@ lc_row_set "$LC_A" 'struct Exempt' expiry 2000-01-01
 expect_red_because "lint-scopes: containers — an expired row" \
     "\`struct Exempt\` expired on 2000-01-01" lc_run "$root"
 lc_reset
+# ADR-0251 D1: a row is owed on its day and red the day after, by the UTC date or
+# by INF_CHECK_TODAY; every OK line names the day it was judged at.
+lc_at() { ( export INF_CHECK_TODAY="$1"; lc_run "$root" ); }
+lc_row_set "$LC_A" 'struct Exempt' expiry 2050-06-30
+expect_output "lint-scopes: containers — a row on its day is owed, not red (control)" \
+    "rows judged on 2050-06-30 (INF_CHECK_TODAY)" lc_at 2050-06-30
+expect_red_because "lint-scopes: containers — a row the day after its day" \
+    "\`struct Exempt\` expired on 2050-06-30" lc_at 2050-07-01
+for lc_day in 2050-6-30 20500630 2050-06-31 ' ' $'2050-06-30\n'; do
+    expect_red_because "lint-scopes: a day that is no date is red by its own name [$(printf %q "$lc_day")]" \
+        "SCOPE ERROR: INF_CHECK_TODAY=.* is not YYYY-MM-DD" lc_at "$lc_day"
+done
+# Past midnight UTC a clock behind it reads the day before: TZ=AAA24 is a day behind at any hour.
+lc_row_set "$LC_A" 'struct Exempt' expiry \
+    "$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).date() - d.timedelta(days=1))')"
+lc_behind() { ( unset INF_CHECK_TODAY; export TZ=AAA24; lc_run "$root" ); }
+expect_red_because "lint-scopes: containers — the day is the UTC date, whatever the box's zone" \
+    "\`struct Exempt\` expired on" lc_behind
+lc_reset
+lc_unset() { ( unset INF_CHECK_TODAY; lc_run "$root" ); }
+expect_output "lint-scopes: with no INF_CHECK_TODAY the OK line names the UTC date" \
+    "rows judged on [0-9-]* (UTC)" lc_unset
 lc_row_set "$LC_A" 'struct Exempt' expiry 2100-01-01
 expect_red_because "lint-scopes: containers — a date moved later" \
     "a date only moves earlier" lc_run "$root"
