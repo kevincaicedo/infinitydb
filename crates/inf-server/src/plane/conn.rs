@@ -1145,15 +1145,14 @@ impl Conn {
         self.head = HeadWait::None;
     }
 
-    /// Whether an active slot's account holds no charge but its output's. An
-    /// active slot's alone: one that closes for a stream cut short keeps the
-    /// pushes behind its frame until its link is dropped.
+    /// Whether the account of a slot that can send holds no charge but its
+    /// output's.
     pub(super) fn owes_nothing(&self) -> bool {
         match self.slot() {
-            ConnSlot::Active { link, .. } => link.replies.owes_nothing(),
-            ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => {
-                true
+            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => {
+                link.replies.owes_nothing()
             }
+            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => true,
         }
     }
 
