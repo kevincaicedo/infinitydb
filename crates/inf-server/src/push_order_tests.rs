@@ -197,11 +197,11 @@ fn subscribe_behind_an_answered_get_reads_the_same() {
 /// as anybody's.
 #[test]
 fn a_subscribers_ping_behind_its_subscribe_answers_in_its_mode() {
-    let pings = [frame(&[b"PING"]), frame(&[b"PING", b"hello"])].concat();
+    let pings = [frame(&[b"PING"]), frame(&[b"PING", b"there"])].concat();
     let feed = [frame(&[b"SUBSCRIBE", b"news"]), pings.clone()];
     let feed = [feed.concat(), frame(&[b"UNSUBSCRIBE", b"news"]), pings].concat();
-    let plain = "+PONG\r\n$5\r\nhello\r\n";
-    let array = "*2\r\n$4\r\npong\r\n$0\r\n\r\n*2\r\n$4\r\npong\r\n$5\r\nhello\r\n";
+    let plain = "+PONG\r\n$5\r\nthere\r\n";
+    let array = "*2\r\n$4\r\npong\r\n$0\r\n\r\n*2\r\n$4\r\npong\r\n$5\r\nthere\r\n";
     for (proto, push, held) in [(Protocol::Resp2, '*', array), (Protocol::Resp3, '>', plain)] {
         for (cells, fast) in [(1, false), (1, true), (4, false), (4, true)] {
             let mut rig = Rig::new(cells);

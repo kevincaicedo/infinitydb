@@ -781,9 +781,9 @@ fn a_close_between_two_slices_ends_the_rest() {
     }
 }
 
-/// Bare forms and closes share the turns: past each one's first slice, one connection ends one slice
-/// a turn, whichever it is, and none has its next before every other that waits has had one. So
-/// the last of k waits k turns a slice.
+/// Bare forms and closes share the turns: past each one's first slice, one connection ends one
+/// slice a turn, whichever it is, and none has its next before every other that waits has had one.
+/// So the last of k waits k turns a slice.
 #[test]
 fn bare_forms_and_closes_share_the_turns() {
     const EACH: usize = 3_000;

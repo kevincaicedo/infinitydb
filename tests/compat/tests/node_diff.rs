@@ -632,8 +632,11 @@ fn nothing_behind_a_quit_runs_like_redis() {
 /// anybody else's is not.
 #[test]
 fn a_pipeline_in_subscriber_mode_is_answered_like_redis() {
-    let asks = [&["PING"][..], &["PING", "hello"], &["GET", "absent"]].map(wire).concat();
-    let (begin, end) = (wire(&["SUBSCRIBE", "news"]), wire(&["UNSUBSCRIBE", "news"]));
+    let mut asks = wire(&["PING"]);
+    asks.extend(wire(&["PING", "there"]));
+    asks.extend(wire(&["GET", "absent"]));
+    let begin = wire(&["SUBSCRIBE", "news"]);
+    let end = wire(&["UNSUBSCRIBE", "news"]);
     let pipeline = [&begin[..], &asks, &end, &asks, &wire(&["QUIT"])].concat();
     let answered = |server: &TcpStream| {
         let mut client = sibling(server);

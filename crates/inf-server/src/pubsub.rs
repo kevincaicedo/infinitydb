@@ -156,12 +156,6 @@ pub(crate) fn allowed_in_subscriber_mode(id: CommandId) -> bool {
     )
 }
 
-/// Whether RESP2 subscriber mode answers `id` in the command's place: an
-/// error to each command it refuses, and `PING`'s array (Redis).
-pub(crate) fn subscriber_mode_answers(id: CommandId) -> bool {
-    id == CommandId::Ping || !allowed_in_subscriber_mode(id)
-}
-
 /// Redis 8 subscriber-context rejection, byte-exact (oracle-pinned):
 /// container commands report their full name (`pubsub|channels`).
 pub(crate) fn restricted_error(

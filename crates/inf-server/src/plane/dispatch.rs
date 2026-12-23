@@ -841,14 +841,14 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     if let Some(meta) = meta
         && well_formed
         && restricted
-        && pubsub::subscriber_mode_answers(meta.id)
+        && let Some(reply) = restricted_reply(shared, meta, argv, proto)
     {
         // The gate must use the Redis allowlist, not "commands the plane
         // routes to the pub/sub engine": `PUBSUB`/`PUBLISH` are plane
         // pub/sub yet restricted in RESP2 subscriber mode — the old
         // predicate let them through here while `execute`'s fast path
         // refused them (found 2026-09-01 by the INFINITYD_BIN lane).
-        pending.push_back(PendingReply::Done(restricted_reply(shared, meta, argv, proto)));
+        pending.push_back(PendingReply::Done(reply));
         return FastDispatch::Handled;
     }
     if let Some(m) = meta
@@ -1440,9 +1440,9 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     if let Some(meta) = meta
         && well_formed
         && restricted
-        && pubsub::subscriber_mode_answers(meta.id)
+        && let Some(reply) = restricted_reply(shared, meta, argv, proto)
     {
-        pending.push_back(PendingReply::Done(restricted_reply(shared, meta, argv, proto)));
+        pending.push_back(PendingReply::Done(reply));
         return true;
     }
     // One routing pass per command (M2.5 Phase H: was one
@@ -1849,17 +1849,22 @@ pub(super) async fn program_mset<'u, O: PlaneObserver + 'static, F: SegmentFs + 
     }
 }
 
-/// The RESP2 subscriber-restriction reply for a pump-dispatched command
-/// (M1-S10) — shared verbatim by [`dispatch_one`] and the de-async fast
-/// path (ADR-0030 D4): both arms must produce identical bytes.
+/// What RESP2 subscriber mode answers a pump-dispatched command in its place
+/// (M1-S10): an error to one it refuses, `PING`'s array (Redis), and `None` to
+/// the rest, which run. Shared verbatim by [`dispatch_one`] and the de-async
+/// fast path (ADR-0030 D4): both arms must produce identical bytes.
 fn restricted_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     meta: &'static inf_wire::CommandMeta,
     argv: &[&[u8]],
     proto: Protocol,
-) -> OwnedReply {
+) -> Option<OwnedReply> {
+    let ping = meta.id == CommandId::Ping;
+    if !ping && pubsub::allowed_in_subscriber_mode(meta.id) {
+        return None;
+    }
     let mut reply = OpenReply::new(shared.take_reply_buf());
-    if meta.id == CommandId::Ping {
+    if ping {
         if argv.len() > 2 {
             RespWriter::new(reply.reply(), proto)
                 .error("ERR wrong number of arguments for 'ping' command");
@@ -1875,7 +1880,7 @@ fn restricted_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             &mut RespWriter::new(reply.reply(), proto),
         );
     }
-    reply.finish()
+    Some(reply.finish())
 }
 
 fn unavailable_default_reply(proto: Protocol) -> OwnedReply {
