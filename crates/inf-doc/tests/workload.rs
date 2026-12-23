@@ -87,6 +87,7 @@ fn a_walk_is_a_budget_or_none_by_what_an_entry_costs() {
     }
     let table = verdict::table(Unit::Instructions, COMMAND, &readings(REWRITTEN));
     assert!(table.contains("| member lookup | 1000 + 48.00 per key |"), "{table}");
+    assert!(table.contains("+0.0 % off the line"), "{table}");
     assert!(table.contains("budget: past 200 elements it costs a second command"), "{table}");
 }
 
@@ -126,7 +127,7 @@ fn an_appends_bytes_are_judged_by_the_image_or_by_the_clock() {
 fn a_point_with_no_cost_leaves_its_curve_unread() {
     let ends = |series, width, at| Spec { series, width, at };
     for (name, spec) in [
-        ("member lookup", ends(Series::Member, 5_000, 4_999)),
+        ("member lookup", ends(Series::Member, 5_000, 2_500)),
         ("array length", ends(Series::Length, 100, 99)),
         ("pop of the last", ends(Series::Pop, 20_000, 19_999)),
         ("append, items", ends(Series::AppendPacked, 8 << 20, 8 << 20)),

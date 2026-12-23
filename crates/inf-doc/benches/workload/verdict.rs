@@ -26,11 +26,12 @@ const WIDE_ENTRIES: f64 = 1_000.0;
 /// The same for an image a clock prices: the wire's larger document.
 const LARGE_BYTES: f64 = 1_048_576.0;
 
-/// One curve: the same work at its near and its far end.
+/// One curve: the same work at its near end, between, and at its far end.
 struct Curve {
     name: &'static str,
     unit_name: &'static str,
     near: Spec,
+    between: Spec,
     far: Spec,
 }
 
@@ -56,24 +57,27 @@ fn curves() -> Vec<Curve> {
         name: "member lookup",
         unit_name: "key",
         near: member(0),
+        between: member(widest / 2),
         far: member(widest - 1),
     }];
-    let [few, _, _, many] = COUNTS;
+    let [few, _, between, many] = COUNTS;
     for (name, series) in [
         ("array length", Series::Length),
         ("last element", Series::Last),
         ("pop of the last", Series::Pop),
     ] {
-        let [near, far] = [few, many].map(|width| Spec { series, width, at: width - 1 });
-        curves.push(Curve { name, unit_name: "element", near, far });
+        let [near, between, far] =
+            [few, between, many].map(|width| Spec { series, width, at: width - 1 });
+        curves.push(Curve { name, unit_name: "element", near, between, far });
     }
-    let [first, _, _, last] = POSITIONS;
+    let [first, _, between, last] = POSITIONS;
     for (name, series) in [
         ("element by position, tape", Series::ElementTape),
         ("element by position, tree", Series::ElementTree),
     ] {
-        let [near, far] = [first, last].map(|at| Spec { series, width: 10_000, at });
-        curves.push(Curve { name, unit_name: "element", near, far });
+        let [near, between, far] =
+            [first, between, last].map(|at| Spec { series, width: 10_000, at });
+        curves.push(Curve { name, unit_name: "element", near, between, far });
     }
     curves
 }
@@ -81,7 +85,7 @@ fn curves() -> Vec<Curve> {
 pub fn table(unit: Unit, command: f64, readings: &[Reading]) -> String {
     let mut out = format!(
         "One command: {command:.0} {}. A walk is judged at {WIDE_ENTRIES:.0} entries.\n\n\
-         | curve | model | at its far end | disposition |\n|---|---|---|---|\n",
+         | curve | model | between the ends | at its far end | disposition |\n|---|---|---|---|---|\n",
         unit.name()
     );
     out.push_str(&append_rows(unit, command, readings));
@@ -102,9 +106,9 @@ fn cost(readings: &[Reading], spec: Spec) -> Option<f64> {
 
 fn row(curve: &Curve, command: f64, readings: &[Reading]) -> String {
     let (name, unit_name) = (curve.name, curve.unit_name);
-    let ends = [curve.near, curve.far].map(|spec| cost(readings, spec));
-    let [Some(near), Some(far)] = ends else {
-        return format!("| {name} | | | UNREAD: an end of the curve has no cost |\n");
+    let ends = [curve.near, curve.between, curve.far].map(|spec| cost(readings, spec));
+    let [Some(near), Some(between), Some(far)] = ends else {
+        return format!("| {name} | | | | UNREAD: a point of the curve has no cost |\n");
     };
     let passed = |spec: Spec| match spec.series {
         Series::Member | Series::ElementTape | Series::ElementTree => spec.at,
@@ -115,8 +119,11 @@ fn row(curve: &Curve, command: f64, readings: &[Reading]) -> String {
     };
     let added = far - near;
     let each = added / (passed(curve.far) - passed(curve.near)) as f64;
+    let line = near + each * (passed(curve.between) - passed(curve.near)) as f64;
     format!(
-        "| {name} | {near:.0} + {each:.2} per {unit_name} | {far:.0}, {:.2} commands | {} |\n",
+        "| {name} | {near:.0} + {each:.2} per {unit_name} | {between:.0}, {:+.1} % off the line | \
+         {far:.0}, {:.2} commands | {} |\n",
+        (between / line - 1.0) * 100.0,
         added / command,
         disposition(each, WIDE_ENTRIES, command, unit_name)
     )
@@ -141,10 +148,10 @@ fn append_rows(unit: Unit, command: f64, readings: &[Reading]) -> String {
     let padded = [small, large].map(|size| at(Series::AppendPadded, size));
     let packed = at(Series::AppendPacked, large);
     let [Some(near), Some(far)] = padded.map(|spec| cost(readings, spec)) else {
-        return "| append, bytes | | | UNREAD: an end of the curve has no cost |\n".to_string();
+        return "| append, bytes | | | | UNREAD: an end of the curve has no cost |\n".to_string();
     };
     let Some(walked) = cost(readings, packed) else {
-        return "| append, items | | | UNREAD: an end of the curve has no cost |\n".to_string();
+        return "| append, items | | | | UNREAD: an end of the curve has no cost |\n".to_string();
     };
     let [near_bytes, far_bytes] = padded.map(|spec| find(readings, spec).work.written_bytes);
     // Two instruction counts a few hundred apart are no price of a byte.
@@ -162,9 +169,9 @@ fn append_rows(unit: Unit, command: f64, readings: &[Reading]) -> String {
         Unit::Nanoseconds => disposition(each_byte, LARGE_BYTES, command, "byte"),
     };
     format!(
-        "| append, bytes | {near:.0} at {near_bytes} B + {each_byte:.4} per byte | {far:.0}, \
+        "| append, bytes | {near:.0} at {near_bytes} B + {each_byte:.4} per byte | | {far:.0}, \
          {:.2} commands | {bytes_said} |\n\
-         | append, items | {each_item:.2} per item walked | {added:.0}, {:.2} commands | {} |\n",
+         | append, items | {each_item:.2} per item walked | | {added:.0}, {:.2} commands | {} |\n",
         (far - near).max(0.0) / command,
         added / command,
         disposition(each_item, WIDE_ENTRIES, command, "item"),
