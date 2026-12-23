@@ -1703,6 +1703,7 @@ impl TraceObserver {
 
 impl PlaneObserver for TraceObserver {
     const READS_RETAINED: bool = false;
+
     fn on_execute(
         &mut self,
         cell: CellId,
