@@ -3578,7 +3578,7 @@ ordered_rows=(
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter an_over_vetoed_served_index_keeps_its_bit an Over-vetoed served index's write was admitted"
   # Planted, the gate hook's sweep takes it from a kept builder, which stops counting.
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_hook_sweep_keeps_the_kept_builder_counted a write the kept builder cannot hold admitted after the hook's sweep"
-  # ADR-0020 D6: a barrier makes durable what stood on its file when it was sent, and the
+  # ADR-0253 D1: a barrier makes durable what stood on its file when it was sent, and the
   # ledger credits it with that prefix alone. Planted, a sync is credited with the prefix
   # written at its end, so a frame that landed while it was at the device is acknowledged under
   # it, and the cut at this seed takes an acknowledged `always` write.

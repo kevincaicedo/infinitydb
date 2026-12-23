@@ -1326,6 +1326,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 // residual-refusal taxonomy after ADR-0031 is a ledger
                 // observable).
                 eprintln!("refused boot {boots}: {err}");
+                judge_unmapped_throughs(scenario, &disk, &mut report);
                 let mut tally = AuditTally::default();
                 survival_audit(scenario, &disk, &writers, cut_time, &mut tally);
                 report.required_ops += tally.required_ops;
@@ -1530,6 +1531,15 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     report.dated_deltas = equivalence.dated_deltas;
     report.second_life_dated = equivalence.second_life_dated;
     report.stale_deltas_said = equivalence.stale_deltas_said;
+    judge_unmapped_throughs(scenario, &disk, &mut report);
+
+    finish(report, &observer, &clock)
+}
+
+/// The write-throughs of every life so far that committed an extent of their
+/// own (ADR-0253 D4). Each of these lives began behind a power cut, so a right
+/// rotor made none; a boot the taxonomy refuses is judged too.
+fn judge_unmapped_throughs(scenario: &DurableScenario, disk: &SimDisk, report: &mut DurableReport) {
     report.throughs_unmapped = disk.throughs_unmapped();
     if report.throughs_unmapped != 0 {
         let what = format!(
@@ -1537,10 +1547,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
              zero-fill's barrier, each an extent commit at the device",
             scenario.seed, report.throughs_unmapped
         );
-        fail(&mut report, Clause::here(), what);
+        report.violations.push(Clause::here(), what);
     }
-
-    finish(report, &observer, &clock)
 }
 
 /// The frame queue's cap on a cell that held a frame for it: the hold

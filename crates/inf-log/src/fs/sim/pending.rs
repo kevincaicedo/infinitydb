@@ -1,6 +1,6 @@
 //! What a file of the simulated disk has not yet had made durable: its
 //! effects in issue order, the point of that order a barrier covers, and what
-//! a barrier or a power cut makes of them (ADR-0020 D6).
+//! a barrier or a power cut makes of them (ADR-0253 D1, D2).
 //!
 //! A barrier covers the effects issued before it was sent. A write that lands
 //! while the barrier is at the device stays volatile until another barrier:

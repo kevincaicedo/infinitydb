@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use inf_foundation::FileOffset;
+use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_log::fs::sim::{SimDisk, SimDiskConfig};
 use inf_log::fs::{SegmentFile, SegmentFs};
 
@@ -664,4 +665,103 @@ fn a_cut_lands_overlapping_writes_in_any_order() {
     for order in [&b"abbbc"[..], b"aabcc", b"abbcc", b"aabbc"] {
         assert!(images.contains(order), "no cut left {}", String::from_utf8_lossy(order));
     }
+}
+
+/// One effect of the history below, with the value its bytes take.
+#[derive(Clone, Copy)]
+enum Made {
+    Plain { from: u64, to: u64, byte: u8 },
+    Through { from: u64, to: u64, byte: u8 },
+    Truncate { len: u64 },
+}
+
+/// What a cut may leave at `at`: each effect's value in turn, alone from the
+/// last one a barrier or its own write-through made durable, beside every
+/// later one. Read off the history, not off the disk's queue; 0 is also a byte
+/// the file does not reach.
+fn values_a_cut_may_leave(history: &[(Made, bool)], at: u64) -> Vec<u8> {
+    let mut values = vec![0];
+    for &(made, covered) in history {
+        let (value, durable) = match made {
+            Made::Plain { from, to, byte } if (from..to).contains(&at) => (byte, covered),
+            Made::Through { from, to, byte } if (from..to).contains(&at) => (byte, true),
+            Made::Truncate { len } if len <= at => (0, covered),
+            Made::Plain { .. } | Made::Through { .. } | Made::Truncate { .. } => continue,
+        };
+        if durable {
+            values.clear();
+        }
+        values.push(value);
+    }
+    values
+}
+
+/// A cut keeps every durable byte and invents none, over plain writes,
+/// write-throughs and truncates with up to three barriers out at once, ended
+/// in any order; and over the draws it leaves each value the history allows.
+#[test]
+fn a_cut_leaves_only_what_the_history_allows() {
+    const SPAN: u64 = 4096;
+    let (mut allowed, mut seen) = (0usize, 0usize);
+    for seed in 0..48u64 {
+        let mut rng = SplitMix64::new(seed ^ 0xC07_0000);
+        let disk = disk();
+        let name = path("seg-000000.ilog");
+        let mut file = disk.create_segment(&name, 0).expect("create");
+        disk.sync_dir(Path::new(DIR)).expect("dir barrier");
+        let fd = file.raw_fd().expect("sim fd");
+        let mut history: Vec<(Made, bool)> = Vec::new();
+        let mut sent = Vec::new();
+        for step in 0..60u32 {
+            let from = 256 * rng.next_below(12);
+            let to = (from + 256 * (1 + rng.next_below(4))).min(SPAN);
+            let byte = 1 + (history.len() % 255) as u8;
+            let data = vec![byte; (to - from) as usize];
+            let offset = FileOffset::new(from).expect("in range");
+            match rng.next_below(9) {
+                0..=2 => {
+                    disk.driver_write_at(fd, offset, &data).expect("plain");
+                    history.push((Made::Plain { from, to, byte }, false));
+                }
+                3 => {
+                    disk.driver_write_through(fd, offset, &data).expect("through");
+                    history.push((Made::Through { from, to, byte }, false));
+                }
+                4 => {
+                    file.truncate(from).expect("truncate");
+                    history.push((Made::Truncate { len: from }, false));
+                }
+                5 | 6 if sent.len() < 3 => sent.push((disk.sync_mark(), history.len())),
+                7 | 8 if !sent.is_empty() => {
+                    let at = rng.next_below(sent.len() as u64) as usize;
+                    let (mark, stood) = sent.swap_remove(at);
+                    disk.driver_fdatasync_sent(fd, mark).expect("barrier");
+                    history[..stood].iter_mut().for_each(|(_, covered)| *covered = true);
+                }
+                _ => {}
+            }
+            if step % 6 != 5 {
+                continue;
+            }
+            let images: Vec<_> =
+                (0..96).map(|draw| disk.cut_copy(draw).contents(&name).expect("named")).collect();
+            for at in (0..SPAN).step_by(256) {
+                let mut may = values_a_cut_may_leave(&history, at);
+                may.sort_unstable();
+                may.dedup();
+                let mut left: Vec<u8> = images
+                    .iter()
+                    .map(|image| image.get(at as usize).copied().unwrap_or(0))
+                    .collect();
+                left.sort_unstable();
+                left.dedup();
+                let stray = left.iter().find(|value| !may.contains(value));
+                assert_eq!(stray, None, "seed {seed} step {step} byte {at}: allowed {may:?}");
+                allowed += may.len();
+                seen += left.len();
+            }
+        }
+    }
+    println!("values allowed {allowed}, seen {seen}");
+    assert!(seen * 10 >= allowed * 9, "the draws reach {seen} of {allowed} allowed values");
 }
