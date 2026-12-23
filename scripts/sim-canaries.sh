@@ -2101,6 +2101,23 @@ ordered_rows=(
   # does: a stop ends undrained, and a cell whose checkpoint fails ends or waits.
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_stop_drains_whatever_its_standard_error BROKEN_STDERR_STOP:"
   "inf_canary_line_on_caller crate-test infinityd test:stderr_lines a_failed_checkpoint_line_costs_no_cell BROKEN_STDERR_CKPT:"
+  # ADR-0248 D4, D5, D14: a listed name has a receiver on some cell, is listed once, and a page of
+  # names is one bounded step that goes on by name; a page that fails is the reply's error.
+  "inf_canary_live_counts_reserved crate-test inf-server lib a_reservation_is_not_listed live-window-listed: Pattern, frozen: true"
+  "inf_canary_live_failed_page_ends crate-test inf-server lib reply_outcome_live_leg_that_is_no_page_is_the_reply live-shortened"
+  "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_merge_lists_each_name_that_stands_once live-listed-twice"
+  "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_name_on_every_cell_is_listed_once live-listed-twice"
+  "inf_canary_live_merge_keeps_twins m45-push-order channels.order --seed 3"
+  "inf_canary_live_merge_keeps_twins m45-push-order numpat.bounds"
+  "inf_canary_live_own_unlisted crate-test inf-server lib a_half_closed_asker_lists_itself live-own-missed"
+  "inf_canary_live_own_unlisted crate-test inf-server lib a_walk_goes_on_by_name_past_a_change_of_its_set live-own-missed"
+  "inf_canary_live_page_whole crate-test inf-server lib a_page_visits_no_more_than_its_bounds live-page-unbounded"
+  "inf_canary_live_reads_index crate-test inf-server lib a_half_closed_subscriber_is_not_listed live-window-listed"
+  "inf_canary_live_reads_index crate-test inf-server lib a_reservation_is_not_listed live-window-listed"
+  "inf_canary_live_reads_index crate-test inf-server lib an_ended_name_is_not_listed_while_its_delta_waits live-window-listed"
+  "inf_canary_live_reads_index crate-test inf-server lib channels_and_numpat_follow_numsub live-follows-numsub"
+  "inf_canary_live_reads_index m45-push-order channels.bounds"
+  "inf_canary_live_resume_inclusive crate-test inf-server lib every_page_of_names_is_listed_once live-listed-twice"
   # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
@@ -2300,23 +2317,6 @@ ordered_rows=(
   # D15). Planted, MaintLimits::of keeps the ceiling, and a rewrite past v is admitted.
   "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_rewrite_past_the_namespace_limit_is_refused_and_its_del_admitted a rewrite past v is refused"
   "inf_canary_ns_limit_unmaintained crate-test inf-store test:index_maint_ns_limit a_build_over_a_document_past_the_namespace_limit_parks the build converged over a document past v"
-  # ADR-0248 D4, D5, D14: a listed name has a receiver on some cell, is listed once, and a page of
-  # names is one bounded step that goes on by name; a page that fails is the reply's error.
-  "inf_canary_live_counts_reserved crate-test inf-server lib a_reservation_is_not_listed live-window-listed: Pattern, frozen: true"
-  "inf_canary_live_failed_page_ends crate-test inf-server lib reply_outcome_live_leg_that_is_no_page_is_the_reply live-shortened"
-  "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_merge_lists_each_name_that_stands_once live-listed-twice"
-  "inf_canary_live_merge_keeps_twins crate-test inf-server lib a_name_on_every_cell_is_listed_once live-listed-twice"
-  "inf_canary_live_merge_keeps_twins m45-push-order channels.order --seed 3"
-  "inf_canary_live_merge_keeps_twins m45-push-order numpat.bounds"
-  "inf_canary_live_own_unlisted crate-test inf-server lib a_half_closed_asker_lists_itself live-own-missed"
-  "inf_canary_live_own_unlisted crate-test inf-server lib a_walk_goes_on_by_name_past_a_change_of_its_set live-own-missed"
-  "inf_canary_live_page_whole crate-test inf-server lib a_page_visits_no_more_than_its_bounds live-page-unbounded"
-  "inf_canary_live_reads_index crate-test inf-server lib a_half_closed_subscriber_is_not_listed live-window-listed"
-  "inf_canary_live_reads_index crate-test inf-server lib a_reservation_is_not_listed live-window-listed"
-  "inf_canary_live_reads_index crate-test inf-server lib an_ended_name_is_not_listed_while_its_delta_waits live-window-listed"
-  "inf_canary_live_reads_index crate-test inf-server lib channels_and_numpat_follow_numsub live-follows-numsub"
-  "inf_canary_live_reads_index m45-push-order channels.bounds"
-  "inf_canary_live_resume_inclusive crate-test inf-server lib every_page_of_names_is_listed_once live-listed-twice"
   # ADR-0248 D4: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
