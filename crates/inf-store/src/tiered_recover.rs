@@ -493,7 +493,8 @@ impl<F: SegmentFs> NsTierMap<F> {
             None if cfg!(inf_canary_recover_unsealed) => named.durable_len,
             None => {
                 return Err(invalid(format!(
-                    "tier file {}: named by the unit and not sealed (no valid footer)",
+                    "tier file {}: named by the unit and not sealed (no valid footer): \
+                     {DAMAGED_OR_EARLIER}",
                     path.display()
                 )));
             }
@@ -503,7 +504,7 @@ impl<F: SegmentFs> NsTierMap<F> {
         let Some(end) = end.filter(|_| base >= self.named_end) else {
             return Err(invalid(format!(
                 "tier file {}: its range {base} + {data_len} begins below {}, the end of the \
-                 file named before it, or ends past the address space",
+                 file named before it, or ends past the address space: {DAMAGED_OR_EARLIER}",
                 path.display(),
                 self.named_end
             )));
@@ -819,6 +820,12 @@ pub fn apply_blob_ref_entries(
 pub fn apply_blob_ref_section(table: &mut TieredTable, section: &IckBlobRefSection<'_>) {
     apply_blob_ref_entries(table, section, usize::MAX);
 }
+
+/// What a named file no unit of this build can name may be. An open reads no
+/// more of the directory than the unit, which does not say who wrote it.
+const DAMAGED_OR_EARLIER: &str = "damage, or the data directory of an earlier build, which \
+                                  that build still opens (docs/deployment.md, Upgrading a node \
+                                  that keeps tiered namespaces)";
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -1255,6 +1262,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let text = err.to_string();
         assert!(text.contains("tier-000002.itier") && text.contains("not sealed"), "{text}");
+        assert!(text.contains("earlier build") && text.contains("docs/deployment.md"), "{text}");
         assert_eq!(names.map(|name| fs.contents(&cold.join(name))), before, "nothing repaired");
     }
 
@@ -1320,7 +1328,8 @@ mod tests {
         let tier = TierNsManifest { ns: 17, flushed: 2 * data, files };
         let err = built(&fs, &tier).err().expect("an overlap refuses");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("tier-000001.itier"), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("tier-000001.itier") && text.contains("earlier build"), "{text}");
     }
 
     /// Each ref lies below the origin (ADR-0247 D4.4): one at or above it
