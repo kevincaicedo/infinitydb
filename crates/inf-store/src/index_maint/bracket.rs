@@ -118,6 +118,7 @@ pub enum IndexReplay {
     Tail,
 }
 
+#[cfg(feature = "doc")]
 impl IndexReplay {
     /// Whether a replayed record maintains the trees.
     pub(crate) fn brackets(self) -> bool {
