@@ -463,3 +463,34 @@ fn a_lifted_hole_replays_tiered_pairs_and_serves_them() {
     assert_eq!(stats.stale_residue_slacks, 1);
     assert_eq!(rotor.resume_epoch(), 3);
 }
+
+/// A kill between two removals of the boot's (ADR-0243 D6): the next one
+/// finds a log with no segment missing inside, wherever the kill fell.
+#[test]
+fn a_kill_inside_the_boots_removals_leaves_a_log_that_opens() {
+    let mut partly = 0;
+    for ops in 0..200 {
+        let fs = MemFs::new();
+        let mut log = HandLog::new(&fs);
+        log.v2_frame(b"a", b"1", stamp(1, 1, 0));
+        let behind = log.offset + 63;
+        log.v2_frame_in(SegmentId(0), behind, b"c", b"3", stamp(1, 3, 0));
+        for id in [1, 2, 3] {
+            log.prealloc(SegmentId(id));
+        }
+        fs.fail_after_ops(ops);
+        let killed = recover(&fs, &mut fresh_keyspace()).is_err();
+        fs.clear_op_fault();
+        let there = |id| fs.contents(&log.log_dir.join(segment_file_name(SegmentId(id)))).is_some();
+        partly += u32::from(killed && [1, 2, 3].map(there).contains(&false));
+        let mut ks = fresh_keyspace();
+        let (rotor, _) = recover(&fs, &mut ks)
+            .unwrap_or_else(|err| panic!("refused after a kill at operation {ops}: {err}"));
+        assert_eq!(rotor.active_segment(), SegmentId(0));
+        assert_eq!(get(&mut ks, b"a"), Some(b"1".to_vec()));
+        if !killed {
+            break;
+        }
+    }
+    assert!(partly >= 2, "VACUOUS: {partly} kills between two removals");
+}

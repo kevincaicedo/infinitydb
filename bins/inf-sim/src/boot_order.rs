@@ -24,6 +24,7 @@ use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, bui
 
 mod drops;
 mod failed_sync;
+mod trailing;
 mod unlinks;
 
 /// Power cuts drawn at each step of the life under test.
@@ -108,6 +109,10 @@ impl Entry {
     /// `Direct` frame is a block already, and its ring takes no larger one.
     fn part_of_a_segment(self, io_mode: SegmentIoMode) -> Entry {
         let pad = if io_mode == SegmentIoMode::Buffered { 5_500 } else { 0 };
+        Entry { pad, ..self }
+    }
+
+    fn padded(self, pad: usize) -> Entry {
         Entry { pad, ..self }
     }
 
@@ -262,11 +267,21 @@ struct Rig {
     /// The segments with a write no barrier has covered, by the disk's log.
     uncovered: BTreeSet<SegmentId>,
     directory_syncs: u32,
+    /// What each step did to the log directory's names, in order.
+    log_names: Vec<(u32, LogName)>,
     life: Option<Life>,
     /// Scheduler steps of every life so far.
     steps: u32,
     record: Record,
     cuts: Option<Cuts>,
+}
+
+/// One change of the log directory, or its barrier's return.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LogName {
+    Removed(SegmentId),
+    Made(SegmentId),
+    Synced,
 }
 
 /// The cuts of the life under test and what they showed.
@@ -307,6 +322,7 @@ impl Rig {
             clock: Rc::new(VirtualClock::new(Nanos(1))),
             uncovered: BTreeSet::new(),
             directory_syncs: 0,
+            log_names: Vec::new(),
             life: None,
             steps: 0,
             record: Record::of(classes),
@@ -396,7 +412,18 @@ impl Rig {
             (DiskCall::Sync { file: DiskFile::Segment }, Some(id), CallResult::Ok) => {
                 self.uncovered.remove(&id);
             }
-            (DiskCall::DirectorySync, _, CallResult::Ok) => self.directory_syncs += 1,
+            (DiskCall::DirectorySync, _, CallResult::Ok) => {
+                self.directory_syncs += 1;
+                if path.ends_with("log") {
+                    self.log_names.push((self.steps, LogName::Synced));
+                }
+            }
+            (DiskCall::Remove { file: DiskFile::Segment }, Some(id), CallResult::Ok) => {
+                self.log_names.push((self.steps, LogName::Removed(id)));
+            }
+            (DiskCall::SegmentCreate { .. }, Some(id), CallResult::Ok) => {
+                self.log_names.push((self.steps, LogName::Made(id)));
+            }
             _ => {}
         }
     }
