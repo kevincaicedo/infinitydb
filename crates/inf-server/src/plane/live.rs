@@ -268,9 +268,23 @@ async fn fill<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Ok(())
 }
 
+/// The wait before the asking cell's next page where no leg is out (ADR-0248 D14): the cell's
+/// MAINTAIN ends it, for one list a turn. A yield would resume in the same iteration, which would
+/// then read every page of the cell.
+async fn next_page_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    // Canary: a page yields in place of its wait for a turn.
+    if cfg!(inf_canary_live_page_yields) {
+        YieldOnce::default().await;
+    } else {
+        shared.page_waiters.wait(()).await;
+    }
+}
+
 /// The names `listing` asks that some cell counts a receiver for, each once (ADR-0248 D4, D5): for
 /// `CHANNELS` the array of them in the order of their bytes, for `NUMPAT` their number. A page of a
-/// cell is asked once its last one is spent, and a poll takes at most a page's names and reads one
+/// cell is asked once its last one is spent, and a turn takes at most a page's names and reads one
 /// page of its own. A page that fails is the reply; the legs out are dropped, as every read's are.
 pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -312,9 +326,9 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
         if next == Next::Ended {
             break;
         }
-        // With no leg to wait for, the next names are the next poll's.
+        // With no leg to wait for, the next names are the cell's next turn's.
         if !window.asks_a_peer() {
-            YieldOnce::default().await;
+            next_page_turn(shared).await;
         }
     }
     window.merge.walks.into_iter().for_each(|walk| shared.recycle_reply_buf(walk.bytes));

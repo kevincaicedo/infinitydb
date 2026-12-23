@@ -547,6 +547,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// to end, each at its slice's end: MAINTAIN wakes one a turn, and one
     /// more for each slice's worth of `names_gained` (ADR-0248 D1).
     slice_waiters: WaitList<()>,
+    /// The lists of names whose next page is this cell's own, no leg of
+    /// theirs out: MAINTAIN wakes one a turn (ADR-0248 D14).
+    page_waiters: WaitList<()>,
     /// Names this cell's connections gained since MAINTAIN last read it.
     names_gained: Cell<usize>,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
@@ -1129,6 +1132,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
         let slice_waiters = WaitList::unit(&wait_nodes);
+        let page_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
@@ -1197,6 +1201,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 inbox_takes: Cell::new(0),
                 reader_waiters,
                 slice_waiters,
+                page_waiters,
                 names_gained: Cell::new(0),
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),

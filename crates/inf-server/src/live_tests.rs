@@ -313,6 +313,52 @@ fn a_page_visits_no_more_than_its_bounds() {
     }
 }
 
+/// The names of the asking cell are read a page a turn, however many lists ask for them and
+/// whatever its peers hold, and the cell does not park while one waits: past the turn that takes
+/// both commands, each its first page, no turn reads two.
+#[test]
+fn a_lists_own_pages_are_a_turn_apart() {
+    const NEAR: usize = 0;
+    const PAGES: usize = 6;
+    for kind in KINDS {
+        for cells in [1u16, 2] {
+            let leg = format!("{kind:?}, {cells} cells");
+            let mut rig = Rig::new(cells);
+            let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+            let count = PAGES * crate::limits::LIVE_PAGE_NAMES - 1;
+            let names: Vec<Vec<u8>> = (0..count).map(|n| format!("{n:04}").into_bytes()).collect();
+            subscribed(&mut rig, &mut client, kind, &names);
+            let mut askers =
+                [200, 201].map(|fd| Client::connect(&mut rig, NEAR, fd, Protocol::Resp2));
+            askers.iter().for_each(|asker| asker.send(&rig, &[&lists(kind)]));
+            let read = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().paged_for_test().0;
+            let mut turns = Vec::new();
+            let mut waited = 0;
+            for _ in 0..NAMES_ROUNDS {
+                let before = read(&rig);
+                rig.rounds(1);
+                turns.extend(Some(read(&rig) - before).filter(|&pages| pages > 0));
+                // The plane's own word at the loop's park decision.
+                let waiting = rig.cells[NEAR].plane.shared.page_waiters.waiting();
+                let vetoed = rig.cells[NEAR].plane.before_park();
+                assert!(vetoed || waiting == 0, "live-page-parks: {waiting} lists wait: {leg}");
+                waited += waiting;
+            }
+            let all: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+            for asker in &mut askers {
+                assert!(asker.taken(&rig) == listed(kind, &all), "live-missed: {leg}");
+            }
+            assert_eq!(turns.iter().sum::<usize>(), 2 * PAGES, "engagement: {leg}: {turns:?}");
+            assert_eq!(turns[0], 2, "engagement: {leg}: {turns:?}");
+            assert!(
+                turns[1..].iter().all(|&pages| pages == 1),
+                "live-page-turns: {leg}: {turns:?}"
+            );
+            assert!(waited > 0, "engagement: {leg}: a list waits past MAINTAIN's one");
+        }
+    }
+}
+
 /// A client half-closes behind a frozen owner's `GET`, its subscription and its list read: its own
 /// `PUBLISH` would count it, so its name is listed, once beside another connection's of its cell.
 /// Control: no cell frozen, so the slot is open.

@@ -1541,8 +1541,8 @@ names, listed or not, and `LIVE_PAGE_BYTES` (32 KiB) of them past its first,
 and the walk goes on by name, so a change of the set between two pages
 neither repeats nor passes a name that stands. The asking cell reads its own
 pages in place, its asker's names among them where that one's own `PUBLISH`
-alone counts it, has one page out a peer, asked once the last is spent, and
-merges by name: `CHANNELS` lists each name once in the order of the names'
+alone counts it, one list's page a turn of the cell where no leg is out, has
+one page out a peer, asked once the last is spent, and merges by name: `CHANNELS` lists each name once in the order of the names'
 bytes, `NUMPAT` counts them. A page that fails, or whose names do not ascend
 from `from`, is the reply's error, never a shorter list (ADR-0248 D4, D5,
 D14). The cells are read at different instants: a name handed from one
