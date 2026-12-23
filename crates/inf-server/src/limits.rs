@@ -54,9 +54,9 @@ pub const ACK_MAP: Cap = Cap::entries::<ACK_MAP_ENTRIES>("ack-map", CapFill::Ser
 /// Its reason is a batch's time, a sift a wake: 1,024 woken read 0.13 to 0.41 ms with up to
 /// 50,000 waits queued. At least one by its type, as a zero budget would strand every
 /// acknowledgment; at most the loop's default `exec_budget`, as waking more than one EXECUTE
-/// pass polls runs no task sooner (a test holds both). The durable config carries it, so a
-/// test may lower it. Unit: waits between two LOG steps of a cell. Owner: the cell's
-/// `DurableCell`. Crossing: pacing, the later LOG steps waking the rest in LSN order.
+/// pass polls runs no task sooner, at one pass a turn (a test holds both). The durable config
+/// carries it, so a test may lower it. Unit: waits between two LOG steps of a cell. Owner: the
+/// cell's `DurableCell`. Crossing: pacing, the later LOG steps waking the rest in LSN order.
 // 1,024 built from the least non-zero count: a construction with no refusal to handle.
 pub const ACK_WAKES_PER_TURN: NonZeroU32 = NonZeroU32::MIN.saturating_add(1_024 - 1);
 
@@ -1231,13 +1231,6 @@ pub const TIER_RETIRE_VISITS_PER_TURN: u32 = 64;
 /// its catalog's end or its list's pass, for the next turn.
 pub const TIER_RETIRE_OFFERS_PER_TURN: u32 = 8;
 
-/// Waits a threaded test fixture's retirement of one cell's transport takes
-/// at most, each the caller's own (about a millisecond in every fixture).
-/// Owner: `retire_with`, which alone waits on it. Crossing: the fixture's
-/// test fails naming the cell, and its backings are not dropped.
-#[cfg(any(test, feature = "test-support"))]
-pub const RETIRE_ATTEMPTS_MAX: u32 = 5_000;
-
 /// A pool of wait nodes for a test's own gates and lists.
 #[cfg(test)]
 pub(crate) const TEST_WAIT_NODES: Cap = Cap::entries::<64>("test-wait-nodes", CapFill::Serving);
@@ -1332,9 +1325,16 @@ pub const OWNER_WRITES_POLL_MS: u64 = 2;
 /// destructor, with a line naming each cell not ended and its last report.
 pub const STOP_GRACE_MS: u64 = 5_000;
 
-/// Bytes read of `/proc/locks` to name who holds the data directory's lock
-/// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
+/// Bytes read of `/proc/locks`, over every pass, to name who holds the data
+/// directory's lock (ADR-0222 D2). Owner: the wait's lines. A holder past
+/// them is not named.
 pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;
+
+/// Passes over `/proc/locks` to name that holder: one pass can miss a lock
+/// that is held throughout. Owner: the wait's lines. Crossing: a holder none
+/// of them shows is not named; the refusal, which is the lock's own answer,
+/// stands.
+pub const PROC_LOCKS_PASSES_MAX: u32 = 8;
 
 /// S: a producer cell's stream slots and its hold table's owner records,
 /// one of each a stream over one chunk, over every connection of the node,
@@ -1385,8 +1385,8 @@ mod tests {
     use super::ACK_WAKES_PER_TURN;
 
     /// The wake budget's two bounds (ADR-0177 A2.1): at most the loop's default EXECUTE budget,
-    /// which polls that many tasks a pass, so waking more runs nothing sooner; and the value the
-    /// limit's doc reasons from.
+    /// which polls that many tasks a pass, so at one pass a turn waking more runs nothing sooner;
+    /// and the value the limit's doc reasons from.
     #[test]
     fn the_wake_budget_is_at_most_one_execute_pass() {
         let exec_budget = inf_runtime::LoopConfig::default().exec_budget;

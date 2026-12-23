@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use inf_log::fs::SegmentFs;
 use inf_runtime::lines::{self, LINE_LATE, say};
-use inf_store::{NsCatalog, ReplayFindings};
+use inf_store::{DurableCatalog, ReplayFindings};
 
 use super::ControlBootRefused;
 use super::{
@@ -29,7 +29,7 @@ use super::{
 pub fn spawn_in<F: SegmentFs + Send + 'static>(
     fs: F,
     data_dir: PathBuf,
-    seed: Option<&NsCatalog>,
+    seed: &DurableCatalog,
     space: CkptSpace,
     start_unix_ms: u64,
     cell_wake: Option<CellWake>,
@@ -38,7 +38,7 @@ where
     F::File: FinalClose + Send,
 {
     let cells = space.cells.get();
-    let parts = ControlHandle::new_parts::<F::File>(seed, space, start_unix_ms)?;
+    let parts = ControlHandle::new_parts::<F::File>(seed.found(), space, start_unix_ms)?;
     let ControlParts { handle, rx, wake, writer, issuers, mut worker, parts } = parts;
     let booked = writer.tombstones.len();
     if booked > DROPPED_NS_MAX {
@@ -241,9 +241,14 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
     let slot = board.slot(cell as u16);
     let (_, total) = slot.bytes();
     let (segs, _) = slot.segments();
-    let torn = slot
+    let mut torn = slot
         .torn_truncated_at()
-        .map_or(String::new(), |lsn| format!(", torn tail truncated at {lsn} (M2-S14)"));
+        .map_or(String::new(), |lsn| format!(", torn tail truncated at {lsn}"));
+    match slot.frames_discarded() {
+        0 => {}
+        1 => torn.push_str(", 1 whole frame behind it discarded"),
+        frames => torn.push_str(&format!(", {frames} whole frames behind it discarded")),
+    }
     let residue = slot.residue();
     let recycled = if residue == RecoveredResidue::default() {
         String::new()

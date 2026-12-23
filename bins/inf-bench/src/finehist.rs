@@ -66,7 +66,6 @@ impl FineHistogram {
         self.sum = self.sum.saturating_add(value);
     }
 
-    #[cfg(test)]
     pub fn count(&self) -> u64 {
         self.count
     }

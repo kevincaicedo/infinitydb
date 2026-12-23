@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! A creation that fails past its `create_new` can leave a name, and the next
 //! creation of that name answers `AlreadyExists`. The std file system takes
 //! the name back; a rotor removes one its own refused creation left, no other,

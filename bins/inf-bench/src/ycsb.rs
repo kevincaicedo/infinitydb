@@ -119,7 +119,7 @@ const MEM_HIT_REFERENCE_MAX_COLD_FRACTION: f64 = 0.01;
 /// so the hot set scatters across the keyspace: adjacent hot indices
 /// would cluster into few pages and quietly turn a 10× RAM run into a
 /// RAM-resident one — the exact pitfall the plan warns about.
-struct Zipf {
+pub(crate) struct Zipf {
     n: u64,
     theta: f64,
     alpha: f64,
@@ -127,11 +127,11 @@ struct Zipf {
     eta: f64,
     /// Analytic share of the hottest 1% of ranks (zeta(n/100)/zeta(n)) —
     /// the empirical self-check compares against this.
-    top1_share: f64,
+    pub(crate) top1_share: f64,
 }
 
 impl Zipf {
-    fn new(n: u64, theta: f64) -> Zipf {
+    pub(crate) fn new(n: u64, theta: f64) -> Zipf {
         assert!(n >= 100, "zipf keyspace below the top-1% validation floor");
         let top_k = n / 100;
         let mut zetan = 0.0f64;
@@ -149,7 +149,7 @@ impl Zipf {
         Zipf { n, theta, alpha, zetan, eta, top1_share: zeta_top / zetan }
     }
 
-    fn sample(&self, rng: &mut SplitMix64) -> u64 {
+    pub(crate) fn sample(&self, rng: &mut SplitMix64) -> u64 {
         let u = unit(rng);
         let uz = u * self.zetan;
         if uz < 1.0 {

@@ -1547,6 +1547,10 @@ fn locate_held<F: SegmentFs>(
 /// durability — the caller counts it and retries, and the boot GC
 /// re-drives it after any crash (both idempotent).
 pub fn unlink_tier_file<F: SegmentFs>(fs: &F, meta: &TierFileMeta) -> std::io::Result<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
     fs.unlink_tier(&meta.path)
 }
 
@@ -1567,6 +1571,7 @@ fn note_span_locate_step() {
 fn note_span_locate_step() {}
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: an unlink of a fixture file")]
 mod tests {
     use std::path::Path;
 
@@ -2246,7 +2251,6 @@ mod tests {
     /// applied, and every window comes back. The reservation is the round plan's
     /// own count, so a plan that reserves fewer windows than its span takes
     /// stops at the stage's take.
-    // nextest-long: 32 s
     #[test]
     fn the_round_envelope_holds_over_its_two_hundred_cases() {
         const D: u64 = TIER_FRAME_DATA as u64;

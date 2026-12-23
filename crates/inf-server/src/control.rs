@@ -56,16 +56,16 @@ use inf_foundation::issue::{
     Partition, PartitionRefused, RequestWord,
 };
 use inf_foundation::{CellCount, CellId};
+use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
-use inf_log::meta::read_meta;
 use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::ddl::{
     self, AnswerSlot, CatalogEpochs, CatalogWord, CreatePersisted, DdlRefusal, DdlVerdict,
     DropPersisted, Requested, SetPersisted, TieredHeld, TombstoneHeld,
 };
 use inf_store::{
-    FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode, NsSpec,
-    ReadinessDelta,
+    DurableCatalog, FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode,
+    NsSpec, ReadinessDelta,
 };
 use inf_wire::{Domain, Refusal};
 
@@ -1332,7 +1332,7 @@ pub(crate) enum ControlMsg {
     /// on the loop. The named file is already outside every recovery
     /// unit (below the durable manifest's floor / not the named `.ick`),
     /// so any thread may delete it; failure is re-collected by boot GC.
-    Unlink(PathBuf),
+    Unlink(DueUnlink),
     /// The canary's wake as a message: the bell rings into this channel
     /// instead of the worker's own wake.
     #[cfg(inf_canary_retire_bell_in_channel)]
@@ -1837,10 +1837,10 @@ impl ControlHandle {
         self.requests_sent.load(Ordering::Relaxed)
     }
     /// Delegates one blocking unlink to the control thread (M2-S11/S12).
-    /// Non-blocking: `false` = queue full — the caller keeps the path and
+    /// Non-blocking: `false` = queue full — the caller keeps the file and
     /// retries next MAINTAIN slice (bounded local queue, never a stall).
-    pub fn request_unlink(&self, path: PathBuf) -> bool {
-        self.sender.try_post(ControlMsg::Unlink(path))
+    pub fn request_unlink(&self, due: DueUnlink) -> bool {
+        self.sender.try_post(ControlMsg::Unlink(due))
     }
 
     /// True once the writer has answered every request numbered at or
@@ -1917,29 +1917,6 @@ impl ControlHandle {
     pub fn take_tier_receipts(&self, cell: u16) -> Option<ReceiptWriter> {
         ReceiptBoard::writer(&self.tier.receipts, cell)
     }
-}
-
-/// Reads the catalog at boot (`None` = fresh node). Corruption is a typed
-/// error — the node must refuse to start, never guess.
-pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
-    load_catalog_from(&StdSegmentFs, data_dir)
-}
-
-/// [`load_catalog`] over an injected filesystem tier (M2-S19: the sim
-/// boots its catalog from the `SimDisk` surviving image).
-///
-/// # Errors
-/// Envelope or schema corruption — fail-stop, never guess.
-pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
-    fs: &F,
-    data_dir: &Path,
-) -> std::io::Result<Option<NsCatalog>> {
-    let Some(payload) = read_meta(fs, data_dir)? else {
-        return Ok(None);
-    };
-    NsCatalog::decode(&payload)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// The catalog writer (ADR-0189 D3): `META`'s single writer and the
@@ -2359,8 +2336,12 @@ impl ControlInbox {
                     self.writer.readiness(batch, fs, data_dir)?;
                 }
                 ControlMsg::Notice(notice) => self.writer.notice(notice),
-                ControlMsg::Unlink(path) => {
-                    let _ = fs.remove_file(&path);
+                ControlMsg::Unlink(due) => {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "unlink: the job: whoever made it names the receipt"
+                    )]
+                    let _ = fs.remove_file(due.path());
                 }
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => {}
@@ -2440,7 +2421,7 @@ impl ControlHandle {
     where
         F::File: FinalClose,
     {
-        ControlHandle::detached_in::<F>(None, CkptSpace::full(cells), start_unix_ms)
+        ControlHandle::detached_of::<F>(None, CkptSpace::full(cells), start_unix_ms)
     }
 
     /// A detached control plane seeded from a recovered catalog (the
@@ -2450,7 +2431,7 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_with_catalog<F: SegmentFs>(
-        seed: Option<&NsCatalog>,
+        seed: &DurableCatalog,
         cells: CellCount,
         start_unix_ms: u64,
     ) -> Result<DetachedControl<F::File>, ControlBootRefused>
@@ -2466,6 +2447,17 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_in<F: SegmentFs>(
+        seed: &DurableCatalog,
+        space: CkptSpace,
+        start_unix_ms: u64,
+    ) -> Result<DetachedControl<F::File>, ControlBootRefused>
+    where
+        F::File: FinalClose,
+    {
+        ControlHandle::detached_of::<F>(seed.found(), space, start_unix_ms)
+    }
+
+    fn detached_of<F: SegmentFs>(
         seed: Option<&NsCatalog>,
         space: CkptSpace,
         start_unix_ms: u64,
@@ -2611,6 +2603,8 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
     }
 }
 
+mod boot;
+pub use boot::{load_catalog, load_catalog_from};
 mod commit;
 mod index;
 use index::{ControlQueue, IndexCounters, IndexRequest};
@@ -2619,8 +2613,8 @@ pub use index::{IndexGenerationReservation, IndexIdReservation};
 #[path = "index_writer_tests.rs"]
 mod index_writer_tests;
 mod recovery_board;
-pub use recovery_board::{CellRecoverySlot, RecoveredResidue, RecoveryBoard};
 mod runner;
+pub use recovery_board::{CellRecoverySlot, RecoveredResidue, RecoveredTail, RecoveryBoard};
 pub use runner::spawn_in;
 
 /// Spawns the control thread over the cells' file system `fs`, which its
@@ -2638,7 +2632,7 @@ pub use runner::spawn_in;
 pub fn spawn<F: SegmentFs + Send + 'static>(
     fs: F,
     data_dir: PathBuf,
-    seed: Option<&NsCatalog>,
+    seed: &DurableCatalog,
     cells: CellCount,
     start_unix_ms: u64,
     cell_wake: Option<CellWake>,
@@ -2682,11 +2676,12 @@ fn handle_msg(
             swap_or_stop(writer.readiness(batch, &StdSegmentFs, data_dir));
         }
         ControlMsg::Notice(notice) => writer.notice(notice),
-        ControlMsg::Unlink(path) => {
+        ControlMsg::Unlink(due) => {
+            let path = due.path();
             // Never fatal: the file is outside every recovery
             // unit; a survivor is re-collected at boot.
             #[allow(clippy::disallowed_methods, reason = "control-thread: retired file unlink")]
-            if let Err(err) = std::fs::remove_file(&path)
+            if let Err(err) = std::fs::remove_file(path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
                 say(format!("control: unlink {} failed: {err}", path.display()));
@@ -3383,7 +3378,7 @@ mod tests {
     fn ckpt_issue_at_u64_max_never_repeats() {
         let space = CkptSpace::with_headroom(cells(2), headroom(2)).expect("fits");
         let (handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         assert_eq!(handle.ckpt_last_issued(), u64::MAX - (3 * 2 + 2), "(N + 1)·h + N below");
         let mut ledger = BTreeSet::new();
         let mut previous = handle.ckpt_last_issued();
@@ -3454,7 +3449,7 @@ mod tests {
     fn one_exhausted_quota_leaves_the_others_reserving() {
         let space = CkptSpace::with_headroom(cells(2), headroom(1)).expect("fits");
         let (_handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         let mut quotas = issuers.cells.into_iter().map(|issuer| issuer.quota);
         let (mut first, mut second) = (quotas.next().expect("cell 0"), quotas.next().expect("1"));
         assert!(first.request(CkptTarget::All).is_ok());

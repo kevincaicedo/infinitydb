@@ -1368,7 +1368,8 @@ fn now() -> Instant {
 }
 
 /// The processes `/proc/locks` names on the file `path` (Linux), each with
-/// its lock's mode and command line: for a red that names who holds a lock.
+/// its lock's mode and command line: for a red's text alone. One read of that
+/// table can miss a lock held throughout, so no verdict may rest on it.
 #[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
 pub fn lock_takers(path: &Path) -> String {
     let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
@@ -1390,7 +1391,7 @@ pub fn lock_takers(path: &Path) -> String {
             found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
         }
     }
-    let found = if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+    let found = if found.is_empty() { "none shown".to_owned() } else { found.join(", ") };
     format!("{}: {found}", path.display())
 }
 

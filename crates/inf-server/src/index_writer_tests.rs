@@ -269,13 +269,13 @@ impl Rig {
     }
 
     fn boot(fs: MemFs) -> Rig {
-        let meta = super::load_catalog_from(&fs, Path::new(DIR));
+        let meta = inf_store::DurableCatalog::open(&fs, Path::new(DIR));
         let meta = meta.unwrap_or_else(|e| panic!("writer.floors_cover: a boot refuses META: {e}"));
-        let meta = meta.expect("META exists");
         let cells = CellCount::new(2).expect("two cells");
-        let parts = ControlHandle::detached_with_catalog::<MemFs>(Some(&meta), cells, 0);
+        let parts = ControlHandle::detached_with_catalog::<MemFs>(&meta, cells, 0);
         let (control, inbox, _issuers, _tier) = parts.expect("the catalog boots");
-        let rig = Rig { fs, control, inbox, model: Model::of(&meta) };
+        let model = Model::of(meta.found().expect("META exists"));
+        let rig = Rig { fs, control, inbox, model };
         rig.judge_hint("writer.hint_derived: a boot");
         rig
     }

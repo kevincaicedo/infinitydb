@@ -36,3 +36,7 @@ pub use buffer_pool::{BufferId, BufferPool, LeaseKind, LeaseLeak};
 #[cfg(any(test, feature = "test-counting-allocator"))]
 pub use counting_allocator::{AllocationRefusal, CountingAllocator, RefusalActive};
 pub use region::{REGION_PAGE_BYTES, Region, RegionConfig, RegionReport};
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

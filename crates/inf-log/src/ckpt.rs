@@ -1578,6 +1578,10 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         self.stream.release(lease);
         self.file.sync_data()?;
         drop(self.file);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: the staged file is synced, and no file has its name"
+        )]
         self.fs.rename(
             &self.dir.join(ick_staging_file_name(self.ckpt_id)),
             &self.dir.join(ick_file_name(self.ckpt_id)),

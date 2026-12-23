@@ -824,6 +824,7 @@ fn replay_and_check_d9(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
 /// unlinked file (the shared reclaim oracle, ADR-0200 D7; Linux only for
 /// those two halves, the walk elsewhere).
 #[cfg(unix)]
+// nextest-long: 41 s
 #[test]
 fn endurance_slice_disk_oscillates_and_reclaims() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;

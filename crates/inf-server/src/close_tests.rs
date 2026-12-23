@@ -1232,3 +1232,160 @@ fn idleness_judges_a_slot_only_when_the_server_owes_it_nothing() {
     }
     assert!(wrong.is_empty(), "idleness-table: {wrong:#?}");
 }
+
+/// Moves `node`'s clock to `at_ms` and lets a sweep read it.
+fn sweep_at(node: &mut Node, at_ms: u64) {
+    let at = Nanos::from_millis(at_ms);
+    node.clock.advance(Nanos(at.0 - node.clock.now().0));
+    node.rounds(3);
+}
+
+/// The connection that configures and publishes beside [`CLIENT`].
+const ADMIN: RawFd = 77;
+
+/// The two classes of client an output limit judges.
+#[derive(Clone, Copy)]
+enum LimitClass {
+    Normal,
+    Subscriber,
+}
+
+impl LimitClass {
+    const ALL: [LimitClass; 2] = [LimitClass::Normal, LimitClass::Subscriber];
+
+    fn name(self) -> &'static str {
+        match self {
+            LimitClass::Normal => "normal",
+            LimitClass::Subscriber => "pubsub",
+        }
+    }
+}
+
+/// A node of one cell under the output limit `<class> <limit>`, its `CLIENT` of that class.
+fn limited(class: LimitClass, limit: &str) -> Node {
+    let mut node = Node::new(1);
+    [CLIENT, ADMIN].into_iter().for_each(|fd| node.accept(0, fd));
+    let limit = format!("{} {limit}", class.name());
+    let set = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", limit.as_bytes()];
+    node.send(0, ADMIN, &frame(&set));
+    match class {
+        LimitClass::Normal => {}
+        LimitClass::Subscriber => node.send(0, CLIENT, &frame(&[b"SUBSCRIBE", b"channel"])),
+    }
+    sweep_at(&mut node, 5_000);
+    assert_eq!(node.written(0, ADMIN), b"+OK\r\n");
+    node
+}
+
+/// Holds 400 bytes and more of output for `CLIENT`, which reads nothing: its first send stays in
+/// flight, and the second reply is what its connection holds.
+fn overfill(node: &mut Node, class: LimitClass) {
+    let payload = [b'x'; 400];
+    node.hold_sends(0, CLIENT, true);
+    for _ in 0..2 {
+        match class {
+            LimitClass::Normal => node.send(0, CLIENT, &frame(&[b"ECHO", &payload])),
+            LimitClass::Subscriber => {
+                node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", &payload]));
+            }
+        }
+        node.rounds(2);
+    }
+}
+
+fn output_kills(node: &Node) -> u64 {
+    node.cells[0].plane.shared.node.cob_disconnections.get()
+}
+
+/// A soft output limit of N seconds closes a client over it at the first sweep more than N whole
+/// seconds of the clock later, as Redis does: after N seconds and by N + 1. Zero seconds is that
+/// rule's least wait, not a limit turned off. A client that drains in time starts again, which in
+/// Redis one that drained whole does not.
+#[test]
+fn a_soft_output_limit_closes_its_client_in_the_second_after_its_seconds() {
+    for (class, seconds) in LimitClass::ALL.into_iter().flat_map(|c| [(c, 0), (c, 1), (c, 3)]) {
+        let mut node = limited(class, &format!("0 256 {seconds}"));
+        let limit = format!("{}, {seconds} s", class.name());
+        sweep_at(&mut node, 9_600);
+        overfill(&mut node, class);
+        node.hold_sends(0, CLIENT, false);
+        sweep_at(&mut node, 9_999);
+        sweep_at(&mut node, 20_400);
+        assert_eq!(output_kills(&node), 0, "{limit}: a client that drained is closed");
+
+        overfill(&mut node, class);
+        sweep_at(&mut node, 1_000 * (20 + seconds) + 999);
+        assert_eq!(output_kills(&node), 0, "{limit}: closed inside its seconds");
+        sweep_at(&mut node, 1_000 * (20 + seconds + 1));
+        assert_eq!(output_kills(&node), 1, "{limit}: over it past its seconds, and not closed");
+        node.hold_sends(0, CLIENT, false);
+        node.rounds(4);
+        assert!(node.closed(0).contains(&CLIENT), "{limit}: the client's descriptor is closed");
+        assert!(!node.closed(0).contains(&ADMIN), "{limit}: a client under it stays");
+    }
+}
+
+/// Zero bytes turn a limit off, whatever its seconds, and are not a limit every client is over.
+#[test]
+fn an_output_limit_of_zero_bytes_closes_nobody() {
+    for (class, seconds) in LimitClass::ALL.into_iter().flat_map(|c| [(c, 0), (c, 1)]) {
+        let mut node = limited(class, &format!("0 0 {seconds}"));
+        overfill(&mut node, class);
+        sweep_at(&mut node, 60_000);
+        assert_eq!(
+            output_kills(&node),
+            0,
+            "{}, {seconds} s: an output limit that is off",
+            class.name()
+        );
+        node.hold_sends(0, CLIENT, false);
+        node.rounds(4);
+        assert!(!node.written(0, CLIENT).is_empty(), "engagement: the client held output");
+    }
+}
+
+/// A limit that `CONFIG SET` moves is judged as it stands at each sweep, over the one clock: other
+/// seconds are counted from when the client went over, and a limit turned off forgets that time.
+#[test]
+fn a_soft_output_limit_moved_while_its_clock_runs_is_judged_as_it_stands() {
+    let set = |node: &mut Node, class: LimitClass, limit: &str| {
+        let limit = format!("{} {limit}", class.name());
+        let words = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", limit.as_bytes()];
+        node.send(0, ADMIN, &frame(&words));
+        node.rounds(3);
+    };
+    for class in LimitClass::ALL {
+        let name = class.name();
+        let mut node = limited(class, "0 256 1");
+        overfill(&mut node, class);
+        set(&mut node, class, "0 256 3");
+        sweep_at(&mut node, 8_999);
+        assert_eq!(output_kills(&node), 0, "{name}: closed by the seconds it no longer has");
+        set(&mut node, class, "0 0 3");
+        sweep_at(&mut node, 9_000);
+        assert_eq!(output_kills(&node), 0, "{name}: closed by a limit that is off");
+        set(&mut node, class, "0 256 3");
+        sweep_at(&mut node, 12_999);
+        assert_eq!(output_kills(&node), 0, "{name}: the time before the limit was off is counted");
+        set(&mut node, class, "0 256 2");
+        assert_eq!(output_kills(&node), 1, "{name}: fewer seconds, passed, and not closed");
+    }
+}
+
+/// The hard and the soft limit each close a client by themselves while both are set.
+#[test]
+fn each_output_limit_closes_beside_the_other() {
+    for class in LimitClass::ALL {
+        let name = class.name();
+        let mut node = limited(class, "300 256 60");
+        overfill(&mut node, class);
+        assert_eq!(output_kills(&node), 1, "{name}: over the hard limit, inside the soft seconds");
+
+        let mut node = limited(class, "65536 256 1");
+        overfill(&mut node, class);
+        sweep_at(&mut node, 6_999);
+        assert_eq!(output_kills(&node), 0, "{name}: under the hard limit, inside the soft seconds");
+        sweep_at(&mut node, 7_000);
+        assert_eq!(output_kills(&node), 1, "{name}: past the soft seconds, under the hard limit");
+    }
+}

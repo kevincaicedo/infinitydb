@@ -148,9 +148,13 @@ fn term_of(ordinal: u64) -> BootTerm {
 /// of its reservation refused, through the control plane's assembly.
 fn child(cells: u16, ordinal: u64) {
     let space = CkptSpace::full(CellCount::new(cells).expect("a valid cell count"));
+    let fs = inf_log::fs::mem::MemFs::new();
+    let dir = std::path::Path::new("/node");
+    inf_log::fs::SegmentFs::create_dir_all(&fs, dir).expect("the data directory");
+    let fresh = inf_store::DurableCatalog::open(&fs, dir).expect("no META");
     let before = counters();
     let refusal = ALLOCATOR.refuse_after(ordinal).expect("no refusal window open");
-    let boot = ControlHandle::detached_in::<StdSegmentFs>(None, space, 0);
+    let boot = ControlHandle::detached_in::<StdSegmentFs>(&fresh, space, 0);
     assert!(refusal.was_triggered(), "VACUOUS: refusal {ordinal} never met an allocation");
     drop(refusal);
     let refused = match boot {

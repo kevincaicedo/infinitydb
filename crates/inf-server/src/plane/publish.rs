@@ -1153,7 +1153,11 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at
-/// once; the soft cap kills after `soft_ms` continuously over. The kill is
+/// once; the soft cap kills once more than `soft_s` whole seconds of the
+/// clock have passed continuously over it, seconds counted as Redis counts
+/// them: a cap of N kills in the second after them, and one of 0 in the
+/// first. Back under it, the count starts afresh, where Redis keeps the
+/// first time over of a client whose output drained whole. The kill is
 /// the CLIENT KILL handshake (registry mark + MAINTAIN sweep close) —
 /// delivery never touches another connection's I/O state directly, and the
 /// connection (with its buffered output) frees on close.
@@ -1164,17 +1168,17 @@ pub(super) fn enforce_output_cap(
     now_ms: u64,
     caps: (u64, u64, u64),
 ) {
-    let (hard, soft, soft_ms) = caps;
+    let (hard, soft, soft_s) = caps;
     if conn.cob_kill_sent {
         return;
     }
     let used = conn.out_len() as u64;
     let over_hard = hard > 0 && used > hard;
-    let soft_expired = if soft > 0 && soft_ms > 0 && used > soft {
+    let soft_expired = if soft > 0 && used > soft {
         if conn.cob_soft_since_ms == 0 {
             conn.cob_soft_since_ms = now_ms.max(1);
         }
-        now_ms.saturating_sub(conn.cob_soft_since_ms) >= soft_ms
+        (now_ms / 1_000).saturating_sub(conn.cob_soft_since_ms / 1_000) > soft_s
     } else {
         conn.cob_soft_since_ms = 0;
         false

@@ -442,7 +442,7 @@ fn create_namespace(port: u16, cells: u16, threshold: &str) -> Result<(), String
 
 /// This process's `utime + stime`, in clock ticks: the generator's side
 /// of the load.
-fn generator_cpu_ticks() -> Result<u64, String> {
+pub(crate) fn generator_cpu_ticks() -> Result<u64, String> {
     read_proc(std::process::id(), None)
         .map(|sample| sample.cpu_ticks())
         .map_err(|e| format!("the generator's /proc/self/stat: {e}"))

@@ -53,3 +53,7 @@ pub use hash::{
 pub use hist::LogHistogram;
 pub use ids::{CellCount, CellCountError, CellId, KeySlot, SLOT_COUNT};
 pub use local::{CachePadded, LocalCounter};
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

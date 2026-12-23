@@ -43,3 +43,7 @@ pub use json::{
 pub use lower_bound::{lower_bound_u64, scalar_lower_bound_u64};
 pub use swar::swar_parse_int;
 pub use utf8::utf8_is_valid;
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

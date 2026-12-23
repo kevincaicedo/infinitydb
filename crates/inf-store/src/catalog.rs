@@ -5,7 +5,8 @@
 //! the bytes that ride `inf-log`'s `META` envelope.
 //! The envelope (write/fsync/rename swap, CRC, version tag) is
 //! `inf-log`'s protocol and treats this payload as opaque; `inf-store`
-//! owns only the encoding and still never opens a file.
+//! owns the encoding. The one file it opens is a boot's: [`DurableCatalog`]
+//! reads `META` through the injected file system and syncs its directory.
 //!
 //! ## Wire format v2/v3 (all integers little-endian)
 //!
@@ -103,6 +104,10 @@
 )]
 
 mod index_book;
+
+mod durable;
+
+pub use durable::DurableCatalog;
 
 use core::fmt;
 

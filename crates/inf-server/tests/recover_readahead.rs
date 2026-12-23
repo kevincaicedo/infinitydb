@@ -199,7 +199,7 @@ fn recover(root: &Path, boot_prefetch: bool) -> (StateDigest, u64) {
     );
     while rec.step(&mut ks, u64::MAX).expect("step") == RecoveryProgress::Working {}
     // The typed half: the rotor the plane inherits is over the bare tier.
-    let (rotor, _stats, _seed): (SegmentRotor<StdSegmentFs>, _, _) = rec.finish();
+    let rotor: SegmentRotor<StdSegmentFs> = rec.finish().rotor;
     drop(rotor);
     (ks.state_digest(now()), boot_prefetch_threads_spawned() - before)
 }

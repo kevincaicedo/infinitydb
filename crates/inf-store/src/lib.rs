@@ -61,8 +61,8 @@ pub use address_space::{
     TieringCounters, WindowFull,
 };
 pub use catalog::{
-    CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
-    NsCatalog, NsExport, Readiness, ReadinessDelta,
+    CatalogError, DurableCatalog, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair,
+    IndexRebuild, NsCatalog, NsExport, Readiness, ReadinessDelta,
 };
 pub use death::DeathRun;
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
@@ -195,3 +195,7 @@ pub use wall::WallAnchor;
 pub use write_accounting::{
     WriteAccounting, WriteAccountingTotals, WriteAmpSummary, WriteAmplification,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

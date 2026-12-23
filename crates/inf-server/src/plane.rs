@@ -1298,6 +1298,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let control = control.as_ref().expect("set_control before begin_recovery");
             Arc::clone(control.recovery_board())
         };
+        *self.shared.node.recovery_board.borrow_mut() = Some(Arc::clone(&board));
         self.loading_board = Some(board);
         self.shared.loading.set(true);
         if let Err(refused) = crate::data_dir_lock::still_owned(pinned, &cfg.data_dir) {
@@ -1392,7 +1393,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 let fs = boot.fs;
                 let barrier_dirs = boot.rec.take_boot_barrier_dirs();
                 let recovered_tiers = boot.rec.take_recovered_tiers();
-                let (rotor, stats, seed) = boot.rec.finish();
+                let crate::recover::RecoveredLog { rotor, unattested, stats, seed } =
+                    boot.rec.finish();
                 match self.enable_durable(fs, &boot.cfg, boot.cell_id, rotor, seed) {
                     Ok(()) => {
                         // Recovered tiered namespaces' plane half
@@ -1409,7 +1411,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                         // done-prefix rule; ready flips now, without
                         // waiting on the device.
                         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
-                            cell.arm_boot_barriers(cx, barrier_dirs);
+                            cell.arm_boot_barriers(cx, barrier_dirs, unattested);
                             // The durable plane exists from here: its tick
                             // starts, once (ADR-0154 D4).
                             cell.arm_everysec(cx);
@@ -1442,7 +1444,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             slot.publish_doc_replay(documents, findings);
                             slot.mark_ready(
                                 stats.ckpt_records + stats.records_applied,
-                                stats.torn_truncated_at,
+                                crate::control::RecoveredTail {
+                                    torn_truncated_at: stats.torn_truncated_at,
+                                    frames_discarded: stats.beyond_frames_discarded,
+                                },
                                 crate::control::RecoveredResidue {
                                     segment_residue_stops: stats.segment_residue_stops,
                                     recycled_residue_slacks: stats.recycled_residue_slacks,
@@ -2315,7 +2320,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         match Self::transport_step(&self.shared, &mut self.held_part, now) {
             Ok(()) => crate::tier_retire::RetireStep::Retired,
-            Err(_) => crate::tier_retire::RetireStep::Pending,
+            Err(hold) => crate::tier_retire::RetireStep::Pending(hold),
         }
     }
 
@@ -2848,6 +2853,10 @@ mod reader_tests;
 #[cfg(test)]
 #[path = "window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+#[path = "truncation_tests.rs"]
+mod truncation_tests;
 
 #[cfg(test)]
 #[path = "push_order_tests.rs"]

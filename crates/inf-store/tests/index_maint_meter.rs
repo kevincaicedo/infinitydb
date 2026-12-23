@@ -71,13 +71,18 @@ fn fragment(json: &str) -> Vec<u8> {
 
 /// Declares index `id` on `path`.
 fn declare(ks: &mut Keyspace, id: u32, path: &str) {
+    declare_typed(ks, id, path, IndexKeyType::I64);
+}
+
+/// `declare` under `key_type`.
+fn declare_typed(ks: &mut Keyspace, id: u32, path: &str, key_type: IndexKeyType) {
     ks.idx_create(IndexSpec {
         id: IndexId(id),
         generation: u64::from(id),
         ns: NS,
         name: format!("idx-{id}").into_bytes(),
         program: compile(path.as_bytes()).expect("path compiles").as_bytes().to_vec(),
-        key_type: IndexKeyType::I64,
+        key_type,
         state: IndexState::Declared,
     })
     .expect("declare");
@@ -755,6 +760,46 @@ fn a_void_prune_hooks_the_pruned_index_alone() {
     assert_eq!(replaced, Ok(Ok(false)), "the body reaps the expired document");
     assert_eq!(ks.idx_counters_total().prune_void, 1, "VACUOUS: the prune was voided");
     assert!(entries(&ks, 1).is_empty() && entries(&ks, 2).is_empty(), "the dead key's entries");
+}
+
+/// A pruned index's count walks its value and pushes nothing, so what the
+/// value skips is no maintenance event (ADR-0227 D15): on a path of one value
+/// as on a wildcard, only the write that measured the index counts its skip.
+#[test]
+fn a_counted_walk_notes_no_skip() {
+    let mut ks = keyspace(&["$.x".to_string(), "$.y[*]".to_string()]);
+    set_root(&mut ks, &parse(r#"{"x":"text","y":["text"],"z":1}"#));
+    let measured = ks.idx_counters_total();
+    assert_eq!(measured.skipped_sparse, 2, "VACUOUS: each value is a text under an i64 index");
+    // T is half of B: at 1 every document owes its counts, and this one's walks fit B at 32.
+    ks.db_mut(0).maint_limits_for_test(at_b(32));
+    assert!(edit(&mut ks, "$.z", "$.z", &ApplyOp::SetReplace { fragment: &fragment("2") }));
+    let counted = ks.idx_counters_total();
+    assert_eq!(counted.prune_counted, 2, "VACUOUS: both pruned indexes are counted");
+    assert_eq!(counted.skipped_sparse, 2, "a counted walk noted a skip");
+}
+
+/// A matched string's text is charged on its state's meter beside the search
+/// that found it (ADR-0227 D15): 640 bytes are 10 blocks past the 1 entry
+/// `$.x` passes, and past the 2 of `$.y[*]`. One entry less refuses the write.
+#[test]
+fn a_matched_text_is_charged_on_the_states_meter() {
+    let text = "s".repeat(640);
+    let rows = [
+        ("$.x", format!(r#"{{"x":"{text}"}}"#), 11),
+        ("$.y[*]", format!(r#"{{"y":["{text}"]}}"#), 12),
+    ];
+    for (path, json, charged) in rows {
+        let mut ks = keyspace(&[]);
+        declare_typed(&mut ks, 1, path, IndexKeyType::Utf8);
+        ks.idx_backfill_tick(NOW, BackfillBudget::default());
+        assert_eq!(phase(&ks, 1), AttachState::Converged, "VACUOUS: {path} holds");
+        ks.db_mut(0).maint_limits_for_test(at_b(charged - 1));
+        let answer = set_root_answer(&mut ks, &parse(&json));
+        assert_refused(&mut ks, answer, 1, 1);
+        ks.db_mut(0).maint_limits_for_test(at_b(charged));
+        assert_eq!(set_root_answer(&mut ks, &parse(&json)), Ok(()), "{path}: the state fits B");
+    }
 }
 
 /// A removal start lowered to 1,000 under one index on `$.h[*]`: `a` and
@@ -2845,6 +2890,23 @@ fn the_hopeless_index_parks_alone() {
                 "the one that fits holds the key"
             );
         }
+    }
+}
+
+/// A match cap of 0 refuses a first match and no walk without one, on a
+/// path of one value as on a wildcard: the two are read by different walks
+/// and stop at one place.
+#[test]
+fn a_match_cap_of_zero_stops_at_the_first_match_of_either_walk() {
+    let mut ks = in_turn(1, &[1, 2], 0);
+    declare(&mut ks, 3, "$.absent");
+    declare(&mut ks, 4, "$.absent[*]");
+    settle(&mut ks, &[1, 2, 3, 4], 32);
+    for id in [1, 2] {
+        assert_eq!(phase(&ks, id), parked_by_own_measure(), "index {id}: a match past the cap");
+    }
+    for id in [3, 4] {
+        assert_eq!(phase(&ks, id), AttachState::Converged, "index {id}: no match, no stop");
     }
 }
 

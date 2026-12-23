@@ -65,10 +65,10 @@ use inf_log::ckpt::{
 };
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    BootDirs, FrameStamp, LogCorruption, Lsn, Manifest, ReadError, ReaderConfig, RegionEvidence,
-    RegionScan, SegmentId, SegmentReader, SegmentRotor, SegmentScan, check_segment_len,
-    create_cell_dirs, create_cell_dirs_deferred, read_manifest, scan_log_dir_from,
-    scan_region_evidence, segment_file_name,
+    BootDirs, FrameStamp, LogCorruption, LogEnd, Lsn, Manifest, ReadError, ReaderConfig,
+    RegionEvidence, RegionScan, SegmentId, SegmentReader, SegmentRotor, SegmentScan,
+    check_segment_len, create_cell_dirs, create_cell_dirs_deferred, cut_segments, read_manifest,
+    scan_log_dir_from, scan_region_evidence, segment_file_name,
 };
 use inf_store::{Keyspace, ReplayOutcome, WallAnchor};
 
@@ -78,10 +78,16 @@ mod frame_walk;
 mod hand_over;
 mod section_walk;
 mod tier_map;
+mod unattested;
+
 use frame_walk::cursor::FrameCursor;
 use frame_walk::{WalkEnd, YieldKind};
 use hand_over::{HandOverStage, ResumeFrom};
 use tier_map::{MapThen, TierMapWalk};
+#[doc(hidden)]
+pub use unattested::AttestedEnd;
+pub use unattested::Unattested;
+pub(crate) use unattested::UnsyncedRest;
 
 /// The recovery pipeline's phases as the outside sees them (M4.5-S39d):
 /// what each [`Recovery::step`] is about to do, typed so the driver can
@@ -762,7 +768,9 @@ pub fn open_cell_log<F: SegmentFs + Clone>(
 ) -> io::Result<(SegmentRotor<F>, RecoverStats, Option<RecoveredManifest>)> {
     let mut recovery = Recovery::unpinned(fs, cell, cfg, anchor, now, std::rc::Rc::clone(census));
     while recovery.step(ks, u64::MAX)? == RecoveryProgress::Working {}
-    Ok(recovery.finish())
+    let RecoveredLog { rotor, unattested, stats, seed } = recovery.finish();
+    unattested::sync_inline(unattested, &rotor)?;
+    Ok((rotor, stats, seed))
 }
 
 use crate::readahead::{ReadAheadFile, ReadAheadFs};
@@ -780,6 +788,52 @@ enum StampVerdict {
     /// Epoch regressed: discarded-life residue at the data end — replay
     /// ends here, the audit owns the rest.
     ResidueStop,
+    /// The segment's first frame does not continue the replayed prefix: a
+    /// frame before it is gone, so the prefix ends ahead of this segment
+    /// (ADR-0243 D6).
+    Break,
+}
+
+/// Whether a segment's first frame continues the replayed prefix, whose last
+/// stamp is `prev` (ADR-0243 D6). A lower epoch was answered before this is
+/// asked, so an epoch that is not the prefix's is a later life's, which
+/// starts at sequence 1. A v1 frame carries no sequence, so a v2 frame after
+/// v1 frames alone starts its life too. `unit_first`: nothing precedes the
+/// recovery unit's first segment, whose frames may be any life's middle.
+fn continues_prefix(prev: Option<FrameStamp>, unit_first: bool, stamp: FrameStamp) -> bool {
+    unit_first
+        || match prev {
+            Some(prev) if prev.epoch == stamp.epoch => prev.seq.checked_add(1) == Some(stamp.seq),
+            Some(_) | None => stamp.seq == 1,
+        }
+}
+
+/// What is wrong with `stamp` straight behind `prev` in one segment, where
+/// the frames are byte-adjacent: a malformed writer's, never a cut's
+/// (ADR-0031 D3).
+fn follows(prev: FrameStamp, stamp: FrameStamp) -> Result<(), String> {
+    if stamp.epoch == prev.epoch {
+        if stamp.seq != prev.seq + 1 {
+            return Err(format!(
+                "frame seq {} follows seq {} within epoch {} — adjacent validating frames must \
+                 be seq-contiguous (ADR-0031 D3)",
+                stamp.seq, prev.seq, stamp.epoch
+            ));
+        }
+        if stamp.covered_lsn < prev.covered_lsn {
+            return Err(format!(
+                "frame attestation regressed ({:#x} after {:#x}) within epoch {} — the watermark \
+                 is monotone (ADR-0031 D3)",
+                stamp.covered_lsn, prev.covered_lsn, stamp.epoch
+            ));
+        }
+    } else if stamp.seq != 1 {
+        return Err(format!(
+            "epoch stepped {} → {} but seq is {} — a new life stamps seq 1 (ADR-0031 D3)",
+            prev.epoch, stamp.epoch, stamp.seq
+        ));
+    }
+    Ok(())
 }
 
 /// What one [`Recovery::step`] call reports.
@@ -954,8 +1008,12 @@ pub struct Recovery<F: SegmentFs> {
     ick_credited: u64,
     /// M2.5-S12 (ADR-0031 D3): the last v2 stamp replayed — the prefix
     /// continuity state (epoch monotone; seq +1 within an epoch, 1 at an
-    /// epoch step; covered_lsn nondecreasing within an epoch).
+    /// epoch step; covered_lsn nondecreasing within an epoch). It outlives
+    /// its segment: the next one's first frame is asked against it
+    /// (ADR-0243 D6).
     prev_stamp: Option<FrameStamp>,
+    /// The greatest watermark the applied frames carry (ADR-0243 D6).
+    attested_end: AttestedEnd,
     /// A v2 frame was replayed: a later v1 frame in the prefix is a named
     /// refusal (append order makes it unreachable — ADR-0031 D2).
     saw_v2: bool,
@@ -973,10 +1031,14 @@ pub struct Recovery<F: SegmentFs> {
     /// the hole (ADR-0087 D6). Every later segment is probed, never
     /// replayed.
     hole: Option<usize>,
+    /// The hole is a gap: its segment's first frame did not continue the
+    /// prefix. Never lifted (ADR-0243 D6): a greater epoch behind it is a
+    /// life that read those bytes before a cut took them.
+    gap: bool,
     /// Index of the resume segment, fixed in the Finish phase: the hole's
     /// segment when it holds data, else the last data-bearing segment.
     last_data: usize,
-    finished: Option<(SegmentRotor<F>, Option<RecoveredManifest>)>,
+    finished: Option<Finished<F>>,
     /// Recovered tiered namespaces during replay (ADR-0174): each one's
     /// boot replay machine, holding its pipeline and the creation-mode
     /// handles, plus the extent sweep seed — every tiered namespace of the
@@ -1178,8 +1240,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             barrier_dirs: None,
             ick_credited: 0,
             prev_stamp: None,
+            attested_end: AttestedEnd::default(),
             saw_v2: false,
             residue_stop: false,
+            gap: false,
             max_prefix_epoch: 0,
             evidence: Vec::new(),
             hole: None,
@@ -1455,9 +1519,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// # Panics
     /// If recovery has not reported [`RecoveryProgress::Complete`].
     #[must_use]
-    pub fn finish(self) -> (SegmentRotor<F>, RecoverStats, Option<RecoveredManifest>) {
-        let (rotor, seed) = self.finished.expect("recovery complete before finish()");
-        (rotor, self.stats, seed)
+    pub fn finish(self) -> RecoveredLog<F> {
+        let Finished { rotor, unattested, seed } =
+            self.finished.expect("recovery complete before finish()");
+        RecoveredLog { rotor, unattested, stats: self.stats, seed }
     }
 
     fn step_start(&mut self, ks: &mut Keyspace) -> io::Result<RecoveryProgress> {
@@ -1724,7 +1789,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 } else {
                     SegmentRotor::create_fresh(fs, self.log_dir.clone(), self.cfg.geometry)
                 };
-                self.finished = Some((rotor.map_err(io_invalid)?, None));
+                let rotor = rotor.map_err(io_invalid)?;
+                self.finished =
+                    Some(Finished { rotor, unattested: Unattested::none(), seed: None });
                 self.phase = Phase::Complete;
                 Ok(())
             }
@@ -1954,15 +2021,18 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// M2.5-S12 (ADR-0031 D3): pre-apply continuity verdict for one
     /// validating frame's stamp against the prefix state. `Replay` admits
     /// the frame; `ResidueStop` ends replay at a discarded-life frame;
-    /// malformed continuity between byte-adjacent validating frames is a
-    /// named fail-stop (no honest writer emits it).
+    /// `Break` ends it at a segment whose first frame does not continue the
+    /// prefix, which an honest cut leaves (ADR-0243 D6); malformed continuity
+    /// between byte-adjacent validating frames is a named fail-stop (no
+    /// honest writer emits it).
     fn classify_stamp(
         &mut self,
         stamp: Option<FrameStamp>,
-        segment: SegmentId,
+        idx: usize,
         frame_base: u32,
         first_lsn: Lsn,
     ) -> io::Result<StampVerdict> {
+        let segment = self.segments[idx];
         let corruption = |detail: String| {
             io_msg(
                 LogCorruption {
@@ -2011,33 +2081,22 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 covered, covered.segment, self.ends[idx].0
             )));
         }
-        if let Some(prev) = self.prev_stamp {
-            if stamp.epoch == prev.epoch {
-                if stamp.seq != prev.seq + 1 {
-                    return Err(corruption(format!(
-                        "frame seq {} follows seq {} within epoch {} — adjacent validating \
-                         frames must be seq-contiguous (ADR-0031 D3)",
-                        stamp.seq, prev.seq, stamp.epoch
-                    )));
-                }
-                if stamp.covered_lsn < prev.covered_lsn {
-                    return Err(corruption(format!(
-                        "frame attestation regressed ({:#x} after {:#x}) within epoch {} — \
-                         the watermark is monotone (ADR-0031 D3)",
-                        stamp.covered_lsn, prev.covered_lsn, stamp.epoch
-                    )));
-                }
-            } else if stamp.seq != 1 {
-                return Err(corruption(format!(
-                    "epoch stepped {} → {} but seq is {} — a new life stamps seq 1 \
-                     (ADR-0031 D3)",
-                    prev.epoch, stamp.epoch, stamp.seq
-                )));
+        if frame_base == 0 {
+            // Canary: continuity ends with its segment, so a segment behind a
+            // lost frame is replayed.
+            let asked = !cfg!(inf_canary_gap_replayed);
+            if asked && !continues_prefix(self.prev_stamp, idx == 0, stamp) {
+                // The prefix's evidence stays as it was: the audit reads this
+                // segment's frames, and the finish decides over them.
+                return Ok(StampVerdict::Break);
             }
+        } else if let Some(prev) = self.prev_stamp {
+            follows(prev, stamp).map_err(corruption)?;
         }
         self.saw_v2 = true;
         self.max_prefix_epoch = self.max_prefix_epoch.max(stamp.epoch);
         self.prev_stamp = Some(stamp);
+        self.attested_end.raise(stamp);
         Ok(StampVerdict::Replay)
     }
 
@@ -2155,7 +2214,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         // live log: drop their probe bookkeeping and replay them — nothing
         // of theirs was applied, so the replay order ADR-0087 D6 fixes is
         // kept (this segment's slack is now known to be residue).
-        if let Some(hole) = self.hole {
+        // A gap is asked nothing here: it is no residue of a life the later
+        // one resumed past, and dropping its segment would serve what follows
+        // without what it held.
+        if let Some(hole) = self.hole.filter(|_| !self.gap) {
             let later_max_epoch =
                 self.evidence[hole + 1..].iter().map(|e| e.max_epoch).max().unwrap_or(0);
             let at_hole = &self.evidence[hole];
@@ -2307,6 +2369,11 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         for name in self.fs().list_dir(&self.ckpt_dir)? {
             let stale_ick = parse_ick_file_name(&name).is_some_and(|id| Some(id) != named);
             if stale_ick || name.ends_with(".ick.new") {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unlink: no receipt yet: the MANIFEST read may be in the cache \
+                              alone, until the root's open"
+                )]
                 self.fs().remove_file(&self.ckpt_dir.join(name))?;
                 self.stats.stale_files_removed += 1;
             }
@@ -2339,10 +2406,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             // and proven un-covered above, or a discarded life's) — remove
             // them so appends resume in the truncated segment with the
             // pristine-prealloc invariant restored.
-            for &trailing in &self.segments[last_data + 1..] {
-                self.fs().remove_file(&self.log_dir.join(segment_file_name(trailing)))?;
-                self.stats.torn_segments_removed += 1;
-            }
+            let trailing = &self.segments[last_data + 1..];
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: behind the hole, and a cut makes a hole no shorter"
+            )]
+            let removed = cut_segments(self.fs(), &self.log_dir, trailing, LogEnd::Tail)?;
+            self.stats.torn_segments_removed += removed;
             if self.stats.torn_segments_removed > 0 {
                 self.scan = Some(
                     scan_log_dir_from(&self.boot_reads, &self.log_dir, self.floor)
@@ -2359,11 +2429,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         // the named recovery unit fully covers; removal is safe in any
         // order and needs no dir-fsync (resurrection re-collects next
         // boot).
-        for i in 0..self.stale.len() {
-            let stale = self.stale[i];
-            self.fs().remove_file(&self.log_dir.join(segment_file_name(stale)))?;
-            self.stats.stale_files_removed += 1;
-        }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: no receipt yet: the MANIFEST read may be in the cache alone, until \
+                      the root's open"
+        )]
+        let removed = cut_segments(self.fs(), &self.log_dir, &self.stale, LogEnd::Head)?;
+        self.stats.stale_files_removed += removed;
         self.remove_ckpt_orphans()?;
 
         let fs = self.fs.take().expect("fs present");
@@ -2398,13 +2470,38 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             .manifest
             .as_ref()
             .map(|m| RecoveredManifest { ckpt_id: m.ckpt_id, begin_lsn: m.begin_lsn });
-        self.finished = Some((rotor, seed));
+        // The rotor's active segment is the one the log resumes in: the run
+        // is what lies ahead of it with data no applied stamp covers.
+        let ends = self.ends.iter().map(|(end, _)| *end);
+        let replayed_end = Lsn::new(self.segments[last_data], self.ends[last_data].0);
+        let unattested =
+            unattested::of_replay(&self.segments, ends, self.attested_end, replayed_end, &rotor)?;
+        self.finished = Some(Finished { rotor, unattested, seed });
         self.phase = Phase::Complete;
         let phases = &mut self.stats.phases;
         phases.replay_bytes = self.bytes_consumed.saturating_sub(phases.ckpt_bytes);
         phases.replay_frames = self.stats.frames;
         Ok(())
     }
+}
+
+/// What a finished recovery holds until [`Recovery::finish`] takes it.
+struct Finished<F: SegmentFs> {
+    rotor: SegmentRotor<F>,
+    unattested: Unattested<F::File>,
+    seed: Option<RecoveredManifest>,
+}
+
+/// A recovered cell log: what [`Recovery::finish`] hands the durable plane.
+pub struct RecoveredLog<F: SegmentFs> {
+    /// The rotor, open at the resume point under the resumed life's epoch.
+    pub rotor: SegmentRotor<F>,
+    /// The replayed segments whose bytes no barrier is known to have covered:
+    /// the boot's barriers spend it.
+    pub unattested: Unattested<F::File>,
+    pub stats: RecoverStats,
+    /// The published manifest's checkpoint and begin, if one was read.
+    pub seed: Option<RecoveredManifest>,
 }
 
 /// Where the log resumes after replay (the finish's evidence verdict).

@@ -359,6 +359,38 @@ fn a_failed_checkpoint_line_costs_no_cell() {
     });
 }
 
+/// A checkpoint removes what it does not name. A name the control thread
+/// cannot remove, a directory here, costs the node a line that says which.
+#[test]
+fn a_file_that_cannot_be_removed_is_named() {
+    const STALE: &str = "ckpt-000900.ick.new";
+    let kind = StandardError::PipeRead;
+    let dir = data_root("stale", kind);
+    let mut server = Server::boot(&dir, kind);
+    let mut client = server.connect();
+    client.ok(&[b"INF.NS", b"CREATE", b"kept", b"MODE", b"durable", b"FSYNC", b"everysec"]);
+    let stale = dir.join("shard-0/ckpt").join(STALE);
+    std::fs::create_dir(&stale).expect("a directory at a stale name");
+    client.ok(&[b"INF.CKPT", b"WAIT"]);
+    // The cells apply the first one after the slice that asked for the
+    // removal, and the control thread answers the second one after it.
+    for name in [b"first", b"other"] {
+        client.ok(&[b"INF.NS", b"CREATE", name, b"MODE", b"durable", b"FSYNC", b"everysec"]);
+    }
+    let deadline = hang::Deadline::hang("the lines not written");
+    while server.info("stderr_lines_unwritten").iter().any(|&count| count > 0) {
+        deadline.check(|| "a line is still unwritten".to_owned());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stale.is_dir(), "VACUOUS: the stale name was removed");
+    let said = server.said();
+    let named = said.lines().any(|line| {
+        line.starts_with("control: unlink ") && line.contains(&format!("{STALE} failed: "))
+    });
+    assert!(named, "no line names {STALE}: {said}");
+    std::fs::remove_dir_all(&dir).expect("a green run's data directory");
+}
+
 /// A refused `META` swap is a fail-stop of the control thread: exit 3 on every
 /// standard error, and its line on the one that is read.
 #[test]

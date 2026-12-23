@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! M4-S16 — write-amplification reporting (ADR-0060) at the seam tier:
 //! the ratio's definition, the arithmetic that must never flatter, and
 //! the **deliberate-regression canary** the story's second AC names.

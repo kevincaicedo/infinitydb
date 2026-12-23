@@ -29,6 +29,16 @@ fn plane_of(
     ServerPlane::new(CellId(1), 2, -1, seed, fabric, node, admission, NoopObserver, false)
 }
 
+/// The seed of a node whose `META` holds `catalog`.
+pub(super) fn cataloged(catalog: &NsCatalog) -> KeyspaceSeed {
+    let (fs, dir) = (inf_log::fs::mem::MemFs::new(), std::path::Path::new("/node"));
+    inf_log::fs::SegmentFs::create_dir_all(&fs, dir).expect("the data directory");
+    #[allow(clippy::disallowed_methods, reason = "test-only: a fixture's own META")]
+    inf_log::meta::write_meta(&fs, dir, &catalog.encode()).expect("META");
+    let catalog = inf_store::DurableCatalog::open(&fs, dir).expect("META opens");
+    KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog }
+}
+
 /// A seed the keyspace's build refuses builds no plane: a catalog with two
 /// entries of one name is the seeding's refusal, `PlaneBuildError::Seed`,
 /// printed as the boot error printed it, and the node is left unwritten (no
@@ -42,15 +52,15 @@ fn a_refused_seed_builds_no_plane_and_leaves_the_node_unwritten() {
     // that builds holds the node's.
     let (_, spare) = NodeInfo::try_default().expect("fixture cache allocation");
     let mut catalog = NsCatalog::empty();
-    catalog.entries = vec![memory(16, b"twice"), memory(17, b"twice")];
-    let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog: catalog.clone() };
+    (catalog.next_id, catalog.entries) = (18, vec![memory(16, b"twice"), memory(17, b"twice")]);
+    let seed = cataloged(&catalog);
     let refused = plane_of(seed, &node, spare).err().expect("a duplicate name refuses the seed");
     assert_eq!(refused, PlaneBuildError::Seed(NsError::Exists));
     assert_eq!(refused.to_string(), "Exists", "the seed's refusal prints its own text");
     assert!(node.cap_census.borrow().is_none(), "no census attached to the node");
     assert_eq!((node.cell.get(), node.cells.get()), (0, 0), "the node unwritten");
     catalog.entries.pop();
-    let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog };
+    let seed = cataloged(&catalog);
     let (plane, _serve_mark, _timer_set, _executor) =
         plane_of(seed, &node, admission).expect("one entry builds");
     assert!(plane.shared.store.borrow().ns_get(b"twice").is_some(), "the seed's namespace");

@@ -566,7 +566,7 @@ pub(crate) fn survival_audit(
     debug_assert_eq!(scenario.workload, DurableWorkload::KeyValue);
     let data_dir = PathBuf::from("node");
     let catalog =
-        match load_catalog_from(disk, &data_dir) {
+        match inf_server::load_catalog_from(disk, &data_dir) {
             Ok(Some(catalog)) => catalog,
             other => {
                 tally.violations.push(Clause::here(), format!(

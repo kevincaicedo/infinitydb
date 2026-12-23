@@ -120,6 +120,24 @@ disallowed-methods = [
     { path = "inf_log::fs::SegmentFs::list_dir", reason = "a whole directory listing: list one bounded batch at a time through `open_listing` (ADR-0202 D7)" },
     { path = "inf_log::blob::list_extent_ids", reason = "a whole listing of `cold/`, whose extents no limit bounds (ADR-0202 D7)" },
     { path = "inf_log::blob::list_quarantined_extent_ids", reason = "a whole listing of `cold/`, whose extents no limit bounds (ADR-0202 D7)" },
+    # ADR-0243 D2: an unlink on a word a dead process left in the cache may be
+    # kept by a cut that takes the word back. Each site carries a statement
+    # allow whose reason opens with `unlink:` and names the receipt it stands
+    # behind, or why it needs none. A rename takes a name away too: the one it
+    # moves, and the file it lands on. An unlink another turn or thread
+    # performs goes by a `DueUnlink`, no bare path, so its receipt is named
+    # where it is made. Each entry has an exact-path plant in lint-scope-probe.
+    { path = "inf_log::fs::SegmentFs::remove_file", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::fs::SegmentFs::unlink_tier", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::fs::remove_listed", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::flush::unlink_tier_file", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::blob::unlink_extent_file", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::blob::unlink_quarantined_file", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::scan::cut_segments", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::fs::DueUnlink::of", reason = "an unlink names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::fs::SegmentFs::rename", reason = "a rename takes a name away: it names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::blob::quarantine_extent_file", reason = "a rename takes a name away: it names the receipt that makes its word durable (ADR-0243 D2)" },
+    { path = "inf_log::blob::revive_extent_file", reason = "a rename takes a name away: it names the receipt that makes its word durable (ADR-0243 D2)" },
     # ADR-0209 D3: cell code reads and writes no process environment. std
     # takes one process-wide lock around each read and scans the whole
     # block, and the value is ambient input the simulator does not own (L7).

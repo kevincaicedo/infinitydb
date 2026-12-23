@@ -550,6 +550,7 @@ fn vacuous(why: &str) {
 /// then whole), and 2 s later (C); B is C in every run. A run is engaged when a
 /// frame's ends are absent at A and it is whole at C; fewer than 5 of 24 doubles
 /// the frames, to 192 MiB, and fewer there is `VACUOUS`.
+// nextest-long: 49 s
 #[test]
 fn nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked() {
     const NAME: &str = "nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked";

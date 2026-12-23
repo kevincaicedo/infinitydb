@@ -348,7 +348,7 @@ fn a_zero_step_budget_completes_a_demoting_boot() {
             recovery.phase()
         );
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     let replay = stats.tier_replay.counters;
     assert!(replay.demote_steps > 0, "VACUOUS: the boot did not demote ({replay:?})");
     let (served, ram, cold) = read_back(&fs, &cfg, &mut ks, &model);
@@ -526,7 +526,7 @@ fn step_under_budget(budget: u64) -> Vec<String> {
             }
         }
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     assert_eq!(stats.tier_replay.step_charge_bytes_max, largest, "the gauge is the largest step");
     let replay = stats.tier_replay.counters;
     let open_span = open_span.expect("the boot reached the lift decision");
@@ -636,7 +636,7 @@ fn boot_whole(
     let mut recovery =
         Recovery::unpinned(disk.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
     while recovery.step(&mut ks, budget)? == RecoveryProgress::Working {}
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     assert!(stats.tier_replay.counters.demote_steps > 0, "VACUOUS: the boot did not demote");
     let table = ks.tiered_store(TIER_NS).expect("tiered").simulation_digest();
     let cold = cold_dir(cfg);
@@ -1287,7 +1287,7 @@ fn judged_boot_logged(
             break;
         }
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     (over, Ok(stats), ks, log)
 }
 
@@ -1655,7 +1655,7 @@ fn boot_recovered_observed<F: SegmentFs + Clone>(
         steps += 1;
         assert!(steps < 5_000_000, "BUDGET INDEPENDENCE: no progress at {budget}");
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     let (served, _, _) = read_back(fs, cfg, &mut ks, model);
     let mut tiered: Vec<NsId> =
         ks.ns_iter().filter(|spec| spec.tier.is_some()).map(|spec| spec.id).collect();
@@ -1730,7 +1730,6 @@ fn ns_recovered<F: SegmentFs>(
 /// (`inf_canary_recover_skip_unapplied`: the model sees a key absent), or
 /// applies its last consumed record again
 /// (`inf_canary_recover_twice_on_resume`: counters and tier files differ).
-// nextest-long: 34 s
 #[test]
 fn every_budget_recovers_the_state_of_the_unparked_boot() {
     let cfg = step_cfg();
@@ -1814,7 +1813,7 @@ fn a_recovered_table_registers_on_the_census_its_keyspace_was_seeded_on() {
             break;
         }
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     let sealed = stats.tier_replay.counters.files_sealed;
     assert!(sealed > 0, "VACUOUS: the boot sealed no tier file ({stats:?})");
     assert!(seal_marks() >= 1, "the recovered table's seal marks are not on the host's census");
@@ -1882,7 +1881,7 @@ fn memory_boot(
             Err(err) => return (Err(err), ks.state_digest(now())),
         }
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     (Ok(stats), ks.state_digest(now()))
 }
 
@@ -2187,7 +2186,7 @@ fn room_asks_count_across_suspensions_and_the_hostile_spec_boots() {
     while recovery.step(&mut ks, 1).expect("ROOM ASKS: the hostile spec boots")
         == RecoveryProgress::Working
     {}
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     let replay = stats.tier_replay.counters;
     eprintln!("hostile spec at a budget of 1: {replay:?}, {:?}", stats.step);
     assert!(replay.pads_placed > 0, "VACUOUS: no pad ({replay:?})");
@@ -2854,7 +2853,6 @@ fn the_end_of_a_boot_at_size_is_handed_over_under_the_step_judge() {
 /// small budgets queue a batch a step) with each candidate's origin, extent
 /// id cursor (past every listed id), ticket rebuild counters, D6 counters
 /// and record counts.
-// nextest-long: 15 s
 #[test]
 fn every_budget_recovers_the_end_of_the_unparked_boot() {
     let cfg = step_cfg();
@@ -3096,7 +3094,7 @@ fn a_fresh_cell_hands_its_tiered_machines_over_under_the_step_budget() {
             break;
         }
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     let seeded = stats.units.sweep_seeded;
     eprintln!("fresh cell at {BUDGET}: {hand_over_steps} hand-over steps, {:?}", stats.units);
     let ids = FRESH_ORPHANS + FRESH_QUARANTINED;
@@ -3422,7 +3420,7 @@ fn start_unit_of(phase: inf_server::UnitPhase) -> u64 {
 /// once. Red where the map runs a namespace's files and its whole listing
 /// in one step (`inf_canary_recover_map_whole`), and where a reseal verifies
 /// every frame in one unit (`inf_canary_recover_reseal_whole`).
-// nextest-long: 61 s
+// nextest-long: 23 s
 #[test]
 fn the_start_of_a_boot_at_size_is_mapped_under_the_step_judge() {
     for (budget, sizes) in [(256 << 10, START), (1, START_AT_ONE)] {
@@ -3476,7 +3474,7 @@ fn start_mapped_under_the_judge(budget: u64, sizes: StartSizes) {
 /// resealed file among it), the reclaim queue in its hand-out order with
 /// its origins, the id cursor — and so are the counters, and every boot
 /// meets the start unit's oracles.
-// nextest-long: 61 s
+// nextest-long: 44 s
 #[test]
 fn every_budget_recovers_the_start_of_the_unparked_boot() {
     let cfg = step_cfg();
@@ -3504,7 +3502,6 @@ fn every_budget_recovers_the_start_of_the_unparked_boot() {
 /// completes, counts every removal once and meets the start unit's oracles
 /// — and the repeats were served (else `VACUOUS`). Red where a repeated
 /// name refuses the boot (`inf_canary_recover_listing_repeat_refused`).
-// nextest-long: 42 s
 #[test]
 fn the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -3526,7 +3523,7 @@ fn the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal() {
         }
         assert!(steps < 5_000_000, "REPEAT: no progress");
     }
-    let (_rotor, stats, _seed) = recovery.finish();
+    let stats = recovery.finish().stats;
     let repeats = disk.listing_repeats_served();
     assert!(repeats > 0, "VACUOUS: no listing repeated a removed name");
     let table = ks.tiered_store_mut(TIER_NS).expect("the tiered table");

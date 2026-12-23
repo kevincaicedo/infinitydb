@@ -26,7 +26,7 @@ fn two_backlogged_namespaces_of_8mb_wait_within_the_turns_bound() {
     green("m4-tier-budget", &["--tier-leg", "two-8mb"]);
 }
 
-// nextest-long: 171 s
+// nextest-long: 41 s
 #[test]
 fn a_1mb_namespace_beside_a_thief_waits_within_the_turns_bound() {
     green("m4-tier-budget", &["--tier-leg", "two-1mb-thief"]);

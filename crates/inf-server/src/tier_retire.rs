@@ -772,11 +772,20 @@ fn run<J: FinalClose, F: SegmentFs<File = J>>(job: RetireJob<J>, fs: &F) -> Reti
     let RetireJob { job, key, kind, meta, handle } = job;
     let outcome = match handle.map(FinalClose::final_close) {
         Some(Err(error)) => RetireOutcome::Retry(RetryCause::of(&error, true)),
-        Some(Ok(())) | None => match fs.unlink_tier(&meta.path) {
-            Ok(()) => RetireOutcome::Unlinked,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => RetireOutcome::AlreadyAbsent,
-            Err(error) => RetireOutcome::Retry(RetryCause::of(&error, false)),
-        },
+        Some(Ok(())) | None => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: the job: its owner sends it behind the durable swap or drop"
+            )]
+            let unlinked = fs.unlink_tier(&meta.path);
+            match unlinked {
+                Ok(()) => RetireOutcome::Unlinked,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RetireOutcome::AlreadyAbsent
+                }
+                Err(error) => RetireOutcome::Retry(RetryCause::of(&error, false)),
+            }
+        }
     };
     RetireResult { job, key, kind, meta, outcome }
 }
@@ -1044,39 +1053,29 @@ impl<J> CellPart<J> {
 /// One step of a test host's retirement of a cell's transport.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RetireStep {
-    /// A job is out, the worker's lane is not yet released, or a block is
-    /// left.
-    Pending,
+    /// What the stop stands at: a job out, the worker's lane not yet
+    /// released, or a block left.
+    Pending(crate::plane::StopHold),
     /// Both backings retired.
     Retired,
 }
 
 /// Retires a threaded test fixture's cell transport at its hard end, on
 /// the cell's own thread before its closure returns: `step` until
-/// `Retired`, and after each `Pending` the caller's `wait(attempt)`, its own
-/// clock (about a millisecond in every fixture). The worker keeps running
-/// meanwhile and releases the lane. Panics naming `cell` when `wait`
-/// answers `false` or the attempts reach `RETIRE_ATTEMPTS_MAX`, its
-/// backings kept.
+/// `Retired`, and after each `Pending` the caller's `wait(hold)`. The
+/// worker keeps running meanwhile and releases the lane, but only between
+/// two of the control thread's messages, and one may be a catalog swap,
+/// whose fsyncs take as long as the device's queue. So the wait is a hang's:
+/// `wait` sleeps about a millisecond and fails the test, naming the cell
+/// and the hold, past the one hang bound of the workspace's tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn retire_with(
-    cell: u16,
     mut step: impl FnMut() -> RetireStep,
-    mut wait: impl FnMut(u32) -> bool,
+    mut wait: impl FnMut(crate::plane::StopHold),
 ) {
-    use crate::limits::RETIRE_ATTEMPTS_MAX;
-    for attempt in 0..RETIRE_ATTEMPTS_MAX {
-        if step() == RetireStep::Retired {
-            return;
-        }
-        if !wait(attempt) {
-            break;
-        }
+    while let RetireStep::Pending(hold) = step() {
+        wait(hold);
     }
-    // A job out, or the worker's lane not released.
-    panic!(
-        "cell {cell}: its tier-file transport was not retired after {RETIRE_ATTEMPTS_MAX} waits"
-    );
 }
 
 /// The custody of a cut: every value found queued, each dropped as the
@@ -1217,5 +1216,6 @@ impl WorkerInbox for NeverWait {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "test-only: real files and descriptors")]
+#[allow(clippy::disallowed_methods, reason = "test-only: an unlink of a fixture file")]
 #[path = "tier_retire_tests.rs"]
 mod tier_retire_tests;

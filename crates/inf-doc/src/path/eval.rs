@@ -25,7 +25,9 @@ use crate::cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
 use super::PathProgram;
-use super::program::{FilterPath, Op, filter_operand, read_op};
+use super::program::{
+    FilterPath, Op, SimpleStep, SimpleSteps, SinglePath, filter_operand, read_op,
+};
 
 /// Evaluation bounds (ADR-0217 D6). `max_matches` is a product limit
 /// (documented at S22): the pathological `$..*` over a 16 MiB document
@@ -1067,6 +1069,56 @@ fn refused_visit(refused: EvalError, nodes_visited: u64) -> VisitOutcome {
     }
 }
 
+/// One hop of a `Child`/`Index` chain: the value a step selects below `node`,
+/// or none, charged by the evaluator's own searches. Every walk of such a
+/// chain takes it, so the charge rule and the search have one copy.
+#[inline]
+fn hop<'a>(
+    step: SimpleStep<'_>,
+    node: MatchValue<'a>,
+    meter: &mut EntryMeter,
+) -> Result<Option<MatchValue<'a>>, EvalError> {
+    let found = match (step, node) {
+        (SimpleStep::Child(key), MatchValue::Obj(object)) => select_child(object, key, meter)?,
+        (SimpleStep::Index(index), MatchValue::Arr(array)) => select_index(array, index, meter)?,
+        (
+            SimpleStep::Child(_) | SimpleStep::Index(_),
+            MatchValue::Null
+            | MatchValue::Bool(_)
+            | MatchValue::I64(_)
+            | MatchValue::F64(_)
+            | MatchValue::Str(_)
+            | MatchValue::Obj(_)
+            | MatchValue::Arr(_),
+        ) => None,
+    };
+    Ok(found.map(|(_, child)| child))
+}
+
+impl SinglePath<'_> {
+    /// The value the path names below `root`, or none: [`eval`]'s one match,
+    /// its charge and its stop, with no frame and no match vector. No match
+    /// cap applies; a caller that has one holds it.
+    pub fn read<'a>(
+        self,
+        root: MatchValue<'a>,
+        meter: &mut EntryMeter,
+    ) -> Result<Option<MatchValue<'a>>, EvalError> {
+        let mut node = root;
+        for step in self.steps {
+            let before = meter.left;
+            let child = hop(step, node, meter);
+            // The planted canary reads every entry free.
+            if cfg!(inf_canary_single_uncharged) {
+                meter.left = before;
+            }
+            let Some(child) = child? else { return Ok(None) };
+            node = child;
+        }
+        Ok(Some(node))
+    }
+}
+
 /// The ADR-0043 D1 lane for `Child`/`Index` chains: direct cursor hops,
 /// no frames, no op re-decode — at most one match by construction.
 /// Accounting is item-for-item what the general loop would do (each
@@ -1074,7 +1126,7 @@ fn refused_visit(refused: EvalError, nodes_visited: u64) -> VisitOutcome {
 /// against the budget before it is consumed); `charge_tests` pins the
 /// equivalence across both lanes, at every budget and every limit.
 fn visit_simple<'a, F>(
-    steps: super::program::SimpleSteps<'_>,
+    steps: SimpleSteps<'_>,
     root: MatchValue<'a>,
     budget_nodes: u64,
     meter: &mut EntryMeter,
@@ -1087,26 +1139,8 @@ where
     let mut budget = budget_nodes;
     let mut nodes_visited: u64 = 0;
     for step in steps {
-        let child = match (step, node) {
-            (super::program::SimpleStep::Child(key), MatchValue::Obj(object)) => {
-                select_child(object, key, meter)
-            }
-            (super::program::SimpleStep::Index(index), MatchValue::Arr(array)) => {
-                select_index(array, index, meter)
-            }
-            (
-                super::program::SimpleStep::Child(_) | super::program::SimpleStep::Index(_),
-                MatchValue::Null
-                | MatchValue::Bool(_)
-                | MatchValue::I64(_)
-                | MatchValue::F64(_)
-                | MatchValue::Str(_)
-                | MatchValue::Obj(_)
-                | MatchValue::Arr(_),
-            ) => Ok(None),
-        };
-        let child = match child {
-            Ok(Some((_, child))) => child,
+        let child = match hop(step, node, meter) {
+            Ok(Some(child)) => child,
             // A failed hop is an empty match set — no item was produced, so
             // no node counts (the general loop's accounting, exactly).
             Ok(None) => return VisitOutcome { end: VisitEnd::Complete, nodes_visited },
@@ -1670,6 +1704,264 @@ mod ident_tests {
             let program = compile(path.as_bytes()).expect("compiles");
             hold_read_to_located(&program, &model::encode(&value).expect("encodes"));
         }
+    }
+}
+
+/// A one-value path's direct read against the evaluator: one value, one
+/// charge, one stop, whatever the document, the path and the meter.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: each walk starts its own meter")]
+mod single_tests {
+    use core::cell::Cell;
+
+    use inf_alloc::arena::{Arena, ArenaConfig};
+    use proptest::prelude::*;
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+
+    use super::{EntryMeter, EvalError, EvalLimits, PATH_WALK_ENTRIES_MAX, eval};
+    use crate::cursor::{MatchValue, ValueIdent};
+    use crate::model::{self, Value};
+    use crate::path::{PathProgram, SEGMENTS_MAX, compile};
+    use crate::{ArenaDoc, TapeDoc};
+
+    /// What the reads met, so none of it is vacuous.
+    #[derive(Default)]
+    struct Seen {
+        found: Cell<u64>,
+        missed: Cell<u64>,
+        stopped: Cell<u64>,
+        general: Cell<u64>,
+    }
+
+    impl Seen {
+        fn assert_engaged(&self) {
+            for (what, count) in [
+                ("found", &self.found),
+                ("missed", &self.missed),
+                ("stopped", &self.stopped),
+                ("general", &self.general),
+            ] {
+                assert!(count.get() > 0, "VACUOUS: no read was {what}");
+            }
+        }
+    }
+
+    fn bump(count: &Cell<u64>) {
+        count.set(count.get() + 1);
+    }
+
+    /// One read under `entries_max` by each: what it answered, by identity,
+    /// and what it left of its meter.
+    type Read = (Result<Vec<ValueIdent>, EvalError>, u64);
+
+    fn direct(program: &PathProgram, root: MatchValue<'_>, entries_max: u64) -> Option<Read> {
+        let mut meter = EntryMeter::with_limit(entries_max);
+        let read = program.single()?.read(root, &mut meter);
+        Some((read.map(|value| value.iter().map(MatchValue::ident).collect()), meter.left()))
+    }
+
+    fn evaluated(program: &PathProgram, root: MatchValue<'_>, entries_max: u64) -> Read {
+        let mut meter = EntryMeter::with_limit(entries_max);
+        let read = eval(program, root, &EvalLimits::default(), &mut meter);
+        (read.map(|kept| kept.values().iter().map(MatchValue::ident).collect()), meter.left())
+    }
+
+    fn assert_alike(at: &str, direct: &Read, evaluated: &Read) {
+        assert_eq!(direct.0, evaluated.0, "{at}: a one-value read is the evaluator's");
+        assert_eq!(direct.1, evaluated.1, "{at}: a one-value read is charged as the evaluator's");
+    }
+
+    /// Holds `path`'s direct read to the evaluator on `doc`, in both its
+    /// forms, under every meter up to what the whole read takes. A path of
+    /// one-value steps has the read; what else has it answers alike too.
+    fn hold(path: &str, one_value: bool, doc: &Value, seen: &Seen) {
+        let program = compile(path.as_bytes()).expect("compiles");
+        let bytes = model::encode(doc).expect("encodes");
+        let tape = TapeDoc::from_bytes(&bytes).expect("a valid document");
+        let mut arena = Arena::new(ArenaConfig::default());
+        let built = ArenaDoc::from_tape(&tape, &mut arena).expect("morphs");
+        for (form, root) in [("tape", tape.root()), ("arena", built.root_value(&arena))] {
+            let at = format!("{path} on the {form} of {doc:?}");
+            let evaluator = evaluated(&program, root, PATH_WALK_ENTRIES_MAX);
+            let Some(whole) = direct(&program, root, PATH_WALK_ENTRIES_MAX) else {
+                assert!(!one_value, "{at}: a path of one-value steps has its direct read");
+                bump(&seen.general);
+                continue;
+            };
+            assert_alike(&at, &whole, &evaluator);
+            let missed = whole.0.as_ref().is_ok_and(Vec::is_empty);
+            bump(if missed { &seen.missed } else { &seen.found });
+            for entries_max in 0..PATH_WALK_ENTRIES_MAX - whole.1 {
+                let short = direct(&program, root, entries_max).expect("classed alike");
+                assert_eq!(short.0, Err(EvalError::TooManyEntries), "{at}: {entries_max} entries");
+                assert_alike(&at, &short, &evaluated(&program, root, entries_max));
+                bump(&seen.stopped);
+            }
+        }
+        built.free(&mut arena);
+    }
+
+    /// Member names, a repeated one among them by the draws alone: the empty
+    /// name, one that takes escapes in either quote, one past a compare's
+    /// block, and one in two bytes a character.
+    const NAMES: [&str; 6] = [
+        "a",
+        "b",
+        "",
+        "q\"'\\\n",
+        "a name longer than the sixty-four bytes one compare is charged, by some",
+        "\u{e9}",
+    ];
+
+    /// `name` as a selector: by shorthand where it has one, quoted, or every
+    /// character by its `\uXXXX` escape.
+    fn named(name: &str, spelling: u8) -> String {
+        let escaped = |unit: u16| format!("\\u{unit:04x}");
+        match spelling % 3 {
+            0 if matches!(name, "a" | "b" | "\u{e9}") => format!(".{name}"),
+            0 | 1 => {
+                let quoted = name.replace('\\', "\\\\").replace('\'', "\\'");
+                format!("['{}']", quoted.replace('\n', "\\n"))
+            }
+            _ => format!("[\"{}\"]", name.encode_utf16().map(escaped).collect::<String>()),
+        }
+    }
+
+    /// One step's draws: which of its kinds, which child, how it is written.
+    type Pick = (u8, u8, u8);
+
+    /// A path drawn against `doc`: most steps take a child the walk is at,
+    /// so it goes deep; the rest name what may not be there, step into a
+    /// scalar, or are a wildcard. Answers its text and whether it holds none.
+    fn drawn(doc: &Value, picks: &[Pick]) -> (String, bool) {
+        let (mut path, mut one_value, mut at) = ("$".to_string(), true, Some(doc));
+        for &(kind, child, spelling) in picks {
+            let nth = usize::from(child);
+            let step = match (kind, at) {
+                (0, _) => {
+                    one_value = false;
+                    path.push_str("[*]");
+                    None
+                }
+                (1, _) => {
+                    path.push_str(&named(NAMES[nth % NAMES.len()], spelling));
+                    None
+                }
+                (2, _) => {
+                    path.push_str(&format!("[{}]", i64::from(child % 12) - 6));
+                    None
+                }
+                (_, Some(Value::Obj(members))) if !members.is_empty() => {
+                    let name = &members[nth % members.len()].0;
+                    path.push_str(&named(name, spelling));
+                    members.iter().find(|member| member.0 == *name).map(|member| &member.1)
+                }
+                (_, Some(Value::Arr(items))) if !items.is_empty() => {
+                    let ordinal = nth % items.len();
+                    let from_end = if spelling % 2 == 0 { 0 } else { items.len() as i64 };
+                    path.push_str(&format!("[{}]", ordinal as i64 - from_end));
+                    Some(&items[ordinal])
+                }
+                (_, _) => {
+                    path.push_str(".a");
+                    None
+                }
+            };
+            at = step;
+        }
+        (path, one_value)
+    }
+
+    fn arb_doc() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(Value::I64),
+            Just(Value::F64(0.5)),
+            "[ab]{0,3}".prop_map(Value::Str),
+        ];
+        leaf.prop_recursive(5, 48, 5, |inner| {
+            let member = (0..NAMES.len(), inner.clone());
+            let member = member.prop_map(|(name, value)| (NAMES[name].to_string(), value));
+            prop_oneof![
+                prop::collection::vec(inner, 0..5).prop_map(Value::Arr),
+                prop::collection::vec(member, 0..6).prop_map(Value::Obj),
+            ]
+        })
+    }
+
+    /// The document and the path each edge names.
+    fn edges() -> Vec<(Value, String, bool)> {
+        let text = |json: &str| {
+            let bytes = crate::JsonParser::new().parse(json.as_bytes()).expect("fixture");
+            model::from_cursor(TapeDoc::from_bytes(&bytes).expect("validates").root())
+        };
+        let member = |name: &str, value| (name.to_string(), value);
+        let twice = Value::Obj(vec![
+            member("a", Value::I64(1)),
+            member("a", Value::Arr(vec![Value::I64(2)])),
+            member("b", Value::I64(3)),
+        ]);
+        let row = |doc: &Value, path: &str, one_value| (doc.clone(), path.to_string(), one_value);
+        let nested = text(r#"{"s":7,"three":[1,"x",{"k":null}],"o":{"p":{"q":2}}}"#);
+        let mut rows = vec![
+            row(&twice, "$.a", true),
+            row(&twice, "$.a[0]", true),
+            row(&twice, "$.b", true),
+            row(&nested, "$", true),
+            row(&nested, "$['\\u0074hree'][0]", true),
+            row(&nested, "$.three[-1].k", true),
+            row(&nested, "$.three[-3]", true),
+            row(&nested, "$.three[-9]", true),
+            row(&nested, "$.three[9]", true),
+            row(&nested, "$.three[9223372036854775807]", true),
+            row(&nested, "$.three[-9223372036854775808]", true),
+            row(&nested, "$.three[4294967296]", true),
+            row(&nested, "$.o.none.q", true),
+            row(&nested, "$.s.p", true),
+            row(&nested, "$.s[0]", true),
+            row(&nested, "$.o[0]", true),
+            row(&nested, "$.three.k", true),
+            row(&nested, "$.three[*]", false),
+            row(&nested, "$.o.*.q", false),
+        ];
+        // A name's length passes one byte of the program at 128.
+        for length in [127, 128, 4_000] {
+            let name = "n".repeat(length);
+            let named = Value::Obj(vec![member("n", Value::Null), member(&name, Value::I64(5))]);
+            rows.push((named.clone(), format!("$.{name}"), true));
+            rows.push((named, format!("$.{name}n"), true));
+        }
+        for steps in [1, SEGMENTS_MAX - 1, SEGMENTS_MAX] {
+            let deep = (0..steps).fold(Value::I64(9), |inner, _| Value::Arr(vec![inner]));
+            rows.push((deep, format!("${}", "[0]".repeat(steps)), true));
+        }
+        rows
+    }
+
+    #[test]
+    fn a_single_path_reads_as_the_evaluator() {
+        let edge = Seen::default();
+        for (doc, path, one_value) in edges() {
+            hold(&path, one_value, &doc, &edge);
+        }
+        edge.assert_engaged();
+        let past = format!("${}", "[0]".repeat(SEGMENTS_MAX + 1));
+        assert!(compile(past.as_bytes()).is_err(), "a step past the cap compiles to no program");
+
+        // The canaries' planted reds would write their seeds into the tree.
+        let config = ProptestConfig { cases: 512, failure_persistence: None, ..Default::default() };
+        let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+        let picks = prop::collection::vec((0..12u8, any::<u8>(), any::<u8>()), 0..6);
+        let drawn_seen = Seen::default();
+        TestRunner::new_with_rng(config, rng)
+            .run(&(arb_doc(), picks), |(doc, picks)| {
+                let (path, one_value) = drawn(&doc, &picks);
+                hold(&path, one_value, &doc, &drawn_seen);
+                Ok(())
+            })
+            .expect("a one-value path reads as the evaluator does");
+        drawn_seen.assert_engaged();
     }
 }
 

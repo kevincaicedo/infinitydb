@@ -57,6 +57,8 @@
 )]
 
 pub mod backfill;
+#[cfg(test)]
+mod boot_order;
 pub mod bootstorm;
 mod census;
 pub mod coldstorm;
@@ -539,3 +541,7 @@ mod dst_build {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;
