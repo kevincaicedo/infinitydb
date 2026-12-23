@@ -141,7 +141,7 @@ fn a_plain_set_of_a_proven_source_is_never_a_measurement() {
 /// A load that began under the rows fails their run, whose figures are
 /// written; a run that overrode its env-check says it and stands as it was.
 #[test]
-fn others_on_the_cores_after_the_rows_fail_a_run_whose_env_check_passed() {
+fn others_beside_the_node_after_the_rows_fail_a_run_whose_env_check_passed() {
     let gates = [gate("any", false)];
     let mut m = Measurements::new();
     m.set("probe:value", 0.5);
@@ -152,14 +152,16 @@ fn others_on_the_cores_after_the_rows_fail_a_run_whose_env_check_passed() {
         let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
         (result, std::fs::read_to_string(dir.join("report.md")).unwrap())
     };
-    let shared = |ok| EnvFacts { ok, foreign_load_after: ProbeResult::Fail("rustc 9 %".into()) };
+    let shared = |ok| EnvFacts::read(ok, ProbeResult::Fail("rustc 0.90".into()));
     let (result, body) = report_of(&shared(true), "shared");
-    let why = result.expect_err("the cores were shared");
-    assert!(why.contains("the measured cores were shared as the rows ended: rustc 9 %"), "{why}");
+    let why = result.expect_err("the box was shared");
+    assert!(why.contains("the box was shared as the rows ended: rustc 0.90"), "{why}");
     assert!(body.contains("INCOMPLETE / FAILED") && body.contains("| 0.50 |"), "{body}");
     let (result, body) = report_of(&shared(false), "overridden");
     assert_eq!(result, Ok(()));
-    assert!(body.contains("foreign load after the rows: rustc 9 %"), "{body}");
-    assert_eq!(report_of(&EnvFacts::quiet(), "quiet").0, Ok(()));
+    assert!(body.contains("foreign load after the rows: rustc 0.90"), "{body}");
+    let (result, body) = report_of(&EnvFacts::quiet(), "quiet");
+    assert_eq!(result, Ok(()));
+    assert!(body.contains("foreign load after the rows: others took 0.21 of 24 CPUs"), "{body}");
     std::fs::remove_dir_all(root).unwrap();
 }

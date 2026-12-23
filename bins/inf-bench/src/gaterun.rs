@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
-use crate::contention::{self, MeasuredCores};
+use crate::contention::{self, MeasuredNode};
 use crate::envcheck;
 use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
@@ -266,6 +266,19 @@ pub(crate) fn serve(
         .map_err(|e| format!("boot on port {port}: {e}"))
 }
 
+/// What a harness says to a node where a campaign's own arguments do not.
+fn unsaid_args(extra: &[&str]) -> Vec<String> {
+    let mut args = Vec::new();
+    // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
+    // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
+    // a campaign measuring the shipped first boot forwards `--device-probe
+    // auto` itself.
+    if !extra.contains(&"--device-probe") {
+        args.extend(["--device-probe".to_owned(), "off".to_owned()]);
+    }
+    args
+}
+
 /// Spawns infinityd without waiting for it: the guard and the spawn
 /// instant, from which a caller times its own readiness.
 pub(crate) fn launch_infinityd(
@@ -276,13 +289,8 @@ pub(crate) fn launch_infinityd(
     let port = free_port();
     let mut cmd = ServerCommand::new(bin)?;
     cmd.args(&["--port", &port.to_string(), "--cells", &cells.to_string()]);
-    // M4.5-S42 (ADR-0091 D4): a harness spawn never probes silently — arms
-    // are explicit (`copy_probe_file`, `--barrier-class`, `--model-absent`);
-    // a campaign measuring the shipped first boot forwards `--device-probe
-    // auto` itself.
-    if !extra.contains(&"--device-probe") {
-        cmd.args(&["--device-probe", "off"]);
-    }
+    let unsaid = unsaid_args(extra);
+    cmd.args(&unsaid.iter().map(String::as_str).collect::<Vec<_>>());
     cmd.args(extra).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
     // nulled in every sighting): INF_GATERUN_STDERR_DIR=<dir> captures
@@ -603,9 +611,9 @@ pub(crate) fn load_gates(flags: &Flags, milestone: &str) -> Result<Vec<gates::Ga
 
 /// The env-check refusal shared by every gate campaign (M0-S18 AC):
 /// `--unsafe-env` records the violation and continues, explicitly
-/// non-citation-grade. `cores` are those the campaign's node runs on.
-pub(crate) fn env_gate(flags: &Flags, cores: MeasuredCores) -> Result<EnvGate, String> {
-    let env_verdict = envcheck::env_check(flags.bool("allow-dirty"), &cores);
+/// non-citation-grade. `node` is the one whose figures the campaign reads.
+pub(crate) fn env_gate(flags: &Flags, node: MeasuredNode) -> Result<EnvGate, String> {
+    let env_verdict = envcheck::env_check(flags.bool("allow-dirty"), &node);
     let env_ok = env_verdict.is_ok();
     if let Err(e) = env_verdict {
         if !flags.bool("unsafe-env") {
@@ -615,15 +623,15 @@ pub(crate) fn env_gate(flags: &Flags, cores: MeasuredCores) -> Result<EnvGate, S
         }
         eprintln!("gate-run: CONTINUING WITH FAILED ENV-CHECK — results are not citation-grade");
     }
-    Ok(EnvGate { ok: env_ok, cores })
+    Ok(EnvGate { ok: env_ok, node })
 }
 
-/// A passed or overridden env-check, and the cores it read, which
-/// [`finish_report`] reads again once the rows ended: a load that began
-/// under them is in their figures.
+/// A passed or overridden env-check, and the node it was read for:
+/// [`finish_report`] reads the box again once the rows ended, for a load
+/// that began under them is in their figures.
 pub(crate) struct EnvGate {
     ok: bool,
-    cores: MeasuredCores,
+    node: MeasuredNode,
 }
 
 impl EnvGate {
@@ -631,29 +639,35 @@ impl EnvGate {
         self.ok
     }
 
-    pub(crate) fn cores(&self) -> &MeasuredCores {
-        &self.cores
+    pub(crate) fn node(&self) -> &MeasuredNode {
+        &self.node
     }
 
-    /// The box before the rows, and who is on the measured cores now that
-    /// no node and no generator runs.
+    /// The box before the rows, and who else runs on it now that they ended.
     fn after_rows(&self) -> EnvFacts {
-        let probe = contention::collect::foreign_load(self.cores.clone());
-        EnvFacts { ok: self.ok, foreign_load_after: envcheck::Probe::check(&probe) }
+        let probe = contention::collect::foreign_load(self.node.clone());
+        let foreign_load_after = envcheck::ProbeOutcome::of(&probe);
+        EnvFacts { ok: self.ok, foreign_load_after }
     }
 }
 
 /// What a report says of the box.
 struct EnvFacts {
     ok: bool,
-    foreign_load_after: envcheck::ProbeResult,
+    foreign_load_after: envcheck::ProbeOutcome,
 }
 
 #[cfg(test)]
 impl EnvFacts {
-    /// An env-check that passed, and nobody else on the cores after the rows.
+    /// An env-check that passed, and a quiet box after the rows.
     fn quiet() -> EnvFacts {
-        EnvFacts { ok: true, foreign_load_after: envcheck::ProbeResult::Pass }
+        EnvFacts::read(true, envcheck::ProbeResult::Pass)
+    }
+
+    fn read(ok: bool, result: envcheck::ProbeResult) -> EnvFacts {
+        let figure = Some("others took 0.21 of 24 CPUs".to_owned());
+        let foreign_load_after = envcheck::ProbeOutcome { name: "foreign-load", result, figure };
+        EnvFacts { ok, foreign_load_after }
     }
 }
 
@@ -936,7 +950,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     let reference_box = flags.bool("reference-box");
 
     // 1. env-check refusal (M0-S18 AC).
-    let env = env_gate(flags, MeasuredCores::of(flags, cells)?)?;
+    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
 
     let mut m = Measurements::new();
     if !env.ok() {

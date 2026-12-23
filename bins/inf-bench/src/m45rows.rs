@@ -49,7 +49,7 @@
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
-use crate::contention::MeasuredCores;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, median, scrape_cells, spawn_infinityd,
     sum_field,
@@ -205,7 +205,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         return index_rows::smoke(&infinityd, &data_root, &gates_list);
     }
 
-    let env = env_gate(flags, MeasuredCores::of(flags, cells)?)?;
+    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
     // Admission before any row (the S35 2026-08-21 lesson: three
     // "binding" FUA arms wrote to tmpfs behind a note): a binding run or
     // a FUA arm on a memory filesystem refuses here.
@@ -1114,7 +1114,8 @@ const S36_OFFERED_ACHIEVED_MIN: f64 = 0.9;
 /// the 50 ms bar binds at the comparators' rate (ADR-0088 D9), so a leg
 /// offered less, or one that sent under [`S36_OFFERED_ACHIEVED_MIN`] of what
 /// it was offered, answers why its figure is not the bar's.
-fn offered_rate_max_ms(offered: u64, achieved: f64, max_us: f64) -> Result<f64, String> {
+fn offered_rate_max_ms(offered: u64, leg: &S36Leg) -> Result<f64, String> {
+    let (achieved, max_ms) = (leg.ops_per_sec, leg.max_us / 1000.0);
     if offered < S36_DEFAULT_OFFERED_OPS {
         return Err(format!(
             "offered {offered} ops/s, under the comparators' {S36_DEFAULT_OFFERED_OPS}"
@@ -1122,12 +1123,11 @@ fn offered_rate_max_ms(offered: u64, achieved: f64, max_us: f64) -> Result<f64, 
     }
     if achieved < S36_OFFERED_ACHIEVED_MIN * offered as f64 {
         return Err(format!(
-            "sent {achieved:.0} of {offered} ops/s offered; the leg's worst of {:.1} ms is a \
-             saturation figure",
-            max_us / 1000.0
+            "sent {achieved:.0} of {offered} ops/s offered; the leg's worst of {max_ms:.1} ms is a \
+             saturation figure"
         ));
     }
-    Ok(max_us / 1000.0)
+    Ok(max_ms)
 }
 
 /// One S36 write leg's facts.
@@ -1268,7 +1268,7 @@ fn s36_device_budget_row(
     m.set("s36:server_cpu_pct", device.cpu_pct);
     m.set("s36:everysec_tmpfs_ops_per_sec", control.ops_per_sec);
     m.set("s36:everysec_vs_tmpfs_x", device.ops_per_sec / control.ops_per_sec.max(1.0));
-    match offered_rate_max_ms(offered, paced.ops_per_sec, paced.max_us) {
+    match offered_rate_max_ms(offered, &paced) {
         Ok(max_ms) => m.set("s36:max_ms_offered_rate", max_ms),
         Err(why) => {
             m.note(format!("s36: the 50 ms bar was not read and its gate is UNMEASURED: {why}"));
@@ -1731,19 +1731,26 @@ fn write_leg(
 }
 
 #[cfg(test)]
-mod offered_rate_tests {
-    use super::{S36_DEFAULT_OFFERED_OPS, offered_rate_max_ms};
+mod tests {
+    use super::*;
+
+    fn leg(ops_per_sec: f64, max_us: f64) -> S36Leg {
+        let (p99_us, cpu_pct, parked, write_stall_p99_us) = (0.0, 0.0, 0, 0);
+        S36Leg { ops_per_sec, p99_us, max_us, cpu_pct, parked, write_stall_p99_us }
+    }
 
     /// The bar is read at the comparators' rate or above it, and only where
     /// the leg sent it: at its edges, and never for a leg under either.
     #[test]
     fn the_bar_is_read_at_the_comparators_rate_alone() {
         let rate = S36_DEFAULT_OFFERED_OPS;
-        assert_eq!(offered_rate_max_ms(rate, 90_000.0, 6_300.0), Ok(6.3));
-        assert_eq!(offered_rate_max_ms(2 * rate, 200_000.0, 51_000.0), Ok(51.0));
-        let why = offered_rate_max_ms(rate - 1, 99_999.0, 1_000.0).expect_err("a lower rate");
-        assert!(why.contains("offered 99999 ops/s"), "{why}");
-        let why = offered_rate_max_ms(rate, 89_999.0, 1_000.0).expect_err("a rate not sent");
-        assert!(why.contains("sent 89999 of 100000"), "{why}");
+        assert_eq!(offered_rate_max_ms(rate, &leg(90_000.0, 6_300.0)), Ok(6.3));
+        assert_eq!(offered_rate_max_ms(2 * rate, &leg(200_000.0, 51_000.0)), Ok(51.0));
+        let refused = |offered, leg: &S36Leg, said: &str| {
+            let why = offered_rate_max_ms(offered, leg).expect_err(said);
+            assert!(why.contains(said), "{why}");
+        };
+        refused(rate - 1, &leg(99_999.0, 1_000.0), "offered 99999 ops/s");
+        refused(rate, &leg(89_999.0, 1_000.0), "sent 89999 of 100000");
     }
 }

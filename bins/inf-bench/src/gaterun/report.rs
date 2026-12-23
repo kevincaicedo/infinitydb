@@ -79,7 +79,7 @@ pub(crate) fn finish_report(
     finish(milestone, gates, m, &env, reference_box, artifacts_root, header_facts)
 }
 
-/// Others on the measured cores after the rows fail a run whose env-check
+/// Others beside the node after the rows fail a run whose env-check
 /// passed; the figures are written all the same. A run that overrode its
 /// env-check is not citable already and only says so.
 pub(super) fn finish(
@@ -104,12 +104,12 @@ pub(super) fn finish(
     let (generator_report, generator_error) = m.generator_verdict(milestone);
     let mut failures = m.failures.clone();
     failures.extend(generator_error);
-    let after = match &env.foreign_load_after {
-        ProbeResult::Pass => "none over the bound".into(),
+    let after = match &env.foreign_load_after.result {
+        ProbeResult::Pass => env.foreign_load_after.detail().to_owned(),
         ProbeResult::Skipped(why) => format!("not read ({why})"),
         ProbeResult::Fail(why) => {
             if env.ok {
-                failures.push(format!("the measured cores were shared as the rows ended: {why}"));
+                failures.push(format!("the box was shared as the rows ended: {why}"));
             }
             why.clone()
         }

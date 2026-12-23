@@ -1,102 +1,131 @@
-use super::collect::{thread_time, threads};
+use super::collect::{blind, ran_by_cpu, ran_in, thread, threads};
 use super::*;
 
 const HARNESS: u32 = 100;
 const SECOND: u64 = 1_000_000_000;
 
-fn thread(pid: u32, parent: u32, command: &str, cpu: usize, ran_ns: u64) -> ThreadTime {
-    ThreadTime { pid, parent, command: command.into(), kernel: false, cpu, ran_ns }
+fn at(pid: u32, parent: u32, command: &str) -> Thread {
+    let command = command.into();
+    Thread { pid, parent, command, kernel: false, ran_ns: 7 * SECOND, bound: Vec::new() }
 }
 
-/// A window of 1 s: each `(thread id, thread, its run time in the window)`,
-/// over the harness itself.
-fn window(ran: &[(u32, ThreadTime, u64)]) -> Window {
-    let harness = thread(HARNESS, 1, "inf-bench", 0, 5 * SECOND);
+fn bound(pid: u32, parent: u32, command: &str, cpus: &[usize]) -> Thread {
+    Thread { bound: cpus.to_vec(), ..at(pid, parent, command) }
+}
+
+/// A window of 1 s on 24 CPUs: each `(thread id, thread, its run time in the
+/// window)`, over the harness, and no process that ended in it.
+fn window(ran: &[(u32, Thread, u64)]) -> Window {
+    let harness = at(HARNESS, 90, "inf-bench");
     let mut before = Threads::from([(HARNESS, harness.clone())]);
     let mut after = Threads::from([(HARNESS, harness)]);
     for (id, was, delta) in ran {
         before.insert(*id, was.clone());
-        after.insert(*id, ThreadTime { ran_ns: was.ran_ns + delta, ..was.clone() });
+        after.insert(*id, Thread { ran_ns: was.ran_ns + delta, ..was.clone() });
     }
-    Window { before, after, window_ns: SECOND, harness: HARNESS }
+    let ran_ns = ran.iter().map(|(_, _, delta)| delta).sum();
+    Window { before, after, window_ns: SECOND, ran_ns, cpus: 24, harness: HARNESS }
 }
 
-fn check(cores: MeasuredCores, window: Window) -> ProbeResult {
-    ForeignLoad { cores, window: Reading::Value(window) }.check()
-}
-
-fn cells() -> MeasuredCores {
-    MeasuredCores::Pinned(vec![4, 5, 6, 7])
-}
-
-/// The case the probe exists for: a server left on one cell's core at 4 % of
-/// it. The mean over four cores would read 1 %.
-#[test]
-fn a_server_left_on_one_cells_core_is_refused_and_named() {
-    let left = thread(900, 1, "infinityd", 5, 7 * SECOND);
-    let ProbeResult::Fail(why) = check(cells(), window(&[(901, left, SECOND / 25)])) else {
-        panic!("4 % of a cell's core is over the bound")
+/// The probe over `node`, on cores of an even CPU and the odd one after it.
+fn probe(node: MeasuredNode, window: Window) -> ForeignLoad {
+    let cells = match &node {
+        MeasuredNode::Pinned(cpus) => cpus.clone(),
+        MeasuredNode::Floating => Vec::new(),
     };
-    assert!(why.contains("others take 4.0 % of CPU 5"), "{why}");
-    assert!(why.contains("infinityd (pid 900) 4.0 %"), "{why}");
+    let beside = cells.iter().flat_map(|&cell| [(cell + 1, cell), (cell, cell)]).collect();
+    ForeignLoad { node, beside, window: Reading::Value(window) }
 }
 
-#[test]
-fn the_bound_itself_passes_and_threads_of_one_core_add() {
-    let one = |id| (id, thread(id, 1, "a", 5, 0), SECOND / 100);
-    assert_eq!(check(cells(), window(&[one(900), one(901)])), ProbeResult::Pass);
-    let ProbeResult::Fail(why) = check(cells(), window(&[one(900), one(901), one(902)])) else {
-        panic!("three threads of 1 % on one core")
-    };
-    assert!(why.contains("others take 3.0 %"), "{why}");
+fn pinned() -> MeasuredNode {
+    MeasuredNode::Pinned(vec![4, 6, 8, 10])
 }
 
-/// Another core's load, the harness's own node, and the kernel's threads are
-/// not others on the measured cores.
+fn refusal(node: MeasuredNode, window: Window) -> String {
+    match probe(node, window).check() {
+        ProbeResult::Fail(why) => why,
+        passed @ (ProbeResult::Pass | ProbeResult::Skipped(_)) => panic!("{passed:?}"),
+    }
+}
+
+fn passes(node: MeasuredNode, window: Window) {
+    assert_eq!(probe(node, window).check(), ProbeResult::Pass);
+}
+
+/// The case the probe exists for: a node an earlier leg left behind, bound to
+/// the next one's CPUs. It idles in the window and wakes with the rows.
 #[test]
-fn what_is_not_foreign_or_not_there_is_not_counted() {
-    let elsewhere = (900, thread(900, 1, "rustc", 8, 0), SECOND);
-    let node = (200, thread(200, HARNESS, "infinityd", 5, 0), SECOND);
-    let under_it = (300, thread(300, 200, "sh", 5, 0), SECOND);
-    let kernel = ThreadTime { kernel: true, ..thread(12, 2, "kworker/5:1", 5, 0) };
-    let ran = [elsewhere, node, under_it, (12, kernel, SECOND)];
-    assert_eq!(check(cells(), window(&ran)), ProbeResult::Pass);
+fn an_idle_thread_bound_beside_a_cell_is_refused_and_named() {
+    let left = [(900, at(900, 1, "infinityd"), 0), (901, bound(900, 1, "cell-1", &[6]), 0)];
+    let why = refusal(pinned(), window(&left));
+    assert_eq!(why, "infinityd (pid 900) is bound to CPU 6, a cell's own");
+    let sibling = [(900, bound(900, 1, "stress", &[7, 16]), 0)];
+    let why = refusal(pinned(), window(&sibling));
+    assert_eq!(why, "stress (pid 900) is bound to CPU 7, a cell's sibling");
+    passes(MeasuredNode::Floating, window(&sibling));
+}
+
+/// Bound elsewhere, or bound beside a cell and ours, the kernel's, or waiting
+/// for the harness it started.
+#[test]
+fn who_may_be_bound_is_not_refused() {
+    let elsewhere = (900, bound(900, 1, "stress", &[0, 1, 16]), 0);
+    let node = (200, bound(200, HARNESS, "infinityd", &[4]), SECOND);
+    let under_it = (300, bound(300, 200, "sh", &[4]), SECOND);
+    let kernel = (12, Thread { kernel: true, ..bound(12, 2, "kworker/4:1", &[4]) }, SECOND);
+    let shell = (90, bound(90, 80, "bash", &[4, 5]), 0);
+    let above = (80, bound(80, 1, "sshd", &[4, 5]), 0);
+    passes(pinned(), window(&[elsewhere, node, under_it, kernel, shell, above]));
+}
+
+/// Half a CPU of the whole box, on whichever CPUs, and by however many.
+#[test]
+fn others_time_is_refused_over_half_a_cpu() {
+    let of = |pid, ran_ns| (pid, at(pid, 1, "rustc"), ran_ns);
+    passes(pinned(), window(&[of(900, SECOND / 4), of(901, SECOND / 4)]));
+    let over = window(&[of(900, SECOND / 4), of(901, SECOND / 4), of(902, SECOND / 100)]);
+    let why = refusal(pinned(), over.clone());
+    assert!(why.starts_with("others took 0.51 of 24 CPUs: "), "{why}");
+    assert!(why.ends_with("; the most is 0.5"), "{why}");
+    assert_eq!(refusal(MeasuredNode::Floating, over), why);
+}
+
+/// A thread that is in neither read is in the CPUs' run time alone, less what
+/// the harness, its node and the kernel ran.
+#[test]
+fn a_process_that_ended_in_the_window_is_counted() {
+    let node = (200, at(200, HARNESS, "infinityd"), 2 * SECOND);
+    let kernel = (12, Thread { kernel: true, ..at(12, 2, "kworker/4:1") }, SECOND);
+    let ran = window(&[node, kernel, (900, at(900, 1, "bash"), SECOND / 10)]);
+    passes(pinned(), ran.clone());
+    let why = refusal(pinned(), Window { ran_ns: ran.ran_ns + SECOND, ..ran });
+    let named = "others took 1.10 of 24 CPUs: bash (pid 900) 0.10, ended in it 1.00";
+    assert!(why.starts_with(named), "{why}");
 }
 
 /// A run time before the window is not the window's; a thread born in it is
 /// charged whole, and so is one that took a dead thread's id.
 #[test]
 fn only_the_windows_time_is_read() {
-    let old = (900, thread(900, 1, "old", 5, 60 * SECOND), 0);
-    assert_eq!(check(cells(), window(std::slice::from_ref(&old))), ProbeResult::Pass);
+    let old = (900, at(900, 1, "old"), 0);
+    passes(pinned(), window(std::slice::from_ref(&old)));
     let mut born = window(&[]);
-    born.after.insert(901, thread(901, 1, "rustc", 5, SECOND / 10));
-    assert!(matches!(check(cells(), born), ProbeResult::Fail(_)));
+    born.after.insert(901, at(901, 1, "rustc"));
+    assert!(refusal(pinned(), born).contains("rustc (pid 901) 7.00"));
     let mut reused = window(&[old]);
-    reused.after.insert(900, thread(950, 1, "new", 5, SECOND / 10));
-    assert!(matches!(check(cells(), reused), ProbeResult::Fail(_)));
+    reused.after.insert(900, at(950, 1, "new"));
+    assert!(refusal(pinned(), reused).contains("new (pid 950) 7.00"));
 }
 
-/// A node that floats is judged by the mean of its mask.
+/// A pass says what it read, the largest first and at most three of them.
 #[test]
-fn a_floating_node_is_judged_by_the_mean() {
-    let floating = MeasuredCores::Floating((0..24).collect());
-    let busy = |cores: u64| (900, thread(900, 1, "rustc", 5, 0), cores * SECOND / 4);
-    assert_eq!(check(floating.clone(), window(&[busy(1)])), ProbeResult::Pass);
-    let ProbeResult::Fail(why) = check(floating, window(&[busy(2)])) else {
-        panic!("half a core of 24 is 2.08 %")
-    };
-    assert!(why.contains("2.1 % of the node's 24 CPUs"), "{why}");
-}
-
-/// The largest is named first, at most three of them.
-#[test]
-fn a_refusal_names_the_largest_first() {
-    let of = |pid, name, parts| (pid, thread(pid, 1, name, 5, 0), SECOND / parts);
+fn a_pass_names_the_largest_first() {
+    let of = |pid, name, parts| (pid, at(pid, 1, name), SECOND / parts);
     let ran = [of(901, "one", 100), of(902, "ten", 10), of(903, "two", 50), of(904, "five", 20)];
-    let ProbeResult::Fail(why) = check(cells(), window(&ran)) else { panic!("18 % of a core") };
-    let named = "ten (pid 902) 10.0 %, five (pid 904) 5.0 %, two (pid 903) 2.0 % of one CPU";
-    assert!(why.ends_with(named), "{why}");
+    let probe = probe(pinned(), window(&ran));
+    let named = "others took 0.18 of 24 CPUs: ten (pid 902) 0.10, five (pid 904) 0.05, \
+                 two (pid 903) 0.02";
+    assert_eq!((probe.check(), probe.figure().as_deref()), (ProbeResult::Pass, Some(named)));
 }
 
 /// The walk reads this process's threads by id, each once and with its run
@@ -107,7 +136,7 @@ fn the_walk_reads_this_processes_threads_and_the_kernels() {
     let harness = std::process::id();
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let other = std::thread::spawn(move || wait.recv().is_err());
-    let read = threads();
+    let read = threads(&[0]);
     drop(go);
     assert!(other.join().expect("the other thread"), "it outlived the walk");
     let own: Vec<_> = read.iter().filter(|(_, t)| t.pid == harness).collect();
@@ -117,44 +146,73 @@ fn the_walk_reads_this_processes_threads_and_the_kernels() {
 }
 
 #[test]
-fn no_core_and_no_window_are_skipped() {
-    let empty = MeasuredCores::Floating(Vec::new());
-    assert!(matches!(check(empty, window(&[])), ProbeResult::Skipped(_)));
+fn a_window_nobody_could_read_is_skipped() {
     let unmoved = Window { window_ns: 0, ..window(&[]) };
-    assert!(matches!(check(cells(), unmoved), ProbeResult::Skipped(_)));
+    assert!(matches!(probe(pinned(), unmoved).check(), ProbeResult::Skipped(_)));
+    let window = Reading::Unavailable("linux-only".into());
+    let unread = ForeignLoad { window, ..probe(pinned(), self::window(&[])) };
+    assert_eq!(unread.check(), ProbeResult::Skipped("linux-only".into()));
+    assert_eq!(unread.figure(), None);
 }
 
+/// A walk that saw this process alone would find nobody else on any box.
 #[test]
-fn a_window_nobody_could_read_is_skipped() {
-    let window = Reading::Unavailable("linux-only".into());
-    let probe = ForeignLoad { cores: cells(), window };
-    assert_eq!(probe.check(), ProbeResult::Skipped("linux-only".into()));
+fn a_walk_that_cannot_see_the_box_says_so() {
+    let walk = |seen: &[(u32, u64)]| -> Threads {
+        let thread = |&(pid, ran_ns): &(u32, u64)| (pid, Thread { ran_ns, ..at(pid, 0, "a") });
+        seen.iter().map(thread).collect()
+    };
+    assert_eq!(blind(&walk(&[(1, 0), (HARNESS, 9)]), HARNESS), None);
+    let hidden = blind(&walk(&[(HARNESS, 9)]), HARNESS);
+    assert!(hidden.is_some_and(|why| why.contains("hides")), "{hidden:?}");
+    let uncounted = blind(&walk(&[(1, 9), (HARNESS, 0)]), HARNESS);
+    assert!(uncounted.is_some_and(|why| why.contains("schedstat")), "{uncounted:?}");
 }
 
 #[test]
 fn a_threads_line_is_read_past_a_command_that_holds_parentheses() {
-    let mut stat = String::from("901 (a) (b) c) R 77 900 900 0 -1 2097152");
-    (10..=38).for_each(|field| stat.push_str(&format!(" {field}")));
-    stat.push_str(" 23 0 0");
-    let read = thread_time(900, &stat, "4500 12 3").expect("a thread's line");
-    let want = ThreadTime { kernel: true, ..thread(900, 77, "a) (b) c", 23, 4500) };
-    assert_eq!(read, want);
+    let stat = "901 (a) (b) c) R 77 900 900 0 -1 2097152 9 9";
+    let read = |stat: &str, allowed: &str| {
+        let status = format!("Name:\ta\nCpus_allowed_list:\t{allowed}\nMems_allowed:\t1\n");
+        thread(900, stat, "4500 12 3", &status, &[0, 1, 2, 3])
+    };
+    let want = Thread { kernel: true, ran_ns: 4500, ..at(900, 77, "a) (b) c") };
+    assert_eq!(read(stat, "0-3"), Some(want.clone()));
+    // A mask past the CPUs online is all of them; under them it binds.
+    assert_eq!(read(stat, "0-31"), Some(want.clone()));
+    assert_eq!(read(stat, "2-31"), Some(Thread { bound: vec![2, 3], ..want }));
     let user = stat.replace("2097152", "4194304");
-    assert_eq!(thread_time(900, &user, "4500 12 3").map(|t| t.kernel), Some(false));
-    assert!(thread_time(900, "901 (a) R 77", "4500 12 3").is_none(), "a short line is no thread");
+    assert_eq!(read(&user, "0-3").map(|t| t.kernel), Some(false));
+    assert_eq!(read("901 (a) R 77", "0-3"), None, "a short line is no thread");
+    assert_eq!(read(&stat.replace(" R ", " Z "), "0-3"), None, "it ended");
+}
+
+/// The scheduler's count by CPU: a stretch that began before the window is cut
+/// to it, and a CPU that came online inside it has no first count.
+#[test]
+fn the_cpus_run_time_is_the_windows() {
+    let read = |cpu0: u64, more: &str| {
+        let text = format!("version 17\ntimestamp 9\ncpu0 0 0 3 4 5 6 {cpu0} 8 9\n{more}");
+        ran_by_cpu(&text).expect("each CPU's line")
+    };
+    let after = read(1_300, "domain0 MC 3 0 0\ncpu1 0 0 3 4 5 6 9000 8 9\n");
+    assert_eq!(ran_in(&read(1_000, ""), &after, 500), 300);
+    assert_eq!(ran_in(&read(1_000, "cpu1 0 0 3 4 5 6 1000 8 9\n"), &after, 500), 800);
+    assert_eq!(ran_by_cpu("version 17\n"), None);
+    assert_eq!(ran_by_cpu("cpu0 0 0 3\n"), None);
 }
 
 #[test]
-fn the_measured_cores_are_the_pinned_cells_or_the_mask() {
-    let of = |args: &[&str], cells| {
-        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        let flags = Flags::parse(&args, &[], &["pin-start", "pin-stride"]).expect("flags");
-        MeasuredCores::of(&flags, cells)
-    };
-    assert_eq!(of(&["--pin-start", "4"], 4), Ok(cells()));
-    let two = of(&["--pin-start", "4", "--pin-stride", "2"], 2);
-    assert_eq!(two, Ok(MeasuredCores::Pinned(vec![4, 6])));
+fn a_node_is_bound_where_its_arguments_say() {
+    let of = |args: &[&str], cells| MeasuredNode::of_args(args, cells);
+    assert_eq!(of(&["--data-dir", "/d", "--pin-start", "4"], 4), Ok(pinned()));
+    let apart = of(&["--pin-stride", "1", "--pin-start", "0"], 2);
+    assert_eq!(apart, Ok(MeasuredNode::Pinned(vec![0, 1])));
+    assert_eq!(of(&["--data-dir", "/d"], 4), Ok(MeasuredNode::Floating));
     let huge = usize::MAX.to_string();
-    assert!(of(&["--pin-start", &huge], 2).is_err());
-    assert!(matches!(of(&[], 4), Ok(MeasuredCores::Floating(_))));
+    assert!(of(&["--pin-start", &huge], 2).is_err_and(|why| why.contains("overflows")));
+    assert!(of(&["--pin-start", "four"], 2).is_err_and(|why| why.contains("--pin-start `four`")));
+    let args: Vec<String> = ["--pin-start", "2", "--pin-stride", "3"].map(String::from).into();
+    let flags = Flags::parse(&args, &[], &["pin-start", "pin-stride"]).expect("flags");
+    assert_eq!(MeasuredNode::of(&flags, 2), Ok(MeasuredNode::Pinned(vec![2, 5])));
 }

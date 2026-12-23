@@ -22,7 +22,7 @@ retain their original resolution; this repair does not remeasure them.
 ## Subcommands
 
 ```
-inf-bench env-check [--allow-dirty]
+inf-bench env-check [--allow-dirty] [--cells N] [--pin-start N] [--pin-stride N]
 inf-bench load --host H --port P [--conns N] [--pipeline P] [--duration S] ...
 inf-bench gate-run m0|m1|m2|m4 [flags]
 inf-bench zipfian [flags]
@@ -47,9 +47,9 @@ drive an already-running node (long-running soak legs).
 ### `env-check`
 
 Validates that the box is fit to produce citation-grade numbers:
-refuses a dirty git tree, a non-`performance` CPU governor or EPP, and any
-thermal throttling. Every other subcommand starts here — see
-[Reference-box requirements](#reference-box-requirements).
+refuses a dirty git tree, a non-`performance` CPU governor or EPP, any
+thermal throttling, and a box that others use. Every other subcommand starts
+here — see [Reference-box requirements](#reference-box-requirements).
 
 ### `load`
 
@@ -373,8 +373,9 @@ but stamps it non-citation-grade. macOS runs validate plumbing only.
 | `cpufreq-governor` | every CPU `performance` | `cpupower frequency-set -g performance` |
 | `cpufreq-epp` | every CPU `energy_performance_preference=performance` | write `performance` to each `…/cpufreq/energy_performance_preference` |
 | `thermal-throttle` | zero `core/package_throttle_count` events during the run | adequate cooling; disable turbo for stability |
+| `foreign-load` | for 3 s before the rows and 3 s after them, no other thread bound to a cell's CPU or its hyperthread sibling, and at most 0.5 CPUs' time taken by all other processes together | stop what the line names; `--pin-start` and `--pin-stride` say where the cells run |
 
-A run that passes all four is "reference-box tier" and may bind a milestone
+A run that passes all five is "reference-box tier" and may bind a milestone
 verdict; any other run is `DEV-TIER`/non-binding.
 
 ## What this tool deliberately is not

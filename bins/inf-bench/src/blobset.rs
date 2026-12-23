@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::cli::Flags;
-use crate::contention::MeasuredCores;
+use crate::contention::MeasuredNode;
 use crate::envcheck;
 use crate::finehist::FineHistogram;
 use crate::gaterun::{
@@ -991,7 +991,7 @@ fn point_table(points: &[Point]) -> String {
 fn env_header(flags: &Flags, env: &EnvGate, filesystem: &str, command: &str) -> String {
     let stamp =
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let probes: Vec<String> = envcheck::run_system_probes(env.cores())
+    let probes: Vec<String> = envcheck::run_system_probes(env.node())
         .iter()
         .map(|o| {
             let result = match &o.result {
@@ -1087,7 +1087,7 @@ struct BlobSetArgs {
 
 impl BlobSetArgs {
     fn parse(flags: &Flags, plant: Plant) -> Result<BlobSetArgs, String> {
-        let env = env_gate(flags, MeasuredCores::of(flags, flags.u16_or("cells", 4)?)?)?;
+        let env = env_gate(flags, MeasuredNode::of(flags, flags.u16_or("cells", 4)?)?)?;
         let reference_box = flags.bool("reference-box");
         let binary = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
         let data_root = flags.require("data-root")?.to_string();

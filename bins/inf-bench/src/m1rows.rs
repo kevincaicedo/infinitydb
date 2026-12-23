@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::cli::Flags;
-use crate::contention::MeasuredCores;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, scrape_cells, spawn_infinityd, spawn_redis,
     sum_field,
@@ -133,7 +133,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = flags.bool("reference-box");
 
-    let env = env_gate(flags, MeasuredCores::of(flags, cells)?)?;
+    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
     let mut m = Measurements::new();
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");

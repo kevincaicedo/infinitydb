@@ -47,7 +47,7 @@ use inf_foundation::LogHistogram;
 use inf_foundation::rng::{Entropy, SplitMix64};
 
 use crate::cli::Flags;
-use crate::contention::MeasuredCores;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, max_field, scrape_cells,
     spawn_infinityd, sum_field,
@@ -1347,7 +1347,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
     let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
     let reference_box = flags.bool("reference-box");
-    let env = env_gate(&flags, MeasuredCores::of(&flags, cells)?)?;
+    let env = env_gate(&flags, MeasuredNode::of(&flags, cells)?)?;
 
     let dataset_bytes = mem_budget_mb * (1 << 20) * dataset_multiple;
     let keys = (dataset_bytes / value_size as u64).max(100);

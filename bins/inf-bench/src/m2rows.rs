@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::carriers::{Carrier, Carriers, Unit};
 use crate::cli::Flags;
-use crate::contention::MeasuredCores;
+use crate::contention::MeasuredNode;
 use crate::gaterun::{
     Measurements, PeakRssSampler, ServerGuard, attributed_bytes, env_gate, finish_report,
     load_gates, max_field, median, scrape_cells, spawn_infinityd, sum_field,
@@ -928,7 +928,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     pin_args.extend(pipeline_args(flags));
     let server_extra: Vec<&str> = pin_args.iter().map(String::as_str).collect();
 
-    let env = env_gate(flags, MeasuredCores::of(flags, cells)?)?;
+    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
     // One resolution for every device-exercising row; sweep what a killed
     // prior run left behind before this one writes its own ~13 GB.
     // `--data-root` is the campaign-wide spelling (the m4.5 rows' flag);
