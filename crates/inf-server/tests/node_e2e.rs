@@ -897,7 +897,8 @@ impl Node {
             Some(h) => inf_server::CkptSpace::with_headroom(cell_count, h).expect("space fits"),
         };
         let boot = judged.dir().map(std::path::Path::to_path_buf).map(|dir| {
-            let catalog = inf_server::load_catalog(&dir).expect("readable catalog");
+            let catalog = inf_store::DurableCatalog::open(&inf_server::StdSegmentFs, &dir)
+                .expect("readable catalog");
             let boot_unix_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -906,7 +907,7 @@ impl Node {
                 None => inf_server::spawn_control_in(
                     inf_server::StdSegmentFs,
                     dir.clone(),
-                    catalog.as_ref(),
+                    &catalog,
                     space,
                     boot_unix_ms,
                     None,
@@ -919,7 +920,7 @@ impl Node {
                     // same on-disk swap, no control thread.
                     let (control, mut inbox, issuers, mut tier) =
                         inf_server::ControlHandle::detached_in::<inf_server::StdSegmentFs>(
-                            catalog.as_ref(),
+                            &catalog,
                             space,
                             boot_unix_ms,
                         )
@@ -1046,10 +1047,9 @@ impl Node {
                 // A durable node's keyspace is cataloged, as `infinityd`'s.
                 let cfg = extras.store;
                 let seed = match &boot {
-                    Some((_, catalog, _)) => KeyspaceSeed::Cataloged {
-                        cfg,
-                        catalog: catalog.clone().unwrap_or_else(inf_store::NsCatalog::empty),
-                    },
+                    Some((_, catalog, _)) => {
+                        KeyspaceSeed::Cataloged { cfg, catalog: catalog.clone() }
+                    }
                     None => KeyspaceSeed::Uncataloged { cfg, specs: Vec::new() },
                 };
                 let mut durable = None;
@@ -1326,7 +1326,8 @@ impl Node {
                 self.port
             ));
             std::fs::write(&sentinel, b"drain").expect("write drain sentinel");
-            while !control.request_unlink(sentinel.clone()) {
+            let due = inf_log::fs::DueUnlink::of(sentinel.clone());
+            while !control.request_unlink(due.clone()) {
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -1025,7 +1025,14 @@ fn main() {
     // cell replays records naming ids), control thread as the catalog's
     // single writer; each cell then recovers its own log before serving.
     let boot = args.data_dir.clone().map(|dir| {
-        let catalog = match inf_server::load_catalog(&dir) {
+        // Its names behind their barrier first: a drop an earlier life
+        // renamed and did not sync is acted on by no cell (ADR-0243 D2).
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the boot line's milliseconds, never oracle input"
+        )]
+        let opening = std::time::Instant::now();
+        let catalog = match inf_store::DurableCatalog::open(&StdSegmentFs, &dir) {
             Ok(catalog) => catalog,
             Err(e) => {
                 lines::end(
@@ -1035,6 +1042,16 @@ fn main() {
                 );
             }
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the boot line's milliseconds, never oracle input"
+        )]
+        let took = opening.elapsed();
+        say(format!(
+            "infinityd: catalog: {}; read and its directory synced in {} ms",
+            if catalog.found().is_some() { "META" } else { "none yet" },
+            took.as_millis()
+        ));
         #[allow(
             clippy::disallowed_methods,
             reason = "process main thread: the wall-clock boot stamp, never oracle input"
@@ -1048,7 +1065,7 @@ fn main() {
         let (control, ckpt_issuers, parts) = match inf_server::spawn_control(
             StdSegmentFs,
             dir.clone(),
-            catalog.as_ref(),
+            &catalog,
             args.cells,
             boot_unix_ms,
             worker_wake,
@@ -1318,7 +1335,7 @@ fn splitmix_triple(seed: u64) -> [u64; 3] {
 
 type Boot = Option<(
     std::path::PathBuf,
-    Option<inf_store::NsCatalog>,
+    inf_store::DurableCatalog,
     std::sync::Arc<inf_server::ControlHandle>,
     inf_server::IoProperties,
     // The seal pacer's device rate (ADR-0088 D2b arm; 0 = off).
@@ -1482,10 +1499,9 @@ fn cell_main(
     // The plane builds it from this seed on its cell's census.
     let store_cfg = StoreConfig { hasher, ..StoreConfig::default() };
     let seed = match &boot {
-        Some((_, catalog, ..)) => KeyspaceSeed::Cataloged {
-            cfg: store_cfg,
-            catalog: catalog.clone().unwrap_or_else(inf_store::NsCatalog::empty),
-        },
+        Some((_, catalog, ..)) => {
+            KeyspaceSeed::Cataloged { cfg: store_cfg, catalog: catalog.clone() }
+        }
         None => KeyspaceSeed::Uncataloged { cfg: store_cfg, specs: Vec::new() },
     };
     let mut durable = None;

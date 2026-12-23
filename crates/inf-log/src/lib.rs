@@ -94,8 +94,8 @@ pub use record::{
     DOC_VERSION_MASK, DocLineage, NsId, RecordDecodeError, RecordType, RecordView, decode_record,
 };
 pub use scan::{
-    BootDirs, CellDirs, ScanError, ScanOutcome, SegmentScan, create_cell_dirs,
-    create_cell_dirs_deferred, scan_log_dir, scan_log_dir_from,
+    BootDirs, CellDirs, LogEnd, ScanError, ScanOutcome, SegmentScan, create_cell_dirs,
+    create_cell_dirs_deferred, cut_segments, scan_log_dir, scan_log_dir_from,
 };
 pub use segment::{
     DEFAULT_FUA_MAX_FRAME_BYTES, DEFAULT_RECYCLE_SLOTS, DEFAULT_SEGMENT_BYTES, DeferredBegin,

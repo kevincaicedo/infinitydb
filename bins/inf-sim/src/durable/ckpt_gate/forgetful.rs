@@ -24,7 +24,7 @@ use inf_foundation::CellId;
 use inf_log::fs::sim::SimFile;
 use inf_log::fs::{OpenedDir, SegmentFile, SegmentFs, TierIoMode};
 use inf_runtime::{CellLoop, LoopConfig};
-use inf_server::{FinalClose, ServerPlane, load_catalog_from};
+use inf_server::{FinalClose, ServerPlane};
 use inf_store::{KeyspaceSeed, StoreConfig};
 
 use crate::durable::{
@@ -416,11 +416,12 @@ impl Rig {
         let other = io::Error::other::<String>;
         let data_dir = PathBuf::from("node");
         let cells = inf_foundation::CellCount::new(1).expect("one cell");
-        let catalog = load_catalog_from(&fs, &data_dir)?;
+        fs.create_dir_all(&data_dir)?;
+        let catalog = inf_store::DurableCatalog::open(&fs, &data_dir)?;
         let observer = TraceObserver::default();
         let (control, inbox, issuers, mut tier) =
             inf_server::ControlHandle::detached_with_catalog::<ForgetfulDirFs>(
-                catalog.as_ref(),
+                &catalog,
                 cells,
                 clock.now().as_millis(),
             )
@@ -434,7 +435,7 @@ impl Rig {
         info.rng_state.set(scenario.seed ^ 0xA11D_0000);
         let seed = KeyspaceSeed::Cataloged {
             cfg: StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
-            catalog: catalog.unwrap_or_else(inf_store::NsCatalog::empty),
+            catalog,
         };
         let (mut plane, serve_mark, timers, executor) = ForgetfulPlane::new(
             CellId(0),

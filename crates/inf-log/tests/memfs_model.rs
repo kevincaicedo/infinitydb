@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! `MemFs` model rows from review lane L04: the crash-at-step countdown
 //! charges directory creation as the sim tier does, and a removed or
 //! clobbered file gives its preallocation back to the capacity budget.

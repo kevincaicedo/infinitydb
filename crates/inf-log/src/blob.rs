@@ -850,7 +850,12 @@ pub fn unlink_extent_file<F: SegmentFs>(fs: &F, shard_dir: &Path, id: ExtentId) 
         return Err(crate::fault::injected(crate::fault::BLOB_UNLINK_FAIL));
     }
     let path = shard_dir.join("cold").join(extent_file_name(id));
-    match fs.remove_file(&path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(&path);
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -886,7 +891,13 @@ pub fn quarantine_extent_file<F: SegmentFs>(
     id: ExtentId,
 ) -> io::Result<()> {
     let cold = shard_dir.join("cold");
-    match fs.rename(&cold.join(extent_file_name(id)), &cold.join(quarantined_file_name(id))) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let renamed =
+        fs.rename(&cold.join(extent_file_name(id)), &cold.join(quarantined_file_name(id)));
+    match renamed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -905,7 +916,13 @@ pub fn revive_extent_file<F: SegmentFs>(
     id: ExtentId,
 ) -> io::Result<bool> {
     let cold = shard_dir.join("cold");
-    match fs.rename(&cold.join(quarantined_file_name(id)), &cold.join(extent_file_name(id))) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let renamed =
+        fs.rename(&cold.join(quarantined_file_name(id)), &cold.join(extent_file_name(id)));
+    match renamed {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -927,7 +944,12 @@ pub fn unlink_quarantined_file<F: SegmentFs>(
         return Err(crate::fault::injected(crate::fault::BLOB_UNLINK_FAIL));
     }
     let path = shard_dir.join("cold").join(quarantined_file_name(id));
-    match fs.remove_file(&path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(&path);
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }

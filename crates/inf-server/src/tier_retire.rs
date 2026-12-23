@@ -772,11 +772,20 @@ fn run<J: FinalClose, F: SegmentFs<File = J>>(job: RetireJob<J>, fs: &F) -> Reti
     let RetireJob { job, key, kind, meta, handle } = job;
     let outcome = match handle.map(FinalClose::final_close) {
         Some(Err(error)) => RetireOutcome::Retry(RetryCause::of(&error, true)),
-        Some(Ok(())) | None => match fs.unlink_tier(&meta.path) {
-            Ok(()) => RetireOutcome::Unlinked,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => RetireOutcome::AlreadyAbsent,
-            Err(error) => RetireOutcome::Retry(RetryCause::of(&error, false)),
-        },
+        Some(Ok(())) | None => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: the job: its owner sends it behind the durable swap or drop"
+            )]
+            let unlinked = fs.unlink_tier(&meta.path);
+            match unlinked {
+                Ok(()) => RetireOutcome::Unlinked,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RetireOutcome::AlreadyAbsent
+                }
+                Err(error) => RetireOutcome::Retry(RetryCause::of(&error, false)),
+            }
+        }
     };
     RetireResult { job, key, kind, meta, outcome }
 }
@@ -1207,5 +1216,6 @@ impl WorkerInbox for NeverWait {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "test-only: real files and descriptors")]
+#[allow(clippy::disallowed_methods, reason = "test-only: an unlink of a fixture file")]
 #[path = "tier_retire_tests.rs"]
 mod tier_retire_tests;

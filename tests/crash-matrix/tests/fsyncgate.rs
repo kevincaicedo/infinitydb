@@ -62,7 +62,8 @@ fn start_node(
 ) -> (u16, Vec<std::thread::JoinHandle<()>>) {
     let listener = listen_reuseport(0).expect("listen");
     let port = bound_port(&listener).expect("port");
-    let catalog = inf_server::load_catalog(data_dir).expect("readable catalog");
+    let catalog = inf_store::DurableCatalog::open(&inf_server::StdSegmentFs, data_dir)
+        .expect("readable catalog");
     let boot_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -71,7 +72,7 @@ fn start_node(
     let (control, issuers, parts) = inf_server::spawn_control(
         inf_server::StdSegmentFs,
         data_dir.to_path_buf(),
-        catalog.as_ref(),
+        &catalog,
         one_cell,
         boot_unix_ms,
         None,
@@ -102,10 +103,7 @@ fn start_node(
         let driver =
             UringDriver::pinned(RingEntries::of::<256>(), selections, hold).expect("uring");
         // The node's keyspace is cataloged, as `infinityd`'s (ADR-0189 D4).
-        let seed = KeyspaceSeed::Cataloged {
-            cfg: StoreConfig::default(),
-            catalog: catalog.unwrap_or_else(inf_store::NsCatalog::empty),
-        };
+        let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog };
         let cfg = inf_server::DurableConfig {
             data_dir: dir,
             geometry: inf_log::LogGeometry::default(),

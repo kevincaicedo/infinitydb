@@ -1,8 +1,10 @@
-//! The boot's recovery board (M2-S15): one slot a cell, written by its cell
-//! once and read by the control thread's printer and `INFO persistence`.
+//! The boot-recovery board: each cell publishes what its recovery found and how
+//! far it is; the ready lines and `INFO persistence` read it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use super::boot;
 
 /// Recycled-life residue recovery proved at boot (M4.5-S39b, ADR-0090
 /// D2/D4 as amended): how many segments ended their data at a foreign-
@@ -17,6 +19,17 @@ pub struct RecoveredResidue {
     /// so the segments beyond it replayed as the live log. The DST's
     /// observable for the lift regime.
     pub stale_residue_slacks: u64,
+}
+
+/// Where a boot ended this cell's log, and what it discarded there.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredTail {
+    /// Where a torn tail was truncated; `None` when the log ended whole.
+    pub torn_truncated_at: Option<inf_log::Lsn>,
+    /// Whole frames behind that point that went with the tail: a hole or a
+    /// gap ends the log, and no surviving frame says a barrier covered them
+    /// (ADR-0031 D4, ADR-0243 D6).
+    pub frames_discarded: u64,
 }
 
 /// One cell's boot-recovery slot on the [`RecoveryBoard`] (M2-S15).
@@ -36,6 +49,9 @@ pub struct CellRecoverySlot {
     records: AtomicU64,
     /// Packed torn-truncation LSN + 1 (0 = no torn tail) for the boot line.
     torn_at: AtomicU64,
+    /// Whole frames discarded behind the tail, for the boot line and `INFO
+    /// persistence`'s `boot_frames_discarded`.
+    frames_discarded: AtomicU64,
     /// M4.5-S39b (ADR-0090 D2 as amended): recycled-life residue the
     /// audit proved — replay ends at a foreign-segment frame, slacks
     /// classified as recycled residue. The boot line and `INFO
@@ -66,6 +82,8 @@ pub struct CellRecoverySlot {
     /// did and the liveness counters — in
     /// [`StepFacts::FIELDS`](crate::recover::StepFacts::FIELDS) order.
     step_facts: [AtomicU64; crate::recover::STEP_FACT_FIELDS],
+    /// This cell's boot barriers, as `INFO persistence` shows them.
+    pub(super) boot: boot::BootSlot,
     /// Recovery phase about to run (M2.5-S01): published *before* each
     /// step so a step stalled inside the kernel names itself — the
     /// ADR-0022 D7 wedge was invisible precisely because nothing was
@@ -87,7 +105,7 @@ impl CellRecoverySlot {
     pub fn mark_ready(
         &self,
         records: u64,
-        torn_truncated_at: Option<inf_log::Lsn>,
+        tail: RecoveredTail,
         residue: RecoveredResidue,
         phases: crate::recover::RecoverPhases,
         skipped_unknown_ns: u64,
@@ -95,7 +113,9 @@ impl CellRecoverySlot {
         debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "mark_ready called twice");
         self.records.store(records, Ordering::Relaxed);
         self.skipped_unknown_ns.store(skipped_unknown_ns, Ordering::Relaxed);
-        self.torn_at.store(torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1), Ordering::Relaxed);
+        let torn_at = tail.torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1);
+        self.torn_at.store(torn_at, Ordering::Relaxed);
+        self.frames_discarded.store(tail.frames_discarded, Ordering::Relaxed);
         self.segment_residue_stops.store(residue.segment_residue_stops, Ordering::Relaxed);
         self.recycled_residue_slacks.store(residue.recycled_residue_slacks, Ordering::Relaxed);
         self.stale_residue_slacks.store(residue.stale_residue_slacks, Ordering::Relaxed);
@@ -254,6 +274,11 @@ impl CellRecoverySlot {
             packed => Some(inf_log::Lsn::from_u64(packed - 1)),
         }
     }
+
+    /// Whole frames this cell discarded behind its tail, valid once ready.
+    pub fn frames_discarded(&self) -> u64 {
+        self.frames_discarded.load(Ordering::Relaxed)
+    }
 }
 
 /// Node-wide boot-recovery progress (M2-S15): one slot per cell, created
@@ -264,7 +289,7 @@ impl CellRecoverySlot {
 /// [`all_ready`]: RecoveryBoard::all_ready
 #[derive(Debug)]
 pub struct RecoveryBoard {
-    cells: Vec<CellRecoverySlot>,
+    pub(super) cells: Vec<CellRecoverySlot>,
     /// Unix ms at board creation (boot start) — `loading_start_time`/ETA.
     start_unix_ms: u64,
 }
@@ -313,6 +338,14 @@ impl RecoveryBoard {
         })
     }
 
+    /// The node's sum of the frames its cells discarded behind their tails —
+    /// valid once [`all_ready`](Self::all_ready). Bound: one pass over the
+    /// cells.
+    #[must_use]
+    pub fn frames_discarded(&self) -> u64 {
+        self.cells.iter().map(CellRecoverySlot::frames_discarded).sum()
+    }
+
     /// The node fold of the cells' step facts (ADR-0174 A1.2): the work
     /// gauge the largest, the counters summed — valid once
     /// [`all_ready`](Self::all_ready). Bound: one pass over the cells.
@@ -350,8 +383,72 @@ impl RecoveryBoard {
 
 #[cfg(test)]
 mod tests {
+    use inf_log::{Lsn, SegmentId};
+
     use super::*;
-    use crate::recover::DocReplayStats;
+    use crate::recover::{DocReplayStats, RecoverPhases, StepFacts, TierReplayStats};
+
+    /// Each field is read back as it was published: every value is its own,
+    /// so a field left out, or stored in another's place, shows by name.
+    #[test]
+    fn every_published_field_is_read_back_by_name() {
+        let slot = CellRecoverySlot::default();
+        slot.publish(1, 2, 3, 4);
+        slot.publish_phase(5);
+        assert_eq!((slot.bytes(), slot.segments(), slot.phase()), ((1, 2), (3, 4), 5));
+
+        let tiered = TierReplayStats::from_array(std::array::from_fn(|field| 100 + field as u64));
+        slot.publish_tier_replay(tiered);
+        assert_eq!(slot.tier_replay(), tiered);
+        let steps = StepFacts::from_array(std::array::from_fn(|field| 200 + field as u64));
+        slot.publish_step_facts(steps);
+        assert_eq!(slot.step_facts(), steps);
+        let documents = DocReplayStats::from_array(std::array::from_fn(|at| 300 + at as u64));
+        assert_eq!(slot.doc_findings(), None);
+        let findings = inf_store::ReplayFindings { rebased_docs: 22, ..Default::default() };
+        slot.publish_doc_replay(documents, findings.clone());
+        assert_eq!(slot.doc_replay(), documents);
+        assert_eq!(slot.doc_findings(), Some(&findings));
+
+        let torn_at = Lsn::new(SegmentId(6), 7);
+        let tail = RecoveredTail { torn_truncated_at: Some(torn_at), frames_discarded: 8 };
+        let residue = RecoveredResidue {
+            segment_residue_stops: 9,
+            recycled_residue_slacks: 10,
+            stale_residue_slacks: 11,
+        };
+        let phases = RecoverPhases {
+            start_ns: 12,
+            ckpt_ns: 13,
+            replay_ns: 14,
+            audit_ns: 15,
+            finish_ns: 16,
+            ckpt_bytes: 17,
+            replay_bytes: 18,
+            audit_bytes: 19,
+            ..RecoverPhases::default()
+        };
+        assert!(!slot.ready());
+        slot.mark_ready(20, tail, residue, phases, 21);
+        assert!(slot.ready());
+        assert_eq!(slot.records(), 20);
+        assert_eq!(slot.records_skipped_unknown_ns(), 21);
+        assert_eq!(slot.torn_truncated_at(), Some(torn_at));
+        assert_eq!(slot.frames_discarded(), 8);
+        assert_eq!(slot.residue(), residue);
+        assert_eq!(slot.phases(), ([12, 13, 14, 15, 16], [17, 18, 19]));
+    }
+
+    /// A log torn at its first byte is no whole one.
+    #[test]
+    fn a_tail_torn_at_the_logs_first_byte_is_told_from_none() {
+        for torn_truncated_at in [None, Some(Lsn::new(SegmentId(0), 0))] {
+            let slot = CellRecoverySlot::default();
+            let tail = RecoveredTail { torn_truncated_at, frames_discarded: 0 };
+            slot.mark_ready(0, tail, RecoveredResidue::default(), RecoverPhases::default(), 0);
+            assert_eq!(slot.torn_truncated_at(), torn_truncated_at);
+        }
+    }
 
     /// The node's fold is each cell's counts summed, each in its own place.
     #[test]

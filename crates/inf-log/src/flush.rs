@@ -1547,6 +1547,10 @@ fn locate_held<F: SegmentFs>(
 /// durability — the caller counts it and retries, and the boot GC
 /// re-drives it after any crash (both idempotent).
 pub fn unlink_tier_file<F: SegmentFs>(fs: &F, meta: &TierFileMeta) -> std::io::Result<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
     fs.unlink_tier(&meta.path)
 }
 
@@ -1567,6 +1571,7 @@ fn note_span_locate_step() {
 fn note_span_locate_step() {}
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: an unlink of a fixture file")]
 mod tests {
     use std::path::Path;
 

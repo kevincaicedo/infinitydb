@@ -254,6 +254,23 @@ fn poke(path: &Path, offset: u32, bytes: &[u8]) {
     file.sync_all().expect("sync");
 }
 
+/// Where life 1's frames end in segment 0, and the last one's stamp.
+fn life_1s_end(log_dir: &Path) -> (u32, FrameStamp) {
+    let mut reader = SegmentReader::open(
+        &inf_server::StdSegmentFs,
+        log_dir,
+        SegmentId(0),
+        ReaderConfig::default(),
+    )
+    .expect("open segment 0");
+    let mut last = None;
+    while let Some(frame) = reader.next_frame().expect("life 1's frames are whole") {
+        last = frame.stamp();
+    }
+    assert!(reader.offset() > 0, "life 1 wrote nothing");
+    (reader.offset(), last.expect("life 1 stamped its frames"))
+}
+
 /// Rewrites life 1's log into the lift shape: a validating life-1 frame
 /// beyond a zero gap in segment 0 (the hole the audit cannot classify
 /// locally), and segment 1 written by life 2 — a control record, then a
@@ -262,21 +279,7 @@ fn plant_lifted_tail(dir: &Path, tail: &[RecordView<'_>]) {
     let log_dir = dir.join("shard-0/log");
     let seg0 = log_dir.join(segment_file_name(SegmentId(0)));
     let seg1 = log_dir.join(segment_file_name(SegmentId(1)));
-    let (end, last) = {
-        let mut reader = SegmentReader::open(
-            &inf_server::StdSegmentFs,
-            &log_dir,
-            SegmentId(0),
-            ReaderConfig::default(),
-        )
-        .expect("open segment 0");
-        let mut last = None;
-        while let Some(frame) = reader.next_frame().expect("life 1's frames are whole") {
-            last = frame.stamp();
-        }
-        (reader.offset(), last.expect("life 1 stamped its frames"))
-    };
-    assert!(end > 0, "life 1 wrote nothing");
+    let (end, last) = life_1s_end(&log_dir);
     let residue_at = end + 63;
     let residue = frame(
         SegmentId(0),
@@ -367,4 +370,77 @@ fn a_lifted_log_with_a_paired_marker_boots_and_serves_the_lifted_records() {
     assert_eq!(c.get(b"ghost"), "$-1\r\n", "the discarded life never replays");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A power cut keeps the next segment's frames without the sealed one's last
+/// (ADR-0243 D6): segment 1 starts one sequence past the frame that is lost,
+/// and attests nothing past life 1's end.
+fn plant_gap(dir: &Path, frames: u32) {
+    let log_dir = dir.join("shard-0/log");
+    let (end, last) = life_1s_end(&log_dir);
+    let next = log_dir.join(segment_file_name(SegmentId(1)));
+    let mut at = 0;
+    for nth in 0..frames {
+        let bytes = frame(
+            SegmentId(1),
+            at,
+            &[RecordView::StringPostImage { ns: HOT, key: b"behind", value: b"the gap" }],
+            FrameStamp {
+                epoch: last.epoch,
+                seq: last.seq + 2 + u64::from(nth),
+                covered_lsn: u64::from(end),
+            },
+        );
+        poke(&next, at, &bytes);
+        at += u32::try_from(bytes.len()).expect("fits u32");
+    }
+}
+
+/// The recovered line of cell 0, once the control thread has said it: the
+/// node serves a moment before.
+fn recovered_line(stderr: &Path) -> String {
+    let deadline = hang::Deadline::hang("the recovered line");
+    loop {
+        let text = std::fs::read_to_string(stderr).expect("stderr file");
+        let line = text
+            .split_inclusive('\n')
+            .find(|line| line.starts_with("control: cell 0 recovered (") && line.ends_with('\n'));
+        if let Some(line) = line {
+            return line.to_owned();
+        }
+        deadline.check(|| format!("no recovered line: {text}"));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Frames a boot discards behind a gap are counted where an operator reads:
+/// on the recovered line and in `INFO persistence`. The next boot found
+/// nothing to discard and says so.
+#[test]
+fn frames_discarded_behind_a_gap_are_counted_on_the_boot_line_and_in_info() {
+    let boot = |dir: &Path| {
+        let launched = launch(dir);
+        let stderr = launched.stderr.clone();
+        let (server, _) = wait_up(launched).expect("a gap is what an honest cut leaves");
+        let mut c = Client::connect(server.port);
+        let info = String::from_utf8(c.call(&[b"INFO", b"persistence"])).expect("ascii");
+        let count = info.lines().find_map(|line| line.strip_prefix("boot_frames_discarded:"));
+        c.ok(&[b"INF.NS", b"USE", b"hot"]);
+        assert_eq!(c.get(b"behind"), "$-1\r\n", "a frame behind the gap was served");
+        assert_eq!(c.get(b"k:3"), "$3\r\nv:3\r\n");
+        (recovered_line(&stderr), count.map(str::to_owned))
+    };
+    for (frames, said) in [(3, ", 3 whole frames behind it"), (1, ", 1 whole frame behind it")] {
+        let dir = data_root("gap");
+        first_life(&dir);
+        plant_gap(&dir, frames);
+        let (line, count) = boot(&dir);
+        assert!(line.contains(", torn tail truncated at seg-000000:"), "{line}");
+        assert!(line.contains(&format!("{said} discarded")), "{line}");
+        assert_eq!(count, Some(frames.to_string()), "{line}");
+        let (line, count) = boot(&dir);
+        assert!(!line.contains("discarded"), "{line}");
+        assert_eq!(count.as_deref(), Some("0"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

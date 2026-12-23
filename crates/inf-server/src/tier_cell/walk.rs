@@ -568,6 +568,10 @@ fn unlink_on_cell<F: SegmentFs>(
     drop(handle);
     cx.turn.visits += 1;
     cx.turn.offers += 1;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the file's record left the owner by a durable swap, or by a durable drop"
+    )]
     let unlinked = inf_log::flush::unlink_tier_file(fs, &meta);
     if unlinked.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
         let bytes = meta.disk_bytes();

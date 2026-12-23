@@ -1346,6 +1346,14 @@ ordered_rows=(
   # the table lane, and the liveness leg reads the candidate VACUOUS; its control, the plain
   # node, reads LIVE.
   "inf_canary_bench_fixture_dropped binary fork-cost FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
+  # A boot's last barrier alone covers a byte, and it covers the end of what the replay applied
+  # (ADR-0243 D2, D6). Planted, it covers the append cursor, so a cut that took the resumed
+  # segment's first frame alone reads as a loss of covered bytes and the boot refuses.
+  "inf_canary_boot_floor_at_cursor crate-test inf-sim lib a_cut_of_a_lifes_first_frame_is_no_refusal BOOT REFUSED after a cut"
+  # Planted, every boot entry covers that end, so a frame sealed behind the first directory's
+  # fold attests a segment whose sync is still out: the third boot leaves it unsynced, and a cut
+  # that takes it leaves a frame that swears to it, which the boot refuses.
+  "inf_canary_boot_floor_at_first_fold crate-test inf-sim lib a_frame_sealed_inside_the_boots_barriers_attests_nothing BOOT REFUSED after a cut"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -1353,6 +1361,13 @@ ordered_rows=(
   # ADR-0148 D4: no cell is built after a refused boot reservation. Planted,
   # the assembly reserves again and builds the node regardless.
   "inf_canary_boot_reservation_ignored crate-test inf-server test:tier_boot_reservation boot_reservation_refusals_are_typed CELL_BUILT_AFTER_REFUSAL:"
+  # A boot syncs every replayed segment no stamp attests before it acknowledges (ADR-0243 D6).
+  # Planted, the segment with data that is newest alone: the sealed one's tail is a cut's.
+  "inf_canary_boot_run_newest_only crate-test inf-sim lib both_segments_of_an_unfolded_seal_are_durable_before_an_acknowledgment ACKNOWLEDGED OVER A LOSS"
+  # Planted, the segment the log resumes in alone, which after a kill is the empty next one.
+  "inf_canary_boot_run_skipped crate-test inf-sim lib a_killed_lifes_segment_is_durable_before_an_acknowledgment_over_it ACKNOWLEDGED OVER A LOSS"
+  # Planted, a segment past the boot's two entries is dropped with no sync.
+  "inf_canary_boot_run_third_dropped crate-test inf-sim lib a_third_unattested_segment_is_durable_before_an_acknowledgment late is gone"
   # A removal borrows at most once (ADR-0139 D5): the rightmost split leaves the last leaf short,
   # and it heals an entry a removal. Planted, the leaf borrows until it is back at its minimum.
   "inf_canary_borrow_loops crate-test inf-store lib the_leaf_a_removal_empties_borrows_or_merges one borrow"
@@ -1398,6 +1413,9 @@ ordered_rows=(
   # the share then admits is refused at the class instead, which never crosses on the plain build.
   "inf_canary_cap_minus_one m0-capacity cap-row-unfilled --close-leg tasks"
   "inf_canary_cap_minus_one m0-capacity cap-row-crossed --close-leg tasks"
+  # A boot sweeps a dropped namespace behind its catalog's barrier (ADR-0243 D2). Planted,
+  # the boot trusts the `META` it read, so a cut brings the namespace back without its files.
+  "inf_canary_catalog_undurable crate-test inf-sim lib a_dropped_namespaces_files_go_behind_the_catalogs_barrier A LIVE KEY'S VALUE IS GONE"
   # A catalog that sets no path entry limit is written as before the limit (ADR-0244 D5).
   # Planted, the writer pivots every catalog to v5 and the pinned v2 to v4 bytes move.
   "inf_canary_catalog_v5_always crate-test inf-store lib catalogs_without_a_path_limit_keep_their_pinned_bytes the writer's bytes for"
@@ -1575,6 +1593,9 @@ ordered_rows=(
   # The INF.QL cursor's text is RFC 4648 section 4 base64 (ADR-0142 A2.3). Planted, the
   # URL-safe alphabet: the known token's `++//` reads `--__`.
   "inf_canary_cursor_url_alphabet crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # The data directory's own entry is synced before `LOCK` is made (ADR-0243 D2). Planted, no
+  # parent is, so a cut after a first boot can take the directory with all in it.
+  "inf_canary_data_dir_unnamed crate-test inf-server lib a_stopped_boots_entry_is_synced_by_the_next LOCK over an entry a cut can take"
   # ADR-0216 D6: a REBUILD's apply lowers the veto and leaves the window until
   # the walk it starts ends. Planted, the apply opens the window.
   "inf_canary_ddl_apply_clears_window crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply lowers the veto and leaves the window"
@@ -1718,6 +1739,9 @@ ordered_rows=(
   # ADR-0216 D7: a word stands only for a converged, unvetoed, open tree.
   # Planted, a vetoed tree keeps its word.
   "inf_canary_ddl_word_kept_on_veto crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word the word leaves the board at the veto"
+  # A replayed death's extent goes behind the boot's barriers (ADR-0243 D2). Planted, the reclaim
+  # epoch is open from the start, so a cut takes the DEL back and leaves the unlink.
+  "inf_canary_death_before_boot_durable crate-test inf-sim lib a_replayed_deaths_extent_goes_behind_the_boots_barriers A LIVE KEY'S VALUE IS GONE"
   # A MAINTAIN tick's wheel, sweep and eviction share its one run of deaths (ADR-0223 D15).
   # Planted, each loop starts a budget of its own, and a tick spends past twice it.
   "inf_canary_death_run_a_loop crate-test inf-store test:index_maint_meter a_run_of_deaths_is_one_budget_a_tick a budget a loop: 2 × 2²² exceeded"
@@ -1846,6 +1870,10 @@ ordered_rows=(
   "inf_canary_forget_one_range crate-test inf-store test:index_maint_meter the_gate_s_eviction_of_a_written_key_forgets_both_runs the evicted key's entry stays"
   # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
   "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
+  # A segment's first frame that does not continue the prefix is a gap (ADR-0243 D6). Planted,
+  # continuity ends with its segment, so a cut that takes a sealed segment's last frame and keeps
+  # the next one's first serves the later write without the earlier.
+  "inf_canary_gap_replayed crate-test inf-sim lib a_frame_lost_at_a_segments_end_ends_the_prefix NOT A PREFIX"
   # A fabric holder whose waiter drops waits, Orphaned, for its request's one completion, so no
   # completion finds a later occupant (ADR-0177 D4). Planted, it frees at the drop. The crate test
   # polls a wait to Waiting, drops it and counts the holders beside the key it kept. The scenario
@@ -2084,6 +2112,9 @@ ordered_rows=(
   "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
   "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
   "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
+  # A boot removes the segments behind a loss from the last one back (ADR-0243 D6). Planted, it
+  # starts at the first, so a cut keeps a log with one missing inside, which the scan refuses.
+  "inf_canary_log_tail_cut_from_its_start crate-test inf-sim lib a_cut_inside_a_boot_over_a_hole_is_no_refusal BOOT REFUSED after a cut"
   # Past the exhaustion nothing is staged but a begin marker whose frame has a segment
   # (ADR-0221 D3). Planted, the tiered arms stage on.
   "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"

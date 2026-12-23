@@ -313,12 +313,12 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let catalog = inf_server::load_catalog(root).expect("catalog");
+    let catalog = inf_store::DurableCatalog::open(&StdSegmentFs, root).expect("catalog");
     let cell_count = inf_foundation::CellCount::new(cells).expect("a valid bench topology");
     let (control, issuers, parts) = inf_server::spawn_control(
         StdSegmentFs,
         root.to_path_buf(),
-        catalog.as_ref(),
+        &catalog,
         cell_count,
         boot_unix_ms,
         None,

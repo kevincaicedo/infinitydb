@@ -1851,6 +1851,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
             let write_through_wanted = self.shared.store.borrow().has_always_namespace();
             cell.maintain(cx, write_through_wanted);
+            if let Some(report) = cell.boot_report(cx.now)
+                && let Some(board) = self.shared.node.recovery_board.borrow().as_ref()
+            {
+                board.slot(self.shared.cell.0).publish_boot(report);
+            }
             // Manual checkpoint requests: the larger of the all-cell word
             // and this cell's slot (two Acquire loads, ADR-0159 A1.3/A1.6),
             // edge-detected — the persisted-epoch pattern (ADR-0221 D13).

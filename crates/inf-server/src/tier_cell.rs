@@ -1758,13 +1758,19 @@ fn reclaim_extents<F: SegmentFs>(fs: &F, table: &mut TieredTable, t: &TierNs<F>)
         Unlinked,
         Quarantined,
     }
+    // Nothing of the queue moves ahead of the boot's barriers: a replayed
+    // death, an orphan and a quarantined file wait for the same receipt.
+    let Some(durable_epoch) = t.epoch_marks.durable_epoch() else { return 0 };
     let mut units = 0;
-    let reclaim =
-        table.extent_reclaim_work(t.epoch_marks.durable_epoch(), EXTENT_RECLAIM_PER_SLICE);
+    let reclaim = table.extent_reclaim_work(durable_epoch, EXTENT_RECLAIM_PER_SLICE);
     for candidate in reclaim {
         units += 1;
         let extent_id = candidate.extent_id;
         let id = ExtentId(extent_id);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: `BootDurable`, by the reclaim epoch: the killing record is durable"
+        )]
         let outcome = match candidate.origin {
             // Refcount-proven death: the count is the proof
             // (ADR-0061 D5) — unlink as always.

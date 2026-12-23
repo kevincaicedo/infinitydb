@@ -10,6 +10,7 @@
 
 #![cfg(feature = "doc")]
 
+use inf_log::fs::SegmentFs as _;
 use inf_server::{ControlHandle, StdSegmentFs, load_catalog};
 use inf_store::{
     FsyncClass, IndexBindError, IndexCatalog, IndexDeclaration, IndexId, IndexPair, IndexSpec,
@@ -63,8 +64,12 @@ fn fleet() -> (Vec<Keyspace>, std::sync::Arc<ControlHandle>, inf_server::Control
         index: inf_store::IndexCatalog::default(),
         dropped: Vec::new(),
     };
+    let (fs, dir) = (inf_log::fs::mem::MemFs::new(), std::path::Path::new("/node"));
+    fs.create_dir_all(dir).expect("the data directory");
+    inf_log::meta::write_meta(&fs, dir, &seed.encode()).expect("seed META");
+    let seed = inf_store::DurableCatalog::open(&fs, dir).expect("META opens");
     let (control, inbox, _issuers, _tier) =
-        ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&seed), cell_count(), 0)
+        ControlHandle::detached_with_catalog::<StdSegmentFs>(&seed, cell_count(), 0)
             .expect("the catalog boots");
     let mut cells = Vec::new();
     for _ in 0..CELLS {
@@ -178,8 +183,9 @@ fn declarations_survive_restart_through_the_meta_swap() {
         inf_store::IndexCatalog { next_id: 3, next_generation: 3, entries: vec![ready, dropping] };
     let seed = inf_store::NsExport::new(17, vec![ledger_spec()]).with_index(index);
     inf_log::meta::write_meta(&StdSegmentFs, &dir, &seed.encode()).expect("seed META");
+    let boot = inf_store::DurableCatalog::open(&StdSegmentFs, &dir).expect("META opens");
     let (control, mut inbox, _issuers, _tier) =
-        ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&seed), cell_count(), 0)
+        ControlHandle::detached_with_catalog::<StdSegmentFs>(&boot, cell_count(), 0)
             .expect("the catalog boots");
     let mut origin = Keyspace::new(
         StoreConfig::default(),
@@ -242,11 +248,9 @@ fn accept_cut(kind: Acceptance, point: Option<&'static str>) -> (NsCatalog, NsCa
         IndexCatalog { next_id: 2, next_generation: 2, entries: vec![idx_spec(1, 1, b"by")] };
     let boot = NsCatalog { next_id: 40, entries: entries.clone(), index, dropped: Vec::new() };
     inf_log::meta::write_meta(&fs, dir, &boot.encode()).expect("the boot META");
-    let parts = ControlHandle::detached_with_catalog::<inf_log::fs::mem::MemFs>(
-        Some(&boot),
-        cell_count(),
-        0,
-    );
+    let boot = inf_store::DurableCatalog::open(&fs, dir).expect("META opens");
+    let parts =
+        ControlHandle::detached_with_catalog::<inf_log::fs::mem::MemFs>(&boot, cell_count(), 0);
     let (control, mut inbox, _issuers, _tier) = parts.expect("the catalog boots");
     let load = || inf_server::load_catalog_from(&fs, dir).expect("META decodes").expect("META");
     let old = load();

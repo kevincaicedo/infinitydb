@@ -190,6 +190,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 // revive" is fine (already revived or gone — reads answer the
                 // latter typed). Reads never see the twin once the node serves.
                 for &extent_id in &revive[..batch] {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "unlink: none needed: its bytes stay, by the name read"
+                    )]
                     inf_log::blob::revive_extent_file(fs, &shard, inf_log::ExtentId(extent_id))?;
                     stats.blob_revived += 1;
                 }

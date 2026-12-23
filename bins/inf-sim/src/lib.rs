@@ -57,6 +57,8 @@
 )]
 
 pub mod backfill;
+#[cfg(test)]
+mod boot_order;
 pub mod bootstorm;
 mod census;
 pub mod coldstorm;

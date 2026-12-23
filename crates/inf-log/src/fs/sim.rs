@@ -265,7 +265,7 @@ impl Default for StallConfig {
 
 /// The armed model: one serial completion timeline (`device_free_at`)
 /// keeps fsyncs FIFO — a stalled head delays everything queued behind it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StallModel {
     cfg: StallConfig,
     rng: SplitMix64,
@@ -404,7 +404,7 @@ impl StallModel {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PendingWrite {
     offset: u64,
     data: Vec<u8>,
@@ -417,8 +417,15 @@ pub enum DeviceFault {
     ReadEio,
     /// The next writes answer `EIO` and land nothing.
     WriteEio,
-    /// The next data barriers answer `EIO` and make nothing durable.
+    /// The next data barriers answer `EIO` and make nothing durable; the
+    /// writes stay pending, so a later barrier may still cover them.
     SyncEio,
+    /// The next data barriers answer `EIO` and mark their writes clean, as
+    /// the kernel does once it has reported the error: a reader is served
+    /// them, a later barrier answers `Ok` and writes none of them, and a cut
+    /// takes them. Bytes written again are ordinary writes; the kernel would
+    /// write the rest of their page with them, and the model does not.
+    SyncEioClean,
 }
 
 /// The bytes of a file a harness reads back ([`SimDisk::read_back`]).
@@ -488,7 +495,7 @@ impl SectorMap {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Inode {
     /// Survives any power cut (fsync-covered bytes + length).
     durable: Vec<u8>,
@@ -496,6 +503,9 @@ struct Inode {
     os: Vec<u8>,
     /// Un-fsynced writes, issue order.
     pending: Vec<PendingWrite>,
+    /// Bytes no barrier wrote and none will: a failed one marked them clean
+    /// ([`DeviceFault::SyncEioClean`]).
+    marked_clean: bool,
     /// Preallocation target of a `Direct`-mode segment (ADR-0086 D8 as
     /// amended by ADR-0119): `fully_allocated` ⇔ the OS length reached
     /// it **and** `written` covers it. 0 for every other file (its own
@@ -513,6 +523,7 @@ struct Inode {
     read_faults_left: u64,
     write_faults_left: u64,
     sync_faults_left: u64,
+    sync_clean_faults_left: u64,
     /// Direct-meta refusal budget (ADR-0088 D3 as amended): `Some(n)` on
     /// a `create_meta_direct` inode while the disk's refusal is armed —
     /// `n` more direct writes to *this file* succeed, every later one
@@ -589,6 +600,12 @@ impl Inode {
     }
 
     fn take_sync_fault(&mut self) -> bool {
+        if self.sync_clean_faults_left > 0 {
+            self.sync_clean_faults_left -= 1;
+            self.marked_clean |= !self.pending.is_empty();
+            self.pending.clear();
+            return true;
+        }
         let fire = self.sync_faults_left > 0;
         if fire {
             self.sync_faults_left -= 1;
@@ -694,6 +711,8 @@ impl Inode {
     /// file wholesale (L04 perf row).
     fn sync(&mut self) {
         if self.truncated_since_sync {
+            // The image would write bytes the kernel holds clean.
+            assert!(!self.marked_clean, "a truncated file with clean unwritten bytes: no model");
             note_copied(self.os.len());
             self.durable.clear();
             self.durable.extend_from_slice(&self.os);
@@ -754,6 +773,7 @@ impl Inode {
         self.durable = image;
         self.os = self.durable.clone();
         self.pending.clear();
+        self.marked_clean = false;
         self.truncated_since_sync = false;
         self.written = self.committed.clone();
     }
@@ -826,7 +846,7 @@ struct SyncHold {
     scope: HoldScope,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DiskState {
     cfg: SimDiskConfig,
     /// Simplification: directories are durable at creation.
@@ -1405,6 +1425,7 @@ impl SimDisk {
             DeviceFault::ReadEio => inode.read_faults_left += count,
             DeviceFault::WriteEio => inode.write_faults_left += count,
             DeviceFault::SyncEio => inode.sync_faults_left += count,
+            DeviceFault::SyncEioClean => inode.sync_clean_faults_left += count,
         }
         Ok(())
     }
@@ -1539,6 +1560,19 @@ impl SimDisk {
         if let Some(stall) = &mut state.stall {
             stall.device_free_at = 0;
         }
+    }
+
+    /// What a power cut at `seed` would leave now, as a disk of its own:
+    /// this one runs on, so a rig cuts one run at each of its steps under
+    /// many draws. The copy holds no open file and an empty call log.
+    #[must_use]
+    pub fn cut_copy(&self, seed: u64) -> SimDisk {
+        let mut state = self.state.borrow().clone();
+        state.open_files.clear();
+        state.calls = CallLog::default();
+        let copy = SimDisk { state: Rc::new(RefCell::new(state)) };
+        copy.power_cut(seed);
+        copy
     }
 
     /// Canonical surviving image: `(path, bytes)` in path order — the
@@ -1726,6 +1760,8 @@ impl SimDisk {
                 read_faults_left: 0,
                 write_faults_left: 0,
                 sync_faults_left: 0,
+                sync_clean_faults_left: 0,
+                marked_clean: false,
                 direct_writes_left,
                 truncated_since_sync: false,
             },
@@ -2516,6 +2552,7 @@ mod stall_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: a simulated disk's own names")]
 mod model_tests {
     use super::*;
 

@@ -36,6 +36,7 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name, read_ick};
+use inf_log::fs::SegmentFs as _;
 use inf_log::{
     REORDER_WINDOW_FRAMES, ReaderConfig, SegmentId, SegmentReader, WRITE_THROUGH_WINDOW_ENTRIES,
     read_manifest, scan_log_dir_from,
@@ -43,11 +44,11 @@ use inf_log::{
 use inf_runtime::{CellLoop, IterStats, LoopConfig};
 use inf_server::{
     ControlInbox, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, SegmentIoMode, ServerPlane,
-    SimDisk, SimDiskConfig, StallConfig, load_catalog_from,
+    SimDisk, SimDiskConfig, StallConfig,
 };
 use inf_store::{
-    IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, KeyspaceSeed, NsId, StoreConfig,
-    WallAnchor,
+    DurableCatalog, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, KeyspaceSeed, NsId,
+    StoreConfig, WallAnchor,
 };
 
 use crate::harness::{STEP_NS_FLOOR, node_hasher, node_info};
@@ -2402,12 +2403,13 @@ fn boot_cells(
     let cell_count = inf_foundation::CellCount::new(scenario.cells).map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("--cells {e}"))
     })?;
-    let catalog = load_catalog_from(disk, &data_dir)?;
+    disk.create_dir_all(&data_dir)?;
+    let catalog = DurableCatalog::open(disk, &data_dir)?;
     // A catalog the control plane refuses (ADR-0148 D5) is the boot's typed
     // error, before any cell exists.
     let (control, inbox, issuers, tier) =
         inf_server::ControlHandle::detached_with_catalog::<SimDisk>(
-            catalog.as_ref(),
+            &catalog,
             cell_count,
             // Virtual boot instant (ms): control-plane display only.
             clock.now().as_millis(),
@@ -2462,7 +2464,7 @@ fn boot_cells(
                 scenario,
                 StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
             ),
-            catalog: catalog.clone().unwrap_or_else(inf_store::NsCatalog::empty),
+            catalog: catalog.clone(),
         };
         let (mut plane, serve_mark, timer_set, executor) = SimPlane::new(
             CellId(i as u16),

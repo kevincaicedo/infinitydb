@@ -31,12 +31,17 @@ use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use inf_runtime::lines::say;
 use inf_runtime::{
     FileSystem, NamedDirectory, OwnerHold, PathNames, Pinned, file_system_of, open_directory,
     open_lock_at,
 };
 
 use crate::limits::{PROC_LOCKS_PASSES_MAX, PROC_LOCKS_READ_BYTES_MAX};
+
+mod named;
+
+use named::{DataDirNamed, Host};
 
 /// The lock file's name under the data directory. Not data for the
 /// ADR-0232 D2 predates rule (that looks at `META` and `shard-*`).
@@ -185,7 +190,8 @@ pub struct DataDirLock {
 }
 
 impl DataDirLock {
-    /// Take `data_dir`'s `LOCK` (the directory created if absent) or refuse.
+    /// Take `data_dir`'s `LOCK` (the directory made where absent, and its
+    /// entry durable before `LOCK` is: ADR-0243 D2) or refuse.
     ///
     /// # Errors
     /// [`DataDirLockError::StackedFileSystem`] on overlayfs, with no `LOCK`
@@ -193,11 +199,17 @@ impl DataDirLock {
     /// [`DataDirLockError::Io`] for any other failure.
     pub fn acquire(data_dir: &Path) -> Result<DataDirLock, DataDirLockError> {
         let dir_err = |err: io::Error| DataDirLockError::Io { path: data_dir.to_path_buf(), err };
-        #[allow(clippy::disallowed_methods, reason = "boot: data-directory lock before serving")]
-        std::fs::create_dir_all(data_dir).map_err(dir_err)?;
+        let named = DataDirNamed::of(&mut Host, data_dir).map_err(dir_err)?;
+        if let Some(found) = &named.of_its_maker {
+            say(format!(
+                "infinityd: data directory {}: this process may not open its parent, so the \
+                 directory's own entry there is its maker's to have synced",
+                found.display()
+            ));
+        }
         let directory = open_directory(data_dir).map_err(dir_err)?;
         let file_system = file_system_of(&directory).map_err(dir_err)?;
-        DataDirLock::acquire_in(data_dir, directory, file_system)
+        DataDirLock::acquire_in(data_dir, directory, file_system, named)
     }
 
     /// `LOCK` in the open `directory`, which `data_dir` named as it was
@@ -207,6 +219,7 @@ impl DataDirLock {
         data_dir: &Path,
         directory: File,
         file_system: FileSystem,
+        _: DataDirNamed,
     ) -> Result<DataDirLock, DataDirLockError> {
         refuse_stacked(file_system, data_dir)?;
         let named = NamedDirectory::of(data_dir, &directory)
@@ -413,6 +426,10 @@ fn has_ended(stat: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn named(dir: &Path) -> DataDirNamed {
+        DataDirNamed::of(&mut Host, dir).expect("named")
+    }
+
     #[allow(
         clippy::disallowed_methods,
         reason = "test-only: a wall-clock stamp names the scratch dir"
@@ -453,7 +470,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let acquired = |file_system| {
             let directory = open_directory(&dir).expect("open");
-            DataDirLock::acquire_in(&dir, directory, file_system)
+            DataDirLock::acquire_in(&dir, directory, file_system, named(&dir))
         };
         let refused = acquired(FileSystem::Overlay);
         assert!(matches!(refused, Err(DataDirLockError::StackedFileSystem { .. })), "{refused:?}");
@@ -471,7 +488,8 @@ mod tests {
         let moved = dir.with_extension("moved");
         std::fs::rename(&dir, &moved).expect("rename");
         std::fs::create_dir(&dir).expect("another");
-        let lock = DataDirLock::acquire_in(&dir, directory, FileSystem::Ext).expect("LOCK");
+        let lock =
+            DataDirLock::acquire_in(&dir, directory, FileSystem::Ext, named(&dir)).expect("LOCK");
         assert!(moved.join(LOCK_FILE).exists(), "LOCK is in the directory that was opened");
         assert!(!dir.join(LOCK_FILE).exists(), "LOCK is in another directory");
         let replaced = lock.try_hold();
