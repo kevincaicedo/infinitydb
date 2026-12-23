@@ -821,7 +821,7 @@ fn replay_maintenance_matches_live() {
 fn replay_of_an_earlier_builds_log_keeps_every_entry() {
     use inf_doc::apply::{ApplyOp, Number};
     use inf_log::{DocLineage, RecordView};
-    use inf_store::{MaintMode, WallAnchor};
+    use inf_store::{IndexReplay, WallAnchor};
 
     let ns = NsId(16);
     let now = Nanos(1_000_000_000);
@@ -849,7 +849,7 @@ fn replay_of_an_earlier_builds_log_keeps_every_entry() {
     for (patches, after, met) in rows {
         let armed = || {
             let mut ks = durable_fixture(ns);
-            ks.idx_set_replay_maintenance(ns, Some(MaintMode::Strict));
+            ks.idx_set_replay_for_tests(ns, IndexReplay::Tail);
             ks
         };
         let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
