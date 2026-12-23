@@ -2852,6 +2852,10 @@ mod reader_tests;
 mod window_tests;
 
 #[cfg(test)]
+#[path = "truncation_tests.rs"]
+mod truncation_tests;
+
+#[cfg(test)]
 #[path = "push_order_tests.rs"]
 mod push_order_tests;
 
