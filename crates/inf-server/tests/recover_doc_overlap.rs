@@ -22,7 +22,7 @@ use inf_log::{
     SegmentConfig, SegmentId, StagingConfig, StagingRing, create_cell_dirs, write_manifest,
 };
 use inf_server::{DurableConfig, open_cell_log};
-use inf_store::{Keyspace, NsMode, NsSpec, StoreConfig, WallAnchor};
+use inf_store::{Keyspace, NsMode, NsSpec, ReplayFindings, StoreConfig, WallAnchor};
 
 const NS: NsId = NsId(16);
 const NOW: Nanos = Nanos::from_millis(1);
@@ -211,4 +211,89 @@ fn fuzzy_checkpoint_overlap_counts_stale_and_missing_deltas() {
     assert_eq!(store.json_freeze(b"a", NOW).unwrap().unwrap(), want);
     assert!(store.json_get(b"b", NOW).unwrap().is_none());
     assert_eq!(store.json_freeze(b"c", NOW).unwrap().unwrap(), checkpoint_c);
+}
+
+/// The log lives of ADR-0043 A1.3 and A1.4 are the frames' epochs, and the
+/// checkpoint's is its begin marker's, not that of an earlier life whose
+/// frames share the floor segment. In the checkpoint's life a delta behind an
+/// image is one the image holds; in a later one it is a write lost. A delta
+/// one version ahead of a dated image is an earlier build's in a later life.
+#[test]
+fn a_boot_reads_its_deltas_by_the_epoch_of_their_frames() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let fs = MemFs::new();
+    let cfg = config();
+    let dirs = create_cell_dirs(&fs, Path::new("data/shard-0")).expect("dirs");
+    let mut rotor =
+        inf_log::SegmentRotor::create_fresh(fs.clone(), dirs.log, cfg.geometry).expect("rotor");
+    let mut life = |epoch: u32, effects: &[MutationEffect<'_>]| {
+        let mut ring = StagingRing::new(cfg.geometry);
+        ring.set_frame_epoch(epoch);
+        let staged = effects.iter().map(|effect| ring.stage(effect).expect("record"));
+        let first = staged.collect::<Vec<_>>()[0];
+        let lease = ring.flush_into(&mut rotor, 0).expect("flush").expect("a frame");
+        let lsn = lease.lsn_of(first);
+        ring.release(lease);
+        lsn
+    };
+
+    let document = JsonParser::new().parse(br#"{"n":2}"#).expect("fixture");
+    let program = compile(b"$.n").expect("path");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let delta = |key, base_version| MutationEffect::DocDelta {
+        ns: NS,
+        key,
+        lineage: LINEAGE_1,
+        base_version,
+        match_count: 1,
+        post_len: document.len() as u32,
+        opcode,
+        program: program.as_bytes(),
+        operand: &operand,
+    };
+    life(1, &[MutationEffect::Delete { ns: NS, key: b"before" }]);
+    // The walk saw `held` after its delta, which the marker's life logged.
+    let marker = MutationEffect::CkptBegin { ckpt_id: 1 };
+    let begin_lsn = life(2, &[marker, delta(b"held", 1)]);
+    life(3, &[delta(b"dated", 3), delta(b"lost", 1)]);
+
+    let mut writer =
+        SyncIckWriter::create(fs.clone(), &dirs.ckpt, &cfg.ckpt, 0, 1, begin_lsn, &[NS.0])
+            .expect("ick");
+    for key in [&b"held"[..], b"dated", b"lost"] {
+        let image =
+            RecordView::DocFull { ns: NS, key, lineage: LINEAGE_1, version: 2, idoc: &document };
+        writer.append(&image).expect("image");
+        if key == b"dated" {
+            let deadline = RecordView::ExpireAt { ns: NS, at_unix_ms: 3_600_000, key };
+            writer.append(&deadline).expect("deadline");
+        }
+    }
+    writer.finish().expect("publish ick");
+    let manifest = Manifest {
+        ckpt_id: 1,
+        begin_lsn,
+        segments: vec![SegmentId(0)],
+        tiers: Vec::new(),
+        key_hash_id: KeyHasher::default().identity(),
+    };
+    write_manifest(&fs, Path::new("data/shard-0"), &manifest).expect("manifest");
+    drop(rotor);
+
+    let mut recovered = keyspace();
+    let (_rotor, stats, _manifest) =
+        open_cell_log(fs, &mut recovered, 0, &cfg, ANCHOR, NOW, &census).expect("boot recovery");
+    assert_eq!((stats.doc_deltas_skipped_stale, stats.doc_deltas_skipped_missing), (1, 0));
+    let wanted = ReplayFindings {
+        rebased_docs: 1,
+        dropped_deltas: 1,
+        keys: vec![b"dated".to_vec(), b"lost".to_vec()],
+        ..ReplayFindings::default()
+    };
+    assert_eq!(*recovered.replay_findings(), wanted);
+    let mut store = recovered.ns_store_mut(NS).expect("namespace");
+    let versions = [&b"held"[..], b"dated", b"lost"]
+        .map(|key| store.json_get(key, NOW).unwrap().expect("live").version);
+    assert_eq!(versions, [2, 4, 2]);
 }
