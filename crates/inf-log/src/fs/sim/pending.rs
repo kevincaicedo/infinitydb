@@ -158,6 +158,9 @@ impl Inode {
     /// them, over a hole as over a block a barrier committed, and nothing
     /// beside them is (ADR-0253 D3).
     pub(super) fn write_through(&mut self, issued: u64, offset: u64, data: &[u8]) {
+        // Planted: it takes the file's other volatile writes with it.
+        #[cfg(inf_canary_through_takes_neighbour)]
+        self.sync(SyncMark(issued));
         let end = offset + data.len() as u64;
         self.show(offset, data);
         // On media these are the range's newest bytes: no earlier cached
