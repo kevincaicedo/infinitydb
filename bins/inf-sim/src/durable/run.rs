@@ -107,6 +107,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         reopened_packed_tails: 0,
         segments_recycled: 0,
         recycle_misses: 0,
+        throughs_unmapped: 0,
         recycle_fallbacks: 0,
         recycle_served: 0,
         recycle_open_unreached: false,
@@ -1513,6 +1514,15 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             OpenFaultVerdict::Unreached => report.recycle_open_unreached = true,
             OpenFaultVerdict::Violation(what) => fail(&mut report, Clause::here(), what),
         }
+    }
+    report.throughs_unmapped = disk.throughs_unmapped();
+    if report.throughs_unmapped != 0 {
+        let what = format!(
+            "WRITE-THROUGH-UNMAPPED seed {:#x}: {} frames written through ahead of their \
+             zero-fill's barrier, each an extent commit at the device",
+            scenario.seed, report.throughs_unmapped
+        );
+        fail(&mut report, Clause::here(), what);
     }
 
     finish(report, &observer, &clock)

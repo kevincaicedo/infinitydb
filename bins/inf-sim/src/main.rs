@@ -2528,6 +2528,7 @@ struct DurableFold {
     // fallbacks, rotations, and residue the reboots proved.
     recycled: u64,
     recycle_misses: u64,
+    throughs_unmapped: u64,
     recycle_fallbacks: u64,
     recycle_served: u64,
     open_unreached: u64,
@@ -2622,6 +2623,7 @@ impl DurableFold {
     fn absorb_recycling(&mut self, report: &inf_sim::DurableReport) {
         self.recycled += report.segments_recycled;
         self.recycle_misses += report.recycle_misses;
+        self.throughs_unmapped += report.throughs_unmapped;
         self.recycle_fallbacks += report.recycle_fallbacks;
         self.recycle_served += report.recycle_served;
         self.open_unreached += u64::from(report.recycle_open_unreached);
@@ -2706,6 +2708,7 @@ impl DurableFold {
         let Self {
             recycled,
             recycle_misses,
+            throughs_unmapped,
             recycle_fallbacks,
             recycle_served,
             open_unreached,
@@ -2726,7 +2729,8 @@ impl DurableFold {
             ..
         } = self;
         format!(
-            "recycling [recycled:{recycled} misses:{recycle_misses} \
+            "write-throughs unmapped:{throughs_unmapped}, \
+             recycling [recycled:{recycled} misses:{recycle_misses} \
              fallbacks:{recycle_fallbacks} served:{recycle_served} \
              open_unreached:{open_unreached} rotations:{rotations} residue_slacks:{residue_slacks} \
              waits_started:{waits_started} waits_satisfied:{waits_satisfied} \
@@ -2792,6 +2796,7 @@ impl DurableFold {
         let Self {
             recycled,
             recycle_misses,
+            throughs_unmapped,
             recycle_fallbacks,
             recycle_served,
             open_unreached,
@@ -2817,7 +2822,8 @@ impl DurableFold {
             ..
         } = self;
         format!(
-            "segments_recycled={recycled} recycle_misses={recycle_misses} \
+            "throughs_unmapped={throughs_unmapped} \
+             segments_recycled={recycled} recycle_misses={recycle_misses} \
              recycle_fallbacks={recycle_fallbacks} recycle_served={recycle_served} \
              recycle_open_unreached={open_unreached} recycle_sentinels={recycle_sentinels} \
              clean_stop_torn_tails={clean_stop_torn_tails} segment_rotations={rotations} \
