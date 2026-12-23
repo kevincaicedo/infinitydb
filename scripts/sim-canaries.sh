@@ -2583,6 +2583,8 @@ ordered_rows=(
   # allocates; a chunk no id entered is left out of the bytes. Each test
   # replays the operation of the model's property, at the shipped sizes.
   "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
+  # The flat table of a pool's chunks: a refused growth keeps a chunk it took.
+  "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_growth_refused_at_any_call_changes_nothing the allocator's account"
   "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
   "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
   # A start keeps the port it picks, so the next one picks another (`support/node.rs`). Planted, the
@@ -3670,6 +3672,8 @@ ordered_rows=(
   # written at its end, so a frame that landed while it was at the device is acknowledged under
   # it, and the cut at this seed takes an acknowledged `always` write.
   "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee0030"
+  # The flat table of a pool's chunks: planted, a trim leaves its room whole.
+  "inf_canary_table_never_cut crate-test inf-store lib a_trim_cuts_a_table_under_a_quarter_full a trim's pop on a budget of"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
