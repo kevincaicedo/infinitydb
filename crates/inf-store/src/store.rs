@@ -1233,9 +1233,9 @@ impl StoreMut<'_> {
     /// Clears any TTL; a following `ExpireAt` record re-arms it, exactly
     /// mirroring emission order. Never consults eviction pressure: the OOM
     /// gate is a Keyspace-level DENYOOM concern and replay must not be
-    /// refused by `maxmemory` (recovery degrades loudly on a real allocation
-    /// failure of the upsert; a following `ExpireAt` whose TTL rewrite fails
-    /// is not reported).
+    /// refused by `maxmemory`. A real allocation failure of the upsert, or of
+    /// the `ExpireAt` after it ([`replay_expire_at`](Self::replay_expire_at)),
+    /// fails the boot by name.
     ///
     /// # Errors
     /// Arena/bounds failures only (`OpError::TooLarge`/`OutOfMemory`).
