@@ -16,6 +16,7 @@ use crate::doc;
 use crate::index::Index;
 use crate::index_alias::{AliasView, AliasWalk, Candidate, alias_view};
 use crate::index_key::{IndexKeyBuf, IndexKeyType};
+use crate::index_reconcile::Reconciled;
 
 use super::attach::{
     AttachState, AttachTable, AttachedIndex, Half, HookSet, Measured, Owed, Requeue, StopCause,
@@ -926,8 +927,8 @@ impl CellIndexes {
         self.table.mark_loaded(id);
     }
 
-    pub(crate) fn commit_loaded(&mut self, id: IndexId) {
-        self.table.commit_loaded(id);
+    pub(crate) fn commit_loaded(&mut self, id: IndexId, reconciled: &Reconciled) {
+        self.table.commit_loaded(id, reconciled);
     }
 
     pub(crate) fn discharge(

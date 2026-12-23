@@ -598,6 +598,8 @@ struct Boot {
     matches: Option<u32>,
     /// The stores stand before the boot opens, or its first record makes each.
     met: bool,
+    /// The store dropped at the first unit that holds a table.
+    dropped: Option<usize>,
 }
 
 impl Boot {
@@ -609,6 +611,7 @@ impl Boot {
             narrow: None,
             matches: None,
             met: false,
+            dropped: None,
         }
     }
 }
@@ -760,6 +763,7 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
         booting.replay(record);
     }
     let (mut bytes, mut charges, mut held) = (0, 0, Vec::new());
+    let mut dropped = false;
     let reconciled = loop {
         held.push(booting.ks.idx_boot_scratch_for_tests());
         // The cell's figure holds it, beside what an idle cell keeps.
@@ -771,6 +775,12 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
             ReconcileStep::Working { bytes: passed, charges: spent } => {
                 assert!(passed <= UNIT_BYTES_MAX, "a unit of {passed} bytes");
                 (bytes, charges) = (bytes + passed, charges + spent);
+                let walked = booting.ks.idx_boot_scratch_for_tests();
+                if let Some(store) = boot.dropped.filter(|_| walked > held[0] && !dropped) {
+                    let name = format!("docs-{store}");
+                    booting.ks.ns_drop_uncataloged(name.as_bytes()).expect("dropped");
+                    dropped = true;
+                }
             }
             ReconcileStep::Done(reconciled) => break reconciled,
         }
@@ -783,6 +793,7 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
     let report = reconciled.report();
     let found = booting.ks.replay_findings();
     let findings = (found.rebased_docs, found.merged_docs, found.unfit_deltas);
+    assert_eq!(dropped, boot.dropped.is_some(), "VACUOUS: no table was held");
     let rows = loader.commit_ready(&mut booting.ks, reconciled);
     assert_eq!(booting.ks.idx_boot_scratch_for_tests(), 0, "held past the commit");
     Booted { rows, report, findings, verdict: judge(booting), bytes, held }
@@ -1221,6 +1232,22 @@ fn the_walks_memory_is_the_cells_scratch() {
     // bytes.
     assert_eq!(held.iter().max(), Some(&(filter + 4 * 8)));
     assert_eq!(boot(&node, &Boot::at(5)).held, [0], "no document died");
+}
+
+/// A namespace dropped while its trees are walked, its refs taken and none
+/// asked yet: the walk leaves it at its next unit with the table freed, and
+/// the other store is walked and commits.
+#[test]
+fn a_store_dropped_in_its_walk_gives_its_table_back() {
+    let filter = 1 << 23;
+    let mut steps = vec![Step::Set(0, 2, 7, "a"), Step::Expire(0, 2, 10), Step::Set(1, 3, 1, "a")];
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    let booted = boot(&play(&steps), &Boot { dropped: Some(0), ..Boot::at(50) });
+    assert_eq!(booted.verdict, Ok(()));
+    assert_eq!(reasons(&booted), [None; 2], "the other store's two indexes");
+    let table_at = booted.held.iter().position(|&held| held > filter).expect("a table");
+    assert_eq!(booted.held[table_at + 1], filter, "{:?}", booted.held);
 }
 
 /// The cell keeps no more scratch after a document of a megabyte of rows than

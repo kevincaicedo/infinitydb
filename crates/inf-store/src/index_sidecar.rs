@@ -413,7 +413,7 @@ impl SidecarLoader {
             if let SidecarBootDecision::Loaded { entries } = decision {
                 info.loaded += 1;
                 info.entries_loaded += entries;
-                ks.idx_commit_loaded(ns, id);
+                ks.idx_commit_loaded(ns, id, &reconciled);
                 ks.idx_registry_mut()
                     .set_cell_state(id, IndexState::Ready)
                     .expect("a seeded index is Backfilling; Backfilling → Ready is a D3 edge");

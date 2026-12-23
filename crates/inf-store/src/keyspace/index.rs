@@ -1173,9 +1173,14 @@ impl Keyspace {
 
     /// `commit_ready`: a loaded tree the tail kept converges.
     #[cfg(feature = "doc")]
-    pub(crate) fn idx_commit_loaded(&mut self, ns: NsId, id: IndexId) {
+    pub(crate) fn idx_commit_loaded(
+        &mut self,
+        ns: NsId,
+        id: IndexId,
+        reconciled: &crate::index_reconcile::Reconciled,
+    ) {
         if let Some(mut store) = self.existing_store_mut(ns) {
-            store.idx_mut().commit_loaded(id);
+            store.idx_mut().commit_loaded(id, reconciled);
         }
     }
 

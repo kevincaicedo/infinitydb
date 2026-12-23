@@ -13,6 +13,7 @@ use inf_foundation::CellId;
 use super::{IdxCounters, IdxMaintRefusal, RebuildRequest, RebuildUnapplied};
 use crate::index_alias::AliasLimit;
 use crate::index_key::IndexKeyType;
+use crate::index_reconcile::Reconciled;
 use crate::index_registry::{IndexId, IndexTree, ReplicaState};
 use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
@@ -688,8 +689,9 @@ impl AttachTable {
         }
     }
 
-    /// `commit_ready`: a loaded tree the tail kept converges, kept.
-    pub(crate) fn commit_loaded(&mut self, id: IndexId) {
+    /// `commit_ready`: a loaded tree the tail kept converges, kept. No loaded
+    /// tree converges but on the walk's proof (ADR-0250 D6).
+    pub(crate) fn commit_loaded(&mut self, id: IndexId, _: &Reconciled) {
         match self.find(id) {
             Some(at) if self.states.state(at) == AttachState::Loaded => {
                 self.states.set_state(at, AttachState::Converged);

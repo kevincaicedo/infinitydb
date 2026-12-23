@@ -6896,6 +6896,14 @@ EOF
 root=$(printf '%s' "$body" | fsync_fixture fs-discard)
 expect red "fsync: a discarded raw sync_data is red with no named type involved" env INF_CHECK_ROOT="$root" $FSYNC
 IFS= read -r -d '' body <<'EOF' || true
+pub fn seal(fd: i32) {
+    let _ = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+}
+EOF
+root=$(printf '%s' "$body" | fsync_fixture fs-discard-full)
+expect_red_because "fsync: a discarded F_FULLFSYNC, the barrier of macOS" "UNAUDITED discarded sync result" \
+    env INF_CHECK_ROOT="$root" $FSYNC
+IFS= read -r -d '' body <<'EOF' || true
 pub fn seal(file: &mut std::fs::File) -> std::io::Result<()> {
     file.sync_data()?;
     Ok(())
@@ -9814,9 +9822,11 @@ sed -i.bak 's|std::env::var("X"); // PLANT clippy::disallowed_methods std::env::
 expect_red_because "lint-scopes: a plant naming a resolved-only libc entry is red" \
     "plant path libc::getenv names a resolved-only entry" ls_probe "$work/probe-libc-planted"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-missing"
-grep -v 'path = "libc::unsetenv"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
+grep -vE 'path = "libc::(unsetenv|fsync)"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
 expect_red_because "lint-scopes: a resolved-only libc entry missing from the config is red" \
     "resolved-only path libc::unsetenv has no config entry" ls_probe "$work/probe-libc-missing"
+expect_output "lint-scopes: ... and so is the ban on macOS's weak barrier" \
+    "resolved-only path libc::fsync has no config entry" ls_probe "$work/probe-libc-missing"
 }
 
 # ADR-0217 D6: the entry meter's three starts planted, and `scratch`, which no
