@@ -492,3 +492,33 @@ fn refused_sync_dir_is_not_counted() {
     disk.sync_dir(Path::new(DIR)).expect("served");
     assert_eq!(disk.sync_dir_calls(), 1);
 }
+
+/// A failed barrier that marks its writes clean: read as written, passed over
+/// by the next barrier, gone at every cut, and durable once written again.
+/// Beside it the fault that keeps them pending, which the next barrier covers.
+#[test]
+fn a_barrier_that_marks_its_writes_clean_is_not_mended_by_the_next() {
+    use inf_log::fs::sim::DeviceFault;
+    for (fault, survives) in [(DeviceFault::SyncEioClean, false), (DeviceFault::SyncEio, true)] {
+        let disk = SimDisk::new();
+        disk.create_dir_all(Path::new(DIR)).expect("dirs");
+        let name = path("clean");
+        let mut file = disk.create_meta(&name).expect("create");
+        disk.sync_dir(name.parent().expect("a parent")).expect("its name");
+        file.write_at(0, b"kept").expect("write");
+        file.sync_data().expect("a good barrier");
+        file.write_at(4, b"lost").expect("write");
+        disk.inject(&name, fault, 1).expect("armed");
+        assert_eq!(file.sync_data().expect_err("the fault").raw_os_error(), Some(5));
+        file.sync_data().expect("the next barrier says nothing of it");
+        assert_eq!(disk.contents(&name).as_deref(), Some(&b"keptlost"[..]), "a reader is served");
+        for draw in 0..8 {
+            let cut = disk.cut_copy(draw).contents(&name).expect("its name");
+            assert_eq!(cut.get(..4), Some(&b"kept"[..]));
+            assert_eq!(cut.get(4..) == Some(&b"lost"[..]), survives, "{fault:?} draw {draw}");
+        }
+        file.write_at(4, b"lost").expect("written again");
+        file.sync_data().expect("a barrier over it");
+        assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"keptlost"[..]));
+    }
+}

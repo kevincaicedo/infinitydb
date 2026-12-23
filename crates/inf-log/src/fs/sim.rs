@@ -417,8 +417,15 @@ pub enum DeviceFault {
     ReadEio,
     /// The next writes answer `EIO` and land nothing.
     WriteEio,
-    /// The next data barriers answer `EIO` and make nothing durable.
+    /// The next data barriers answer `EIO` and make nothing durable; the
+    /// writes stay pending, so a later barrier may still cover them.
     SyncEio,
+    /// The next data barriers answer `EIO` and mark their writes clean, as
+    /// the kernel does once it has reported the error: a reader is served
+    /// them, a later barrier answers `Ok` and writes none of them, and a cut
+    /// takes them. Bytes written again are ordinary writes; the kernel would
+    /// write the rest of their page with them, and the model does not.
+    SyncEioClean,
 }
 
 /// The bytes of a file a harness reads back ([`SimDisk::read_back`]).
@@ -496,6 +503,9 @@ struct Inode {
     os: Vec<u8>,
     /// Un-fsynced writes, issue order.
     pending: Vec<PendingWrite>,
+    /// Bytes no barrier wrote and none will: a failed one marked them clean
+    /// ([`DeviceFault::SyncEioClean`]).
+    marked_clean: bool,
     /// Preallocation target of a `Direct`-mode segment (ADR-0086 D8 as
     /// amended by ADR-0119): `fully_allocated` ⇔ the OS length reached
     /// it **and** `written` covers it. 0 for every other file (its own
@@ -513,6 +523,7 @@ struct Inode {
     read_faults_left: u64,
     write_faults_left: u64,
     sync_faults_left: u64,
+    sync_clean_faults_left: u64,
     /// Direct-meta refusal budget (ADR-0088 D3 as amended): `Some(n)` on
     /// a `create_meta_direct` inode while the disk's refusal is armed —
     /// `n` more direct writes to *this file* succeed, every later one
@@ -589,6 +600,12 @@ impl Inode {
     }
 
     fn take_sync_fault(&mut self) -> bool {
+        if self.sync_clean_faults_left > 0 {
+            self.sync_clean_faults_left -= 1;
+            self.marked_clean |= !self.pending.is_empty();
+            self.pending.clear();
+            return true;
+        }
         let fire = self.sync_faults_left > 0;
         if fire {
             self.sync_faults_left -= 1;
@@ -694,6 +711,8 @@ impl Inode {
     /// file wholesale (L04 perf row).
     fn sync(&mut self) {
         if self.truncated_since_sync {
+            // The image would write bytes the kernel holds clean.
+            assert!(!self.marked_clean, "a truncated file with clean unwritten bytes: no model");
             note_copied(self.os.len());
             self.durable.clear();
             self.durable.extend_from_slice(&self.os);
@@ -754,6 +773,7 @@ impl Inode {
         self.durable = image;
         self.os = self.durable.clone();
         self.pending.clear();
+        self.marked_clean = false;
         self.truncated_since_sync = false;
         self.written = self.committed.clone();
     }
@@ -1405,6 +1425,7 @@ impl SimDisk {
             DeviceFault::ReadEio => inode.read_faults_left += count,
             DeviceFault::WriteEio => inode.write_faults_left += count,
             DeviceFault::SyncEio => inode.sync_faults_left += count,
+            DeviceFault::SyncEioClean => inode.sync_clean_faults_left += count,
         }
         Ok(())
     }
@@ -1739,6 +1760,8 @@ impl SimDisk {
                 read_faults_left: 0,
                 write_faults_left: 0,
                 sync_faults_left: 0,
+                sync_clean_faults_left: 0,
+                marked_clean: false,
                 direct_writes_left,
                 truncated_since_sync: false,
             },
