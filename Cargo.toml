@@ -946,15 +946,38 @@ undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
-# inf-doc's unit tests walk a 65,535-key intern table, a dictionary walk
-# quadratic in its size: about 39 s unoptimized, 10 s at opt-level 1, and the
-# longest test of its feature set. `test` inherits `dev`, so a test run and
-# `cargo build` stay one build that shares every unit above inf-doc, and a
-# path into target/debug names it (ADR-0204 D3). Debug assertions and overflow
-# checks keep their `dev` values: inf-doc's `build_profile` tests fail in any
-# build of the crate without them. A package of ours given an opt-level here
-# carries the same two tests; review holds that, no gate reads this table.
+# The crates whose code the tests burn CPU in, at opt-level 1. Unoptimized, the
+# workspace's test line held 4,720 s of CPU, one test 200 of them; with these it
+# holds 1,990, and that test 41. The price is the build: after an edit of
+# inf-foundation the line's takes 950 CPU seconds against 365. inf-server stays
+# unoptimized: it would take 360 more off the tests and put 430 on the builds,
+# and building one of its own test binaries after an edit would take five times
+# the CPU.
+# `test` inherits `dev`, so a test run and `cargo build` stay one build that
+# shares every unit, and a path into target/debug names it (ADR-0204 D3). Debug
+# assertions and overflow checks keep their `dev` values: each package of ours
+# here includes tests/build_profile.rs, whose two tests fail in any build of the
+# crate without them, and bins/inf-sim/tests/lanes.rs pairs the tables with the
+# includes.
+[profile.dev.package.inf-alloc]
+opt-level = 1
 [profile.dev.package.inf-doc]
+opt-level = 1
+[profile.dev.package.inf-fabric]
+opt-level = 1
+[profile.dev.package.inf-foundation]
+opt-level = 1
+[profile.dev.package.inf-log]
+opt-level = 1
+[profile.dev.package.inf-runtime]
+opt-level = 1
+[profile.dev.package.inf-sim]
+opt-level = 1
+[profile.dev.package.inf-simd]
+opt-level = 1
+[profile.dev.package.inf-store]
+opt-level = 1
+[profile.dev.package.inf-wire]
 opt-level = 1
 
 # The property tests' generator, in no product build: unoptimized it took two

@@ -191,3 +191,7 @@ pub use wall::WallAnchor;
 pub use write_accounting::{
     WriteAccounting, WriteAccountingTotals, WriteAmpSummary, WriteAmplification,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

@@ -44,3 +44,7 @@ pub use writer::{
     ErrorPassthrough, OpenReply, OwnedReply, Protocol, ReplyBuf, ReplyMark, ReplyOutcome,
     ReplyStream, RespWriter, SuccessView, ZeroByteReply,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

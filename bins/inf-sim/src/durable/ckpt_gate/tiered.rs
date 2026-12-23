@@ -188,12 +188,14 @@ fn shape(seed: u64) -> Shape {
 
 /// An `everysec` cell, the power cut at the swap's commit: a blob the log's
 /// prefix holds is readable.
+// nextest-long: 27 s
 #[test]
 fn everysec_a_cold_blob_keeps_its_extent() {
     sweep(RED_SEEDS, shape, run);
 }
 
 /// The same over a device that holds the log's barriers past the hand-off.
+// nextest-long: 30 s
 #[test]
 fn everysec_held_a_cold_blob_keeps_its_extent() {
     sweep(RED_SEEDS, |seed| shape(seed).held(), run);

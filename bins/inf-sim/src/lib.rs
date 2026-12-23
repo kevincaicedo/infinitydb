@@ -536,3 +536,7 @@ mod dst_build {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;
