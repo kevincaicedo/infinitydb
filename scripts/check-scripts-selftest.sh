@@ -1481,6 +1481,9 @@ boot_plant inf-store/src/keyspace.rs "$deadline_call
 $deadline_call"
 expect_red_because "deny-list: the deadline's line twice in its file" \
     "crates/inf-store/src/keyspace.rs:2:" env INF_CHECK_ROOT="$root" $DENY
+boot_plant inf-server/src/recover.rs "for row in sidecar.commit_loaded(ks, reconciled) {"
+expect_red_because "deny-list: a boot call renamed, so nothing guards it" \
+    "crates/inf-server/src/recover.rs does not hold its boot call" env INF_CHECK_ROOT="$root" $DENY
 
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true

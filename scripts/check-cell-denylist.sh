@@ -39,7 +39,8 @@
 # boot's deadline or commit its indexes. `replay_expire_at` kills a document
 # and `commit_ready` makes a loaded tree serve, and between them stands the
 # reconciliation: each is called on the one line of BOOT_CALLS, character for
-# character, in the file named beside it. No marker admits another.
+# character, in the file named beside it. No marker admits another, and a call
+# that left its line fails the gate: a renamed one would be guarded by nothing.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -94,6 +95,7 @@ stripped=0
 allowed=0
 releases=0
 boot_calls=0
+boot_files=""
 for dir in "${DIRS[@]}"; do
     listing=$(find "$dir" -name '*.rs' | sort) || {
         echo "DENY-LIST SCOPE ERROR: the walk of $dir failed, so its files are unread"
@@ -185,12 +187,25 @@ $f"*) continue ;; esac
                         fail=1
                     }
                     ;;
-                B\ *) boot_calls=$((boot_calls + 1)) ;;
+                B\ *)
+                    boot_calls=$((boot_calls + 1))
+                    boot_files="$boot_files $f "
+                    ;;
                 V\ *) echo "DENY-LISTED in cell code: $f:${row#V }"; fail=1 ;;
             esac
         done <<< "$out"
     done <<<"$listing"
 done
+
+# A fixture holds the files its case names; this tree holds both.
+while IFS='|' read -r f line; do
+    [ -f "$f" ] || [ -z "${INF_CHECK_ROOT:-}" ] || continue
+    case "$boot_files" in *" $f "*) ;; *)
+        echo "DENY-LIST SCOPE ERROR: $f does not hold its boot call, so the rule guards nothing there: $line"
+        fail=1
+        ;;
+    esac
+done <<<"$BOOT_CALLS"
 
 if [ "$files" -eq 0 ]; then
     echo "DENY-LIST SCOPE ERROR: no .rs files found under: ${DIRS[*]}"
