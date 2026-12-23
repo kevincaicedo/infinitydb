@@ -46,8 +46,8 @@ use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{IckReaderConfig, SyncIckWriter, ick_file_name, read_ick_hybrid};
-use inf_log::fs::SegmentFs as _;
 use inf_log::fs::mem::MemFs;
+use inf_log::fs::{SegmentFile as _, SegmentFs as _};
 use inf_log::{
     CkptConfig, DocLineage, IckIdxSidecarStep, IdxSidecarMeta, IdxSidecarRules, Lsn, RecordView,
     SegmentId,
@@ -521,7 +521,7 @@ fn sidecar_load_and_catchup_converge_to_oracle() {
             "the ADR-0075 D4 hint survives the reboot"
         );
     }
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     replay_tail(&mut ks2, &tail, now);
@@ -623,7 +623,7 @@ fn a_collision_history_survives_backfill_sidecar_replay_and_flush() {
 
     // Save → load → the replay arm over the same history.
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     replay_tail(&mut ks2, &tail, now);
@@ -674,7 +674,7 @@ fn empty_converged_tree_loads_from_its_final_section() {
     backfill_to_convergence(&mut ks1, now);
     let (fs, path) = emit_sidecars(&mut ks1, 7, |_| {}, |meta| meta);
     let mut ks2 = rebooted(&ks1, &[], now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -697,7 +697,7 @@ fn a_loss_on_a_sidecar_seeded_copy_before_the_flip_restarts_its_walk() {
     backfill_to_convergence(&mut ks1, now);
     let (fs, path) = emit_sidecars(&mut ks1, 7, |_| {}, |meta| meta);
     let mut ks2 = rebooted(&ks1, &[], now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -749,7 +749,7 @@ fn discard_leg(rewrite: impl Fn(IdxSidecarMeta) -> IdxSidecarMeta, expect: Sidec
         |meta| if meta.index_id == 1 { rewrite(meta) } else { meta },
     );
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -803,16 +803,60 @@ fn key_scheme_mismatch_discards_and_rebuilds() {
     );
 }
 
-/// ADR-0078 A2.5 — the old-version fixture, built in source (entry refs
-/// are bound to the data directory's hash key, so checked-in bytes could
-/// not boot). Index 1's stream is written with `maint_rules = 0` — byte
-/// for byte what a pre-A2 writer emitted, which left those bits zero —
-/// and carries the two defect states those rules could leave behind: one
+/// `file` as the writers that stated no cut framed it: each index section
+/// without its last meta field and the bit that says it is there, and a
+/// footer that sums those sections.
+fn framed_before_the_cut(file: &[u8]) -> Vec<u8> {
+    const SECTION: usize = 9;
+    const META: usize = 36;
+    let crc = |old: &mut Vec<u8>, from: usize| {
+        let crc = inf_simd::crc32c(&old[from..]);
+        old.extend_from_slice(&crc.to_le_bytes());
+        crc
+    };
+    let namespaces = u32::from_le_bytes(file[28..32].try_into().expect("four bytes")) as usize;
+    let mut at = 32 + 4 * namespaces + 4;
+    let mut old = file[..at].to_vec();
+    let header_crc: [u8; 4] = file[at - 4..at].try_into().expect("four bytes");
+    let mut digest = inf_foundation::hash64(&header_crc, 0x1CB0_0C4A_11D0_0D1E);
+    while file[at] == 6 {
+        let len = u32::from_le_bytes(file[at + 1..at + 5].try_into().expect("four")) as usize;
+        let (from, body) = (old.len(), &file[at + SECTION..at + SECTION + len]);
+        old.push(6);
+        old.extend_from_slice(&(len as u32 - 8).to_le_bytes());
+        old.extend_from_slice(&file[at + 5..at + SECTION]);
+        old.extend_from_slice(&body[..META]);
+        old[from + SECTION + 19] &= !0x10;
+        old.extend_from_slice(&body[META + 8..]);
+        digest = inf_foundation::hash64(&crc(&mut old, from).to_le_bytes(), digest);
+        at += SECTION + len + 4;
+    }
+    // The footer: its digest is its last field, its own sum behind it.
+    let from = old.len();
+    old.extend_from_slice(&file[at..file.len() - 12]);
+    old.extend_from_slice(&digest.to_le_bytes());
+    crc(&mut old, from);
+    old
+}
+
+/// ADR-0250 D2 — the old-version fixture, built in source (entry refs are
+/// bound to the data directory's hash key, so checked-in bytes could not
+/// boot): byte for byte what the writers of rules 0 and of rules 1 emitted.
+/// It carries the two defect states those rules could leave behind: one
 /// **stale** pair (no document holds it) and one **missing** pair. A
 /// new-format round trip cannot show this. The loader must refuse the
 /// stream for its rules, never trust its pairs.
 #[test]
 fn a_sidecar_written_under_older_maintenance_rules_is_discarded_and_rebuilt() {
+    use SidecarRebuildReason::{ClockBehind, MaintenanceRules};
+    // Under this binary's rules no writer leaves the cut out: a section that
+    // states none is refused for it.
+    for (rules, reason) in [(0, MaintenanceRules), (1, MaintenanceRules), (2, ClockBehind)] {
+        an_older_sidecar_is_rebuilt(IdxSidecarRules::new(rules).expect("three bits"), reason);
+    }
+}
+
+fn an_older_sidecar_is_rebuilt(rules: IdxSidecarRules, reason: SidecarRebuildReason) {
     let (ks1, corpus, _rng, now) = converged_fixture(60, 44);
     let (_, path_expr, key_type) = INDEXES[0];
     let mut pairs: Vec<(Vec<u8>, u64)> = tree_entries(&ks1, IndexId(1)).into_iter().collect();
@@ -835,7 +879,7 @@ fn a_sidecar_written_under_older_maintenance_rules_is_discarded_and_rebuilt() {
         generation: 1,
         key_encoding_version: INDEX_KEY_ENCODING_VERSION,
         fixed8: true,
-        maint_rules: IdxSidecarRules::PRE_A2,
+        maint_rules: rules,
     };
     for (ordinal, (key, entry_ref)) in pairs.iter().enumerate() {
         w.append_idx_entry(&meta, ordinal as u64, key, *entry_ref).expect("entry");
@@ -843,16 +887,20 @@ fn a_sidecar_written_under_older_maintenance_rules_is_discarded_and_rebuilt() {
     w.append_idx_final(&meta, pairs.len() as u64).expect("final");
     w.finish().expect("finish");
     let path = dir.join(ick_file_name(1));
+    let old = framed_before_the_cut(&fs.contents(&path).expect("the file"));
+    let (fs, path) = (MemFs::new(), dir.join(ick_file_name(2)));
+    fs.create_dir_all(dir).unwrap();
+    fs.create_segment(&path, 0).expect("create").write_at(0, &old).expect("write");
 
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
     let row = rows.iter().find(|r| r.id == IndexId(1)).expect("row");
     assert_eq!(
         row.decision,
-        SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::MaintenanceRules },
+        SidecarBootDecision::Rebuilt { reason },
         "pairs maintained under older rules are never trusted"
     );
     backfill_to_convergence(&mut ks2, now);
@@ -906,7 +954,7 @@ fn ordinal_gap_discards_and_rebuilds() {
     let path = dir.join(ick_file_name(1));
 
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -968,7 +1016,7 @@ fn cross_section_regression_discards_as_out_of_order() {
     let path = dir.join(ick_file_name(1));
 
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -1015,7 +1063,7 @@ fn missing_final_discards_as_incomplete() {
     let path = dir.join(ick_file_name(1));
 
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -1067,7 +1115,7 @@ fn sections_after_final_discard_as_after_final() {
     let path = dir.join(ick_file_name(1));
 
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -1093,7 +1141,7 @@ fn stale_declaration_sections_are_swallowed() {
         },
     );
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let rows = commit(loader, &mut ks2);
@@ -1112,7 +1160,7 @@ fn damaged_sections_count_into_the_info_fold() {
     let (mut ks1, corpus, _rng, now) = converged_fixture(30, 48);
     let (fs, path) = emit_sidecars(&mut ks1, 7, |_| {}, |meta| meta);
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     loader.note_damaged();
     loader.note_damaged();
     load_sections(&mut loader, &mut ks2, &fs, &path);
@@ -1172,7 +1220,7 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
     // The fresh boot under the smaller cap: load, replay the
     // tail (the five tags trip the veto), commit.
     let mut ks2 = rebooted_with(cfg, &ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     replay_tail(&mut ks2, &tail, now);
@@ -1260,7 +1308,7 @@ fn a_loaded_tree_takes_a_tail_it_already_holds() {
     now.0 += 1_000_000_000;
 
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     for &(id, ..) in INDEXES {
@@ -1378,7 +1426,7 @@ fn booted_past_a_deadline(
     corpus.remove(3);
     let boot = Nanos(now.0 + 1_000_000_000);
     let mut ks2 = rebooted(&ks1, &corpus, boot);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     let replay = |ks: &mut Keyspace, records: &[RecordView<'_>]| {
         for record in records {
             inf_store::drive_record(ks, record, boot, anchor, &mut NoSpill, u64::MAX)
@@ -1479,7 +1527,7 @@ fn booted_with(cfg: StoreConfig, seed: u64) -> (Keyspace, Keyspace, SidecarLoade
     let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
     now.0 += 1_000_000_000;
     let mut ks2 = rebooted_with(cfg, &ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     (ks1, ks2, loader, now)
@@ -1633,7 +1681,7 @@ fn a_tail_pre_image_past_the_ceiling_sweeps_the_loaded_trees() {
     }
     let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     replay_tail(&mut ks2, &[TailOp::Del(wide.clone())], now);
@@ -1671,7 +1719,7 @@ fn a_tail_over_in_the_commit_half_discards_every_loaded_tree() {
     let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
     now.0 += 1_000_000_000;
     let mut ks2 = rebooted(&ks1, &corpus, now);
-    let mut loader = SidecarLoader::open(&mut ks2);
+    let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     let doc = parse(r#"{"price":3.5,"name":"over","qty":3,"tags":["o"]}"#);

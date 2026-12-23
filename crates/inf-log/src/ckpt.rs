@@ -142,8 +142,11 @@ pub const LIVESET_ENTRY_LEN: usize = 4 + 8 + 8 + 1;
 const BLOBREF_META_LEN: usize = 4;
 /// Index-sidecar body meta (ADR-0078 D2): ns u32 · index id u32 ·
 /// generation u64 · key-encoding version u16 · key scheme u8 · flags u8
-/// · entries_before u64 · total_entries u64.
+/// · entries_before u64 · total_entries u64, and `cut_unix_ms` u64 where
+/// the flags say it is there (ADR-0250 D2).
 const IDXSIDECAR_META_LEN: usize = 4 + 4 + 8 + 2 + 1 + 1 + 8 + 8;
+/// `cut_unix_ms`, behind the meta.
+const IDXSIDECAR_CUT_LEN: usize = 8;
 /// Structural cap on a sidecar key (`ORDERED_KEY_MAX`, restated here —
 /// `inf-log` never sees the tree; the two constants are kept equal by hand: no
 /// test or const assertion compares them).
@@ -157,10 +160,13 @@ const IDXSIDECAR_FLAGS_AT: usize = 4 + 4 + 8 + 2 + 1;
 /// meaningful.
 const IDXSIDECAR_FLAG_FINAL: u8 = 0x01;
 /// `flags` bits 1–3: the maintenance-rules version the pairs were
-/// maintained under (ADR-0078 A2). One definition for writer and reader;
-/// bits 4–7 stay a body-class failure within v1.
+/// maintained under. One definition for writer and reader.
 pub const IDXSIDECAR_RULES_SHIFT: u8 = 1;
 pub const IDXSIDECAR_RULES_MASK: u8 = 0b0000_1110;
+/// `flags` bit 4: `cut_unix_ms` follows the meta (ADR-0250 D2). A reader
+/// that does not know the bit refuses the body and its index is rebuilt.
+/// Bits 5–7 are a body-class failure within v1.
+const IDXSIDECAR_FLAG_CUT: u8 = 0x10;
 
 /// A maintenance-rules version as the sidecar can carry it: three bits.
 /// This crate never learns what the rules are — the store passes its
@@ -1047,11 +1053,14 @@ impl IckStream {
         buf.extend_from_slice(&meta.generation.to_le_bytes());
         buf.extend_from_slice(&meta.key_encoding_version.to_le_bytes());
         buf.push(if meta.fixed8 { IDXSIDECAR_SCHEME_FIXED8 } else { IDXSIDECAR_SCHEME_VAR });
-        // flags: the rules bits now, FINAL patched by `stage_idx_final`.
-        buf.push(meta.maint_rules.to_flag_bits());
+        // flags: the rules bits and the cut now, FINAL patched by
+        // `stage_idx_final`.
+        buf.push(meta.maint_rules.to_flag_bits() | IDXSIDECAR_FLAG_CUT);
         buf.extend_from_slice(&entries_before.to_le_bytes());
         buf.extend_from_slice(&total.to_le_bytes());
         debug_assert_eq!(buf.len(), SECTION_HEADER_LEN + IDXSIDECAR_META_LEN);
+        // `cut_unix_ms`: rows join until the seal, which states it.
+        buf.extend_from_slice(&[0; IDXSIDECAR_CUT_LEN]);
     }
 
     /// Patches FINAL + `total_entries` into the pending section's meta.
@@ -1130,9 +1139,13 @@ impl IckStream {
     /// block tag follows the staged class (images 0x01, refs 0x03 — the
     /// ns/watermark meta was written at first stage).
     ///
+    /// `wall_unix_ms` is the caller's wall clock now: an index's section
+    /// states it as its cut, and every document whose rows it lacks because
+    /// the document was reaped had died by then (ADR-0250 D10).
+    ///
     /// # Panics
     /// If nothing is staged or a lease is outstanding (`can_seal`).
-    pub fn seal_section(&mut self) -> SectionLease {
+    pub fn seal_section(&mut self, wall_unix_ms: u64) -> SectionLease {
         assert!(self.can_seal(), "seal_section without can_seal");
         let class = self.staged_class.take().expect("can_seal implies a class");
         let buf = &mut self.bufs[self.staging];
@@ -1149,6 +1162,10 @@ impl IckStream {
         };
         buf[1..5].copy_from_slice(&body_len.to_le_bytes());
         buf[5..9].copy_from_slice(&self.staged_records.to_le_bytes());
+        if matches!(class, SectionClass::IdxSidecar { .. }) {
+            let cut_at = SECTION_HEADER_LEN + IDXSIDECAR_META_LEN;
+            buf[cut_at..cut_at + IDXSIDECAR_CUT_LEN].copy_from_slice(&wall_unix_ms.to_le_bytes());
+        }
         let crc = crc32c(buf);
         buf.extend_from_slice(&crc.to_le_bytes());
         self.digest = fold_digest(self.digest, crc);
@@ -1273,9 +1290,19 @@ pub struct SyncIckWriter<F: SegmentFs> {
     ckpt_id: u64,
     stream: IckStream,
     file: F::File,
+    /// The caller's wall clock: 0 until [`at_wall`](Self::at_wall).
+    wall_unix_ms: u64,
+    /// The wall clock at the first row of the pending index section.
+    #[cfg(inf_canary_sidecar_cut_at_open)]
+    opened_unix_ms: u64,
 }
 
 impl<F: SegmentFs> SyncIckWriter<F> {
+    /// The wall clock the sections sealed from here on state as their cut.
+    pub fn at_wall(&mut self, unix_ms: u64) {
+        self.wall_unix_ms = unix_ms;
+    }
+
     /// Creates `ckpt-{id}.ick.new` in `ckpt_dir` and writes the header.
     ///
     /// # Errors
@@ -1365,7 +1392,16 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         let lease = stream.begin(cell, ckpt_id, begin_lsn, ns_ids);
         file.write_at(lease.offset(), stream.leased_bytes(&lease))?;
         stream.release(lease);
-        Ok(SyncIckWriter { fs, dir: ckpt_dir.to_path_buf(), ckpt_id, stream, file })
+        Ok(SyncIckWriter {
+            fs,
+            dir: ckpt_dir.to_path_buf(),
+            ckpt_id,
+            stream,
+            file,
+            wall_unix_ms: 0,
+            #[cfg(inf_canary_sidecar_cut_at_open)]
+            opened_unix_ms: 0,
+        })
     }
 
     /// Appends one record, sealing + writing the section when it reaches
@@ -1480,6 +1516,12 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         if self.stream.staged_class.is_some_and(|class| class != key_class) {
             self.write_sealed()?;
         }
+        // The plant: the section states the clock of its first row, and a
+        // document reaped after it is missing behind an earlier cut.
+        #[cfg(inf_canary_sidecar_cut_at_open)]
+        if self.stream.staged_class.is_none() {
+            self.opened_unix_ms = self.wall_unix_ms;
+        }
         self.stream.stage_idx_entry(meta, ordinal, key, entry_ref);
         if self.stream.section_full() {
             self.write_sealed()?;
@@ -1510,7 +1552,11 @@ impl<F: SegmentFs> SyncIckWriter<F> {
     }
 
     fn write_sealed(&mut self) -> io::Result<()> {
-        let lease = self.stream.seal_section();
+        #[cfg(not(inf_canary_sidecar_cut_at_open))]
+        let wall_unix_ms = self.wall_unix_ms;
+        #[cfg(inf_canary_sidecar_cut_at_open)]
+        let wall_unix_ms = self.opened_unix_ms;
+        let lease = self.stream.seal_section(wall_unix_ms);
         self.file.write_at(lease.offset(), self.stream.leased_bytes(&lease))?;
         self.stream.release(lease);
         Ok(())
@@ -3037,7 +3083,8 @@ mod tests {
             (result.map(|_| ()), sections, damaged)
         };
         let mut body_damaged = image.clone();
-        body_damaged[sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN + 3] ^= 0x40;
+        body_damaged[sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN + IDXSIDECAR_CUT_LEN + 3] ^=
+            0x40;
         let (result, sections, damaged) = load_with(body_damaged);
         result.expect("body damage never refuses the boot (L2)");
         assert_eq!(damaged, 1, "the damaged section is counted");
@@ -3049,7 +3096,7 @@ mod tests {
         // writer can, so every checksum is made consistent). The canon
         // audit, not any CRC, must catch it.
         let mut canon_damaged = image.clone();
-        let entry0 = sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN;
+        let entry0 = sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN + IDXSIDECAR_CUT_LEN;
         let first: [u8; 16] = canon_damaged[entry0..entry0 + 16].try_into().unwrap();
         canon_damaged[entry0 + 16..entry0 + 32].copy_from_slice(&first);
         let crc_at = sec_at + SECTION_HEADER_LEN + body_len;
@@ -3214,11 +3261,11 @@ mod tests {
         let lease = stream.begin(0, 1, Lsn::new(crate::lsn::SegmentId(0), 0), &[16, 17]);
         stream.release(lease);
         stream.stage_record(&RecordView::StringPostImage { ns: NsId(16), key: b"k", value: b"v" });
-        let lease = stream.seal_section();
+        let lease = stream.seal_section(0);
         stream.release(lease);
         // Another namespace's ref is fine after the image...
         stream.stage_addr_ref(17, 100, 0x1, 0);
-        let lease = stream.seal_section();
+        let lease = stream.seal_section(0);
         stream.release(lease);
         // ...the imaged namespace's is not.
         stream.stage_addr_ref(16, 100, 0x1, 0);

@@ -39,7 +39,10 @@ fuzz_target!(|data: &[u8]| {
         SyncIckWriter::create_v2(fs.clone(), dir, &cfg, 0, 1, Lsn::new(SegmentId(1), 64), &[16])
             .expect("create v2");
 
-    // The maintenance-rules bits (ADR-0078 A2): every value the three-bit
+    // The cut each section states (ADR-0250 D2), of any value.
+    let cut = data.iter().fold(0u64, |cut, &b| cut.rotate_left(8) ^ u64::from(b));
+    w.at_wall(cut);
+    // The maintenance-rules bits (ADR-0250 D2): every value the three-bit
     // field can carry. The writer can emit nothing else (writer bound ≤
     // reader bound), and an uncorrupted image must surface it unchanged.
     let rules = IdxSidecarRules::new(data[1] % (IdxSidecarRules::MAX + 1)).expect("three bits");
@@ -139,6 +142,7 @@ fuzz_target!(|data: &[u8]| {
                     assert!(section.maint_rules.get() <= IdxSidecarRules::MAX);
                     if !corrupted {
                         assert_eq!(section.maint_rules, rules, "the rules bits round-trip");
+                        assert_eq!(section.cut_unix_ms, Some(cut), "the cut round-trips");
                     }
                     assert!(section.final_section || section.total_entries == 0);
                     let mut prev: Option<(Vec<u8>, u64)> = None;

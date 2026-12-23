@@ -24,6 +24,8 @@
 //! cross-section canon.
 
 #[cfg(feature = "doc")]
+use inf_foundation::time::Nanos;
+#[cfg(feature = "doc")]
 use inf_log::IckIdxSidecarSection;
 use inf_log::NsId;
 
@@ -42,6 +44,8 @@ use crate::index_registry::{IndexState, SidecarRebuildReason};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
 use crate::ordered::AppendError;
+#[cfg(feature = "doc")]
+use crate::wall::WallAnchor;
 
 /// Cell-scope INFO fold of this boot's decisions (ADR-0078 D6;
 /// rendered as `idx_sidecar_*` — cumulative per boot like the S04/S05
@@ -101,15 +105,19 @@ pub struct SidecarLoader {
     walk: Option<ReconcileWalk>,
     /// Tests: bounds other than the shipped ones.
     bounds: Option<ReconcileBounds>,
+    /// The clock replay judges deadlines by, and its wall time.
+    now: Nanos,
+    anchor: WallAnchor,
 }
 
 #[cfg(feature = "doc")]
 impl SidecarLoader {
     /// The loader of one boot, opened before its first image: from here a
     /// document that dies has its ref noted (ADR-0250 D6), so no boot loads
-    /// a sidecar whose deaths nobody noted.
+    /// a sidecar whose deaths nobody noted. `now` and `anchor` are replay's:
+    /// the clock it judges each deadline by.
     #[must_use]
-    pub fn open(ks: &mut Keyspace) -> SidecarLoader {
+    pub fn open(ks: &mut Keyspace, now: Nanos, anchor: WallAnchor) -> SidecarLoader {
         let stores: Vec<NsId> = ks.idx_registry().iter().map(|spec| spec.ns).collect();
         for ns in stores {
             ks.idx_set_replay(ns, IndexReplay::Images);
@@ -122,6 +130,8 @@ impl SidecarLoader {
             finished: false,
             walk: None,
             bounds: None,
+            now,
+            anchor,
         }
     }
 
@@ -213,10 +223,25 @@ impl SidecarLoader {
         if section.maint_rules != IDX_MAINT_RULES && !cfg!(inf_canary_sidecar_rules_ignored) {
             return Some(SidecarRebuildReason::MaintenanceRules);
         }
+        if self.clock_behind(ks, section.cut_unix_ms) && !cfg!(inf_canary_sidecar_clock_ignored) {
+            return Some(SidecarRebuildReason::ClockBehind);
+        }
         if section.entries_before != loaded {
             return Some(SidecarRebuildReason::NonContiguous);
         }
         None
+    }
+
+    /// Whether a document reaped before the section was sealed can stand
+    /// again in this boot (ADR-0250 D10). The clock is replay's, which is
+    /// the one that brings it back: the running one is past it, and would
+    /// load a section whose dead replay still holds.
+    fn clock_behind(&self, ks: &Keyspace, cut_unix_ms: Option<u64>) -> bool {
+        #[cfg(not(inf_canary_sidecar_clock_running))]
+        let (judged_by, _) = (self.now, ks);
+        #[cfg(inf_canary_sidecar_clock_running)]
+        let judged_by = self.now.max(ks.expiry_ran_at);
+        cut_unix_ms.is_none_or(|cut| cut > self.anchor.unix_from_internal(judged_by))
     }
 
     /// Appends a section's pairs through the ascending fast path. The

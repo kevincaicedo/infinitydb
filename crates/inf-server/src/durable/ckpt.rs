@@ -324,8 +324,9 @@ fn sidecar_walk_step(
 /// Which block a checkpoint slice offers next.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum CkptBlock {
-    /// A full or final section, or a class-boundary seal.
-    Section,
+    /// A full or final section, or a class-boundary seal, and the wall clock
+    /// it is sealed at.
+    Section { wall_unix_ms: u64 },
     /// The footer, once the walk and the sidecars drained.
     Footer,
 }
@@ -361,7 +362,7 @@ fn offer_ckpt_block(
         Err(refused) => return BlockOffer::Unaddressable(refused),
     };
     let block_bytes = match block {
-        CkptBlock::Section => stream.pending_block_len(),
+        CkptBlock::Section { .. } => stream.pending_block_len(),
         CkptBlock::Footer => stream.footer_block_len(),
     };
     match budget.offer(IoClass::Checkpoint, block_bytes as u64, 1) {
@@ -369,7 +370,7 @@ fn offer_ckpt_block(
         Issue::NotThisSlice => return BlockOffer::Deferred,
     }
     let lease = match block {
-        CkptBlock::Section => stream.seal_section(),
+        CkptBlock::Section { wall_unix_ms } => stream.seal_section(wall_unix_ms),
         CkptBlock::Footer => stream.finish(),
     };
     debug_assert_eq!(lease.offset(), position.bytes(), "the block lands where it was checked");
@@ -782,7 +783,7 @@ impl<F: SegmentFs> DurableCell<F> {
             || (force_seal && stream.can_seal())
             || (*walk_done && *sidecar_done && stream.can_seal())
         {
-            Some(CkptBlock::Section)
+            Some(CkptBlock::Section { wall_unix_ms: anchor.unix_from_internal(cx.now) })
         } else if *walk_done && *sidecar_done {
             Some(CkptBlock::Footer)
         } else {

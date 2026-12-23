@@ -34,12 +34,14 @@
 #[cfg(feature = "doc")]
 use crate::index_key::KeySkip;
 
-/// The maintenance rules this binary keeps its trees under (ADR-0227
-/// D11): `1` = group identity and coverage by entry point and full key.
-/// A sidecar written under any other value is discarded and rebuilt
-/// (ADR-0078 A2). Bump it whenever a rules change alters the set a
-/// converged tree holds; the field is three bits (`IdxSidecarRules`).
-pub const IDX_MAINT_RULES_VERSION: u8 = 1;
+/// The maintenance rules this binary keeps its trees under: `1` = group
+/// identity and coverage by entry point and full key (ADR-0227 D11); `2` =
+/// a boot takes out the rows of the documents that died in it, so a tree
+/// written under `1` can hold such rows since an earlier boot (ADR-0250 D7).
+/// A sidecar written under any other value is discarded and rebuilt. Bump it
+/// whenever a rules change alters the set a converged tree holds; the field
+/// is three bits (`IdxSidecarRules`).
+pub const IDX_MAINT_RULES_VERSION: u8 = 2;
 /// [`IDX_MAINT_RULES_VERSION`] as the sidecar carries it — the store
 /// hands this to the checkpoint writer and compares it at load.
 pub const IDX_MAINT_RULES: inf_log::IdxSidecarRules =

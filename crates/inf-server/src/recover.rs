@@ -1739,7 +1739,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         {
             let mut sidecar = match then {
                 MapThen::FreshCell => return,
-                MapThen::Ckpt | MapThen::Replay => inf_store::SidecarLoader::open(ks),
+                MapThen::Ckpt | MapThen::Replay => {
+                    inf_store::SidecarLoader::open(ks, self.now, self.anchor)
+                }
             };
             if then == MapThen::Replay {
                 sidecar.finish_load(ks);

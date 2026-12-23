@@ -175,8 +175,9 @@ fn owed(ks: &mut Keyspace, ns: NsId, (path, key_type): (&str, IndexKeyType)) -> 
 }
 
 fn held(ks: &Keyspace, ns: NsId, id: IndexId) -> Rows {
-    let tree = ks.idx_tree(ns, id).expect("tree");
     let (mut rows, mut cursor) = (Rows::new(), OrderedCursor::from_start());
+    // No record and no section made the store: it holds no tree.
+    let Some(tree) = ks.idx_tree(ns, id) else { return rows };
     while let Some((key, entry_ref)) = tree.cursor_next(&mut cursor) {
         rows.insert((key.to_vec(), entry_ref.to_raw()));
     }
@@ -643,9 +644,12 @@ fn sections_of(file: &File) -> (MemFs, std::path::PathBuf) {
             fixed8: PATHS[leaf.path].1.fixed8(),
             maint_rules: inf_store::IDX_MAINT_RULES,
         };
+        // The clock moves behind the section's first row, to its seal.
+        writer.at_wall(if leaf.rows.is_empty() { leaf.sealed_ms } else { leaf.opened_ms });
         for (at, (key, entry_ref)) in leaf.rows.iter().enumerate() {
             let ordinal = leaf.ordinal + at as u64;
             writer.append_idx_entry(&meta, ordinal, key, *entry_ref).expect("entry");
+            writer.at_wall(leaf.sealed_ms);
         }
         if let Some(total) = leaf.total {
             writer.append_idx_final(&meta, total).expect("final");
@@ -681,7 +685,7 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
     let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
     ks.seed_catalog(&node.ks.export_catalog(100).with_index(index), &census).expect("seed");
     let mut booting = Booting { ks, boot, anchor, now, running: now, steps: 0 };
-    let mut loader = SidecarLoader::open(&mut booting.ks);
+    let mut loader = SidecarLoader::open(&mut booting.ks, now, anchor);
     if let Some((bounds, bits)) = boot.narrow {
         loader.reconcile_for_tests(&booting.ks, bounds, bits);
     }
@@ -807,8 +811,27 @@ fn histories() -> Vec<(&'static str, Vec<Step>, Boot)> {
         ),
         (
             "reaped live before the cut, and the clock set back",
-            of(vec![vec![set(7, "a"), Step::Expire(0, 2, 10)], cut(), reaped, rows()]),
+            of(vec![vec![set(7, "a"), Step::Expire(0, 2, 10)], cut(), reaped.clone(), rows()]),
             Boot::at(-15),
+        ),
+        (
+            // The boot's clock is past the first row and before the deadline.
+            "reaped live while a section was open, and the clock set back",
+            of(vec![
+                vec![Step::Set(0, 3, 1, "a"), set(7, "a"), Step::Expire(0, 2, 10)],
+                cut(),
+                vec![Step::Rows(1)],
+                reaped.clone(),
+                rows(),
+            ]),
+            Boot::at(-15),
+        ),
+        (
+            // The wheel runs past the cut before the document's image is
+            // read; replay, whose clock is set back, lets it stand.
+            "reaped live before the cut, which only the running clock is past",
+            of(vec![vec![set(7, "a"), Step::Expire(0, 2, 10)], cut(), reaped, rows()]),
+            Boot { wheel: [vec![Some(40)], vec![None; 63]].concat(), ..Boot::at(-15) },
         ),
     ]
 }
@@ -825,6 +848,10 @@ fn each_named_history_boots_to_the_documents_rows() {
         for fresh_origin in [true, false] {
             for narrow in [None, narrow(u64::MAX, u64::MAX)] {
                 let booted = boot(&node, &Boot { fresh_origin, narrow, ..clocks.clone() });
+                // A clock set back discards; every other history loads.
+                let behind = reasons(&booted).contains(&Some(SidecarRebuildReason::ClockBehind));
+                let loaded = reasons(&booted) == [None; 4];
+                assert!(behind != loaded && behind == (clocks.clock_ms < 0), "VACUOUS: {name}");
                 if let Err(fault) = booted.verdict {
                     let filter = if narrow.is_some() { "narrow" } else { "shipped" };
                     red.push(format!(

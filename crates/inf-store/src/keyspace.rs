@@ -211,6 +211,9 @@ pub struct Keyspace {
     /// Expiry rotation cursor over the same position space as `hand_db`:
     /// the first store the previous slice left unserved (F-L05-03).
     expire_hand: usize,
+    /// The clock of the last expiry tick.
+    #[cfg(inf_canary_sidecar_clock_running)]
+    pub(crate) expiry_ran_at: Nanos,
     /// The charges a run of deaths spends: `DEATH_RUN_CHARGES_MAX`, or a
     /// test's lowered value (ADR-0223 D15).
     death_run_charges: u64,
@@ -451,6 +454,8 @@ impl Keyspace {
             over_limit: false,
             hand_db: 0,
             expire_hand: 0,
+            #[cfg(inf_canary_sidecar_clock_running)]
+            expiry_ran_at: Nanos(0),
             death_run_charges: crate::limits::DEATH_RUN_CHARGES_MAX,
             death_runs_cut: 0,
             tiered_va_limit_bytes: TIERED_VA_LIMIT_DEFAULT,
@@ -760,6 +765,10 @@ impl Keyspace {
         budget: ExpiryBudget,
         run: &mut DeathRun,
     ) -> ExpiryStats {
+        #[cfg(inf_canary_sidecar_clock_running)]
+        {
+            self.expiry_ran_at = now;
+        }
         let mut total = ExpiryStats::default();
         let mut left = budget;
         let rotation = DEFAULT_DBS + self.stores.named().len();

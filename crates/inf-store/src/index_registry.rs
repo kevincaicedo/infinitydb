@@ -228,6 +228,10 @@ pub enum SidecarRebuildReason {
     /// could not end within its bounds, so none of its store's is served
     /// (ADR-0250 D9).
     Unreconciled,
+    /// The section was sealed at a wall clock past the one this boot judges
+    /// deadlines by, or states none: a document it lacks because it was
+    /// reaped can stand again (ADR-0250 D10).
+    ClockBehind,
 }
 
 impl SidecarRebuildReason {
@@ -247,6 +251,7 @@ impl SidecarRebuildReason {
             SidecarRebuildReason::TotalMismatch => "total-mismatch",
             SidecarRebuildReason::Degraded => "degraded",
             SidecarRebuildReason::Unreconciled => "unreconciled",
+            SidecarRebuildReason::ClockBehind => "clock-behind",
         }
     }
 }

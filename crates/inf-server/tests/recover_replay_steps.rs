@@ -1456,6 +1456,8 @@ fn hostile_unit(frame_entry: u64) -> impl Fn(inf_server::UnitPhase) -> u64 {
     move |phase| match phase {
         inf_server::UnitPhase::Replay => frame_entry + replay_record_unit(record),
         inf_server::UnitPhase::Settle => record + inf_store::limits::SETTLE_READ_CHARGE_BYTES,
+        // No document dies in these boots.
+        inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the hostile units judge no {other:?} step"),
     }
 }
@@ -2392,6 +2394,8 @@ fn ckpt_unit(section_bytes_max: u64) -> impl Fn(inf_server::UnitPhase) -> u64 {
         inf_server::UnitPhase::CkptEnd => inf_store::limits::RECOVER_PROBE_CHARGE_BYTES,
         inf_server::UnitPhase::Replay => (64 << 10) + replay_record_unit(record),
         inf_server::UnitPhase::Settle => record + inf_store::limits::SETTLE_READ_CHARGE_BYTES,
+        // No document dies in these boots.
+        inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the checkpoint units judge no {other:?} step"),
     }
 }
@@ -2579,6 +2583,8 @@ fn a_run_of_index_sidecar_sections_yields_after_each_section() {
         inf_server::UnitPhase::Ick => section_max,
         inf_server::UnitPhase::Replay => 64 << 10,
         inf_server::UnitPhase::Settle => 0,
+        // No document dies in these boots.
+        inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the sidecar unit judges no {other:?} step"),
     };
     let (over, stats, _ks) = judged_boot(&fs, &cfg, fresh_keyspace(), BUDGET, &unit);
@@ -2758,6 +2764,8 @@ fn end_unit_of(section_bytes_max: u64) -> impl Fn(inf_server::UnitPhase) -> u64 
         inf_server::UnitPhase::Replay => FRAME_BYTES_MAX + replay_record_unit(record),
         inf_server::UnitPhase::Ick => section_bytes_max + replay_record_unit(record),
         inf_server::UnitPhase::Settle => record + inf_store::limits::SETTLE_READ_CHARGE_BYTES,
+        // No document dies in these boots.
+        inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the end unit judges no {other:?} step"),
     }
 }
@@ -2927,6 +2935,8 @@ fn two_ns_unit_of() -> impl Fn(inf_server::UnitPhase) -> u64 {
     move |phase| match phase {
         inf_server::UnitPhase::Replay => FRAME_BYTES_MAX + replay_record_unit(record),
         inf_server::UnitPhase::Settle => record + inf_store::limits::SETTLE_READ_CHARGE_BYTES,
+        // No document dies in these boots.
+        inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the two-namespace unit judges no {other:?} step"),
     }
 }
@@ -3391,6 +3401,8 @@ fn start_unit_of(phase: inf_server::UnitPhase) -> u64 {
         inf_server::UnitPhase::Ick => 64 << 10,
         inf_server::UnitPhase::CkptEnd => inf_store::limits::RECOVER_PROBE_CHARGE_BYTES,
         inf_server::UnitPhase::Settle => record + inf_store::limits::SETTLE_READ_CHARGE_BYTES,
+        // No document dies in these boots.
+        inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the start unit judges no {other:?} step"),
     }
 }
