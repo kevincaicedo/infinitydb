@@ -1794,18 +1794,6 @@ ordered_rows=(
   # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
   # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
   "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
-  # Replay's ExpireAt is the second half of its image and moves no version (ADR-0043 A1.1).
-  # Planted, it counts one: the next delta names the image's version and is dropped as stale.
-  "inf_canary_replay_deadline_counts crate-test inf-store test:replay_version a_patch_after_a_dated_documents_checkpoint_is_there_after_a_restart the acknowledged patch"
-  "inf_canary_replay_deadline_counts m3-document EQUIVALENCE --sweep 100"
-  # A document replayed with a deadline logs an image at its first path write (ADR-0043 A1.2).
-  # Planted, it logs a delta of a later life than its dated image, the shape only an earlier
-  # build's log holds, and the boot after says it met one.
-  "inf_canary_replay_dated_not_due crate-test inf-store test:replay_version a_replayed_store_is_the_live_one a delta of a later life than its dated image"
-  "inf_canary_replay_dated_not_due m3-document REPLAY-FINDINGS --sweep 100"
-  # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
-  # its life for the life, and reads this build's own patches as a later life's.
-  "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 100"
   # `INF.QL EXPLAIN` renders the program bytes a leg of the statement carries, never a second
   # derivation (ADR-0238 D2), read at a peer's leg arm. Planted, it renders the decoded access
   # re-encoded with its residual dropped.
@@ -2860,6 +2848,18 @@ ordered_rows=(
   # A tail's states meet the ceiling, never the namespace's B (ADR-0223 D19). Planted, at B, and
   # a state admitted under a higher B discards every loaded tree.
   "inf_canary_replay_at_namespace crate-test inf-store test:index_sidecar a_tail_state_past_a_lowered_b_keeps_the_loaded_trees a loaded tree discarded by a lowered B"
+  # A document replayed with a deadline logs an image at its first path write (ADR-0043 A1.2).
+  # Planted, it logs a delta of a later life than its dated image, the shape only an earlier
+  # build's log holds, and the boot after says it met one.
+  "inf_canary_replay_dated_not_due crate-test inf-store test:replay_version a_replayed_store_is_the_live_one a delta of a later life than its dated image"
+  "inf_canary_replay_dated_not_due m3-document REPLAY-FINDINGS --sweep 100"
+  # Replay's ExpireAt is the second half of its image and moves no version (ADR-0043 A1.1).
+  # Planted, it counts one: the next delta names the image's version and is dropped as stale.
+  "inf_canary_replay_deadline_counts crate-test inf-store test:replay_version a_patch_after_a_dated_documents_checkpoint_is_there_after_a_restart the acknowledged patch"
+  "inf_canary_replay_deadline_counts m3-document EQUIVALENCE --sweep 100"
+  # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
+  # its life for the life, and reads this build's own patches as a later life's.
+  "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 100"
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # Replay reads no path entry limit (ADR-0217 D7, ADR-0244 D1). Planted, replay starts at
   # the store's limit, and a delta whose walk passed it is refused at boot.
