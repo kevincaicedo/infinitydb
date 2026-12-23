@@ -22,6 +22,9 @@ use inf_server::{SegmentIoMode, SimDisk, StallConfig};
 
 use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, bulk};
 
+mod failed_sync;
+mod unlinks;
+
 /// Power cuts drawn at each step of the life under test.
 const DRAWS: u64 = 32;
 /// Scheduler steps a wait may take before the rig calls the node stalled.
@@ -37,16 +40,44 @@ const DATA_DIR: &str = "node";
 enum Class {
     Everysec,
     Always,
+    /// An `everysec` tiered namespace whose values ride extents.
+    Blob,
 }
 
-impl Class {
-    const ALL: [Class; 2] = [Class::Everysec, Class::Always];
+/// The namespaces of a rig whose rows read the log alone.
+const LOG: &[Class] = &[Class::Everysec, Class::Always];
+/// Those and the tiered one.
+const WITH_BLOBS: &[Class] = &[Class::Everysec, Class::Always, Class::Blob];
 
+impl Class {
     fn name(self) -> &'static [u8] {
         match self {
             Class::Everysec => b"everysec",
             Class::Always => b"always",
+            Class::Blob => b"blob",
         }
+    }
+
+    fn create(self) -> Vec<&'static [u8]> {
+        let mut create: Vec<&[u8]> = vec![b"INF.NS", b"CREATE", self.name(), b"MODE", b"durable"];
+        match self {
+            Class::Everysec | Class::Always => create.extend([b"FSYNC".as_slice(), self.name()]),
+            Class::Blob => create.extend([
+                b"FSYNC".as_slice(),
+                b"everysec",
+                b"MEM-BUDGET",
+                b"3mb",
+                b"MUTABLE-FRACTION",
+                b"100",
+                b"MAINTAIN-SLICE",
+                b"1mb",
+                b"BLOB-THRESHOLD",
+                b"4kb",
+                b"TIER-IO-MODE",
+                b"buffered",
+            ]),
+        }
+        create
     }
 }
 
@@ -65,6 +96,11 @@ impl Entry {
 
     const fn always(key: &'static str) -> Entry {
         Entry { class: Class::Always, key, pad: 0 }
+    }
+
+    /// A value past the tiered namespace's 4 KiB blob threshold.
+    const fn blob(key: &'static str) -> Entry {
+        Entry { class: Class::Blob, key, pad: 8 << 10 }
     }
 
     /// Its frame a third or a quarter of a segment: four rotate the log. A
@@ -96,6 +132,7 @@ enum Asked {
     Plain,
     Set(Entry),
     Get(Entry),
+    Del(Entry),
 }
 
 /// One life of the node: booted, stepped, and dropped at its kill.
@@ -129,9 +166,9 @@ impl Life {
         self.node.step(&mut self.rng, &self.clock, &self.disk, self.step_ns_max)
     }
 
-    /// One connection a class, each in its namespace.
-    fn connect(&mut self) {
-        for class in Class::ALL {
+    /// One connection a class of `classes`, each in its namespace.
+    fn connect(&mut self, classes: &[Class]) {
+        for &class in classes {
             let client = MiniClient::connect(&mut self.node, 0);
             self.conns.push((class, client, VecDeque::new()));
             self.send(class, &[b"INF.NS", b"USE", class.name()], Asked::Plain);
@@ -151,6 +188,7 @@ impl Life {
                 self.send(e.class, &[b"SET", e.key.as_bytes(), &e.value()], asked);
             }
             Asked::Get(e) => self.send(e.class, &[b"GET", e.key.as_bytes()], asked),
+            Asked::Del(e) => self.send(e.class, &[b"DEL", e.key.as_bytes()], asked),
             Asked::Plain => unreachable!("a plain command is sent by its own text"),
         }
     }
@@ -172,9 +210,13 @@ impl Life {
 }
 
 /// The client's record: what one life answered, and what a later one owes.
-#[derive(Default)]
 struct Record {
+    /// The namespaces the client connects to in each life.
+    classes: &'static [Class],
     written: Vec<Entry>,
+    /// Deleted under `everysec` with nothing acknowledged after: a cut may
+    /// take the `DEL` back, and then the whole value is there.
+    deleted: Vec<Entry>,
     /// Answered by this life with no `always` acknowledgment since.
     answered: Vec<Entry>,
     /// Answered ahead of an `always` acknowledgment, or by one.
@@ -182,6 +224,12 @@ struct Record {
 }
 
 impl Record {
+    fn of(classes: &'static [Class]) -> Record {
+        let (written, deleted) = (Vec::new(), Vec::new());
+        let (answered, owed) = (Vec::new(), Vec::new());
+        Record { classes, written, deleted, answered, owed }
+    }
+
     fn reply(&mut self, asked: Asked, reply: &[u8]) {
         match asked {
             Asked::Plain => assert_eq!(reply, b"+OK\r\n", "the rig's own command"),
@@ -195,6 +243,10 @@ impl Record {
             Asked::Get(entry) => {
                 assert_eq!(reply, bulk(&entry.value()), "VACUOUS: {entry:?} not replayed");
                 self.answered.push(entry);
+            }
+            Asked::Del(entry) => {
+                assert_eq!(reply, b":1\r\n", "{entry:?}");
+                self.deleted.push(entry);
             }
         }
     }
@@ -210,6 +262,8 @@ struct Rig {
     uncovered: BTreeSet<SegmentId>,
     directory_syncs: u32,
     life: Option<Life>,
+    /// Scheduler steps of every life so far.
+    steps: u32,
     record: Record,
     cuts: Option<Cuts>,
 }
@@ -225,13 +279,15 @@ struct Cuts {
     taken: u32,
     /// Images judged with an `always` write owed over an older life's key.
     judged_over: u32,
-    /// Images that hold a later frame of the life and not an earlier one.
+    /// Two frames of one life, the earlier and the later.
+    pair: Option<(Entry, Entry)>,
+    /// Images that hold the pair's later frame and not its earlier one.
     holes: u32,
     red: Vec<String>,
 }
 
 impl Rig {
-    fn new(seed: u64, io_mode: SegmentIoMode) -> Rig {
+    fn new(seed: u64, io_mode: SegmentIoMode, classes: &'static [Class]) -> Rig {
         // Each barrier takes some steps, so a cut falls between any two of
         // the boot's; no stall episode and no wedge.
         let stall = StallConfig { base_ns: 1_000_000, ..StallConfig::write_reorder() };
@@ -251,7 +307,8 @@ impl Rig {
             uncovered: BTreeSet::new(),
             directory_syncs: 0,
             life: None,
-            record: Record::default(),
+            steps: 0,
+            record: Record::of(classes),
             cuts: None,
         };
         rig.boot();
@@ -262,27 +319,57 @@ impl Rig {
     fn create_namespaces(&mut self) {
         let life = self.life.as_mut().expect("a live node");
         let mut admin = MiniClient::connect(&mut life.node, 0);
-        for class in Class::ALL {
-            let create: [&[u8]; 7] =
-                [b"INF.NS", b"CREATE", class.name(), b"MODE", b"durable", b"FSYNC", class.name()];
+        for class in self.record.classes {
+            let create = class.create();
             let (node, rng, clock) = (&mut life.node, &mut life.rng, &life.clock);
             let reply = admin.call(node, rng, clock, &life.disk, life.step_ns_max, &create);
             assert_eq!(reply.expect("step").as_deref(), Some(b"+OK\r\n".as_slice()));
         }
         admin.close(&mut life.node);
-        life.connect();
+        self.connect();
         self.settle();
+    }
+
+    /// The client's connections, in the live node.
+    fn connect(&mut self) {
+        self.life.as_mut().expect("a live node").connect(self.record.classes);
+    }
+
+    /// `INFO persistence`, field by field, read over a connection of its own.
+    fn info(&mut self) -> BTreeMap<String, String> {
+        let life = self.life.as_mut().expect("a live node");
+        let mut admin = MiniClient::connect(&mut life.node, 0);
+        let (node, rng, clock) = (&mut life.node, &mut life.rng, &life.clock);
+        let argv: [&[u8]; 2] = [b"INFO", b"persistence"];
+        let reply = admin.call(node, rng, clock, &life.disk, life.step_ns_max, &argv);
+        admin.close(&mut life.node);
+        let reply = String::from_utf8(reply.expect("step").expect("a reply")).expect("text");
+        let fields = reply.lines().filter_map(|line| line.split_once(':'));
+        fields.map(|(name, value)| (name.to_string(), value.to_string())).collect()
+    }
+
+    /// One number of `INFO persistence`.
+    fn info_number(&mut self, field: &str) -> u64 {
+        let info = self.info();
+        let value = info.get(field).unwrap_or_else(|| panic!("INFO persistence has no {field}"));
+        value.parse().expect("a number")
+    }
+
+    /// A life, not stepped yet.
+    fn begin(&mut self) {
+        self.directory_syncs = 0;
+        let life = Life::boot(&self.scenario, &self.disk, &self.clock).expect("the boot");
+        self.life = Some(life);
     }
 
     /// A life, stepped to its recovery's end.
     fn boot(&mut self) {
-        self.directory_syncs = 0;
-        let life = Life::boot(&self.scenario, &self.disk, &self.clock).expect("the boot");
-        self.life = Some(life);
+        self.begin();
         self.until("ready", |rig| rig.life.as_ref().is_some_and(|life| life.node.ready()));
     }
 
     fn step(&mut self) {
+        self.steps += 1;
         let life = self.life.as_mut().expect("a live node");
         life.step().expect("a step of a live node");
         for (asked, reply) in life.replies() {
@@ -332,6 +419,10 @@ impl Rig {
         self.life.as_mut().expect("a live node").ask(Asked::Set(entry));
     }
 
+    fn delete(&mut self, entry: Entry) {
+        self.life.as_mut().expect("a live node").ask(Asked::Del(entry));
+    }
+
     fn everysec_written(&self) -> Vec<Entry> {
         let written = self.record.written.iter().copied();
         written.filter(|entry| entry.class == Class::Everysec).collect()
@@ -367,10 +458,8 @@ impl Rig {
     fn kill(&mut self, want: &[SegmentId]) {
         let left = self.uncovered_with_data();
         assert_eq!(left, want, "VACUOUS: the segments the kill left under no barrier");
-        let last = (0..16)
-            .map(SegmentId)
-            .take_while(|id| self.segment(*id).is_none_or(|bytes| bytes.iter().any(|b| *b != 0)));
-        let next = last.last().expect("a segment with data").next();
+        let data = |id: &SegmentId| self.segment(*id).is_some_and(|b| b.iter().any(|b| *b != 0));
+        let next = (0..16).rev().map(SegmentId).find(data).expect("a segment with data").next();
         let empty = self.segment(next).is_some_and(|bytes| bytes.iter().all(|b| *b == 0));
         assert!(empty, "VACUOUS: no empty segment after the last with data");
         self.life = None;
@@ -381,15 +470,25 @@ impl Rig {
     /// The life under test: a boot, a read of each of `old`, one `always`
     /// write, and a power cut at every step of it under every draw.
     fn boot_under_cuts(mut self, old: &[Entry]) -> Cuts {
-        self.cuts = Some(Cuts::default());
+        self.life_under_cuts(old);
+        self.end_of_cuts()
+    }
+
+    /// Its first part, to the `always` write's reply.
+    fn life_under_cuts(&mut self, old: &[Entry]) {
+        self.cuts.get_or_insert_default();
         self.boot();
+        self.connect();
         let life = self.life.as_mut().expect("a live node");
-        life.connect();
         for entry in old {
             life.ask(Asked::Get(*entry));
         }
         self.write(NEW);
         self.settle();
+    }
+
+    /// Its second: some steps more, and what every cut showed.
+    fn end_of_cuts(mut self) -> Cuts {
         for _ in 0..STEPS_AFTER {
             self.step();
         }
@@ -414,8 +513,12 @@ impl Rig {
 
     /// Boots what the cut left and reads every key the client wrote.
     fn judge(&self, image: &SimDisk, cuts: &mut Cuts, draw: u64) {
-        let there = |entry| landed_in(image, entry).is_some();
-        cuts.holes += u32::from(there(LATE) && !there(MID));
+        if let Some((earlier, later)) = cuts.pair
+            && landed_in(image, later).is_some()
+            && landed_in(image, earlier).is_none()
+        {
+            cuts.holes += 1;
+        }
         let at = format!("seed {:#x} step {} draw {draw}", self.scenario.seed, cuts.step);
         let read = match read_after_cut(&self.scenario, image, self.clock.now(), &self.record) {
             Ok(read) => read,
@@ -428,11 +531,18 @@ impl Rig {
         cuts.judged_over += u32::from(over);
         for entry in &self.record.written {
             let (value, owed) = (&read[entry.key], self.record.owed.contains(entry));
+            let deleted = self.record.deleted.contains(entry);
             if *value == bulk(&entry.value()) {
+                // The cut took the `DEL` the kill left, and nothing else.
+                cuts.taken += u32::from(deleted);
                 continue;
             }
             if *value != b"$-1\r\n" {
-                cuts.red.push(format!("NOT WRITTEN: {at}: {} reads {value:?}", entry.key));
+                let read = value.escape_ascii();
+                cuts.red
+                    .push(format!("A LIVE KEY'S VALUE IS GONE: {at}: {} reads {read}", entry.key));
+            } else if deleted {
+                // The `DEL` outlived the cut.
             } else if owed {
                 cuts.red.push(format!("ACKNOWLEDGED OVER A LOSS: {at}: {} is gone", entry.key));
             } else {
@@ -464,7 +574,7 @@ fn read_after_cut(
     for _ in 0..STEPS_MAX {
         life.step()?;
         if life.conns.is_empty() && life.node.ready() {
-            life.connect();
+            life.connect(record.classes);
             for entry in &record.written {
                 life.ask(Asked::Get(*entry));
             }
@@ -494,7 +604,11 @@ fn segment_named<const ID: u32>(path: &Path) -> bool {
 /// onto a pre-zeroed segment under `Direct`), a next segment named and every
 /// byte under a barrier.
 fn settled(io_mode: SegmentIoMode) -> Rig {
-    let mut rig = Rig::new(0x5400, io_mode);
+    settled_with(io_mode, LOG)
+}
+
+fn settled_with(io_mode: SegmentIoMode, classes: &'static [Class]) -> Rig {
+    let mut rig = Rig::new(0x5400, io_mode, classes);
     for entry in [BASE, WARM] {
         rig.write(entry);
         rig.settle();
@@ -577,7 +691,7 @@ fn a_frame_sealed_inside_the_boots_barriers_attests_nothing() {
         assert_eq!(old.0, u32::from(io_mode == SegmentIoMode::Direct), "VACUOUS: the hold's file");
         rig.boot();
         rig.until("past the directories", |rig| rig.directory_syncs >= BOOT_DIRECTORIES);
-        rig.life.as_mut().expect("a live node").connect();
+        rig.connect();
         assert_eq!(rig.write_landed(MID), mid);
         rig.until("a next segment", |rig| rig.segment(mid.next()).is_some());
         rig.kill(&[old, mid]);
@@ -604,12 +718,14 @@ fn a_third_unattested_segment_is_durable_before_an_acknowledgment() {
         let (mut rig, [sealed, last]) = two_segments_left(io_mode);
         rig.disk.hold_barriers(Some(any_segment));
         rig.boot();
-        rig.life.as_mut().expect("a live node").connect();
+        rig.connect();
         let third = rig.write_landed(LATE);
         rig.until("a next segment", |rig| rig.segment(third.next()).is_some());
         rig.kill(&[sealed, last, third]);
         let old = rig.everysec_written();
-        rig.boot_under_cuts(&old)
+        rig.life_under_cuts(&old);
+        assert_eq!(rig.info_number("boot_run_segments"), 3);
+        rig.end_of_cuts()
     });
 }
 
@@ -622,7 +738,7 @@ fn a_cut_of_a_lifes_first_frame_is_no_refusal() {
         let mut rig = settled(io_mode);
         rig.kill(&[]);
         rig.boot();
-        rig.life.as_mut().expect("a live node").connect();
+        rig.connect();
         rig.settle();
         rig.until("past the boot's barriers", |rig| rig.directory_syncs > BOOT_DIRECTORIES);
         for _ in 0..STEPS_AFTER {
@@ -632,7 +748,7 @@ fn a_cut_of_a_lifes_first_frame_is_no_refusal() {
         let resumed = rig.write_landed(MID);
         assert_eq!(rig.write_landed(LATE), resumed, "VACUOUS: two segments");
         assert_ne!(rig.landed_in(WARM), Some(resumed), "VACUOUS: no empty segment resumed in");
-        rig.cuts = Some(Cuts::default());
+        rig.cuts = Some(Cuts { pair: Some((MID, LATE)), ..Cuts::default() });
         rig.step();
         let cuts = rig.cuts.take().expect("cuts armed above");
         assert!(cuts.holes > 0, "VACUOUS: no cut kept the second frame and not the first");
