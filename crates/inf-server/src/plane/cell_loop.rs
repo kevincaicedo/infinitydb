@@ -2,6 +2,7 @@
 //! handling, timers, PARSE+EXECUTE, FABRIC-IN, MAINTAIN, and the park/seal/
 //! respond hooks. Nothing here holds a lease across a suspension (L6).
 
+use super::stream_consumer::step_pass;
 use super::*;
 
 /// PARSE's staged fast-path batch (M2.5 Phase H, ADR-0029 lever 2) over
@@ -907,6 +908,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             {
                 conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, conn));
             }
+            // Each of its streams with no step out owes its Cancel now, its
+            // reply's turn come or not. Canary: the close tells no cursor.
+            #[cfg(not(inf_canary_reply_close_wants_nothing))]
+            for owes in conn.streams.owed_at_close() {
+                self.shared.fabric.borrow_mut().want_step(key.slot, owes);
+            }
             (conn.cx.id, conn.take_close_wake())
         });
         let Some((id, pump)) = moved else { return };
@@ -1290,9 +1297,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
-        // A landed result's pump and a granted slot's list head wake, and an
-        // opened stream's first step is staged, once the drain has given the
-        // fabric back.
+        // A landed result's pump wakes, and the connection it owes a step is
+        // told to its cursor, once the drain has given the fabric back.
         self.stream_wakes.settle(shared, cx.executor);
         // The stall clock reads this pass's one clock reading before any
         // Prepared of the pass; a drain that spent its budget may have left
@@ -1540,6 +1546,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
 
     fn fabric_out(&mut self, cx: &mut LoopCx<'_>) -> bool {
         let mut fabric = self.shared.fabric.borrow_mut();
+        step_pass(&self.shared, &mut fabric);
         let published = fabric.flush();
         if published > 0 {
             cx.note_fabric(published as u64);
@@ -1576,6 +1583,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if (self.resume_due() && !cfg!(inf_canary_park_veto_dropped)) || spins {
             let node = &self.shared.node;
             node.resume_park_vetoes.set(node.resume_park_vetoes.get() + 1);
+            return true;
+        }
+        // The steps' pass is owed (ADR-0249 D3): the next FABRIC-OUT makes it.
+        // Canary: the cell parks over it.
+        let steps_owed = self.shared.fabric.borrow().steps_owed();
+        if steps_owed && !cfg!(inf_canary_reply_steps_park_unvetoed) {
             return true;
         }
         // A registered checkpoint waiter keeps the cell unparked while its

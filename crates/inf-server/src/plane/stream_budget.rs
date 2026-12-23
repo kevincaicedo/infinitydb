@@ -26,7 +26,10 @@ pub(super) struct StreamBudget {
     /// The entry returned last, each free one naming the one before it, so a
     /// pipeline of one stream at a time stays on one entry.
     free: Option<EntryIndex>,
-    out: u32,
+    out: u16,
+    /// The entry the connection's next turn is searched from, so a stream
+    /// that steps often keeps no other from its step.
+    next: u16,
 }
 
 /// An entry: its state and its receiver.
@@ -123,8 +126,8 @@ pub(super) enum Landed {
 /// Where an open stream stands, for the pump that relays it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stands {
-    /// A step is owed toward this producer.
-    Owed(CellId),
+    /// A step is owed: its peer's cursor stages it.
+    Owed,
     /// Its step is out.
     Out,
     Landed(Landed),
@@ -154,6 +157,24 @@ impl OpenEntry {
     }
 }
 
+/// The producer an entry now owes a step to, if it owes one: every function
+/// that may leave a step owed says so, and its caller tells the peer's cursor,
+/// the one thing that stages it (ADR-0249 D3).
+#[must_use = "a step no cursor was told of is never staged"]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Owes(Option<CellId>);
+
+impl Owes {
+    pub(super) fn producer(&self) -> Option<CellId> {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(producer: CellId) -> Owes {
+        Owes(Some(producer))
+    }
+}
+
 /// A step an entry owes, chosen as it is staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct OwedStep {
@@ -164,7 +185,7 @@ pub(super) struct OwedStep {
 
 impl StreamBudget {
     /// `entries` of them, Free, no receiver allocated: made with the
-    /// connection, [`crate::limits::CONN_STREAMS_MAX`] of them.
+    /// connection, [`crate::limits::conn_streams`] of them.
     pub(super) fn new(entries: u32) -> StreamBudget {
         let count = entries as usize;
         let free = |at: usize| EntryState::Free { next: EntryIndex::of(at + 1) };
@@ -174,7 +195,7 @@ impl StreamBudget {
             last.state = EntryState::Free { next: None };
         }
         let first = if count > 0 { EntryIndex::of(0) } else { None };
-        StreamBudget { entries: made, free: first, out: 0 }
+        StreamBudget { entries: made, free: first, out: 0, next: 0 }
     }
 
     /// Takes an entry for one remote op, before its send; `None` with every
@@ -194,7 +215,7 @@ impl StreamBudget {
 
     /// Entries out: reserved for an op, or open.
     pub(super) fn out(&self) -> u32 {
-        self.out
+        u32::from(self.out)
     }
 
     /// Whether no entry is free.
@@ -212,7 +233,7 @@ impl StreamBudget {
         stream: StreamId,
         producer: CellId,
         sends: bool,
-    ) -> OpenEntry {
+    ) -> (OpenEntry, Owes) {
         let entry = &mut self.entries[taken.index.at()];
         debug_assert_eq!(entry.state, EntryState::Reserved, "a stream opens a reserved entry");
         debug_assert!(entry.receiver.is_empty(), "a free entry's receiver holds nothing");
@@ -224,7 +245,7 @@ impl StreamBudget {
         let course = if reserved { Course::Serve } else { Course::Refused };
         let open = OpenStream { stream, sequence: 0, producer, phase: Phase::Idle, course };
         entry.state = EntryState::Open(open);
-        OpenEntry { index: taken.index }
+        (OpenEntry { index: taken.index }, Owes(Some(producer)))
     }
 
     /// An op that left no stream gives its entry back: a send that did not
@@ -272,61 +293,121 @@ impl StreamBudget {
     /// is served, else the Cancel its close, its page, its receiver or its
     /// dropped waiter owes: chosen as it is staged, so a close while a step
     /// waits for its turn stages the Cancel in its place. `None` with a step
-    /// out.
-    pub(super) fn owed_step(&self, index: EntryIndex, sends: bool) -> Option<OwedStep> {
-        let open = self.at(index)?;
-        let (Phase::Idle, OpenStream { stream, sequence, course, .. }) = (open.phase, *open) else {
-            return None;
+    /// out, or with a chunk a slot that sends has yet to send; one that does
+    /// not owes the Cancel over it.
+    fn owed_step(&self, index: EntryIndex, sends: bool) -> Option<OwedStep> {
+        let &OpenStream { stream, sequence, course, phase, .. } = self.at(index)?;
+        let sequence = match phase {
+            Phase::Idle => sequence,
+            Phase::Landed(Landed::Chunk { last: false }) | Phase::Sending if !sends => {
+                next_sequence(sequence)
+            }
+            Phase::Pulling | Phase::Landed(_) | Phase::Sending => return None,
         };
         let serves = sends && course == Course::Serve;
         let action = if serves { StreamAction::Next } else { StreamAction::Cancel };
         Some(OwedStep { stream, sequence, action })
     }
 
-    /// The owed step was staged.
-    pub(super) fn staged(&mut self, index: EntryIndex) {
-        let Some((open, _)) = self.at_mut(index) else {
+    fn owes(&self, index: EntryIndex, sends: bool) -> Owes {
+        let owed = self.owed_step(index, sends).is_some();
+        Owes(self.at(index).filter(|_| owed).map(|open| open.producer))
+    }
+
+    /// The producers owed a Cancel by a slot that sends no more: each entry
+    /// with no step out owes its own, before its reply's turn (ADR-0249 D4).
+    pub(super) fn owed_at_close(&self) -> impl Iterator<Item = Owes> {
+        let indices = (0..self.entries.len()).filter_map(EntryIndex::of);
+        indices.map(|index| self.owes(index, false)).filter(|owes| owes.0.is_some())
+    }
+
+    #[cfg(any(test, inf_canary_reply_pump_parks_at_cursor))]
+    pub(super) fn owes_any(&self, sends: bool) -> bool {
+        let mut indices = (0..self.entries.len()).filter_map(EntryIndex::of);
+        indices.any(|index| self.owed_step(index, sends).is_some())
+    }
+
+    /// The connection's next step toward `producer`: its next entry's that
+    /// owes one there, and the turn after it is searched from the one behind.
+    pub(super) fn next_step(
+        &mut self,
+        producer: CellId,
+        sends: bool,
+    ) -> Option<(EntryIndex, OwedStep)> {
+        let from = usize::from(self.next).min(self.entries.len());
+        let (index, step) = (from..self.entries.len())
+            .chain(0..from)
+            .find_map(|at| self.owed_toward(at, producer, sends))?;
+        self.next = u16::try_from(index.at() + 1).unwrap_or(0);
+        Some((index, step))
+    }
+
+    /// Whether an entry owes a step toward `producer`.
+    pub(super) fn wants_step(&self, producer: CellId, sends: bool) -> bool {
+        (0..self.entries.len()).any(|at| self.owed_toward(at, producer, sends).is_some())
+    }
+
+    fn owed_toward(
+        &self,
+        at: usize,
+        producer: CellId,
+        sends: bool,
+    ) -> Option<(EntryIndex, OwedStep)> {
+        let index = EntryIndex::of(at)?;
+        self.at(index).filter(|open| open.producer == producer)?;
+        Some((index, self.owed_step(index, sends)?))
+    }
+
+    /// The owed `step` was staged. A Cancel over a chunk that is sent to no
+    /// client frees its receiver.
+    pub(super) fn staged(&mut self, index: EntryIndex, step: OwedStep) {
+        let Some((open, receiver)) = self.at_mut(index) else {
             debug_assert!(false, "a step is staged for an open stream");
             return;
         };
-        debug_assert_eq!(open.phase, Phase::Idle, "one step is out a stream");
+        debug_assert_ne!(open.phase, Phase::Pulling, "one step is out a stream");
+        if open.phase != Phase::Idle {
+            *receiver = Vec::new();
+        }
+        open.sequence = step.sequence;
         open.phase = Phase::Pulling;
     }
 
     /// FABRIC-IN's delivery of a routed result: the entry's own test, the
     /// result's stream and sequence against the step it has out. A chunk is
     /// copied into the receiver, which was reserved, so nothing allocates;
-    /// an orphan's terminal result frees its entry. False, and nothing
+    /// an orphan's terminal result frees its entry. `None`, and nothing
     /// moves, for a result of no step out: a duplicate or a stray.
     pub(super) fn deliver(
         &mut self,
         index: EntryIndex,
         (stream, sequence): (StreamId, u64),
         result: StreamResult<'_>,
-    ) -> bool {
-        let Some((open, receiver)) = self.at_mut(index) else { return false };
+        sends: bool,
+    ) -> Option<Owes> {
+        let (open, receiver) = self.at_mut(index)?;
         if open.phase != Phase::Pulling || open.stream != stream || open.sequence != sequence {
-            return false;
+            return None;
         }
         let landed = land(receiver, sequence, result);
         open.phase = Phase::Landed(landed);
         if open.course == Course::Orphan {
             match landed {
-                Landed::Chunk { last: false } => self.consume_at(index),
+                Landed::Chunk { last: false } => return Some(self.consume_at(index)),
                 Landed::Chunk { last: true }
                 | Landed::Cancelled
                 | Landed::Stale
                 | Landed::Released(_) => self.free_entry(index),
             }
         }
-        true
+        Some(self.owes(index, sends))
     }
 
     /// Where the entry's stream stands, for its relay.
     pub(super) fn stands(&self, entry: &OpenEntry) -> Option<Stands> {
         let open = self.at(entry.index)?;
         Some(match open.phase {
-            Phase::Idle => Stands::Owed(open.producer),
+            Phase::Idle => Stands::Owed,
             Phase::Pulling => Stands::Out,
             // The Cancel that a refused receiver owed is its cap's end.
             Phase::Landed(Landed::Cancelled) if open.course == Course::Refused => {
@@ -354,21 +435,6 @@ impl StreamBudget {
         open.course = Course::Orphan;
     }
 
-    /// An orphan whose Cancel found no turn as its stream opened, with its
-    /// producer: a walk over the entries, which only a pump with nothing
-    /// else to do makes.
-    pub(super) fn owed_orphan(&self) -> Option<(EntryIndex, CellId)> {
-        self.entries.iter().enumerate().find_map(|(at, entry)| match entry.state {
-            EntryState::Open(OpenStream {
-                phase: Phase::Idle,
-                course: Course::Orphan,
-                producer,
-                ..
-            }) => Some((EntryIndex::of(at)?, producer)),
-            EntryState::Open(_) | EntryState::Free { .. } | EntryState::Reserved => None,
-        })
-    }
-
     /// The chunk in the entry's receiver.
     pub(super) fn receiver(&self, entry: &OpenEntry) -> &[u8] {
         &self.entries[entry.index.at()].receiver
@@ -392,28 +458,30 @@ impl StreamBudget {
     /// next step carries the next sequence. A receiver freed meanwhile was
     /// charged again as the bytes left, and is allocated here, before that
     /// step; memory refused cancels the stream (ADR-0249 D4).
-    pub(super) fn sent(&mut self, entry: &OpenEntry, sends: bool) {
-        let Some((open, receiver)) = self.at_mut(entry.index) else { return };
+    pub(super) fn sent(&mut self, entry: &OpenEntry, sends: bool) -> Owes {
+        let Some((open, receiver)) = self.at_mut(entry.index) else { return Owes(None) };
         debug_assert_eq!(open.phase, Phase::Sending, "only a sending entry's bytes leave `out`");
         open.sequence = next_sequence(open.sequence);
         open.phase = Phase::Idle;
         if sends && !reserve_receiver(receiver) {
             open.course = Course::Refused;
         }
+        Owes(Some(open.producer))
     }
 
-    /// The landed nonterminal chunk is dropped, at a slot that cannot send
-    /// or for a page that broke: the next step carries the next sequence.
-    pub(super) fn consume(&mut self, entry: &OpenEntry) {
-        self.consume_at(entry.index);
+    /// The landed chunk is dropped, at a slot that cannot send or for a page
+    /// that broke: with more to come the next step carries the next sequence.
+    pub(super) fn dropped(&mut self, entry: &OpenEntry, last: bool) -> Owes {
+        if last { Owes(None) } else { self.consume_at(entry.index) }
     }
 
-    fn consume_at(&mut self, index: EntryIndex) {
-        let Some((open, receiver)) = self.at_mut(index) else { return };
+    fn consume_at(&mut self, index: EntryIndex) -> Owes {
+        let Some((open, receiver)) = self.at_mut(index) else { return Owes(None) };
         debug_assert_eq!(open.phase, Phase::Landed(Landed::Chunk { last: false }), "a chunk");
         receiver.clear();
         open.sequence = next_sequence(open.sequence);
         open.phase = Phase::Idle;
+        Owes(Some(open.producer))
     }
 
     /// The receivers' allocations, the simulator's walk.
@@ -493,13 +561,14 @@ mod refused_receiver {
         let stream = StreamId { request_token: FabricToken(7), owner_generation: NonZeroU64::MIN };
         let taken = streams.take().expect("an entry is free");
         fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(1));
-        let entry = streams.open(taken, stream, CellId(1), true);
+        let (entry, _) = streams.open(taken, stream, CellId(1), true);
         fault::disarm_all();
         assert_eq!(streams.bytes(), empty, "nothing was reserved");
         let step = streams.owed_step(entry.index(), true).expect("a step is owed");
         assert_eq!((step.sequence, step.action), (0, StreamAction::Cancel));
-        streams.staged(entry.index());
-        assert!(streams.deliver(entry.index(), (stream, 0), StreamResult::Cancelled));
+        streams.staged(entry.index(), step);
+        let landed = streams.deliver(entry.index(), (stream, 0), StreamResult::Cancelled, true);
+        assert!(landed.is_some());
         let capacity = Landed::Released(ReleaseCause::Capacity);
         assert_eq!(streams.stands(&entry), Some(Stands::Landed(capacity)));
         streams.close(entry);

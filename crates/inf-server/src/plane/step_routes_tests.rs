@@ -1,6 +1,6 @@
-//! A consumer cell's step routes (ADR-0229 D3, D4), through a real mesh: each result is the peer's
-//! answer, drained, so the fabric's credits and the table's routes are read as the plane reads them
-//! (I24's ledgers).
+//! A consumer cell's step routes and turns (ADR-0249 D3, D4), through a real mesh: each result is
+//! the peer's answer, drained, so the fabric's credits and the table's routes are read as the plane
+//! reads them (I24's ledgers).
 
 use core::num::NonZeroU64;
 
@@ -12,10 +12,12 @@ use inf_foundation::CellId;
 use inf_foundation::bounded::CapCensus;
 
 use super::super::ConnKey;
-use super::super::stream_budget::{EntryIndex, OwedStep};
-use super::{PlaneFabric, Returned, Routed, StepPaced, StepRoute, StepTurn};
+use super::super::stream_budget::{EntryIndex, OwedStep, Owes};
+use super::{PlaneFabric, Returned, StepRoute};
 
 const CREDITS: u32 = 2;
+/// Connection slots of the plane's cell.
+const CONNS: u32 = 128;
 
 /// A peer's raw handle and the steps it holds unanswered, oldest first.
 struct Peer {
@@ -32,7 +34,7 @@ fn plane_of(cells: u16) -> (PlaneFabric, Vec<Peer>) {
         handles.split_off(1).into_iter().map(|fabric| Peer { fabric, held: Vec::new() }).collect();
     let (census, _mark) = CapCensus::new(CellId(0));
     let (plane, _reserve) =
-        PlaneFabric::new(handles.pop().expect("cell 0"), &census).expect("built");
+        PlaneFabric::new(handles.pop().expect("cell 0"), CONNS, &census).expect("built");
     (plane, peers)
 }
 
@@ -55,13 +57,27 @@ fn stream() -> StreamId {
     StreamId { request_token: FabricToken(1), owner_generation: NonZeroU64::MIN }
 }
 
-fn fresh(plane: &mut PlaneFabric, to: CellId, slot: u32) -> Result<(), StepPaced> {
-    plane.stream_step(StepTurn::Fresh(to), route(slot), next())
+/// Every turn there is toward `to`, each staging its connection's step, which was its one: the
+/// connections that stepped, in order.
+fn turns(plane: &mut PlaneFabric, to: CellId) -> Vec<u32> {
+    let mut stepped = Vec::new();
+    while let Some(turn) = plane.step_turn(to) {
+        stepped.push(turn.slot);
+        plane.stream_step(&turn, route(turn.slot), next());
+        plane.end_step_turn(turn, false);
+    }
+    stepped
+}
+
+fn want(plane: &mut PlaneFabric, to: CellId, slots: &[u32]) {
+    for &slot in slots {
+        plane.want_step(slot, Owes::for_test(to));
+    }
 }
 
 /// The peer answers its `answers` oldest steps `Cancelled`, and the plane
 /// drains them: each result's route, in order.
-fn answer(plane: &mut PlaneFabric, peer: &mut Peer, answers: usize) -> Vec<Option<Routed>> {
+fn answer(plane: &mut PlaneFabric, peer: &mut Peer, answers: usize) -> Vec<Option<StepRoute>> {
     plane.flush();
     let held = &mut peer.held;
     peer.fabric.drain(usize::MAX, |_, op| {
@@ -76,7 +92,7 @@ fn answer(plane: &mut PlaneFabric, peer: &mut Peer, answers: usize) -> Vec<Optio
 }
 
 /// A result of `token` the peer sends with no step of it out: a stray.
-fn stray(plane: &mut PlaneFabric, peer: &mut Peer, token: u64) -> Vec<Option<Routed>> {
+fn stray(plane: &mut PlaneFabric, peer: &mut Peer, token: u64) -> Vec<Option<StepRoute>> {
     let result = StreamResult::Cancelled;
     peer.fabric.stream_result(CellId(0), ProgressToken(token), stream(), 0, result);
     deliver(plane, peer)
@@ -84,13 +100,13 @@ fn stray(plane: &mut PlaneFabric, peer: &mut Peer, token: u64) -> Vec<Option<Rou
 
 /// FABRIC-IN's drain: each result's route is read in the step that
 /// returned its credit.
-fn deliver(plane: &mut PlaneFabric, peer: &mut Peer) -> Vec<Option<Routed>> {
+fn deliver(plane: &mut PlaneFabric, peer: &mut Peer) -> Vec<Option<StepRoute>> {
     peer.fabric.flush();
     let mut routed = Vec::new();
     plane.drain(usize::MAX, |_, op, returned| {
         if let Op::StreamResult { .. } = op {
             routed.push(match returned {
-                Returned::Step(routed) => Some(routed),
+                Returned::Step(route) => Some(route),
                 Returned::Nothing | Returned::Entry(_) => None,
             });
         }
@@ -106,75 +122,74 @@ fn deliver(plane: &mut PlaneFabric, peer: &mut Peer) -> Vec<Option<Routed>> {
 fn step_routes_keyed_by_peer() {
     for cells in [2u16, 3, 4, 8, 17, 33, 64] {
         let (mut plane, mut peers) = plane_of(cells);
-        fresh(&mut plane, CellId(1), 1).expect("a slot toward peer 1");
+        want(&mut plane, CellId(1), &[1]);
+        assert_eq!(turns(&mut plane, CellId(1)), [1], "a slot toward peer 1");
         if cells > 2 {
             let routed = stray(&mut plane, &mut peers[1], 1);
             assert_eq!(routed, [None], "another pair's live token is a stray, {cells} cells");
             assert_eq!(plane.stray_results(), 1);
         }
         for peer in 2..cells {
-            fresh(&mut plane, CellId(peer), u32::from(peer)).expect("a slot toward each peer");
+            want(&mut plane, CellId(peer), &[u32::from(peer)]);
+            assert_eq!(
+                turns(&mut plane, CellId(peer)),
+                [u32::from(peer)],
+                "a slot toward each peer"
+            );
         }
         for (at, peer) in peers.iter_mut().enumerate() {
             let routed = answer(&mut plane, peer, 1);
             let slot = u32::try_from(at + 1).expect("a peer");
-            assert_eq!(routed, [Some(Routed { route: route(slot), grant: false })]);
+            assert_eq!(routed, [Some(route(slot))]);
         }
         for peer in 1..cells {
-            assert_eq!(plane.steps_for_sim(CellId(peer)), (0, 0, 0), "quiescent, {cells} cells");
+            assert_eq!(plane.steps_out(CellId(peer)), 0, "quiescent, {cells} cells");
         }
     }
 }
 
-/// I24, I26, I32 (plants `token_per_conn`, `step_barges`,
-/// `result_grants_none`): a peer's routes stop at its credits; pumps past
-/// them wait in the order they asked; a result grants the head; no fresh
-/// step passes a waiter; at quiescence nothing waits or is granted.
+/// I24, Q9 and Q10 (plants `token_per_conn`, `freed_at_consume`, `cursor_restarts`,
+/// `credit_owes_no_pass`, `pass_keeps_flag`): a peer's routes stop at its credits and the steps
+/// past them wait with no pass owed; a result owes one; and a connection that wants again as its
+/// answer lands steps after every one that waited.
 #[test]
-fn a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order() {
+fn a_peers_routes_stop_at_its_credits_and_its_connections_step_in_turn() {
     let (mut plane, mut peers) = plane_of(2);
     let peer = CellId(1);
-    fresh(&mut plane, peer, 1).expect("first slot");
-    fresh(&mut plane, peer, 2).expect("second slot");
-    assert_eq!(fresh(&mut plane, peer, 3), Err(StepPaced), "no third slot");
-    plane.join_step(peer);
-    assert_eq!(fresh(&mut plane, peer, 4), Err(StepPaced), "behind a waiter");
-    plane.join_step(peer);
-    assert_eq!(plane.steps_for_sim(peer), (2, 2, 0), "engagement: two pumps wait");
-    let first = answer(&mut plane, &mut peers[0], 1);
-    assert_eq!(first, [Some(Routed { route: route(1), grant: true })], "granted to the head");
-    assert_eq!(fresh(&mut plane, peer, 5), Err(StepPaced), "a fresh step waits behind the list");
-    let grant = plane.claim_step(peer).expect("the head claims its grant");
-    plane.stream_step(StepTurn::Granted(grant), route(3), next()).expect("a grant stages");
-    assert_eq!(plane.claim_step(peer).map(|_| ()), None, "one grant a freed slot");
-    let rest = answer(&mut plane, &mut peers[0], 2);
-    assert_eq!(rest[0], Some(Routed { route: route(2), grant: true }), "granted to the head");
-    assert_eq!(
-        rest[1],
-        Some(Routed { route: route(3), grant: false }),
-        "each at its own connection"
-    );
-    let grant = plane.claim_step(peer).expect("the second waiter claims");
-    plane.stream_step(StepTurn::Granted(grant), route(4), next()).expect("a grant stages");
-    let last = answer(&mut plane, &mut peers[0], 1);
-    assert_eq!(last, [Some(Routed { route: route(4), grant: false })], "the last step answered");
-    assert_eq!(plane.steps_for_sim(peer), (0, 0, 0), "quiescent: no route, waiter or grant");
+    want(&mut plane, peer, &[1, 2, 3, 70]);
+    assert!(plane.begin_steps(), "a step wanted owes the pass");
+    assert_eq!(turns(&mut plane, peer), [1, 2], "the peer's two credits");
+    assert_eq!(plane.steps_out(peer), CREDITS, "engagement: no credit is free");
+    assert!(!plane.steps_owed(), "pass-owed-over-a-spent-credit: the cell would never park");
+    let mut stepped = Vec::new();
+    for turn in [1, 2, 3, 70, 1, 2] {
+        let answered = answer(&mut plane, &mut peers[0], 1);
+        assert_eq!(answered, [Some(route(turn))], "each result at its own connection");
+        assert!(plane.begin_steps(), "credit-owes-its-pass");
+        want(&mut plane, peer, &[turn]);
+        let _ = plane.begin_steps();
+        stepped.extend(turns(&mut plane, peer));
+    }
+    assert_eq!(stepped, [3, 70, 1, 2, 3, 70], "step-out-of-turn: each once before any again");
+    assert_eq!(plane.steps_out(peer), CREDITS, "a returned credit is a step's again");
 }
 
-/// A waiter dropped after its wake, before its claim, gives its offer back
-/// when no waiter is left to take the list's baton.
+/// A turn's connection with a further step to make keeps its bit, and takes its next turn after
+/// the others'; a credit returned beside no bit owes no pass.
 #[test]
-fn a_waiter_dropped_unclaimed_returns_its_offer() {
+fn a_connection_with_a_second_step_takes_a_second_turn() {
     let (mut plane, mut peers) = plane_of(2);
     let peer = CellId(1);
-    fresh(&mut plane, peer, 1).expect("first slot");
-    fresh(&mut plane, peer, 2).expect("second slot");
-    plane.join_step(peer);
-    answer(&mut plane, &mut peers[0], 1);
-    assert_eq!(plane.steps_for_sim(peer), (1, 0, 1), "offered, unclaimed");
-    plane.leave_step_wait(peer);
-    assert_eq!(plane.steps_for_sim(peer), (1, 0, 0), "the offer returned");
-    fresh(&mut plane, peer, 3).expect("the slot stages fresh");
+    want(&mut plane, peer, &[4, 9]);
+    let turn = plane.step_turn(peer).expect("a credit and a step");
+    plane.stream_step(&turn, route(4), next());
+    plane.end_step_turn(turn, true);
+    assert_eq!(turns(&mut plane, peer), [9], "the other connection's turn");
+    let _ = answer(&mut plane, &mut peers[0], 2);
+    assert_eq!(turns(&mut plane, peer), [4], "second-step-forgotten");
+    assert!(plane.begin_steps(), "the wants owed it");
+    let _ = answer(&mut plane, &mut peers[0], 1);
+    assert!(!plane.steps_owed(), "a credit with no step to stage owes no pass");
 }
 
 /// `reply_eager_over_chunk` (FB12's instrument): the owner's replies to a
@@ -193,44 +208,4 @@ fn a_reply_over_one_chunk_answered_whole_is_counted() {
         &inf_fabric::Outcome::ErrorReply(&vec![b'e'; chunk + 1]),
     );
     assert_eq!(plane.eager_over_chunk(), 2, "each reply over one chunk counted once");
-}
-
-/// I26: the one slot free is the grant's while its waiter has not claimed
-/// it, though no pump waits unoffered: a fresh step is paced, and the grant
-/// then stages.
-#[test]
-fn a_fresh_step_never_takes_the_slot_a_grant_holds() {
-    let (mut plane, mut peers) = plane_of(2);
-    let peer = CellId(1);
-    fresh(&mut plane, peer, 1).expect("first slot");
-    fresh(&mut plane, peer, 2).expect("second slot");
-    plane.join_step(peer);
-    answer(&mut plane, &mut peers[0], 1);
-    assert_eq!(plane.steps_for_sim(peer), (1, 0, 1), "engagement: one slot free, and granted");
-    assert_eq!(fresh(&mut plane, peer, 3), Err(StepPaced), "step-past-the-grants");
-    let grant = plane.claim_step(peer).expect("the waiter claims its grant");
-    plane.stream_step(StepTurn::Granted(grant), route(4), next()).expect("a grant stages");
-    answer(&mut plane, &mut peers[0], 2);
-    assert_eq!(plane.steps_for_sim(peer), (0, 0, 0), "quiescent: no route, waiter or grant");
-}
-
-/// I32 (plant `grant_only_at_result`): a fresh step stages while the free
-/// slots exceed the grants given, a grant offered and unclaimed beside it;
-/// no pump waits beside a slot free beyond the grants.
-#[test]
-fn a_fresh_step_stages_beside_a_grant_while_a_slot_is_free() {
-    let (mut plane, mut peers) = plane_of(2);
-    let peer = CellId(1);
-    fresh(&mut plane, peer, 1).expect("first slot");
-    fresh(&mut plane, peer, 2).expect("second slot");
-    plane.join_step(peer);
-    answer(&mut plane, &mut peers[0], 1);
-    answer(&mut plane, &mut peers[0], 1);
-    assert_eq!(plane.steps_for_sim(peer), (0, 0, 1), "engagement: a grant given, two slots free");
-    let staged = fresh(&mut plane, peer, 3);
-    assert_eq!(staged, Ok(()), "a slot free beyond the grants stages fresh");
-    let grant = plane.claim_step(peer).expect("the waiter claims its grant");
-    plane.stream_step(StepTurn::Granted(grant), route(4), next()).expect("a grant stages");
-    answer(&mut plane, &mut peers[0], 2);
-    assert_eq!(plane.steps_for_sim(peer), (0, 0, 0), "quiescent: no route, waiter or grant");
 }

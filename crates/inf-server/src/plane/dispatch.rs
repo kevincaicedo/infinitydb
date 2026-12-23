@@ -9,7 +9,7 @@ use core::convert::Infallible;
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
 use super::scatter::send_whole;
-use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay, settle_orphans};
+use super::stream_consumer::{HeldEntry, Opened, RelayHead, relay};
 use super::*;
 
 /// A reply slot awaiting its in-order turn on the wire. Each remote leg it
@@ -564,11 +564,8 @@ pub(super) enum Popped {
     Empty,
     /// Queue empty and nothing pending: the pump parked itself inside the
     /// conn borrow, so a command queued after it, or a move of its slot,
-    /// wakes it by id.
+    /// wakes it by id; or with an orphan's entry out, whose end wakes it.
     Park,
-    /// Nothing pending with stream entries out: their waiters were dropped,
-    /// and the pump waits for their streams' ends.
-    Orphans,
     /// A `Peer` run-out found no take of the inbox since its stamp: the
     /// pump waits for PARSE's next take, then reads the slot again.
     TakeWait,
@@ -663,9 +660,10 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Popped::Retire(SubNotes::default());
     }
     // Nothing is owed, so an entry still out is an orphan's: the pump waits
-    // for its end, and its slot retires with its budget whole (ADR-0229 D5).
+    // for its end, which wakes it, and its slot retires with its budget whole
+    // (ADR-0249 D5).
     if conn.streams.out() > 0 && !cfg!(inf_canary_reply_exit_before_cancel) {
-        return Popped::Orphans;
+        return Popped::Park;
     }
     // A draining slot's run-out ended its parser above, or it waits.
     if let ConnSlot::Draining { by: ClosedBy::Plane } = conn.slot() {
@@ -1000,10 +998,12 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 PumpStep::Emit => break,
                 PumpStep::Park => {
                     park().await;
-                    continue;
-                }
-                PumpStep::Orphans => {
-                    settle_orphans(&shared, key).await;
+                    // Canary: the pump sleeps on while a stream of its waits
+                    // for its turn, the command it holds with it.
+                    #[cfg(inf_canary_reply_pump_parks_at_cursor)]
+                    while shared.with_conn(key, |conn| conn.step_waits()) == Some(true) {
+                        park().await;
+                    }
                     continue;
                 }
                 PumpStep::TakeWait => {
@@ -1097,9 +1097,6 @@ enum PumpStep {
     /// The pump sleeps until it is woken by id: idle, or with a held entry
     /// and nothing in its window.
     Park,
-    /// Nothing is owed and stream entries are out, whose waiters were
-    /// dropped: the pump waits for their ends.
-    Orphans,
     TakeWait,
     Retire(SubNotes),
     Finished,
@@ -1118,12 +1115,12 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Kept::None => None,
         Kept::Done(cmd) => Some(cmd),
         Kept::Barrier(cmd, grant) => {
-            return admit(shared, key, window, kept, (Taken::Command(cmd), Ok(grant)), false);
+            return admit(shared, window, kept, (Taken::Command(cmd), Ok(grant)), false);
         }
         Kept::Held { taken, wants } => {
             let retry = |conn: &mut Conn| conn.reserve_or_hold(wants, window_empty);
             let Some(granted) = shared.with_conn(key, retry) else { return PumpStep::Finished };
-            return admit(shared, key, window, kept, (taken, granted), true);
+            return admit(shared, window, kept, (taken, granted), true);
         }
     };
     match pop_or_quiesce(shared, key, window_empty, done) {
@@ -1131,9 +1128,8 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             window.grant = Some(grant);
             PumpStep::Dispatch(cmd)
         }
-        Popped::Entry(taken, granted) => admit(shared, key, window, kept, (taken, granted), true),
+        Popped::Entry(taken, granted) => admit(shared, window, kept, (taken, granted), true),
         Popped::Empty => PumpStep::Emit,
-        Popped::Orphans => PumpStep::Orphans,
         Popped::Park => PumpStep::Park,
         Popped::TakeWait => PumpStep::TakeWait,
         Popped::Retire(notes) => PumpStep::Retire(notes),
@@ -1146,7 +1142,6 @@ fn next_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 #[inline(never)]
 fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    key: ConnKey,
     window: &mut Window<'_>,
     kept: &mut Kept,
     entry: (Taken, Result<ReplyGrant, Wants>),
@@ -1156,11 +1151,6 @@ fn admit<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     match entry {
         (taken, Err(wants)) => {
             *kept = Kept::Held { taken, wants };
-            // Entries out with no reply owed are orphans', whose ends free
-            // the budget the entry waits for.
-            if window_empty && shared.with_conn(key, |conn| conn.streams.is_full()) == Some(true) {
-                return PumpStep::Orphans;
-            }
             // Canaries: the held command stops the pump's emits.
             let sleeps = window_empty
                 || cfg!(inf_canary_reply_wait_inside_dispatch)

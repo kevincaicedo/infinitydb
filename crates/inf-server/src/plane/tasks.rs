@@ -543,15 +543,12 @@ mod tests {
         );
         // The fabric drain's three rooms and the capped streams' room, reserved at each cell's
         // boot in the per-cell remainder (ADR-0229 D3, D9): the producer's answers and their
-        // one chunk, the consumer's pump wakes and grants, one entry a drained frame each, and
+        // one chunk, the consumer's pump wakes and owed steps, one entry a drained frame each, and
         // the S streams a cap ends in one open; the bill's comment names their sum.
         let answers = super::super::stream_producer::ProducerOut::for_drain().bytes() as u64;
-        let (pumps, grants, opened) =
-            super::super::stream_consumer::StreamWakes::for_drain().room();
-        let first_step = size_of::<(inf_foundation::CellId, super::super::credit::StepRoute)>();
-        let wakes = pumps * size_of::<inf_runtime::TaskId>()
-            + grants * size_of::<inf_foundation::CellId>()
-            + opened * first_step;
+        let (pumps, owed) = super::super::stream_consumer::StreamWakes::for_drain().room();
+        let owes = size_of::<(super::super::ConnKey, super::super::stream_budget::Owes)>();
+        let wakes = pumps * size_of::<inf_runtime::TaskId>() + owed * owes;
         let capped = u64::from(streams.streams_max) * size_of::<inf_fabric::StreamId>() as u64;
         let rooms = answers + wakes as u64 + capped;
         println!(

@@ -12,7 +12,7 @@ mod queue;
 mod reader;
 mod slot;
 
-use super::stream_budget::{EntryTaken, OpenEntry};
+use super::stream_budget::{EntryTaken, OpenEntry, Owes};
 pub(super) use account::{
     ConnReplyBytes, OpenNext, ReplyGrant, ReplyRun, ReplySink, RunReplies, Wants,
 };
@@ -417,6 +417,13 @@ pub(super) enum Emitted {
     Vacant,
 }
 
+/// Where a landed chunk's bytes went.
+pub(super) enum Copied {
+    Out,
+    /// To no client, with the step their stream then owes.
+    Dropped(Owes),
+}
+
 /// What a parsing slot's replies are written into.
 pub(super) enum Sink<'a> {
     /// An open slot's account, its pump owing the connection nothing, or a
@@ -672,6 +679,13 @@ impl Conn {
         self.link_mut().is_some_and(|link| !link.replies.is_cut())
     }
 
+    /// Whether a stream of the connection waits for its turn at its peer's cursor.
+    #[cfg(any(test, inf_canary_reply_pump_parks_at_cursor))]
+    pub(super) fn step_waits(&mut self) -> bool {
+        let sends = self.sends();
+        self.streams.owes_any(sends)
+    }
+
     /// The head's stream was lost with a byte of its reply out: `out` takes
     /// nothing more, and its caller closes the connection (ADR-0249 D4).
     pub(super) fn cut_output(&mut self) {
@@ -794,26 +808,22 @@ impl Conn {
     /// nonterminal one's receiver waits for those bytes to leave `out`, its
     /// buffer freed meanwhile when the account has no room for both.
     /// Dropped at a slot that cannot send, its receiver free at once.
-    /// Whether the bytes entered `out`.
     pub(super) fn copy_chunk(
         &mut self,
         entry: &OpenEntry,
         grant: &mut Option<ReplyGrant>,
         head: Option<&[u8]>,
         last: bool,
-    ) -> bool {
+    ) -> Copied {
         let link = self.slot.parts().link().filter(|link| !link.replies.is_cut());
         let Some(link) = link else {
-            if !last {
-                self.streams.consume(entry);
-            }
-            return false;
+            return Copied::Dropped(self.streams.dropped(entry, last));
         };
         let (proto, chunk) = (self.cx.proto, self.streams.receiver(entry));
         if last {
             let Some(grant) = grant.take() else {
                 debug_assert!(false, "a stream's grant is spent by its last chunk");
-                return false;
+                return Copied::Dropped(self.streams.dropped(entry, last));
             };
             link.replies.copy_last_chunk(grant, proto, head, chunk);
         } else {
@@ -823,7 +833,7 @@ impl Conn {
             self.streams.copied(entry, stays);
         }
         link.note_charge(&self.cx.node);
-        true
+        Copied::Out
     }
 
     /// The plant `reply_early_bulk_header`: a streamed frame's bulk header
@@ -839,19 +849,18 @@ impl Conn {
         RespWriter::new(link.replies.open_for_plant(), self.cx.proto).encoded(header.as_bytes());
     }
 
-    /// Whether the copied chunk's bytes left `out`, or the slot stopped
-    /// sending: the receiver is then free and the stream Idle. While they
-    /// have not, the head waits on the client's read.
-    pub(super) fn stream_sent(&mut self, entry: &OpenEntry) -> bool {
+    /// The step the stream owes once the copied chunk's bytes left `out`, or
+    /// the slot stopped sending: its receiver is then free. `None` while they
+    /// have not, and the head waits on the client's read.
+    pub(super) fn stream_sent(&mut self, entry: &OpenEntry) -> Option<Owes> {
         let link = self.slot.parts().link();
         let sends = link.is_some();
         if link.is_some_and(|link| link.replies.chunk_waits()) {
             self.head = HeadWait::Destination(Awaits::Chunk);
-            return false;
+            return None;
         }
         debug_assert_eq!(self.head, HeadWait::Server, "the take that woke the pump wrote it");
-        self.streams.sent(entry, sends);
-        true
+        Some(self.streams.sent(entry, sends))
     }
 
     /// The pump's emit, which spends the reply's grant: `Written` where

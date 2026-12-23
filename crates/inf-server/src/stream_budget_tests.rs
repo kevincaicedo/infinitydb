@@ -73,22 +73,22 @@ fn read_whole(rig: &mut Rig, fd: RawFd, want: &[u8]) {
     assert!(rig.written(0, fd) == want, "stream-order: every reply once, in order");
 }
 
-/// A node of two cells whose connections have a stream entry for each receiver of their accounts,
-/// past the one they ship with.
+/// A node of two cells as it ships: its connections have a stream entry for each receiver of their
+/// accounts.
 fn rig_of_n() -> Rig {
-    let rig = Rig::new(2);
-    rig.cells[0].plane.set_conn_streams_for_sim(N as u32);
-    rig
+    let shipped = [2, 32, 33, 64].map(crate::limits::conn_streams);
+    assert_eq!(shipped, [N as u32, N as u32, 33, 64], "max(32, cells) entries a connection");
+    Rig::new(2)
 }
 
-/// As shipped a connection has one stream open: the second streamed reply of its pipeline, and what
-/// is behind it, wait for the first, and once the client reads each comes whole, in order. A
+/// A connection of one entry has one stream open: the second streamed reply of its pipeline, and
+/// what is behind it, wait for the first, and once the client reads each comes whole, in order. A
 /// subscriber's too: no command of its waits for room, and each waits for the entry.
 #[test]
-fn a_connection_ships_with_one_stream_at_a_time() {
-    assert_eq!(crate::limits::CONN_STREAMS_MAX, 1, "one entry until a waiting stream is kept");
+fn a_connection_of_one_entry_streams_one_reply_at_a_time() {
     for subscribed in [false, true] {
         let mut rig = Rig::new(2);
+        rig.cells[0].plane.set_conn_streams_for_sim(1);
         let (key, reply) = stored(&mut rig);
         rig.accept(0, CLIENT);
         if subscribed {
@@ -345,7 +345,7 @@ fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {
     use inf_foundation::fault::{self, FaultSpec};
     // A receiver is reserved at an open, and again as a chunk's bytes leave: one entry reserves for
     // its first stream's second chunk before its second stream opens.
-    for (entries, second_open) in [(crate::limits::CONN_STREAMS_MAX, 3), (N as u32, 2)] {
+    for (entries, second_open) in [(1, 3), (N as u32, 2)] {
         let mut rig = Rig::new(2);
         rig.cells[0].plane.set_conn_streams_for_sim(entries);
         let (key, reply) = stored(&mut rig);
@@ -370,7 +370,7 @@ fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {
 #[test]
 fn a_receiver_refused_behind_a_chunk_ends_its_connection_after_it() {
     use inf_foundation::fault::{self, FaultSpec};
-    for entries in [crate::limits::CONN_STREAMS_MAX, N as u32] {
+    for entries in [1, N as u32] {
         let mut rig = Rig::new(2);
         rig.cells[0].plane.set_conn_streams_for_sim(entries);
         let (key, reply) = stored(&mut rig);
@@ -413,6 +413,102 @@ fn send_orphan(rig: &Rig, conn: ConnKey, key: &[u8]) {
     let sent = try_send_apply(shared, &units, CellId(1), client, resp2, 0, &argv, entry);
     let SendNow::Sent(waiter) = sent else { panic!("staged on a free pair") };
     drop(waiter);
+}
+
+/// A close owes the Cancel of each of its streams at once, its reply's turn come or not (ADR-0249
+/// D3, D4): the head's step is out toward a cell that stopped, two streams of another cell wait
+/// behind it, and the close frees both of those slots while the head still waits.
+#[test]
+fn a_close_cancels_every_stream_before_its_turn() {
+    let mut rig = Rig::new(3);
+    let ((near, _), (far, _)) = (stored_on(&mut rig, 1), stored_on(&mut rig, 2));
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    let gets = [&far, &near, &near].map(|key| frame(&[b"JSON.GET", key]));
+    rig.send(0, CLIENT, &gets.concat());
+    rig.rounds(64);
+    assert_eq!(streams(&rig), (2, 2), "engagement: two streams wait behind the head");
+    rig.freeze(2, true);
+    rig.hold_sends(0, CLIENT, false);
+    rig.rounds(64);
+    let out = rig.cells[0].plane.shared.fabric.borrow().steps_out(CellId(2));
+    assert_eq!(out, 1, "engagement: the head's step is out toward the stopped cell");
+    rig.reset(0, CLIENT);
+    rig.rounds(64);
+    assert_eq!(streams(&rig), (0, 2), "cancel-waits-its-turn: behind a head that never answers");
+    rig.freeze(2, false);
+    rig.rounds(64);
+    assert_eq!(rig.cells[2].plane.reply_streams_for_sim(), (0, 1, 0), "stream-leaked: the head's");
+}
+
+/// A Cancel needs no data credit (ADR-0249 D3, F12's schedule): the owner stops, clients of the
+/// same origin spend every data credit toward it, the leg of a third cell's publish the fan's
+/// reserved one, and the stream's client disconnects. Its Cancel is in the owner's ring before the
+/// stop ends, and frees the slot as the owner runs again.
+#[test]
+fn a_cancel_leaves_with_every_data_credit_out() {
+    const FLOOD: std::ops::Range<RawFd> = 300..308;
+    // A channel each, so that cell 0 owns one of them: its owner pump alone spends that credit.
+    const PUBLISHERS: std::ops::Range<RawFd> = 340..348;
+    let mut rig = Rig::with_progress_credits(3, 1);
+    let (key, _) = stored(&mut rig);
+    rig.accept(1, LOCAL + 1);
+    let channel = |fd: RawFd| format!("news-{fd}").into_bytes();
+    for fd in PUBLISHERS {
+        rig.send(1, LOCAL + 1, &frame(&[b"SUBSCRIBE", &channel(fd)]));
+    }
+    rig.accept(0, CLIENT);
+    for (cell, clients) in [(0, FLOOD), (2, PUBLISHERS)] {
+        for fd in clients {
+            rig.accept(cell, fd);
+        }
+    }
+    rig.hold_sends(0, CLIENT, true);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(64);
+    assert_eq!(streams(&rig), (1, 1), "engagement: a stream rests, its client reading nothing");
+    rig.freeze(1, true);
+    let absent = rig.key_on(1, "absent");
+    let credits = |rig: &Rig| rig.cells[0].plane.shared.fabric.borrow().credits_for_test(CellId(1));
+    for fd in FLOOD {
+        rig.send(0, fd, &frame(&[b"GET", &absent]).repeat(8));
+    }
+    rig.rounds(8);
+    for fd in PUBLISHERS {
+        rig.send(2, fd, &frame(&[b"PUBLISH", &channel(fd), b"m"]));
+    }
+    rig.rounds(8);
+    assert_eq!(credits(&rig), 0, "engagement: every data credit is out, the reserved one too");
+    rig.reset(0, CLIENT);
+    rig.rounds(1);
+    rig.hold_sends(0, CLIENT, false);
+    rig.rounds(63);
+    assert_eq!(credits(&rig), 0, "engagement: none came back in the 64 steps");
+    let steps = rig.cells[0].plane.shared.fabric.borrow().steps_out(CellId(1));
+    assert_eq!(steps, 1, "cancel-waits-on-data: it is not in the ring at the stop's end");
+    rig.freeze(1, false);
+    rig.rounds(64);
+    assert_eq!(streams(&rig), (0, 1), "stream-leaked: the disconnected client's slot");
+}
+
+/// A step asked for behind FABRIC-OUT, where MAINTAIN stands, owes the next iteration's pass, so
+/// the cell does not park on it (ADR-0249 D3). The pass made, whatever it staged, the cell parks.
+#[test]
+fn a_cell_that_owes_the_pass_does_not_park() {
+    let mut rig = Rig::new(2);
+    let (key, _) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(64);
+    assert_eq!(streams(&rig).0, 1, "engagement: a stream waits for its reader");
+    assert!(!rig.cells[0].plane.before_park(), "a cell that owes no step parks");
+    let slot = one_connection(&rig).slot;
+    let owes = super::stream_budget::Owes::for_test(CellId(1));
+    rig.cells[0].plane.shared.fabric.borrow_mut().want_step(slot, owes);
+    assert!(rig.cells[0].plane.before_park(), "parked-over-the-pass");
+    rig.rounds(1);
+    assert!(!rig.cells[0].plane.before_park(), "a pass made owes no other");
 }
 
 /// An op whose waiter was dropped (ADR-0249 D5): its `StreamReady` opens the entry FABRIC-IN
@@ -503,14 +599,15 @@ fn a_streamed_op_that_did_not_leave_gives_its_entry_back() {
     read_whole(&mut rig, CLIENT, &reply);
 }
 
-/// A command held behind an orphan whose Cancel found no turn as its stream opened (ADR-0249 D5):
-/// the pump that holds it stages that Cancel at its turn, so the entry returns and the command
-/// runs. One client's step holds the pair's one progress credit and a second client's pump waits
-/// for it, so none is free for the orphan's.
+/// A command held behind an orphan whose Cancel found no credit as its stream opened (ADR-0249
+/// D5): the cursor stages that Cancel at its turn, so the connection's one entry returns and the
+/// command runs. One client's step holds the pair's one progress credit and a second client's
+/// waits for it, so none is free for the orphan's.
 #[test]
 fn a_command_held_behind_an_orphan_runs_once_its_cancel_had_a_turn() {
     const READERS: [RawFd; 2] = [103, 104];
     let mut rig = Rig::new(2);
+    rig.cells[0].plane.set_conn_streams_for_sim(1);
     let (key, reply) = stored(&mut rig);
     rig.accept(0, CLIENT);
     let conn = one_connection(&rig);
@@ -526,8 +623,8 @@ fn a_command_held_behind_an_orphan_runs_once_its_cancel_had_a_turn() {
         rig.rounds(64);
     }
     let shared = Rc::clone(&rig.cells[0].plane.shared);
-    let steps = || shared.fabric.borrow().steps_for_sim(CellId(1));
-    assert_eq!(steps(), (1, 1, 0), "engagement: one step out, one pump waiting");
+    let steps = || shared.fabric.borrow().steps_out(CellId(1));
+    assert_eq!(steps(), 1, "engagement: the pair's one credit is out");
     send_orphan(&rig, conn, &key);
     // A command of another cell's key, which the pump dispatches: PARSE runs none of them.
     rig.send(0, CLIENT, &frame(&[b"GET", &rig.key_on(1, "absent")]));
@@ -537,8 +634,8 @@ fn a_command_held_behind_an_orphan_runs_once_its_cancel_had_a_turn() {
     let mut owed = 0;
     for _ in 0..256 {
         rig.rounds(1);
-        let orphan = shared.with_conn(conn, |conn| conn.streams.owed_orphan());
-        owed += usize::from(matches!(orphan, Some(Some(_))));
+        let orphan = shared.with_conn(conn, |conn| conn.step_waits());
+        owed += usize::from(orphan == Some(true));
     }
     assert!(owed > 0, "engagement: the orphan's Cancel found no turn");
     assert_eq!(rig.written(0, CLIENT), b"$-1\r\n", "held-behind-orphan: {owed} rounds owed");
@@ -546,6 +643,70 @@ fn a_command_held_behind_an_orphan_runs_once_its_cancel_had_a_turn() {
         read_whole(&mut rig, fd, &reply);
     }
     assert_eq!(streams(&rig), (0, 3), "stream-leaked: the orphan's slot");
+    assert_eq!(entries_out(&rig), 0, "entry-kept: the orphan's entry");
+}
+
+/// A pump that holds a command for room sleeps through no wake while a stream of its connection
+/// waits for its turn at the cursor (ADR-0249 D3, D8): RESPOND sends the output that stands before
+/// the command, the room it leaves wakes the pump, and the command runs with the step still
+/// unstaged. 62 readers share the pair's one progress credit, so the orphan's Cancel waits a lap of
+/// them, twice the rounds in which the output's first block, two replies of 60 KB, leaves.
+#[test]
+fn a_held_command_runs_while_a_stream_of_its_connection_waits_its_turn() {
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    let conn = one_connection(&rig);
+    let readers = 200..262;
+    for fd in readers.clone() {
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &frame(&[b"JSON.GET", &key]));
+    }
+    let (big, marker) = (rig.key_on(0, "big"), rig.key_on(0, "marker"));
+    let value = vec![b'v'; 60_000];
+    for piece in frame(&[b"SET", &big, &value]).chunks(4_096) {
+        rig.send(0, CLIENT, piece);
+    }
+    rig.rounds(2);
+    rig.hold_sends(0, CLIENT, true);
+    // A receiver each, so the account is full and the write behind them is what waits.
+    let gets = frame(&[b"GET", &big]).repeat(N);
+    rig.send(0, CLIENT, &[gets, frame(&[b"SET", &marker, b"1"])].concat());
+    rig.rounds(64);
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    assert!(shared.node.conn_reply_holds.get() > 0, "engagement: a command is held for room");
+    // The readers' chunks leave in one round, so each waits for its next beside the orphan's
+    // Cancel.
+    for fd in readers.clone() {
+        rig.hold_sends(0, fd, false);
+    }
+    let waiting = || {
+        let mut waiting = 0;
+        let mut conns = shared.conns.borrow_mut();
+        conns.for_each_mut(|conn| waiting += usize::from(conn.step_waits()));
+        waiting
+    };
+    let mut rounds = 0;
+    while waiting() < 58 {
+        rig.rounds(1);
+        rounds += 1;
+        assert!(rounds < ROUNDS_MAX, "engagement: the readers wait for their turns");
+    }
+    send_orphan(&rig, conn, &key);
+    rig.rounds(2);
+    let waits = || shared.with_conn(conn, |conn| conn.step_waits()) == Some(true);
+    assert!(waits(), "engagement: the orphan's Cancel waits for its turn");
+    rig.hold_sends(0, CLIENT, false);
+    let ran = || shared.store.borrow().db(0).is_some_and(|db| db.len() == 2);
+    while waits() && !ran() {
+        rig.rounds(1);
+    }
+    assert!(ran(), "held-sleeps-at-cursor: the held command waited for the Cancel's turn");
+    for fd in readers {
+        read_whole(&mut rig, fd, &reply);
+    }
+    assert_eq!(streams(&rig), (0, 63), "stream-leaked: the orphan's slot");
     assert_eq!(entries_out(&rig), 0, "entry-kept: the orphan's entry");
 }
 

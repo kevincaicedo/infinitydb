@@ -806,10 +806,9 @@ mod tests {
         assert!(drained > FABRIC_DRAIN_MAX, "the drain passes its budget: {drained}");
         let answers = ProducerOut::for_drain().answers.capacity();
         assert!(drained <= answers, "{drained} answers past the room of {answers}");
-        let (pumps, grants, opened) = StreamWakes::for_drain().room();
+        let (pumps, owed) = StreamWakes::for_drain().room();
         assert!(drained <= pumps, "{drained} pump wakes past their room of {pumps}");
-        assert!(drained <= grants, "{drained} grants past their room of {grants}");
-        assert!(drained <= opened, "{drained} opened streams past their room of {opened}");
+        assert!(drained <= owed, "{drained} owed steps past their room of {owed}");
         // The chunk begun eight frames under the budget is the worst case,
         // and the rooms are exactly that.
         assert_eq!(drained, crate::plane::FABRIC_DRAIN_FRAMES_MAX, "the bound is reached");
