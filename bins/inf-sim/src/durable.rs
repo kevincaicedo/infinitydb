@@ -74,6 +74,7 @@ mod park;
 #[cfg(test)]
 mod pool_wait;
 mod run;
+mod second_life;
 mod stop_tick;
 mod tier_budget;
 mod timers;

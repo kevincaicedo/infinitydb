@@ -626,8 +626,7 @@ pub(crate) fn equivalence_check(
             return;
         }
         let dated = &mut stats.dated_deltas;
-        if let Err(err) =
-            replay_shadow(disk, &data_dir, cell, &mut shadow, now, &mut canary, dated)
+        if let Err(err) = replay_shadow(disk, &data_dir, cell, &mut shadow, now, &mut canary, dated)
         {
             violations.push(Clause::here(), format!("{head}: shadow replay: {err}"));
             continue;

@@ -2,6 +2,7 @@
 //! traffic, cuts, reboots, and the per-phase oracles it drives.
 
 use super::commit::CommitOracle;
+use super::second_life::Hands;
 use super::*;
 use crate::driver::{Clause, Violations};
 
@@ -1472,9 +1473,6 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             &mut report.violations,
         );
     }
-    report.equivalence_checks = equivalence.checks;
-    report.documents_compared = equivalence.documents_compared;
-    report.dated_deltas = equivalence.dated_deltas;
     report.corpus_documents_used = writers.iter().map(|w| w.corpus_docs_used).sum();
     audit_report(scenario, &writers, &mut report);
 
@@ -1516,6 +1514,17 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             OpenFaultVerdict::Violation(what) => fail(&mut report, Clause::here(), what),
         }
     }
+    if document_workload {
+        let mut hands =
+            Hands { scenario, rng: &mut rng, clock: &clock, disk: &disk, observer: &observer };
+        let lived = hands.run(node, &writers, &mut equivalence, &mut report.violations);
+        if let Err((clause, what)) = lived {
+            fail(&mut report, clause, what);
+        }
+    }
+    report.equivalence_checks = equivalence.checks;
+    report.documents_compared = equivalence.documents_compared;
+    report.dated_deltas = equivalence.dated_deltas;
 
     finish(report, &observer, &clock)
 }
