@@ -17,8 +17,8 @@
 //! release: 43 of 500), so 100 boots miss it with probability about
 //! 0.92¹⁰⁰ ≈ 0.02 %. That rate is of a 404 KiB ring; at today's 52 KiB
 //! it is unread. `INF_MEMLOCK_BOOT_BIN` names another build, to show
-//! the test red; `INF_MEMLOCK_BOOT_REQUIRE=1` (CI's Linux legs) makes the
-//! skip below a failure.
+//! the test red; `INF_MEMLOCK_BOOT_REQUIRE=1` makes the skip below a
+//! failure (a CI leg sets it while its image's kernel charges rings).
 //!
 //! The budget is the user's, so any other process of the user that holds
 //! it turns this test red. Every node a test starts holds the box's node
