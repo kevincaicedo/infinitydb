@@ -314,8 +314,7 @@ fn a_page_visits_no_more_than_its_bounds() {
 }
 
 /// The names of the asking cell are read a page a turn, however many lists ask for them and
-/// whatever its peers hold, and the cell does not park while one waits: past the turn that takes
-/// both commands, each its first page, no turn reads two.
+/// whatever its peers hold, and the cell does not park while one waits.
 #[test]
 fn a_lists_own_pages_are_a_turn_apart() {
     const NEAR: usize = 0;
@@ -349,11 +348,9 @@ fn a_lists_own_pages_are_a_turn_apart() {
                 assert!(asker.taken(&rig) == listed(kind, &all), "live-missed: {leg}");
             }
             assert_eq!(turns.iter().sum::<usize>(), 2 * PAGES, "engagement: {leg}: {turns:?}");
-            assert_eq!(turns[0], 2, "engagement: {leg}: {turns:?}");
-            assert!(
-                turns[1..].iter().all(|&pages| pages == 1),
-                "live-page-turns: {leg}: {turns:?}"
-            );
+            // The first turn takes both commands, each its first page.
+            let paced = turns[0] == 2 && turns[1..].iter().all(|&pages| pages == 1);
+            assert!(paced, "live-page-turns: {leg}: {turns:?}");
             assert!(waited > 0, "engagement: {leg}: a list waits past MAINTAIN's one");
         }
     }
