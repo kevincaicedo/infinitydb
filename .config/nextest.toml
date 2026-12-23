@@ -150,7 +150,7 @@ filter = 'binary_id(infinityd::late_write) & test(=a_frames_head_still_in_flight
 priority = 35
 
 [[profile.default.overrides]]
-filter = 'binary_id(infinityd::late_write) & test(=a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed)'
+filter = 'binary_id(infinityd::late_write) & test(=a_tier_round_still_in_flight_at_the_boot_lands_in_a_file_the_boot_removes)'
 priority = 35
 
 [[profile.default.overrides]]

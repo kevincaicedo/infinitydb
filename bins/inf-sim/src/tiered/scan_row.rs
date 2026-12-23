@@ -39,7 +39,11 @@ pub(super) fn phase_6e(
         // The gaps outweigh the cell's live bytes, so a file that holds them is
         // half dead whatever else it holds: compaction's to take.
         let live = cooling::live_bytes(rig.node, cell)?;
-        let gaps = GAP_RECORDS_MIN.max(1 + live.div_ceil(KEYS * GAP_BYTES as u64));
+        let mut gaps = GAP_RECORDS_MIN.max(1 + live.div_ceil(KEYS * GAP_BYTES as u64));
+        // Canary: the keys stand side by side, and a page's few reads serve them all.
+        if cfg!(inf_canary_scan_row_no_gaps) {
+            gaps = 0;
+        }
         keys.extend(write_apart(rig, audit, &cooling::cell_tag(cells, cell), gaps)?);
     }
     let names: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
@@ -99,8 +103,7 @@ fn write_apart(
             del.push(name);
         }
         rig.expect(client, &set, b"+OK\r\n")?;
-        // Canary: a gap stays live, as a filler a phase leaves behind would.
-        if !cfg!(inf_canary_scan_row_gaps_live) {
+        if gaps > 0 {
             rig.expect(client, &del, format!(":{gaps}\r\n").as_bytes())?;
         }
         keys.push(key);

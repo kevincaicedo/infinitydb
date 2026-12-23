@@ -3415,7 +3415,7 @@ fn start_unit_of(phase: inf_server::UnitPhase) -> u64 {
 /// name but the dead ones, writes no tier byte, and queues each listed extent
 /// once. Red where the map runs a namespace's files and its whole listing
 /// in one step (`inf_canary_recover_map_whole`).
-// nextest-long: 61 s
+// nextest-long: 23 s
 #[test]
 fn the_start_of_a_boot_at_size_is_mapped_under_the_step_judge() {
     for (budget, sizes) in [(256 << 10, START), (1, START_AT_ONE)] {

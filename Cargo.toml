@@ -854,7 +854,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_scan_pace_overrun_undebited)',
     'cfg(inf_canary_scan_pace_unit_before_park)',
     'cfg(inf_canary_scan_quota_to_group_end)',
-    'cfg(inf_canary_scan_row_gaps_live)',
+    'cfg(inf_canary_scan_row_no_gaps)',
     'cfg(inf_canary_scan_start_flag_at_boundary)',
     'cfg(inf_canary_scan_work_in_visitor)',
     'cfg(inf_canary_seal_mark_stride_one)',
