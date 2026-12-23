@@ -377,7 +377,9 @@ pub static DECLARED: &[Declared] = &[
              `tcp-keepalive` applies to connections accepted after the change (ADR-0123); \
              `client-output-buffer-limit` \
              enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 \
-             replicas exist; a client's replies are paced where Redis buffers them all: \
+             replicas exist; a client back under its soft limit starts its count afresh, where \
+             Redis 8.0.5 keeps the first time over of a client whose output drained whole; \
+             a client's replies are paced where Redis buffers them all: \
              past 2 MiB unread (64 KiB a cell above 32 cells) its later commands wait \
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
              but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
