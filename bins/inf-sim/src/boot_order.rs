@@ -22,6 +22,7 @@ use inf_server::{SegmentIoMode, SimDisk, StallConfig};
 
 use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, bulk};
 
+mod drops;
 mod failed_sync;
 mod unlinks;
 
@@ -560,6 +561,13 @@ fn landed_in(disk: &SimDisk, entry: Entry) -> Option<SegmentId> {
     let value = entry.value();
     let holds = |bytes: Vec<u8>| bytes.windows(value.len()).any(|window| window == value);
     (0..16).map(SegmentId).find(|id| segment(disk, *id).is_some_and(holds))
+}
+
+/// Whether some of `entry`'s frame is in the log: its key's own bytes.
+fn names_key(disk: &SimDisk, entry: Entry) -> bool {
+    let key = entry.key.as_bytes();
+    let holds = |bytes: Vec<u8>| bytes.windows(key.len()).any(|window| window == key);
+    (0..16).any(|id| segment(disk, SegmentId(id)).is_some_and(holds))
 }
 
 /// Each written key's reply from a node booted over `image`.
