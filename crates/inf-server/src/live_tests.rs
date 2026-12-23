@@ -515,8 +515,9 @@ fn a_pattern_filters_every_page() {
 #[test]
 fn a_long_pattern_stays_with_its_asker() {
     const SENT: usize = crate::limits::LIVE_LEG_PATTERN_BYTES;
-    let names: Vec<Vec<u8>> = (0..600).map(|n| format!("n{n:03}").into_bytes()).collect();
-    let live: Vec<&[u8]> = names[500..].iter().map(Vec::as_slice).collect();
+    let mut names: Vec<Vec<u8>> = (0..600).map(|n| format!("n{n:03}").into_bytes()).collect();
+    names.push(b"N500".to_vec());
+    let live: Vec<&[u8]> = names[500..600].iter().map(Vec::as_slice).collect();
     for (length, sent) in [(SENT, true), (SENT + 1, false)] {
         let mut rig = Rig::new(2);
         for cell in 0..2 {
