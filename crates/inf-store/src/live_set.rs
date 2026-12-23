@@ -214,6 +214,11 @@ impl LiveSet {
         let Some(past_entry) = file.data_len.checked_sub(entry.data_len) else {
             return;
         };
+        // The planted canary breaks ADR-0247 A1: an entry restores only onto
+        // a file of its own length.
+        if cfg!(inf_canary_live_entry_equal_only) && past_entry > 0 {
+            return;
+        }
         debug_assert!(entry.dead_bytes <= entry.data_len, "decoder audits dead ≤ len");
         file.dead_bytes = entry.dead_bytes + past_entry;
         file.byte_exact = entry.byte_exact && file.dead_bytes == file.data_len;

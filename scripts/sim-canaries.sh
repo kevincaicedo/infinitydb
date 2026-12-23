@@ -313,6 +313,11 @@ rows=(
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).
   "inf_canary_foreign_segment m2-recycle RESIDUE --sweep 64 --out target/canary-out"
+  # ADR-0247 A1: an entry restores onto a file longer than itself. Planted, it restores only onto
+  # one of its own length, so the file a commit seals under load starts its life with no dead byte.
+  "inf_canary_live_entry_equal_only crate-test inf-store test:tiered_recovery a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes the entry's deaths and every byte past the entry"
+  # The same plant in the DST: the byte oracle reads the published entry against the file.
+  "inf_canary_live_entry_equal_only m4-recovery LIVE-SET-LOST"
   # F-L19-04: GET answers the stored value with one byte appended. The
   # shared-store replay cannot see it (both sides run the same code); the
   # shadow model (bins/inf-sim/src/harness/shadow.rs) must.
