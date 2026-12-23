@@ -31,10 +31,16 @@
 //!   range, in order, each once, with the text `JSON.GET` answers;
 //! - `equiv-unready`: no page answers a statement at no step of whose bracket
 //!   every cell served the index, under the DDL and from the boot's first step;
+//! - `equiv-window`: the boot's first page of each index is its statement's
+//!   rows, and a statement sent once every cell serves is not refused for one
+//!   that does not;
+//! - `equiv-declared`: the boot reads every index but one the cut met between
+//!   its `DROP` and its `CREATE`;
 //! - `equiv-reply`: a write answers no error its row of [`MIX`] does not
 //!   name;
 //! - `cut-cursor`, `cut-scan`: a cursor kept over the cut answers its exact
-//!   rest or a line of its class ([`carried`]).
+//!   rest or a line of its class; `kept-cursor`, one of the arm that cuts
+//!   nothing, its exact rest ([`carried`]).
 //!
 //! A stall is a violation, and an engagement under its least count is
 //! `VACUOUS <count>:` on a single life; a sweep's shard allows one short seed
@@ -47,10 +53,10 @@ mod stage;
 use std::collections::BTreeMap;
 
 use inf_foundation::rng::{Entropy, SplitMix64};
-use inf_foundation::time::Clock;
+use inf_foundation::time::{Clock, Nanos};
 use inf_store::{AttachState, IndexKeyType, NsId};
 
-use carried::{Carried, Count, CutTally};
+use carried::{Bracket, Carried, Count, CutTally};
 use dated::{DOOR_SEEDS_JUDGED, DOORS, doors_short};
 use stage::{STAGES, Stage};
 
@@ -84,8 +90,8 @@ const REST_STEPS: u32 = 64;
 /// shard of 40 misses the eviction arm's quarter about once in 10⁵.
 const SHARD_SEEDS_JUDGED: u64 = 40;
 /// The same for the counts of a cut and its cursors that fewer than one life
-/// in four meets: the rarest, a stale cursor, is met about once in 13 seeds, so
-/// none in 200 about once in 10⁶.
+/// in four meets: the rarest, a stale cursor, is met about once in 18 seeds, so
+/// none in 200 about once in 10⁵.
 const CUT_SEEDS_JUDGED: u64 = 200;
 /// Draws of a stage past which a shard must have landed a cut inside it.
 const STAGE_DRAWS_JUDGED: u64 = 8;
@@ -624,6 +630,9 @@ struct Life {
     checks_owed: u64,
     /// A checkpoint was begun as the first storm was.
     checkpointed: bool,
+    /// The index the last storm stopped with a `DROP` sent and its `CREATE` not
+    /// answered: the one a boot may not read.
+    recreating: Option<&'static str>,
     shortfalls: BTreeMap<&'static str, Vec<String>>,
 }
 
@@ -831,6 +840,12 @@ impl Moving {
         self.answered == self.commands.len()
     }
 
+    /// The index, between its `DROP` and its `CREATE`'s answer.
+    fn recreating(&self) -> Option<&'static str> {
+        let recreates = self.commands.len() == 2;
+        (recreates && self.sent > 0 && !self.done()).then_some(self.index.name)
+    }
+
     fn poll(&mut self, run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient) {
         if self.sent > self.answered
             && let Some(reply) = client.recv(node)
@@ -858,7 +873,7 @@ fn storm(
     let mut left = commands;
     let mut waiting: [Option<usize>; 4] = [None; 4];
     let moves = !moving.commands.is_empty();
-    let mut standing = moves.then(|| Standing::on(node, moving.index, true));
+    let mut standing = moves.then(|| Standing::on(node, moving.index, false));
     for _ in 0..STEPS_MAX {
         for (writer, waiting) in clients.writers.iter_mut().zip(&mut waiting) {
             if waiting.is_none() && left > 0 {
@@ -879,10 +894,11 @@ fn storm(
         };
         if ended || at_cut || run.red() {
             let end = if at_cut { Stormed::ToCut } else { Stormed::ToEnd };
+            life.recreating = moving.recreating();
             return (!run.red()).then_some(end);
         }
         if let Some(standing) = &mut standing {
-            standing.send(node, moving.ns);
+            standing.send(node, moving.ns, run.clock.now());
         }
         if !run.step(node) {
             return None;
@@ -1367,12 +1383,13 @@ fn rebuild_window(
         book.index.entries.into_iter().map(|e| (e.name, (e.id, e.generation))).collect();
     let kept = |index: &&Index| bindings.contains_key(index.name.as_bytes());
     let mut open: Vec<Standing<'_>> =
-        INDEXES.iter().filter(kept).map(|index| Standing::on(node, index, false)).collect();
+        INDEXES.iter().filter(kept).map(|index| Standing::on(node, index, true)).collect();
     let mut early = carried.early(node);
+    let step = carried::BootStep { ns, bindings: &bindings };
     for _ in 0..STEPS_MAX {
-        open.iter_mut().for_each(|standing| standing.send(node, ns));
-        early.iter_mut().for_each(|cursor| cursor.send(node));
-        let step = carried::BootStep { ns, bindings: &bindings, read_at: run.clock.now() };
+        let read_at = run.clock.now();
+        open.iter_mut().for_each(|standing| standing.send(node, ns, read_at));
+        early.iter_mut().for_each(|cursor| cursor.send(node, ns, read_at));
         if (open.is_empty() && early.is_empty()) || !run.step(node) {
             return;
         }
@@ -1387,9 +1404,10 @@ fn rebuild_window(
 /// served the index at some step of its own bracket.
 struct Standing<'a> {
     index: &'a Index,
-    /// A DDL runs beside it; else a boot, whose cells flip the index the cut
-    /// left where it was.
-    moves: bool,
+    /// Over a boot, whose cells flip the index the cut left where it was: no
+    /// writer runs, so its page has one right answer. `None` under a DDL,
+    /// beside its writers.
+    boot: Option<Bracket<'a>>,
     client: MiniClient,
     statement: String,
     sent: bool,
@@ -1398,12 +1416,14 @@ struct Standing<'a> {
 }
 
 impl<'a> Standing<'a> {
-    fn on(node: &mut Node, index: &'a Index, moves: bool) -> Standing<'a> {
-        let edge = literal(&edges(index.key_type)[0]);
-        let statement = format!("SELECT * FROM ex.{} WHERE {} = {edge}", index.name, index.spelled);
+    fn on(node: &mut Node, index: &'a Index, boots: bool) -> Standing<'a> {
+        let edge = edges(index.key_type)[0].clone();
+        let (name, spelled) = (index.name, index.spelled);
+        let statement = format!("SELECT * FROM ex.{name} WHERE {spelled} = {}", literal(&edge));
+        let probe = Probe { lo: edge, hi: None, at_an_edge: true };
         Standing {
             index,
-            moves,
+            boot: boots.then(|| Bracket::of(index, probe, None)),
             client: MiniClient::connect(node, 0),
             statement,
             sent: false,
@@ -1411,24 +1431,39 @@ impl<'a> Standing<'a> {
         }
     }
 
-    fn send(&mut self, node: &mut Node, ns: NsId) {
-        if !self.sent {
+    /// A step's start, by the clock its cells read: the statement sent, where
+    /// none is outstanding.
+    fn send(&mut self, node: &mut Node, ns: NsId, read_at: Nanos) {
+        let sends = !std::mem::replace(&mut self.sent, true);
+        if sends {
             self.client.send(node, &[b"INF.QL", self.statement.as_bytes()]);
-            (self.sent, self.served) = (true, served(node, ns, self.index));
+            self.served = served(node, ns, self.index);
+        }
+        if let Some(bracket) = &mut self.boot {
+            if sends {
+                bracket.sent(node, ns);
+            }
+            bracket.step_starts(read_at);
         }
     }
 
     /// One step's end: whether a page answered.
     fn paged(&mut self, run: &mut Run<'_>, node: &mut Node, ns: NsId, life: &mut Life) -> bool {
         self.served = self.served || served(node, ns, self.index);
+        if let Some(bracket) = &mut self.boot {
+            bracket.step_ends(node, ns);
+        }
         let Some(reply) = self.client.recv(node) else { return false };
         self.sent = false;
         let name = self.index.name;
-        let refused = if self.moves {
-            let lines = REFUSED_UNREADY.map(|line| line.replace('?', name));
-            lines.iter().any(|line| line.as_bytes() == reply)
-        } else {
-            line_of(&reply, "ex", name).is_some_and(|line| allowed(&[Class::BootKept], false, line))
+        let refused = match &self.boot {
+            None => {
+                let lines = REFUSED_UNREADY.map(|line| line.replace('?', name));
+                lines.iter().any(|line| line.as_bytes() == reply)
+            }
+            Some(bracket) => line_of(&reply, "ex", name).is_some_and(|line| {
+                allowed(&[Class::BootKept], false, line) && bracket.admits(line)
+            }),
         };
         if refused {
             life.tally.refused_unready += 1;
@@ -1437,27 +1472,47 @@ impl<'a> Standing<'a> {
         if reply == LOADING {
             return false;
         }
-        if Page::parse(&reply).is_none() {
+        let Some(page) = Page::parse(&reply) else {
             violation(run, "equiv-window", format!("{name} answered {:?}", lossy(&reply)));
-        } else if self.served {
-            life.tally.window_pages += 1;
-        } else {
+            return true;
+        };
+        let now = run.clock.now();
+        if !self.served {
             let text = format!("{name}: a page, and no step served the index on every cell");
             violation(run, "equiv-unready", text);
+        } else if self.boot.as_ref().is_some_and(|bracket| !bracket.holds(node, ns, &page, now)) {
+            let served = page.items.len();
+            let text = format!("{name}: a page of {served} that is not its documents' rows");
+            violation(run, "equiv-window", text);
+        } else {
+            life.tally.window_pages += 1;
         }
         true
     }
 }
 
-/// The indexes a cut lost between a `DROP` and its `CREATE`, declared again.
-fn redeclare(run: &mut Run<'_>, node: &mut Node, ns: NsId, clients: &mut Clients) {
+/// The index a cut lost between its `DROP` and its `CREATE`, declared again:
+/// any other the boot does not read is a declaration lost, and no rest to wait
+/// for: `false`.
+fn redeclare(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    (ns, recreating): (NsId, Option<&'static str>),
+) -> bool {
     for index in &INDEXES {
         if declared(node, ns, index) {
             continue;
         }
+        if recreating != Some(index.name) {
+            let text = format!("the boot reads no {}, and nothing dropped it", index.name);
+            violation(run, "equiv-declared", text);
+            return false;
+        }
         let reply = run.call(node, &mut clients.ddl, &words(&create_argv(index)));
         run.expect_reply("equiv-setup", &reply, b"+OK\r\n");
     }
+    true
 }
 
 /// A checkpoint begun as the first storm is: the boot after the cut loads each
@@ -1516,7 +1571,7 @@ fn over_the_cut(
         run.trace.extend_from_slice(b"dated");
         false
     } else {
-        let at = stage::drawn(&mut run.rng);
+        let at = stage::drawn(run.scenario.seed);
         let (stage, label) = STAGES[at];
         let landed = stage::run_to(run, &mut node, &mut clients, life, (stage, ns))?;
         life.tally.drawn[at] += 1;
@@ -1555,8 +1610,27 @@ fn over_the_cut(
         dated::booted(run, &mut node, &mut clients, life, (shape, &rowless))?;
     }
     carried.of_no_index(run, &mut node, &mut clients, life, ns);
-    redeclare(run, &mut node, ns, &mut clients);
-    rest(run, &mut node, ns, "check 2").then_some((node, clients))
+    served_to_rest(run, &mut node, &mut clients, life, ns).then_some((node, clients))
+}
+
+/// The second check's rest, every index the cut kept having served: a copy
+/// walked again since had stopped, and its walk hides why.
+fn served_to_rest(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    life: &Life,
+    ns: NsId,
+) -> bool {
+    let walked = documents_walked(node);
+    let rested =
+        redeclare(run, node, clients, (ns, life.recreating)) && rest(run, node, ns, "check 2");
+    let again = documents_walked(node) - walked;
+    if life.recreating.is_none() && again > 0 {
+        let text = format!("check 2: {again} documents walked again after the boot served");
+        violation(run, "equiv-rebuilt", text);
+    }
+    rested
 }
 
 /// One life of the scenario.
@@ -1764,8 +1838,8 @@ mod tests {
     }
 
     /// A cut's counts are owed past the seeds their rarity asks: those a life in
-    /// four meets past forty, a copy loaded under the storms among them, and
-    /// every one but the early page past two hundred.
+    /// four meets past forty, an early page and a copy loaded under the storms
+    /// among them, and every one past two hundred.
     #[test]
     fn a_shard_owes_a_cuts_counts_by_their_rarity() {
         let none_met = |seeds: u64| -> Vec<String> {
@@ -1779,6 +1853,7 @@ mod tests {
         assert!(none_met(39).is_empty());
         let often = [
             "cursors_kept",
+            "early_paged",
             "exact_rests",
             "shared_key_rests",
             "scans_restarted",
@@ -1790,6 +1865,7 @@ mod tests {
         let every = [
             "cursors_kept",
             "early_refused",
+            "early_paged",
             "exact_rests",
             "shared_key_rests",
             "stale_cursors",

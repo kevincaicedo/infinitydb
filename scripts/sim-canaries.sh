@@ -1413,6 +1413,9 @@ ordered_rows=(
   # the share then admits is refused at the class instead, which never crosses on the plain build.
   "inf_canary_cap_minus_one m0-capacity cap-row-unfilled --close-leg tasks"
   "inf_canary_cap_minus_one m0-capacity cap-row-crossed --close-leg tasks"
+  # A program's payload holds the whole index book (ADR-0216 D11). Planted, one that moves an
+  # index leaves out another that is Ready, and a boot after a cut there does not read it.
+  "inf_canary_catalog_index_left_out m45-index-equiv equiv-declared: --sweep 96 --seed 0xD5EE0000"
   # A boot sweeps a dropped namespace behind its catalog's barrier (ADR-0243 D2). Planted,
   # the boot trusts the `META` it read, so a cut brings the namespace back without its files.
   "inf_canary_catalog_undurable crate-test inf-sim lib a_dropped_namespaces_files_go_behind_the_catalogs_barrier A LIVE KEY'S VALUE IS GONE"
@@ -2693,6 +2696,13 @@ ordered_rows=(
   # A cursor binds its index's id and generation (ADR-0241 D4.1). Planted, the decoder compares
   # neither, so the old cursor of a rebuilt or re-created index pages once the index serves again.
   "inf_canary_ql_cursor_binding_ignored m45-ql-ddl ql-cursor-moved:"
+  # And over a power cut: a cursor whose index was built again before it pages the new one.
+  "inf_canary_ql_cursor_binding_ignored m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  # An index cursor stands on a (key, document) pair (ADR-0241 D4.1). Planted, its key alone is
+  # read back, and the documents under it are repeated or lost: after a power cut, and in the arm
+  # that cuts nothing.
+  "inf_canary_ql_cursor_key_alone m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_ql_cursor_key_alone m45-index-equiv kept-cursor: --sweep 96 --seed 0xD5EE0000"
   # The DDL rounds with no DDL sent: no old cursor meets a moved index. The line names its
   # count, since a green life prints the clause's name in the scenario's.
   "inf_canary_ql_dst_vacuous m45-ql-ddl rounds_moved"
@@ -2779,10 +2789,6 @@ ordered_rows=(
   # At the wire (the storm's `price` leg, ADR-0241 D6 with A2.1): planted, a leg judges its
   # cell's records uncharged in one loop iteration, and the scanned cell's p99.9 passes 2 ms.
   "inf_canary_ql_residual_uncharged binary scan-storm scan-storm-red --leg price"
-  # An index cursor stands on a (key, document) pair, so its rest opens with the key's other
-  # documents. Planted, a resume starts past the key, and a cursor kept over a power cut loses
-  # them.
-  "inf_canary_ql_resume_skips_key m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   # A refused round answers its highest rank, the first in cell order of
   # it: planted, the first failure is kept whatever its rank.
   "inf_canary_ql_round_rank_first crate-test inf-server lib a_refused_round_answers_its_highest_rank_first_in_cell_order ranks 0, 1"
@@ -2817,9 +2823,8 @@ ordered_rows=(
   "inf_canary_ql_unpaid_meter_uncharged crate-test inf-query test:leg an_unpaid_records_meter_is_charged_with_its_handoff an unpaid record's meter uncharged"
   # A boot's cells flip an index to `Ready` one after another, and a leg on one not there yet
   # refuses as not ready (ADR-0216 D7). Planted, it refuses as moved, and a statement of an index
-  # that did not move is told to be issued again: a fresh one in the sweep, one resumed under its
-  # cursor at a seed that sends it between the two flips.
-  "inf_canary_ql_unready_as_moved m45-index-equiv cut-cursor: --seed 0xA151002B"
+  # that did not move is told to be issued again: one resumed under its cursor, and a fresh one.
+  "inf_canary_ql_unready_as_moved m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_ql_unready_as_moved m45-index-equiv equiv-window: --sweep 96 --seed 0xD5EE0000"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
   # and one client's 64 KiB SETs queue past the mark and one frame.
@@ -2971,8 +2976,9 @@ ordered_rows=(
   "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"
   # Replay maintains each record it applies (ADR-0072 D4): over a tree loaded from a sidecar
   # nothing else supplies the tail's rows. Planted, it maintains none: a cursor kept over the
-  # cut pages the stale tree, and the check after finds it so.
+  # cut pages the stale tree, a fresh statement does, and the check after finds it so.
   "inf_canary_replay_skips_maintenance m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_replay_skips_maintenance m45-index-equiv equiv-window: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_replay_skips_maintenance m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   # A connection's reply account is 32 receivers (ADR-0229 D8). Planted, it is eight, which paces a
   # pipeline within the bound.
