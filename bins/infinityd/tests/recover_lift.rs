@@ -418,9 +418,6 @@ fn recovered_line(stderr: &Path) -> String {
 /// nothing to discard and says so.
 #[test]
 fn frames_discarded_behind_a_gap_are_counted_on_the_boot_line_and_in_info() {
-    let dir = data_root("gap");
-    first_life(&dir);
-    plant_gap(&dir, 3);
     let boot = |dir: &Path| {
         let launched = launch(dir);
         let stderr = launched.stderr.clone();
@@ -433,12 +430,17 @@ fn frames_discarded_behind_a_gap_are_counted_on_the_boot_line_and_in_info() {
         assert_eq!(c.get(b"k:3"), "$3\r\nv:3\r\n");
         (recovered_line(&stderr), count.map(str::to_owned))
     };
-    let (line, count) = boot(&dir);
-    assert!(line.contains(", torn tail truncated at seg-000000:"), "{line}");
-    assert!(line.contains(", 3 whole frames behind it discarded"), "{line}");
-    assert_eq!(count.as_deref(), Some("3"), "{line}");
-    let (line, count) = boot(&dir);
-    assert!(!line.contains("discarded"), "{line}");
-    assert_eq!(count.as_deref(), Some("0"), "{line}");
-    let _ = std::fs::remove_dir_all(&dir);
+    for (frames, said) in [(3, ", 3 whole frames behind it"), (1, ", 1 whole frame behind it")] {
+        let dir = data_root("gap");
+        first_life(&dir);
+        plant_gap(&dir, frames);
+        let (line, count) = boot(&dir);
+        assert!(line.contains(", torn tail truncated at seg-000000:"), "{line}");
+        assert!(line.contains(&format!("{said} discarded")), "{line}");
+        assert_eq!(count, Some(frames.to_string()), "{line}");
+        let (line, count) = boot(&dir);
+        assert!(!line.contains("discarded"), "{line}");
+        assert_eq!(count.as_deref(), Some("0"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
