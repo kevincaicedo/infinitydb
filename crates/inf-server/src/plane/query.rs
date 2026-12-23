@@ -43,7 +43,7 @@ use inf_query::page::Seek;
 use inf_query::partiql::{
     CatalogView, CompiledStatement, QlError, QlErrorClass, STATEMENT_BYTES_CEILING, StatementCache,
 };
-use inf_store::{IndexSpec, Keyspace, NsId, PkRef, SlotRouter};
+use inf_store::{IndexBinding, IndexSpec, IndexState, Keyspace, NsId, PkRef, SlotRouter};
 use inf_wire::{Domain, Refusal};
 
 use self::held::{Bound, HeldReply};
@@ -408,6 +408,18 @@ enum Broken {
     Abandoned(OpenEntry, QlFailure),
 }
 
+impl Broken {
+    /// [`QlFailure::naming`] of the failure either form holds.
+    fn naming(self, store: &Keyspace, bound: IndexBinding) -> Broken {
+        match self {
+            Broken::Failed(failure) => Broken::Failed(failure.naming(store, bound)),
+            Broken::Abandoned(stream, failure) => {
+                Broken::Abandoned(stream, failure.naming(store, bound))
+            }
+        }
+    }
+}
+
 impl From<QlFailure> for Broken {
     fn from(failure: QlFailure) -> Broken {
         Broken::Failed(failure)
@@ -428,6 +440,23 @@ fn cursor_line(refusal: CursorRefusal) -> &'static str {
 }
 
 impl QlFailure {
+    /// An index statement's failure with a leg's `NotReady` made the line this
+    /// cell's compile answers for an index not ready here: the cells flip one
+    /// after another (ADR-0216 D7), and a client reads one line whichever it
+    /// is connected to. Its cursor stands, since the index did not move. An
+    /// index this cell has moved off the statement's binding meanwhile did:
+    /// `Unbound`.
+    fn naming(self, store: &Keyspace, bound: IndexBinding) -> QlFailure {
+        let QlFailure::Refused(LegRefusal::NotReady) = self else { return self };
+        let spec = store.idx_registry().get_by_id(bound.id);
+        match spec.filter(|spec| spec.generation == bound.generation) {
+            Some(spec) => {
+                QlFailure::Statement(QlError::index_not_ready(&spec.name, IndexState::Backfilling))
+            }
+            None => QlFailure::Refused(LegRefusal::Unbound),
+        }
+    }
+
     /// The one match that answers a failure: a reply another cell or the
     /// send answered whole moves as itself, its outcome kept (ADR-0190 D1: a
     /// whole reply is never pasted); every other failure is one error line,
@@ -448,6 +477,9 @@ impl QlFailure {
             QlFailure::Refused(LegRefusal::Unbound) => {
                 cursor_line(CursorRefusal::StaleCursor).into()
             }
+            // Named by its statement ([`QlFailure::naming`]): the bare class
+            // is no index statement's.
+            QlFailure::Refused(LegRefusal::NotReady) => ERR_LEG_INTERNAL.into(),
             QlFailure::Refused(LegRefusal::CapacityBusy) => {
                 Refusal::CapacityBusy(Domain::Index).render().into()
             }
@@ -476,6 +508,7 @@ impl QlFailure {
                 QlErrorClass::Resolution => RejectClass::Resolution,
             },
             QlFailure::Cursor(_) | QlFailure::Refused(LegRefusal::Unbound) => RejectClass::Cursor,
+            QlFailure::Refused(LegRefusal::NotReady) => RejectClass::Resolution,
             QlFailure::Refused(LegRefusal::CapacityBusy | LegRefusal::LimitReached)
             | QlFailure::ScanBusy => RejectClass::Capacity,
             QlFailure::Leg(_) => RejectClass::Leg,
@@ -484,13 +517,15 @@ impl QlFailure {
     }
 
     /// A first round's refusals fold to one reply: a leg's error or
-    /// a broken leg first, then a moved binding, then `LimitReached` when
-    /// any leg was, else `CapacityBusy`.
+    /// a broken leg first, then a moved binding, then an index not ready on
+    /// a cell, as the compile's refusal comes before every leg's, then
+    /// `LimitReached` when any leg was, else `CapacityBusy`.
     fn rank(&self) -> u8 {
         match self {
             QlFailure::Refused(LegRefusal::CapacityBusy) => 0,
             QlFailure::Refused(LegRefusal::LimitReached) => 1,
-            QlFailure::Refused(LegRefusal::Unbound) => 2,
+            QlFailure::Refused(LegRefusal::NotReady) => 2,
+            QlFailure::Refused(LegRefusal::Unbound) => 3,
             QlFailure::Syntax
             | QlFailure::Statement(_)
             | QlFailure::Cursor(_)
@@ -498,7 +533,7 @@ impl QlFailure {
             | QlFailure::LegInternal
             | QlFailure::Stuck
             | QlFailure::Send(_)
-            | QlFailure::ScanBusy => 3,
+            | QlFailure::ScanBusy => 4,
         }
     }
 
@@ -695,31 +730,46 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let compiled =
         shared.query.compile(text, &shared.store.borrow()).map_err(QlFailure::Statement)?;
     let access = &compiled.access;
-    // Each form's leg (ADR-0237 D8.7): a point's arms come before the
-    // cursor's scope, which has none for a point, so its token is refused.
-    let count = match (&access.step, access.projection) {
-        (AccessStep::IndexRange { .. }, Projection::Documents) => false,
-        (AccessStep::IndexRange { .. }, Projection::Count) => true,
+    // Each form's leg (ADR-0237 D8.7): a point's arms read no cursor's
+    // scope, which has none for a point, so its token is refused.
+    match (&access.step, access.projection) {
+        (&AccessStep::IndexRange { index, generation, .. }, _) => {
+            let bound = IndexBinding { id: index, generation };
+            let page = index_page(shared, units, (entry, proto), (text, &compiled), token).await;
+            page.map_err(|broken| broken.naming(&shared.store.borrow(), bound))
+        }
         (AccessStep::PkGet { key }, projection) => {
             if token.is_some() {
                 return Err(QlFailure::Cursor(CursorRefusal::BadCursor).into());
             }
             let program = compiled.program.as_bytes();
-            return match projection {
+            match projection {
                 Projection::Documents => {
                     point_page(shared, units, (entry, proto), program, key).await
                 }
                 Projection::Count => {
                     Ok(point_count_page(shared, units, proto, program, key).await?)
                 }
-            };
+            }
         }
         (AccessStep::Scan, Projection::Documents | Projection::Count) => {
             let program = compiled.program.as_bytes();
             let statement = scan::Statement { text, access, program };
-            return scan::scan_page(shared, units, (entry, proto), statement, token).await;
+            scan::scan_page(shared, units, (entry, proto), statement, token).await
         }
-    };
+    }
+}
+
+/// An index statement's one page, by its projection: its legs merged, or a
+/// count drained. A leg's `NotReady` leaves it unnamed: its caller names it.
+async fn index_page<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    (entry, proto): (&mut HeldEntry<'_, O, F>, Protocol),
+    (text, compiled): (&[u8], &CompiledStatement),
+    token: Option<&[u8]>,
+) -> Result<Page, Broken> {
+    let access = &compiled.access;
     let cells = NonZeroU16::new(shared.cells).ok_or(QlFailure::Stuck)?;
     let scope = CursorScope::of_statement(text, access, cells).ok_or(QlFailure::Stuck)?;
     let resumed = match token {
@@ -728,7 +778,7 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         None => None,
     };
-    if count {
+    if access.projection == Projection::Count {
         let program = compiled.program.as_bytes();
         let drained = drain(shared, units, proto, program, resumed.as_ref()).await?;
         let cursor = PageCursor::of_count(drained.end, &scope)?;

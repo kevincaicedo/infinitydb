@@ -3,7 +3,7 @@
 //! The sidecar's leaves are emitted after every record image of the
 //! namespace and read the live trees, so a document written between its
 //! image and its index's leaf is in the leaf and not in the image. The
-//! tail's catch-up makes the two agree (ADR-0078); a tail that ends below
+//! tail's catch-up makes the two agree (ADR-0250); a tail that ends below
 //! the leaf leaves a loaded, `Ready` index whose pairs name rows the table
 //! does not hold and miss rows it does. The oracle reads each servable
 //! index's tree against the pairs derived from the recovered documents.
@@ -13,7 +13,7 @@ use inf_log::ckpt::IckIdxSidecarStep;
 use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState};
 
 use super::*;
-use crate::backfill::{cell_tree, cell_truth};
+use crate::index_truth::{difference, tree_rows, truth_rows};
 
 /// Documents loaded and made durable before the checkpoint begins.
 const DOCS: u64 = 240;
@@ -152,15 +152,12 @@ fn run(shape: &Shape) -> Run {
         if ks.idx_registry().validate_binding(log.ns, IndexId(id), spec.generation).is_err() {
             continue;
         }
-        let program = compile(path.as_bytes()).expect("valid index path");
-        let truth = cell_truth(&ks, log.ns, &program, key_type, life.clock.now());
-        let tree = cell_tree(&ks, log.ns, IndexId(id));
-        let (missed, phantom) = (truth.difference(&tree).count(), tree.difference(&truth).count());
-        if missed + phantom > 0 {
+        let truth = truth_rows(&ks, log.ns, path, key_type, life.clock.now());
+        let tree = tree_rows(&ks, log.ns, IndexId(id), key_type);
+        if tree != truth {
             run.failed.push(format!(
-                "ready-index-off-its-table: index {id} misses {missed} rows' pairs and holds \
-                 {phantom} of no row, of {}",
-                truth.len()
+                "ready-index-off-its-table: index {id}: {}",
+                difference(&truth, &tree)
             ));
         }
     }

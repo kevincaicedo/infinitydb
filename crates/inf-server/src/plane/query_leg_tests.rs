@@ -312,15 +312,22 @@ fn a_freeze_that_fails_partway_clears_the_frame_before_the_error_line() {
     assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "and kept");
 }
 
-/// A gate's refusal maps to the leg's class by one match: the binding gone
-/// is `Unbound`; an alias walk past a limit `LimitReached`, the index open;
-/// a window by its reply class, a walking rebuild `CapacityBusy` and a
-/// stopped one `LimitReached`.
+/// A gate's refusal maps to the leg's class by one match: the binding gone,
+/// moved or dropping is `Unbound`, and one the cell has yet to flip to
+/// `Ready` is `NotReady`, never the other; an alias walk past a limit
+/// `LimitReached`, the index open; a window by its reply class, a walking
+/// rebuild `CapacityBusy` and a stopped one `LimitReached`.
 #[test]
 fn a_gate_refusal_is_the_legs_class_by_its_reply() {
-    use inf_store::{AliasLimit, IdxMaintRefusal, IndexBindError, IndexReadRefusal};
+    use inf_store::{AliasLimit, IdxMaintRefusal, IndexBindError, IndexReadRefusal, IndexState};
+    let stale = IndexBindError::StaleGeneration { bound: 1, current: 2 };
+    let unready = |state| IndexReadRefusal::Binding(IndexBindError::NotReady(state));
     let rows = [
         (IndexReadRefusal::Binding(IndexBindError::UnknownIndex), LegRefusal::Unbound),
+        (IndexReadRefusal::Binding(stale), LegRefusal::Unbound),
+        (unready(IndexState::Dropping), LegRefusal::Unbound),
+        (unready(IndexState::Declared), LegRefusal::NotReady),
+        (unready(IndexState::Backfilling), LegRefusal::NotReady),
         (
             IndexReadRefusal::AliasOver { limit: AliasLimit::Members, log: false },
             LegRefusal::LimitReached,

@@ -22,7 +22,7 @@
 //!    every yielded entry passed the zero-length and strictly-ascending
 //!    address audits (asserted again here); the records-only loader
 //!    refuses them typed.
-//! 7. v2 (M4.5-S06, ADR-0078 D3/D4): index-sidecar sections decode
+//! 7. v2 (M4.5-S06, ADR-0250 D3/D4): index-sidecar sections decode
 //!    without panic; every *delivered* section satisfies the ascending
 //!    canon and the FINAL/empty/total rules (asserted again here); a
 //!    damaged body arrives typed and never fails the load by itself —
@@ -198,7 +198,7 @@ fuzz_target!(|data: &[u8]| {
             items.borrow_mut().push(Item::Sidecar(format!("{step:?}")));
             match step {
                 IckIdxSidecarStep::Section(section) => {
-                    // Delivered ⇒ the ADR-0078 D3 canon held at decode.
+                    // Delivered ⇒ the ADR-0250 D3 canon held at decode.
                     assert!(section.is_empty() == (section.len() == 0));
                     assert!(!section.is_empty() || section.final_section, "empty ⇒ FINAL");
                     assert!(section.final_section || section.total_entries == 0);
@@ -259,7 +259,7 @@ fuzz_target!(|data: &[u8]| {
         } else if refs > 0 || live_entries > 0 || blob_refs > 0 || idx_sections + idx_damaged > 0 {
             assert!(v1_result.is_err(), "records-only load must refuse a hybrid image");
         }
-        // Sidecar entries deliberately absent (ADR-0078 D2): the soft
+        // Sidecar entries deliberately absent (ADR-0250 D2): the soft
         // class must not be load-bearing for the footer audit.
         assert_eq!(
             summary.records,

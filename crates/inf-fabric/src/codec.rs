@@ -125,6 +125,7 @@ const LEG_END_BUDGET: u8 = 2;
 const LEG_END_UNBOUND: u8 = 3;
 const LEG_END_CAPACITY_BUSY: u8 = 4;
 const LEG_END_LIMIT_REACHED: u8 = 5;
+const LEG_END_NOT_READY: u8 = 6;
 
 // A count reply's ends, outside the page reply's, so a body read by the
 // other reader is `InvalidTag` at its first byte (ADR-0237 D7.2).
@@ -133,6 +134,7 @@ const COUNT_END_BUDGET: u8 = 9;
 const COUNT_END_UNBOUND: u8 = 10;
 const COUNT_END_CAPACITY_BUSY: u8 = 11;
 const COUNT_END_LIMIT_REACHED: u8 = 12;
+const COUNT_END_NOT_READY: u8 = 13;
 
 const FRONTIER_NONE: u8 = 0;
 const FRONTIER_SOME: u8 = 1;
@@ -647,8 +649,12 @@ pub enum LegEnd {
 /// A leg that read nothing: the index cannot serve on the leg's cell.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LegRefusal {
-    /// The statement's binding no longer holds: dropped, rebuilt, not ready.
+    /// The statement's binding no longer holds: dropped, or rebuilt.
     Unbound,
+    /// The binding holds, and the leg's cell does not serve the index yet: a
+    /// boot or a build whose cells flip to `Ready` one after another
+    /// (ADR-0216 D7).
+    NotReady,
     /// The index's rebuild walks by itself (`TRYAGAIN`).
     CapacityBusy,
     /// Parked, or an alias walk passed a limit (`ERR`).
@@ -1473,6 +1479,7 @@ fn end_tag(end: LegEnd) -> u8 {
         LegEnd::Limit => LEG_END_LIMIT,
         LegEnd::Budget => LEG_END_BUDGET,
         LegEnd::Refused(LegRefusal::Unbound) => LEG_END_UNBOUND,
+        LegEnd::Refused(LegRefusal::NotReady) => LEG_END_NOT_READY,
         LegEnd::Refused(LegRefusal::CapacityBusy) => LEG_END_CAPACITY_BUSY,
         LegEnd::Refused(LegRefusal::LimitReached) => LEG_END_LIMIT_REACHED,
     }
@@ -1822,6 +1829,7 @@ pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
         LEG_END_UNBOUND => LegEnd::Refused(LegRefusal::Unbound),
         LEG_END_CAPACITY_BUSY => LegEnd::Refused(LegRefusal::CapacityBusy),
         LEG_END_LIMIT_REACHED => LegEnd::Refused(LegRefusal::LimitReached),
+        LEG_END_NOT_READY => LegEnd::Refused(LegRefusal::NotReady),
         other => return Err(CodecError::InvalidTag(other)),
     };
     let frontier = match reader.u8()? {
@@ -1928,6 +1936,7 @@ pub fn encode_count_reply(reply: &CountReply<'_>, out: &mut Vec<u8>) {
         CountEnd::Exhausted => COUNT_END_EXHAUSTED,
         CountEnd::Budget => COUNT_END_BUDGET,
         CountEnd::Refused(LegRefusal::Unbound) => COUNT_END_UNBOUND,
+        CountEnd::Refused(LegRefusal::NotReady) => COUNT_END_NOT_READY,
         CountEnd::Refused(LegRefusal::CapacityBusy) => COUNT_END_CAPACITY_BUSY,
         CountEnd::Refused(LegRefusal::LimitReached) => COUNT_END_LIMIT_REACHED,
     });
@@ -1965,6 +1974,7 @@ pub fn decode_count_reply(bytes: &[u8], bound: NonZeroU32) -> Result<CountReply<
         COUNT_END_UNBOUND => CountEnd::Refused(LegRefusal::Unbound),
         COUNT_END_CAPACITY_BUSY => CountEnd::Refused(LegRefusal::CapacityBusy),
         COUNT_END_LIMIT_REACHED => CountEnd::Refused(LegRefusal::LimitReached),
+        COUNT_END_NOT_READY => CountEnd::Refused(LegRefusal::NotReady),
         other => return Err(CodecError::InvalidTag(other)),
     };
     let position = match reader.u8()? {
@@ -3068,6 +3078,12 @@ mod tests {
                 examined: 0,
             },
             CountReply {
+                end: CountEnd::Refused(LegRefusal::NotReady),
+                position: None,
+                matched: 0,
+                examined: 0,
+            },
+            CountReply {
                 end: CountEnd::Refused(LegRefusal::CapacityBusy),
                 position: None,
                 matched: 0,
@@ -3326,7 +3342,12 @@ mod tests {
         let stub = PageItem { at: at(&[], &[]), body: ItemBody::Stub { stored_len: u64::MAX } };
         let frontier = Some(stub.at);
         page_round_trip(&PageReply { end: LegEnd::Budget, frontier, items: vec![stub] });
-        for refusal in [LegRefusal::Unbound, LegRefusal::CapacityBusy, LegRefusal::LimitReached] {
+        for refusal in [
+            LegRefusal::Unbound,
+            LegRefusal::NotReady,
+            LegRefusal::CapacityBusy,
+            LegRefusal::LimitReached,
+        ] {
             let refused =
                 PageReply { end: LegEnd::Refused(refusal), frontier: None, items: vec![] };
             assert_eq!(page_round_trip(&refused).len(), 3, "end, no frontier, no items");
@@ -3344,7 +3365,7 @@ mod tests {
         let mut refused = good.clone();
         refused[0] = LEG_END_CAPACITY_BUSY;
         assert_eq!(decode_page_reply(&refused), Err(CodecError::RefusedLegCarries));
-        assert_eq!(decode_page_reply(&[6, 0, 0]), Err(CodecError::InvalidTag(6)));
+        assert_eq!(decode_page_reply(&[7, 0, 0]), Err(CodecError::InvalidTag(7)));
         assert_eq!(decode_page_reply(&[0, 2, 0]), Err(CodecError::InvalidTag(2)));
         assert_eq!(decode_page_reply(&[0, 0, 1]), Err(CodecError::Truncated));
         assert_eq!(decode_page_reply(&[0, 0, 0x80]), Err(CodecError::BadVarint));

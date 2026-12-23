@@ -9,13 +9,14 @@ use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::{CellId, KeyHasher, fault};
 
 use super::{
-    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
+    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, IndexReplay, PathMutation,
     SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX, programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
 use crate::index_alias::{AliasView, AliasWalk, Candidate, alias_view};
 use crate::index_key::{IndexKeyBuf, IndexKeyType};
+use crate::index_reconcile::Reconciled;
 
 use super::attach::{
     AttachState, AttachTable, AttachedIndex, Half, HookSet, Measured, Owed, Requeue, StopCause,
@@ -23,7 +24,7 @@ use super::attach::{
 };
 use super::meter::{
     EvalStop, HoldersCharged, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys,
-    count_owed, eval_keys,
+    count_owed, eval_keys, skips_delete,
 };
 use super::verdict::{Role, Site, Verdict, verdict};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
@@ -36,6 +37,7 @@ use crate::store::{CellStore, CopyResult, OpError, StoreMut, record_at};
 
 mod count;
 mod read;
+mod reconcile;
 mod requests;
 mod scratch;
 mod walk;
@@ -219,7 +221,7 @@ const _: () =
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AdmitKind {
     /// No index this write maintains: none is live on the store, the
-    /// replay dial leaves the record unmaintained (ADR-0227 D7), or a
+    /// phase leaves the record unmaintained (ADR-0250 D6), or a
     /// form change keeps the canonical bytes.
     Unindexed,
     /// The record is rewritten with its document bytes carried verbatim
@@ -350,7 +352,7 @@ impl AliasCtx<'_> {
         }
     }
 
-    fn doc_root(&self, addr: inf_alloc::ArenaAddr) -> Option<MatchValue<'_>> {
+    pub(crate) fn doc_root(&self, addr: inf_alloc::ArenaAddr) -> Option<MatchValue<'_>> {
         let len = record_at(self.arena, addr).encoded_len();
         doc::doc_root_at(self.arena, self.docs, addr, len)
     }
@@ -642,10 +644,8 @@ pub(crate) struct CellIndexes {
     table: AttachTable,
     /// Cached `!entries.is_empty()` — the write path's one branch.
     active: bool,
-    /// Replay-time maintenance dial (ADR-0227 D7): `None` (boot
-    /// default) — replay does not maintain; the no-sidecar path
-    /// rebuilds via S05. S06's sidecar load arms `CatchUp`.
-    replay: Option<MaintMode>,
+    /// The phase of this store's indexes in a boot (ADR-0250 D6).
+    replay: IndexReplay,
     scratch: MaintScratch,
     /// Store-scoped counters (population: this cell's store) — the
     /// events that belong to a death or a bracket, not to one index.
@@ -668,7 +668,7 @@ impl CellIndexes {
         CellIndexes {
             table: AttachTable::default(),
             active: false,
-            replay: None,
+            replay: IndexReplay::Off,
             scratch: MaintScratch::default(),
             store_counters: IdxCounters::default(),
             cell: CellTrees::default(),
@@ -683,10 +683,12 @@ impl CellIndexes {
         self.active
     }
 
-    /// Makes this store one of `cell`'s: their guard is one.
+    /// Makes this store one of `cell`'s: their guard is one, and a boot's
+    /// phase is the store's own from here.
     pub(crate) fn join_cell(&mut self, cell: &CellTrees) {
         debug_assert!(!self.guard_entered, "a store joins its cell before any bracket");
         self.cell = cell.clone();
+        self.replay = cell.unmet_replay().get();
     }
 
     /// Coverage for a record dying **anywhere but an eviction entry
@@ -925,11 +927,15 @@ impl CellIndexes {
         self.table.mark_loaded(id);
     }
 
-    pub(crate) fn commit_loaded(&mut self, id: IndexId) {
-        self.table.commit_loaded(id);
+    pub(crate) fn commit_loaded(&mut self, id: IndexId, reconciled: &Reconciled) {
+        self.table.commit_loaded(id, reconciled);
     }
 
-    pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
+    pub(crate) fn discharge(
+        &mut self,
+        id: IndexId,
+        issuer: &mut InstanceIssuer,
+    ) -> Option<StopCause> {
         self.table.discharge(id, issuer)
     }
 
@@ -946,15 +952,6 @@ impl CellIndexes {
     /// [`AttachTable::word`]; a mark's read, [`AttachTable::read_mark`].
     pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64, bool)> {
         self.table.word(id)
-    }
-
-    /// Arms or disarms replay-time maintenance (ADR-0227 D7).
-    pub(crate) fn set_replay_maintenance(&mut self, mode: Option<MaintMode>) {
-        self.replay = mode;
-    }
-
-    pub(crate) fn replay_mode(&self) -> Option<MaintMode> {
-        self.replay
     }
 
     /// What this store's maintenance measures under (ADR-0227 D15, D20).
@@ -1008,12 +1005,12 @@ impl CellIndexes {
         self.table.tree_mut(id)
     }
 
-    /// The sidecar's stream into a queued tree (ADR-0078 D6).
+    /// The sidecar's stream into a queued tree (ADR-0250 D6).
     pub(crate) fn load_tree(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
         self.table.load_tree(id)
     }
 
-    /// Sidecar-eligible indexes on this store (M4.5-S06, ADR-0078
+    /// Sidecar-eligible indexes on this store (M4.5-S06, ADR-0250
     /// D1): converged only — a building tree is incomplete in a way no
     /// reader can repair, and a vetoed tree's contents are suspect by the
     /// veto's own definition. Rows: `(id, generation, fixed8, entries)`.
@@ -1023,13 +1020,13 @@ impl CellIndexes {
 
     /// Whether `(id, generation)` is still sidecar-eligible — the
     /// checkpoint driver re-checks between slices and abandons the
-    /// stream (no FINAL) on any change (ADR-0078 D1).
+    /// stream (no FINAL) on any change (ADR-0250 D1).
     pub(crate) fn sidecar_eligible(&self, id: IndexId, generation: u64) -> bool {
         self.table.converged_trees().any(|(i, g, _, _)| i == id && g == generation)
     }
 
     /// Empties one queued tree, its state as it was — the sidecar
-    /// loader's body-class discard (ADR-0078 D6).
+    /// loader's body-class discard (ADR-0250 D6).
     pub(crate) fn reset_tree_contents(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
         self.table.empty_queued(id, issuer);
     }
@@ -1269,7 +1266,7 @@ impl CellIndexes {
                 // or a replay: a tail is outside I-M and can pass the ceiling
                 // (D15, D19), and the sweep discards the loaded trees.
                 debug_assert!(
-                    self.limits.removal_lowered() || self.replay.is_some(),
+                    self.limits.removal_lowered() || self.replay != IndexReplay::Off,
                     "a holder's removal stopped"
                 );
                 self.store_counters.note_removal_degraded(self.replay);
@@ -1496,7 +1493,7 @@ impl CellIndexes {
     /// refusal, an unfinished alias walk or the planted
     /// `idx_apply_trip` lands in the degraded backstop, never in a
     /// wrong result (ADR-0072 D7.2).
-    fn apply(&mut self, mode: MaintMode, ctx: &AliasCtx<'_>, max_matches: u32, keep: Keep) {
+    fn apply(&mut self, ctx: &AliasCtx<'_>, max_matches: u32, keep: Keep) {
         debug_assert!(self.scratch.open, "apply without an open bracket");
         if fault::fire(crate::fault::IDX_APPLY_TRIP) {
             self.sweep_closing();
@@ -1514,7 +1511,7 @@ impl CellIndexes {
         self.scratch.old.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
         self.scratch.new.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
         let limits = EvalLimits { max_matches };
-        let end = BracketDiff { indexes: self, bytes: &bytes, ctx, limits, mode }.run();
+        let end = BracketDiff { indexes: self, bytes: &bytes, ctx, limits }.run();
         match end {
             DiffEnd::Applied { touched } => {
                 // Cardinality reconciliation (ADR-0072 D5): tree len
@@ -2308,7 +2305,6 @@ struct BracketDiff<'a, 'c> {
     bytes: &'a [u8],
     ctx: &'a AliasCtx<'c>,
     limits: EvalLimits,
-    mode: MaintMode,
 }
 
 impl<'c> BracketDiff<'_, 'c> {
@@ -2383,9 +2379,10 @@ impl<'c> BracketDiff<'_, 'c> {
             index.counters().alias_kept += 1;
             return true;
         }
-        let found = index.tree_mut().remove(candidate.key_in(self.bytes), view);
+        let found = skips_delete(index.strict(), index.counters().maint_removes)
+            || index.tree_mut().remove(candidate.key_in(self.bytes), view);
         index.counters().maint_removes += 1;
-        if index.strict() && self.mode == MaintMode::Strict {
+        if index.strict() {
             debug_assert!(found, "Strict: a converged remove finds its entry");
         }
         true
@@ -2484,7 +2481,7 @@ impl<'c> BracketDiff<'_, 'c> {
         match index.tree_mut().insert(key, PkRef::from_key_hash(candidate.entry_ref)) {
             Ok(fresh) => {
                 index.counters().maint_inserts += 1;
-                let strict = index.strict() && self.mode == MaintMode::Strict;
+                let strict = index.strict();
                 // Finding the pair present is legal iff an alias
                 // holds the key (ADR-0227 D2 rule 3).
                 #[cfg(debug_assertions)]
@@ -2683,7 +2680,7 @@ impl StoreMut<'_> {
     /// evaluates, so no input reaches the degraded backstop. **A bracket
     /// ends only here** (ADR-0227 D3): there is no abort, so a death the
     /// bracket covered can never be dropped with `old`.
-    pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket, mode: MaintMode) {
+    pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket) {
         let opened = bracket.into_opened();
         if !self.store.idx.bracket_open() {
             return;
@@ -2750,7 +2747,7 @@ impl StoreMut<'_> {
         }
         let hasher = self.store.cfg.hasher;
         let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
-        idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
+        idx.apply(&AliasCtx { arena, index, docs, hasher }, max_matches, keep);
     }
 
     /// `prospect` for `key`'s publication of `idoc` (ADR-0227 D5), on a store
@@ -2884,7 +2881,7 @@ impl StoreMut<'_> {
         if !matches!(result, Ok(CopyResult::Copied)) {
             self.idx_bracket_abort_canary();
         }
-        self.idx_bracket_commit(bracket, MaintMode::Strict);
+        self.idx_bracket_commit(bracket);
         #[cfg(not(inf_canary_mini_skips_guard))]
         self.idx_bracket_exit();
         result
@@ -2900,14 +2897,17 @@ impl StoreMut<'_> {
     }
 
     /// The replay arm's pre-half (ADR-0072 D4 / ADR-0227 D7): a bracket
-    /// iff the replay dial is armed and the store has a live index,
+    /// iff the store's phase brackets a record and it has a live index,
     /// inside the cell's guard, which it holds around the one record it
     /// applies. Recovery can never refuse a record, so a pre-half
     /// refusal degrades every live index instead (the trees cannot be
     /// maintained truthfully) and replay proceeds unmaintained.
     pub(crate) fn idx_replay_begin(&mut self, key: &[u8]) -> Option<ReplayBracket> {
-        let mode = self.store.idx.replay_mode()?;
-        if !self.store.idx.is_active() {
+        if !self.store.idx.replay.brackets() {
+            return None;
+        }
+        // The plant: a replayed record maintains no index.
+        if cfg!(inf_canary_replay_skips_maintenance) || !self.store.idx.is_active() {
             return None;
         }
         if self.idx_bracket_enter().is_err() {
@@ -2916,7 +2916,7 @@ impl StoreMut<'_> {
             return None;
         }
         match self.idx_bracket_begin(&[key], None) {
-            Ok(bracket) => Some(ReplayBracket { bracket, mode }),
+            Ok(bracket) => Some(ReplayBracket { bracket }),
             Err(_) => {
                 self.idx_bracket_exit();
                 self.store.idx.replay_backstop();
@@ -2927,17 +2927,16 @@ impl StoreMut<'_> {
 
     /// The replay arm's commit-half, then the guard's exit.
     pub(crate) fn idx_replay_end(&mut self, open: ReplayBracket) {
-        let ReplayBracket { bracket, mode } = open;
-        self.idx_bracket_commit(bracket, mode);
+        let ReplayBracket { bracket } = open;
+        self.idx_bracket_commit(bracket);
         self.idx_bracket_exit();
     }
 }
 
-/// A replayed record's bracket: its token and the dial's mode.
+/// A replayed record's bracket: its token.
 #[must_use = "a replayed record's bracket ends in `idx_replay_end`"]
 pub(crate) struct ReplayBracket {
     bracket: IndexBracket,
-    mode: MaintMode,
 }
 
 impl CellIndexes {

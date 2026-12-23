@@ -1724,6 +1724,9 @@ mod tests {
             "idx_kept_struck",
             "idx_death_runs_cut",
             "idx_backfill_queued",
+            // And what the last boot's reconciliation did (ADR-0250 D9).
+            "idx_sidecar_reconcile_refs",
+            "idx_sidecar_rows_removed",
         ] {
             assert!(stats.contains(&format!("\r\n{name}:0\r\n")), "missing {name}: {stats}");
         }
