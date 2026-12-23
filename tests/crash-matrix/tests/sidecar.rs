@@ -182,6 +182,16 @@ fn build_shard(fs: &MemFs, tail_ops: u64) -> Vec<u8> {
 /// [`build_shard`], the first `dated` documents with a deadline one second
 /// before the boot, and the sections sealed at `sealed_unix_ms`.
 fn build_dated_shard(fs: &MemFs, tail_ops: u64, dated: u64, sealed_unix_ms: u64) -> Vec<u8> {
+    build_expired_shard(fs, (tail_ops, 0), dated, sealed_unix_ms)
+}
+
+/// The same, the first `expired` documents of the tail dead by the boot.
+fn build_expired_shard(
+    fs: &MemFs,
+    (tail_ops, expired): (u64, usize),
+    dated: u64,
+    sealed_unix_ms: u64,
+) -> Vec<u8> {
     let config = cfg();
     let dirs = create_cell_dirs(fs, Path::new(SHARD)).expect("dirs");
     let mut rotor =
@@ -201,6 +211,10 @@ fn build_dated_shard(fs: &MemFs, tail_ops: u64, dated: u64, sealed_unix_ms: u64)
             idoc,
         })
         .expect("stage");
+    }
+    // Under a deadline no boot stands before.
+    for (key, _) in &tail_docs[..expired.min(tail_docs.len())] {
+        ring.stage(&MutationEffect::ExpireAt { ns: NS, at_unix_ms: 1, key }).expect("stage");
     }
     rotor.maintain(0).expect("maintain");
     let slot = rotor.begin_frame(ring.pending_frame_len(), 0).expect("reserve");
@@ -424,6 +438,32 @@ fn mid_sidecar_write_orphan_is_harmless_and_collected() {
     assert!(stats.stale_files_removed >= 1, "the orphan is boot-GC'd");
     let names = fs.list_dir(&Path::new(SHARD).join("ckpt")).expect("dir");
     assert!(!names.iter().any(|n| n.ends_with(".ick.new")), "no orphan survives boot");
+}
+
+/// A log with no checkpoint loads no tree, so a document that dies in its
+/// replay is noted by nobody and the boot takes no memory for it (ADR-0250
+/// D9); over a checkpoint the same log's deaths are noted.
+#[test]
+fn a_death_in_a_log_with_no_checkpoint_is_not_noted() {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    for published in [true, false] {
+        let fs = MemFs::new();
+        build_expired_shard(&fs, (3, 2), 0, 0);
+        if !published {
+            fs.remove_file(&Path::new(SHARD).join("MANIFEST")).expect("unpublish");
+            let file = Path::new(SHARD).join("ckpt").join(ick_file_name(1));
+            fs.remove_file(&file).expect("unpublish");
+        }
+        let (config, mut ks) = (cfg(), booted_keyspace());
+        let census = std::rc::Rc::clone(&census);
+        let mut recovery = Recovery::unpinned(fs, CELL, &config, anchor(), now(), census);
+        let mut held = false;
+        while recovery.step(&mut ks, 1).expect("boot") != RecoveryProgress::Complete {
+            held |= ks.idx_notes_held_for_tests();
+        }
+        assert_eq!(held, published, "a checkpoint: {published}");
+        assert!(!ks.idx_notes_held_for_tests(), "the boot is over");
+    }
 }
 
 #[test]
