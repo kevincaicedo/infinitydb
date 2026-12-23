@@ -328,7 +328,9 @@ pub(crate) enum Skips {
 }
 
 /// Streams one document state's encoded keys under `index` through `sink`,
-/// charged to the state's `meter`.
+/// charged to the state's `meter`. A path that names one value is read by
+/// the evaluator's own searches with no match set beside them; the rest go
+/// through the evaluator.
 pub(crate) fn eval_keys(
     index: &mut Measured<'_>,
     meter: &mut StateMeter,
@@ -340,15 +342,24 @@ pub(crate) fn eval_keys(
 ) -> Result<(), EvalStop> {
     let (program, key_type, counters) = index.parts();
     meter.evaluate(|meter| {
-        let evaluation = eval(program, root, limits, meter)?;
-        for &value in evaluation.values() {
+        let mut take = |value: MatchValue<'_>, meter: &mut EntryMeter| {
             match match_key(key_type, value, key_buf, meter)? {
                 Ok(()) => sink(key_buf.as_bytes())?,
                 Err(skip) if skips == Skips::Counted => counters.note_skip(skip),
                 Err(_) => {}
             }
+            Ok(())
+        };
+        if let Some(path) = program.single() {
+            return match path.read(root, meter)? {
+                // The evaluator's order: the match is charged, then refused.
+                Some(_) if limits.max_matches == 0 => Err(EvalStop::MatchCap),
+                Some(value) => take(value, meter),
+                None => Ok(()),
+            };
         }
-        Ok(())
+        let evaluation = eval(program, root, limits, meter)?;
+        evaluation.values().iter().try_for_each(|&value| take(value, meter))
     })
 }
 

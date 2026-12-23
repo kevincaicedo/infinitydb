@@ -119,6 +119,8 @@ refusal_table! {
         Reply => "reply";
         /// A cell's parked `.SCAN` legs (ADR-0241 D6).
         Scan => "scan";
+        /// What a node holds for one connection's subscriptions (ADR-0248 D8).
+        Subscription => "subscription";
     ]
 }
 
@@ -145,6 +147,8 @@ mod tests {
         assert_eq!(Refusal::LimitReached(Domain::Catalog).render(), "ERR catalog limit reached");
         let cold = Refusal::IdentityExhausted(Domain::ColdRead);
         assert_eq!(cold.render(), "ERR cold-read identity space exhausted");
+        let subscription = Refusal::LimitReached(Domain::Subscription);
+        assert_eq!(subscription.render(), "ERR subscription limit reached");
         let bracket = Refusal::LimitReached(Domain::IndexBracket);
         assert_eq!(bracket.render(), "ERR index bracket limit reached");
     }

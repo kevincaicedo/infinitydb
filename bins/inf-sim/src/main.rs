@@ -509,6 +509,37 @@ fn main() {
             });
         std::process::exit(exit.code());
     }
+    // ADR-0229 D8 and D10: a connection's reply account at 4 cells or at `--cells`, its gauge
+    // against a walk over the buffers, and `timeout` on a client that reads nothing.
+    if scenario_name == "m45-reply-account" {
+        let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
+        let cells = cells.map_or(inf_sim::reply_account::CELLS, |(_, n)| checked_cells(*n));
+        if cells < inf_sim::reply_account::CELLS_MIN {
+            eprintln!("inf-sim: m45-reply-account runs 4 cells or more");
+            std::process::exit(2);
+        }
+        let run_one = |seed| inf_sim::run_reply_account_scenario(seed, cells);
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let reached = &report.reached;
+            println!(
+                "inf-sim: scenario m45-reply-account seed {seed:#x}: {cells} cells, charged at \
+                 the most {:?} B, walked {:?} B, commands held {:?}, closed {} ms after timeout, \
+                 streams {:?}, {} documents whole, {} streams cut, \
+                 {} steps, hash {:#018x}",
+                reached.charged,
+                reached.walked,
+                reached.holds,
+                reached.closed_after_ms,
+                reached.streams,
+                reached.narrow,
+                reached.cut,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // ADR-0229 A2: the retained account's port over the armed effect log, K39's row, the
     // flush, expiry and write phases, the drain check and FB15/FB16's liveness counters.
     if scenario_name == "m45-reply-retained" {
@@ -2493,6 +2524,8 @@ struct DurableFold {
     replay_canary: bool,
     equivalence_checks: u64,
     documents_compared: u64,
+    dated_deltas: u64,
+    second_life_dated: u64,
     corpus_documents: u64,
     cut_classes: std::collections::BTreeMap<&'static str, u64>,
     // Frame-pipeline coverage (ADR-0087 D7): seeds whose cells reached
@@ -2570,6 +2603,8 @@ impl Fold for DurableFold {
         self.absorb_recycling(report);
         self.equivalence_checks += report.equivalence_checks;
         self.documents_compared += report.documents_compared;
+        self.dated_deltas += report.dated_deltas;
+        self.second_life_dated += report.second_life_dated;
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
         self.wedges.absorb(report.wedge_class);
@@ -2659,6 +2694,8 @@ impl DurableFold {
         let Self {
             equivalence_checks,
             documents_compared,
+            dated_deltas,
+            second_life_dated,
             pipelined_seeds,
             depth_max,
             waits_barrier,
@@ -2684,8 +2721,9 @@ impl DurableFold {
         } = self;
         format!(
             "{equivalence_checks} equivalence \
-             checks, {documents_compared} documents compared, cut classes [{}], frame pipeline \
-             [pipelined_seeds:{pipelined_seeds} depth_max:{depth_max} \
+             checks, {documents_compared} documents compared, {dated_deltas} dated deltas, \
+             {second_life_dated} dated patches of the second life, cut classes [{}], frame \
+             pipeline [pipelined_seeds:{pipelined_seeds} depth_max:{depth_max} \
              waits_barrier:{waits_barrier} \
              waits_rotation:{waits_rotation} waits_reorder:{waits_reorder}], device budget \
              [background_bytes:{budget_bytes} \
@@ -2748,6 +2786,8 @@ impl DurableFold {
             replay_canary,
             equivalence_checks,
             documents_compared,
+            dated_deltas,
+            second_life_dated,
             corpus_documents,
             pipelined_seeds,
             depth_max,
@@ -2775,7 +2815,8 @@ impl DurableFold {
         format!(
             "plant={plant:?} replay_canary={replay_canary} \
              equivalence_checks={equivalence_checks} \
-             documents_compared={documents_compared} corpus_documents={corpus_documents} \
+             documents_compared={documents_compared} dated_deltas={dated_deltas} \
+             second_life_dated={second_life_dated} corpus_documents={corpus_documents} \
              cut_classes=[{}] pipelined_seeds={pipelined_seeds} depth_max={depth_max} \
              waits_barrier={waits_barrier} waits_rotation={waits_rotation} \
              waits_reorder={waits_reorder} budget_background_bytes={budget_bytes} \

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fault-point inventory check (M2-S16/S17; rewritten at ADR-0106 D9 on
 # review 2026-08-30, F-L20-04). Every fault point declared in a crate's
-# `src/fault.rs` must be (a) FIRED in production library code and (b) ARMED
-# by an exerciser — "an unexercised fault point fails the build".
+# `src/fault.rs` must be (a) FIRED in production library code, (b) ARMED
+# by an exerciser — "an unexercised fault point fails the build" — and (c) a
+# ROW of the crash matrix, whose carrier proves its verdict.
 #
 # What the old gate did instead: `grep -e fault::CONST -e "point"` over the
 # tests trees. Any textual mention satisfied it. Proven on this tree:
@@ -30,6 +31,9 @@
 #     inside `crates/*/src`, and `bins/inf-sim/src` — the DST scenarios arm
 #     two points that no test can arm directly (a real node's registry is
 #     thread-local), which the old search set never looked at;
+#   * (c) every declared point has a row in a file of MATRICES below, and
+#     every row there names a declared point, as `cargo test -p crash-matrix`
+#     holds too: a script gate reads it in seconds, before a build;
 #   * the scope line prints the zone each point is armed from.
 #
 # Portable bash 3.2 / POSIX awk (macOS is in the CI matrix).
@@ -153,7 +157,33 @@ for decl in "${DECLS[@]}"; do
     done
 done
 
-# ---- 3. the two evidence zones -----------------------------------------
+# ---- 3. the crash matrix's rows -----------------------------------------
+# m3.toml is not here: its rows are a document's cut classes, no fault points.
+MATRICES="tests/crash-matrix/m2.toml tests/crash-matrix/m4.toml tests/crash-matrix/m45.toml"
+: >"$work/rows"
+for matrix in $MATRICES; do
+    [ -r "$matrix" ] || { echo "FAULT SCOPE ERROR: $matrix cannot be read, so its rows are unknown"; exit 2; }
+    # One `point = "name"` a `[[row]]`: a row whose point this cannot read is a scope error.
+    awk '
+        /^[[:space:]]*\[\[row\]\]/ { rows++ }
+        /^[[:space:]]*point[[:space:]]*=[[:space:]]*"[a-z][a-z0-9_]*"[[:space:]]*(#.*)?$/ {
+            points++
+            split($0, part, "\"")
+            print part[2]
+        }
+        END { exit (rows == points) ? 0 : 3 }' "$matrix" >"$work/matrix" || {
+        echo "FAULT SCOPE ERROR: $matrix has a [[row]] whose point is unreadable"
+        exit 2
+    }
+    while IFS= read -r point; do
+        echo "$point $matrix" >>"$work/rows"
+        grep -q "^$point " "$work/points" && continue
+        echo "FAULT violation: $matrix has a row of $point, which no src/fault.rs declares"
+        fail=1
+    done <"$work/matrix"
+done
+
+# ---- 4. the two evidence zones -----------------------------------------
 # Production library code (test modules stripped) — where a point must fire.
 # Library code only (`crates/*/src`): a point fired solely from a binary
 # would be a simulator prop, not a product fault point.
@@ -212,7 +242,7 @@ done <<<"$src_dirs"
 sort -u "$work/armed" -o "$work/armed"
 sort -u "$work/fired" -o "$work/fired"
 
-# ---- 4. the verdict, per point -----------------------------------------
+# ---- 5. the verdict, per point -----------------------------------------
 zones=""
 for row in "${POINTS[@]}"; do
     set -- $row
@@ -231,10 +261,15 @@ for row in "${POINTS[@]}"; do
         zones="$zones  armed $point <- $where
 "
     fi
+    if ! grep -q "^$point " "$work/rows"; then
+        echo "ROWLESS fault point: $point ($decl) has no crash-matrix row: name its carrier in one of $MATRICES"
+        fail=1
+    fi
 done
 
 printf '%s' "$zones"
-scope="${#POINTS[@]} points / ${#DECLS[@]} declaration modules, $prod_files production files scanned for firing, $exer_files exerciser files scanned for arming (window +/-2 lines)"
+rows=$(awk 'END { print NR }' "$work/rows")
+scope="${#POINTS[@]} points / ${#DECLS[@]} declaration modules, $rows crash-matrix rows, $prod_files production files scanned for firing, $exer_files exerciser files scanned for arming (window +/-2 lines)"
 if [ "$fail" -ne 0 ]; then
     echo "fault-point inventory FAILED ($scope)"
     exit 1

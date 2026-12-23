@@ -580,6 +580,12 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
+    // The most any connection's reply account was charged and the most of its
+    // stream entries out, and the commands held for want of room in one
+    // (ADR-0229 D5, D8; cell scope).
+    push(text, &format!("conn_reply_bytes_max:{}", node.conn_reply_bytes_max.get()));
+    push(text, &format!("conn_streams_max:{}", node.conn_streams_max.get()));
+    push(text, &format!("conn_reply_holds:{}", node.conn_reply_holds.get()));
     push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
@@ -624,8 +630,11 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("{}:{held_max}", tw::QUERY_GATHER_HELD_BYTES_MAX));
     scan_lines(text, node);
     query_lines(text, node);
-    // The producer's streams in use (ADR-0229 D3).
+    // The producer's streams in use and the opens its slots refused (ADR-0229
+    // D3, D9).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
+    let refused = node.reply_stream_opens_refused.get();
+    push(text, &format!("reply_stream_opens_refused:{refused}"));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
     // the reply/command pools were the last unattributed malloc
     // consumers — the warm-up-grower hypothesis instrument, read
@@ -992,6 +1001,12 @@ fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
     let step = node.recover_step_facts.get();
     let names = crate::recover::StepFacts::FIELDS.iter().map(|(name, _)| name);
     for (field, value) in names.zip(step.to_array()) {
+        push(text, &format!("{field}:{value}"));
+    }
+    // ADR-0043 A1.5, node scope: the last four are 0 on every log this
+    // build wrote.
+    let documents = node.recover_doc_replay.get().to_array();
+    for (field, value) in crate::recover::DocReplayStats::FIELDS.iter().zip(documents) {
         push(text, &format!("{field}:{value}"));
     }
 }

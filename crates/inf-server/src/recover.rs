@@ -676,6 +676,53 @@ impl TierReplayStats {
     }
 }
 
+/// One cell's boot replay of its document deltas as `INFO persistence` says
+/// it: what a checkpoint's image already held, and what no log of this build
+/// holds (ADR-0043 A1.5).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocReplayStats([u64; DOC_REPLAY_FIELDS]);
+
+pub const DOC_REPLAY_FIELDS: usize = 6;
+
+impl DocReplayStats {
+    pub const FIELDS: [&'static str; DOC_REPLAY_FIELDS] = [
+        "doc_deltas_skipped_stale",
+        "doc_deltas_skipped_missing",
+        "doc_replay_rebased_docs",
+        "doc_replay_merged_docs",
+        "doc_replay_unfit_deltas",
+        "doc_deltas_dropped",
+    ];
+
+    #[must_use]
+    pub fn new(stats: &RecoverStats, findings: &inf_store::ReplayFindings) -> DocReplayStats {
+        DocReplayStats([
+            stats.doc_deltas_skipped_stale,
+            stats.doc_deltas_skipped_missing,
+            findings.rebased_docs,
+            findings.merged_docs,
+            findings.unfit_deltas,
+            findings.dropped_deltas,
+        ])
+    }
+
+    #[must_use]
+    pub fn to_array(self) -> [u64; DOC_REPLAY_FIELDS] {
+        self.0
+    }
+
+    #[must_use]
+    pub fn from_array(counts: [u64; DOC_REPLAY_FIELDS]) -> DocReplayStats {
+        DocReplayStats(counts)
+    }
+
+    /// Two cells' counts summed.
+    #[must_use]
+    pub fn fold(self, other: DocReplayStats) -> DocReplayStats {
+        DocReplayStats(std::array::from_fn(|i| self.0[i] + other.0[i]))
+    }
+}
+
 /// The recovered manifest — hands the recovery-time floor + named
 /// checkpoint to [`ServerPlane::enable_durable`](crate::ServerPlane) so
 /// the truncation slice resumes where the last boot left off.
@@ -1835,6 +1882,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             ReplayOutcome::SkippedReserved => self.stats.records_skipped += 1,
             ReplayOutcome::SkippedMarker => self.stats.markers += 1,
             ReplayOutcome::SkippedDocDeltaStale => self.stats.doc_deltas_skipped_stale += 1,
+            // The keyspace's findings count it and name its key.
+            ReplayOutcome::DroppedDocDelta => {}
             ReplayOutcome::SkippedDocDeltaMissing => self.stats.doc_deltas_skipped_missing += 1,
         }
     }

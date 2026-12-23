@@ -1,6 +1,7 @@
 //! The boot-recovery board: each cell publishes what its recovery found and how
 //! far it is; the ready lines and `INFO persistence` read it.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use super::boot;
@@ -62,6 +63,11 @@ pub struct CellRecoverySlot {
     /// ADR-0103 D4: tail records skipped for an id no drop tombstone
     /// explains — the C14 verifier (zero on every honest boot).
     skipped_unknown_ns: AtomicU64,
+    /// ADR-0043 A1.5: this cell's boot replay of its document deltas, in
+    /// [`DocReplayStats::FIELDS`](crate::recover::DocReplayStats::FIELDS)
+    /// order, and what its boot line says of them with the first keys.
+    doc_replay: [AtomicU64; crate::recover::DOC_REPLAY_FIELDS],
+    doc_findings: OnceLock<inf_store::ReplayFindings>,
     /// M4.5-S39d: the boot's per-phase loop-clock time (ns, pipeline
     /// order: start, checkpoint, replay, audit, finish) and the bytes the
     /// checkpoint, replay and audit phases read — the boot line's
@@ -126,10 +132,17 @@ impl CellRecoverySlot {
         self.state.store(1, Ordering::Release);
     }
 
+    /// A fact stored behind the release store of `mark_ready` is one a reader
+    /// that saw the cell ready may miss.
+    fn assert_unpublished(&self) {
+        debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "published behind mark_ready");
+    }
+
     /// Publishes this cell's tiered boot replay facts (owning cell, once,
     /// before [`mark_ready`](Self::mark_ready), whose release store makes
     /// them visible to a reader that saw the cell ready).
     pub fn publish_tier_replay(&self, stats: crate::recover::TierReplayStats) {
+        self.assert_unpublished();
         for (slot, value) in self.tier_replay.iter().zip(stats.to_array()) {
             slot.store(value, Ordering::Relaxed);
         }
@@ -138,9 +151,25 @@ impl CellRecoverySlot {
     /// Publishes this cell's step facts (owning cell, once, before
     /// [`mark_ready`](Self::mark_ready), as the tiered facts are).
     pub fn publish_step_facts(&self, facts: crate::recover::StepFacts) {
+        self.assert_unpublished();
         for (slot, value) in self.step_facts.iter().zip(facts.to_array()) {
             slot.store(value, Ordering::Relaxed);
         }
+    }
+
+    /// Publishes this cell's document replay facts (owning cell, once,
+    /// before [`mark_ready`](Self::mark_ready), as the tiered facts are).
+    pub fn publish_doc_replay(
+        &self,
+        stats: crate::recover::DocReplayStats,
+        findings: inf_store::ReplayFindings,
+    ) {
+        self.assert_unpublished();
+        for (slot, value) in self.doc_replay.iter().zip(stats.to_array()) {
+            slot.store(value, Ordering::Relaxed);
+        }
+        let first = self.doc_findings.set(findings).is_ok();
+        debug_assert!(first, "a boot publishes its document replay once");
     }
 
     /// This cell's step facts, valid once ready.
@@ -170,6 +199,19 @@ impl CellRecoverySlot {
     /// explains (ADR-0103 D4), valid once ready.
     pub fn records_skipped_unknown_ns(&self) -> u64 {
         self.skipped_unknown_ns.load(Ordering::Relaxed)
+    }
+
+    /// This cell's document replay facts, valid once ready.
+    pub fn doc_replay(&self) -> crate::recover::DocReplayStats {
+        crate::recover::DocReplayStats::from_array(std::array::from_fn(|i| {
+            self.doc_replay[i].load(Ordering::Relaxed)
+        }))
+    }
+
+    /// What this cell's document replay met that no log of this build holds,
+    /// once ready.
+    pub fn doc_findings(&self) -> Option<&inf_store::ReplayFindings> {
+        self.doc_findings.get()
     }
 
     /// The recycled-residue facts of this cell's boot (ADR-0090 D4).
@@ -323,6 +365,16 @@ impl RecoveryBoard {
             .fold(crate::recover::StepFacts::default(), |total, slot| total.fold(slot.step_facts()))
     }
 
+    /// The node fold of the cells' document replay facts (ADR-0043 A1.5) —
+    /// valid once [`all_ready`](Self::all_ready). Bound: one pass over the
+    /// cells.
+    #[must_use]
+    pub fn doc_replay_totals(&self) -> crate::recover::DocReplayStats {
+        self.cells.iter().fold(crate::recover::DocReplayStats::default(), |total, slot| {
+            total.fold(slot.doc_replay())
+        })
+    }
+
     /// Aggregate (done, total) bytes across cells.
     #[must_use]
     pub fn bytes(&self) -> (u64, u64) {
@@ -342,8 +394,8 @@ impl RecoveryBoard {
 mod tests {
     use inf_log::{Lsn, SegmentId};
 
-    use super::{CellRecoverySlot, RecoveredResidue, RecoveredTail};
-    use crate::recover::{RecoverPhases, StepFacts, TierReplayStats};
+    use super::*;
+    use crate::recover::{DocReplayStats, RecoverPhases, StepFacts, TierReplayStats};
 
     /// Each field is read back as it was published: every value is its own,
     /// so a field left out, or stored in another's place, shows by name.
@@ -360,6 +412,12 @@ mod tests {
         let steps = StepFacts::from_array(std::array::from_fn(|field| 200 + field as u64));
         slot.publish_step_facts(steps);
         assert_eq!(slot.step_facts(), steps);
+        let documents = DocReplayStats::from_array(std::array::from_fn(|at| 300 + at as u64));
+        assert_eq!(slot.doc_findings(), None);
+        let findings = inf_store::ReplayFindings { rebased_docs: 22, ..Default::default() };
+        slot.publish_doc_replay(documents, findings.clone());
+        assert_eq!(slot.doc_replay(), documents);
+        assert_eq!(slot.doc_findings(), Some(&findings));
 
         let torn_at = Lsn::new(SegmentId(6), 7);
         let tail = RecoveredTail { torn_truncated_at: Some(torn_at), frames_discarded: 8 };
@@ -399,5 +457,50 @@ mod tests {
             slot.mark_ready(0, tail, RecoveredResidue::default(), RecoverPhases::default(), 0);
             assert_eq!(slot.torn_truncated_at(), torn_truncated_at);
         }
+    }
+
+    /// The node's fold is each cell's counts summed, each in its own place.
+    #[test]
+    fn the_nodes_document_replay_is_its_cells_summed() {
+        let board = RecoveryBoard::new(2, 0);
+        for (cell, counts) in [(0, [1, 2, 3, 4, 5, 6]), (1, [10, 20, 30, 40, 50, 60])] {
+            let slot = board.slot(cell);
+            let findings = inf_store::ReplayFindings {
+                dropped_keys: vec![vec![cell as u8]],
+                ..Default::default()
+            };
+            slot.publish_doc_replay(DocReplayStats::from_array(counts), findings.clone());
+            assert_eq!(slot.doc_replay().to_array(), counts);
+            assert_eq!(slot.doc_findings(), Some(&findings));
+        }
+        assert_eq!(board.doc_replay_totals().to_array(), [11, 22, 33, 44, 55, 66]);
+    }
+
+    /// Each count is said under its own name.
+    #[test]
+    fn a_boots_document_counts_stand_under_their_names() {
+        let stats = crate::recover::RecoverStats {
+            doc_deltas_skipped_stale: 1,
+            doc_deltas_skipped_missing: 2,
+            ..Default::default()
+        };
+        let findings = inf_store::ReplayFindings {
+            rebased_docs: 3,
+            merged_docs: 4,
+            unfit_deltas: 5,
+            dropped_deltas: 6,
+            ..Default::default()
+        };
+        let counts = DocReplayStats::new(&stats, &findings).to_array();
+        let said: Vec<_> = DocReplayStats::FIELDS.into_iter().zip(counts).collect();
+        let wanted = [
+            ("doc_deltas_skipped_stale", 1),
+            ("doc_deltas_skipped_missing", 2),
+            ("doc_replay_rebased_docs", 3),
+            ("doc_replay_merged_docs", 4),
+            ("doc_replay_unfit_deltas", 5),
+            ("doc_deltas_dropped", 6),
+        ];
+        assert_eq!(said, wanted);
     }
 }

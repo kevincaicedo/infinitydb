@@ -128,6 +128,8 @@ pub(in crate::plane) enum ResumeFeed<'r> {
 /// a stash from moving.
 #[derive(Default)]
 pub(in crate::plane) struct ResumeSpend {
+    /// The slots the pass visited, counted in the visit itself.
+    pub(in crate::plane) visits: u64,
     fed_bytes: u64,
     sliced: bool,
 }

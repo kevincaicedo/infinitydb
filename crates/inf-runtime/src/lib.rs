@@ -106,3 +106,7 @@ pub use token::{CompletionToken, MAX_SLOT, TokenClass};
 pub use kqueue::KqueueDriver;
 #[cfg(all(target_os = "linux", feature = "uring"))]
 pub use uring::{RingMode, SetupFlags, SubmitPolicy, UringConfig, UringDriver};
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

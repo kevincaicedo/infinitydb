@@ -563,6 +563,16 @@ enum MutationEffect<'a> {
   ADR-0042 A1).
   This is ADR-0043 D6, including recreation and version
   wrap.
+- `ExpireAt` is the second half of the image staged before it: replay sets
+  the deadline and moves no version, and a write the arena refuses there
+  fails the boot (ADR-0043 A1.1). Of a document replayed with a deadline
+  the first path write logs `DocFull` (A1.2), so no log holds a `DocDelta`
+  of a later life than its dated image, unless a build before A1 wrote it;
+  such a delta is read by A1.3.
+- A stale skip is `SkippedDocDeltaStale` only where the checkpoint's image
+  may hold the delta: no tail record wrote the document since, and the delta
+  is of the checkpoint's own life. Any other is `DroppedDocDelta`, an
+  acknowledged write lost, counted and named (A1.4).
 
 ## Log staging domain (`inf-log::staging`, M2-S03)
 
@@ -1716,7 +1726,7 @@ count the arrivals that found it full.
   test (crate `tests/` trees or workspace test crates under `tests/*`) —
   an unexercised point fails the build. The M2-S17 crash matrix
   (`tests/crash-matrix/{m2,m4,m45}.toml`) additionally requires a matrix
-  row per point (runner-enforced). Node rows name an exact
+  row per point, held by that gate and by the runner. Node rows name an exact
   `package::target::test_function`; the runner executes it and requires
   a fresh point/verdict receipt after its assertions (ADR-0020 amendment).
   Missing, ignored and empty carriers fail. The M2-S18 sim disk consumes
@@ -1849,7 +1859,12 @@ count the arrivals that found it full.
   `log_segments_live` join `INFO persistence` (S21 vocabulary).
   M3-S17 adds `doc_deltas_skipped_stale` and
   `doc_deltas_skipped_missing`; fuzzy-checkpoint overlap skips are
-  observable facts, never silent replay drops.
+  observable facts, never silent replay drops. ADR-0043 A1.5 adds
+  `doc_replay_rebased_docs`, `doc_replay_merged_docs`,
+  `doc_replay_unfit_deltas` and `doc_deltas_dropped`: 0 on every log a
+  build with A1 wrote, and the boot line names one that is not, with the
+  first four keys a cell met of it, 64 bytes of each, a dropped delta's
+  apart. All six are the node's fold over its cells, once ready.
 - M2-S22 additions to `INFO persistence` (additive, campaign observables):
   `log_frames_queued` (cumulative frames handed to the LOG writev — the
   `log_writes_per_iter` tripwire numerator over `raw_iterations`) and
@@ -1866,7 +1881,10 @@ count the arrivals that found it full.
   this boot discarded behind a hole or a gap in a cell's log, summed over the
   cells (`RecoverStats::beyond_frames_discarded`; ADR-0031 D4, ADR-0243 D6).
   No surviving frame says a barrier covered them. The cell's recovered line
-  says its own count beside "torn tail truncated at". The next boot reads 0.
+  says its own count beside "torn tail truncated at". Frames behind
+  a gap go with their segment, so the next boot reads 0. Frames behind a hole
+  in the segment the log resumes in stay until a write stands over them: a
+  boot ahead of that counts them again.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The

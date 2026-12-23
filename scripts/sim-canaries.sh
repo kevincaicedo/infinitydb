@@ -1553,7 +1553,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7400000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7420000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -2879,6 +2879,25 @@ ordered_rows=(
   # A tail's states meet the ceiling, never the namespace's B (ADR-0223 D19). Planted, at B, and
   # a state admitted under a higher B discards every loaded tree.
   "inf_canary_replay_at_namespace crate-test inf-store test:index_sidecar a_tail_state_past_a_lowered_b_keeps_the_loaded_trees a loaded tree discarded by a lowered B"
+  # A document replayed with a deadline logs an image at its first path write (ADR-0043 A1.2).
+  # Planted, it logs a delta of a later life than its dated image, the shape only an earlier
+  # build's log holds, and the boot after says it met one.
+  "inf_canary_replay_dated_not_due crate-test inf-store test:replay_version a_replayed_store_is_the_live_one a delta of a later life than its dated image"
+  "inf_canary_replay_dated_not_due m3-document REPLAY-FINDINGS --sweep 4"
+  # Replay's ExpireAt is the second half of its image and moves no version (ADR-0043 A1.1).
+  # Planted, it counts one: the next delta names the image's version and is dropped as stale.
+  "inf_canary_replay_deadline_counts crate-test inf-store test:replay_version a_patch_after_a_dated_documents_checkpoint_is_there_after_a_restart the acknowledged patch"
+  "inf_canary_replay_deadline_counts m3-document EQUIVALENCE --sweep 4"
+  # A log life is its frames' epoch (ADR-0043 A1.2). Planted, replay takes a frame's place in
+  # its life for the life, and reads this build's own patches as a later life's.
+  "inf_canary_replay_life_is_the_frame m3-document REPLAY-FINDINGS --sweep 4"
+  # A dated document an earlier build patched without its first patch is told by the lives of its
+  # deltas, whether or not the witness agrees (ADR-0043 A1.3 b). Planted, the witness judges it,
+  # and 7 with 548 twice is read as this build's own.
+  "inf_canary_replay_merge_by_witness crate-test inf-store test:replay_version a_log_an_earlier_build_carried_over_a_restart_reads_in_its_order the log holds"
+  # That reading asks for a delta of a later life (ADR-0043 A1.3). Planted, two patches of one
+  # life are read as an earlier build's.
+  "inf_canary_replay_merge_in_one_life crate-test inf-store test:replay_version a_log_an_earlier_build_carried_over_a_restart_reads_in_its_order the log holds"
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # Replay reads no path entry limit (ADR-0217 D7, ADR-0244 D1). Planted, replay starts at
   # the store's limit, and a delta whose walk passed it is refused at boot.
@@ -2886,6 +2905,9 @@ ordered_rows=(
   # A replay cannot refuse a record: its refusal stops every tree it measures (ADR-0223 D19).
   # Planted, the loaded trees stay live over the record they did not take.
   "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"
+  # A connection's reply account is 32 receivers (ADR-0229 D8). Planted, it is eight, which paces a
+  # pipeline within the bound.
+  "inf_canary_reply_account_short crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account the account filled"
   # The hold table's answer while its cell holds no read hold is one load and one branch: it
   # never reads the listing (ADR-0229 D9). Planted, the branch is gone and every free or rewrite
   # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
@@ -2916,9 +2938,20 @@ ordered_rows=(
   "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
   # In m45-reply-retained: bodies under the least charge fill a 256 KiB cap, then a larger one retires.
   "inf_canary_reply_charge_below_floor m45-reply-retained retained.step_frees"
-  # A sent reply byte moves at most one other: the rest of the output moves down only over a sent
-  # prefix at least its size. Planted, it moves at every send, 610 bytes a byte sent in a burst.
-  "inf_canary_reply_compact_every_send crate-test inf-wire lib a_pipeline_moves_at_most_the_bytes_it_sends moved more than it sent"
+  # A slot that cannot send reserves nothing, so its queue runs to its end (ADR-0229 D10). Planted,
+  # it keeps its charges, and the run-out waits on them for good.
+  "inf_canary_reply_charge_kept_on_drop crate-test inf-server lib a_close_runs_a_held_queue_to_its_end reply-close"
+  # `Closed` wakes a pump that holds a command (ADR-0229 D10). Planted, it does not, and the slot
+  # keeps its queue for good.
+  "inf_canary_reply_close_leaves_held crate-test inf-server lib a_close_runs_a_held_queue_to_its_end reply-close"
+  # A stream's chunk copied into the output takes its receiver's charge with it (ADR-0229 D8).
+  # Planted, the receiver stays beside the copy, and a full account passes its bound by a chunk.
+  "inf_canary_reply_copy_keeps_receiver crate-test inf-server lib a_copied_chunk_is_charged_once was charged twice"
+  # A stream lost behind its first chunk ends what its connection reads: its frame's length would
+  # count in whatever followed (ADR-0249 D4). Planted, the replies behind it are written there.
+  "inf_canary_reply_cut_stream_followed crate-test inf-server lib nothing_follows_a_stream_cut_after_its_first_chunk cut-stream-followed"
+  "inf_canary_reply_cut_stream_followed m45-reply-account reply.cut-followed"
+  "inf_canary_reply_cut_stream_followed crate-test infinityd test:close_bytes a_document_flushed_under_its_reader_ends_at_its_cut cut-stream-followed"
   # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
   # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.
@@ -2930,6 +2963,8 @@ ordered_rows=(
   # of another cell past what the client's socket holds, a send of it in flight. Planted, that
   # wait reads as the server's, and the client that reads nothing is still open at its deadline.
   "inf_canary_reply_destination_exempt m0-admission unread-kept"
+  # The same for a pump that holds a command: the client's own bytes are in its way.
+  "inf_canary_reply_destination_exempt m45-reply-account timeout.kept"
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
@@ -2949,9 +2984,16 @@ ordered_rows=(
   # I23's assert: no step's end finds the stream's heap past what its open asked. Planted, the
   # open asked nothing for the emitter, and the first step's end reads its frames.
   "inf_canary_reply_emitter_uncharged crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte passed the own bytes its open asked"
+  # An op whose reply may be a stream takes an entry of its connection before its send (ADR-0229
+  # D5). Planted, it leaves with none, and its stream is open where no budget counts it.
+  "inf_canary_reply_entry_untaken crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers budget-gauge"
+  "inf_canary_reply_entry_untaken m45-reply-account reply.unbudgeted"
   # A vacuity plant: m45-reply-retained's eviction phase skipped, so the engagement set's
   # eviction pairs are reached by no step and the run is VACUOUS on the first of them.
   "inf_canary_reply_eviction_phase_skipped m45-reply-retained unengaged-held-eviction"
+  # A slot retires with its stream budget whole (ADR-0229 D5). Planted, a closing slot's pump
+  # leaves its streams behind it, and the slot is vacated with an entry out.
+  "inf_canary_reply_exit_before_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream a slot retires with its stream budget whole"
   # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0229
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
@@ -2965,6 +3007,12 @@ ordered_rows=(
   # Only `JSON.GET`'s whole form opens a stream (ADR-0229 D2, I31). Planted, the open ignores the
   # form, so a remote `JSON.GET k $` streams the whole document where its owner answers the array.
   "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_a_path_is_the_local_reply a path's reply is the local reply"
+  # The head is the oldest dispatched command, so a held one behind it reads nothing (ADR-0229 D10).
+  # Planted, a held command reads as the client's while the head waits on its owner.
+  "inf_canary_reply_held_is_destination crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit head-wait"
+  # A held command puts its pump to sleep only over an empty window. Planted, it sleeps beside the
+  # replies it owes, with no byte in the output whose send would wake it.
+  "inf_canary_reply_held_sleeps_in_window crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-stalled"
   # The open at the counter's end stops before its capacity test (I29). Planted, the capacity test
   # runs first, so an owner record is in use at the stop.
   "inf_canary_reply_ident_exhaustion_after_effects crate-test inf-server lib the_open_at_the_counters_end_stops_before_its_capacity_test in use at the stop"
@@ -2985,25 +3033,59 @@ ordered_rows=(
   # A stream's receiver is reserved to one chunk before its first Next, so no chunk's arrival
   # allocates (ADR-0229 D4, D8). Planted, the open reserves nothing and the first chunk grows it.
   "inf_canary_reply_next_before_reservation crate-test inf-server lib the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return the receiver is counted from the open"
+  # A reply's byte moves only as its block grows, at most twice (ADR-0229 D8). Planted, the output is
+  # one buffer grown a chunk at a time and cut back at each send, and a burst moves each byte 648 times.
+  "inf_canary_reply_one_buffer crate-test inf-wire lib a_pipeline_moves_a_byte_at_most_twice moved past twice"
+  # The request's pair bytes return with its first outcome, a stream's too (ADR-0229 D4). Planted,
+  # an open stream holds them to the node's end.
+  "inf_canary_reply_opening_credit_kept crate-test inf-server lib a_pipeline_opens_a_stream_for_each_of_its_receivers opening-credit"
+  "inf_canary_reply_opening_credit_kept m45-reply-account reply.pair-kept"
   # A stream's own bytes revoked by a writer's cap rule leave their entry in that step (ADR-0229
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.
   "inf_canary_reply_own_bytes_entry_kept crate-test inf-store lib revoked_own_bytes_leave_no_entry the revoked own bytes' entry is free"
+  # A block half sent is held whole, so it is charged whole (ADR-0229 D8). Planted, the test reads
+  # the unsent bytes, and a reservation takes room a sent prefix still holds.
+  "inf_canary_reply_prefix_uncharged crate-test inf-server lib a_half_sent_block_is_charged_whole room was given twice"
+  # In the simulator, a client that reads in draws leaves half-sent blocks behind.
+  "inf_canary_reply_prefix_uncharged m45-reply-account reply.bound"
   # A frame is never split (ADR-0229 D2, D8): a push that reaches a subscriber while its streamed
   # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
   # inside the frame.
   "inf_canary_reply_push_splits_frame crate-test inf-server lib a_push_mid_stream_follows_the_frame the frame is whole"
+  # A push is charged from its append, behind an open frame too (ADR-0229 D8 item 4). Planted, the
+  # frames that wait are held uncharged.
+  "inf_canary_reply_push_uncharged crate-test inf-server lib a_frame_that_waits_is_charged is uncharged"
+  # In the simulator, the walk over the messages behind an open frame passes the gauge.
+  "inf_canary_reply_push_uncharged m45-reply-account reply.uncharged"
   # And whatever is queued behind that head exempts nothing (ADR-0229 D10). Planted, a queued
   # command does, and the client with a `PING` behind the reply it does not read is kept.
   "inf_canary_reply_queue_exempts m0-admission unread-queue-kept"
+  # The same for a pump that holds a command, the rest of its pipeline queued behind it.
+  "inf_canary_reply_queue_exempts m45-reply-account timeout.kept"
+  # An op leaves only with a receiver of its connection's reply account (ADR-0229 D8). Planted, none
+  # is reserved at PARSE, and a client that does not read fills its output past the bound.
+  "inf_canary_reply_receiver_unreserved crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-bound"
+  # The same at the pump: a stream of remote and local replies is promised nothing.
+  "inf_canary_reply_receiver_unreserved crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-bound"
+  # The same in the simulator, three pipelines of keys on every cell.
+  "inf_canary_reply_receiver_unreserved m45-reply-account reply.bound"
   # A reference is charged at least what its hold occupies (ADR-0229 D9 rule 1, I3): a const
   # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
   # halved and the twin reads it under the census's resident stride.
   "inf_canary_reply_reference_below_stride crate-test inf-store lib a_reference_is_charged_its_resident_stride charged at least its resident stride"
+  # A receiver is a count until a reply fills it (ADR-0229 D8). Planted, a reservation allocates and
+  # frees a chunk, and a pipeline of small GETs asks the allocator for one each.
+  "inf_canary_reply_reserve_allocates crate-test inf-server test:reply_account_alloc a_command_requests_no_byte_for_its_receiver receiver-allocated"
   # A held retirement lowers its store's `maxmemory` comparable as an inline free would, and the
   # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
+  # RESPOND wakes a pump that holds a command once its receivers fit (ADR-0229 D8). Planted, it does
+  # not, and a client that reads again is never answered.
+  "inf_canary_reply_room_wake_dropped crate-test inf-server lib a_client_that_does_not_read_is_held_at_its_account reply-stalled"
+  # The same in the simulator: the slow client's pipeline is never answered.
+  "inf_canary_reply_room_wake_dropped m45-reply-account quiescence."
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
@@ -3045,6 +3127,9 @@ ordered_rows=(
   # In m45-reply-retained: K39's held 256 KiB documents charged the least charge; the cell's
   # counts read below the port's.
   "inf_canary_reply_source_uncharged m45-reply-retained cell_counts"
+  # The first command PARSE finds no receiver for executes the stage before it is queued (ADR-0229
+  # D8). Planted, the stage is left standing, and the feed's end trips over it.
+  "inf_canary_reply_stage_left_standing crate-test inf-server lib a_full_account_leaves_no_command_staged_for_the_next_connection parse-stage-left"
   # ADR-0229 A2: a serve's drains skipped; its batch (its Pulled, its Ended) lands in another
   # step's, red on the step-kind table in m45-reply-retained, whichever effect it reads first.
   "inf_canary_reply_step_merged m45-reply-retained carries."
@@ -3128,6 +3213,14 @@ ordered_rows=(
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.
   "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
+  # No command of a subscriber waits for room (ADR-0249's deviation (c)): its messages fill the
+  # account and are never paced. Planted, its UNSUBSCRIBE and its QUIT wait for that room, and it
+  # goes on receiving.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_ends_its_messages_whatever_its_account_holds subscriber-held"
+  # Any command it may send, a refused one and a streamed reply's among them.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_is_answered_whatever_its_account_holds subscriber-held"
+  # Its pump leg: a PING and a QUIT queued behind a SUBSCRIBE. Planted, they wait there.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscribers_queued_commands_wait_for_no_room subscriber-held"
   # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
   # unattributed batch in m45-reply-retained.
   "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
@@ -3138,6 +3231,12 @@ ordered_rows=(
   # A victim's named store is found by its id (ADR-0229 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"
+  # A held command waits outside dispatch, so the pump goes on emitting (ADR-0229 D8). Planted, it
+  # waits where it stands, and the window that holds its room is never emitted.
+  "inf_canary_reply_wait_inside_dispatch crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-stalled"
+  # The wake's test is the reservation's, the kept empty block counted as room. Planted, it counts
+  # the block, and the widest command sleeps over an empty output.
+  "inf_canary_reply_wake_counts_kept crate-test inf-server lib a_sleeper_wakes_at_an_empty_output woke no held command"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"
@@ -3158,9 +3257,6 @@ ordered_rows=(
   "inf_canary_resume_budget_unowed crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there reader-order"
   # ADR-0229 D7: the pass tests before each of a carry's frames. Planted, the carry's feed runs none.
   "inf_canary_resume_carry_untested crate-test inf-server lib a_carry_past_the_count_stops_at_the_mark_again conn-queue-full-past-admit"
-  # ADR-0229 D7: a pass visits each slot once. Planted, ten times, which `inf-bench resume-walk`
-  # reads on a quiet box by hand (no row kind runs it against a planted node).
-  "inf_canary_resume_lap_tenfold crate-test inf-server lib a_pass_visits_each_slot_at_most_once lap-bound"
   # ADR-0229 D7: a pass feeds at most its budget, a frame and two buffers. Planted, all kept.
   "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
   # ADR-0229 D7: a reader that resumes owes the cell a pass. Planted, none runs.
@@ -3366,6 +3462,13 @@ ordered_rows=(
   # The crash matrix's index carriers read the same count at their end, one keyspace each. Planted,
   # one carrier's store takes a removal start of 0 and rewrites a held document before its read.
   "inf_canary_sim_removal_lowered crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing removal-degraded:"
+  # A path of `Child` and `Index` steps names at most one value, so index maintenance reads it by
+  # the evaluator's own searches with no match set (ADR-0043 D1). Planted, a wildcard is classed
+  # as one value and read as `[0]`: the evaluator's other matches are missing.
+  "inf_canary_single_takes_any crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is the evaluator's"
+  # The one-value read charges what the evaluator charges (ADR-0217 D6). Planted, it spends
+  # nothing: the value it answers is the evaluator's, so only what is left of the meter shows it.
+  "inf_canary_single_uncharged crate-test inf-doc lib a_single_path_reads_as_the_evaluator a one-value read is charged as the evaluator's"
   # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
   # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
   # every slot retired reads it, `Full` where `Exhausted`.
@@ -3440,6 +3543,21 @@ ordered_rows=(
   # A strike is the walk's that made it, a token never reissued (ADR-0223 D18). Planted, a later
   # walk takes the first's token, and its end takes the bit the parked walk struck.
   "inf_canary_strike_token_reused crate-test inf-store test:index_maint_meter a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none a struck bit taken by a later walk"
+  # ADR-0248 D8, D12: a name costs O(log S), MAINTAIN reads none, and a
+  # command past the connection's bound is refused whole.
+  "inf_canary_subs_gauges_walk crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-gauge-reads"
+  "inf_canary_subs_member_scan crate-test inf-server lib a_connection_leaves_a_list_unwalked subs-member-scan"
+  "inf_canary_subs_mirror_copies crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-mirror-reads"
+  "inf_canary_subs_refusal_partial crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-refusal-partial"
+  "inf_canary_subs_scan crate-test inf-server lib a_names_work_does_not_grow_with_the_names_held subs-work-superlinear"
+  "inf_canary_subs_slice_parks crate-test inf-server lib closes_together_take_turns subs-slice-parks"
+  "inf_canary_subs_slice_wakes_all crate-test inf-server lib closes_together_take_turns subs-slice-turns"
+  "inf_canary_subs_slice_whole crate-test inf-server lib a_bare_form_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_whole crate-test inf-server lib a_close_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_yields crate-test inf-server lib a_bare_form_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_slice_yields crate-test inf-server lib a_close_ends_its_names_a_slice_a_turn subs-slice"
+  "inf_canary_subs_sweep_sums crate-test inf-server lib an_iteration_and_a_mirror_read_no_name subs-sweep-reads"
+  "inf_canary_subs_unbounded crate-test inf-server lib a_command_past_the_bound_is_refused_whole subs-bound"
   # ADR-0139 A1.2: the need charges a heap block an insert. Planted, it
   # charges none, and a long key's insert draws past its need.
   "inf_canary_suffix_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge blocks drawn"

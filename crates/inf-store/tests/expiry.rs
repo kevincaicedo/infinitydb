@@ -32,7 +32,7 @@ use inf_store::limits::{
 use inf_store::{
     COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, ExpireCond, ExpiryAudit, ExpiryBudget,
     InstanceIssuer, Keyspace, MAX_EXPIRE_MS, NsId, NsMode, NsSpec, SetCond, SetExpire, SetOptions,
-    SetOutcome, StoreConfig, TtlUpdate, WheelNodesMax,
+    SetOutcome, StoreConfig, Ttl, TtlUpdate, WheelNodesMax,
 };
 
 fn ms(v: u64) -> Nanos {
@@ -100,6 +100,31 @@ fn small_cap(nodes: usize) -> StoreConfig {
     StoreConfig {
         wheel_nodes_max: WheelNodesMax::new(nodes).expect("under the width bound"),
         ..StoreConfig::default()
+    }
+}
+
+/// Replay's `ExpireAt` is the live command's in what it leaves: a deadline past
+/// the record's field stands at its greatest, and one already past takes the
+/// record with it, before any read or tick.
+#[test]
+fn a_replayed_deadline_is_bounded_and_a_past_one_takes_the_record() {
+    let now = ms(50);
+    let rows = [
+        (At(ms(50)), 1, Ttl::Ms(50)),
+        (At(Nanos(u64::MAX)), 1, Ttl::Ms(MAX_EXPIRE_MS)),
+        (At(ms(49)), 0, Ttl::Missing),
+        (BeforeOrigin, 0, Ttl::Missing),
+    ];
+    for (deadline, held, wanted) in rows {
+        let mut keyspace = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace.db_mut(0);
+        store.replay_set(b"k", b"v", now).expect("replay set");
+        store.replay_expire_at(b"k", deadline, now).expect("the deadline");
+        assert_eq!(store.len(), held, "{deadline:?}");
+        assert_eq!(store.expire_at(b"k", now), wanted, "{deadline:?}");
     }
 }
 
@@ -741,7 +766,7 @@ fn hostile_legs() -> [HostileLeg; 13] {
             keys: 1,
             step: |s, i, now| {
                 s.replay_set(b"k", b"v", now).expect("replay set");
-                s.replay_expire_at(b"k", At(ms(10_000 + i)), now);
+                s.replay_expire_at(b"k", At(ms(10_000 + i)), now).expect("the deadline");
             },
         },
         HostileLeg {

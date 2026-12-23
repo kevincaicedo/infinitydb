@@ -159,6 +159,33 @@ inf-bench gate-run m1 --reference-box --with-zipfian \
   --maxmemory-mb 4096 --subs 100000 --sub-channels 50
 ```
 
+### `gate-run m4.5 --only-s17`
+
+What maintaining an index costs a write, over the wire: one node of four cells
+holds one corpus in three in-memory namespaces with 0, 1 and 4 indexes, and one
+stream of writes drives each. A row is the indexed rate over the unindexed one,
+the median of its replicates; the mix it binds at is printed in its header, and
+whole documents alone and path writes alone are printed beside it.
+
+Each row ends in one verdict: `INVALID` (an error reply, a red tripwire, an
+uneven split), `VACUOUS` (the index counters did not move as the acknowledged
+writes owe), `VOID` (the generator was the limit, or the unindexed leg read
+twice apart by more than 1 %), `RED`, `UNRESOLVED` (within 1 % of the bar:
+the replicates run once more, and a row still there does not pass) or `PASS`.
+Every session also reads two planted reds; beside one that reads otherwise a
+`PASS` becomes `INVALID`.
+
+```bash
+taskset -c 8-23 inf-bench gate-run m4.5 --only-s17 --reference-box
+inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict
+```
+
+The cells take CPUs 0, 2, 4 and 6, so a generator that may run on CPUs 0 to 7
+is refused. The gates of the milestone's other rows stay unmeasured and keep
+the exit nonzero, as for every `--only-*` row, so the exit says nothing of these
+rows: they passed when the `index-rows-verdict:` lines are two, each a `PASS`.
+A session's own faults are lines of the same name.
+
 ### `zipfian`
 
 The standalone **LFU hit-rate parity** campaign tool. It replays an *identical*

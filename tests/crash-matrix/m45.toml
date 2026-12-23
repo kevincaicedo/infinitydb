@@ -195,3 +195,13 @@ tier = "node"
 platform = "linux"
 test = "inf-server::node_e2e::stash_refused::a_refused_stash_closes_its_connection_and_the_commands_before_the_stop_run"
 expect = "stash-refused-closes-queue-ran"
+
+# A streamed reply's receiver refused at its open, on a real node: one whole
+# `-TRYAGAIN` with no byte of the document, the commands behind it answer, and
+# the same `JSON.GET` answers whole (ADR-0249 D4).
+[[row]]
+point = "reply_receiver_refused"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::receiver_refused::a_refused_receiver_answers_one_tryagain_and_its_connection_goes_on"
+expect = "stream-refused-line-alone"

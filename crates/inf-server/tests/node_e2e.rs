@@ -1154,13 +1154,13 @@ impl Node {
                 // A hard end (the crash-equivalent stop) retires the cell's
                 // transport here, on its own thread, while the control thread
                 // or the pump runs the worker; a drained stop already did.
+                let deadline = hang::Deadline::hang("a cell's tier-file transport to retire");
                 inf_server::retire_with(
-                    i as u16,
                     || plane.retire_step(),
-                    |_| {
+                    |hold| {
+                        deadline.check(|| format!("cell {i} stands at {hold:?}"));
                         #[allow(clippy::disallowed_methods)] // harness thread
                         std::thread::sleep(Duration::from_millis(1));
-                        true
                     },
                 );
                 dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default)
@@ -6075,6 +6075,7 @@ fn two_tiered_namespaces_acknowledge_every_write(leg: &TierExitLeg) {
 /// with sustained backlogs on the overrun-shape model (40 MB/s, 20 MB/s
 /// a cell); the heavy one's lasts at least ten bounds (192 MiB at about
 /// 8 MB/s).
+// nextest-long: 35 s
 #[test]
 fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -6089,7 +6090,7 @@ fn two_backlogged_tiered_namespaces_on_one_cell_acknowledge_every_write() {
 
 /// R3-exit, leg two: the `1mb` namespace under a light steady load
 /// beside the `8mb` one's backlog.
-// nextest-long: 45 s
+// nextest-long: 49 s
 #[test]
 fn a_lightly_loaded_tiered_namespace_beside_a_backlog_acknowledges_every_write() {
     two_tiered_namespaces_acknowledge_every_write(&TierExitLeg {
@@ -7596,7 +7597,6 @@ fn read_n(stream: &mut TcpStream, n: usize) -> Vec<u8> {
 /// of one 1,102-byte string, so each key's reply is 72,286,226 B and is
 /// served, and the two keys' reply, 144,572,448 B, is refused with no
 /// element sent; the connection keeps serving, and `PING` before it stands.
-// nextest-long: 99 s
 #[test]
 #[cfg(feature = "doc")]
 fn json_mget_aggregate_refuses_at_the_wire() {
@@ -11705,6 +11705,10 @@ mod ql_reply_limit;
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
 
+/// Clients that write their pipeline before they read, in a file of its own.
+#[path = "node_e2e/slow_reader.rs"]
+mod slow_reader;
+
 /// `timeout` and clients that do not read, in a file of its own.
 #[cfg(feature = "doc")]
 #[path = "node_e2e/timeout_unread.rs"]
@@ -11717,6 +11721,14 @@ mod timeout_unread;
 
 #[path = "node_e2e/stash_refused.rs"]
 mod stash_refused;
+
+// ---------------------------------------------------------------------
+// ADR-0249 D4 — a stream whose receiver is refused answers its line alone.
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "doc")]
+#[path = "node_e2e/receiver_refused.rs"]
+mod receiver_refused;
 
 // ---------------------------------------------------------------------
 // ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.

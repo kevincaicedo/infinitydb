@@ -86,7 +86,9 @@ fn apply(ks: &mut Keyspace, op: &Op) {
         Op::SetWithDeadline { key, value, at_ms } => {
             let key = key_bytes(*key);
             store.replay_set(&key, value, NOW).expect("set");
-            store.replay_expire_at(&key, At(Nanos::from_millis(*at_ms)), NOW);
+            store
+                .replay_expire_at(&key, At(Nanos::from_millis(*at_ms)), NOW)
+                .expect("the deadline");
         }
         Op::Del { key } => store.replay_del(&key_bytes(*key), NOW),
     }

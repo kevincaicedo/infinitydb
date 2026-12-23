@@ -470,6 +470,7 @@ fn a_frame_whose_head_never_lands_is_truncated_and_costs_nothing() {
     assert_eq!(third_life_keeps(&crash.dir), 64, "life 2's acknowledged values");
 }
 
+// nextest-long: 35 s
 #[test]
 fn a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values() {
     let crash = Crash::of("late-big", big);
@@ -662,6 +663,7 @@ fn five_killed_lives_of_four_cells_under_always_lose_nothing_and_bring_nothing_b
     five_lives("lives-4-always", 4, "always");
 }
 
+// nextest-long: 43 s
 #[test]
 fn five_killed_lives_of_four_cells_under_everysec_lose_nothing_and_bring_nothing_back() {
     five_lives("lives-4-everysec", 4, "everysec");
@@ -764,6 +766,7 @@ fn rounds_past(dir: &Path) -> usize {
     past.len() - if sealed { TIER_FOOTER_BYTES } else { 0 }
 }
 
+// nextest-long: 35 s
 #[test]
 fn a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed() {
     let crash = TierRound::of("late-round");

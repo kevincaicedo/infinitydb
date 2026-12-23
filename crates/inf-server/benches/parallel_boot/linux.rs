@@ -26,6 +26,9 @@
 //!       ⇒ 10 GiB total), INF_BOOT_REPS (default 3, rebuild-free — the
 //!       node is torn down and re-booted over the same images).
 
+#[path = "../../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -269,13 +272,13 @@ fn drive_cell(
     }
     // The bench's hard end retires the cell's transport on its own thread
     // while the control thread's worker runs.
+    let deadline = hang::Deadline::hang("a cell's tier-file transport to retire");
     inf_server::retire_with(
-        i as u16,
         || plane.retire_step(),
-        |_| {
+        |hold| {
+            deadline.check(|| format!("cell {i} stands at {hold:?}"));
             #[allow(clippy::disallowed_methods)] // bench harness thread, not cell code
             std::thread::sleep(std::time::Duration::from_millis(1));
-            true
         },
     );
 }
