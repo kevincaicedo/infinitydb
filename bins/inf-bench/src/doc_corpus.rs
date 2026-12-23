@@ -12,6 +12,20 @@ use std::path::Path;
 #[allow(dead_code)] // consumed by M3 benches/tests that include this source
 pub const CANONICAL_SEED: u64 = 0x1D0C_2026;
 
+/// The six shapes of the document-memory gate's corpus, its order the count
+/// vector's (ADR-0046 D3).
+pub const GATE_SHAPES: [&str; 6] =
+    ["small-200B", "gate-1KiB", "medium-2KiB", "large-64KiB", "deep-32", "wide-array"];
+
+/// Shapes the gate's corpus lacks: a document that is nearly all floats, and
+/// flat objects of many keys. Their rows describe; no gate binds on them, and
+/// a load pipe never mixes them with [`GATE_SHAPES`].
+pub const DIAGNOSTIC_SHAPES: [&str; 3] = ["sensor-float", "wide-object-1k", "wide-object-5k"];
+
+/// Numbers of one `sensor-float` document, half in the track, half in the
+/// four metric batches.
+const SENSOR_NUMBERS: usize = 4_096;
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CorpusDoc {
     pub name: &'static str,
@@ -170,6 +184,111 @@ fn wide(seed: u64) -> String {
     json
 }
 
+/// `[0, whole)` in hundredths, the last digit never 0: short decimal text
+/// that is no integer, so a tape holds each as eight bytes and a tag.
+fn push_hundredths(out: &mut String, whole: u64, rng: &mut Rng) {
+    write!(out, "{}.{}{}", rng.below(whole), rng.below(10), rng.below(9) + 1)
+        .expect("writing to String cannot fail");
+}
+
+fn push_signed_hundredths(out: &mut String, whole: u64, rng: &mut Rng) {
+    if rng.below(2) == 0 {
+        out.push('-');
+    }
+    push_hundredths(out, whole, rng);
+}
+
+/// A track of latitude and longitude pairs, then four metric batches.
+fn sensor_float(seed: u64) -> String {
+    let mut rng = Rng::new(seed, 0x5345_4E53_0000_1000);
+    let mut json = format!(
+        "{{\"kind\":\"sensor\",\"device\":\"{}-{}\",\"track\":[",
+        rng.word(),
+        rng.below(1_000_000)
+    );
+    for pair in 0..SENSOR_NUMBERS / 4 {
+        json.push_str(if pair == 0 { "[" } else { ",[" });
+        push_signed_hundredths(&mut json, 90, &mut rng);
+        json.push(',');
+        push_signed_hundredths(&mut json, 180, &mut rng);
+        json.push(']');
+    }
+    json.push_str("],\"metrics\":{");
+    let batches = [("temperature", 45), ("humidity", 100), ("pressure", 1_100), ("vibration", 10)];
+    for (batch, (name, whole)) in batches.into_iter().enumerate() {
+        let comma = if batch == 0 { "" } else { "," };
+        write!(json, "{comma}\"{name}\":[").expect("writing to String cannot fail");
+        for number in 0..SENSOR_NUMBERS / 2 / batches.len() {
+            if number > 0 {
+                json.push(',');
+            }
+            push_hundredths(&mut json, whole, &mut rng);
+        }
+        json.push(']');
+    }
+    json.push_str("}}");
+    json
+}
+
+/// The key at `index` of a `wide-object` of any width from the same seed.
+#[allow(dead_code)] // consumed by benches that include this source
+pub fn wide_object_key(json: &str, index: usize) -> &str {
+    json.split(['{', ',']).nth(index + 1).and_then(|entry| entry.split('"').nth(1)).expect("a key")
+}
+
+/// One flat object of `keys` members, each a scalar: an integer, a short
+/// decimal, a word, a boolean or a null.
+pub fn wide_object(seed: u64, keys: usize) -> String {
+    let mut rng = Rng::new(seed, 0x574F_424A_0000_0000 ^ keys as u64);
+    let mut json = String::with_capacity(keys * 24);
+    for index in 0..keys {
+        let open = if index == 0 { '{' } else { ',' };
+        write!(json, "{open}\"{}_{index:04}\":", rng.word())
+            .expect("writing to String cannot fail");
+        match rng.below(5) {
+            0 => json.push_str(&rng.below(1_000_000).to_string()),
+            1 => push_hundredths(&mut json, 1_000, &mut rng),
+            2 => json.push_str(&format!("\"{}\"", rng.word())),
+            3 => json.push_str(if rng.below(2) == 0 { "false" } else { "true" }),
+            _ => json.push_str("null"),
+        }
+    }
+    json.push('}');
+    json
+}
+
+/// The canonical document of each of [`DIAGNOSTIC_SHAPES`]. Never part of
+/// [`generate`], whose six shapes and bytes a gate's bounds were set on.
+pub fn diagnostics(seed: u64) -> Vec<CorpusDoc> {
+    vec![
+        CorpusDoc {
+            name: "sensor-float",
+            file: "sensor-float.json",
+            contract: "exactly 4096 numbers of two decimals, none integral",
+            json: sensor_float(seed),
+        },
+        CorpusDoc {
+            name: "wide-object-1k",
+            file: "wide-object-1k.json",
+            contract: "exactly 1000 scalar members of one flat object",
+            json: wide_object(seed, 1_000),
+        },
+        CorpusDoc {
+            name: "wide-object-5k",
+            file: "wide-object-5k.json",
+            contract: "exactly 5000 scalar members of one flat object",
+            json: wide_object(seed, 5_000),
+        },
+    ]
+}
+
+/// The large shape's items at another size: `target` bytes of JSON text, of
+/// which `items` small objects under `$.items` and one string the rest.
+#[allow(dead_code)] // consumed by benches that include this source
+pub fn sized_items(seed: u64, target: usize, items: usize) -> String {
+    sized_array(seed, 0x5349_5A45_0000_0000 ^ target as u64, target, items, "sized")
+}
+
 pub fn generate(seed: u64) -> Vec<CorpusDoc> {
     vec![
         CorpusDoc {
@@ -236,6 +355,9 @@ pub fn instance(seed: u64, name: &str, index: u64) -> String {
         "large-64KiB" => sized_array(instance_seed, 0x4C41_5247_0001_0000, 65_536, 256, "large"),
         "deep-32" => deep_v2(instance_seed),
         "wide-array" => wide(instance_seed),
+        "sensor-float" => sensor_float(instance_seed),
+        "wide-object-1k" => wide_object(instance_seed, 1_000),
+        "wide-object-5k" => wide_object(instance_seed, 5_000),
         other => panic!("unknown document corpus shape {other}"),
     }
 }
@@ -304,12 +426,30 @@ fn parse_counts(raw: &str) -> Result<Vec<(String, u64)>, String> {
     Ok(counts)
 }
 
+/// One pipe is a gate's corpus or a description, never both: a shape no gate
+/// was set on cannot reach a gate's row through its count vector.
+fn check_one_kind(counts: &[(String, u64)]) -> Result<(), String> {
+    let held =
+        |shapes: &[&str]| counts.iter().filter(|(name, _)| shapes.contains(&&**name)).count();
+    let (gate, diagnostic) = (held(&GATE_SHAPES), held(&DIAGNOSTIC_SHAPES));
+    if gate + diagnostic < counts.len() {
+        return Err(format!(
+            "--counts names a shape that is none of {GATE_SHAPES:?}, or of the diagnostic {DIAGNOSTIC_SHAPES:?}"
+        ));
+    }
+    if gate > 0 && diagnostic > 0 {
+        return Err(format!("a gate's pipe holds no diagnostic shape ({DIAGNOSTIC_SHAPES:?})"));
+    }
+    Ok(())
+}
+
 /// Emit the corpus-v2 RESP load pipe: `JSON.SET <shape>:<i> $ <doc_i>`
 /// with per-index unique documents. Prints the serialized-byte total per
 /// shape and overall plus an fnv1a64 pipe witness — the numbers the RSS
 /// verdict divides by, produced by the same pinned generator.
 fn emit_pipe(seed: u64, path: &Path, counts: &[(String, u64)]) -> Result<(), String> {
     use std::io::Write as _;
+    check_one_kind(counts)?;
     let file = std::fs::File::create(path)
         .map_err(|error| format!("create {}: {error}", path.display()))?;
     let mut out = std::io::BufWriter::new(file);
@@ -356,6 +496,7 @@ pub fn cmd_doc_corpus(args: &[String]) -> Result<(), String> {
     let mut out_dir = None;
     let mut pipe_path = None;
     let mut counts = None;
+    let mut shapes: fn(u64) -> Vec<CorpusDoc> = generate;
     let mut at = 0;
     while at < args.len() {
         match args[at].as_str() {
@@ -377,9 +518,14 @@ pub fn cmd_doc_corpus(args: &[String]) -> Result<(), String> {
                 counts = Some(parse_counts(raw)?);
                 at += 2;
             }
+            "--diagnostic" => {
+                shapes = diagnostics;
+                at += 1;
+            }
             flag => {
                 return Err(format!(
-                    "unknown doc-corpus flag `{flag}` (--seed, --out, --pipe, --counts)"
+                    "unknown doc-corpus flag `{flag}` \
+                     (--seed, --diagnostic, --out, --pipe, --counts)"
                 ));
             }
         }
@@ -390,7 +536,7 @@ pub fn cmd_doc_corpus(args: &[String]) -> Result<(), String> {
         (Some(_), None) | (None, Some(_)) => return Err("--pipe and --counts go together".into()),
         (None, None) => {}
     }
-    let corpus = generate(seed);
+    let corpus = shapes(seed);
     let rendered = manifest(seed, &corpus);
     if let Some(dir) = out_dir {
         let dir = Path::new(&dir);
@@ -433,6 +579,87 @@ mod tests {
         assert_eq!(manifest(CANONICAL_SEED, &corpus), include_str!("../m3-doc-corpus.toml"));
     }
 
+    /// What the document-memory gate loads: six shapes, each document from
+    /// its own seed. Their bytes are frozen (ADR-0046 D3), so these were read
+    /// before any other shape stood beside them.
+    #[test]
+    fn the_gate_shapes_instances_keep_their_frozen_bytes() {
+        let witness = |name: &str| {
+            let bytes: String = (0..4).map(|index| instance(CANONICAL_SEED, name, index)).collect();
+            format!("{name} {:016x}", fnv1a64(bytes.as_bytes()))
+        };
+        assert_eq!(
+            GATE_SHAPES.map(witness),
+            [
+                "small-200B 5d2663b1de45de69",
+                "gate-1KiB d3745857622b2089",
+                "medium-2KiB 1b56e3a1a2ac8459",
+                "large-64KiB 629d345ed9487807",
+                "deep-32 f4c22d3e422347dd",
+                "wide-array 7f09bbd3f5bc18f2",
+            ]
+        );
+    }
+
+    #[test]
+    fn checked_diagnostic_manifest_is_the_generator_witness() {
+        let rendered = manifest(CANONICAL_SEED, &diagnostics(CANONICAL_SEED));
+        assert_eq!(rendered, include_str!("../diagnostic-doc-corpus.toml"));
+    }
+
+    /// The names say which set a shape is in, and the two sets are the
+    /// generators' own: a shape added to the gate's list alone is red here.
+    #[test]
+    fn each_shape_is_in_the_set_its_generator_is() {
+        let names = |docs: Vec<CorpusDoc>| docs.into_iter().map(|doc| doc.name).collect::<Vec<_>>();
+        assert_eq!(names(generate(CANONICAL_SEED)), GATE_SHAPES);
+        assert_eq!(names(diagnostics(CANONICAL_SEED)), DIAGNOSTIC_SHAPES);
+    }
+
+    #[test]
+    fn a_sensor_documents_numbers_are_all_short_decimals() {
+        for json in [shape_of("sensor-float"), instance(CANONICAL_SEED, "sensor-float", 3)] {
+            let numbers: Vec<&str> = json
+                .split(['[', ']', ',', ':', '{', '}'])
+                .filter(|token| {
+                    token.starts_with(|first: char| first == '-' || first.is_ascii_digit())
+                })
+                .collect();
+            assert_eq!(numbers.len(), SENSOR_NUMBERS);
+            for number in numbers {
+                let (_, decimals) = number.split_once('.').expect("a decimal");
+                assert!(decimals.len() == 2 && !decimals.ends_with('0'), "{number}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_objects_members_are_scalars_under_distinct_keys() {
+        for (name, keys) in [("wide-object-1k", 1_000), ("wide-object-5k", 5_000)] {
+            for json in [shape_of(name), instance(CANONICAL_SEED, name, 3)] {
+                assert!(!json[1..json.len() - 1].contains(['{', '[']), "{name} is flat");
+                let distinct: std::collections::HashSet<_> =
+                    (0..keys).map(|index| wide_object_key(&json, index)).collect();
+                assert_eq!(distinct.len(), keys);
+                assert_eq!(json.matches(':').count(), keys);
+            }
+        }
+    }
+
+    fn shape_of(name: &str) -> String {
+        let docs = diagnostics(CANONICAL_SEED);
+        docs.into_iter().find(|doc| doc.name == name).expect("a diagnostic shape").json
+    }
+
+    #[test]
+    fn a_pipe_of_both_kinds_or_of_an_unknown_shape_is_refused() {
+        let kind = |raw: &str| check_one_kind(&parse_counts(raw).expect("counts parse"));
+        assert_eq!(kind("small-200B=1,wide-array=1"), Ok(()));
+        assert_eq!(kind("sensor-float=1,wide-object-5k=1"), Ok(()));
+        assert!(kind("wide-array=1,sensor-float=1").is_err());
+        assert!(kind("wide-array=1,wide-object=1").is_err());
+    }
+
     #[test]
     fn corpus_v2_instances_are_unique_deterministic_and_contract_sized() {
         // Determinism: same (seed, shape, index) → same bytes.
@@ -444,9 +671,7 @@ mod tests {
         // fix): no two keys of a shape hold identical bytes.
         let mut seen = std::collections::HashSet::new();
         for index in 0..64 {
-            for shape in
-                ["small-200B", "gate-1KiB", "medium-2KiB", "large-64KiB", "deep-32", "wide-array"]
-            {
+            for shape in GATE_SHAPES.into_iter().chain(DIAGNOSTIC_SHAPES) {
                 assert!(seen.insert(instance(CANONICAL_SEED, shape, index)), "duplicate instance");
             }
         }
