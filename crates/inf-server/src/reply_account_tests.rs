@@ -388,6 +388,8 @@ fn a_subscriber_is_answered_whatever_its_account_holds() {
         rig.send(0, CLIENT, &pipeline);
         rig.rounds(256);
         let want = rig.written(0, CLIENT).split_off(start);
+        // What is behind a stream waits for its entry, with messages as without.
+        let entry_waits = node(&rig).conn_reply_holds.get();
         rig.hold_sends(0, CLIENT, true);
         rig.accept(0, OTHER);
         let publish = frame(&[b"PUBLISH", &channel, &PAYLOAD]);
@@ -420,7 +422,8 @@ fn a_subscriber_is_answered_whatever_its_account_holds() {
                 rig.send(0, OTHER, &publish);
                 rig.rounds(1);
                 published += 1;
-                assert_eq!(node(&rig).conn_reply_holds.get(), 0, "subscriber-held: {leg}");
+                let holds = node(&rig).conn_reply_holds.get();
+                assert!(holds <= 2 * entry_waits, "subscriber-held: {leg}: {holds} commands");
                 assert!(held(&rig) > bound(cells), "engagement: {leg}: the account has room");
             }
             passes += 1;

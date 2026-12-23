@@ -174,13 +174,21 @@ fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
 /// A stream keeps its pipeline's order (ADR-0229 D5): `PING`, a streamed
 /// `JSON.GET`, a `SET` its owner executes, `SELECT 1`, a second `JSON.GET`
 /// and `PING` in one write to a reader that is held. The open stream holds
-/// one entry of the connection's budget, so the `SET` behind it is sent and
-/// runs, its reply waiting its turn, and `SELECT` waits for every reply
-/// before it; the client then reads each reply in command order, the frame
-/// whole between them.
+/// one entry of the connection's budget: with another free the `SET` behind
+/// it is sent and runs, its reply waiting its turn, and with none it waits.
+/// `SELECT` waits for every reply before it; the client then reads each reply
+/// in command order, the frame whole between them.
 #[test]
 fn a_stream_keeps_its_pipelines_order() {
+    for (entries, ran) in [(crate::limits::CONN_STREAMS_MAX, 1), (2, 2)] {
+        keeps_order(entries, ran);
+    }
+}
+
+/// `ran` keys stand at the owner while the stream is open.
+fn keeps_order(entries: u32, ran: u64) {
     let mut rig = Rig::new(2);
+    rig.cells[0].plane.set_conn_streams_for_sim(entries);
     rig.accept(0, REMOTE);
     rig.accept(1, LOCAL);
     let (key, local) = stored(&mut rig);
@@ -201,7 +209,7 @@ fn a_stream_keeps_its_pipelines_order() {
     rig.rounds(256);
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened), (1, 1), "engagement: the stream is open, its reader held");
-    assert_eq!(keys(&rig), 2, "the SET behind the open stream ran at its owner");
+    assert_eq!(keys(&rig) as u64, ran, "keys at the owner, {entries} entries");
     let mut dbs = Vec::new();
     rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| dbs.push(conn.cx.db));
     assert_eq!(dbs, [0], "SELECT waits behind the stream's reply");

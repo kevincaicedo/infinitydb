@@ -15,7 +15,7 @@ const LOCAL: RawFd = 101;
 /// A client of cell 0, which publishes.
 const PUBLISHER: RawFd = 102;
 
-/// The budget and the account's receivers on a node of up to 32 cells.
+/// The account's receivers on a node of up to 32 cells, and the entries the tests below set.
 const N: usize = 32;
 
 /// Rounds a reply may take before the test calls it stalled: 4 KiB leave a round.
@@ -64,12 +64,40 @@ fn read_whole(rig: &mut Rig, fd: RawFd, want: &[u8]) {
     assert!(rig.written(0, fd) == want, "stream-order: every reply once, in order");
 }
 
+/// A node of two cells whose connections have a stream entry for each receiver of their accounts,
+/// past the one they ship with.
+fn rig_of_n() -> Rig {
+    let rig = Rig::new(2);
+    rig.cells[0].plane.set_conn_streams_for_sim(N as u32);
+    rig
+}
+
+/// As shipped a connection has one stream open: the second streamed reply of its pipeline, and what
+/// is behind it, wait for the first, and once the client reads each comes whole, in order.
+#[test]
+fn a_connection_ships_with_one_stream_at_a_time() {
+    assert_eq!(crate::limits::CONN_STREAMS_MAX, 1, "one entry until a waiting stream is kept");
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    let get = frame(&[b"JSON.GET", &key]);
+    rig.send(0, CLIENT, &[get.repeat(2), frame(&[b"PING"]), get].concat());
+    rig.rounds(256);
+    assert_eq!(streams(&rig), (1, 1), "stream-order: the second is not opened beside the first");
+    rig.hold_sends(0, CLIENT, false);
+    let want = [&reply[..], &reply, b"+PONG\r\n", &reply].concat();
+    read_whole(&mut rig, CLIENT, &want);
+    assert_eq!(streams(&rig), (0, 3), "each stream ended at its last chunk");
+    assert_eq!(rig.cells[0].plane.shared.node.conn_streams_max.get(), 1, "one at a time");
+}
+
 /// The budget at N: of 33 remote `JSON.GET`s written before a byte is read, 32 are open at their
 /// owner, each on a receiver of its connection's account, and the last waits unexecuted; once the
 /// client reads, every reply comes, in order.
 #[test]
 fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
-    let mut rig = Rig::new(2);
+    let mut rig = rig_of_n();
     let (key, reply) = stored(&mut rig);
     rig.accept(0, CLIENT);
     rig.hold_sends(0, CLIENT, true);
@@ -102,7 +130,7 @@ fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
 /// the messages before it, in order, once it reads.
 #[test]
 fn a_subscribers_streams_take_their_entries() {
-    let mut rig = Rig::new(2);
+    let mut rig = rig_of_n();
     let (key, reply) = stored(&mut rig);
     rig.accept(0, CLIENT);
     rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat());
@@ -197,7 +225,7 @@ fn a_close_at_each_entry_state_leaves_no_stream_open() {
 }
 
 fn close_at(at: At, by: By) {
-    let mut rig = Rig::new(2);
+    let mut rig = rig_of_n();
     let (key, _) = stored(&mut rig);
     rig.accept(0, OPERATOR);
     if matches!(by, By::Timeout) {
@@ -264,7 +292,7 @@ fn close_by(rig: &mut Rig, by: By) {
 #[test]
 fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
     const LATE: RawFd = 300;
-    let mut rig = Rig::new(2);
+    let mut rig = rig_of_n();
     let (key, _) = stored(&mut rig);
     let slots = crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize;
     for client in 0..slots / N {
@@ -295,20 +323,25 @@ fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
 #[test]
 fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {
     use inf_foundation::fault::{self, FaultSpec};
-    let mut rig = Rig::new(2);
-    let (key, reply) = stored(&mut rig);
-    rig.accept(0, CLIENT);
-    fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(2));
-    let pipeline = [frame(&[b"JSON.GET", &key]).repeat(3), frame(&[b"PING"])].concat();
-    rig.send(0, CLIENT, &pipeline);
-    let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
-    let line = format!("-{refusal}\r\n");
-    let want = [&reply[..], line.as_bytes(), &reply, b"+PONG\r\n"].concat();
-    read_whole(&mut rig, CLIENT, &want);
-    let fired = fault::fired(crate::fault::REPLY_RECEIVER_REFUSED);
-    fault::disarm_all();
-    assert_eq!(fired, 1, "engagement: one receiver refused");
-    assert_eq!(streams(&rig), (0, 3), "stream-leaked: the refused stream's slot");
+    // A receiver is reserved at an open, and again as a chunk's bytes leave: one entry reserves for
+    // its first stream's second chunk before its second stream opens.
+    for (entries, second_open) in [(crate::limits::CONN_STREAMS_MAX, 3), (N as u32, 2)] {
+        let mut rig = Rig::new(2);
+        rig.cells[0].plane.set_conn_streams_for_sim(entries);
+        let (key, reply) = stored(&mut rig);
+        rig.accept(0, CLIENT);
+        fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(second_open));
+        let pipeline = [frame(&[b"JSON.GET", &key]).repeat(3), frame(&[b"PING"])].concat();
+        rig.send(0, CLIENT, &pipeline);
+        let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+        let line = format!("-{refusal}\r\n");
+        let want = [&reply[..], line.as_bytes(), &reply, b"+PONG\r\n"].concat();
+        read_whole(&mut rig, CLIENT, &want);
+        let fired = fault::fired(crate::fault::REPLY_RECEIVER_REFUSED);
+        fault::disarm_all();
+        assert_eq!(fired, 1, "engagement: one receiver refused, {entries} entries");
+        assert_eq!(streams(&rig), (0, 3), "stream-leaked: the refused stream's slot");
+    }
 }
 
 /// An op whose waiter was dropped (ADR-0229 D5): its `StreamReady` opens the entry FABRIC-IN

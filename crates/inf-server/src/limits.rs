@@ -771,19 +771,17 @@ pub fn conn_reply_receivers(cells: u16) -> u32 {
     if cfg!(inf_canary_reply_account_short) {
         return 8;
     }
-    conn_streams(cells)
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
 }
 
 /// The streams one connection may have open, its budget's entries (ADR-0229
-/// D5, D8): one a gate unit of its task, or one for every cell where there
-/// are more, the count of its account's receivers. Unit: entries per
+/// D5). One until a stream that waits its turn is kept (ADR-0249 D8 (d)): it
+/// reads as stalled after 10 s behind its connection's earlier output, and an
+/// open at a full cell then closes a client that reads. Unit: entries per
 /// connection. Owner: the connection's `StreamBudget`. Crossing: pace. With
 /// none free the pump dispatches nothing more until a stream ends, and keeps
 /// emitting.
-#[must_use]
-pub fn conn_streams(cells: u16) -> u32 {
-    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
-}
+pub const CONN_STREAMS_MAX: u32 = 1;
 
 /// The largest empty output block a connection keeps for its next reply
 /// (ADR-0229 D8). Unit: bytes of one buffer's capacity per connection.
@@ -1656,16 +1654,15 @@ mod tests {
         value.parse().map_err(|_| "not a number")
     }
 
-    /// A connection's receivers and its stream entries follow its node's cells (ADR-0229 D8): one a
-    /// gate unit of its task, and one for every cell past those, so the widest gather, a leg at
-    /// every cell, fits an empty account at any cell count.
+    /// A connection's receivers follow its node's cells (ADR-0229 D8): one a gate unit of its task,
+    /// and one for every cell past those, so the widest gather, a leg at every cell, fits an empty
+    /// account at any cell count.
     #[test]
     fn a_connections_receivers_follow_the_cell_count() {
         for (cells, receivers) in
             [(1, 32), (4, 32), (32, 32), (33, 33), (64, 64), (1_024, 1_024), (u16::MAX, 65_535)]
         {
             assert_eq!(super::conn_reply_receivers(cells), receivers, "receivers at {cells} cells");
-            assert_eq!(super::conn_streams(cells), receivers, "stream entries at {cells} cells");
         }
     }
 

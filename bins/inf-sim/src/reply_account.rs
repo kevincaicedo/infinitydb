@@ -28,10 +28,11 @@
 //! is not. Engagement: a command was held on the paced cell and on the timeout's, the client that
 //! read nothing had a send waiting on its read, and the pushes passed the bound.
 //!
-//! The streams' oracles (ADR-0229 D5). A connection has at most a stream for each receiver of its
-//! account; the owners' streams in use are at most the entries out at the connections, each read
-//! where it stands, so no stream is open that no budget covers; and once every client was answered
-//! or is gone, no stream and no entry is in use and no pair holds a request's bytes.
+//! The streams' oracles (ADR-0229 D5). A connection has at most a stream for each entry it was
+//! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
+//! in use are at most the entries out at the connections, each read where it stands, so no stream
+//! is open that no budget covers; and once every client was answered or is gone, no stream and no
+//! entry is in use and no pair holds a request's bytes.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -77,9 +78,10 @@ const WINDOW_BYTES: usize = 8_192;
 const DOC_TEXT_BYTES: usize = 1 << 20;
 const MESSAGES: usize = 40;
 const MESSAGE_BYTES: usize = 100_000;
-/// A document of two chunks, the streams a client may have open, a gate unit each whatever the
-/// node's cells (ADR-0177 D4), and the `JSON.GET`s it pipelines: past them by more than a first
-/// read of its request may leave behind, since a pump at its head's stream reads no further.
+/// A document of two chunks, the stream entries an even seed's connections have, a gate unit each
+/// whatever the node's cells (ADR-0177 D4), where an odd seed's have the one they ship with, and
+/// the `JSON.GET`s a client pipelines: past them by more than a first read of its request may leave
+/// behind, since a pump at its head's stream reads no further.
 const WIDE_TEXT_BYTES: usize = 90 << 10;
 const STREAMS_OPEN: usize = 32;
 const STREAMS_ASKED: usize = STREAMS_OPEN + 16;
@@ -168,6 +170,8 @@ struct Run {
     uncharged_red: bool,
     bound_red: bool,
     streams_red: bool,
+    /// The stream entries of a connection, by the seed.
+    entries: u64,
 }
 
 fn boot(seed: u64, cells: u16) -> Run {
@@ -192,6 +196,9 @@ fn boot(seed: u64, cells: u16) -> Run {
             false,
         )
         .unwrap_or_else(|refused| panic!("cell {cell}'s assembly refused: {refused}"));
+        if seed % 2 == 0 {
+            plane.set_conn_streams_for_sim(STREAMS_OPEN as u32);
+        }
         let reactor = CellLoop::new(
             SimDriver::new(Rc::clone(&net)),
             Rc::clone(&clock),
@@ -218,6 +225,7 @@ fn boot(seed: u64, cells: u16) -> Run {
         uncharged_red: false,
         bound_red: false,
         streams_red: false,
+        entries: if seed % 2 == 0 { STREAMS_OPEN as u64 } else { 1 },
     }
 }
 
@@ -330,7 +338,7 @@ impl Run {
                 self.violations.push(Clause::here(), text);
             }
             let streams = cell.node.conn_streams_max.get();
-            if streams > bound / CHUNK_BYTES && !self.streams_red {
+            if streams > self.entries && !self.streams_red {
                 self.streams_red = true;
                 let text = format!(
                     "reply.streams: a connection of cell {index} had {streams} streams out at \
@@ -643,7 +651,7 @@ fn vacuous(run: &mut Run) {
         ("pushes-past-the-bound", charged[1] > bound),
         ("timeout-command-held", holds[1] > 1),
         ("timeout-send-waited", send_waited[1]),
-        ("streams-at-the-budget", streams[0] == STREAMS_OPEN as u64),
+        ("streams-at-the-budget", streams[0] == run.entries),
     ] {
         if !engaged {
             let text = format!("VACUOUS reply-account: {clause}, reached by no step");

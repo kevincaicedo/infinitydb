@@ -164,8 +164,7 @@ pub(super) struct OwedStep {
 
 impl StreamBudget {
     /// `entries` of them, Free, no receiver allocated: made with the
-    /// connection, whose cell reads the count from
-    /// [`crate::limits::conn_streams`].
+    /// connection, [`crate::limits::CONN_STREAMS_MAX`] of them.
     pub(super) fn new(entries: u32) -> StreamBudget {
         let count = entries as usize;
         let free = |at: usize| EntryState::Free { next: EntryIndex::of(at + 1) };

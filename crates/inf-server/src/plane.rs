@@ -656,6 +656,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// near-zero-cost. Default off; kept as the A/B instrument for the
     /// S19 8-cell re-read (`--deasync-dispatch`).
     deasync_dispatch: Cell<bool>,
+    /// The stream entries a connection is admitted with:
+    /// [`crate::limits::CONN_STREAMS_MAX`], or the count a test set.
+    conn_streams: Cell<u32>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
     /// verifying read and inserts as if absent. Unsound by construction
@@ -1228,6 +1231,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
+                conn_streams: Cell::new(crate::limits::CONN_STREAMS_MAX),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -2119,7 +2123,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             };
             let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
             let link = Link::new(fd, now_ms, receivers);
-            let streams = StreamBudget::new(crate::limits::conn_streams(self.shared.cells));
+            let streams = StreamBudget::new(self.shared.conn_streams.get());
             Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });
         let Some(key) = inserted else {
@@ -2593,6 +2597,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let conns = &self.shared.conns;
         conns.borrow_mut().for_each_mut(|conn| out += u64::from(conn.streams.out()));
         out
+    }
+
+    /// Every connection admitted from now on has `entries` stream entries:
+    /// the budget at more than the shipped one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_conn_streams_for_sim(&self, entries: u32) {
+        self.shared.conn_streams.set(entries);
     }
 
     /// `channel`'s delivery list between two iterations: its members, and how
