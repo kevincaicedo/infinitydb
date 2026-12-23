@@ -830,6 +830,11 @@ fn del(
     }
     let frozen = match store.json_freeze(key, now) {
         Ok(Some(frozen)) => frozen,
+        // The plant: an absent key is refused, as the edits that need a
+        // document refuse it.
+        Ok(None) if cfg!(inf_canary_json_del_absent_refused) => {
+            return reply.decline(ReplyError::Line(MISSING_KEY));
+        }
         Ok(None) => return answer(reply, |reply| reply.int(0)),
         Err(error) => return reply.decline(ReplyError::Op(error)),
     };

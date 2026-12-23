@@ -1416,6 +1416,63 @@ mod tests {
         CkptCell::new(fs.clone(), dirs.ckpt, 0, CkptConfig::default()).expect("cell")
     }
 
+    /// A checkpoint directory of the named image, four stale ones and an
+    /// orphan of a cut, listed as a publish lists it: five files are owed.
+    fn swap_with_five_owed(fs: &SimDisk) -> ManifestCell<SimDisk> {
+        let dirs = create_cell_dirs(fs, Path::new("data/shard-0")).expect("dirs");
+        for name in (1..=5).map(ick_file_name).chain([ick_staging_file_name(6)]) {
+            let _ = fs.create_segment(&dirs.ckpt.join(name), 0).expect("a file");
+        }
+        let id = KeyHashId::from_u64(7);
+        let mut swap = ManifestCell::new(fs.clone(), dirs.log, dirs.ckpt, 0, id, None);
+        swap.named_ckpt = Some(5);
+        swap.fill_gc_queue();
+        swap
+    }
+
+    fn icks(fs: &SimDisk) -> Vec<String> {
+        fs.list_dir(Path::new("data/shard-0/ckpt")).expect("dir")
+    }
+
+    /// Every file a publish finds stale goes, a slice's budget at a time, and
+    /// the named image stays: one left behind would stand until a boot.
+    #[test]
+    fn every_stale_image_goes_and_the_named_one_stays() {
+        let fs = SimDisk::new();
+        let mut swap = swap_with_five_owed(&fs);
+        assert_eq!(icks(&fs).len(), 6, "VACUOUS: nothing is stale");
+        let (mut slices, mut left) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            slices.push(swap.gc_slice(MAX_UNLINKS_PER_SLICE, None));
+            left.push(icks(&fs).len());
+        }
+        assert_eq!((slices, left), (vec![2, 2, 1, 0], vec![4, 2, 1, 1]));
+        assert_eq!(icks(&fs), vec![ick_file_name(5)]);
+    }
+
+    /// A full control queue ends the slice and loses no file: each one it
+    /// refused goes once there is room.
+    #[test]
+    fn a_full_control_queue_keeps_every_stale_image_owed() {
+        let fs = SimDisk::new();
+        let mut swap = swap_with_five_owed(&fs);
+        let cells = inf_foundation::CellCount::new(1).expect("one cell");
+        let (control, mut inbox, _issuers, _tier) =
+            crate::ControlHandle::detached::<SimDisk>(cells, 0).expect("an empty catalog boots");
+        let filler = || DueUnlink::of("data/no-file".into());
+        while control.request_unlink(filler()) {}
+        for _ in 0..3 {
+            assert_eq!(swap.gc_slice(MAX_UNLINKS_PER_SLICE, Some(&control)), 0);
+        }
+        assert_eq!((swap.gc_queue.len(), swap.stats.ick_orphans_removed), (5, 0));
+        for _ in 0..3 {
+            inbox.drain(&fs, Path::new("data")).expect("no catalog request is queued");
+            swap.gc_slice(MAX_UNLINKS_PER_SLICE, Some(&control));
+        }
+        inbox.drain(&fs, Path::new("data")).expect("no catalog request is queued");
+        assert_eq!(icks(&fs), vec![ick_file_name(5)]);
+    }
+
     /// ADR-0178 D5: a pending block's wait is its age on the cell's clock,
     /// not at its last offer — a slice that makes no offer still ages it —
     /// and the longest ended wait survives the next block.
