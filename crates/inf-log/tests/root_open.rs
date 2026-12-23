@@ -5,7 +5,9 @@
 //! names for that file. Red: a tear refused, rot cut, or a frame cut by a
 //! window's end read as torn.
 
-use inf_log::limits::{ROOT_BEHIND_READS_MAX, ROOT_FRAME_BYTES_MAX, ROOT_OWN_FRAME_BYTES};
+use inf_log::limits::{
+    ROOT_BEHIND_READS_MAX, ROOT_FRAME_BYTES_MAX, ROOT_OPEN_SCAN_BYTES_SLICE, ROOT_OWN_FRAME_BYTES,
+};
 use inf_log::root::{
     FailedFrame, OpenRefused, RootDecodeError, RootEpoch, RootFileRead, RootKeptFrame,
     RootOpenRead, RootReadStep, RootWants, Stated,
@@ -86,13 +88,20 @@ fn root_to(end: usize) -> Vec<u8> {
 
 /// Reads `file` to its verdict, each window as the read asks it.
 fn read(file: &[u8]) -> Result<RootFileRead, OpenRefused> {
+    read_in_steps(file).0
+}
+
+/// The verdict on `file`, and the steps it took.
+fn read_in_steps(file: &[u8]) -> (Result<RootFileRead, OpenRefused>, usize) {
     let mut step = RootOpenRead::begin(file.len() as u64);
     let mut window: &[u8] = &[];
+    let mut steps = 0;
     loop {
         let read = match step {
-            RootReadStep::Ended(end) => return end,
+            RootReadStep::Ended(end) => return (end, steps),
             RootReadStep::More(read) => read,
         };
+        steps += 1;
         if let RootWants::Read(asked) = read.wants() {
             let at = asked.at as usize;
             assert_eq!(asked.bytes as usize, F.min(file.len() - at), "the row, or all that remain");
@@ -175,6 +184,9 @@ fn a_place_above_a_failed_frame_states_it_durable_or_is_passed() {
         Stated::Begun { at: p + 7 }
     );
     cut_at(&above(&head(p + 1, 9)), e);
+    // The first byte above `e` is a place.
+    let next = [&base[..e as usize], &[0][..], &head(e + 1, 9)[..]].concat();
+    assert_eq!(lost_block(&next, e), Stated::Begun { at: e + 1 });
     // A whole frame states what its header says: one past `e` is a lost
     // block, `e` itself says nothing of the frame at `e`.
     let whole = |durable| frame(1, durable, &[segment(3)]);
@@ -253,6 +265,37 @@ fn a_place_is_read_across_a_window_s_edge() {
     let p = (F + 1_000) as u64;
     assert_eq!(lost_block(&padded(F + 1_000, &head(p, 0)), e), Stated::Begun { at: p });
     cut_at(&padded(2 * F + 5, &head(p, 0)[..23]), e);
+}
+
+/// The first slice of places above `e` ends inside a head, at each of its
+/// bytes, its magic's three seams among them: the head is found.
+#[test]
+fn a_place_is_read_across_a_slice_s_edge() {
+    let (base, e) = failed_third();
+    let edge = e as usize + 1 + ROOT_OPEN_SCAN_BYTES_SLICE as usize;
+    for p in edge - 30..edge + 3 {
+        let mut file = base.clone();
+        file.resize(p, 0);
+        file.extend(head(p as u64, 0));
+        assert_eq!(lost_block(&file, e), Stated::Begun { at: p as u64 });
+    }
+}
+
+/// Above a failed frame a step ends at its slice of places, and at each
+/// checksum: sixteen slices of zeros and forty places summed are as many
+/// steps at least.
+#[test]
+fn a_step_above_a_failed_frame_is_bounded() {
+    let (mut file, e) = failed_third();
+    file.resize(file.len() + 16 * ROOT_OPEN_SCAN_BYTES_SLICE as usize, 0);
+    let (zeros, steps) = read_in_steps(&file);
+    assert_eq!(zeros.map(|read| read.end_bytes()), Ok(e));
+    assert!(steps > 16, "A STEP PASSED ITS SLICE: {steps}");
+    let (base, e) = failed_third();
+    let torn: Vec<u8> = (0..40).flat_map(|_| unsummed(e + 5)).collect();
+    let (summed, steps) = read_in_steps(&[base, torn].concat());
+    assert_eq!(summed.map(|read| read.end_bytes()), Ok(e));
+    assert!(steps > 40, "A STEP SUMMED TWO PLACES: {steps}");
 }
 
 #[test]

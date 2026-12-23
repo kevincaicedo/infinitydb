@@ -290,21 +290,19 @@ impl Prefix<'_> {
     /// Whether a `ckpt` of `section` ahead adds `object`: a file a commit
     /// took is named from its command.
     fn adds(&self, section: SectionId, object: ObjectRef) -> bool {
-        let added = |kept: &Kept, stated: &Stated| match *stated {
-            Stated::Ckpt { section: named, adds, .. } if named == section => {
-                adds.of(&kept.objects).binary_search(&object).is_ok()
-            }
-            Stated::Plain(_)
-            | Stated::Create { .. }
-            | Stated::Ckpt { .. }
-            | Stated::Drop { .. } => false,
-        };
-        self.ahead.iter().any(|kept| kept.edits.iter().any(|stated| added(kept, stated)))
+        let mut ahead = self.ahead.iter().filter_map(|kept| kept.adds_to(section));
+        ahead.any(|adds| adds.binary_search(&object).is_ok())
     }
 
-    /// The images the fold's `section` names, ascending.
+    /// The images the prefix's `section` names, ascending: the one the last
+    /// commit ahead adds, which drops every other, or the fold's. Read of
+    /// the fold alone, a second commit in one frame would leave the first
+    /// one's image named beside its own, and no later open takes two.
     fn images(&self, section: SectionId) -> impl Iterator<Item = ObjectRef> + '_ {
-        let named = self.fold.section(section).into_iter().flat_map(RootSection::objects);
+        let ahead = self.ahead.iter().rev().find_map(|kept| kept.adds_to(section));
+        let landed = self.fold.section(section).filter(|_| ahead.is_none());
+        let landed = landed.into_iter().flat_map(RootSection::objects);
+        let named = ahead.into_iter().flatten().copied().chain(landed);
         named.take_while(|object| object.kind == ObjectKind::Image)
     }
 }
@@ -417,6 +415,19 @@ impl Kept {
             let floor_unix_ms = commit.floor_unix_ms;
             self.edits.push(Stated::Ckpt { section, start, floor_unix_ms, adds, drops });
         });
+    }
+
+    /// What the batch's `ckpt` of `section` adds; `None` where it has none.
+    fn adds_to(&self, section: SectionId) -> Option<&[ObjectRef]> {
+        self.edits.iter().find_map(|stated| match *stated {
+            Stated::Ckpt { section: named, adds, .. } if named == section => {
+                Some(adds.of(&self.objects))
+            }
+            Stated::Plain(_)
+            | Stated::Create { .. }
+            | Stated::Ckpt { .. }
+            | Stated::Drop { .. } => None,
+        })
     }
 
     /// Keeps `objects`, which ascend strictly, as one list.
