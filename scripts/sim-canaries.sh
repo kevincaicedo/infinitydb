@@ -1593,6 +1593,9 @@ ordered_rows=(
   # The INF.QL cursor's text is RFC 4648 section 4 base64 (ADR-0142 A2.3). Planted, the
   # URL-safe alphabet: the known token's `++//` reads `--__`.
   "inf_canary_cursor_url_alphabet crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # The data directory's own entry is synced before `LOCK` is made (ADR-0243 D2). Planted, no
+  # parent is, so a cut after a first boot can take the directory with all in it.
+  "inf_canary_data_dir_unnamed crate-test inf-server lib a_stopped_boots_entry_is_synced_by_the_next LOCK over an entry a cut can take"
   # ADR-0216 D6: a REBUILD's apply lowers the veto and leaves the window until
   # the walk it starts ends. Planted, the apply opens the window.
   "inf_canary_ddl_apply_clears_window crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply lowers the veto and leaves the window"

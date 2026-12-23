@@ -305,7 +305,7 @@ pub fn directory_has_data(data_dir: &Path) -> io::Result<bool> {
 /// nobody else can be writing it), `fsync`, then `link(2)` onto the
 /// final name — atomic and **no-replace** by the kernel's contract —
 /// the temp unlinked, and the directory `fsync`. The directory is
-/// created if absent.
+/// the locked one.
 ///
 /// # Errors
 /// [`KeyHashError::Contended`] when a secret is already in place (the
@@ -314,8 +314,6 @@ pub fn directory_has_data(data_dir: &Path) -> io::Result<bool> {
 /// half-written secret must never be read back as one).
 #[allow(clippy::disallowed_types, reason = "boot: persisted key hash before serving")]
 pub fn create_key_hash(data_dir: &Path, hasher: KeyHasher) -> Result<(), KeyHashError> {
-    #[allow(clippy::disallowed_methods, reason = "boot: persisted key hash before serving")]
-    std::fs::create_dir_all(data_dir)?;
     let tmp = data_dir.join(format!("{KEY_HASH_FILE}.tmp"));
     let target = data_dir.join(KEY_HASH_FILE);
     #[allow(clippy::disallowed_methods, reason = "boot: persisted key hash before serving")]

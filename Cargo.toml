@@ -191,6 +191,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_cursor_epoch_only)',
     'cfg(inf_canary_cursor_magic_big_endian)',
     'cfg(inf_canary_cursor_url_alphabet)',
+    'cfg(inf_canary_data_dir_unnamed)',
     'cfg(inf_canary_ddl_apply_clears_window)',
     'cfg(inf_canary_ddl_apply_keeps_asked)',
     'cfg(inf_canary_ddl_apply_keeps_asked_with_veto)',
