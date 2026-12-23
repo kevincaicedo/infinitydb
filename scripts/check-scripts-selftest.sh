@@ -1452,6 +1452,36 @@ expect green "deny-list: the store names its own lookup" env INF_CHECK_ROOT="$ro
 search_plant inf-server '// The answer of TieredLookup is no recheck.'
 expect green "deny-list: a comment names the store's lookup" env INF_CHECK_ROOT="$root" $DENY
 
+# A boot applies a deadline, and commits its indexes, in one place each: the
+# line itself in its file, once. A marker with a reason admits none.
+boot_plant() { # the lines of crates/<$1>
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/$(dirname "crates/$1")"
+    printf '%s\n' "$2" >"$root/crates/$1"
+}
+deadline_call='store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;'
+commit_call='for row in sidecar.commit_ready(ks, reconciled) {'
+boot_plant inf-store/src/keyspace.rs "$deadline_call"
+expect green "deny-list: a boot's deadline is applied at its one place" env INF_CHECK_ROOT="$root" $DENY
+boot_plant inf-server/src/recover.rs "$commit_call"
+expect_output "deny-list: a boot's indexes commit at their one place, and it is counted" "1 of 2 boot calls" \
+    env INF_CHECK_ROOT="$root" $DENY
+while IFS='|' read -r file line; do
+    boot_plant "$file" "$line"
+    expect_red_because "deny-list: a second place in the boot: $file: $line" \
+        "a boot applies a deadline and commits its indexes in one place each" env INF_CHECK_ROOT="$root" $DENY
+done <<EOF
+inf-store/src/tiered_recover.rs|$deadline_call
+inf-store/src/keyspace.rs|$deadline_call // denylist-allow: a fixture reason
+inf-store/src/keyspace.rs|store.replay_expire_at(key, at, now)?;
+inf-server/src/ckpt.rs|$commit_call
+inf-server/src/recover.rs|let commit = inf_store::SidecarLoader::commit_ready;
+EOF
+boot_plant inf-store/src/keyspace.rs "$deadline_call
+$deadline_call"
+expect_red_because "deny-list: the deadline's line twice in its file" \
+    "crates/inf-store/src/keyspace.rs:2:" env INF_CHECK_ROOT="$root" $DENY
+
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
 pub fn ok() {}
