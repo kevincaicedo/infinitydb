@@ -465,7 +465,7 @@ mod tests {
         }
 
         fn check(&self) {
-            assert_eq!(self.table.chunks(), self.model.chunks);
+            assert_eq!(self.table.chunks(), self.model.chunks, "the chunks the table holds");
             assert_eq!(self.room(), self.model.room, "room for {} chunks", self.model.chunks);
             assert_eq!(self.table.headers.capacity() as u32, self.model.room);
             let held = self.table.bytes() + u64::from(self.model.chunks) * CHUNK_BYTES;
