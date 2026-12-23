@@ -85,7 +85,8 @@ fn curves() -> Vec<Curve> {
 pub fn table(unit: Unit, command: f64, readings: &[Reading]) -> String {
     let mut out = format!(
         "One command: {command:.0} {}. A walk is judged at {WIDE_ENTRIES:.0} entries.\n\n\
-         | curve | model | between the ends | at its far end | disposition |\n|---|---|---|---|---|\n",
+         | curve | model | between the ends | at its far end | disposition |\n\
+         |---|---|---|---|---|\n",
         unit.name()
     );
     out.push_str(&append_rows(unit, command, readings));
