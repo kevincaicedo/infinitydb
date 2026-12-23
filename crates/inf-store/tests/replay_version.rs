@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use inf_alloc::ArenaConfig;
 use inf_doc::apply::{ApplyOp, Number, apply};
 use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, HEADER_LEN, JsonParser, PathProgram, TapeDoc, encode_apply_op};
@@ -35,8 +36,12 @@ const ORIGIN_MS: u64 = 1_000;
 const KEYS: usize = 4;
 
 fn keyspace() -> Keyspace {
+    keyspace_in(ArenaConfig::default())
+}
+
+fn keyspace_in(arena: ArenaConfig) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default(), &census);
+    let mut ks = Keyspace::new(StoreConfig { arena, ..StoreConfig::default() }, &census);
     let spec = NsSpec {
         id: NS,
         name: b"docs".to_vec(),
@@ -602,4 +607,39 @@ fn a_record_at_its_deadlines_millisecond_is_replayed() {
     let mut node = history(&[document, string, Op::Pass(6), Op::Restart]).expect("one past it");
     let now = node.now();
     assert!(state(&mut node.ks, now).is_empty(), "both gone past it");
+}
+
+/// A deadline whose write the arena refuses fails the boot by name, as an
+/// image's does: a record that kept its image and lost its deadline would
+/// never expire. The deadline's bytes move some value sizes to the next size
+/// class, which asks the full arena for a slot.
+#[test]
+fn a_deadline_the_arena_refuses_fails_the_boot() {
+    const CHUNK: usize = 64 << 10;
+    let mut refused_deadlines = 0;
+    for len in (1000..1100).step_by(4) {
+        let arena = ArenaConfig { chunk_size: CHUNK, max_resident: Some(CHUNK) };
+        let mut ks = keyspace_in(arena);
+        let value = vec![b'v'; len];
+        let at_unix_ms = ORIGIN_MS + 1_000_000;
+        let now = Nanos::from_millis(ORIGIN_MS);
+        let mut apply = |ks: &mut Keyspace, record: &RecordView<'_>| {
+            drive_record(ks, record, now, ANCHOR, &mut NoSpill, u64::MAX)
+        };
+        for id in 0..1000 {
+            let key = format!("k{id:04}").into_bytes();
+            let image = RecordView::StringPostImage { ns: NS, key: &key, value: &value };
+            if apply(&mut ks, &image).is_err() {
+                break;
+            }
+            let deadline = RecordView::ExpireAt { ns: NS, at_unix_ms, key: &key };
+            if apply(&mut ks, &deadline).is_err() {
+                refused_deadlines += 1;
+                break;
+            }
+            let (_, stands) = state(&mut ks, now).remove(&key).expect("the image");
+            assert!(stands.is_some(), "len {len}: {id} stands with no deadline, in silence");
+        }
+    }
+    assert!(refused_deadlines > 0, "no deadline met a full arena");
 }
