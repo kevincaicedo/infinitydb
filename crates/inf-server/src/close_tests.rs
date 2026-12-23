@@ -5,13 +5,14 @@
 //! is handed and completes nothing it is not told to: a `Close` stays in
 //! flight until a test delivers its `Closed`.
 
+use core::num::NonZeroU64;
 use std::cell::RefCell;
 
 use super::conn::StepAt;
-use super::stream_budget::StallMs;
+use super::stream_budget::{At, Owes, StallMs};
 use super::*;
 use inf_alloc::{BufferPool, LeaseKind};
-use inf_fabric::{Mesh, MeshConfig};
+use inf_fabric::{Chunk, FabricToken, Mesh, MeshConfig, StreamId, StreamResult};
 use inf_foundation::time::VirtualClock;
 use inf_runtime::{BackendDriver, Capabilities, CellLoop, LoopConfig, SubmitStats, Wait};
 use inf_store::StoreConfig;
@@ -905,6 +906,36 @@ fn a_client_is_live_for_three_periods_after_each_offer() {
         assert!(!live(&rig, offered + 6_000), "offered-silent");
         send_completed(&rig, offered + 7_000);
         assert!(live(&rig, offered + 7_000), "it took the send");
+    }
+}
+
+/// A connection whose output ends in a frame cut short sends no more replies, so a stream that
+/// waits there is not kept (ADR-0249 D9), where one of a connection that sends is.
+#[test]
+fn a_cut_connections_waiting_stream_is_not_kept() {
+    let producer = CellId(1);
+    for (cut, keeps) in [(false, 1), (true, 0)] {
+        let rig = Rig::admitted();
+        let mut wanted = 0;
+        on_conn(&rig, |conn| {
+            let taken = conn.streams.take().expect("an entry is free");
+            let id = StreamId { request_token: FabricToken(1), owner_generation: NonZeroU64::MIN };
+            let (_entry, first) = conn.streams.open(taken, id, producer, true);
+            let _ = first.told();
+            let (index, step) = conn.streams.next_step(producer, true).expect("its first step");
+            conn.streams.staged(index, step);
+            let chunk = StreamResult::Chunk(Chunk::new(false, b"x").expect("one byte"));
+            let at = At { sends: true, stall: StallMs::new(0) };
+            let landed = conn.streams.deliver(index, (id, 0), chunk, at);
+            assert_eq!(landed.map(Owes::told), Some(None), "a chunk in hand asks for nothing");
+            if cut {
+                conn.cut_output();
+            }
+            conn.want_keeps(StallMs::new(2_000), |owes| {
+                wanted += u32::from(owes.told().is_some());
+            });
+        });
+        assert_eq!(wanted, keeps, "cut-is-kept: cut {cut}");
     }
 }
 
