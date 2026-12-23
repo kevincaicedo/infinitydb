@@ -1504,6 +1504,10 @@ pub struct DurableReport {
     /// sweep whose cells never recycled proves nothing about the rule.
     pub segments_recycled: u64,
     pub recycle_misses: u64,
+    /// Write-throughs that committed an extent of their own
+    /// ([`SimDisk::throughs_unmapped`]): 0, since every life of these
+    /// scenarios begins behind a power cut (ADR-0253 D4).
+    pub throughs_unmapped: u64,
     pub recycle_fallbacks: u64,
     /// Preallocs that found the pool non-empty (neither a miss nor a
     /// space failure), both lives (ADR-0090 A16/A17): the precondition

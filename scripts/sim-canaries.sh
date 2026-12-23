@@ -3653,6 +3653,11 @@ ordered_rows=(
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter an_over_vetoed_served_index_keeps_its_bit an Over-vetoed served index's write was admitted"
   # Planted, the gate hook's sweep takes it from a kept builder, which stops counting.
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_hook_sweep_keeps_the_kept_builder_counted a write the kept builder cannot hold admitted after the hook's sweep"
+  # ADR-0253 D1: a barrier makes durable what stood on its file when it was sent, and the
+  # ledger credits it with that prefix alone. Planted, a sync is credited with the prefix
+  # written at its end, so a frame that landed while it was at the device is acknowledged under
+  # it, and the cut at this seed takes an acknowledged `always` write.
+  "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee0030"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
@@ -3677,6 +3682,13 @@ ordered_rows=(
   # bound against the class's slots: two censuses of one cell mint equal instances (ADR-0194
   # D5). Planted, the bound is skipped, and another executor's id reads past the header array.
   "inf_canary_task_id_index_unbounded crate-test inf-runtime test:executor an_id_another_class_minted_past_this_class_is_stale a header's index lies in its array"
+  # ADR-0253 D4: the rotor writes through behind its zero-fill's barrier alone. Planted, a
+  # sparse segment is taken for a pre-zeroed one, and each of its frames commits an extent.
+  "inf_canary_through_into_holes crate-test inf-log test:direct_segments a_rotor_writes_through_into_a_hole_only_behind_a_kill a frame written through into a hole"
+  "inf_canary_through_into_holes m2-durable WRITE-THROUGH-UNMAPPED --seed 0xd5ee0001"
+  # ADR-0253 D3: the simulated disk makes a write-through durable with its own mapping and
+  # nothing beside it. Planted, it takes the file's other volatile writes with it.
+  "inf_canary_through_takes_neighbour crate-test inf-log test:direct_segments sim_write_through_covers_no_write_beside_it a write-through took its neighbour"
   # A tier flush that wedges ends the R3-exit legs (ADR-0240 A1.4): at the first -STALLED where every
   # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
   # round and no other.
