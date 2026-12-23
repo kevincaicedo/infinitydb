@@ -2642,6 +2642,22 @@ fn a_commit_over_an_active_file_names_it_sealed_and_whole() {
     assert_eq!(table.tier_manifest(16, &t.flush).files, section.files, "the commit leaves it");
 }
 
+/// A refused flush no commit waits for is tried again at the next pass
+/// (ADR-0063 D4), and is no refusal of a seal.
+#[test]
+fn a_refused_flush_no_commit_waits_for_is_tried_at_the_next_pass() {
+    let (mut cell, mut ks, mut admission, _) = active_file_under_a_walk();
+    fill_more(ks.tiered_store_mut(NsId(16)).expect("materialized"), "refused", 2);
+    let retries_before = cell.flush_stats.write_retries;
+    let (writes, ..) = seal_pass(&mut cell, &mut ks, &mut admission, 0, Some(0));
+    assert!(writes > 0, "VACUOUS: nothing was refused");
+    let (writes, ..) = seal_pass(&mut cell, &mut ks, &mut admission, 1, None);
+    assert_eq!(cell.flush_stats.write_retries, retries_before + 1, "engagement: one retry");
+    assert!(writes > 0, "the retry is offered at the pass that reads the refusal");
+    assert_eq!(cell.commit_seals_owed(), 0, "no commit asked");
+    assert_eq!(cell.commit_seal_refused(), None, "a flush's refusal is not a seal's");
+}
+
 /// A seal whose write fails keeps its commit waiting, names its refusal, and
 /// lands by the round's retry, which the back-off holds: nothing of the round
 /// is offered meanwhile, and the unit names the file once the retried round's
@@ -2653,6 +2669,7 @@ fn a_failed_seal_write_holds_the_commit_until_its_retry_lands() {
     let retries_before = cell.flush_stats.write_retries;
     assert_eq!(cell.commit_seal_refused(), None, "nothing is refused before a write is");
     seal_pass(&mut cell, &mut ks, &mut admission, 0, Some(0));
+    let waited = cell.flush_stats.group_wait_us_max;
     // The pass after the refusal reads it; the retry then waits its slices.
     let hold = u64::from(RETRY_BACKOFF_SLICES);
     for index in 1..=hold {
@@ -2663,6 +2680,7 @@ fn a_failed_seal_write_holds_the_commit_until_its_retry_lands() {
     }
     let (writes, ..) = seal_pass(&mut cell, &mut ks, &mut admission, hold + 1, None);
     assert!(writes > 0, "the back-off over, the retry is offered");
+    assert_eq!(cell.flush_stats.group_wait_us_max, waited, "a back-off is no wait for the budget");
     for index in hold + 2..hold + 8 {
         seal_pass(&mut cell, &mut ks, &mut admission, index, None);
     }
