@@ -12,7 +12,7 @@ use inf_alloc::{BufferPool, LeaseKind};
 use inf_foundation::FileOffset;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
-use inf_log::fs::sim::BarrierKind;
+use inf_log::fs::sim::{BarrierKind, SyncMark};
 use inf_runtime::{
     AcceptFailure, BackendDriver, Capabilities, CellMemory, Completion, CompletionResult,
     CompletionToken, HoldsRing, IoClass, IoOp, LoopSeal, OwnerHold, Pinned, RawFd, StableBytes,
@@ -601,7 +601,7 @@ pub struct SimDriver {
     /// once at its hold, submission order: each is submitted at the first
     /// driver entry after its hold lifts, ahead of that entry's own ops, and
     /// is observed and drawn only then.
-    held_syncs: Vec<(BarrierKind, IoOp)>,
+    held_syncs: Vec<HeldBarrier>,
     /// Tier reads the disk holds ([`SimDisk::hold_reads`]), submission
     /// order: each is submitted at the first driver entry after its hold
     /// lifts, ahead of that entry's own ops.
@@ -626,15 +626,16 @@ pub struct SimDriver {
 /// One deferred op: applied AND completed only once the virtual clock
 /// passes `due` — during the service window the bytes stay volatile, so
 /// a power cut eats them (the honest-stall invariant). Dir-vs-file
-/// routing happens at release time via `driver_fdatasync`, which already
-/// branches on dir fds. A write-through barrier (ADR-0086 D8) carries its
+/// routing happens at release time via `driver_fdatasync_sent`, which
+/// already branches on dir fds. A write-through barrier (ADR-0086 D8) carries its
 /// payload: the bytes reach the disk at `due`, never earlier — a cut
 /// inside the service window loses the whole frame, exactly the un-acked
 /// shape the oracle must tolerate. A plain write (ADR-0087 D7) lands in
 /// the volatile layer at `due`; its linked fsync, if any, is scheduled on
 /// the flush timeline only then (`IO_LINK`: the sync starts after the
-/// write), so a standalone fdatasync issued *earlier* can run before the
-/// write lands — the coverage hole the drain rule exists for.
+/// write), so a standalone fdatasync issued *earlier* does not cover the
+/// write, whichever of the two ends first — the coverage hole the drain
+/// rule exists for.
 #[derive(Debug)]
 struct PendingSync {
     due: Nanos,
@@ -645,7 +646,11 @@ struct PendingSync {
 
 #[derive(Debug)]
 enum PendingKind {
-    Fsync,
+    /// A sync at the device: it covers what stood on its fd when it was sent,
+    /// and nothing that lands before its due.
+    Fsync {
+        sent: SyncMark,
+    },
     WriteThrough {
         offset: FileOffset,
         data: StableBytes,
@@ -835,8 +840,8 @@ impl SimDriver {
     /// product counter.
     pub fn held_barriers(&self) -> HeldBarriers {
         let mut held = HeldBarriers::default();
-        for (kind, _) in &self.held_syncs {
-            match kind {
+        for barrier in &self.held_syncs {
+            match barrier.kind {
                 BarrierKind::Standalone => held.standalone += 1,
                 BarrierKind::Linked => held.linked += 1,
                 BarrierKind::WriteThrough => held.write_through += 1,
@@ -859,12 +864,12 @@ impl SimDriver {
     pub fn io_in_flight_named(&self, named: fn(&std::path::Path) -> bool) -> bool {
         let Some(disk) = self.disk.as_ref() else { return false };
         let pending = self.pending_syncs.iter().filter(|pending| match pending.kind {
-            PendingKind::Fsync | PendingKind::WriteThrough { .. } | PendingKind::Write { .. } => {
-                true
-            }
+            PendingKind::Fsync { .. }
+            | PendingKind::WriteThrough { .. }
+            | PendingKind::Write { .. } => true,
             PendingKind::Read { .. } => false,
         });
-        let held = self.held_syncs.iter().filter_map(|(_, op)| barrier_fd(op));
+        let held = self.held_syncs.iter().filter_map(|held| barrier_fd(&held.op));
         let mut fds = pending.map(|pending| pending.fd).chain(held);
         fds.any(|fd| disk.fd_named(fd, named))
     }
@@ -928,6 +933,17 @@ fn barrier_fd(op: &IoOp) -> Option<RawFd> {
     Some(*fd)
 }
 
+/// A barrier op the disk keeps from the device until its hold lifts: the kind
+/// it was held as, and the mark of its submission. A standalone sync is sent
+/// when the loop submits it, however long the device then takes: no write
+/// that lands while it is held is under it.
+#[derive(Debug)]
+struct HeldBarrier {
+    kind: BarrierKind,
+    sent: SyncMark,
+    op: IoOp,
+}
+
 /// Whether the disk holds `op`, a barrier of `kind`, now: the armed hold's
 /// scope admits the kind, on a file the hold names. With no hold armed the
 /// disk reads nothing more.
@@ -942,30 +958,32 @@ fn held_now(disk: &SimDisk, kind: BarrierKind, op: &IoOp) -> bool {
 /// disk not at all.
 fn hold_or_pass(
     disk: Option<&SimDisk>,
-    held_syncs: &mut Vec<(BarrierKind, IoOp)>,
+    held_syncs: &mut Vec<HeldBarrier>,
     op: IoOp,
 ) -> Option<IoOp> {
     let (Some(disk), Some(kind)) = (disk, barrier_of(&op)) else { return Some(op) };
     if !held_now(disk, kind, &op) {
         return Some(op);
     }
-    held_syncs.push((kind, op));
+    held_syncs.push(HeldBarrier { kind, sent: disk.sync_mark(), op });
     None
 }
 
 /// Moves every held barrier op whose hold has lifted, or whose fd has
 /// closed, to the front of `ops`, in submission order, so the driver entry
-/// submits it first. Each is read by the kind it was held as. A free
+/// submits it first. Each is read by the kind it was held as. Returns each
+/// released standalone sync's token with the mark it was sent at. A free
 /// function over the fields, so the drain's `net` borrow stays disjoint.
 fn release_held_syncs(
     disk: Option<&SimDisk>,
-    held_syncs: &mut Vec<(BarrierKind, IoOp)>,
+    held_syncs: &mut Vec<HeldBarrier>,
     ops: &mut Vec<IoOp>,
-) {
-    let Some(disk) = disk else { return };
-    let still_held = |(kind, op): &(BarrierKind, IoOp)| held_now(disk, *kind, op);
+) -> Vec<(CompletionToken, SyncMark)> {
+    let mut sent = Vec::new();
+    let Some(disk) = disk else { return sent };
+    let still_held = |held: &HeldBarrier| held_now(disk, held.kind, &held.op);
     if held_syncs.iter().all(still_held) {
-        return;
+        return sent;
     }
     let mut released = Vec::new();
     let mut kept = Vec::with_capacity(held_syncs.len());
@@ -973,11 +991,15 @@ fn release_held_syncs(
         if still_held(&held) {
             kept.push(held);
         } else {
-            released.push(held.1);
+            if let IoOp::Fdatasync { token, .. } = held.op {
+                sent.push((token, held.sent));
+            }
+            released.push(held.op);
         }
     }
     *held_syncs = kept;
     ops.splice(0..0, released);
+    sent
 }
 
 /// Moves every held tier read whose hold has lifted to the front of `ops`,
@@ -1443,8 +1465,8 @@ impl BackendDriver for SimDriver {
                         if let Some(sync) = linked {
                             if written {
                                 let due = disk.schedule_fsync(now.0).map(Nanos).unwrap_or(now);
-                                let pending =
-                                    PendingSync { due, fd, token: sync, kind: PendingKind::Fsync };
+                                let kind = PendingKind::Fsync { sent: disk.sync_mark() };
+                                let pending = PendingSync { due, fd, token: sync, kind };
                                 defer(&mut self.pending_syncs, pending);
                             } else {
                                 out.push(Completion {
@@ -1469,8 +1491,10 @@ impl BackendDriver for SimDriver {
                     }
                     // Plant::FsyncLies (ADR-0021 D4) holds here too: Synced
                     // without the flush — the canary the oracle must catch.
-                    PendingKind::Fsync if net.plant == Plant::FsyncLies => CompletionResult::Synced,
-                    PendingKind::Fsync => match disk.driver_fdatasync(fd) {
+                    PendingKind::Fsync { .. } if net.plant == Plant::FsyncLies => {
+                        CompletionResult::Synced
+                    }
+                    PendingKind::Fsync { sent } => match disk.driver_fdatasync_sent(fd, sent) {
                         Ok(()) => CompletionResult::Synced,
                         Err(_) => CompletionResult::Error { errno: libc::EIO, buf: None },
                     },
@@ -1486,7 +1510,7 @@ impl BackendDriver for SimDriver {
         // Reused backing storage: the drain below may push deferred
         // syncs, which needs `self` free of the `ops` borrow.
         let mut ops = core::mem::take(&mut self.ops);
-        release_held_syncs(self.disk.as_ref(), &mut self.held_syncs, &mut ops);
+        let released = release_held_syncs(self.disk.as_ref(), &mut self.held_syncs, &mut ops);
         release_held_reads(self.disk.as_ref(), &mut self.held_reads, &mut ops);
         for op in ops.drain(..) {
             let Some(op) = hold_or_pass(self.disk.as_ref(), &mut self.held_syncs, op) else {
@@ -1610,15 +1634,9 @@ impl BackendDriver for SimDriver {
                                 // fsync defers to its drawn completion
                                 // time — flush AND CQE together, above.
                                 if let Some(due) = self.schedule_sync(disk) {
-                                    defer(
-                                        &mut self.pending_syncs,
-                                        PendingSync {
-                                            due,
-                                            fd,
-                                            token: sync,
-                                            kind: PendingKind::Fsync,
-                                        },
-                                    );
+                                    let kind = PendingKind::Fsync { sent: disk.sync_mark() };
+                                    let pending = PendingSync { due, fd, token: sync, kind };
+                                    defer(&mut self.pending_syncs, pending);
                                     continue;
                                 }
                                 // Plant::FsyncLies (ADR-0021 D4): report
@@ -1696,19 +1714,20 @@ impl BackendDriver for SimDriver {
                         .as_ref()
                         .expect("durable sim scenarios construct SimDriver::with_disk (M2-S18)");
                     self.observed.note(token, 0);
+                    // One the disk held was sent when it was submitted.
+                    let held = released.iter().find(|(released, _)| *released == token);
+                    let sent = held.map_or_else(|| disk.sync_mark(), |&(_, sent)| sent);
                     // Stall device (M2.5-S14): standalone fsyncs (barrier
                     // dirs, everysec ticks) defer exactly like linked ones.
                     if let Some(due) = self.schedule_sync(disk) {
-                        defer(
-                            &mut self.pending_syncs,
-                            PendingSync { due, fd, token, kind: PendingKind::Fsync },
-                        );
+                        let kind = PendingKind::Fsync { sent };
+                        defer(&mut self.pending_syncs, PendingSync { due, fd, token, kind });
                         continue;
                     }
                     let result = if net.plant == Plant::FsyncLies {
                         CompletionResult::Synced // the lying-fsync canary
                     } else {
-                        match disk.driver_fdatasync(fd) {
+                        match disk.driver_fdatasync_sent(fd, sent) {
                             Ok(()) => CompletionResult::Synced,
                             Err(_) => CompletionResult::Error { errno: libc::EIO, buf: None },
                         }

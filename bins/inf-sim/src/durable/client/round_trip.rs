@@ -6,9 +6,11 @@ use std::rc::Rc;
 
 use inf_foundation::rng::SplitMix64;
 use inf_foundation::time::VirtualClock;
-use inf_server::SimDisk;
+use inf_log::fs::sim::SimDisk;
 
-use super::{MiniClient, Node, STALL_STEPS, encode, reply_len};
+use super::MiniClient;
+use crate::durable::{Node, STALL_STEPS, encode};
+use crate::resp::reply_len;
 
 /// One command's reply and the tier reads its cell's sim driver took while
 /// the command was in flight ([`MiniClient::round_trip`]). Each reading is

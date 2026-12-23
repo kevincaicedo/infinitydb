@@ -63,6 +63,7 @@ mod audit;
 mod boot_shape;
 #[cfg(test)]
 mod ckpt_gate;
+mod client;
 mod commit;
 #[cfg(test)]
 mod idle;
@@ -76,7 +77,6 @@ mod mget_audit;
 mod park;
 #[cfg(test)]
 mod pool_wait;
-mod round_trip;
 mod run;
 mod second_life;
 mod stop_tick;
@@ -85,12 +85,12 @@ mod timers;
 #[cfg(test)]
 mod watermark;
 mod wedge_class;
+pub(crate) use client::{MiniClient, RoundTrip};
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
 pub(crate) use mget_audit::{
     DOCUMENT_REPLY_BUDGET_BYTES, MgetTally, audit_report, next_audit_command, with_reply_budget,
 };
 pub use mget_audit::{MgetAuditFold, MgetAuditReport, MgetAudits};
-pub(crate) use round_trip::RoundTrip;
 pub use run::run_durable_scenario;
 pub use stop_tick::StopTickReport;
 pub use tier_budget::{
@@ -1506,6 +1506,10 @@ pub struct DurableReport {
     /// sweep whose cells never recycled proves nothing about the rule.
     pub segments_recycled: u64,
     pub recycle_misses: u64,
+    /// Write-throughs that committed an extent of their own
+    /// ([`SimDisk::throughs_unmapped`]): 0, since every life of these
+    /// scenarios begins behind a power cut (ADR-0253 D4).
+    pub throughs_unmapped: u64,
     pub recycle_fallbacks: u64,
     /// Preallocs that found the pool non-empty (neither a miss nor a
     /// space failure), both lives (ADR-0090 A16/A17): the precondition
@@ -2763,69 +2767,6 @@ impl Node {
             total.2 += bytes;
         }
         total
-    }
-}
-
-/// A minimal sequential client for setup/audit: send one command, pump
-/// steps until its framed reply arrives (or a stall).
-pub(crate) struct MiniClient {
-    cell: usize,
-    fd: RawFd,
-    rx: Vec<u8>,
-}
-
-impl MiniClient {
-    pub(crate) fn connect(node: &mut Node, cell: usize) -> MiniClient {
-        let fd = node.nets[cell].borrow_mut().connect();
-        MiniClient { cell, fd, rx: Vec::new() }
-    }
-
-    pub(crate) fn call(
-        &mut self,
-        node: &mut Node,
-        rng: &mut SplitMix64,
-        clock: &Rc<VirtualClock>,
-        disk: &SimDisk,
-        step_ns_max: u64,
-        argv: &[&[u8]],
-    ) -> std::io::Result<Option<Vec<u8>>> {
-        node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
-        for _ in 0..STALL_STEPS {
-            node.step(rng, clock, disk, step_ns_max)?;
-            let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
-            self.rx.extend_from_slice(&bytes);
-            if let Some(n) = reply_len(&self.rx) {
-                let reply: Vec<u8> = self.rx.drain(..n).collect();
-                return Ok(Some(reply));
-            }
-        }
-        Ok(None) // stall — the caller records the verdict
-    }
-
-    /// Sends `argv` without awaiting its reply — for commands that must
-    /// be in flight together with another connection's (the M4.5-S37
-    /// overlapping-drain row); the caller steps the node and
-    /// [`recv`](Self::recv)s.
-    pub(crate) fn send(&mut self, node: &mut Node, argv: &[&[u8]]) {
-        node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
-    }
-
-    /// The cell the client is connected to.
-    pub(crate) fn cell(&self) -> usize {
-        self.cell
-    }
-
-    /// Closes the client's socket with any reply unread: a disconnect.
-    pub(crate) fn close(self, node: &mut Node) {
-        node.nets[self.cell].borrow_mut().client_close(self.fd);
-    }
-
-    /// One framed reply if it has arrived (no stepping).
-    pub(crate) fn recv(&mut self, node: &mut Node) -> Option<Vec<u8>> {
-        let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
-        self.rx.extend_from_slice(&bytes);
-        let n = reply_len(&self.rx)?;
-        Some(self.rx.drain(..n).collect())
     }
 }
 

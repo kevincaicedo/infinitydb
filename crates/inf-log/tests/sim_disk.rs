@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use inf_foundation::FileOffset;
+use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_log::fs::sim::{SimDisk, SimDiskConfig};
 use inf_log::fs::{SegmentFile, SegmentFs};
 
@@ -523,37 +524,262 @@ fn a_barrier_that_marks_its_writes_clean_is_not_mended_by_the_next() {
     }
 }
 
-/// A barrier over a truncated file images it whole, which would write the bytes
-/// a failed one marked clean. The model refuses that, and only that: not where
-/// the failed barrier had nothing to write, nor behind a cut that took them.
+/// A scenario disarms after its oracle: every fault it armed is counted, and
+/// none is left for a later phase.
 #[test]
-fn a_truncated_file_with_clean_unwritten_bytes_is_refused() {
+fn clearing_the_faults_counts_and_disarms_each_kind() {
+    use inf_log::fs::sim::DeviceFault::{ReadEio, SyncEio, SyncEioClean, WriteEio};
+    let disk = disk();
+    let name = path("armed");
+    let mut file = disk.create_segment(&name, 0).expect("create");
+    for (count, fault) in (1..).zip([ReadEio, WriteEio, SyncEio, SyncEioClean]) {
+        disk.inject(&name, fault, count).expect("armed");
+        assert_eq!(disk.clear_faults(), count, "{fault:?}");
+    }
+    file.write_at(0, b"kept").expect("no write fault is left");
+    file.sync_data().expect("no sync fault is left");
+    file.read_at(0, &mut [0; 4]).expect("no read fault is left");
+    assert_eq!((disk.faults_fired(), disk.clear_faults()), (0, 0));
+}
+
+/// A barrier over a truncated file writes no byte a failed one marked clean:
+/// the length stands and the bytes read back as zeros after a cut.
+#[test]
+fn a_truncated_files_barrier_writes_no_byte_marked_clean() {
     use inf_log::fs::sim::DeviceFault;
-    let truncated_barrier = |unwritten: bool, cut: bool| {
-        let disk = SimDisk::new();
-        disk.create_dir_all(Path::new(DIR)).expect("dirs");
-        let name = path("clean");
-        let mut file = disk.create_meta(&name).expect("create");
-        disk.sync_dir(Path::new(DIR)).expect("its name");
-        file.write_at(0, b"kept").expect("write");
-        file.sync_data().expect("a good barrier");
-        if unwritten {
-            file.write_at(4, b"lost").expect("write");
-        }
-        disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
-        assert!(file.sync_data().is_err(), "the fault");
-        if cut {
-            drop(file);
-            disk.power_cut(1);
-            file = disk.open_write(&name).expect("its name survives");
-        }
-        file.truncate(2).expect("truncate");
-        file.sync_data().expect("a barrier over the truncated file");
-        assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"ke"[..]));
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let name = path("clean");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"kept").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.write_at(4, b"lost").expect("write");
+    disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
+    assert!(file.sync_data().is_err(), "the fault");
+    file.truncate(6).expect("truncate");
+    file.sync_data().expect("a barrier over the truncated file");
+    assert_eq!(disk.contents(&name).as_deref(), Some(&b"keptlo"[..]), "a reader is served");
+    assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"kept\0\0"[..]));
+}
+
+/// The bytes of `name` a cut leaves, over many draws, with no repeat.
+fn cuts(disk: &SimDisk, name: &Path) -> std::collections::BTreeSet<Vec<u8>> {
+    (0..256).filter_map(|draw| disk.cut_copy(draw).contents(name)).collect()
+}
+
+/// A barrier covers the writes that stood on its file when it was sent
+/// (`fsync(2)`): one that lands while it is at the device is lost or kept by
+/// the cut's draw until another barrier, and a write before it is in every
+/// image.
+#[test]
+fn a_barrier_covers_no_write_made_since_it_was_sent() {
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let name = path("late");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"before").expect("write");
+    let sent = disk.sync_mark();
+    file.write_at(6, b" after").expect("write");
+    disk.driver_fdatasync_sent(file.raw_fd().expect("a sim fd"), sent).expect("the barrier's end");
+    let images = [b"before".to_vec(), b"before after".to_vec()];
+    assert_eq!(cuts(&disk, &name), images.clone().into());
+    disk.driver_fdatasync(file.raw_fd().expect("a sim fd")).expect("another barrier");
+    assert_eq!(cuts(&disk, &name), images[1..].iter().cloned().collect());
+}
+
+/// A directory's barrier covers the names made before it was sent, and no
+/// name made while it was at the device.
+#[test]
+fn a_directorys_barrier_covers_no_name_made_since_it_was_sent() {
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let dir = disk.open_dir(Path::new(DIR)).expect("the directory's handle");
+    let _before = disk.create_meta(&path("before")).expect("create");
+    let sent = disk.sync_mark();
+    let _after = disk.create_meta(&path("after")).expect("create");
+    disk.driver_fdatasync_sent(dir.raw_fd().expect("a sim fd"), sent).expect("the barrier's end");
+    assert!(disk.name_durable(&path("before")) && !disk.name_durable(&path("after")));
+    let kept = |name: &str| {
+        let name = path(name);
+        (0..64).filter(|&draw| disk.cut_copy(draw).contents(&name).is_some()).count()
     };
-    truncated_barrier(false, false);
-    truncated_barrier(true, true);
-    let refused = std::panic::catch_unwind(|| truncated_barrier(true, false));
-    let why = refused.expect_err("the model wrote bytes the kernel holds clean");
-    assert!(why.downcast_ref::<&str>().is_some_and(|why| why.contains("no model")), "{why:?}");
+    assert_eq!(kept("before"), 64);
+    assert!((1..64).contains(&kept("after")), "the cut draws the later name");
+    disk.driver_fdatasync(dir.raw_fd().expect("a sim fd")).expect("another barrier");
+    assert!(disk.name_durable(&path("after")));
+}
+
+/// A truncate no barrier covers is kept by some cuts and lost by others, and
+/// a write made before it lands past the new length only where it is lost.
+#[test]
+fn a_cut_draws_a_truncate_no_barrier_covers() {
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let name = path("cut");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"kept").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.write_at(4, b"tail").expect("write");
+    file.truncate(2).expect("truncate");
+    let images = [&b"ke"[..], b"kept", b"kepttail"].map(<[u8]>::to_vec);
+    assert_eq!(cuts(&disk, &name), images.into());
+    file.sync_data().expect("a barrier over the truncate");
+    assert_eq!(cuts(&disk, &name), [b"ke".to_vec()].into());
+}
+
+/// Writes a failed barrier marked clean leave the length the last of them
+/// gave the file, and none of their bytes, behind the next barrier.
+#[test]
+fn writes_marked_clean_leave_the_length_they_reached() {
+    use inf_log::fs::sim::DeviceFault;
+    let disk = disk();
+    let name = path("clean");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"kept").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.write_at(4, b"ab").expect("write");
+    file.write_at(6, b"cdef").expect("write");
+    disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
+    assert!(file.sync_data().is_err(), "the fault");
+    file.sync_data().expect("the next barrier");
+    assert_eq!(cuts(&disk, &name), [b"kept\0\0\0\0\0\0".to_vec()].into());
+}
+
+/// Of two truncates no barrier covers a cut keeps none, the first or both,
+/// never the second alone, and neither bounds a write made after it.
+#[test]
+fn a_cut_keeps_a_prefix_of_the_truncates() {
+    let disk = disk();
+    let name = path("twice");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"abcdef").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.truncate(4).expect("truncate");
+    file.truncate(1).expect("truncate");
+    let lengths = [&b"abcdef"[..], b"abcd", b"a"].map(<[u8]>::to_vec);
+    assert_eq!(cuts(&disk, &name), lengths.clone().into());
+    file.write_at(2, b"xy").expect("write");
+    let written = [&b"abxyef"[..], b"abxy", b"a\0xy"].map(<[u8]>::to_vec);
+    assert_eq!(cuts(&disk, &name), lengths.into_iter().chain(written).collect());
+}
+
+/// Writes no barrier covers reach media in any order: of three that overlap,
+/// the middle one is seen on top, below, and between the others.
+#[test]
+fn a_cut_lands_overlapping_writes_in_any_order() {
+    let disk = disk();
+    let name = path("order");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"aa").expect("write");
+    file.write_at(1, b"bbb").expect("write");
+    file.write_at(3, b"cc").expect("write");
+    let images = cuts(&disk, &name);
+    for order in [&b"abbbc"[..], b"aabcc", b"abbcc", b"aabbc"] {
+        assert!(images.contains(order), "no cut left {}", String::from_utf8_lossy(order));
+    }
+}
+
+/// One effect of the history below, with the value its bytes take.
+#[derive(Clone, Copy)]
+enum Made {
+    Plain { from: u64, to: u64, byte: u8 },
+    Through { from: u64, to: u64, byte: u8 },
+    Truncate { len: u64 },
+}
+
+/// What a cut may leave at `at`: each effect's value in turn, alone from the
+/// last one a barrier or its own write-through made durable, beside every
+/// later one. Read off the history, not off the disk's queue; 0 is also a byte
+/// the file does not reach.
+fn values_a_cut_may_leave(history: &[(Made, bool)], at: u64) -> Vec<u8> {
+    let mut values = vec![0];
+    for &(made, covered) in history {
+        let (value, durable) = match made {
+            Made::Plain { from, to, byte } if (from..to).contains(&at) => (byte, covered),
+            Made::Through { from, to, byte } if (from..to).contains(&at) => (byte, true),
+            Made::Truncate { len } if len <= at => (0, covered),
+            Made::Plain { .. } | Made::Through { .. } | Made::Truncate { .. } => continue,
+        };
+        if durable {
+            values.clear();
+        }
+        values.push(value);
+    }
+    values
+}
+
+/// A cut keeps every durable byte and invents none, over plain writes,
+/// write-throughs and truncates with up to three barriers out at once, ended
+/// in any order; and over the draws it leaves each value the history allows.
+#[test]
+fn a_cut_leaves_only_what_the_history_allows() {
+    const SPAN: u64 = 4096;
+    let (mut allowed, mut seen) = (0usize, 0usize);
+    for seed in 0..48u64 {
+        let mut rng = SplitMix64::new(seed ^ 0xC07_0000);
+        let disk = disk();
+        let name = path("seg-000000.ilog");
+        let mut file = disk.create_segment(&name, 0).expect("create");
+        disk.sync_dir(Path::new(DIR)).expect("dir barrier");
+        let fd = file.raw_fd().expect("sim fd");
+        let mut history: Vec<(Made, bool)> = Vec::new();
+        let mut sent = Vec::new();
+        for step in 0..60u32 {
+            let from = 256 * rng.next_below(12);
+            let to = (from + 256 * (1 + rng.next_below(4))).min(SPAN);
+            let byte = 1 + (history.len() % 255) as u8;
+            let data = vec![byte; (to - from) as usize];
+            let offset = FileOffset::new(from).expect("in range");
+            match rng.next_below(9) {
+                0..=2 => {
+                    disk.driver_write_at(fd, offset, &data).expect("plain");
+                    history.push((Made::Plain { from, to, byte }, false));
+                }
+                3 => {
+                    disk.driver_write_through(fd, offset, &data).expect("through");
+                    history.push((Made::Through { from, to, byte }, false));
+                }
+                4 => {
+                    file.truncate(from).expect("truncate");
+                    history.push((Made::Truncate { len: from }, false));
+                }
+                5 | 6 if sent.len() < 3 => sent.push((disk.sync_mark(), history.len())),
+                7 | 8 if !sent.is_empty() => {
+                    let at = rng.next_below(sent.len() as u64) as usize;
+                    let (mark, stood) = sent.swap_remove(at);
+                    disk.driver_fdatasync_sent(fd, mark).expect("barrier");
+                    history[..stood].iter_mut().for_each(|(_, covered)| *covered = true);
+                }
+                _ => {}
+            }
+            if step % 6 != 5 {
+                continue;
+            }
+            let images: Vec<_> =
+                (0..96).map(|draw| disk.cut_copy(draw).contents(&name).expect("named")).collect();
+            for at in (0..SPAN).step_by(256) {
+                let mut may = values_a_cut_may_leave(&history, at);
+                may.sort_unstable();
+                may.dedup();
+                let mut left: Vec<u8> = images
+                    .iter()
+                    .map(|image| image.get(at as usize).copied().unwrap_or(0))
+                    .collect();
+                left.sort_unstable();
+                left.dedup();
+                let stray = left.iter().find(|value| !may.contains(value));
+                assert_eq!(stray, None, "seed {seed} step {step} byte {at}: allowed {may:?}");
+                allowed += may.len();
+                seen += left.len();
+            }
+        }
+    }
+    println!("values allowed {allowed}, seen {seen}");
+    assert!(seen * 10 >= allowed * 9, "the draws reach {seen} of {allowed} allowed values");
 }

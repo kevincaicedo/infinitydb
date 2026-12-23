@@ -465,6 +465,73 @@ fn reopen_after_a_torn_zero_fill_runs_flush_class() {
     assert!(full_length_seeds > 0, "no seed kept the top sector — nothing tested");
 }
 
+/// Queues one frame of a block through `rotor` as the plane does: written
+/// through where the slot says so, plain where not.
+fn frame_through_the_driver(rotor: &mut SegmentRotor<SimDisk>, disk: &SimDisk) -> bool {
+    let slot = rotor.begin_frame_deferred(300, 0).expect("reserve").0;
+    let (offset, through) = (slot.base().offset, slot.write_through_ok());
+    rotor.commit_frame_queued(slot);
+    let fd = rotor.active_raw_fd().expect("sim fd");
+    let at = FileOffset::from_u32_bytes(offset);
+    let block = [0x5A; FRAME_ALIGN as usize];
+    if through {
+        disk.driver_write_through(fd, at, &block).expect("write-through");
+    } else {
+        disk.driver_write_at(fd, at, &block).expect("plain write");
+    }
+    through
+}
+
+/// The rotor writes through behind its fill's barrier alone, so no frame of
+/// it commits an extent of its own. The one place that may: a segment a boot
+/// resumes in after a kill, with no cut, ahead of that barrier. The frame is
+/// durable there too (ADR-0253 D3, D4).
+#[test]
+fn a_rotor_writes_through_into_a_hole_only_behind_a_kill() {
+    let disk = SimDisk::new();
+    let dir = PathBuf::from("log");
+    disk.create_dir_all(&dir).expect("dir");
+    let segment_bytes = 16 << 10;
+    let cfg = || geometry(direct_cfg(segment_bytes));
+    let mut rotor =
+        SegmentRotor::create_fresh_deferred(disk.clone(), dir.clone(), cfg()).expect("fresh");
+    let mut through = 0;
+    for _ in 0..3 {
+        through += u32::from(frame_through_the_driver(&mut rotor, &disk));
+        rotor.maintain_deferred(0).expect("maintain");
+        if rotor.next_zero_filling() {
+            zero_fill_to_ready(&mut rotor, &disk, segment_bytes);
+        }
+    }
+    assert!(through >= 2, "VACUOUS: {through} frames written through");
+    assert_eq!(disk.throughs_unmapped(), 0, "a frame written through into a hole");
+
+    // The next segment's zeros written and their barrier not sent: the kill.
+    let mut next = rotor.active_segment().next();
+    while !rotor.next_zero_filling() {
+        frame_through_the_driver(&mut rotor, &disk);
+        rotor.maintain_deferred(0).expect("maintain");
+        next = rotor.active_segment().next();
+    }
+    let slice = rotor.next_zero_slice(ZERO_FILL_SLICE_BYTES).expect("a slice");
+    let zeros = vec![0; slice.len as usize];
+    disk.driver_write_at(slice.fd, FileOffset::from_u32_bytes(slice.offset), &zeros)
+        .expect("zeros");
+    disk.sync_dir(&dir).expect("names durable");
+    drop(rotor);
+    let scan = inf_log::scan_log_dir(&disk, &dir).expect("scan");
+    let mut rotor =
+        SegmentRotor::open_existing(disk.clone(), dir.clone(), cfg(), &scan, 0).expect("reopen");
+    assert_eq!(rotor.active_segment(), next, "VACUOUS: it resumed elsewhere");
+    assert!(frame_through_the_driver(&mut rotor, &disk), "VACUOUS: no write-through");
+    assert_eq!(disk.throughs_unmapped(), 1, "the kill's frame");
+    let name = dir.join(inf_log::segment_file_name(next));
+    for draw in 0..64 {
+        let bytes = disk.cut_copy(draw).contents(&name).expect("the segment");
+        assert!(bytes[..FRAME_ALIGN as usize].iter().all(|&b| b == 0x5A), "draw {draw}");
+    }
+}
+
 // ---- SimDisk write-through model ------------------------------------------
 
 /// Zero-fills `[0, len)` through the driver and commits the mapping with
@@ -546,31 +613,122 @@ fn sim_write_through_needs_no_fdatasync() {
     assert_eq!(&disk.contents(&path).expect("survives")[..7], b"durable");
 }
 
-/// F-L04-01 / ADR-0119 D1: a write-through into a hole is data under a
-/// mapping no barrier committed — it rides the cut's coin like a plain
-/// write (some seeds keep it, some lose it), never "durable at
-/// completion". The sim's old model kept it on every seed, which is why
-/// a rotor that *assumed* pre-zeroing could never lose a frame here.
+/// A write-through is durable at completion with its own mapping, into a hole
+/// as over a committed extent, on every cut (ADR-0253 D3: the `RWF_DSYNC` of
+/// the drivers). What the hole costs is counted, and once: the write's own
+/// mapping is committed. Even seeds write past an empty file's end, odd ones
+/// into the hole a preallocated length left.
 #[test]
-fn sim_write_through_into_a_hole_rides_the_cut() {
+fn sim_write_through_into_a_hole_is_durable_and_counted() {
     let dir = Path::new("d");
     let path = dir.join("f");
-    let (mut kept, mut lost) = (0, 0);
     for seed in 0..64u64 {
         let disk = SimDisk::new();
         disk.create_dir_all(dir).expect("dir");
-        let file = disk.create_segment(&path, 0).expect("create");
+        let file = disk.create_segment(&path, 512 * (seed % 2)).expect("create");
         disk.sync_dir(dir).expect("name");
         let fd = file.raw_fd().expect("sim fd");
         disk.driver_write_through(fd, FileOffset::from_u32_bytes(0), b"durable").expect("through");
+        assert_eq!(disk.throughs_unmapped(), 1, "the hole's extent commit");
+        disk.driver_write_through(fd, FileOffset::from_u32_bytes(0), b"DURABLE").expect("through");
+        assert_eq!(disk.throughs_unmapped(), 1, "the first committed the mapping");
         disk.power_cut(seed);
-        match disk.contents(&path).expect("name survives").as_slice() {
-            b"durable" => kept += 1,
-            b"" => lost += 1,
-            other => panic!("seed {seed}: torn to {other:?}"),
-        }
+        assert_eq!(&disk.contents(&path).expect("name survives")[..7], b"DURABLE", "seed {seed}");
     }
-    assert!(kept > 0 && lost > 0, "the coin must fall both ways ({kept} kept, {lost} lost)");
+}
+
+/// A write-through takes no other write of its file with it: a plain write
+/// beside it is kept by some cuts and lost by others, until a barrier.
+#[test]
+fn sim_write_through_covers_no_write_beside_it() {
+    let disk = SimDisk::new();
+    let dir = Path::new("d");
+    disk.create_dir_all(dir).expect("dir");
+    let path = dir.join("f");
+    let file = disk.create_segment(&path, 0).expect("create");
+    disk.sync_dir(dir).expect("name");
+    let fd = file.raw_fd().expect("sim fd");
+    disk.driver_write_at(fd, FileOffset::from_u32_bytes(0), &[1; 512]).expect("plain");
+    disk.driver_write_through(fd, FileOffset::from_u32_bytes(512), &[2; 512]).expect("through");
+    let images = |disk: &SimDisk| -> std::collections::BTreeSet<Vec<u8>> {
+        (0..64).filter_map(|draw| disk.cut_copy(draw).contents(&path)).collect()
+    };
+    let with = |first: u8| [[first; 512], [2; 512]].concat();
+    assert_eq!(images(&disk), [with(0), with(1)].into(), "a write-through took its neighbour");
+    disk.driver_fdatasync(fd).expect("barrier");
+    assert_eq!(images(&disk), [with(1)].into());
+}
+
+/// A write-through made while a truncate waits is durable whether a cut keeps
+/// that truncate or loses it, and behind the barrier that ends it.
+#[test]
+fn sim_write_through_outlives_the_truncate_ahead_of_it() {
+    let disk = SimDisk::new();
+    let dir = Path::new("d");
+    disk.create_dir_all(dir).expect("dir");
+    let path = dir.join("f");
+    let mut file = disk.create_segment(&path, 0).expect("create");
+    disk.sync_dir(dir).expect("name");
+    let fd = file.raw_fd().expect("sim fd");
+    commit_extent(&disk, fd, 1024);
+    file.write_at(0, &[1; 1024]).expect("write");
+    file.sync_data().expect("barrier");
+    file.truncate(0).expect("truncate");
+    let sent = disk.sync_mark();
+    disk.driver_write_through(fd, FileOffset::from_u32_bytes(512), &[2; 512]).expect("through");
+    let images = |disk: &SimDisk| -> std::collections::BTreeSet<Vec<u8>> {
+        (0..64).filter_map(|draw| disk.cut_copy(draw).contents(&path)).collect()
+    };
+    let with = |first: u8| [[first; 512], [2; 512]].concat();
+    assert_eq!(images(&disk), [with(0), with(1)].into(), "the truncate kept, and lost");
+    disk.driver_fdatasync_sent(fd, sent).expect("the truncate's barrier, sent before the write");
+    assert_eq!(images(&disk), [with(0)].into());
+    disk.driver_write_through(fd, FileOffset::from_u32_bytes(512), &[3; 512]).expect("through");
+    disk.driver_fdatasync(fd).expect("a barrier after a newer write");
+    assert_eq!(images(&disk), [[[0; 512], [3; 512]].concat()].into(), "the newer bytes stand");
+}
+
+/// A truncate takes the mapping with the bytes: while it waits, and past its
+/// length once it is committed, a write-through commits an extent of its own;
+/// where one landed since, the mapping is its own.
+#[test]
+fn sim_a_truncate_takes_the_mapping_with_the_bytes() {
+    let disk = SimDisk::new();
+    let dir = Path::new("d");
+    disk.create_dir_all(dir).expect("dir");
+    let path = dir.join("f");
+    let mut file = disk.create_segment(&path, 0).expect("create");
+    disk.sync_dir(dir).expect("name");
+    let fd = file.raw_fd().expect("sim fd");
+    let through = |at: u32, byte: u8| {
+        disk.driver_write_through(fd, FileOffset::from_u32_bytes(at), &[byte; 512]).expect("lands");
+        disk.throughs_unmapped()
+    };
+    commit_extent(&disk, fd, 1536);
+    assert_eq!(through(512, 1), 0, "over a committed mapping");
+    file.truncate(0).expect("truncate");
+    assert_eq!((through(512, 2), through(1024, 3)), (1, 2), "a truncate waits");
+    let stands = [[0u8; 512], [2; 512], [3; 512]].concat();
+    for draw in 0..64 {
+        assert_eq!(disk.cut_copy(draw).contents(&path), Some(stands.clone()), "draw {draw}");
+    }
+    disk.driver_fdatasync(fd).expect("the truncate's barrier");
+    assert_eq!(through(512, 4), 2, "mapped by the write-through behind the truncate");
+    assert_eq!(through(0, 5), 3, "the truncate took this one");
+}
+
+/// A shrink deallocates: the length grown back over it is a hole.
+#[test]
+fn sim_a_segment_shrunk_and_grown_back_is_not_fully_allocated() {
+    let disk = SimDisk::new();
+    let dir = Path::new("d");
+    disk.create_dir_all(dir).expect("dir");
+    let mut file = disk.create_segment(&dir.join("seg"), 1024).expect("create");
+    file.write_at(0, &[0; 1024]).expect("fill");
+    assert!(file.fully_allocated().expect("fact"), "every sector written");
+    file.truncate(512).expect("shrink");
+    file.truncate(1024).expect("grow");
+    assert!(!file.fully_allocated().expect("fact"), "a hole under the full length");
 }
 
 /// F-L04-01: a torn zero-fill — full length because the top sector
