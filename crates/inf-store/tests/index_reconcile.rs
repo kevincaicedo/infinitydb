@@ -1107,6 +1107,21 @@ fn a_bound_crossed_commits_no_tree_of_its_store() {
     assert_eq!(reasons(&lost), [Some(Unreconciled); 4]);
 }
 
+/// Past the cell's charges, a store stops at the first row it takes and not
+/// before: one whose documents all stand is read whole and commits.
+#[test]
+fn a_store_that_takes_no_row_commits_past_the_cells_charges() {
+    use SidecarRebuildReason::Unreconciled;
+    let mut steps = vec![Step::Set(0, 2, 1, "ab"), Step::Expire(0, 2, 10), Step::Set(1, 3, 1, "a")];
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(99); 4]);
+    let node = play(&steps);
+    let bounds = ReconcileBounds { refs: 99, charges: 1, run_rows: 256 };
+    let booted = boot(&node, &Boot { narrow: Some((bounds, Some(26))), ..Boot::at(50) });
+    assert_eq!(booted.verdict, Ok(()));
+    assert_eq!(reasons(&booted), [Some(Unreconciled), Some(Unreconciled), None, None]);
+}
+
 /// An evaluation's charges count beside the rows it moves: a document of
 /// 1,000 elements under an index of one row pays for its walk.
 #[test]

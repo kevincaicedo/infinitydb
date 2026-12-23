@@ -387,8 +387,13 @@ impl ReconcileWalk {
             entries.offer(key.len());
             Ok(owed)
         });
-        report.charges += entries.units();
-        self.charges_left()?;
+        let moved = entries.units();
+        report.charges += moved;
+        // A run that took nothing spent nothing: past the cell's bound, a
+        // store whose rows all stand is still read to its end and commits.
+        if moved > 0 {
+            self.charges_left()?;
+        }
         run
     }
 

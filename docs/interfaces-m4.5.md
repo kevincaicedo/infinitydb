@@ -388,8 +388,9 @@ Status column tracks arrival.
   the `Reconcile` phase of `RECOVERY_UNITS`, takes every row of a noted ref
   out of the loaded trees and puts back what each document under that ref
   yields now. A unit is 256 rows or one ref's documents, under the recovery
-  step's budget. A store past `IDX_RECONCILE_REFS_MAX` (2²⁰ refs) or the cell
-  past `IDX_RECONCILE_CHARGES_MAX` (2²⁵ charges) commits none of its trees:
+  step's budget. A store past `IDX_RECONCILE_REFS_MAX` (2²⁰ refs), the one
+  under which the cell passes `IDX_RECONCILE_CHARGES_MAX` (2²⁵ charges) and
+  each later one that takes a row commit none of their trees:
   `Rebuilt{Unreconciled}`. A boot in which no document died reads nothing and
   makes no filter.
 - **The decision record (L10):** per index per boot on the registry
