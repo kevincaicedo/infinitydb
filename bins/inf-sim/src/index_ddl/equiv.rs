@@ -7,7 +7,8 @@
 //! and renames; check 1, and a page of three statements whose cursors the life
 //! keeps ([`carried`]); a drawn rebuild, or a drop and its re-creation, under a
 //! second storm, and a check there too where the cut waits for its end; one
-//! power cut at a drawn stage ([`stage`]); the rebuild window; check 2; a third
+//! power cut at a drawn stage ([`stage`]), or one over documents whose
+//! deadlines the boot meets ([`dated`]); the rebuild window; check 2; a third
 //! storm; check 3. One seed in four runs the eviction arm instead: a memory
 //! namespace under a budget its corpus is past, no cut, ending at check 1.
 //!
@@ -40,6 +41,7 @@
 //! a count.
 
 mod carried;
+mod dated;
 mod stage;
 
 use std::collections::BTreeMap;
@@ -49,6 +51,7 @@ use inf_foundation::time::Clock;
 use inf_store::{AttachState, IndexKeyType, NsId};
 
 use carried::{Carried, Count, CutTally};
+use dated::{DOOR_SEEDS_JUDGED, DOORS, doors_short};
 use stage::{STAGES, Stage};
 
 use super::{DdlScenario, LIMIT_LINES, MiniClient, Node, Run, STEPS_MAX, key_of, meta, ns_id};
@@ -469,6 +472,8 @@ pub struct EquivTally {
     /// The cuts drawn at each stage, and those that landed inside it.
     pub drawn: [u64; STAGES.len()],
     pub landed: [u64; STAGES.len()],
+    /// The lives whose boot went through each door ([`dated`]).
+    pub doors: [u64; DOORS.len()],
 }
 
 impl EquivTally {
@@ -526,6 +531,8 @@ impl EquivTally {
         for ((_, name), (landed, drawn)) in STAGES.iter().zip(self.landed.iter().zip(self.drawn)) {
             fields.push(format!("cut_{name}={landed}/{drawn}"));
         }
+        let doors = DOORS.iter().zip(self.doors);
+        fields.extend(doors.map(|(door, lives)| format!("door_{door}={lives}")));
         fields.join(" ")
     }
 
@@ -553,7 +560,9 @@ impl EquivTally {
             cut,
             drawn,
             landed,
+            doors,
         } = self;
+        doors.iter_mut().zip(life.doors).for_each(|(sum, one)| *sum += one);
         cut.absorb(&life.cut);
         for (sums, ones) in [(drawn, life.drawn), (landed, life.landed)] {
             sums.iter_mut().zip(ones).for_each(|(sum, one)| *sum += one);
@@ -1501,16 +1510,27 @@ fn over_the_cut(
     life: &mut Life,
     (ns, carried): (NsId, &Carried),
 ) -> Option<(Node, Clients)> {
-    let at = stage::drawn(&mut run.rng);
-    let (stage, label) = STAGES[at];
-    let landed = stage::run_to(run, &mut node, &mut clients, life, (stage, ns))?;
-    life.tally.drawn[at] += 1;
-    life.tally.landed[at] += u64::from(landed);
-    run.trace.extend_from_slice(label.as_bytes());
-    run.trace.push(u8::from(landed));
+    let dated = dated::Shape::of(run.scenario.seed);
+    let carries_storms = if let Some(shape) = dated {
+        dated::run_to(run, &mut node, &mut clients, life, (shape, ns))?;
+        run.trace.extend_from_slice(b"dated");
+        false
+    } else {
+        let at = stage::drawn(&mut run.rng);
+        let (stage, label) = STAGES[at];
+        let landed = stage::run_to(run, &mut node, &mut clients, life, (stage, ns))?;
+        life.tally.drawn[at] += 1;
+        life.tally.landed[at] += u64::from(landed);
+        run.trace.extend_from_slice(label.as_bytes());
+        run.trace.push(u8::from(landed));
+        life.checkpointed && stage != Stage::Tail
+    };
     drop(clients);
     run.power_off(node, "equiv-boot");
-    let mut node = run.start("equiv-boot")?;
+    let mut node = match dated {
+        Some(shape) => dated::boot(run, life, (shape, ns))?,
+        None => run.start("equiv-boot")?,
+    };
     let pages = life.tally.window_pages;
     rebuild_window(run, &mut node, life, (ns, carried));
     if !run.red() {
@@ -1527,10 +1547,13 @@ fn over_the_cut(
     let loaded = |cell| node.plane(cell).keyspace().idx_sidecar_info().loaded;
     let loaded: u64 = (0..usize::from(CELLS)).map(|cell| u64::from(loaded(cell))).sum();
     life.tally.cut.add(Count::SidecarsLoaded, loaded);
-    if life.checkpointed && stage != Stage::Tail {
+    if carries_storms {
         life.tally.cut.add(Count::LoadedUnderStorms, loaded);
     }
     let mut clients = connect(run, &mut node);
+    if let Some(shape) = dated {
+        dated::booted(run, &mut node, &mut clients, life, shape)?;
+    }
     carried.of_no_index(run, &mut node, &mut clients, life, ns);
     redeclare(run, &mut node, ns, &mut clients);
     rest(run, &mut node, ns, "check 2").then_some((node, clients))
@@ -1654,15 +1677,17 @@ impl crate::driver::Fold for EquivFold {
         let missed = stages
             .filter(|&(_, (&drawn, landed))| drawn >= STAGE_DRAWS_JUDGED && landed == 0)
             .map(|((_, name), (drawn, _))| format!("VACUOUS cut_{name}: none of {drawn} landed"));
-        over.chain(owed).chain(missed).collect()
+        let doors = self.seeds >= DOOR_SEEDS_JUDGED;
+        let doors = doors.then(|| doors_short(&self.tally.doors, self.seeds));
+        over.chain(owed).chain(missed).chain(doors.into_iter().flatten()).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Arm, CutTally, EquivFold, EquivReport, EquivTally, Item, Row, SHARD_SEEDS_JUDGED, Typed,
-        items_fault, tree_fault,
+        Arm, CutTally, DOOR_SEEDS_JUDGED, DOORS, EquivFold, EquivReport, EquivTally, Item, Row,
+        SHARD_SEEDS_JUDGED, Typed, items_fault, tree_fault,
     };
     use crate::driver::Fold;
 
@@ -1744,7 +1769,8 @@ mod tests {
     #[test]
     fn a_shard_owes_a_cuts_counts_by_their_rarity() {
         let none_met = |seeds: u64| -> Vec<String> {
-            let tally = EquivTally { cut: CutTally::default(), ..each_met() };
+            let doors = [seeds; DOORS.len()];
+            let tally = EquivTally { cut: CutTally::default(), doors, ..each_met() };
             EquivFold { seeds, tally, ..EquivFold::default() }.shard_end_clauses()
         };
         let owed = |names: &[&str], seeds: u64| -> Vec<String> {
@@ -1774,6 +1800,21 @@ mod tests {
             "corpus_rows",
         ];
         assert_eq!(none_met(200), owed(&every, 200));
+    }
+
+    /// A door too few boots went through is a red that names it, in a shard
+    /// that is long enough to be judged.
+    #[test]
+    fn a_shard_owes_every_door() {
+        let clauses = |seeds, doors| {
+            let tally = EquivTally { doors, ..each_met() };
+            EquivFold { seeds, tally, ..EquivFold::default() }.shard_end_clauses()
+        };
+        assert!(clauses(1_000, [20; DOORS.len()]).is_empty());
+        let missed = clauses(1_000, [20, 20, 19, 20, 20]);
+        assert_eq!(missed, ["VACUOUS door_missing_base: 19 lives of 1000, owed 20"]);
+        assert_eq!(clauses(DOOR_SEEDS_JUDGED, [0; DOORS.len()]).len(), DOORS.len());
+        assert!(clauses(DOOR_SEEDS_JUDGED - 1, [0; DOORS.len()]).is_empty());
     }
 
     /// One seed short of a count is a shard's allowance and a second is red;

@@ -1026,9 +1026,9 @@ impl Keyspace {
         }
     }
 
-    // ---- checkpoint sidecar (M4.5-S06, ADR-0078) ----
+    // ---- checkpoint sidecar (M4.5-S06, ADR-0250) ----
 
-    /// Sidecar-eligible indexes on `ns` (ADR-0078 D1: converged and
+    /// Sidecar-eligible indexes on `ns` (ADR-0250 D1: converged and
     /// non-degraded). Rows: `(id, generation, fixed8, entries)` — the
     /// checkpoint driver captures its emission plan from these.
     #[must_use]
@@ -1046,7 +1046,7 @@ impl Keyspace {
 
     /// Whether `(ns, id, generation)` is still sidecar-eligible — the
     /// driver re-checks between slices and abandons the stream (no
-    /// FINAL) on any change (ADR-0078 D1).
+    /// FINAL) on any change (ADR-0250 D1).
     #[must_use]
     pub fn idx_sidecar_eligible(&self, ns: NsId, id: IndexId, generation: u64) -> bool {
         #[cfg(feature = "doc")]
@@ -1084,7 +1084,7 @@ impl Keyspace {
 
     /// Whether any declaration targets a durable namespace — the `.ick`
     /// v2 selection predicate's index half (ADR-0073 D2 as refined by
-    /// ADR-0078 D7: registration, not convergence, drives the version).
+    /// ADR-0250 D7: registration, not convergence, drives the version).
     #[must_use]
     pub fn idx_declared_on_durable(&self) -> bool {
         self.indexes
@@ -1111,7 +1111,7 @@ impl Keyspace {
     }
 
     /// The loader's body-class discard: empty the tree, touch nothing
-    /// else (ADR-0078 D6).
+    /// else (ADR-0250 D6).
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_reset(&mut self, ns: NsId, id: IndexId) {
         if let Some((mut store, issuer)) = self.existing_store_and_issuer(ns) {
@@ -1119,7 +1119,7 @@ impl Keyspace {
         }
     }
 
-    /// The loader's commit gate (ADR-0078 A1): a tree the tail vetoed is
+    /// The loader's commit gate (ADR-0250 D6): a tree the tail vetoed is
     /// queued again, empty; `true` iff it was vetoed.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_discharge_veto(
@@ -1173,7 +1173,7 @@ impl Keyspace {
         self.sidecar_info
     }
 
-    /// Written once by the loader's commit (ADR-0078 D6).
+    /// Written once by the loader's commit (ADR-0250 D6).
     #[cfg(feature = "doc")]
     pub(crate) fn note_sidecar_totals(&mut self, info: crate::index_sidecar::SidecarBootInfo) {
         self.sidecar_info = info;
@@ -1185,6 +1185,13 @@ impl Keyspace {
         if let Some(mut store) = self.existing_store_mut(ns) {
             store.idx_mut().set_replay(phase);
         }
+    }
+
+    /// Tests: where the boot stands for `ns`.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_replay_for_tests(&self, ns: NsId) -> crate::index_maint::IndexReplay {
+        self.ns_store(ns)
+            .map_or_else(|| self.trees.unmet_replay().get(), |store| store.idx.replay_for_tests())
     }
 
     /// Tests: a replay over trees a test converged itself.

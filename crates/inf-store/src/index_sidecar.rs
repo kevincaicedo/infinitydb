@@ -1,4 +1,4 @@
-//! Sidecar boot loader (M4.5-S06, ADR-0078 D6): consumes validated tag
+//! Sidecar boot loader (M4.5-S06, ADR-0250 D6): consumes validated tag
 //! 0x06 sections during checkpoint load, appends pairs into the attach
 //! trees through the ascending fast path, and resolves the per-index
 //! rebuild-vs-load decision. Every failure past the file's framing is
@@ -12,10 +12,10 @@
 //! the pair are ignored). At checkpoint end, `Accepting` means the
 //! writer abandoned the stream mid-emission or an unattributed damaged
 //! section swallowed part of it — either way `Incomplete`, discarded
-//! (the ADR-0078 D4 resolution of unattributable damage). At end of
+//! (the ADR-0250 D4 resolution of unattributable damage). At end of
 //! replay a `Loaded` tree commits `Ready` only if its cell-local veto
 //! is still clear: a trip in the replayed tail commits as `Rebuilt {
-//! Degraded }` (ADR-0078 A1) — the veto is never laundered by a reboot.
+//! Degraded }` (ADR-0250 D6) — the veto is never laundered by a reboot.
 //!
 //! Ordering across sections needs no bookkeeping: the tree starts
 //! empty at boot and replay maintenance is unarmed until
@@ -47,7 +47,7 @@ use crate::ordered::AppendError;
 #[cfg(feature = "doc")]
 use crate::wall::WallAnchor;
 
-/// Cell-scope INFO fold of this boot's decisions (ADR-0078 D6;
+/// Cell-scope INFO fold of this boot's decisions (ADR-0250 D6;
 /// rendered as `idx_sidecar_*` — cumulative per boot like the S04/S05
 /// `idx_*` lines).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -65,6 +65,8 @@ pub struct SidecarBootInfo {
     pub reconcile_refs: u64,
     /// Rows it took less the rows it put back.
     pub rows_removed: u64,
+    /// Rows it put back, of documents that stand.
+    pub rows_put_back: u64,
 }
 
 /// One per-index outcome row — the caller logs these (the decision
@@ -199,7 +201,7 @@ impl SidecarLoader {
         }
     }
 
-    /// Binding checks against the seeded registry (ADR-0073 D5, ADR-0078
+    /// Binding checks against the seeded registry (ADR-0073 D5, ADR-0250
     /// D6) plus the contiguity canon. `None` = the section may load.
     fn section_reason(
         &self,
@@ -268,7 +270,7 @@ impl SidecarLoader {
         Ok(appended)
     }
 
-    /// Body-class discard (ADR-0078 D6): reset the tree, freeze the
+    /// Body-class discard (ADR-0250 D6): reset the tree, freeze the
     /// reason. The declaration itself is untouched — the S05 machine
     /// rebuilds it without knowing sidecars exist.
     fn discard(&mut self, ks: &mut Keyspace, at: usize, reason: SidecarRebuildReason) {
@@ -278,7 +280,7 @@ impl SidecarLoader {
     }
 
     /// A well-framed section whose body failed CRC or canon — counted,
-    /// unattributed (ADR-0078 D4; per-index outcomes resolve through
+    /// unattributed (ADR-0250 D4; per-index outcomes resolve through
     /// the completeness rules at [`finish_load`](Self::finish_load)).
     pub fn note_damaged(&mut self) {
         self.damaged_sections += 1;
@@ -286,7 +288,7 @@ impl SidecarLoader {
 
     /// Checkpoint end (the reader's `Done`), or a log read from its start:
     /// discard every stream still open, then bracket the tail's records on every
-    /// namespace with a loaded index (ADR-0078 D6) — before the first
+    /// namespace with a loaded index (ADR-0250 D6) — before the first
     /// tail record applies. Idempotent: a no-checkpoint boot reaches
     /// [`commit_ready`](Self::commit_ready) without an ick phase, and
     /// the commit path finishes an untouched loader itself.
@@ -365,6 +367,7 @@ impl SidecarLoader {
             damaged_sections: self.damaged_sections,
             reconcile_refs: walked.refs_taken,
             rows_removed: walked.rows_taken.saturating_sub(walked.rows_put_back),
+            rows_put_back: walked.rows_put_back,
             ..Default::default()
         };
         let specs: Vec<(NsId, IndexId)> = ks.idx_registry().iter().map(|s| (s.ns, s.id)).collect();
@@ -391,7 +394,7 @@ impl SidecarLoader {
                 }
                 None => SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::NoSidecar },
             };
-            // The commit gate (ADR-0078 A1): a veto raised by the tail
+            // The commit gate (ADR-0250 D6): a veto raised by the tail
             // outranks the load. Discharge into the boot-fresh state —
             // empty tree, veto clear — and let S05 walk from zero; a
             // veto on a discarded or absent tree discharges the same

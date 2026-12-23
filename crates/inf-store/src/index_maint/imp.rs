@@ -963,6 +963,12 @@ impl CellIndexes {
         self.replay = phase;
     }
 
+    /// Tests: the store's phase.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replay_for_tests(&self) -> IndexReplay {
+        self.replay
+    }
+
     /// What this store's maintenance measures under (ADR-0227 D15, D20).
     pub(crate) fn limits(&self) -> MaintLimits {
         self.limits
@@ -1014,12 +1020,12 @@ impl CellIndexes {
         self.table.tree_mut(id)
     }
 
-    /// The sidecar's stream into a queued tree (ADR-0078 D6).
+    /// The sidecar's stream into a queued tree (ADR-0250 D6).
     pub(crate) fn load_tree(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
         self.table.load_tree(id)
     }
 
-    /// Sidecar-eligible indexes on this store (M4.5-S06, ADR-0078
+    /// Sidecar-eligible indexes on this store (M4.5-S06, ADR-0250
     /// D1): converged only — a building tree is incomplete in a way no
     /// reader can repair, and a vetoed tree's contents are suspect by the
     /// veto's own definition. Rows: `(id, generation, fixed8, entries)`.
@@ -1029,13 +1035,13 @@ impl CellIndexes {
 
     /// Whether `(id, generation)` is still sidecar-eligible — the
     /// checkpoint driver re-checks between slices and abandons the
-    /// stream (no FINAL) on any change (ADR-0078 D1).
+    /// stream (no FINAL) on any change (ADR-0250 D1).
     pub(crate) fn sidecar_eligible(&self, id: IndexId, generation: u64) -> bool {
         self.table.converged_trees().any(|(i, g, _, _)| i == id && g == generation)
     }
 
     /// Empties one queued tree, its state as it was — the sidecar
-    /// loader's body-class discard (ADR-0078 D6).
+    /// loader's body-class discard (ADR-0250 D6).
     pub(crate) fn reset_tree_contents(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
         self.table.empty_queued(id, issuer);
     }

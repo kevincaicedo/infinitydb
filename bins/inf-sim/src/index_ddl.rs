@@ -56,7 +56,7 @@ use inf_store::{
 
 use crate::backfill::{BackfillScenario, base};
 use crate::driver::{Clause, Violations};
-use crate::durable::{MiniClient, Node, TraceObserver, boot, build_disk};
+use crate::durable::{BootShape, MiniClient, Node, TraceObserver, boot_shaped, build_disk};
 use crate::index_truth::{difference, tree_rows, truth_rows};
 
 const DIR: &str = "node";
@@ -193,6 +193,8 @@ struct Run<'a> {
     model: Model,
     router: SlotRouter,
     trace: Vec<u8>,
+    /// The next boots'.
+    boot_shape: BootShape,
 }
 
 impl Run<'_> {
@@ -263,7 +265,8 @@ impl Run<'_> {
             docs: 0,
             step_ns_max: self.scenario.step_ns_max,
         });
-        match boot(&base, PathBuf::from(DIR), &self.disk, &self.clock, &self.observer) {
+        let (dir, shape) = (PathBuf::from(DIR), self.boot_shape);
+        match boot_shaped(&base, shape, dir, &self.disk, &self.clock, &self.observer) {
             Ok(node) => Some(node),
             Err(err) => {
                 self.report.violations.push_named(what, format!("boot failed: {err}"));
@@ -585,6 +588,7 @@ fn run_observed(
         model: Model::default(),
         router: SlotRouter::new_contiguous(scenario.cells),
         trace: scenario.seed.to_le_bytes().to_vec(),
+        boot_shape: BootShape::default(),
     };
     if let Some(node) = run.reboot("setup") {
         life(&mut run, node);

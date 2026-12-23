@@ -17,13 +17,13 @@ pub(super) const FILLER: u64 = 2_400;
 
 /// Steps a cut waits past its storm for a walk to begin, and for a
 /// checkpoint its stage needs published.
-const WALK_STEPS_MAX: u64 = 1_600;
+pub(super) const WALK_STEPS_MAX: u64 = 1_600;
 /// Steps a cut waits for the edge its stage lands on.
-const EDGE_STEPS_MAX: u64 = 64;
+pub(super) const EDGE_STEPS_MAX: u64 = 64;
 /// Steps into an open stream a cut is drawn over: about as long as one lasts.
 const STREAM_STEPS: usize = 24;
 /// Writes after a published checkpoint: the tail its boot replays.
-const TAIL_COMMANDS: u32 = 40;
+pub(super) const TAIL_COMMANDS: u32 = 40;
 
 /// The stage a power cut is drawn at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +68,7 @@ fn walks(node: &Node, ns: NsId, at: usize) -> bool {
 
 /// Whether `reached` holds of the node within `steps_max` steps; `None` is a
 /// red.
-fn waited(
+pub(super) fn waited(
     run: &mut Run<'_>,
     node: &mut Node,
     steps_max: u64,
@@ -87,15 +87,15 @@ fn waited(
 
 /// The checkpoints each cell has published since its boot: a stage's own are
 /// those past the first storm's.
-type Published = [u64; CELLS as usize];
+pub(super) type Published = [u64; CELLS as usize];
 
-fn published(node: &Node) -> Published {
+pub(super) fn published(node: &Node) -> Published {
     std::array::from_fn(|cell| node.plane(cell).manifest_stats().map_or(0, |s| s.published))
 }
 
 /// Cells whose stream is open, and cells that published a checkpoint past
 /// `before`'s.
-fn checkpoints(node: &Node, before: &Published) -> (usize, usize) {
+pub(super) fn checkpoints(node: &Node, before: &Published) -> (usize, usize) {
     let open = |cell: &usize| {
         node.plane(*cell).durable_stats().is_some_and(|stats| stats.ckpt_in_progress == 1)
     };
@@ -105,7 +105,7 @@ fn checkpoints(node: &Node, before: &Published) -> (usize, usize) {
 
 /// Whether the first storm's checkpoint, if one was begun, has ended on every
 /// cell, so the stage's request begins its own.
-fn no_stream_open(run: &mut Run<'_>, node: &mut Node) -> Option<bool> {
+pub(super) fn no_stream_open(run: &mut Run<'_>, node: &mut Node) -> Option<bool> {
     waited(run, node, WALK_STEPS_MAX, |node| checkpoints(node, &published(node)).0 == 0)
 }
 

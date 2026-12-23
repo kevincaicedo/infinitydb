@@ -80,3 +80,8 @@ m45-index-equiv 0xA151002B
 # A cursor's page read in the step whose own advance of the clock ends one of
 # its documents: right at the clock the cells read.
 m45-index-equiv 0xA1511721
+# A deadline past at the boot: the document's rows, loaded from its sidecar,
+# answered for the document written again at its key.
+m45-index-equiv 0xA1510F75
+m45-index-equiv 0xA151224A
+m45-index-equiv 0xC5A005B2
