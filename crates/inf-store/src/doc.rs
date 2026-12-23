@@ -53,6 +53,8 @@ use crate::limits::{DOC_BODY_BYTES_MAX, DOC_IDOC_BYTES_MAX};
 use crate::record::{MAX_EXPIRE_MS, MAX_KEY_LEN, RecordView, TypeTag, bump_version_in_place};
 #[cfg(not(feature = "doc"))]
 use crate::record::{RecordView, TypeTag};
+#[cfg(feature = "doc")]
+use crate::replay_note::{DeltaReading, ReplayLife, ReplayNote};
 use crate::store::StoreConfig;
 #[cfg(feature = "doc")]
 use crate::store::{CellStore, OpError, RecordWrite, SetCond, SetExpire, WriteKind, record_at};
@@ -73,72 +75,26 @@ pub(crate) struct DocCadence {
     bytes: u32,
 }
 
-/// The log life replay is reading: a frame's epoch (ADR-0031 D3), 0 while
-/// the checkpoint's images load.
-#[cfg(feature = "doc")]
-#[derive(Copy, Clone, Default, Debug)]
-pub(crate) struct ReplayLife {
-    tail: u32,
-    /// The life that wrote the checkpoint: its begin marker heads the tail.
-    checkpoint: u32,
-}
-
-#[cfg(feature = "doc")]
-impl ReplayLife {
-    pub(crate) fn enter_frame(&mut self, epoch: u32) {
-        if self.tail == 0 {
-            self.checkpoint = epoch;
-        }
-        self.tail = epoch;
-    }
-}
-
-/// What replay knows of a document between its records, held in the
-/// cadence's six bytes while no live write has read them (ADR-0043 D2): the
-/// life its image was logged in, 0 for a checkpoint's, and whether a tail
-/// record wrote it.
-#[cfg(feature = "doc")]
-#[derive(Copy, Clone)]
-struct ReplayNote {
-    tail_wrote: bool,
-    life: u32,
-}
-
-#[cfg(feature = "doc")]
-impl ReplayNote {
-    /// No live cadence reaches it: a delta count is a full image at 64.
-    const MARK: u16 = 1 << 15;
-    const TAIL_WROTE: u16 = 1;
-
-    fn of_image(life: ReplayLife) -> ReplayNote {
-        ReplayNote { tail_wrote: life.tail != 0, life: life.tail }
-    }
-
-    fn encode(self) -> DocCadence {
-        let tail_wrote = if self.tail_wrote { Self::TAIL_WROTE } else { 0 };
-        DocCadence { deltas: Self::MARK | tail_wrote, bytes: self.life }
-    }
-
-    fn decode(cadence: DocCadence) -> Option<ReplayNote> {
-        (cadence.deltas & Self::MARK != 0).then_some(ReplayNote {
-            tail_wrote: cadence.deltas & Self::TAIL_WROTE != 0,
-            life: cadence.bytes,
-        })
-    }
-
-    /// Whether a delta that names an earlier version is one the image may
-    /// hold: the walk that took the image passed it, in the same life, and
-    /// no tail record wrote the document since.
-    fn image_may_hold(self, life: ReplayLife) -> bool {
-        !self.tail_wrote && life.tail == life.checkpoint
-    }
-}
-
 #[cfg(feature = "doc")]
 impl DocCadence {
-    /// The cadence a live write counts from: replay's note is none.
-    fn live(self) -> DocCadence {
-        if ReplayNote::decode(self).is_some() { DocCadence::default() } else { self }
+    fn of_note(note: ReplayNote) -> DocCadence {
+        let (deltas, bytes) = note.encode();
+        DocCadence { deltas, bytes }
+    }
+
+    fn note(self) -> Option<ReplayNote> {
+        ReplayNote::decode((self.deltas, self.bytes))
+    }
+
+    /// The cadence a live write counts from. Replay's note is none, and a
+    /// document replayed with a deadline is due: its first path write logs an
+    /// image, so no delta of a later life follows a dated one (ADR-0043 A1.2).
+    fn live(self, dated: bool) -> DocCadence {
+        if self.note().is_none() {
+            return self;
+        }
+        let due = dated && !cfg!(inf_canary_replay_dated_not_due);
+        DocCadence { deltas: if due { DOC_FULL_AFTER_DELTAS - 1 } else { 0 }, bytes: 0 }
     }
 }
 
@@ -723,6 +679,14 @@ const DOC_FULL_AFTER_DELTAS: u16 = 64;
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum DocReplayOutcome {
     Applied,
+    /// ADR-0043 A1.3 (a).
+    Rebased,
+    /// ADR-0043 A1.3 (b), and (c) where it does not fit; `first` since the
+    /// document's image.
+    Merged {
+        fits: bool,
+        first: bool,
+    },
     SkippedStale,
     /// Behind a document the image cannot have taken it from.
     Dropped,
@@ -1221,7 +1185,7 @@ impl StoreMut<'_> {
         }
         let form = view.value()[0];
         let current_bytes = self.json_canonical_len(view) as usize;
-        let cadence = cadence_of(view.value()).live();
+        let cadence = cadence_of(view.value()).live(view.expire_at_ms().is_some());
         let prospective = DocCadence {
             deltas: cadence.deltas.saturating_add(1),
             bytes: cadence
@@ -1305,7 +1269,7 @@ impl StoreMut<'_> {
                 lineage,
                 version,
                 expire_at_ms: None,
-                cadence: ReplayNote::of_image(life).encode(),
+                cadence: DocCadence::of_note(ReplayNote::of_image(life)),
             },
             AdmitLane::Replay,
         )
@@ -1314,7 +1278,8 @@ impl StoreMut<'_> {
         Ok(())
     }
 
-    /// Exactly-once delta apply under ADR-0043's modular u24 rule.
+    /// Exactly-once delta apply under ADR-0043's modular u24 rule, and A1.3's
+    /// readings of a log an earlier build carried across a restart.
     pub(crate) fn replay_json_delta(
         &mut self,
         key: &[u8],
@@ -1331,36 +1296,65 @@ impl StoreMut<'_> {
         if view.type_tag() != TypeTag::JsonDoc {
             return Ok(DocReplayOutcome::SkippedStale);
         }
-        let current_lineage = lineage_of(view.value());
-        let note = ReplayNote::decode(cadence_of(view.value()));
-        let stale = if note.is_none_or(|note| note.image_may_hold(life)) {
+        let lineage = lineage_of(view.value());
+        // A document replay did not load carries no note: a unit test's.
+        let note = cadence_of(view.value()).note().unwrap_or(ReplayNote::of_image(life));
+        let stale = if note.image_may_hold(life) {
             DocReplayOutcome::SkippedStale
         } else {
             DocReplayOutcome::Dropped
         };
-        if current_lineage != witness.lineage {
-            return if current_lineage > witness.lineage {
+        if lineage != witness.lineage {
+            return if lineage > witness.lineage {
                 Ok(stale)
             } else {
                 Err(ReplayError::CorruptDocument("document delta lineage is ahead"))
             };
         }
-        let current_len = self.json_canonical_len(view);
-        let current = view.version();
-        let distance = current.wrapping_sub(witness.base_version) & inf_log::DOC_VERSION_MASK;
-        if distance != 0 {
-            return if distance < (1 << 23) {
+        let expire_at_ms = view.expire_at_ms();
+        let (version, form) = (view.version(), view.value()[0]);
+        let ahead = witness.base_version.wrapping_sub(version) & inf_log::DOC_VERSION_MASK;
+        let reading = note.reading(life, expire_at_ms.is_some(), ahead);
+        if ahead != 0 && reading != DeltaReading::Rebased {
+            return if ahead > (1 << 23) {
                 Ok(stale)
             } else {
                 Err(ReplayError::CorruptDocument("document delta base version is ahead"))
             };
         }
         // Every write below carries the six bytes with the value.
-        let form = view.value()[0];
-        let written = ReplayNote { tail_wrote: true, life: note.map_or(0, |note| note.life) };
-        let prefix = self.store.arena.doc_prefix_mut(addr, len);
-        write_prefix(prefix, form, written.encode(), current_lineage);
-        if witness.match_count == 1 && current_len == witness.post_len {
+        let noted = DocCadence::of_note(note.patched(life, reading));
+        write_prefix(self.store.arena.doc_prefix_mut(addr, len), form, noted, lineage);
+        match reading {
+            DeltaReading::Own => self.replay_witnessed(key, (addr, len), witness, program, op, now),
+            DeltaReading::Rebased => {
+                let version = version.wrapping_add(1);
+                self.write_deadline(key, (addr, len), expire_at_ms, version)
+                    .map_err(ReplayError::Store)?;
+                let found = self.resolve(key, now).expect("record resolved above");
+                self.replay_witnessed(key, found, witness, program, op, now)?;
+                Ok(DocReplayOutcome::Rebased)
+            }
+            DeltaReading::Merged => {
+                let fits = self.replay_merged(key, (addr, len), witness, program, op, now)?;
+                Ok(DocReplayOutcome::Merged { fits, first: !note.merged() })
+            }
+        }
+    }
+
+    /// One delta on the bytes it was made on: its witness holds, or the log
+    /// and the document disagree.
+    fn replay_witnessed(
+        &mut self,
+        key: &[u8],
+        (addr, len): (ArenaAddr, usize),
+        witness: DocDeltaWitness,
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        now: Nanos,
+    ) -> Result<DocReplayOutcome, ReplayError> {
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if witness.match_count == 1 && self.json_canonical_len(view) == witness.post_len {
             match self
                 .json_patch_scalar_on(key, program, op, now, AdmitLane::Replay)
                 .map_err(ReplayError::Store)?
@@ -1406,6 +1400,56 @@ impl StoreMut<'_> {
             .map_err(ReplayError::Store)?;
         debug_assert!(replaced, "record resolved above");
         Ok(DocReplayOutcome::Applied)
+    }
+
+    /// One delta an earlier build made without its document's first patch,
+    /// applied beside that patch (ADR-0043 A1.3 b). Its witness is of other
+    /// bytes, so only its match count bounds it. False where it changes
+    /// nothing here (A1.3 c): the version moves and the bytes stay.
+    fn replay_merged(
+        &mut self,
+        key: &[u8],
+        (addr, len): (ArenaAddr, usize),
+        witness: DocDeltaWitness,
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        now: Nanos,
+    ) -> Result<bool, ReplayError> {
+        use inf_doc::apply::ApplyError;
+        use inf_doc::path::EvalError;
+
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
+        let doc = TapeDoc::from_validated_bytes(&frozen);
+        let doc_limits = record_doc_limits(inf_doc::limits::DEPTH_MAX, usize::MAX);
+        let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
+        let mut meter = replay_meter(self.store);
+        let edited = match inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)
+        {
+            Ok(outcome) => outcome.document,
+            Err(
+                ApplyError::Overflow
+                | ApplyError::NotANumber
+                | ApplyError::TooLarge
+                | ApplyError::DepthExceeded
+                | ApplyError::OutOfBounds
+                | ApplyError::Eval(EvalError::TooManyMatches),
+            ) => None,
+            // No document makes a legal delta of these.
+            Err(error @ (ApplyError::RootDelete | ApplyError::Eval(EvalError::TooManyEntries))) => {
+                return Err(ReplayError::InvalidMutation(error));
+            }
+        };
+        let fits = edited.is_some();
+        let document = match edited {
+            Some(document) => document,
+            None => CanonicalDoc::validate(&frozen).map_err(ReplayError::InvalidDocument)?,
+        };
+        let replaced = self
+            .json_replace_on(key, &document, now, AdmitLane::Replay)
+            .map_err(ReplayError::Store)?;
+        debug_assert!(replaced, "record resolved above");
+        Ok(fits)
     }
 
     /// Replace a document's content — the path-mutation shape (S16's

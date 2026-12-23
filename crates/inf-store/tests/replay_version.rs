@@ -17,8 +17,12 @@ use std::collections::BTreeMap;
 
 use inf_alloc::ArenaConfig;
 use inf_doc::apply::{ApplyOp, Number, apply};
+use inf_doc::limits::DEPTH_MAX;
 use inf_doc::path::{EntryMeter, EvalLimits, compile};
-use inf_doc::{CanonicalDoc, HEADER_LEN, JsonParser, PathProgram, TapeDoc, encode_apply_op};
+use inf_doc::{
+    CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, PathProgram, TapeDoc, decode_apply_op,
+    encode_apply_op, serialize_canonical_into,
+};
 use inf_foundation::time::Nanos;
 use inf_log::{FsyncClass, NsId, RecordView, decode_record};
 use inf_store::{
@@ -104,6 +108,30 @@ struct Checkpoint {
     walked: BTreeMap<Vec<u8>, usize>,
 }
 
+/// The build a life of the node runs. An earlier one replays a deadline as a
+/// version, reads D6 alone, and logs a delta behind a dated image of any life.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Build {
+    This,
+    Earlier,
+}
+
+/// A document read from the log by position alone, versions unread: what the
+/// acknowledged operations make of it, in their order.
+struct InOrder {
+    idoc: Vec<u8>,
+    /// The image's, and one for each operation behind it; an earlier build
+    /// that patched one version on had moved one more.
+    version: u32,
+    dated: bool,
+    image_life: u32,
+    /// The log position a checkpoint's walk imaged it at.
+    walked: Option<usize>,
+    /// The life of the first patch behind the image.
+    first_patch: Option<u32>,
+    merged: bool,
+}
+
 struct Walk {
     at: WalkCursor,
     checkpoint: Checkpoint,
@@ -114,6 +142,11 @@ struct Node {
     ks: Keyspace,
     now_ms: u64,
     life: u32,
+    build: Build,
+    /// An earlier build ran one of the lives.
+    mixed: bool,
+    /// The life that last logged each document's image.
+    imaged: BTreeMap<Vec<u8>, u32>,
     /// Each record with the life that staged it, as its frame's epoch says.
     log: Vec<(u32, Vec<u8>)>,
     checkpoint: Option<Checkpoint>,
@@ -123,7 +156,17 @@ struct Node {
 impl Node {
     fn new() -> Node {
         let (ks, log) = (keyspace(), Vec::new());
-        Node { ks, now_ms: ORIGIN_MS, life: 1, log, checkpoint: None, walk: None }
+        Node {
+            ks,
+            now_ms: ORIGIN_MS,
+            life: 1,
+            build: Build::This,
+            mixed: false,
+            imaged: BTreeMap::new(),
+            log,
+            checkpoint: None,
+            walk: None,
+        }
     }
 
     fn now(&self) -> Nanos {
@@ -178,6 +221,7 @@ impl Node {
             Value::Document { lineage, version, idoc } => {
                 let lineage = inf_log::DocLineage::new(*lineage).expect("nonzero");
                 self.stage(&RecordView::DocFull { ns: NS, key, lineage, version: *version, idoc });
+                self.imaged.insert(key.to_vec(), self.life);
             }
         }
         self.stage_deadline(key, deadline);
@@ -197,6 +241,10 @@ impl Node {
             let (value, deadline) = full_of(decision);
             return self.stage_value(key, &value, deadline);
         };
+        let dated = state(&mut self.ks, now)[key].1.is_some();
+        if self.build == Build::This && dated {
+            assert_eq!(self.imaged[key], self.life, "a delta of a later life than its dated image");
+        }
         self.stage(&RecordView::DocDelta {
             ns: NS,
             key,
@@ -296,16 +344,10 @@ impl Node {
     /// the position its walk began at.
     fn boot(&self) -> Result<Keyspace, String> {
         let mut ks = keyspace();
-        let now = self.now();
-        let replay = |ks: &mut Keyspace, bytes: &[u8]| {
-            let (record, _) = decode_record(bytes).expect("a staged record");
-            let outcome = drive_record(ks, &record, now, ANCHOR, &mut NoSpill, u64::MAX);
-            outcome.map_err(|refusal| format!("the boot refused {record:?}: {refusal:?}"))
-        };
         let none = Checkpoint::default();
         let checkpoint = self.checkpoint.as_ref().unwrap_or(&none);
         for image in &checkpoint.images {
-            replay(&mut ks, image)?;
+            self.replay(&mut ks, image)?;
         }
         // The begin marker heads the tail, in the checkpoint's own life.
         if self.checkpoint.is_some() {
@@ -313,7 +355,7 @@ impl Node {
         }
         for (at, (life, bytes)) in self.log.iter().enumerate().skip(checkpoint.begin) {
             ks.replay_frame(*life);
-            let outcome = replay(&mut ks, bytes)?;
+            let outcome = self.replay(&mut ks, bytes)?;
             let (record, _) = decode_record(bytes).expect("a staged record");
             let RecordView::DocDelta { key, .. } = record else { continue };
             // The harness's own word on each stale delta: the image holds it
@@ -328,15 +370,149 @@ impl Node {
         Ok(ks)
     }
 
-    /// Boots and compares; the booted store serves from here.
-    fn restart(&mut self) -> Result<(), String> {
+    fn replay(&self, ks: &mut Keyspace, bytes: &[u8]) -> Result<ReplayOutcome, String> {
+        let (record, _) = decode_record(bytes).expect("a staged record");
+        drive_record(ks, &record, self.now(), ANCHOR, &mut NoSpill, u64::MAX)
+            .map_err(|refusal| format!("the boot refused {record:?}: {refusal:?}"))
+    }
+
+    /// An earlier build's boot: D6 alone, and a version for each deadline.
+    fn boot_earlier(&self) -> Result<Keyspace, String> {
+        let mut ks = keyspace();
         let now = self.now();
-        let mut booted = self.boot()?;
-        let (live, replayed) = (state(&mut self.ks, now), state(&mut booted, now));
-        if live != replayed {
-            return Err(format!("live {live:#?}\nreplayed {replayed:#?}"));
+        let none = Checkpoint::default();
+        let checkpoint = self.checkpoint.as_ref().unwrap_or(&none);
+        let tail = self.log.iter().skip(checkpoint.begin).map(|(_, bytes)| bytes);
+        for bytes in checkpoint.images.iter().chain(tail) {
+            self.replay(&mut ks, bytes)?;
+            let (record, _) = decode_record(bytes).expect("a staged record");
+            let RecordView::ExpireAt { key, .. } = record else { continue };
+            let mut store = ks.ns_store_mut(NS).expect("namespace");
+            if let Ok(Some(idoc)) = store.json_freeze(key, now) {
+                let document = CanonicalDoc::validate(&idoc).expect("canonical");
+                assert!(store.json_replace(key, &document, now).expect("replaced"));
+            }
         }
-        self.ks = booted;
+        // Its live writes count every document's cadence from zero.
+        for key in state(&mut ks, now).keys() {
+            let _ = ks.ns_store_mut(NS).expect("namespace").json_log_full(key, now);
+        }
+        Ok(ks)
+    }
+
+    /// The documents on disk by the log's order, and what a boot should say
+    /// it met: documents rebased, documents merged, deltas unfit.
+    fn in_order(&self) -> (BTreeMap<Vec<u8>, InOrder>, (u64, u64, u64)) {
+        let mut documents: BTreeMap<Vec<u8>, InOrder> = BTreeMap::new();
+        let mut met = (0, 0, 0);
+        let none = Checkpoint::default();
+        let checkpoint = self.checkpoint.as_ref().unwrap_or(&none);
+        let images = checkpoint.images.iter().map(|bytes| (None, checkpoint.life, bytes));
+        let tail = self.log.iter().enumerate().skip(checkpoint.begin);
+        let tail = tail.map(|(at, (life, bytes))| (Some(at), *life, bytes));
+        for (at, life, bytes) in images.chain(tail) {
+            match decode_record(bytes).expect("a staged record").0 {
+                RecordView::DocFull { key, version, idoc, .. } => {
+                    let walked = at.is_none().then(|| checkpoint.walked[key]);
+                    let read = InOrder {
+                        idoc: idoc.to_vec(),
+                        version,
+                        dated: false,
+                        image_life: life,
+                        walked,
+                        first_patch: None,
+                        merged: false,
+                    };
+                    documents.insert(key.to_vec(), read);
+                }
+                RecordView::ExpireAt { key, at_unix_ms, .. } => {
+                    if at_unix_ms < self.now_ms {
+                        documents.remove(key);
+                    } else if let Some(read) = documents.get_mut(key) {
+                        read.dated = true;
+                    }
+                }
+                RecordView::DocDelta { key, match_count, opcode, program, operand, .. } => {
+                    let Some(read) = documents.get_mut(key) else { continue };
+                    let held = read.walked.is_some_and(|walked| at < Some(walked));
+                    if held && read.first_patch.is_none() {
+                        continue;
+                    }
+                    if read.first_patch.is_none() {
+                        let rebased = u32::from(read.dated && life > read.image_life);
+                        met.0 += u64::from(rebased);
+                        read.version += rebased;
+                    }
+                    let first = *read.first_patch.get_or_insert(life);
+                    if read.dated && first == read.image_life && life > first {
+                        met.1 += u64::from(!read.merged);
+                        read.merged = true;
+                    }
+                    read.version += 1;
+                    let program = PathProgram::from_bytes(program).expect("program");
+                    let op = decode_apply_op(opcode, operand).expect("operation");
+                    let edited = {
+                        let doc = TapeDoc::from_validated_bytes(&read.idoc);
+                        let limits = EvalLimits { max_matches: match_count };
+                        let bound = DocLimits::new(DEPTH_MAX, 1 << 20);
+                        apply(&doc, &program, &op, &limits, bound, &mut EntryMeter::new())
+                            .ok()
+                            .and_then(|outcome| outcome.document)
+                    };
+                    match edited {
+                        Some(document) => read.idoc = document.as_bytes().to_vec(),
+                        None => met.2 += 1,
+                    }
+                }
+                RecordView::StringPostImage { key, .. } | RecordView::Delete { key, .. } => {
+                    documents.remove(key);
+                }
+                record => panic!("not staged here: {record:?}"),
+            }
+        }
+        (documents, met)
+    }
+
+    /// Boots `build` and serves from there. This build's boot is the live
+    /// store in all but the bytes an earlier build served without a patch the
+    /// log holds: those are the log's, in its order, and the boot says so.
+    fn restart(&mut self, build: Build) -> Result<(), String> {
+        let now = self.now();
+        let earlier = (build == Build::Earlier).then(|| self.boot_earlier()).and_then(Result::ok);
+        // An earlier build may refuse a healthy log: this one takes over.
+        self.build = if earlier.is_some() { Build::Earlier } else { Build::This };
+        self.mixed |= earlier.is_some();
+        self.ks = match earlier {
+            Some(ks) => ks,
+            None => {
+                let mut booted = self.boot()?;
+                let live = state(&mut self.ks, now);
+                let (documents, met) = self.in_order();
+                let mut want = live.clone();
+                for (key, (value, _)) in &mut want {
+                    let Value::Document { version, idoc, .. } = value else { continue };
+                    let read = documents.get(key).ok_or("the log holds no such document")?;
+                    *version = read.version;
+                    idoc.clone_from(&read.idoc);
+                }
+                if !self.mixed && want != live {
+                    return Err(format!("the log's order {want:#?}\nlive {live:#?}"));
+                }
+                let replayed = state(&mut booted, now);
+                if want != replayed {
+                    return Err(format!("wanted {want:#?}\nreplayed {replayed:#?}"));
+                }
+                let said = booted.replay_findings();
+                let counts = (said.rebased_docs, said.merged_docs, said.unfit_deltas);
+                if counts != met
+                    || said.dropped_deltas != 0
+                    || said.is_empty() != (met == (0, 0, 0))
+                {
+                    return Err(format!("the log holds {met:?}, the boot said {said:?}"));
+                }
+                booted
+            }
+        };
         self.life += 1;
         self.walk = None;
         Ok(())
@@ -382,7 +558,7 @@ enum Op {
     Copy(usize, usize, bool),
     Pass(u64),
     Walk(usize),
-    Restart,
+    Restart(Build),
 }
 
 const PAD: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -486,7 +662,7 @@ fn run(node: &mut Node, op: &Op) -> Result<(), String> {
             node.store().expire_tick(now, ExpiryBudget::default(), &mut DeathRun::new());
         }
         Op::Walk(entries) => node.walk_checkpoint(*entries),
-        Op::Restart => return node.restart(),
+        Op::Restart(build) => return node.restart(*build),
     }
     Ok(())
 }
@@ -510,7 +686,7 @@ fn patch() -> impl Strategy<Value = Patch> {
     ]
 }
 
-fn op() -> impl Strategy<Value = Op> {
+fn op(earlier: bool) -> impl Strategy<Value = Op> {
     let key = || 0usize..KEYS;
     let cond = prop_oneof![
         4 => Just(ExpireCond::Always),
@@ -533,7 +709,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (key(), key(), any::<bool>()).prop_map(|(a, b, r)| Op::Copy(a, b, r)),
         2 => (0u64..60).prop_map(Op::Pass),
         3 => (1usize..5).prop_map(Op::Walk),
-        2 => Just(Op::Restart),
+        3 => any::<bool>().prop_map(move |old| {
+            Op::Restart(if old && earlier { Build::Earlier } else { Build::This })
+        }),
     ]
 }
 
@@ -545,9 +723,22 @@ proptest! {
     })]
 
     #[test]
-    fn a_replayed_store_is_the_live_one(ops in proptest::collection::vec(op(), 1..80)) {
+    fn a_replayed_store_is_the_live_one(ops in proptest::collection::vec(op(false), 1..80)) {
         let mut node = Node::new();
-        for op in ops.iter().chain([&Op::Restart]) {
+        for op in ops.iter().chain([&Op::Restart(Build::This)]) {
+            if let Err(why) = run(&mut node, op) {
+                prop_assert!(false, "{:?}: {}", op, why);
+            }
+        }
+    }
+
+    /// The same where some lives are an earlier build's (ADR-0043 A1.3).
+    #[test]
+    fn a_log_an_earlier_build_carried_over_a_restart_reads_in_its_order(
+        ops in proptest::collection::vec(op(true), 1..80)
+    ) {
+        let mut node = Node::new();
+        for op in ops.iter().chain([&Op::Restart(Build::This)]) {
             if let Err(why) = run(&mut node, op) {
                 prop_assert!(false, "{:?}: {}", op, why);
             }
@@ -574,7 +765,7 @@ fn a_patch_after_a_dated_documents_checkpoint_is_there_after_a_restart() {
         Op::Expire(0, HOUR_MS, ExpireCond::Always),
         Op::Walk(64),
         Op::Patch(0, Patch::Number(548)),
-        Op::Restart,
+        Op::Restart(Build::This),
     ])
     .expect("the acknowledged patch");
 }
@@ -590,7 +781,7 @@ fn a_patch_after_a_dated_image_is_there_after_a_restart() {
         &[Op::Document(1, 7, Ttl::After(HOUR_MS)), Op::Copy(1, 0, true)],
     ];
     for dated in dated {
-        let patched = [Op::Patch(0, Patch::Number(1)), Op::Restart];
+        let patched = [Op::Patch(0, Patch::Number(1)), Op::Restart(Build::This)];
         history(&[dated, &patched].concat()).unwrap_or_else(|why| panic!("{dated:?}: {why}"));
     }
 }
@@ -603,7 +794,7 @@ fn a_dated_documents_log_of_two_patches_boots() {
         Op::Document(0, 7, Ttl::After(HOUR_MS)),
         Op::Patch(0, Patch::Member(1, 1)),
         Op::Patch(0, Patch::Number(1)),
-        Op::Restart,
+        Op::Restart(Build::This),
     ])
     .expect("a healthy log boots");
 }
@@ -614,11 +805,12 @@ fn a_dated_documents_log_of_two_patches_boots() {
 fn a_record_at_its_deadlines_millisecond_is_replayed() {
     let document = Op::Document(0, 7, Ttl::After(5));
     let string = Op::String(1, 7, Ttl::After(5));
-    let node = history(&[document.clone(), string.clone(), Op::Pass(5), Op::Restart]);
+    let node = history(&[document.clone(), string.clone(), Op::Pass(5), Op::Restart(Build::This)]);
     let mut node = node.expect("the deadline's millisecond");
     let now = node.now();
     assert_eq!(state(&mut node.ks, now).len(), 2, "both live at their deadline");
-    let mut node = history(&[document, string, Op::Pass(6), Op::Restart]).expect("one past it");
+    let mut node =
+        history(&[document, string, Op::Pass(6), Op::Restart(Build::This)]).expect("one past it");
     let now = node.now();
     assert!(state(&mut node.ks, now).is_empty(), "both gone past it");
 }
@@ -656,4 +848,75 @@ fn a_deadline_the_arena_refuses_fails_the_boot() {
         }
     }
     assert!(refused_deadlines > 0, "no deadline met a full arena");
+}
+
+/// An earlier build's lives, by hand: the wire histories of ADR-0043 A1.3.
+/// Each ends on what the document holds and what the boot says.
+#[test]
+fn an_earlier_builds_restart_is_read_as_the_log_orders_it() {
+    let dated = Op::Document(0, 7, Ttl::After(HOUR_MS));
+    let number = |by| Op::Patch(0, Patch::Number(by));
+    let earlier = Op::Restart(Build::Earlier);
+    let rows: [(&str, Vec<Op>, i64, (u64, u64, u64)); 6] = [
+        (
+            "a: patched one version on",
+            vec![dated.clone(), earlier.clone(), number(1)],
+            8,
+            (1, 0, 0),
+        ),
+        (
+            "b: a first patch dropped, then another",
+            vec![dated.clone(), number(548), earlier.clone(), number(548)],
+            1103,
+            (0, 1, 0),
+        ),
+        (
+            "b: once a document, whatever the patches",
+            vec![dated.clone(), number(1), earlier.clone(), number(1), earlier.clone(), number(1)],
+            10,
+            (0, 1, 0),
+        ),
+        (
+            "c: a patch inside what the first one removed",
+            vec![
+                Op::Document(0, 7, Ttl::Clear),
+                Op::Patch(0, Patch::Member(1, 5)),
+                Op::Expire(0, HOUR_MS, ExpireCond::Always),
+                Op::Patch(0, Patch::DropMember(1)),
+                earlier.clone(),
+                Op::Patch(0, Patch::DropMember(1)),
+                number(1),
+            ],
+            8,
+            (0, 1, 1),
+        ),
+        (
+            "an undated document is none of them",
+            vec![Op::Document(0, 7, Ttl::Clear), number(1), earlier.clone(), number(1)],
+            9,
+            (0, 0, 0),
+        ),
+        (
+            "a checkpoint of the earlier build's own life buries the drop",
+            vec![dated, number(1), earlier, Op::Walk(64), number(1)],
+            8,
+            (0, 0, 0),
+        ),
+    ];
+    for (name, ops, want, met) in rows {
+        let mut node = history(&ops).unwrap_or_else(|why| panic!("{name}: {why}"));
+        run(&mut node, &Op::Restart(Build::This)).unwrap_or_else(|why| panic!("{name}: {why}"));
+        let said = node.ks.replay_findings().clone();
+        assert_eq!((said.rebased_docs, said.merged_docs, said.unfit_deltas), met, "{name}");
+        assert_eq!(said.keys.len(), usize::from(met != (0, 0, 0)), "{name}: {said:?}");
+        let now = node.now();
+        let (Value::Document { idoc, .. }, _) = &state(&mut node.ks, now)[&key(0)] else {
+            panic!("{name}: no document")
+        };
+        let doc = TapeDoc::from_validated_bytes(idoc);
+        let mut text = Vec::new();
+        serialize_canonical_into(&doc, &mut text);
+        let text = String::from_utf8(text).expect("text");
+        assert!(text.contains(&format!("\"n\":{want},")), "{name}: {text}");
+    }
 }

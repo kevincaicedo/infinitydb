@@ -56,6 +56,7 @@ use crate::limits::PathEntriesMax;
 use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
+use crate::replay_note::ReplayFindings;
 use crate::store::{
     CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, Lent, MemoryReport,
     NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits, StreamOwner,
@@ -242,7 +243,9 @@ pub struct Keyspace {
     displace_scratch: Vec<LogicalAddr>,
     /// The log life replay reads ([`replay_frame`](Self::replay_frame)).
     #[cfg(feature = "doc")]
-    replay_life: crate::doc::ReplayLife,
+    replay_life: crate::replay_note::ReplayLife,
+    /// What this boot's replay met ([`replay_findings`](Self::replay_findings)).
+    replay_findings: ReplayFindings,
     /// Per-cell index registry (M4.5-S03, ADR-0216 D10, ADR-0072 D2):
     /// declarations replicated by the DDL fan, with this cell's machine
     /// states beside them; the trees live in the stores' attach blocks
@@ -457,7 +460,8 @@ impl Keyspace {
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
             #[cfg(feature = "doc")]
-            replay_life: crate::doc::ReplayLife::default(),
+            replay_life: crate::replay_note::ReplayLife::default(),
+            replay_findings: ReplayFindings::default(),
             indexes: IndexRegistry::empty(),
             ns_epoch: 0,
             #[cfg(feature = "doc")]
@@ -1865,8 +1869,12 @@ impl Keyspace {
                     if let Some(open) = maint {
                         store.idx_replay_end(open);
                     }
-                    match outcome? {
-                        crate::doc::DocReplayOutcome::Applied => Ok(ReplayOutcome::Applied),
+                    let outcome = outcome?;
+                    self.note_finding(outcome, key);
+                    match outcome {
+                        crate::doc::DocReplayOutcome::Applied
+                        | crate::doc::DocReplayOutcome::Rebased
+                        | crate::doc::DocReplayOutcome::Merged { .. } => Ok(ReplayOutcome::Applied),
                         crate::doc::DocReplayOutcome::SkippedStale => {
                             Ok(ReplayOutcome::SkippedDocDeltaStale)
                         }
@@ -2055,6 +2063,31 @@ impl Keyspace {
         self.replay_life.enter_frame(epoch);
         #[cfg(not(feature = "doc"))]
         let _ = epoch;
+    }
+
+    /// What replay met so far that no log of this build holds.
+    #[must_use]
+    pub fn replay_findings(&self) -> &ReplayFindings {
+        &self.replay_findings
+    }
+
+    #[cfg(feature = "doc")]
+    fn note_finding(&mut self, outcome: crate::doc::DocReplayOutcome, key: &[u8]) {
+        use crate::doc::DocReplayOutcome;
+
+        let findings = &mut self.replay_findings;
+        match outcome {
+            DocReplayOutcome::Applied
+            | DocReplayOutcome::SkippedStale
+            | DocReplayOutcome::SkippedMissing => return,
+            DocReplayOutcome::Rebased => findings.rebased_docs += 1,
+            DocReplayOutcome::Merged { fits, first } => {
+                findings.merged_docs += u64::from(first);
+                findings.unfit_deltas += u64::from(!fits);
+            }
+            DocReplayOutcome::Dropped => findings.dropped_deltas += 1,
+        }
+        findings.name(key);
     }
 
     /// Whether `ns` names a materialized tiered table on this cell.
@@ -2468,8 +2501,8 @@ pub enum ReplayOutcome {
     SkippedDocDeltaStale,
     /// The delta names a version behind a document that a tail record wrote,
     /// or that a later life wrote behind its checkpoint: no image holds it,
-    /// so an acknowledged write is lost here (ADR-0043 D6). Zero on every
-    /// honest log; the caller says it.
+    /// so an acknowledged write is lost here (ADR-0043 A1.4). The keyspace's
+    /// [`ReplayFindings`] counts it and names its key.
     DroppedDocDelta,
     /// The fuzzy walker captured the later delete/expiry (R2).
     SkippedDocDeltaMissing,

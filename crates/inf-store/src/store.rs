@@ -1743,7 +1743,7 @@ impl StoreMut<'_> {
     ///
     /// # Errors
     /// Arena/bounds failures: the record stands as it was.
-    fn write_deadline(
+    pub(crate) fn write_deadline(
         &mut self,
         key: &[u8],
         (addr, len): (ArenaAddr, usize),
