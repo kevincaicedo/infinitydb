@@ -83,6 +83,7 @@ use crate::durable::{
 use crate::net::Plant;
 use crate::resp::reply_len;
 
+mod cooling;
 mod late;
 mod neighbours;
 mod support;
@@ -1722,6 +1723,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     // stand on keys written pre-cut being cold again; in the
     // replay-above-window class no checkpoint publishes in the run, so
     // those newest records replay into the window and the rows do not run.
+    let mut filler_keys = 0;
     if scenario.shadow && !scenario.replay_above_window {
         report.open_rows = true;
         macro_rules! bail {
@@ -1780,6 +1782,16 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
                 }
             }};
         }
+        // Every candidate cold at once: a commit's seal lets compaction bring
+        // one back since phase 6 (ADR-0247 D3).
+        let mut candidates: Vec<&[u8]> = open_same_keys.iter().map(Vec::as_slice).collect();
+        candidates.extend([open_fault_key.as_slice(), open_fence_key.as_slice()]);
+        candidates.extend(open_triples.iter().map(|triple| triple[0].as_slice()));
+        match cooling::cool(&mut node, &mut rng, &clock, &disk, scenario, &candidates) {
+            Ok(written) => filler_keys = written,
+            Err(err) => bail!("{err}"),
+        }
+        report.commands_done += filler_keys;
         let pause: &[&[u8]] = &[b"CONFIG", b"SET", b"tiered-shadow-reconcile", b"no"];
         expect!(pause, b"+OK\r\n", "CONFIG SET tiered-shadow-reconcile no");
         let before = scrape!();
@@ -2175,7 +2187,7 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     let mut live_keys: u64 =
         observed.values().filter(|reply| !reply.starts_with(b"$-1")).count() as u64;
     // Phase 7c's pre-cut material is live and untouched until 7c.
-    live_keys += REBUILT_PRECUT_KEYS;
+    live_keys += REBUILT_PRECUT_KEYS + filler_keys;
     for writer in &post_writers {
         for ops in writer.ledger.values() {
             if ops.last().is_some_and(|op| op.state_after.is_some()) {
