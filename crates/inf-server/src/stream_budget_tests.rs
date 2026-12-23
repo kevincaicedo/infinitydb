@@ -288,7 +288,7 @@ fn close_by(rig: &mut Rig, by: By) {
 
 /// 32 clients that do not read fill a producer cell's 1,024 stream slots: the next client's
 /// `JSON.GET` answers the typed refusal, the cell counts it, and that client's connection goes on
-/// (ADR-0229 D4, D11).
+/// (ADR-0249 D4, D11).
 #[test]
 fn a_full_table_refuses_the_next_reader_and_keeps_its_connection() {
     const LATE: RawFd = 300;
@@ -344,7 +344,7 @@ fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {
     }
 }
 
-/// An op whose waiter was dropped (ADR-0229 D5): its `StreamReady` opens the entry FABRIC-IN
+/// An op whose waiter was dropped (ADR-0249 D5): its `StreamReady` opens the entry FABRIC-IN
 /// cancels, with no relay, and the entry returns at the Cancel's result; an outcome that is no
 /// stream returns it at once. A connection that closes meanwhile keeps its slot until then.
 #[test]

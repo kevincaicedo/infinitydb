@@ -171,7 +171,7 @@ fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
     assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 0, 1), "the stream ended lost");
 }
 
-/// A stream keeps its pipeline's order (ADR-0229 D5): `PING`, a streamed
+/// A stream keeps its pipeline's order (ADR-0249 D5): `PING`, a streamed
 /// `JSON.GET`, a `SET` its owner executes, `SELECT 1`, a second `JSON.GET`
 /// and `PING` in one write to a reader that is held. The open stream holds
 /// one entry of the connection's budget: with another free the `SET` behind

@@ -28,7 +28,7 @@
 //! is not. Engagement: a command was held on the paced cell and on the timeout's, the client that
 //! read nothing had a send waiting on its read, and the pushes passed the bound.
 //!
-//! The streams' oracles (ADR-0229 D5). A connection has at most a stream for each entry it was
+//! The streams' oracles (ADR-0249 D5). A connection has at most a stream for each entry it was
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
 //! in use are at most the entries out at the connections, each read where it stands, so no stream
 //! is open that no budget covers; and once every client was answered or is gone, no stream and no

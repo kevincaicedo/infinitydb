@@ -706,7 +706,7 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
 }
 
 /// The barrier's receipt that a subscribe-family command runs at its place
-/// (ADR-0218 D1), and the grant its confirmation spends (ADR-0229 D8). The
+/// (ADR-0218 D1), and the grant its confirmation spends (ADR-0249 D8). The
 /// grant stays its window's until then, so a command that ends with no
 /// confirm step still answers with it, and none is dropped with a receipt.
 #[derive(Debug)]

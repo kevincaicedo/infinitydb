@@ -166,7 +166,7 @@ pub(super) struct Conn {
     /// back to this cell can pair the publisher's own frames with its
     /// own reply. Never advances for unsubscribed publishers.
     pub(super) publish_seq: u64,
-    /// The connection's stream entries and their receivers (ADR-0229 D5),
+    /// The connection's stream entries and their receivers (ADR-0249 D5),
     /// made with its task and freed with it: FABRIC-IN reaches one by key
     /// and index, and the slot retires with every one free.
     pub(super) streams: StreamBudget,

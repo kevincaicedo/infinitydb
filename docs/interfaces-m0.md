@@ -89,7 +89,7 @@ impl BufferPool {
     pub fn unstage(&mut self, id: BufferId);           // Staged → Free
     pub fn staged(&self) -> usize;  pub fn available(&self) -> usize;
 
-    // Send custody (ADR-0229 D4): a send buffer handed to the driver is
+    // Send custody (ADR-0249 D4): a send buffer handed to the driver is
     // InFlight until its op completes, so no release frees bytes the
     // kernel may still read. Leased(Send) → InFlight → Leased(Send);
     // every other pair panics.
@@ -691,8 +691,8 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > implemented shape: these additions are not built, and they bound no
 > retained reply's bytes.
 
-> **ADR-0229 (2026-12-08) supersedes ADR-0212 whole; implementation open:** ADR-0212 supersedes
-> ADR-0150 whole and restates the note above, with these additions.
+> **ADR-0249 (2026-12-23) supersedes ADR-0229 whole; implementation open:** ADR-0229 supersedes
+> ADR-0212 whole, and that ADR-0150; ADR-0249 restates the note above, with these additions.
 > `StreamReady` also carries `measured:u8` and `length:u64`: the stream's
 > whole encoded length, when its producer measured it before the first
 > byte. `StreamResult` gains result `3`, `Released`: the producer's own
@@ -701,12 +701,15 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > `progress_credits`, at least 1, and a ring needs `ring_capacity ≥ 2 ×
 > (data_credits + progress_credits)`: 16 in the shipped mesh, 1 at the
 > default. A reply of at most one chunk travels inline and a larger one
-> streams (ADR-0212 D3, D4). Built: the three payloads in the codec, with
+> streams (ADR-0249 D3, D4). Built: the three payloads in the codec, with
 > `Released`'s cause byte (`0` Capacity, `1` Changed); `MeshConfig`'s
 > progress term; the mesh's progress lane (`stream_step` spends a progress
 > credit, `stream_result` rides the reserved headroom, a drained
-> `StreamResult` returns its credit). Not built: the producers and
-> consumers that open, pull and end a stream.
+> `StreamResult` returns its credit); the producers and consumers of a
+> remote `JSON.GET` and of an `INF.QL` page's document. Not built: the
+> Keep, action `2` of a `StreamStep`, which asks for no bytes and names a
+> stream whose client is live, and result `4`, `Kept`, its answer
+> (ADR-0249 D4, D9; S2 step 4); every other streamed reply.
 
 > **ADR-0190 (2026-10-29):** `Outcome` has
 > `ErrorReply(&'a [u8])`, outcome tag 7, encoded as `Bytes` is: a leg's
@@ -771,11 +774,12 @@ pub enum Op<'a> {
     /// publication point to connection admission or terminal refusal close;
     /// incoming credit backs custody until then. This lifetime is unbuilt.
     AdoptConn { token: FabricToken, fd: u32 },
-    /// ADR-0212 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
+    /// ADR-0249 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
+    /// Action 2, Keep, and result 4, Kept, are not built (D9; S2 step 4).
     StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64,
-                 action: StreamAction },            // Next | Cancel
+                 action: StreamAction },            // 0 Next | 1 Cancel (| 2 Keep)
     StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
-                   result: StreamResult<'a> },      // Chunk | Cancelled | Stale | Released(cause)
+                   result: StreamResult<'a> },      // 0 Chunk | 1 Cancelled | 2 Stale | 3 Released(cause) (| 4 Kept)
     /// ADR-0216 D3 (opcode 10): a leg of an index DDL program to one peer,
     /// answered by Reply; a data op (one data credit), never in a Batch, no flags.
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
@@ -1204,13 +1208,15 @@ impl SlotRouter {
 > replacements are not built; the sketches below are the implemented
 > execution and observer interfaces.
 
-> **ADR-0229 (2026-12-08) supersedes ADR-0212 whole; implementation open:** ADR-0212 supersedes
-> ADR-0150 whole and restates the note above. A command reserves its
+> **ADR-0249 (2026-12-23) supersedes ADR-0229 whole; implementation open:** ADR-0229 supersedes
+> ADR-0212 whole, and that ADR-0150; ADR-0249 restates the note above. A command reserves its
 > reply's room in its connection's reply account before its first effect,
 > one receiver of one chunk for each reply that is not a fixed shape, and
 > stays unexecuted while that does not fit. A cap may release the stream
 > of a read-only command; it never releases the reply of a command that
-> is not read-only (ADR-0212 D1, D2, D8, D9). Not built.
+> is not read-only (ADR-0249 D1, D2, D8, D9). Built: the account in one
+> column, which a subscriber's commands do not wait for. Not built: its
+> two columns (ADR-0249 D8; S2 step 5).
 
 > **ADR-0190 (2026-10-29):** `execute` and
 > `execute_slices` take `out: &mut ReplyBuf` in place of
@@ -1303,7 +1309,7 @@ sentence as "typed error on every command").
 > when it reads its end of stream; the compatibility matrix's `QUIT` and
 > `CLIENT` rows state the differences (ADR-0196 D6, A1.6).
 
-> **ADR-0229 A2:** under
+> **ADR-0249 D5:** under
 > `inf-server`'s `test-support` feature alone, `PlaneObserver` gains
 > `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
 > &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
@@ -1317,7 +1323,7 @@ sentence as "typed error on every command").
 > and `retained` take the step their call site names and are the only way
 > to the observer. Under the feature each drains the cell's effect log
 > before the event it forwards; without it each forwards with no drain
-> (ADR-0229 A2 rules 1, 3).
+> (ADR-0249 D5).
 
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in
@@ -1345,10 +1351,10 @@ impl ServerPlane<O> {
 pub trait PlaneObserver {
     fn on_execute(&mut self, cell: CellId, origin: ExecOrigin, scope: ExecScope,
                   argv: &[&[u8]], reply: &[u8], now: Nanos);
-    // A reply answered as a stream (ADR-0229 D2, D4): its Begin in place of
+    // A reply answered as a stream (ADR-0249 D2, D4): its Begin in place of
     // on_execute, its chunks in order, then its End or Abort. Required.
     fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>);
-    #[cfg(feature = "test-support")]                      // ADR-0229 A2
+    #[cfg(feature = "test-support")]                      // ADR-0249 D5
     fn on_retained(&mut self, cell: CellId, step: RetainedStep,
                    batch: &[RetainedEffect], read: &RetainedRead) {}
 }

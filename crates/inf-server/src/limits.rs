@@ -774,7 +774,7 @@ pub fn conn_reply_receivers(cells: u16) -> u32 {
     GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
 }
 
-/// The streams one connection may have open, its budget's entries (ADR-0229
+/// The streams one connection may have open, its budget's entries (ADR-0249
 /// D5). One until a stream that waits its turn is kept (ADR-0249 D8 (d)): it
 /// reads as stalled after 10 s behind its connection's earlier output, and an
 /// open at a full cell then closes a client that reads. Unit: entries per
@@ -784,7 +784,7 @@ pub fn conn_reply_receivers(cells: u16) -> u32 {
 pub const CONN_STREAMS_MAX: u32 = 1;
 
 /// The largest empty output block a connection keeps for its next reply
-/// (ADR-0229 D8). Unit: bytes of one buffer's capacity per connection.
+/// (ADR-0249 D8). Unit: bytes of one buffer's capacity per connection.
 /// Owner: the connection's `ConnReplyBytes`. Crossing: none a client sees;
 /// a larger one is freed with its last byte, and a kept one when a
 /// reservation needs its room.
@@ -1654,7 +1654,7 @@ mod tests {
         value.parse().map_err(|_| "not a number")
     }
 
-    /// A connection's receivers follow its node's cells (ADR-0229 D8): one a gate unit of its task,
+    /// A connection's receivers follow its node's cells (ADR-0249 D8): one a gate unit of its task,
     /// and one for every cell past those, so the widest gather, a leg at every cell, fits an empty
     /// account at any cell count.
     #[test]
