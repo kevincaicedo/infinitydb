@@ -719,7 +719,8 @@ fn a_delete_under_a_held_remote_read_keeps_the_body_it_reads() {
 
 /// An open at a full producer cell ends no stream whose client reads (ADR-0249 D9): a client that
 /// takes one 4 KiB send a second needs over 16 s for the chunk in its `out`, so its stream is asked
-/// for nothing for 10 s; the other S - 1 streams are fresher and hold every slot. An open is refused.
+/// for nothing for 10 s; the other S - 1 streams are fresher and hold every slot. An open is
+/// refused.
 #[test]
 fn an_open_at_a_full_cell_closes_no_client_that_reads() {
     const OPENER: RawFd = 9_000;
@@ -768,5 +769,6 @@ fn an_open_at_a_full_cell_closes_no_client_that_reads() {
     assert_eq!(rig.written(0, OPENER), format!("-{refused}\r\n").into_bytes());
 }
 
+#[cfg(test)]
 #[path = "stream_keep_tests.rs"]
 mod stream_keep_tests;

@@ -1432,7 +1432,10 @@ const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).
 const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
 // A Keep's period and a pause at each of its four steps (due, staged, read,
 // answered) are under the threshold, so a pause loses no stream (ADR-0249 D9).
-const _: () = assert!(REPLY_STREAM_KEEP_MS + 4 * REPLY_STREAM_PAUSE_MS < REPLY_STREAM_STALLED_MS);
+const _: () = assert!(
+    REPLY_STREAM_KEEP_MS + 4 * REPLY_STREAM_PAUSE_MS < REPLY_STREAM_STALLED_MS,
+    "a pause at each step of a Keep loses no stream"
+);
 
 #[cfg(test)]
 mod tests {
