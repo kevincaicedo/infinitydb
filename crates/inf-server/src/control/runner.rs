@@ -159,15 +159,9 @@ fn control_main<F: SegmentFs>(
         // denylist-allow: boot-narration wall clock on the control thread, never oracle input.
         let boot_started = std::time::Instant::now();
         let mut next_progress = boot_started + Duration::from_secs(1);
-        while !board.all_ready() {
+        while !announce_new(board, &mut announced, |cell| announce_ready(board, cell)) {
             if worker.iterate(inbox, fs, &mut handle) {
                 return;
-            }
-            for (cell, seen) in announced.iter_mut().enumerate() {
-                if !*seen && board.slot(cell as u16).ready() {
-                    *seen = true;
-                    announce_ready(board, cell);
-                }
             }
             #[allow(
                 clippy::disallowed_methods,
@@ -233,6 +227,25 @@ fn keys_named(keys: &[Vec<u8>]) -> String {
     let named: Vec<String> =
         keys.iter().map(|key| format!("{:?}", String::from_utf8_lossy(key))).collect();
     named.join(" ")
+}
+
+/// Announces each cell that turned ready since the last call, once. True when
+/// the node was ready ahead of the call: every cell has its line then.
+fn announce_new(
+    board: &RecoveryBoard,
+    announced: &mut [bool],
+    mut announce: impl FnMut(usize),
+) -> bool {
+    // Read ahead of the lines: a cell that turns ready behind this read, its
+    // slot passed already, has its line in the next turn.
+    let all_ready = board.all_ready();
+    for (cell, seen) in announced.iter_mut().enumerate() {
+        if !*seen && board.slot(cell as u16).ready() {
+            *seen = true;
+            announce(cell);
+        }
+    }
+    all_ready
 }
 
 /// One cell's recovered line (M2-S15): its segments, bytes, records, its
@@ -329,6 +342,35 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::RecoveredTail;
+    use crate::recover::RecoverPhases;
+
+    fn turn_ready(board: &RecoveryBoard, cell: u16) {
+        let (tail, residue) = (RecoveredTail::default(), RecoveredResidue::default());
+        board.slot(cell).mark_ready(0, tail, residue, RecoverPhases::default(), 0);
+    }
+
+    /// Each cell has its line once, whenever it turns ready: behind its own
+    /// slot's read in a turn that announces another, or ahead of the first
+    /// turn, where the control thread starts late.
+    #[test]
+    fn every_cell_has_its_recovered_line() {
+        let board = RecoveryBoard::new(2, 0);
+        let (mut announced, mut said) = ([false; 2], Vec::new());
+        assert!(!announce_new(&board, &mut announced, |cell| said.push(cell)));
+        turn_ready(&board, 1);
+        let all = announce_new(&board, &mut announced, |cell| {
+            said.push(cell);
+            turn_ready(&board, 0);
+        });
+        assert!(!all, "cell 0 has no line yet");
+        assert!(announce_new(&board, &mut announced, |cell| said.push(cell)));
+        assert_eq!(said, [1, 0]);
+
+        let (mut announced, mut said) = ([false; 2], Vec::new());
+        assert!(announce_new(&board, &mut announced, |cell| said.push(cell)));
+        assert_eq!(said, [0, 1]);
+    }
 
     /// A boot that met nothing says nothing, a loss is said with its own keys,
     /// and no byte of a client's key ends the line or its quotes.
