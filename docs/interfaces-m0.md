@@ -1293,7 +1293,7 @@ sentence as "typed error on every command").
 > the slot's state: the pump's reply (an owner-local publisher's own frames
 > among them), a subscribe-family command's confirm step, a push to a
 > connection the delivery lists name, a remote publisher's own frames, and
-> the stream lent to the parse while the pump owes nothing (ADR-0218 D1).
+> the stream lent to the parse while the pump owes nothing (ADR-0248 D1).
 
 > **Accepted 2026-10-30, built — ADR-0196 and its A1:** the bytes a
 > connection read before its end of stream run in whatever state parses
@@ -1505,7 +1505,7 @@ fabric codec is unchanged; `Op::Apply`'s `cmd` byte packs
 two spare flag bits became the CLOCK reference counter (layout
 untouched; ADR-0009).
 
-**M1-E5 extension note (2026-06-12; ADR-0218):** all deltas additive. The
+**M1-E5 extension note (2026-06-12; ADR-0248):** all deltas additive. The
 registry grew 58 → 64 (SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/
 PUBLISH/PUBSUB; channels are not keys — `KeySpec::NONE`); the perfect-hash
 multipliers were re-searched (the build's collision proof fired as
@@ -1524,15 +1524,31 @@ reached` whole, before any name changes. A bare `UNSUBSCRIBE` or
 unchanged: the pub/sub fan-out vocabulary (`INF.PUB`/`INF.PUBFAN`/
 `INF.SUBD`/`INF.PUBSUB`) rides `Op::Apply` as unregistered argv programs
 intercepted by the plane ahead of `execute` — invisible to clients,
-reserved names for the fabric (ADR-0218 D7). `INF.PUBSUB CHANNELS` asks
-every cell for the live names it owns, `INF.PUBSUB NUMSUB name…` (1 to 64
-names) every cell for its counts: an array of one integer a name, the
+reserved names for the fabric (ADR-0248 D7). `INF.PUBSUB NUMSUB name…` (1 to
+64 names) asks every cell for its counts: an array of one integer a name, the
 connections of the name's delivery list there that a `PUBLISH` run at that
 step counts. The asking cell sums them, one leg out a peer, each distinct
 name once; a leg that is not exactly the counts asked is the reply's error.
 A cell keeps a name's count as its list's length less the members no
 `PUBLISH` counts, moved by the one step of a slot, the confirm step and the
-close path's removal (ADR-0218 A2). **ADR-0101 (2026-09-01):** `INF.PUB`
+close path's removal (ADR-0248 D4). `INF.PUBSUB LIVE <c|p> <from>
+[<pattern>]` asks every cell for a page of its own live names, channels or
+patterns, a name live where that count is above 0: `from` is `-`, the first
+name, or `(` and a name, after it. The answer is an array: the name the walk
+stopped at, or null at its end, then the live names it met that match the
+pattern, strictly ascending. A page visits at most `LIVE_PAGE_NAMES` (256)
+names, listed or not, and `LIVE_PAGE_BYTES` (32 KiB) of them past its first,
+and the walk goes on by name, so a change of the set between two pages
+neither repeats nor passes a name that stands. The asking cell reads its own
+pages in place, its asker's names among them where that one's own `PUBLISH`
+alone counts it, has one page out a peer, asked once the last is spent, and
+merges by name: `CHANNELS` lists each name once in the order of the names'
+bytes, `NUMPAT` counts them. A page that fails, or whose names do not ascend
+from `from`, is the reply's error, never a shorter list (ADR-0248 D4, D5,
+D14). The cells are read at different instants: a name handed from one
+cell's subscriber to another's inside the command can be missed. The routing
+index answers the fan and `INFO stats`' `pubsub_channels` and
+`pubsub_patterns` alone (ADR-0248 D12). **ADR-0101 (2026-09-01):** `INF.PUB`
 and the owner's `INF.PUBFAN` leg *to the origin cell* carry two optional
 trailing arguments — the publisher tag `conn seq` (the origin's packed
 connection key and its remote-publish sequence, decimal, opaque to the
@@ -1540,7 +1556,7 @@ owner) — present iff the publishing connection holds a subscription. The
 tagged leg stashes the publisher's own frames on that connection; the pump
 emits them right after the count reply, so the remote-owner arm now
 matches Redis's reply-then-push order. Every other leg keeps the three-arg
-form; the codec is untouched. **ADR-0218 D1 (2026-11-30):** each
+form; the codec is untouched. **ADR-0248 D1:** each
 subscribe-family command takes effect in one step at its place in the
 pipeline, as Redis runs it. The four are connection-state barriers on the
 pump: one runs only when its connection is owed no earlier reply. A
