@@ -11688,6 +11688,10 @@ mod ns_cap;
 #[path = "node_e2e/ns_fail_stop.rs"]
 mod ns_fail_stop;
 
+/// The kill between a commit's last seal and its unit, in a file of its own.
+#[path = "node_e2e/commit_seal_cut.rs"]
+mod commit_seal_cut;
+
 /// The boot's check on a data directory's previous life, in a file of its
 /// own: a crash-equivalent end over a log above its durable watermark
 /// refuses the next boot of the directory unless the test stated the loss.

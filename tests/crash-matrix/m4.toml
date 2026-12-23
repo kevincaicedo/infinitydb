@@ -168,6 +168,15 @@ tier = "node"
 test = "crash-matrix::recovery_v2::ckpt_commit_seal_cut_removes_the_sealed_unnamed_file"
 expect = "sealed-unnamed-removed"
 
+# The same point through the node: the swap's gate stops the process, and the
+# next one boots its directory.
+[[row]]
+point = "ckpt_commit_seal_cut"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::commit_seal_cut::a_kill_behind_a_commits_seals_stops_the_node_and_loses_nothing"
+expect = "sealed-unnamed-removed"
+
 [[row]]
 point = "manifest_rename_fail"
 tier = "node"
