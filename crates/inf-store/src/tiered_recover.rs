@@ -737,16 +737,19 @@ fn replay_refs(
     let origin = table.space().life_origin().to_raw();
     let mut applied = 0usize;
     for (hash, addr) in refs {
-        // The planted canary reads no bound: a ref into no named file is
-        // replayed, and the key it names is served from nothing.
-        if addr >= origin && !cfg!(inf_canary_ref_past_origin) {
+        applied += 1;
+        if addr >= origin {
+            // The planted canary passes over the ref: the key it names is
+            // gone, and the boot says nothing.
+            if cfg!(inf_canary_ref_past_origin) {
+                continue;
+            }
             return Err(invalid(format!(
                 "ick ref (ns {ns}) at address {addr}, at or above the origin {origin}: it names \
                  no file of the unit (ADR-0247 D4.4)"
             )));
         }
         table.replay_ref(hash, LogicalAddr::from_raw(addr).expect("reader checked 48 bits"));
-        applied += 1;
     }
     Ok(applied)
 }
