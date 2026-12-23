@@ -1069,7 +1069,12 @@ pub struct CommandMeta {
     pub arity: i8,                          // Redis convention: negative = at-least
     pub flags: CmdFlags,                    // READONLY | WRITE | ADMIN | FAST
     pub keys: KeySpec,                      // { first: u8, last: i8, step: u8 }; 0 = no keys
+    pub value: ValueSpec,                   // the argument a string write stores (ADR-0255 D2)
 }
+// None: no argument is stored as a string's bytes. Whole(n), EachPair: the arguments
+// size what is stored. Suffix(n) (APPEND), Patch(n) (SETRANGE): the old value does too,
+// which only the key's owner has.
+pub enum ValueSpec { None, Whole(u8), EachPair, Suffix(u8), Patch(u8) }
 pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta>;  // perfect hash over
     // bit-5-cleared words with the length mixed in; the probed entry's length is
     // compared, then its bytes with only the letters' case ignored

@@ -686,12 +686,12 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
     key: &[u8],
     hash: u64,
     proto: Protocol,
-    seat: S,
-    reads: Option<LeftBy>,
+    terms: Terms<S>,
+    reads: bool,
 ) -> Result<OldRecord, Ended<S::Leave>> {
     let current = |displaced, value| OldRecord { displaced, value, guard: WriteGuard::Current };
     let failed = |line| Ended::Reply(error_bytes(shared, proto, line));
-    let Some(left_by) = reads else {
+    if !reads {
         return match locate(shared, ns, key, hash, PromoteOnCold::Never).await {
             Located::Miss => Ok(current(None, None)),
             Located::Ram(inline) => {
@@ -720,7 +720,8 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             }
             Located::Fail(line) => Err(failed(line)),
         };
-    };
+    }
+    let (seat, left_by) = (terms.seat, terms.at_resolve);
     let resolved = resolve(shared, ns, key, hash, PromoteOnCold::Never, seat, left_by).await;
     let resolved = resolved.map_err(Ended::Leave)?;
     let guard = WriteGuard::of(&resolved);
@@ -787,21 +788,19 @@ impl Attempts {
 /// Drives to completion one write whose value comes from the old one: the old
 /// record, the attempt, and the wait for what blocked it. `compute` turns the
 /// old value into the new value's bytes (or a terminal reply — the INCR
-/// family's parse errors); `left_by` is why a pump gives the command up.
-#[allow(clippy::too_many_arguments)] // one internal write funnel
+/// family's parse errors).
 async fn write_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     terms: Terms<S>,
     key: &[u8],
     proto: Protocol,
-    left_by: LeftBy,
     compute: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, OwnedReply>,
 ) -> Result<(u64, Option<Vec<u8>>), Ended<S::Leave>> {
     let hash = shared.hasher.hash(key);
     let mut attempts = Attempts::begin(shared, ns);
     loop {
-        let old = old_record(shared, ns, key, hash, proto, terms.seat, Some(left_by)).await?;
+        let old = old_record(shared, ns, key, hash, proto, terms, true).await?;
         let value = compute(old.value.as_deref()).map_err(Ended::Reply)?;
         let (at, turn) = (old.displaced, &mut attempts.turn);
         match try_write(shared, ns, terms, key, hash, &value, at, old.guard, proto, turn)
@@ -995,7 +994,6 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let hash = shared.hasher.hash(key);
     // A SET that asks nothing is the shadow-eligible shape (ADR-0093 D1).
     let plain = asks == Asks::default();
-    let reads = asks.get.then_some(LeftBy::Extent);
     let mut attempts = Attempts::begin(shared, ns);
     loop {
         // M4.5-S37 step 1 (`bench-diagnostics` only): the ceiling arm —
@@ -1038,7 +1036,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
                 .set(shared.node.blind_overwrites_ceiling.get() + 1);
             OldRecord { displaced: None, value: None, guard: WriteGuard::Current }
         } else {
-            old_record(shared, ns, key, hash, proto, terms.seat, reads).await?
+            old_record(shared, ns, key, hash, proto, terms, asks.get).await?
         };
         let (at, turn) = (old.displaced, &mut attempts.turn);
         if (asks.nx && at.is_some()) || (asks.xx && at.is_none()) {
@@ -1110,7 +1108,7 @@ pub(super) async fn append<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let Some(max) = blob_max(shared, ns) else {
         return Ok(done_error(shared, proto, "ERR the selected namespace was dropped"));
     };
-    let outcome = write_value(shared, ns, terms, argv.arg(1), proto, LeftBy::Judged, |old| {
+    let outcome = write_value(shared, ns, terms, argv.arg(1), proto, |old| {
         let old_len = old.map_or(0, <[u8]>::len);
         // Bound before building: a post-image past BLOB-MAX is refused
         // typed, never materialised (F-L13-04).
@@ -1162,7 +1160,7 @@ pub(super) async fn setrange<
     let Some(end) = offset.checked_add(patch.len()).filter(|end| *end as u64 <= max) else {
         return Ok(done_error(shared, proto, ERR_TOO_LARGE));
     };
-    let outcome = write_value(shared, ns, terms, argv.arg(1), proto, LeftBy::Judged, |old| {
+    let outcome = write_value(shared, ns, terms, argv.arg(1), proto, |old| {
         let old = old.unwrap_or_default();
         let mut value = Vec::with_capacity(old.len().max(end));
         value.extend_from_slice(old);
@@ -1208,7 +1206,7 @@ pub(super) async fn incr<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let computed = std::cell::Cell::new(0i64);
     let outcome = {
         let computed = &computed;
-        write_value(shared, ns, terms, argv.arg(1), proto, LeftBy::Extent, move |old| {
+        write_value(shared, ns, terms, argv.arg(1), proto, move |old| {
             let current = match old {
                 None => 0i64,
                 Some(bytes) => match parse_i64(bytes) {
@@ -1262,7 +1260,7 @@ pub(super) async fn incrbyfloat<
     let rendered = std::cell::RefCell::new(Vec::new());
     let outcome = {
         let rendered = &rendered;
-        write_value(shared, ns, terms, argv.arg(1), proto, LeftBy::Extent, move |old| {
+        write_value(shared, ns, terms, argv.arg(1), proto, move |old| {
             let current = match old {
                 None => 0f64,
                 Some(bytes) => match std::str::from_utf8(bytes).ok().and_then(|s| s.parse().ok()) {
@@ -1875,6 +1873,7 @@ mod hole_refusal_tests {
                 seat: MayWait::own_task(),
                 class,
                 threshold: blob_threshold(shared, NsId(16)),
+                at_resolve: LeftBy::Extent,
             };
             let write = std::pin::pin!(mset(shared, NsId(16), &argv, Protocol::Resp2, terms));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

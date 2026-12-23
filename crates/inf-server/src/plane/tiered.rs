@@ -39,7 +39,7 @@ use inf_runtime::ColdRefused;
 use inf_store::{
     BlobThreshold, ColdCandidate, KeySearch, LogicalAddr, Probed, Standing, TieredTable,
 };
-use inf_wire::{Domain, Refusal};
+use inf_wire::{Domain, Refusal, ValueSpec};
 mod seat;
 #[cfg(test)]
 #[path = "tiered_identity_tests.rs"]
@@ -281,8 +281,13 @@ where
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
 {
-    let terms = Terms { seat, class: gate.class(), threshold: blob_threshold(shared, ns) };
-    if writes_blob_by_arguments(meta.id, argv, terms.threshold) {
+    let terms = Terms {
+        seat,
+        class: gate.class(),
+        threshold: blob_threshold(shared, ns),
+        at_resolve: LeftBy::at_resolve(meta.value),
+    };
+    if writes_blob_by_arguments(meta.value, argv, terms.threshold) {
         seat.stay(LeftBy::Arguments)?;
     }
     let started = shared.now.get();
@@ -739,9 +744,11 @@ async fn read_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
     seat: S,
 ) -> Result<TierWrite, S::Leave> {
     let hash = shared.hasher.hash(key);
+    let resolved = resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent);
+    let resolved = resolved.await?;
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent).await? {
+    match resolved {
         Resolved::Miss => w.null(),
         Resolved::Ram(inline) => {
             let addr = inline.addr();
@@ -897,6 +904,8 @@ async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S:
     };
     let key = argv.arg(1);
     let hash = shared.hasher.hash(key);
+    let resolved = resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent);
+    let resolved = resolved.await?;
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
     let slice_of = |value: &[u8], w: &mut RespWriter<'_>| {
@@ -909,7 +918,7 @@ async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S:
             w.bulk(&value[from as usize..=(to as usize)]);
         }
     };
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent).await? {
+    match resolved {
         Resolved::Miss => w.bulk(b""),
         Resolved::Ram(inline) => {
             let addr = inline.addr();
@@ -1356,7 +1365,11 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             return Err(ERR_BLOB_READ);
         }
     }
-    drop(reader); // the fd stayed open across every read
+    // The fd stayed open across every read. Canary: it stays open after them.
+    #[cfg(not(inf_canary_lane_keeps_extent_open))]
+    drop(reader);
+    #[cfg(inf_canary_lane_keeps_extent_open)]
+    core::mem::forget(reader);
     Ok(out)
 }
 

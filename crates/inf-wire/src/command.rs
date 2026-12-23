@@ -221,6 +221,35 @@ impl KeySpec {
     pub const SECOND: KeySpec = KeySpec { first: 2, last: 2, step: 1 };
 }
 
+/// Which argument of a string write is the value it stores, and what sizes
+/// the write: its arguments alone, or the old value too, which only the key's
+/// owner has (ADR-0255 D2).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ValueSpec {
+    /// No argument is stored as a string's bytes.
+    None,
+    /// `argv[n]` is the value, whole.
+    Whole(u8),
+    /// Each key's value follows it, from argv[2] (`MSET`).
+    EachPair,
+    /// `argv[n]` joins the old value's end (`APPEND`): the value is as long
+    /// as the argument at least, and its owner sizes it.
+    Suffix(u8),
+    /// `argv[n]` lies at the offset that `argv[n - 1]` states (`SETRANGE`):
+    /// the value reaches the patch's end at least, and its owner sizes it.
+    Patch(u8),
+}
+
+impl ValueSpec {
+    /// Whether the arguments alone size what the write stores.
+    pub const fn sized_by_arguments(self) -> bool {
+        match self {
+            ValueSpec::None | ValueSpec::Whole(_) | ValueSpec::EachPair => true,
+            ValueSpec::Suffix(_) | ValueSpec::Patch(_) => false,
+        }
+    }
+}
+
 /// Frozen command metadata schema (milestone §3.2).
 #[derive(Debug)]
 pub struct CommandMeta {
@@ -234,6 +263,9 @@ pub struct CommandMeta {
     /// reads [`key_spec`], which overrides this row for the
     /// subcommand-scoped commands (ADR-0104).
     pub keys: KeySpec,
+    /// Read by an apply's owner, and by the origin that paces blob writes
+    /// (ADR-0255 D2, D3).
+    pub value: ValueSpec,
 }
 
 const RO_FAST: CmdFlags = CmdFlags::READONLY.union(CmdFlags::FAST);
@@ -261,7 +293,14 @@ const fn cmd(
     flags: CmdFlags,
     keys: KeySpec,
 ) -> CommandMeta {
-    CommandMeta { id, name, arity, flags, keys }
+    CommandMeta { id, name, arity, flags, keys, value: ValueSpec::None }
+}
+
+impl CommandMeta {
+    /// The row of a string write, with its value's place.
+    const fn stores(self, value: ValueSpec) -> CommandMeta {
+        CommandMeta { value, ..self }
+    }
 }
 
 /// The legacy registry, closed at [`LEGACY_ROWS`] rows: a new command is a
@@ -276,11 +315,11 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     // (handled in the plane, which owns the connection lifecycle).
     cmd(CommandId::Quit, "QUIT", 1, LOADING_FAST, KeySpec::NONE),
     cmd(CommandId::Get, "GET", 2, RO_FAST, KeySpec::ONE),
-    cmd(CommandId::Set, "SET", -3, W_OOM, KeySpec::ONE),
-    cmd(CommandId::Setnx, "SETNX", 3, W_FAST_OOM, KeySpec::ONE),
-    cmd(CommandId::Setex, "SETEX", 4, W_OOM, KeySpec::ONE),
-    cmd(CommandId::Psetex, "PSETEX", 4, W_OOM, KeySpec::ONE),
-    cmd(CommandId::Getset, "GETSET", 3, W_FAST_OOM, KeySpec::ONE),
+    cmd(CommandId::Set, "SET", -3, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
+    cmd(CommandId::Setnx, "SETNX", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
+    cmd(CommandId::Setex, "SETEX", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(3)),
+    cmd(CommandId::Psetex, "PSETEX", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Whole(3)),
+    cmd(CommandId::Getset, "GETSET", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Whole(2)),
     cmd(CommandId::Getdel, "GETDEL", 2, W_FAST, KeySpec::ONE),
     cmd(CommandId::Del, "DEL", -2, CmdFlags::WRITE, KeySpec::ALL_TRAILING),
     cmd(CommandId::Exists, "EXISTS", -2, RO_FAST, KeySpec::ALL_TRAILING),
@@ -289,7 +328,7 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Decr, "DECR", 2, W_FAST_OOM, KeySpec::ONE),
     cmd(CommandId::IncrBy, "INCRBY", 3, W_FAST_OOM, KeySpec::ONE),
     cmd(CommandId::DecrBy, "DECRBY", 3, W_FAST_OOM, KeySpec::ONE),
-    cmd(CommandId::Append, "APPEND", 3, W_FAST_OOM, KeySpec::ONE),
+    cmd(CommandId::Append, "APPEND", 3, W_FAST_OOM, KeySpec::ONE).stores(ValueSpec::Suffix(2)),
     cmd(CommandId::Strlen, "STRLEN", 2, RO_FAST, KeySpec::ONE),
     cmd(CommandId::Expire, "EXPIRE", -3, W_FAST, KeySpec::ONE),
     cmd(CommandId::Pexpire, "PEXPIRE", -3, W_FAST, KeySpec::ONE),
@@ -300,10 +339,10 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Command, "COMMAND", -1, LOADING_ADMIN, KeySpec::NONE),
     // ---- M1-S01 · string family ----
     cmd(CommandId::Mget, "MGET", -2, RO_FAST, KeySpec::ALL_TRAILING),
-    cmd(CommandId::Mset, "MSET", -3, W_OOM, KeySpec::PAIRS),
-    cmd(CommandId::Msetnx, "MSETNX", -3, W_OOM, KeySpec::PAIRS),
+    cmd(CommandId::Mset, "MSET", -3, W_OOM, KeySpec::PAIRS).stores(ValueSpec::EachPair),
+    cmd(CommandId::Msetnx, "MSETNX", -3, W_OOM, KeySpec::PAIRS).stores(ValueSpec::EachPair),
     cmd(CommandId::Getrange, "GETRANGE", 4, CmdFlags::READONLY, KeySpec::ONE),
-    cmd(CommandId::Setrange, "SETRANGE", 4, W_OOM, KeySpec::ONE),
+    cmd(CommandId::Setrange, "SETRANGE", 4, W_OOM, KeySpec::ONE).stores(ValueSpec::Patch(3)),
     cmd(CommandId::Getex, "GETEX", -2, W_FAST, KeySpec::ONE),
     cmd(CommandId::IncrByFloat, "INCRBYFLOAT", 3, W_FAST_OOM, KeySpec::ONE),
     cmd(CommandId::Substr, "SUBSTR", 4, CmdFlags::READONLY, KeySpec::ONE),
@@ -356,7 +395,7 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     // ---- internal fabric-program ops (INF.* extension namespace) ----
     cmd(CommandId::InfTake, "INF.TAKE", -2, W_FAST_INTERNAL, KeySpec::ONE),
     cmd(CommandId::InfPeek, "INF.PEEK", -2, RO_FAST_INTERNAL, KeySpec::ONE),
-    cmd(CommandId::InfPut, "INF.PUT", -4, W_INTERNAL, KeySpec::ONE),
+    cmd(CommandId::InfPut, "INF.PUT", -4, W_INTERNAL, KeySpec::ONE).stores(ValueSpec::Whole(2)),
     // ---- M3-S11/S12 · `JSON.*` document family (ADR-0041 D6–D9).
     // DENYOOM membership mirrors the RedisJSON module declarations:
     // memory-growing writes deny under OOM; DEL/FORGET/CLEAR free.
@@ -964,6 +1003,41 @@ mod tests {
             let meta = lookup(name).expect("registered");
             assert_eq!(keyspace_scope(meta, None), KeyspaceScope::None, "{}", meta.name);
         }
+    }
+
+    /// Every row states which argument a string write stores (ADR-0255 D2): a
+    /// row that may refuse for memory, so may grow a key, either does or is of
+    /// one of the kinds named here, whose value is computed at the owner, a
+    /// copy or a document. Each place is an argument the row's arity admits,
+    /// no key's, and the two writes an owner alone can size say so.
+    #[test]
+    fn every_growing_write_states_the_argument_it_stores() {
+        let computed = ["INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "COPY"];
+        let mut stores = Vec::new();
+        for meta in &COMMANDS {
+            let place = match meta.value {
+                ValueSpec::None => {
+                    let grows = meta.flags.contains(CmdFlags::DENYOOM);
+                    let other = computed.contains(&meta.name) || meta.name.starts_with("JSON.");
+                    assert!(!grows || other, "{} stores an argument it does not state", meta.name);
+                    continue;
+                }
+                ValueSpec::EachPair => {
+                    assert_eq!(meta.keys, KeySpec::PAIRS, "{}", meta.name);
+                    2
+                }
+                ValueSpec::Whole(at) | ValueSpec::Suffix(at) | ValueSpec::Patch(at) => {
+                    assert_eq!(meta.keys, KeySpec::ONE, "{}", meta.name);
+                    at
+                }
+            };
+            assert!(meta.flags.contains(CmdFlags::WRITE), "{} is no write", meta.name);
+            assert!((2..meta.arity.unsigned_abs().max(3)).contains(&place), "{}", meta.name);
+            stores.push((meta.name, meta.value));
+        }
+        let owner_sizes = stores.iter().filter(|(_, value)| !value.sized_by_arguments());
+        let owner_sizes: Vec<&str> = owner_sizes.map(|(name, _)| *name).collect();
+        assert_eq!((stores.len(), owner_sizes), (10, vec!["APPEND", "SETRANGE"]));
     }
 
     #[test]
