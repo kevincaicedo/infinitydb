@@ -1870,6 +1870,10 @@ ordered_rows=(
   "inf_canary_forget_one_range crate-test inf-store test:index_maint_meter the_gate_s_eviction_of_a_written_key_forgets_both_runs the evicted key's entry stays"
   # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
   "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
+  # A segment's first frame that does not continue the prefix is a gap (ADR-0243 D6). Planted,
+  # continuity ends with its segment, so a cut that takes a sealed segment's last frame and keeps
+  # the next one's first serves the later write without the earlier.
+  "inf_canary_gap_replayed crate-test inf-sim lib a_frame_lost_at_a_segments_end_ends_the_prefix NOT A PREFIX"
   # A fabric holder whose waiter drops waits, Orphaned, for its request's one completion, so no
   # completion finds a later occupant (ADR-0177 D4). Planted, it frees at the drop. The crate test
   # polls a wait to Waiting, drops it and counts the holders beside the key it kept. The scenario
