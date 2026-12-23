@@ -1556,7 +1556,8 @@ connection joins, leaves and is found in O(log R) (ADR-0248 D3). A closed
 connection's names leave them `SUBSCRIPTION_SLICE_NAMES` (1,024) a step: the
 first step where its queue is read empty, each later one once the last one's
 1→0 deltas are acknowledged, on a later turn of the cell, one connection a
-turn (ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
+turn and one more for each 1,024 names the cell's connections gained in it
+(ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
 before the first. A bare `UNSUBSCRIBE` or `PUNSUBSCRIBE` runs in the same
 slices, each one its rule whole, on the same turns: between two a push may
 reach the connection for a name not yet ended, never for one ended. A

@@ -805,9 +805,12 @@ pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 /// D1). Unit: names a step, a close's of both kinds together. Owner:
 /// `plane::publish`, its `unsubscribe` and `unsubscribe_closed_conn`.
 /// Crossing: a continuation. The names left wait for the cell's next turn,
-/// one connection a turn, so the cell serves its other clients between two
-/// steps. The client of a bare form past it may read a message between two
-/// confirmations, for a name not yet ended; a closing one receives nothing.
+/// one connection a turn and one more for each step's worth of names the
+/// cell's clients gained in it, so the cell serves its other clients between
+/// two steps. The client of a bare form past it may read a message between two
+/// confirmations, for a name not yet ended. A closing connection receives
+/// nothing; its slot stands until its last name's end, so a cell at its boot
+/// share refuses an accept until then (ADR-0123 A1).
 pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame

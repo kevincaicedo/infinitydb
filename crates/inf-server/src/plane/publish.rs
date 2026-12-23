@@ -38,6 +38,7 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
         }
         None => return Subscribed::Vacant,
     };
+    shared.names_gained.set(shared.names_gained.get() + added.len());
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     // Canary: an ack awaited that no delta asked for.
     #[cfg(inf_canary_push_await_without_delta)]

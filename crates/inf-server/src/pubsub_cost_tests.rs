@@ -24,16 +24,16 @@ fn chunk_slack(length: usize) -> i64 {
 
 /// The bytes a node of `cells` holds for one connection's `names`: its own set's, its cell's
 /// lists', and the routing index's, with what each kept gauge says of them.
-struct Held {
-    own: i64,
-    lists: i64,
-    index: i64,
+pub(super) struct Held {
+    pub(super) own: i64,
+    pub(super) lists: i64,
+    pub(super) index: i64,
     own_gauge: usize,
     lists_gauge: usize,
     index_gauge: usize,
 }
 
-fn hold(kind: SubKind, names: &[Vec<u8>], cells: u16) -> Held {
+pub(super) fn hold(kind: SubKind, names: &[Vec<u8>], cells: u16) -> Held {
     let slack = names.iter().map(|name| chunk_slack(name.len())).sum::<i64>();
     let mut subscriptions = Subscriptions::default();
     let mut near: PubSubCell<u64> = PubSubCell::new(cells);
@@ -75,29 +75,37 @@ fn names(count: usize, length: usize, shuffled: bool) -> Vec<Vec<u8>> {
 /// most, in either order, and each kept gauge is within a tenth of what it stands for.
 #[test]
 fn the_charge_covers_what_a_node_holds() {
-    const CELLS: u16 = 4;
-    for (kind, count, length) in [
-        (SubKind::Channel, 100_000, 16),
-        (SubKind::Channel, 100_000, 40),
-        (SubKind::Pattern, 10_000, 16),
+    for (kind, count, length, cells) in [
+        (SubKind::Channel, 100_000, 16, 4),
+        (SubKind::Channel, 100_000, 40, 4),
+        (SubKind::Pattern, 10_000, 16, 4),
+        // The lengths a chunk rounds up the most, and the node whose counts it does.
+        (SubKind::Channel, 100_000, 5, 4),
+        (SubKind::Channel, 100_000, 25, 4),
+        (SubKind::Channel, 100_000, 41, 4),
+        (SubKind::Channel, 100_000, 16, 1),
+        (SubKind::Channel, 100_000, 5, 1),
+        (SubKind::Pattern, 10_000, 5, 1),
+        (SubKind::Pattern, 10_000, 5, 7),
     ] {
         for shuffled in [false, true] {
-            let held = hold(kind, &names(count, length, shuffled), CELLS);
+            let held = hold(kind, &names(count, length, shuffled), cells);
             let copies = match kind {
                 SubKind::Channel => 1,
-                SubKind::Pattern => i64::from(CELLS),
+                SubKind::Pattern => i64::from(cells),
             };
             let read = held.own + held.lists + copies * held.index;
-            let charge = count as i64 * charge_for_test(kind, length as u64, CELLS) as i64;
-            let leg =
-                format!("{kind:?} of {length}, shuffled: {shuffled}, read {read} of {charge}");
+            let charge = count as i64 * charge_for_test(kind, length, cells) as i64;
+            let leg = format!(
+                "{kind:?} of {length}, {cells} cells, shuffled: {shuffled}, read {read} of {charge}"
+            );
             assert!(charge >= read, "subs-charge-under: {leg}");
             assert!(4 * charge <= 5 * read, "subs-charge-over: {leg}");
             // The estimates are read at names of 16 bytes, whose chunks round the same each time.
             // The registry's is one gauge over the lists and the index.
             let (registry, kept) = (held.lists + held.index, held.lists_gauge + held.index_gauge);
             let gauges = [("own", held.own, held.own_gauge), ("registry", registry, kept)];
-            for (gauge, read, kept) in gauges.into_iter().filter(|_| length == 16) {
+            for (gauge, read, kept) in gauges.into_iter().filter(|_| length == 16 && cells == 4) {
                 let off = (kept as i64 - read).abs();
                 assert!(10 * off <= read, "subs-gauge-off: {gauge}: {kept} for {read}: {leg}");
             }
@@ -430,7 +438,7 @@ fn a_script_answers_as_the_model() {
 struct Lowered;
 
 impl Lowered {
-    fn to(kind: SubKind, names: u64, length: u64, cells: u16) -> Lowered {
+    fn to(kind: SubKind, names: u64, length: usize, cells: u16) -> Lowered {
         lower_bound_for_test(Some(names * charge_for_test(kind, length, cells)));
         Lowered
     }
@@ -537,6 +545,33 @@ fn refused_commands_leave_the_reply_account_whole() {
             });
             assert_eq!(owing, 0, "reply-charge-kept: {leg}");
         }
+    }
+}
+
+/// The bound is over both kinds: what the patterns are charged for leaves the channels that much
+/// less, and the other way round.
+#[test]
+fn channels_and_patterns_share_one_bound() {
+    const CELLS: u16 = 2;
+    let names = names(6, 8, false);
+    let four = |verb: &str| -> Vec<Vec<u8>> {
+        [verb.as_bytes().to_vec()].into_iter().chain(names[..4].iter().cloned()).collect()
+    };
+    for (first, then) in [("SUBSCRIBE", "PSUBSCRIBE"), ("PSUBSCRIBE", "SUBSCRIBE")] {
+        // Four of the dearer kind and three of the other fit, and not four of each.
+        let each = |kind| charge_for_test(kind, 8, CELLS);
+        let (channel, pattern) = (each(SubKind::Channel), each(SubKind::Pattern));
+        lower_bound_for_test(Some(4 * (channel + pattern) - 1));
+        let _lowered = Lowered;
+        let mut rig = Rig::new(CELLS);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut read = |verb: &str| {
+            let argv = four(verb);
+            let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+            exchange(&mut rig, &mut client, &[&argv])
+        };
+        assert!(read(first).ends_with(":4\r\n"), "{first}: four fit");
+        assert_eq!(read(then), REFUSED, "subs-bound-kinds: {then} after {first}");
     }
 }
 
@@ -875,12 +910,15 @@ fn closes_together_take_turns() {
     }
     let mut left = held_on(&rig, NEAR).0;
     let mut ended = Vec::new();
-    while held_on(&rig, NEAR).1 > 1 {
+    for round in 0.. {
+        if held_on(&rig, NEAR).1 == 1 {
+            break;
+        }
+        assert!(round < 64, "every close ends: {ended:?}");
         rig.rounds(1);
         let held = held_on(&rig, NEAR).0;
         ended.extend((left > held).then_some(left - held));
         left = held;
-        assert!(ended.len() < 64, "every close ends: {ended:?}");
         // The plane's own word at the loop's park decision, whatever the loop reads beside it.
         let waiting = rig.cells[NEAR].plane.shared.slice_waiters.waiting();
         let vetoed = rig.cells[NEAR].plane.before_park();
@@ -896,50 +934,307 @@ fn closes_together_take_turns() {
     holds_nothing(&rig, "closes together");
 }
 
+/// Ends keep pace with what their cell gains. Each turn four clients take 2,000 names each and
+/// the four that took theirs eight turns before end them, by a hang-up, by a bare form, or two by
+/// each: the connections that wait for a slice do not pile up, nor the names they hold.
+#[test]
+fn ends_keep_pace_with_the_names_gained() {
+    const TURNS: usize = 48;
+    const A_TURN: usize = 4;
+    const LIVES: usize = 8;
+    const EACH: usize = 2_000;
+    for bare in [0, A_TURN / 2, A_TURN] {
+        let mut rig = Rig::new(1);
+        let names = names(EACH, 8, false);
+        // An accept runs rounds of its own: every one is before the first turn.
+        let clients: Vec<Client> = (0..TURNS * A_TURN)
+            .map(|at| Client::connect(&mut rig, NEAR, 100 + at as RawFd, Protocol::Resp2))
+            .collect();
+        let (mut most, mut drains, mut halfway) = (0, 0, 0);
+        for turn in 0..TURNS {
+            for client in &clients[turn * A_TURN..][..A_TURN] {
+                for command in names.chunks(COMMAND_NAMES) {
+                    let argv: Vec<&[u8]> = [&b"SUBSCRIBE"[..]]
+                        .into_iter()
+                        .chain(command.iter().map(Vec::as_slice))
+                        .collect();
+                    client.send(&rig, &[&argv]);
+                }
+            }
+            for (nth, at) in (turn.checked_sub(LIVES).into_iter())
+                .flat_map(|came| (0..A_TURN).map(move |n| (n, came * A_TURN + n)))
+            {
+                if nth < bare {
+                    clients[at].send(&rig, &[&[b"UNSUBSCRIBE"]]);
+                } else {
+                    rig.eof(NEAR, 100 + at as RawFd);
+                }
+            }
+            rig.rounds(1);
+            let shared = &rig.cells[NEAR].plane.shared;
+            drains = drains.max(shared.conns.borrow().draining());
+            most = most.max(shared.slice_waiters.waiting());
+            if turn == TURNS / 2 {
+                halfway = held_on(&rig, NEAR).0;
+            }
+        }
+        let leg = format!("{bare} of {A_TURN} by a bare form");
+        let (held, _) = held_on(&rig, NEAR);
+        assert!(
+            held >= LIVES * A_TURN * EACH,
+            "engagement: the live clients' names, {held}: {leg}"
+        );
+        assert_eq!(drains > 0, bare < A_TURN, "engagement: {leg}");
+        // A connection that hung up holds its names while its confirmations are sent, a send
+        // buffer a turn, so the names held stand past the live clients', and they do not grow.
+        let grown = held.saturating_sub(halfway);
+        assert!(grown <= A_TURN * EACH, "subs-slice-pace: {grown} more than {halfway}: {leg}");
+        assert!(most <= 3 * A_TURN, "subs-slice-pace: {most} wait: {leg}");
+        assert!(drains <= 3 * A_TURN, "subs-slice-pace: {drains} connections drain: {leg}");
+    }
+}
+
+/// `verb` of `names`, in commands of 1,000, by a client that holds `held` names of either kind.
+fn hold_more(rig: &mut Rig, client: &mut Client, verb: &str, names: &[Vec<u8>], held: usize) {
+    for (at, command) in names.chunks(COMMAND_NAMES).enumerate() {
+        let argv: Vec<&[u8]> =
+            [verb.as_bytes()].into_iter().chain(command.iter().map(Vec::as_slice)).collect();
+        let first = held + at * COMMAND_NAMES + 1;
+        let want: String = command
+            .iter()
+            .zip(first..)
+            .map(|(name, count)| client.confirmed(&verb.to_ascii_lowercase(), name, count))
+            .collect();
+        client.send(rig, &[&argv]);
+        assert!(read_whole(rig, client, want.len()) == want, "{verb}: its confirmations");
+    }
+}
+
+/// A slice is of the two kinds together: 700 channels and 700 patterns end in two steps, the
+/// second of the patterns the first left.
+#[test]
+fn a_slice_is_of_both_kinds_together() {
+    const EACH: usize = 700;
+    let mut rig = Rig::new(2);
+    let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+    let names = names(EACH, 8, false);
+    hold_more(&mut rig, &mut client, "SUBSCRIBE", &names, 0);
+    hold_more(&mut rig, &mut client, "PSUBSCRIBE", &names, EACH);
+    rig.eof(NEAR, 100);
+    let mut slices = Vec::new();
+    let mut left = 2 * EACH;
+    for _ in 0..256 {
+        rig.rounds(1);
+        let (held, standing) = held_on(&rig, NEAR);
+        slices.extend((left > held).then_some(left - held));
+        left = held;
+        if standing == 0 {
+            break;
+        }
+    }
+    let rest = 2 * EACH - SUBSCRIPTION_SLICE_NAMES;
+    assert_eq!(slices, [SUBSCRIPTION_SLICE_NAMES, rest], "subs-slice-kinds");
+    settle(&mut rig);
+    holds_nothing(&rig, "both kinds");
+}
+
+/// How a connection of many names leaves.
+#[derive(Clone, Copy, Debug)]
+enum Leaves {
+    HangsUp,
+    Resets,
+    Quits,
+    IsKilled,
+}
+
+/// Runs one round, after which every cell's lists stand as its connections do.
+fn round_without_drift(rig: &mut Rig, leg: &str) {
+    rig.rounds(1);
+    for (cell, node) in rig.cells.iter().enumerate() {
+        assert_eq!(node.plane.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}, cell {cell}");
+    }
+}
+
+/// `argv` from `client`, a round at a time until it is answered.
+fn answered(rig: &mut Rig, client: &mut Client, argv: &[&[u8]], leg: &str) -> String {
+    client.send(rig, &[argv]);
+    for _ in 0..64 {
+        round_without_drift(rig, leg);
+        let read = client.taken(rig);
+        if !read.is_empty() {
+            return read;
+        }
+    }
+    panic!("{leg}: no answer");
+}
+
+/// Between two slices of a close, whichever way it began: a publish counts and reaches no
+/// connection that left, a connection accepted on its descriptor takes a name the old one's last
+/// slice ends, and it alone holds that name after it.
+#[test]
+fn a_name_taken_between_two_slices_outlives_the_close() {
+    // At one cell a slice is a turn; at four it waits for its deltas' acks, turns each.
+    for (cells, count) in [(1, 12_000), (4, 6_000)] {
+        let all = names(count, 8, false);
+        let last = &all[count - 1];
+        for leaves in [Leaves::HangsUp, Leaves::Resets, Leaves::Quits, Leaves::IsKilled] {
+            let leg = format!("{leaves:?}, {cells} cells");
+            let mut rig = Rig::new(cells);
+            let mut old = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+            let neighbour = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+            let far = usize::from(cells) - 1;
+            let mut publisher = Client::connect(&mut rig, far, 102, Protocol::Resp2);
+            let stand = held_on(&rig, NEAR).1 - 1;
+            let id = exchange(&mut rig, &mut old, &[&[b"CLIENT", b"ID"]]);
+            run(&mut rig, &mut old, SubVerb::Subscribe, &all, 0);
+            match leaves {
+                Leaves::HangsUp => rig.eof(NEAR, 100),
+                Leaves::Resets => rig.reset(NEAR, 100),
+                Leaves::Quits => old.send(&rig, &[&[b"QUIT"]]),
+                Leaves::IsKilled => {
+                    let id = id.trim_start_matches(':').trim_end().as_bytes();
+                    neighbour.send(&rig, &[&[b"CLIENT", b"KILL", b"ID", id]]);
+                }
+            }
+            for _ in 0..64 {
+                round_without_drift(&mut rig, &leg);
+                if held_on(&rig, NEAR).0 < count {
+                    break;
+                }
+            }
+            let written = rig.written(NEAR, 100).len();
+            let publish: [&[u8]; 3] = [b"PUBLISH", last, b"m"];
+            let read = answered(&mut rig, &mut publisher, &publish, &leg);
+            assert_eq!(read, ":0\r\n", "subs-gone-counted: {leg}");
+            assert_eq!(rig.written(NEAR, 100).len(), written, "subs-gone-written: {leg}");
+            let mut new = Client::connect(&mut rig, NEAR, 100, Protocol::Resp2);
+            let _ = new.taken(&rig);
+            let read = answered(&mut rig, &mut new, &[b"SUBSCRIBE", last], &leg);
+            assert_eq!(read, new.confirmed("subscribe", last, 1), "{leg}");
+            let read = answered(&mut rig, &mut publisher, &publish, &leg);
+            assert_eq!(read, ":1\r\n", "subs-new-counted: {leg}");
+            let (held, _) = held_on(&rig, NEAR);
+            assert!(held > SUBSCRIPTION_SLICE_NAMES, "engagement: slices are left: {held}: {leg}");
+            for _ in 0..4_096 {
+                round_without_drift(&mut rig, &leg);
+                if held_on(&rig, NEAR) == (1, stand + 1) {
+                    break;
+                }
+            }
+            assert_eq!(held_on(&rig, NEAR), (1, stand + 1), "subs-close-ends: {leg}");
+            settle(&mut rig);
+            let read = answered(&mut rig, &mut publisher, &publish, &leg);
+            assert_eq!(read, ":1\r\n", "subs-new-ended: {leg}");
+            let pushed = format!("*3\r\n{}{}{}", bulk(b"message"), bulk(last), bulk(b"m"));
+            settle(&mut rig);
+            assert_eq!(new.taken(&rig), pushed.repeat(2), "{leg}: its two messages");
+            exchange(&mut rig, &mut new, &[&[b"UNSUBSCRIBE"]]);
+            holds_nothing(&rig, &leg);
+        }
+    }
+}
+
+/// A stop asked between two slices: the cell is not `Quiet` while a name is left, and every cell
+/// is once the last slice's deltas are acknowledged.
+#[test]
+fn a_stop_waits_for_the_last_slice() {
+    const NAMES: usize = 6_000;
+    for cells in [1, 4] {
+        let leg = format!("a stop, {cells} cells");
+        let mut rig = Rig::new(cells);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names(NAMES, 8, false), 0);
+        rig.eof(NEAR, 100);
+        for _ in 0..64 {
+            rig.rounds(1);
+            if held_on(&rig, NEAR).0 < NAMES {
+                break;
+            }
+        }
+        assert!(held_on(&rig, NEAR).0 > SUBSCRIPTION_SLICE_NAMES, "engagement: {leg}");
+        rig.cells.iter_mut().for_each(|cell| cell.plane.request_stop());
+        for _ in 0..4_096 {
+            round_without_drift(&mut rig, &leg);
+            let quiet = rig.cells[NEAR].plane.stop_phase() == StopPhase::Quiet;
+            assert!(!quiet || held_on(&rig, NEAR) == (0, 0), "subs-stop-quiet: {leg}");
+            if quiet {
+                break;
+            }
+        }
+        let quiet = |cell: &super::wire_rig::RigCell| cell.plane.stop_phase() == StopPhase::Quiet;
+        assert!(rig.cells.iter().all(quiet), "subs-stop-hangs: {leg}");
+        holds_nothing(&rig, &leg);
+    }
+}
+
 /// The peer hangs up inside a reservation its frozen owner holds open, with whole commands behind
 /// it: every name is confirmed and then ended in slices, each held until the owner acknowledged its
 /// deltas, and the slot stands meanwhile.
 #[test]
 fn a_close_behind_a_frozen_owner_ends_every_name() {
     const NAMES: usize = 2_500;
-    let mut rig = Rig::new(2);
-    let client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
-    let names = rig.keys_on(OWNER as u16, "ch", NAMES);
-    rig.freeze(OWNER, true);
-    for command in names.chunks(COMMAND_NAMES) {
-        let argv: Vec<&[u8]> =
-            [&b"SUBSCRIBE"[..]].into_iter().chain(command.iter().map(Vec::as_slice)).collect();
-        client.send(&rig, &[&argv]);
-    }
-    rig.rounds(4);
-    rig.eof(NEAR, 100);
-    rig.rounds(8);
-    assert_eq!(held_on(&rig, NEAR), (COMMAND_NAMES, 1), "engagement: a reservation is open");
-    rig.freeze(OWNER, false);
-    let mut held = 0;
-    for _ in 0..4_096 {
-        rig.rounds(1);
-        held = held_on(&rig, NEAR).0;
-        if held == NAMES - SUBSCRIPTION_SLICE_NAMES {
-            break;
+    for cells in [2, 4] {
+        let mut rig = Rig::new(cells);
+        let client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let names = rig.keys_on(OWNER as u16, "ch", NAMES);
+        rig.freeze(OWNER, true);
+        for command in names.chunks(COMMAND_NAMES) {
+            let argv: Vec<&[u8]> =
+                [&b"SUBSCRIBE"[..]].into_iter().chain(command.iter().map(Vec::as_slice)).collect();
+            client.send(&rig, &[&argv]);
         }
-    }
-    assert_eq!(held, NAMES - SUBSCRIPTION_SLICE_NAMES, "engagement: the first slice ended");
-    rig.freeze(OWNER, true);
-    rig.rounds(16);
-    let (held, standing) = held_on(&rig, NEAR);
-    assert!(held > 0, "a slice waits for the acks before it: {held} names held");
-    assert_eq!(standing, 1, "the slot stands until its last slice's acks");
-    rig.freeze(OWNER, false);
-    for _ in 0..4_096 {
-        rig.rounds(1);
-        if held_on(&rig, NEAR).1 == 0 {
-            break;
+        rig.rounds(4);
+        rig.eof(NEAR, 100);
+        rig.rounds(8);
+        assert_eq!(held_on(&rig, NEAR), (COMMAND_NAMES, 1), "engagement: a reservation is open");
+        rig.freeze(OWNER, false);
+        let mut held = 0;
+        for _ in 0..4_096 {
+            rig.rounds(1);
+            held = held_on(&rig, NEAR).0;
+            if held == NAMES - SUBSCRIPTION_SLICE_NAMES {
+                break;
+            }
         }
+        assert_eq!(held, NAMES - SUBSCRIPTION_SLICE_NAMES, "engagement: the first slice ended");
+        rig.freeze(OWNER, true);
+        rig.rounds(16);
+        let (held, standing) = held_on(&rig, NEAR);
+        assert!(held > 0, "a slice waits for the acks before it: {held} names held");
+        assert_eq!(standing, 1, "the slot stands until its last slice's acks");
+        rig.freeze(OWNER, false);
+        for _ in 0..4_096 {
+            rig.rounds(1);
+            if held_on(&rig, NEAR).1 == 0 {
+                break;
+            }
+        }
+        settle(&mut rig);
+        assert_eq!(held_on(&rig, NEAR), (0, 0), "every slice ran");
+        holds_nothing(&rig, &format!("a frozen owner, {cells} cells"));
     }
-    settle(&mut rig);
-    assert_eq!(held_on(&rig, NEAR), (0, 0), "every slice ran");
-    holds_nothing(&rig, "a frozen owner");
+}
+
+/// The last slice's deltas wait for a frozen owner: no name is left, and the slot stands until
+/// they are acknowledged.
+#[test]
+fn the_slot_stands_until_its_last_slices_acks() {
+    for cells in [2, 4] {
+        let mut rig = Rig::new(cells);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        // The first slice is of this cell's own names, so the frozen owner holds the last alone.
+        let mut names = rig.keys_on(NEAR as u16, "a", SUBSCRIPTION_SLICE_NAMES);
+        names.extend(rig.keys_on(OWNER as u16, "z", 3));
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names, 0);
+        rig.freeze(OWNER, true);
+        rig.eof(NEAR, 100);
+        rig.rounds(32);
+        assert_eq!(held_on(&rig, NEAR), (0, 1), "subs-slice-acks: {cells} cells");
+        rig.freeze(OWNER, false);
+        settle(&mut rig);
+        assert_eq!(held_on(&rig, NEAR), (0, 0), "the slot is vacated: {cells} cells");
+        holds_nothing(&rig, &format!("the last slice's acks, {cells} cells"));
+    }
 }
 
 /// Connections of one channel that subscribe and close: none is walked past, at n and at 2n.

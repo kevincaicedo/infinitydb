@@ -541,9 +541,12 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The pumps whose `Peer` run-out found no take since its stamp, each
     /// waiting for PARSE's next take, which wakes them all.
     reader_waiters: WaitList<()>,
-    /// The closing connections with names left to end, each at its slice's
-    /// end: MAINTAIN wakes one a turn (ADR-0248 D1).
+    /// The closing connections, and the bare unsubscriptions, with names left
+    /// to end, each at its slice's end: MAINTAIN wakes one a turn, and one
+    /// more for each slice's worth of `names_gained` (ADR-0248 D1).
     slice_waiters: WaitList<()>,
+    /// Names this cell's connections gained since MAINTAIN last read it.
+    names_gained: Cell<usize>,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
@@ -1192,6 +1195,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 inbox_takes: Cell::new(0),
                 reader_waiters,
                 slice_waiters,
+                names_gained: Cell::new(0),
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
                 resume_cursor: Cell::new(0),

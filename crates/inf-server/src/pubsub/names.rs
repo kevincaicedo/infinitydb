@@ -11,17 +11,26 @@ use super::SubKind;
 use crate::limits::CONN_SUBSCRIPTION_BYTES_MAX;
 
 // The bytes below are `pubsub_cost_tests::the_charge_covers_what_a_node_holds`' readings of a
-// counting allocator, at names of 16 and 40 bytes subscribed in ascending order, which leaves a
-// tree's nodes half full, and in shuffled order, which leaves them two-thirds full. A length whose
-// chunk rounds up by more, 1 to 15 bytes and 25 to 31, is charged up to 11 % under in the first.
+// counting allocator, of names subscribed in ascending order, which leaves a tree's nodes half
+// full, and in shuffled order, which leaves them two-thirds full. A name's text is beside them, at
+// each copy the `chunk` its allocation takes, so a length that rounds up is charged what it holds.
 
 /// Heap bytes of a name in its connection's set beside its text, within 10 % in either order.
-const HELD_NAME_OVERHEAD: usize = 46;
+const HELD_NAME_OVERHEAD: usize = 30;
 /// What the charge takes for a name's two copies on its subscriber's cell, the connection's and the
 /// cell's list's, beside their text: the higher reading, rounded up.
-const NEAR_COPIES_OVERHEAD: u64 = 190;
+const NEAR_COPIES_OVERHEAD: u64 = 158;
 /// The same for one cell's entry of the routing index, beside its text and its count a cell.
-const INDEX_ENTRY_OVERHEAD: u64 = 128;
+const INDEX_ENTRY_OVERHEAD: u64 = 96;
+
+/// What an allocation of `length` bytes takes of the heap: a header of 8 bytes and granules of 16,
+/// 32 bytes at least. The empty name allocates nothing.
+fn chunk(length: usize) -> u64 {
+    match length {
+        0 => 0,
+        _ => (length as u64 + 8).next_multiple_of(16).max(32),
+    }
+}
 
 /// Where a name of a connection stands: the lists hold its confirmed names, the reserved sets the
 /// others (ADR-0248 D1).
@@ -89,15 +98,15 @@ impl NameSet {
         }
     }
 
-    /// The bytes of the names, read off them: a debug build's check, which no meter counts.
+    /// The chunks of the names, read off them: a debug build's check, which no meter counts.
     #[cfg(debug_assertions)]
-    fn recounted_bytes(&self) -> usize {
-        self.names.keys().map(|name| name.len()).sum()
+    fn recounted_bytes(&self) -> u64 {
+        self.names.keys().map(|name| chunk(name.len())).sum()
     }
 }
 
-/// A connection's subscriptions: its two sets, and the bytes of each one's names, kept. No `Clone`:
-/// a command that runs under the connection's context borrows the set whole.
+/// A connection's subscriptions: its two sets, and the chunks of each one's names, kept. No
+/// `Clone`: a command that runs under the connection's context borrows the set whole.
 #[derive(Debug, Default)]
 pub struct Subscriptions {
     channels: NameSet,
@@ -202,7 +211,7 @@ impl Subscriptions {
             let gained = set.gain(name, standing);
             if gained {
                 // Admitted: the sum stays below the bound, a `u32` that charges each byte thrice.
-                *bytes += name.len() as u32;
+                *bytes += chunk(name.len()) as u32;
             }
             each(name, gained, self.len());
         }
@@ -257,7 +266,7 @@ impl Subscriptions {
         {
             debug_assert_eq!(
                 set.recounted_bytes(),
-                bytes as usize,
+                u64::from(bytes),
                 "the kept bytes are the names'"
             );
         }
@@ -268,7 +277,7 @@ impl Subscriptions {
     pub(crate) fn hold_for_test(&mut self, kind: SubKind, name: &[u8]) {
         let (set, bytes) = self.parts(kind);
         if set.gain(name, Standing::Confirmed) {
-            *bytes += name.len() as u32;
+            *bytes += chunk(name.len()) as u32;
         }
     }
 
@@ -292,27 +301,27 @@ impl Subscriptions {
 
 /// An ended name, its bytes out of its set's sum.
 fn ended(name: Box<[u8]>, bytes: &mut u32) -> Vec<u8> {
-    debug_assert!(name.len() <= *bytes as usize, "a held name's bytes are in the sum");
-    *bytes = bytes.saturating_sub(name.len() as u32);
+    let held = chunk(name.len()) as u32;
+    debug_assert!(held <= *bytes, "a held name's bytes are in the sum");
+    *bytes = bytes.saturating_sub(held);
     name.into_vec()
 }
 
-/// How many `names` there are, and their bytes together.
+/// How many `names` there are, and their chunks together.
 fn tally<'n>(names: impl Iterator<Item = &'n [u8]>) -> (u64, u64) {
-    names.fold((0, 0), |(count, bytes), name| (count + 1, bytes + name.len() as u64))
+    names.fold((0, 0), |(count, bytes), name| (count + 1, bytes + chunk(name.len())))
 }
 
-/// The bytes a node of `cells` holds for `count` names of one connection, `bytes` long together
-/// (ADR-0248 D8): the connection's copy and its cell's list's, then the routing index's, a
+/// The bytes a node of `cells` holds for `count` names of one connection, their chunks `bytes`
+/// together (ADR-0248 D8): the connection's copy and its cell's list's, then the routing index's, a
 /// channel's at its owner and a pattern's on every cell. A name others hold too is charged whole
 /// to each. A command's bytes are below 2^40 and the cells below 2^16, so no product wraps.
 fn charge(kind: SubKind, count: u64, bytes: u64, cells: u16) -> u64 {
-    let cells = u64::from(cells);
     let near = 2 * bytes + count * NEAR_COPIES_OVERHEAD;
-    let entry = bytes + count * (INDEX_ENTRY_OVERHEAD + 4 * cells);
+    let entry = bytes + count * (INDEX_ENTRY_OVERHEAD + chunk(4 * usize::from(cells)));
     match kind {
         SubKind::Channel => near + entry,
-        SubKind::Pattern => near + cells * entry,
+        SubKind::Pattern => near + u64::from(cells) * entry,
     }
 }
 
@@ -381,6 +390,6 @@ pub(crate) fn lower_bound_for_test(bytes: Option<u64>) {
 
 /// The charge of one name `length` bytes long.
 #[cfg(test)]
-pub(crate) fn charge_for_test(kind: SubKind, length: u64, cells: u16) -> u64 {
-    charge(kind, 1, length, cells)
+pub(crate) fn charge_for_test(kind: SubKind, length: usize, cells: u16) -> u64 {
+    charge(kind, 1, chunk(length), cells)
 }

@@ -1465,14 +1465,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // catalog word and the ticket's generation; parked DDL pumps wake
         // on either's edge.
         self.maintain_control_wakes();
-        // ---- one slice of a close or of a bare unsubscription (ADR-0248
-        // D1): its pump takes it in the next turn's EXECUTE, after that
-        // turn's PARSE.
-        // Canary: every waiting pump takes one.
-        if cfg!(inf_canary_subs_slice_wakes_all) {
-            self.shared.slice_waiters.wake_all(());
-        }
-        self.shared.slice_waiters.wake_one(());
+        self.maintain_slice_wakes();
         // ---- stats flush, then the connection sweep
         self.maintain_stats_flush(cx);
         self.maintain_conn_sweep(cx);
@@ -2043,6 +2036,25 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             if generation != self.shared.ddl_gen_seen.get() {
                 self.shared.ddl_gen_seen.set(generation);
                 self.shared.ddl_waiters.wake_all(0);
+            }
+        }
+    }
+
+    /// One MAINTAIN concern of `maintain`, in phase order:
+    ///  the slices of closes and of bare unsubscriptions (ADR-0248 D1): each
+    /// woken pump takes its own in the next turn's EXECUTE, after that turn's
+    /// PARSE. One, and one more for each slice's worth of names the turn
+    /// gained: names end as fast as clients gain them, so those that wait
+    /// never pile up.
+    fn maintain_slice_wakes(&mut self) {
+        // Canary: every waiting pump takes one.
+        if cfg!(inf_canary_subs_slice_wakes_all) {
+            self.shared.slice_waiters.wake_all(());
+        }
+        let gained = self.shared.names_gained.take();
+        for _ in 0..=gained / crate::limits::SUBSCRIPTION_SLICE_NAMES {
+            if !self.shared.slice_waiters.wake_one(()) {
+                break;
             }
         }
     }
