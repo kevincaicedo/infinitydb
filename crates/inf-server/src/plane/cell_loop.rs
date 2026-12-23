@@ -727,6 +727,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             }
             false => (0, false),
         };
+        let cleared = !staging.stage.is_empty() || staging.bytes.is_empty();
+        debug_assert!(cleared, "stage-bytes-kept: a flush left its commands' bytes");
         let off = stage_argv_block_argv(staging.bytes, argv);
         staging.stage.push(StagedParse { off, hash, has_key, meta });
     }
