@@ -500,6 +500,104 @@ fn a_full_account_leaves_no_command_staged_for_the_next_connection() {
     }
 }
 
+/// `client-output-buffer-limit pubsub <hard> 0 0`, set through [`OTHER`].
+fn limit_subscribers(rig: &mut Rig, hard: usize) {
+    let before = rig.written(0, OTHER).len();
+    let limits = format!("pubsub {hard} 0 0");
+    let set = [&b"CONFIG"[..], b"SET", b"client-output-buffer-limit", limits.as_bytes()];
+    rig.send(0, OTHER, &frame(&set));
+    rig.rounds(4);
+    assert_eq!(&rig.written(0, OTHER)[before..], b"+OK\r\n");
+}
+
+/// A subscriber that reads nothing and sends `PING`s waits for no room (ADR-0249 D8 (c)), so its
+/// `pubsub` limit alone bounds what it is owed: its own replies, with no message delivered, pass
+/// its account's bound and close it at the limit. One name of either kind makes it a subscriber.
+#[test]
+fn a_silent_subscribers_own_replies_close_it_at_its_limit() {
+    const HARD: usize = 3 << 20;
+    const ARGUMENT: [u8; 3_000] = [b'p'; 3_000];
+    for (cells, proto) in [(1, b"2"), (1, b"3"), (4, b"2"), (4, b"3")] {
+        let begins = [frame(&[b"SUBSCRIBE", b"n"]), frame(&[b"PSUBSCRIBE", b"n"])];
+        for (kind, begin) in ["a channel", "a pattern"].into_iter().zip(begins) {
+            let leg = format!("{cells} cells, RESP{}, {kind}", char::from(proto[0]));
+            let mut rig = Rig::new(cells);
+            rig.accept(0, OTHER);
+            limit_subscribers(&mut rig, HARD);
+            rig.accept(0, CLIENT);
+            rig.send(0, CLIENT, &[frame(&[b"HELLO", proto]), begin].concat());
+            rig.rounds(8);
+            rig.hold_sends(0, CLIENT, true);
+            let ping = frame(&[b"PING", &ARGUMENT]);
+            let (mut sent, mut most) = (0, 0);
+            while !rig.closed(0).contains(&CLIENT) {
+                assert!(
+                    sent * ARGUMENT.len() < 2 * HARD,
+                    "subscriber-unbounded: {leg}: {sent} PINGs"
+                );
+                rig.send(0, CLIENT, &ping);
+                rig.rounds(1);
+                most = most.max(rig.cells[0].plane.conn_reply_bytes_for_sim());
+                sent += 1;
+            }
+            assert!(sent * ARGUMENT.len() > HARD - 2 * CHUNK, "{leg}: closed after {sent} PINGs");
+            assert!(most > bound(cells), "engagement: {leg}: {most} B held, under the bound");
+            assert_eq!(node(&rig).conn_reply_holds.get(), 0, "subscriber-held: {leg}");
+        }
+    }
+}
+
+/// An output limit that closes a subscriber between two slices of its own bare form, whose
+/// confirmations passed it: the close's names fall and end, no list keeps one and the slot vacates
+/// (ADR-0248 D1, ADR-0249 D10).
+#[test]
+fn a_limits_close_between_two_slices_leaves_nothing_behind() {
+    const NAMES: usize = 5_000;
+    for cells in [1, 4] {
+        let mut rig = Rig::new(cells);
+        rig.accept(0, OTHER);
+        rig.accept(0, CLIENT);
+        let names: Vec<Vec<u8>> = (0..NAMES).map(|at| format!("n:{at:06}").into_bytes()).collect();
+        for part in names.chunks(100) {
+            let words: Vec<&[u8]> =
+                [&b"SUBSCRIBE"[..]].into_iter().chain(part.iter().map(Vec::as_slice)).collect();
+            rig.send(0, CLIENT, &frame(&words));
+            rig.rounds(4);
+        }
+        rig.rounds(ROUNDS_MAX / 4);
+        limit_subscribers(&mut rig, 64 * 1_024);
+        rig.hold_sends(0, CLIENT, true);
+        let held = |rig: &Rig| {
+            let mut held = Vec::new();
+            rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+                held.push(conn.cx.subscriptions.names(SubKind::Channel).len());
+            });
+            held
+        };
+        assert_eq!(held(&rig), [0, NAMES], "{cells} cells");
+        rig.send(0, CLIENT, &frame(&[b"UNSUBSCRIBE"]));
+        let mut rounds = 0;
+        while !rig.closed(0).contains(&CLIENT) {
+            assert!(rounds < 64, "{cells} cells: the limit closes it");
+            rig.rounds(1);
+            rounds += 1;
+        }
+        let left = held(&rig).get(1).copied().unwrap_or(0);
+        assert!(left > 0 && left < NAMES, "engagement: {cells} cells: {left} names at the close");
+        // A slice a turn, each behind the acks of the one before it.
+        let mut rounds = 0;
+        while held(&rig) != [0] {
+            assert!(rounds < 512, "{cells} cells: the slot vacates: {:?} names held", held(&rig));
+            rig.rounds(1);
+            rounds += 1;
+        }
+        for (cell, at) in rig.cells.iter().enumerate() {
+            let bytes = at.plane.shared.pubsub.borrow().state_bytes();
+            assert_eq!(bytes, 0, "subs-left: {cells} cells: cell {cell}");
+        }
+    }
+}
+
 /// A stream a subscriber opens past its account's bound: its receiver holds a chunk, so it is
 /// charged one, as its messages are, whatever room there was (ADR-0249 D8 (c)).
 #[cfg(feature = "doc")]

@@ -197,11 +197,14 @@ fn subscribe_behind_an_answered_get_reads_the_same() {
 /// as anybody's.
 #[test]
 fn a_subscribers_ping_behind_its_subscribe_answers_in_its_mode() {
-    let pings = [frame(&[b"PING"]), frame(&[b"PING", b"there"])].concat();
+    let pings = [frame(&[b"PING"]), frame(&[b"PING", b"there"]), frame(&[b"PING", b"a", b"b"])];
+    let pings = pings.concat();
     let feed = [frame(&[b"SUBSCRIBE", b"news"]), pings.clone()];
     let feed = [feed.concat(), frame(&[b"UNSUBSCRIBE", b"news"]), pings].concat();
-    let plain = "+PONG\r\n$5\r\nthere\r\n";
+    let refused = "-ERR wrong number of arguments for 'ping' command\r\n";
+    let plain = &format!("+PONG\r\n$5\r\nthere\r\n{refused}");
     let array = "*2\r\n$4\r\npong\r\n$0\r\n\r\n*2\r\n$4\r\npong\r\n$5\r\nthere\r\n";
+    let array = &format!("{array}{refused}");
     for (proto, push, held) in [(Protocol::Resp2, '*', array), (Protocol::Resp3, '>', plain)] {
         for (cells, fast) in [(1, false), (1, true), (4, false), (4, true)] {
             let mut rig = Rig::new(cells);
@@ -211,7 +214,7 @@ fn a_subscribers_ping_behind_its_subscribe_answers_in_its_mode() {
             rig.rounds(SETTLE_ROUNDS);
             let confirmed = format!("{push}3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n");
             let ended = format!("{push}3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n");
-            let want = [&confirmed, held, &ended, plain].concat();
+            let want = [&confirmed[..], held, &ended, plain].concat();
             assert_eq!(client.taken(&rig), want, "{proto:?}, {cells} cells, fast: {fast}");
         }
     }
