@@ -633,6 +633,15 @@ fn skip_taxonomy_is_counted() {
     assert_eq!(name.skipped_sparse, 1, "null is sparse-absent");
     let qty = ks.idx_counters(ns, IndexId(3)).expect("counters");
     assert_eq!(qty.skipped_inexact, 1, "3.5 does not admit into i64");
+    let boxed = parse(r#"{"price":1.5,"name":{"n":1},"qty":[2],"tags":[["t"]]}"#);
+    bracketed(&mut ks, ns, &[b"doc:boxed".as_slice()], None, |s| {
+        let boxed = CanonicalDoc::validate(&boxed).expect("canonical fixture");
+        s.json_set(b"doc:boxed", &boxed, Default::default(), now).expect("set")
+    });
+    for (id, skipped) in [(2, 2), (3, 1), (4, 1)] {
+        let counters = ks.idx_counters(ns, IndexId(id)).expect("counters");
+        assert_eq!(counters.skipped_sparse, skipped, "index {id}: a container is sparse");
+    }
     let total = ks.idx_counters_total();
     assert_eq!(total.skipped_inexact, 2);
     assert!(total.maint_inserts > 0);

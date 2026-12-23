@@ -150,7 +150,14 @@ fn exercise_unmetered(program: &PathProgram) {
         path::eval(program, root, &limits, &mut meter).expect("fixture is far below the cap");
     assert_eq!(spent(&meter), walker.spent, "a read's charges");
     let values: Vec<Value> = read.values().iter().map(|&value| model::from_cursor(value)).collect();
-    assert!(values.iter().eq(want), "a read's values");
+    assert!(values.iter().eq(want.iter().copied()), "a read's values");
+    // A path of one value has a direct read, which index maintenance takes.
+    if let Some(single) = program.single() {
+        let mut meter = EntryMeter::replay();
+        let read = single.read(root, &mut meter).expect("fixture is far below the cap");
+        assert_eq!(spent(&meter), walker.spent, "a one-value read's charges");
+        assert!(read.map(model::from_cursor).iter().eq(want), "a one-value read's value");
+    }
 }
 
 /// Under a lowered meter a read ends where the reference walker does, and
@@ -168,6 +175,12 @@ fn exercise_metered(program: &PathProgram) {
         let read = (read.map(|read| read.len()), meter.left());
         let want = (want, WALK_ENTRIES_MAX - walker.spent);
         assert_eq!(read, want, "{}: a read's end and the entries left", fixture.name);
+        if let Some(single) = program.single() {
+            let mut meter = EntryMeter::with_limit(WALK_ENTRIES_MAX);
+            let read = single.read(doc.root(), &mut meter);
+            let read = (read.map(|value| usize::from(value.is_some())), meter.left());
+            assert_eq!(read, want, "{}: a one-value read's end and entries left", fixture.name);
+        }
     }
 }
 
