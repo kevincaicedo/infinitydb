@@ -953,6 +953,10 @@ fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("boot_durable:{}", u8::from(boot.durable)));
     push(text, &format!("boot_durable_ms:{}", boot.ms));
     push(text, &format!("boot_run_segments:{}", boot.run_segments));
+    // Node scope too: a boot that ended a cell's log at a hole or a gap
+    // says how many whole frames went with the tail (ADR-0031 D4).
+    let discarded = node.recovery_board.borrow().as_ref().map_or(0, |b| b.frames_discarded());
+    push(text, &format!("boot_frames_discarded:{discarded}"));
     // M4.5-S39d: the boot's recovery decomposed by phase (bytes read
     // and loop-clock µs; the µs sum to `recover_total_us` exactly).
     let phases = node.recover_phases.get();

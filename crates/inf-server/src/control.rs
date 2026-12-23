@@ -91,6 +91,17 @@ pub struct RecoveredResidue {
     pub stale_residue_slacks: u64,
 }
 
+/// Where a boot ended this cell's log, and what it discarded there.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredTail {
+    /// Where a torn tail was truncated; `None` when the log ended whole.
+    pub torn_truncated_at: Option<inf_log::Lsn>,
+    /// Whole frames behind that point that went with the tail: a hole or a
+    /// gap ends the log, and no surviving frame says a barrier covered them
+    /// (ADR-0031 D4, ADR-0243 D6).
+    pub frames_discarded: u64,
+}
+
 /// One cell's boot-recovery slot on the [`RecoveryBoard`] (M2-S15).
 /// Single writer (the owning cell, relaxed stores); readers are the
 /// control thread's progress printer and any cell's `INFO persistence`
@@ -108,6 +119,9 @@ pub struct CellRecoverySlot {
     records: AtomicU64,
     /// Packed torn-truncation LSN + 1 (0 = no torn tail) for the boot line.
     torn_at: AtomicU64,
+    /// Whole frames discarded behind the tail, for the boot line and `INFO
+    /// persistence`'s `boot_frames_discarded`.
+    frames_discarded: AtomicU64,
     /// M4.5-S39b (ADR-0090 D2 as amended): recycled-life residue the
     /// audit proved — replay ends at a foreign-segment frame, slacks
     /// classified as recycled residue. The boot line and `INFO
@@ -156,7 +170,7 @@ impl CellRecoverySlot {
     pub fn mark_ready(
         &self,
         records: u64,
-        torn_truncated_at: Option<inf_log::Lsn>,
+        tail: RecoveredTail,
         residue: RecoveredResidue,
         phases: crate::recover::RecoverPhases,
         skipped_unknown_ns: u64,
@@ -164,7 +178,9 @@ impl CellRecoverySlot {
         debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "mark_ready called twice");
         self.records.store(records, Ordering::Relaxed);
         self.skipped_unknown_ns.store(skipped_unknown_ns, Ordering::Relaxed);
-        self.torn_at.store(torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1), Ordering::Relaxed);
+        let torn_at = tail.torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1);
+        self.torn_at.store(torn_at, Ordering::Relaxed);
+        self.frames_discarded.store(tail.frames_discarded, Ordering::Relaxed);
         self.segment_residue_stops.store(residue.segment_residue_stops, Ordering::Relaxed);
         self.recycled_residue_slacks.store(residue.recycled_residue_slacks, Ordering::Relaxed);
         self.stale_residue_slacks.store(residue.stale_residue_slacks, Ordering::Relaxed);
@@ -296,6 +312,11 @@ impl CellRecoverySlot {
             packed => Some(inf_log::Lsn::from_u64(packed - 1)),
         }
     }
+
+    /// Whole frames this cell discarded behind its tail, valid once ready.
+    pub fn frames_discarded(&self) -> u64 {
+        self.frames_discarded.load(Ordering::Relaxed)
+    }
 }
 
 /// Node-wide boot-recovery progress (M2-S15): one slot per cell, created
@@ -353,6 +374,14 @@ impl RecoveryBoard {
         self.cells.iter().fold(crate::recover::TierReplayStats::default(), |total, slot| {
             total.fold(slot.tier_replay())
         })
+    }
+
+    /// The node's sum of the frames its cells discarded behind their tails —
+    /// valid once [`all_ready`](Self::all_ready). Bound: one pass over the
+    /// cells.
+    #[must_use]
+    pub fn frames_discarded(&self) -> u64 {
+        self.cells.iter().map(CellRecoverySlot::frames_discarded).sum()
     }
 
     /// The node fold of the cells' step facts (ADR-0174 A1.2): the work

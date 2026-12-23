@@ -1441,7 +1441,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             slot.publish_step_facts(stats.step);
                             slot.mark_ready(
                                 stats.ckpt_records + stats.records_applied,
-                                stats.torn_truncated_at,
+                                crate::control::RecoveredTail {
+                                    torn_truncated_at: stats.torn_truncated_at,
+                                    frames_discarded: stats.beyond_frames_discarded,
+                                },
                                 crate::control::RecoveredResidue {
                                     segment_residue_stops: stats.segment_residue_stops,
                                     recycled_residue_slacks: stats.recycled_residue_slacks,

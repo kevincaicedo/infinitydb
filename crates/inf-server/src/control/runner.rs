@@ -202,9 +202,14 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
     let slot = board.slot(cell as u16);
     let (_, total) = slot.bytes();
     let (segs, _) = slot.segments();
-    let torn = slot
+    let mut torn = slot
         .torn_truncated_at()
-        .map_or(String::new(), |lsn| format!(", torn tail truncated at {lsn} (M2-S14)"));
+        .map_or(String::new(), |lsn| format!(", torn tail truncated at {lsn}"));
+    match slot.frames_discarded() {
+        0 => {}
+        1 => torn.push_str(", 1 whole frame behind it discarded"),
+        frames => torn.push_str(&format!(", {frames} whole frames behind it discarded")),
+    }
     let residue = slot.residue();
     let recycled = if residue == RecoveredResidue::default() {
         String::new()
