@@ -2874,7 +2874,7 @@ ordered_rows=(
   "inf_canary_reconcile_walk_skipped crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
   "inf_canary_reconcile_walk_skipped m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_reconcile_wheel_unnoted crate-test inf-store test:index_reconcile each_named_history_boots_to_the_documents_rows SC2"
-  "inf_canary_reconcile_wheel_unnoted m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_reconcile_wheel_unnoted m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
   # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
   # so no room waits on it and no refusal fires: the model sees the record's key absent.
   "inf_canary_recover_skip_unapplied crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE at"
