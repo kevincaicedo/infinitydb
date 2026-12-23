@@ -763,9 +763,9 @@ fn replay_maintenance_matches_live() {
     });
     bracketed(&mut live, ns, &[b"k2".as_slice()], None, |s| s.del(b"k2", now));
     // Replay side: the same history as DocFull/Delete records, dial
-    // armed Strict (rebuild-from-scratch replay).
+    // armed as a tail's, over trees converged here.
     let mut replayed = durable_fixture(ns);
-    replayed.idx_set_replay_maintenance(ns, Some(inf_store::MaintMode::Strict));
+    replayed.idx_set_replay_for_tests(ns, inf_store::IndexReplay::Tail);
     let mut version = 0u32;
     for (key, json) in docs {
         version += 1;

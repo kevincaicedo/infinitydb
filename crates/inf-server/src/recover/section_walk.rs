@@ -471,7 +471,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// the tail replays.
     fn end_ick(&mut self, ks: &mut Keyspace, reader: &IckReader<BootFile<F>>) {
         // Sidecar streams close with the checkpoint: open ones discard as
-        // incomplete, and `CatchUp` arms on every loaded namespace *before*
+        // incomplete, and each loaded namespace enters its tail *before*
         // the first tail record applies (ADR-0078 D6).
         #[cfg(feature = "doc")]
         if let Some(sidecar) = self.sidecar.as_mut() {

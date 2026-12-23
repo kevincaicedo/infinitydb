@@ -219,7 +219,7 @@ pub enum SidecarRebuildReason {
     AfterFinal,
     /// The FINAL total disagreed with what loaded.
     TotalMismatch,
-    /// The cell-local veto rose during the `CatchUp` tail (ADR-0139
+    /// The cell-local veto rose during the replayed tail (ADR-0139
     /// D5/D7): the loaded tree stopped tracking the tail at the trip,
     /// so it commits as a rebuild, never as converged + `Ready`
     /// (ADR-0078 A1; review F-L07-04).

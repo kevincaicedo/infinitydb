@@ -458,7 +458,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
     // Storm while any stream is open: the fuzzy-overlap window the AC
     // names — every one of these mutations is both maintained live in
-    // the trees being serialized and tail-replayed under CatchUp.
+    // the trees being serialized and tail-replayed.
     for round in 0..2_000u64 {
         if manifests_published(&node, scenario.cells)
             >= published_before + u64::from(scenario.cells)
@@ -595,7 +595,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     // ---- cut 3: a veto raised by the tail outranks the load (F-L07-04) --
     // Checkpoint under quiet, publish, a tail of mutations, then a trip
-    // planted in the reboot's `CatchUp` tail (`idx_apply_trip`, the
+    // planted in the reboot's replayed tail (`idx_apply_trip`, the
     // ADR-0139 D5 post-half backstop — fires once, in the first replayed
     // bracket of whichever cell gets there first). The tripped cell must
     // commit its loaded trees as rebuilds and re-earn ready through S05

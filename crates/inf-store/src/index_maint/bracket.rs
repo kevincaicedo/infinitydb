@@ -102,14 +102,29 @@ pub enum RebuildRecheck {
     Send,
 }
 
-/// Assertion strictness for one maintenance pass (ADR-0072 D5: op
-/// semantics are identical — only the found/fresh debug checks differ).
+/// The phase of a store's indexes in a boot (ADR-0250 D6), one value a
+/// store. An op's found and fresh checks read the tree's state and not this:
+/// they are armed over a converged tree alone, and no boot replays over one.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MaintMode {
-    /// Live path and rebuild-from-scratch.
-    Strict,
-    /// S06 sidecar tail-replay: remove-may-miss / insert-may-exist.
-    CatchUp,
+pub enum IndexReplay {
+    /// No replay: a record applied opens no bracket, and a command's is its own.
+    Off,
+    /// Before the checkpoint's footer: no tree is a holder yet, so a record
+    /// opens no bracket.
+    Images,
+    /// The log's tail over a loaded tree: a record is bracketed, a removal
+    /// may miss and an insert may find its pair.
+    Tail,
+}
+
+impl IndexReplay {
+    /// Whether a replayed record maintains the trees.
+    pub(crate) fn brackets(self) -> bool {
+        match self {
+            IndexReplay::Tail => true,
+            IndexReplay::Off | IndexReplay::Images => false,
+        }
+    }
 }
 
 /// One begun index bracket (ADR-0139 A1.1): `idx_bracket_begin` returns it

@@ -5,7 +5,7 @@
 //!
 //! - # — leg — outcome
 //! - ---|-----|---------
-//! - 1 — fuzzy emission (mutations racing the cursor) → fresh boot → load → CatchUp tail → commit —
+//! - 1 — fuzzy emission (mutations racing the cursor) → fresh boot → load → tail → commit —
 //!   every index `Loaded`; trees ≡ the from-scratch oracle; no jobs
 //! - 2 — generation mismatch (rebuilt after the checkpoint) — `Rebuilt{generation-mismatch}`, tree
 //!   empty, S05 rebuild converges
@@ -17,10 +17,10 @@
 //! - 8 — sections after FINAL — `Rebuilt{after-final}` + rebuild
 //! - 9 — sections naming a dropped declaration — swallowed; other indexes unaffected
 //! - 10 — empty converged tree (zero-entry FINAL) — `Loaded{0}`
-//! - 11 — tail deletes / overwrites / string-overwrite deaths under CatchUp — remove-may-miss
+//! - 11 — tail deletes / overwrites / string-overwrite deaths in the tail — remove-may-miss
 //!   legal; converges
 //! - 12 — damaged-section notes — counted in the INFO fold, never fatal
-//! - 13 — a veto raised by the `CatchUp` tail (the post-half eval overflow, client-reachable) —
+//! - 13 — a veto raised by the replayed tail (the post-half eval overflow, client-reachable) —
 //!   `Rebuilt{degraded}`, tree empty, veto clear, cell stays `Backfilling`; S05 rebuild converges
 //!   (ADR-0078 A1, F-L07-04)
 //!
@@ -503,7 +503,7 @@ fn sidecar_load_and_catchup_converge_to_oracle() {
     now.0 += 1_000_000_000;
 
     // The fresh boot: seed, phase-A replay (maintenance unarmed), the
-    // sidecar load, CatchUp arming, tail replay, commit.
+    // sidecar load, the tail's replay, commit.
     let mut ks2 = rebooted(&ks1, &corpus, now);
     for &(id, ..) in INDEXES {
         assert_eq!(
@@ -561,7 +561,7 @@ fn sidecar_load_and_catchup_converge_to_oracle() {
 
 /// ARCH-W0.2 §6, the lifecycle row: one **collision history** through
 /// every way a tree is built or emptied — backfill over alias groups,
-/// sidecar save → load under fuzzy emission, the `CatchUp` replay arm
+/// sidecar save → load under fuzzy emission, the replay arm
 /// over the same tail the live node applied, `Strict` live load after
 /// the commit, and `FLUSH` with groups present. Every tree equals the
 /// from-scratch oracle at each stage, rebuild ≡ live, and the alias
@@ -622,7 +622,7 @@ fn a_collision_history_survives_backfill_sidecar_replay_and_flush() {
     for row in &rows {
         assert!(matches!(row.decision, SidecarBootDecision::Loaded { .. }), "{:?}", row.decision);
     }
-    assert_oracle(&mut ks2, now, "sidecar load + CatchUp replay");
+    assert_oracle(&mut ks2, now, "sidecar load + tail replay");
     for &(id, ..) in INDEXES {
         assert_eq!(
             tree_entries(&ks2, IndexId(id)),
@@ -1115,7 +1115,7 @@ fn damaged_sections_count_into_the_info_fold() {
 // ---- leg 13: a veto raised by the tail outranks the load -----------------
 
 /// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1): a loaded
-/// index whose `CatchUp` tail replay raises the degraded veto commits
+/// index whose tail replay raises the degraded veto commits
 /// as a rebuild, never as converged + cell-`Ready`. The trip here is
 /// replay's: a `JSON.SET` after the checkpoint written under the default
 /// `doc_max_path_matches` and replayed by a node booted with a smaller
@@ -1160,7 +1160,7 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
         now.0 += 1_000_000;
     }
 
-    // The fresh boot under the smaller cap: load, arm CatchUp, replay the
+    // The fresh boot under the smaller cap: load, replay the
     // tail (the five tags trip the veto), commit.
     let mut ks2 = rebooted_with(cfg, &ks1, &corpus, now);
     let mut loader = SidecarLoader::default();

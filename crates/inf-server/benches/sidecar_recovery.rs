@@ -8,7 +8,7 @@
 //!
 //! The real boot path end to end: `open_cell_log` over `StdSegmentFs` —
 //! manifest → presize → `.ick` stream (images + tag-0x06 sidecar load
-//! through the ascending append path) → tail replay under `CatchUp` →
+//! through the ascending append path) → tail replay →
 //! converged/cell-Ready commit. Three shard variants, one corpus:
 //!
 //!   sidecar   images + 4 index sidecars; boot must load all 4 and walk

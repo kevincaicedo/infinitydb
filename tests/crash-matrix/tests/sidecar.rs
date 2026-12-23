@@ -183,7 +183,7 @@ fn build_shard(fs: &MemFs, tail_ops: u64) -> Vec<u8> {
     let mut ring = StagingRing::new(config.geometry);
     ring.stage(&MutationEffect::CkptBegin { ckpt_id: 1 }).expect("stage");
     // Tail beyond the checkpoint: overwrites of the first keys with new
-    // values (replayed under CatchUp on a sidecar boot).
+    // values (replayed as the tail of a sidecar boot).
     let tail_docs: Vec<(Vec<u8>, Vec<u8>)> =
         (0..tail_ops).map(|i| (key_of(i), doc_of(i + 1000))).collect();
     for (key, idoc) in &tail_docs {
@@ -331,7 +331,7 @@ fn named_sidecar_unit_boots_loads_and_catches_up() {
         ));
     }
     // The tail overwrites (docs 0..5 with new values) were caught up
-    // under CatchUp — the trees equal the post-tail store, not the
+    // in the tail — the trees equal the post-tail store, not the
     // checkpoint-time one.
     for &(id, path, key_type) in INDEXES {
         assert_tree_matches_store(&ks, id, path, key_type);
@@ -445,7 +445,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
 }
 
 /// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1) at the
-/// recovery-driver tier: a trip during the `CatchUp` tail — planted
+/// recovery-driver tier: a trip during the replayed tail — planted
 /// through `idx_apply_trip`, the ADR-0139 D5 post-half backstop, in the
 /// first replayed bracket — turns the load into a rebuild. The cell
 /// never reports `Ready` over a tree the veto says stopped tracking the

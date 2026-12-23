@@ -14,7 +14,7 @@
 //! section swallowed part of it — either way `Incomplete`, discarded
 //! (the ADR-0078 D4 resolution of unattributable damage). At end of
 //! replay a `Loaded` tree commits `Ready` only if its cell-local veto
-//! is still clear: a trip in the `CatchUp` tail commits as `Rebuilt {
+//! is still clear: a trip in the replayed tail commits as `Rebuilt {
 //! Degraded }` (ADR-0078 A1) — the veto is never laundered by a reboot.
 //!
 //! Ordering across sections needs no bookkeeping: the tree starts
@@ -30,7 +30,7 @@ use inf_log::NsId;
 #[cfg(feature = "doc")]
 use crate::index_key::INDEX_KEY_ENCODING_VERSION;
 #[cfg(feature = "doc")]
-use crate::index_maint::{IDX_MAINT_RULES, MaintMode};
+use crate::index_maint::{IDX_MAINT_RULES, IndexReplay};
 use crate::index_registry::{IndexId, SidecarBootDecision};
 #[cfg(feature = "doc")]
 use crate::index_registry::{IndexState, SidecarRebuildReason};
@@ -87,7 +87,7 @@ struct LoadRec {
 pub struct SidecarLoader {
     records: Vec<LoadRec>,
     damaged_sections: u64,
-    /// Namespaces armed `CatchUp` at `finish_load` (disarmed at commit).
+    /// Namespaces in their tail from `finish_load` to the commit.
     armed: Vec<NsId>,
     finished: bool,
 }
@@ -216,7 +216,7 @@ impl SidecarLoader {
     }
 
     /// Checkpoint end (the reader's `Done`): discard every stream still
-    /// open, then arm `CatchUp` tail-replay maintenance on every
+    /// open, then bracket the tail's records on every
     /// namespace with a loaded index (ADR-0078 D6) — before the first
     /// tail record applies. Idempotent: a no-checkpoint boot reaches
     /// [`commit_ready`](Self::commit_ready) without an ick phase, and
@@ -236,7 +236,7 @@ impl SidecarLoader {
             if !matches!(rec.state, LoadState::Loaded { .. }) {
                 continue;
             }
-            // Marked before `CatchUp` is armed: the loaded trees are the
+            // Marked before the tail opens: the loaded trees are the
             // tail's holders, no strict assert armed (ADR-0223 D19).
             ks.idx_mark_loaded(rec.ns, rec.id);
             if !self.armed.contains(&rec.ns) {
@@ -244,7 +244,7 @@ impl SidecarLoader {
             }
         }
         for &ns in &self.armed {
-            ks.idx_set_replay_maintenance(ns, Some(MaintMode::CatchUp));
+            ks.idx_set_replay(ns, IndexReplay::Tail);
         }
     }
 
@@ -259,7 +259,7 @@ impl SidecarLoader {
     pub fn commit_ready(mut self, ks: &mut Keyspace) -> Vec<SidecarBootRow> {
         self.finish_load(ks);
         for ns in self.armed.drain(..) {
-            ks.idx_set_replay_maintenance(ns, None);
+            ks.idx_set_replay(ns, IndexReplay::Off);
         }
         let mut info =
             SidecarBootInfo { damaged_sections: self.damaged_sections, ..Default::default() };

@@ -70,7 +70,7 @@ mod bracket;
 #[cfg(feature = "doc")]
 pub use bracket::IndexBracket;
 pub use bracket::{
-    IdxMaintRefusal, MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+    IdxMaintRefusal, IndexReplay, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
 };
 
 /// Maintenance counters (ADR-0227 D8; skip vocabulary ADR-0074 D6).
@@ -245,8 +245,8 @@ impl IdxCounters {
     /// live lane alone, since no `idx_meter_*` counter moves in a replay
     /// (D19). The plant: a replay's counts as a live one.
     #[cfg(feature = "doc")]
-    fn note_removal_degraded(&mut self, replay: Option<MaintMode>) {
-        if replay.is_none() || cfg!(inf_canary_tail_counts_live) {
+    fn note_removal_degraded(&mut self, replay: IndexReplay) {
+        if replay == IndexReplay::Off || cfg!(inf_canary_tail_counts_live) {
             self.meter_removal_degraded += 1;
         }
     }
@@ -341,7 +341,6 @@ impl CellIndexes {
 
 #[cfg(all(test, feature = "doc"))]
 mod tests {
-    use super::MaintMode;
     use super::imp::SCRATCH_RETAINED_MAX;
     use crate::index_key::IndexKeyType;
     use crate::index_registry::IndexId;
@@ -405,7 +404,7 @@ mod tests {
             let hook = store.idx_mut().death_hook_wanted(hash, &alias);
             assert_eq!(hook, DeathHook::All, "an alias of a noted key is hooked (n = {n})");
             assert_eq!(store.idx.counters_fold().cover_alias, before + 1);
-            store.idx_bracket_commit(bracket, super::MaintMode::Strict);
+            store.idx_bracket_commit(bracket);
             store.idx_bracket_exit();
             assert!(!store.idx.bracket_open(), "a bracket ends in its commit-half");
         }
@@ -417,7 +416,6 @@ mod tests {
     /// `doc_scratch_bytes` — never an unbounded, invisible retention.
     #[test]
     fn bracket_scratch_is_bounded_in_retention_and_attributed() {
-        use super::MaintMode;
         use super::imp::SCRATCH_RETAINED_MAX;
         use crate::index_key::IndexKeyType;
         use crate::index_registry::IndexId;
@@ -452,7 +450,7 @@ mod tests {
                 now,
             )
             .expect("set");
-        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_commit(bracket);
         store.idx_bracket_exit();
         assert_eq!(store.idx.tree(IndexId(1)).map(|t| t.len()), Some(20_000));
         let retained = store.idx.scratch_bytes();
@@ -495,7 +493,7 @@ mod tests {
         for key in &keys {
             assert!(!store.del(key, NOW), "absent");
         }
-        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_commit(bracket);
         store.idx_bracket_exit();
         let kept = store.idx.write_set_retained();
         assert!(kept <= SCRATCH_RETAIN_BYTES, "write-set table retained {kept} B");
@@ -503,12 +501,12 @@ mod tests {
         // A set inside the bound keeps its capacity: no realloc per bracket.
         store.idx_bracket_enter().expect("the guard is free");
         let bracket = store.idx_bracket_begin(&keys[..128], None).expect("headroom");
-        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_commit(bracket);
         store.idx_bracket_exit();
         let warm = store.idx.write_set_retained();
         store.idx_bracket_enter().expect("the guard is free");
         let bracket = store.idx_bracket_begin(&keys[..128], None).expect("headroom");
-        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_commit(bracket);
         store.idx_bracket_exit();
         assert_eq!(store.idx.write_set_retained(), warm);
     }
@@ -560,7 +558,7 @@ mod tests {
             )
             .expect("set");
         if let Some(bracket) = bracket {
-            store.idx_bracket_commit(bracket, MaintMode::Strict);
+            store.idx_bracket_commit(bracket);
             store.idx_bracket_exit();
         } else {
             install(&mut store, &mut issuer);
@@ -674,7 +672,7 @@ mod tests {
                 NOW,
             )
             .expect("set");
-        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_commit(bracket);
         store.idx_bracket_exit();
 
         store.idx_bracket_enter().expect("the guard is free");
@@ -684,7 +682,7 @@ mod tests {
         let (addr, len) = store.resolve(victim, NOW).expect("the victim is live");
         let _ = store.evict_record(hash, addr, len);
         fault::arm(crate::fault::IDX_SCRATCH_REFUSE, FaultSpec::Always);
-        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_commit(bracket);
         store.idx_bracket_exit();
         let fired = fault::fired(crate::fault::IDX_SCRATCH_REFUSE);
         fault::disarm_all();
@@ -738,7 +736,7 @@ mod tests {
             store.idx_bracket_enter().expect("the guard is free");
             let bracket = store.idx_bracket_begin(&[key], None).expect("the pre-half admits");
             let written = store.json_set(key, &doc, Default::default(), NOW).map(drop);
-            store.idx_bracket_commit(bracket, MaintMode::Strict);
+            store.idx_bracket_commit(bracket);
             store.idx_bracket_exit();
             written
         };

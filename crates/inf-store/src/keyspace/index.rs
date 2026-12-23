@@ -746,9 +746,7 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub fn idx_bracket_commit(&mut self, ns: NsId, bracket: crate::IndexBracket) {
         match self.existing_store_mut(ns) {
-            Some(mut store) => {
-                store.idx_bracket_commit(bracket, crate::index_maint::MaintMode::Strict)
-            }
+            Some(mut store) => store.idx_bracket_commit(bracket),
             None => {
                 let opened = bracket.into_opened();
                 debug_assert!(!opened, "a bracket that set a mark keeps its store");
@@ -1157,23 +1155,18 @@ impl Keyspace {
         self.sidecar_info = info;
     }
 
-    /// Arms replay-time maintenance on `ns` (ADR-0139 D7): `None` (the
-    /// boot default) means replay does not maintain — the no-sidecar
-    /// path rebuilds via S05. S06's sidecar load arms `CatchUp`;
-    /// rebuild-through-replay tests arm `Strict`.
+    /// The phase of `ns`'s indexes in a boot (ADR-0250 D6).
     #[cfg(feature = "doc")]
-    pub fn idx_set_replay_maintenance(
-        &mut self,
-        ns: NsId,
-        mode: Option<crate::index_maint::MaintMode>,
-    ) {
-        let mut store = if ns.0 < FIRST_NAMED_NS_ID {
-            self.db_mut(ns.0 as usize)
-        } else {
-            let Some(store) = self.ns_store_mut(ns) else { return };
-            store
-        };
-        store.idx_mut().set_replay_maintenance(mode);
+    pub(crate) fn idx_set_replay(&mut self, ns: NsId, phase: crate::index_maint::IndexReplay) {
+        if let Some(mut store) = self.existing_store_mut(ns) {
+            store.idx_mut().set_replay(phase);
+        }
+    }
+
+    /// Tests: a replay over trees a test converged itself.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_set_replay_for_tests(&mut self, ns: NsId, phase: crate::index_maint::IndexReplay) {
+        self.idx_set_replay(ns, phase);
     }
 }
 
