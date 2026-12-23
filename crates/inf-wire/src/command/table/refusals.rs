@@ -283,7 +283,8 @@ refused!(
     a_ninety_second_legacy_row,
     "E0080",
     "const META: CommandMeta = CommandMeta { id: CommandId::Get, name: \"GET\", arity: 2,
-    flags: CmdFlags::NONE, keys: KeySpec::ONE, value: ValueSpec::None };\nconst _: () = check_legacy_rows(&[META; ",
+    flags: CmdFlags::NONE, keys: KeySpec::ONE, value: ValueSpec::None };
+    const _: () = check_legacy_rows(&[META; ",
     ["92", "91"],
     "]);"
 );
