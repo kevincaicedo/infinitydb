@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
-use crate::contention::{self, MeasuredNode};
+use crate::contention::{self, MeasuredNode, PIN_STRIDE};
 use crate::envcheck;
 use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
@@ -275,6 +275,9 @@ fn unsaid_args(extra: &[&str]) -> Vec<String> {
     // auto` itself.
     if !extra.contains(&"--device-probe") {
         args.extend(["--device-probe".to_owned(), "off".to_owned()]);
+    }
+    if extra.contains(&"--pin-start") && !extra.contains(&"--pin-stride") {
+        args.extend(["--pin-stride".to_owned(), PIN_STRIDE.to_string()]);
     }
     args
 }
@@ -950,7 +953,8 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     let reference_box = flags.bool("reference-box");
 
     // 1. env-check refusal (M0-S18 AC).
-    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
+    // Its nodes run where the scheduler puts them.
+    let env = env_gate(flags, MeasuredNode::Floating)?;
 
     let mut m = Measurements::new();
     if !env.ok() {
@@ -1233,6 +1237,23 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node is told the distance the probe read its CPUs at, and never a
+    /// second one.
+    #[test]
+    fn a_pinned_node_is_told_its_stride() {
+        let node = |extra: &[&str]| {
+            let args = unsaid_args(extra);
+            let args = [&args.iter().map(String::as_str).collect::<Vec<_>>(), extra].concat();
+            let strides = args.iter().filter(|arg| **arg == "--pin-stride").count();
+            (MeasuredNode::of_args(&args, 2).expect("a node"), strides)
+        };
+        assert_eq!(node(&["--pin-start", "4"]), (MeasuredNode::Pinned(vec![4, 6]), 1));
+        let apart = ["--pin-start", "4", "--pin-stride", "4"];
+        assert_eq!(node(&apart), (MeasuredNode::Pinned(vec![4, 8]), 1));
+        assert_eq!(node(&["--data-dir", "/d"]), (MeasuredNode::Floating, 0));
+        assert_eq!(unsaid_args(&["--device-probe", "auto"]), Vec::<String>::new());
+    }
 
     /// The fold counts a cell's domain once a cell and the node's once,
     /// and reads a field a leg does not render as 0.

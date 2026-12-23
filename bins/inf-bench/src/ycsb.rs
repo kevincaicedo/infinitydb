@@ -1347,7 +1347,18 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
     let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
     let reference_box = flags.bool("reference-box");
-    let env = env_gate(&flags, MeasuredNode::of(&flags, cells)?)?;
+    // Attach mode (M4-S23 soak legs) drives an already-running node and
+    // an existing namespace; otherwise this run owns node + DDL.
+    let attach_port: Option<u16> = match flags.get("attach-port") {
+        Some(v) => Some(v.parse().map_err(|e| format!("--attach-port: {e}"))?),
+        None => None,
+    };
+    let pins = ["--pin-start", &pin_start];
+    let node = match attach_port {
+        Some(_) => MeasuredNode::Floating,
+        None => MeasuredNode::of_args(&pins, cells)?,
+    };
+    let env = env_gate(&flags, node)?;
 
     let dataset_bytes = mem_budget_mb * (1 << 20) * dataset_multiple;
     let keys = (dataset_bytes / value_size as u64).max(100);
@@ -1369,12 +1380,6 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         dataset_bytes >> 20
     ));
 
-    // Attach mode (M4-S23 soak legs) drives an already-running node and
-    // an existing namespace; otherwise this run owns node + DDL.
-    let attach_port: Option<u16> = match flags.get("attach-port") {
-        Some(v) => Some(v.parse().map_err(|e| format!("--attach-port: {e}"))?),
-        None => None,
-    };
     let (_data_guard, _server_guard, port) = match attach_port {
         Some(p) => (None, None, p),
         None => {
@@ -1384,7 +1389,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
             )?;
             let dir_s = guard.0.to_string_lossy().into_owned();
             let server: ServerGuard =
-                spawn_infinityd(&bin, cells, &["--data-dir", &dir_s, "--pin-start", &pin_start])?;
+                spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
             let port = server.port;
             (Some(guard), Some(server), port)
         }

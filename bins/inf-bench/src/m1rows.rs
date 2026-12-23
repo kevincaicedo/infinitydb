@@ -133,7 +133,8 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = flags.bool("reference-box");
 
-    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
+    // Its nodes run where the scheduler puts them.
+    let env = env_gate(flags, MeasuredNode::Floating)?;
     let mut m = Measurements::new();
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");

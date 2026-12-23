@@ -205,7 +205,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         return index_rows::smoke(&infinityd, &data_root, &gates_list);
     }
 
-    let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
+    let env = env_gate(flags, measured_node(flags, cells)?)?;
     // Admission before any row (the S35 2026-08-21 lesson: three
     // "binding" FUA arms wrote to tmpfs behind a note): a binding run or
     // a FUA arm on a memory filesystem refuses here.
@@ -576,6 +576,19 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         &artifacts_root,
         &format!("binary {infinityd} · cells {cells} · {replicates} replicates · {arms_note}"),
     )
+}
+
+/// The node a run's figures come from: the storm row's floats, the indexed
+/// corpus's takes the CPUs its bars are read at, and every other row's takes
+/// those `--pin-start` names.
+fn measured_node(flags: &Flags, cells: u16) -> Result<MeasuredNode, String> {
+    if flags.bool("only-s14") {
+        Ok(MeasuredNode::Floating)
+    } else if flags.bool("only-s17") {
+        MeasuredNode::of_args(&index_rows::NODE_PINS, index_rows::CELLS.get() as u16)
+    } else {
+        MeasuredNode::of(flags, cells)
+    }
 }
 
 /// The M4.5-S27 sustained-write-repeat row (ADR-0083 D7): a fresh
@@ -1752,5 +1765,19 @@ mod tests {
         };
         refused(rate - 1, &leg(99_999.0, 1_000.0), "offered 99999 ops/s");
         refused(rate, &leg(89_999.0, 1_000.0), "sent 89999 of 100000");
+    }
+
+    #[test]
+    fn each_row_is_judged_on_the_node_it_starts() {
+        let node = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let known = ["pin-start", "only-s14", "only-s17"];
+            let flags = Flags::parse(&args, &["only-s14", "only-s17"], &known).expect("flags");
+            measured_node(&flags, 2).expect("a node")
+        };
+        assert_eq!(node(&["--pin-start", "4"]), MeasuredNode::Pinned(vec![4, 6]));
+        assert_eq!(node(&[]), MeasuredNode::Floating);
+        assert_eq!(node(&["--only-s14", "--pin-start", "4"]), MeasuredNode::Floating);
+        assert_eq!(node(&["--only-s17"]), MeasuredNode::Pinned(vec![0, 2, 4, 6]));
     }
 }

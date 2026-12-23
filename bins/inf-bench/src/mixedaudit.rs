@@ -370,7 +370,7 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     )?;
     let dir_s = guard.path().to_string_lossy().into_owned();
     let server: ServerGuard =
-        spawn_infinityd(&bin, cells, &["--data-dir", &dir_s, "--pin-start", &pin_start])?;
+        spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
     let port = server.port;
 
     // The three namespaces of the §4.3 profile: the cache is the
