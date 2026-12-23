@@ -37,17 +37,26 @@ impl Hands<'_> {
         }
     }
 
-    /// Patches each writer's document and reads it back.
-    fn patch(&mut self, node: &mut Node, writers: &[Writer]) -> Result<Acked, String> {
+    /// Patches each writer's document and reads it back; `dated` counts the
+    /// patches acknowledged on a document that came back with its deadline.
+    fn patch(
+        &mut self,
+        node: &mut Node,
+        writers: &[Writer],
+        dated: &mut u64,
+    ) -> Result<Acked, String> {
         let mut acked = Acked::new();
         let mut client = MiniClient::connect(node, 0);
         for class in [NsClass::Everysec, NsClass::Always] {
             self.call(&mut client, node, &[b"INF.NS", b"USE", class.name()])?;
             for writer in writers.iter().filter(|w| w.class == class) {
                 for key in writer.ledger.keys() {
+                    let ttl = self.call(&mut client, node, &[b"PTTL", key])?;
+                    let has_deadline = ttl.starts_with(b":") && !ttl.starts_with(b":-");
                     for _ in 0..PATCHES {
                         let patch: [&[u8]; 4] = [b"JSON.NUMINCRBY", key, b"$.values[*]", b"1"];
-                        self.call(&mut client, node, &patch)?;
+                        let reply = self.call(&mut client, node, &patch)?;
+                        *dated += u64::from(has_deadline && !reply.starts_with(b"-"));
                     }
                     let reply = self.call(&mut client, node, &[b"JSON.GET", key])?;
                     if class == NsClass::Always {
@@ -116,7 +125,8 @@ impl Hands<'_> {
         violations: &mut Violations,
     ) -> Result<(), (Clause, String)> {
         self.findings(&node, "the first cut").map_err(|what| (Clause::here(), what))?;
-        let acked = self.patch(&mut node, writers).map_err(|what| (Clause::here(), what))?;
+        let dated = &mut equivalence.second_life_dated;
+        let acked = self.patch(&mut node, writers, dated).map_err(|what| (Clause::here(), what))?;
         drop(node);
         self.observer.power_cut(self.disk, self.clock.now(), self.scenario.seed ^ 0x0FF5_EED3);
         let mut node = self.boot().map_err(|what| (Clause::here(), what))?;

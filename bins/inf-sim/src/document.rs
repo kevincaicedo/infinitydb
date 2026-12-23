@@ -307,6 +307,9 @@ pub(crate) struct EquivalenceStats {
     /// Tail deltas whose key's last record was its deadline: the patches a
     /// replay that counts a deadline as a version drops (ADR-0043 D6).
     pub(crate) dated_deltas: u64,
+    /// Patches the second life acknowledged on documents that came back
+    /// with a deadline (ADR-0043 A1.2).
+    pub(crate) second_life_dated: u64,
 }
 
 /// One document's layout-independent identity: §3.4 R3's currency, and its

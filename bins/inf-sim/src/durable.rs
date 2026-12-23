@@ -1400,6 +1400,9 @@ pub struct DurableReport {
     /// Deltas the oracle's replays met right behind their document's
     /// deadline (ADR-0043 D6), a delta once a check that reads it.
     pub dated_deltas: u64,
+    /// Patches the second life acknowledged on documents that came back
+    /// with a deadline (ADR-0043 A1.2): the first life's are not here.
+    pub second_life_dated: u64,
     /// Fuzz-corpus documents that entered the workload (M3-S24).
     pub corpus_documents_used: u64,
     /// Cut-boundary classes observed on the surviving image (ADR-0045
