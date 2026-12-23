@@ -496,7 +496,7 @@ mod tests {
             }
             assert!(!tree.is_marked());
             for i in 0..20_000 {
-                assert!(tree.take(&key(i), &OwedRef::for_tests(at(i))));
+                assert!(tree.tree.take(&key(i), &OwedRef::for_tests(at(i))));
             }
             assert!(tree.is_marked(), "taken by the reconciliation, as removed");
         }
