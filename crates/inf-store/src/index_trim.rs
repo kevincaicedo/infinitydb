@@ -463,6 +463,8 @@ impl AttachedTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "doc")]
+    use crate::index_reconcile::OwedRef;
     use crate::instance::InstanceIssuer;
 
     // The bench's pair differs by the mark alone: the mark follows what the
@@ -487,6 +489,17 @@ mod tests {
             assert!(tree.remove(&key(i), &AliasView::unaliased_for_tests(at(i))));
         }
         assert!(tree.is_marked(), "the emptied heap's last chunks are spares");
+        #[cfg(feature = "doc")]
+        {
+            for i in 0..20_000 {
+                assert_eq!(tree.insert(&key(i), at(i)), Ok(true));
+            }
+            assert!(!tree.is_marked());
+            for i in 0..20_000 {
+                assert!(tree.take(&key(i), &OwedRef::for_tests(at(i))));
+            }
+            assert!(tree.is_marked(), "taken by the reconciliation, as removed");
+        }
     }
 
     /// A retired tree leaves the queue a budget at a time: each step frees at

@@ -95,6 +95,11 @@ impl OwedRef {
     pub(crate) fn pk_ref(&self) -> PkRef {
         self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(entry_ref: PkRef) -> OwedRef {
+        OwedRef(entry_ref)
+    }
 }
 
 /// The refs whose rows left one store's trees, exact: an open table at most

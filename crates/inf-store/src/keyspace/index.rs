@@ -1194,6 +1194,12 @@ impl Keyspace {
             .map_or_else(|| self.trees.unmet_replay().get(), |store| store.idx.replay_for_tests())
     }
 
+    /// Tests: whether the boot's filter of dead refs is held.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_notes_held_for_tests(&self) -> bool {
+        !matches!(*self.idx_noted_refs().borrow(), crate::index_reconcile::NotedRefs::None)
+    }
+
     /// Tests: a replay over trees a test converged itself.
     #[cfg(all(feature = "doc", feature = "test-support"))]
     pub fn idx_set_replay_for_tests(&mut self, ns: NsId, phase: crate::index_maint::IndexReplay) {

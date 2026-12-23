@@ -29,9 +29,9 @@ use inf_log::{
 };
 use inf_store::{
     AttachState, BackfillBudget, CheckpointImage, DeathRun, ExpireCond, ExpiryBudget,
-    INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec,
-    IndexState, InternalDeadline, JsonLogDecision, JsonScalarPatch, JsonSetOptions, KeyHasher,
-    Keyspace, LogFullImage, NoSpill, NsMode, NsSpec, OrderedCursor, ReconcileBounds,
+    INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf, IndexKeyType, IndexReplay, IndexScalar,
+    IndexSpec, IndexState, InternalDeadline, JsonLogDecision, JsonScalarPatch, JsonSetOptions,
+    KeyHasher, Keyspace, LogFullImage, NoSpill, NsMode, NsSpec, OrderedCursor, ReconcileBounds,
     ReconcileReport, ReconcileStep, SetOptions, SidecarBootDecision, SidecarBootRow, SidecarLoader,
     SidecarRebuildReason, StoreConfig, StoreMut, WalkCursor, WallAnchor, drive_record,
     index_key_encode,
@@ -581,11 +581,14 @@ struct Boot {
     wheel: Vec<Option<u8>>,
     /// Bounds and filter bits other than the shipped ones.
     narrow: Option<(ReconcileBounds, Option<u32>)>,
+    /// The matches a path may have in a document, where the boot's
+    /// configuration lowers them.
+    matches: Option<u32>,
 }
 
 impl Boot {
     fn at(clock_ms: i16) -> Boot {
-        Boot { clock_ms, fresh_origin: true, wheel: vec![None], narrow: None }
+        Boot { clock_ms, fresh_origin: true, wheel: vec![None], narrow: None, matches: None }
     }
 }
 
@@ -680,7 +683,9 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
         (LIVE, Nanos::from_millis(unix_ms))
     };
     let census = census();
-    let mut ks = Keyspace::new(StoreConfig::default(), &census);
+    let shipped = StoreConfig::default();
+    let doc_max_path_matches = boot.matches.unwrap_or(shipped.doc_max_path_matches);
+    let mut ks = Keyspace::new(StoreConfig { doc_max_path_matches, ..shipped }, &census);
     let entries = node.ks.idx_registry().iter().cloned().collect();
     let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
     ks.seed_catalog(&node.ks.export_catalog(100).with_index(index), &census).expect("seed");
@@ -746,6 +751,9 @@ fn judge(booting: Booting<'_>) -> Result<(), String> {
     for _ in 0..64 {
         wheel(&mut ks, late);
     }
+    // Past the commit no store is in a boot, and a death notes nothing.
+    assert!(!ks.idx_notes_held_for_tests(), "the filter outlives its boot");
+    assert_eq!(STORES.map(|ns| ks.idx_replay_for_tests(ns)), [IndexReplay::Off; 2]);
     after("every deadline past", faults(&mut ks))
 }
 
@@ -959,6 +967,41 @@ fn a_dead_document_leaves_its_live_aliases_their_rows() {
     assert_eq!((booted.report.refs_taken, booted.report.rows_put_back), (2, 5));
 }
 
+/// An index whose rows the file lacks is rebuilt, and the walk passes it by
+/// to the trees that loaded; a store the images never named is made by the
+/// tail, and serves as any other.
+#[test]
+fn a_tree_that_did_not_load_is_no_part_of_the_walk() {
+    use SidecarRebuildReason::NoSidecar;
+    let mut steps = vec![Step::Set(0, 2, 7, "ab"), Step::Expire(0, 2, 10), Step::Set(0, 3, 8, "b")];
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    steps.extend([Step::Set(1, 2, 5, "c"), Step::Expire(1, 2, 200), Step::Set(1, 3, 6, "d")]);
+    let mut node = play(&steps);
+    let file = node.file.as_mut().expect("published");
+    file.leaves.retain(|leaf| (leaf.store, leaf.path) == (0, 1));
+    let booted = boot(&node, &Boot::at(50));
+    assert_eq!(booted.verdict, Ok(()));
+    let absent = Some(NoSidecar);
+    assert_eq!(reasons(&booted), [absent, None, absent, absent]);
+    assert_eq!((booted.report.refs_taken, booted.report.rows_taken), (1, 2));
+}
+
+/// A document that stands but has more rows than this boot's configuration
+/// lets one have cannot be given its own back: its store is rebuilt.
+#[test]
+fn a_document_past_its_matches_commits_no_tree_of_its_store() {
+    use SidecarRebuildReason::Unreconciled;
+    let mut steps = vec![Step::Set(0, 0, 7, "a"), Step::Expire(0, 0, 10)];
+    steps.extend([Step::Set(0, 1, 8, "abcde"), Step::Set(1, 2, 1, "a")]);
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    let node = play(&steps);
+    let with = |matches| reasons(&boot(&node, &Boot { matches: Some(matches), ..Boot::at(50) }));
+    assert_eq!(with(5), [None; 4], "five are at the bound");
+    assert_eq!(with(4), [Some(Unreconciled), Some(Unreconciled), None, None]);
+}
+
 /// A group past its enumeration's bound: the death is noted before the
 /// enumeration refuses, so the walk stops that store and commits none of its
 /// trees; and where the wheel's own hook stops it first, its cause stands.
@@ -1004,15 +1047,22 @@ fn a_bound_crossed_commits_no_tree_of_its_store() {
     steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
     steps.extend(vec![Step::Rows(99); 4]);
     let node = play(&steps);
-    let with = |refs, charges| {
-        let bounds = ReconcileBounds { refs, charges, run_rows: 256 };
+    let runs = |refs, charges, run_rows| {
+        let bounds = ReconcileBounds { refs, charges, run_rows };
         let booted = boot(&node, &Boot { narrow: Some((bounds, Some(26))), ..Boot::at(50) });
         assert_eq!(booted.verdict, Ok(()), "refs {refs}, charges {charges}");
         booted
     };
+    let with = |refs, charges| runs(refs, charges, 256);
     let whole = with(5, u64::MAX);
     assert_eq!(reasons(&whole), [None; 4], "five refs are at the bound");
     assert_eq!((whole.report.refs_taken, whole.report.rows_put_back), (6, 0));
+    // A key of at most 16 bytes weighs 21, a ref asked 20.
+    assert_eq!(whole.report.charges, 21 * whole.report.rows_taken + 20 * 6);
+    assert_eq!(reasons(&with(5, whole.report.charges)), [None; 4], "the charges at theirs");
+    // The rows alone cross it: the first store in its second run, the other
+    // in its first.
+    assert_eq!(runs(5, 21, 1).report.rows_taken, 3, "a run past the bound");
     let refs = with(4, u64::MAX);
     assert_eq!(reasons(&refs), [Some(Unreconciled), Some(Unreconciled), None, None]);
     let charges = with(5, whole.report.charges - 1);
@@ -1087,7 +1137,12 @@ fn clocks() -> impl Strategy<Value = Boot> {
         2 => (1u64..6, 20u64..900).prop_map(|(refs, charges)| narrow(refs, charges)),
     ];
     (-60i16..90, any::<bool>(), wheel, bounds).prop_map(
-        |(clock_ms, fresh_origin, wheel, narrow)| Boot { clock_ms, fresh_origin, wheel, narrow },
+        |(clock_ms, fresh_origin, wheel, narrow)| Boot {
+            fresh_origin,
+            wheel,
+            narrow,
+            ..Boot::at(clock_ms)
+        },
     )
 }
 
