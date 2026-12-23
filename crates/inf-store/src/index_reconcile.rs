@@ -256,7 +256,6 @@ enum StoreEnd {
 
 /// A run of rows read by the first half.
 pub(crate) struct TakeRun {
-    pub(crate) rows: u32,
     /// The tree has no row past the run.
     pub(crate) ended: bool,
 }
@@ -335,7 +334,6 @@ impl ReconcileWalk {
                     });
                 };
                 let run = self.take_run(store.idx_mut(), ord, &mut cursor, &mut taken)?;
-                self.report.rows_read += u64::from(run.rows);
                 let (ord, cursor) = match run.ended {
                     true => (ord + 1, OrderedCursor::from_start()),
                     false => (ord, cursor),
@@ -350,13 +348,12 @@ impl ReconcileWalk {
                     }
                     Drained::Whole => return Ok(StoreEnd::Walked),
                 };
-                let mut asked = EntryCharges::default();
-                asked.ask();
-                let put = store.idx_put_back(owed, &mut asked);
-                self.report.charges += asked.units();
-                let put = put?;
-                self.report.charges += put.charges;
+                let mut put = PutBack::default();
+                put.offered.ask();
+                let ended = store.idx_put_back(owed, &mut put);
+                self.report.charges += put.offered.units() + put.charges;
                 self.report.rows_put_back += put.rows;
+                ended?;
                 self.charges_left()?;
                 Ok(StoreEnd::Working(StoreWalk::PutBack { slot, taken }))
             }
@@ -375,7 +372,8 @@ impl ReconcileWalk {
         let (rows_held, bounds) = (idx.loaded_rows(), self.bounds);
         let ReconcileWalk { report, bytes, .. } = self;
         let mut entries = EntryCharges::default();
-        let run = idx.take_noted(ord, cursor, bounds.run_rows, bytes, |key, entry_ref| {
+        let read = (&mut report.rows_read, bytes);
+        let run = idx.take_noted(ord, cursor, bounds.run_rows, read, |key, entry_ref| {
             let taken = match taken {
                 Some(taken) => taken,
                 // Rows left the trees in no unit before this one.
@@ -420,8 +418,11 @@ impl ReconcileWalk {
     }
 }
 
-/// What one ref's documents were given back.
+/// What one ref's documents were given back, and its charges: the ref asked
+/// and the pairs offered, then the evaluations.
+#[derive(Default)]
 pub(crate) struct PutBack {
+    pub(crate) offered: EntryCharges,
     pub(crate) charges: u64,
     pub(crate) rows: u64,
 }
@@ -448,6 +449,11 @@ mod tests {
         }
         assert!(taken.owe(PkRef::from_raw(3)).is_none(), "the sixth of five");
         assert!(taken.owe(PkRef::from_raw(0)).is_some(), "an owed one passes at the bound");
+        // Half its slots, whatever bound is asked: an open table that fills is
+        // searched for ever.
+        let mut narrow = TakenRefs::of(2, 99).expect("memory");
+        let owed = (1..=99).filter(|&raw| narrow.owe(PkRef::from_raw(raw << 56)).is_some());
+        assert_eq!(owed.count(), 2, "two rows, four slots");
         let mut walk = super::ReconcileWalk::over(Vec::new(), None);
         let (mut slot, mut drained) = (0, Vec::new());
         loop {

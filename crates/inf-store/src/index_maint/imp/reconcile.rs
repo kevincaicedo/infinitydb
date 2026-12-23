@@ -58,15 +58,16 @@ impl CellIndexes {
         loaded.filter_map(|e| self.table.tree(e.id())).map(IndexTree::len).sum()
     }
 
-    /// Up to `rows_max` rows of the tree at `ord` past `cursor`, their bytes
-    /// added to `bytes`: each whose ref is noted leaves it, once `owe` says
-    /// that the ref will be asked. A clear bit costs the test alone.
+    /// Up to `rows_max` rows of the tree at `ord` past `cursor`, counted in
+    /// `rows` and their bytes in `bytes` as each is read, for a stop ends the
+    /// run between two: each whose ref is noted leaves the tree, once `owe`
+    /// says that the ref will be asked. A clear bit costs the test alone.
     pub(crate) fn take_noted(
         &mut self,
         ord: usize,
         cursor: &mut OrderedCursor,
         rows_max: u32,
-        bytes: &mut u64,
+        (rows, bytes): (&mut u64, &mut u64),
         mut owe: impl FnMut(&[u8], PkRef) -> Result<OwedRef, Unreconciled>,
     ) -> Result<TakeRun, Unreconciled> {
         let CellIndexes { table, cell, .. } = self;
@@ -76,10 +77,11 @@ impl CellIndexes {
         if cfg!(inf_canary_reconcile_slice_skips_a_row) && !cursor.is_at_start() {
             let _ = tree.cursor_next(cursor);
         }
-        for rows in 0..rows_max.max(1) {
+        for _ in 0..rows_max.max(1) {
             let Some((key, entry_ref)) = tree.cursor_next(cursor) else {
-                return Ok(TakeRun { rows, ended: true });
+                return Ok(TakeRun { ended: true });
             };
+            *rows += 1;
             *bytes += key.len() as u64 + 8;
             if noted.holds(entry_ref) {
                 let owed = owe(key, entry_ref)?;
@@ -87,55 +89,72 @@ impl CellIndexes {
                 debug_assert!(taken, "the row the cursor just read");
             }
         }
-        Ok(TakeRun { rows: rows_max.max(1), ended: false })
+        Ok(TakeRun { ended: false })
     }
 
     /// The rows `entry_ref`'s documents yield now, into each loaded tree that
     /// lacks them: every member of its group that is a document, one past its
     /// deadline and unreaped too, measured as a death's hook measures one
-    /// (ADR-0227 D9). What cannot be decided or stored stops the store.
+    /// (ADR-0227 D9). What cannot be decided or stored stops the store, and
+    /// `put` counts what was done until then.
     pub(crate) fn put_back(
         &mut self,
         ctx: &AliasCtx<'_>,
         entry_ref: PkRef,
         max_matches: u32,
-        offered: &mut EntryCharges,
-    ) -> Result<PutBack, Unreconciled> {
+        put: &mut PutBack,
+    ) -> Result<(), Unreconciled> {
+        let ended = self.put_back_group(ctx, entry_ref, max_matches, put);
+        self.scratch.release_death();
+        ended
+    }
+
+    fn put_back_group(
+        &mut self,
+        ctx: &AliasCtx<'_>,
+        entry_ref: PkRef,
+        max_matches: u32,
+        put: &mut PutBack,
+    ) -> Result<(), Unreconciled> {
         let hash = entry_ref.to_raw();
         let (walk, _) = alias_view(ctx.index, hash, |_| false, |a| ctx.inspect(a, hash, |_| false));
         let AliasWalk::Complete(view) = walk else { return Err(Unreconciled) };
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
-        let mut put = PutBack { charges: 0, rows: 0 };
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
             let mut meter = StateMeter::removal(&caps);
-            let mut ord = 0;
-            while let Some(at) = self.loaded_from(ord) {
-                ord = at + 1;
-                let measured = self.put_back_into(at, &mut meter, (root, &limits), hash, offered);
-                match measured {
-                    Ok(fresh) => put.rows += u64::from(fresh),
-                    Err(stopped) => {
-                        self.scratch.release_death();
-                        return Err(stopped);
-                    }
-                }
-                // The plant: the first loaded tree alone is given its rows.
-                if cfg!(inf_canary_reconcile_one_index) {
-                    break;
-                }
-            }
+            let ended = self.put_back_member(&mut meter, (root, &limits), hash, put);
             // The plant: an evaluation's charges weigh nothing.
             if !cfg!(inf_canary_reconcile_charges_ignored) {
                 put.charges += meter.charged();
             }
+            ended?;
             // The plant: the group's first document stands for all.
             if cfg!(inf_canary_reconcile_first_member) {
                 break;
             }
         }
-        self.scratch.release_death();
-        Ok(put)
+        Ok(())
+    }
+
+    /// One document's rows into each loaded tree.
+    fn put_back_member(
+        &mut self,
+        meter: &mut StateMeter,
+        state: (inf_doc::MatchValue<'_>, &EvalLimits),
+        hash: u64,
+        put: &mut PutBack,
+    ) -> Result<(), Unreconciled> {
+        let mut ord = 0;
+        while let Some(at) = self.loaded_from(ord) {
+            ord = at + 1;
+            put.rows += u64::from(self.put_back_into(at, meter, state, hash, &mut put.offered)?);
+            // The plant: the first loaded tree alone is given its rows.
+            if cfg!(inf_canary_reconcile_one_index) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// One document's rows into the tree at `ord`: the fresh ones counted.
