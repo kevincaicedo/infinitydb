@@ -35,7 +35,7 @@ use inf_log::{
 };
 use inf_runtime::{
     BackendDriver, CompletionResult, CompletionToken, IoGate, IoOp, KeyedAdmission, KeyedWait,
-    PollImmediate, RawFd, StableBytesMut, TokenClass, UringDriver, Wait,
+    PollImmediate, RawFd, RingEntries, StableBytesMut, TokenClass, UringDriver, Wait,
 };
 use inf_store::KeyHasher;
 use inf_store::{
@@ -51,7 +51,7 @@ use tasks::TestExecutor;
 mod uring_env;
 
 /// The file's one ring: the test environment's selections, checked engaged.
-fn make_ring(entries: u32) -> UringDriver {
+fn make_ring(entries: RingEntries) -> UringDriver {
     let driver = UringDriver::new(entries, uring_env::config()).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     driver
@@ -450,7 +450,7 @@ fn build_demoted_corpus(
     let ctx = Rc::new(RefCell::new(Ctx {
         ks,
         pool: AlignedPool::new(4, POOL_BUF),
-        driver: make_ring(64),
+        driver: make_ring(RingEntries::of::<64>()),
         gate: IoGate::build(IO_GATE_HOLDERS, &census).expect("the steel thread's gate"),
         tier_fd: writer.raw_fd().expect("std fs has real fds"),
         tier_base: base.to_raw(),

@@ -164,7 +164,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
             echo "$tree" | sed 's/^/    /'
             exit 1
         }
-        if ! printf '%s\n' "$tree" | grep -q "^$fenced_pkg v"; then
+        if ! printf '%s\n' "$tree" | grep "^$fenced_pkg v" >/dev/null; then
             echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree did not resolve $fenced_pkg"
             exit 1
         fi
@@ -177,7 +177,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
             one=$(cargo tree -p "$pkg" -e features,normal -i "$fenced_pkg" 2>&1) || {
                 # A shipping package that does not depend on the fenced
                 # one at all cannot enable its features.
-                if printf '%s\n' "$one" | grep -q "did not match any packages"; then continue; fi
+                if printf '%s\n' "$one" | grep "did not match any packages" >/dev/null; then continue; fi
                 echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree -p $pkg -i $fenced_pkg failed:"
                 echo "$one" | sed 's/^/    /'
                 exit 1
@@ -199,7 +199,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
         exit 1
     }
     for pkg in infinityd inf; do
-        if ! printf '%s\n' "$graph" | grep -q "^$pkg v"; then
+        if ! printf '%s\n' "$graph" | grep "^$pkg v" >/dev/null; then
             echo "SHIPPING-FEATURE SCOPE ERROR: the workspace's graph does not resolve $pkg"
             exit 1
         fi
@@ -215,7 +215,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
             echo "$graph" | sed 's/^/    /'
             exit 1
         }
-        if ! printf '%s\n' "$graph" | grep -q "^$pkg v"; then
+        if ! printf '%s\n' "$graph" | grep "^$pkg v" >/dev/null; then
             echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree did not resolve $pkg"
             exit 1
         fi

@@ -1432,14 +1432,21 @@ def build():
     return out
 
 
+def differs(path, text):
+    """True when site/<path> is missing or its bytes are not `text`'s, line endings included."""
+    dest = OUT / path
+    return not dest.exists() or dest.read_bytes() != text.encode("utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="exit 1 if site/ differs from a fresh build")
     args = ap.parse_args()
     out = build()
-    existing = {p.relative_to(OUT).as_posix() for p in OUT.rglob("*") if p.is_file()} if OUT.exists() else set()
+    # A link counts, whatever it names: the deploy packs what a link points at.
+    existing = {p.relative_to(OUT).as_posix() for p in OUT.rglob("*") if p.is_symlink() or not p.is_dir()} if OUT.exists() else set()
     if args.check:
-        stale = sorted(p for p, t in out.items() if not (OUT / p).exists() or (OUT / p).read_text(encoding="utf-8") != t)
+        stale = sorted(p for p, t in out.items() if differs(p, t))
         extra = sorted(existing - set(out))
         if stale or extra:
             for p in stale:
@@ -1457,8 +1464,8 @@ def main():
     for path, text in out.items():
         dest = OUT / path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists() or dest.read_text(encoding="utf-8") != text:
-            dest.write_text(text, encoding="utf-8")
+        if differs(path, text):
+            dest.write_bytes(text.encode("utf-8"))
     for d in sorted((p for p in OUT.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)):
         if not any(d.iterdir()):
             d.rmdir()

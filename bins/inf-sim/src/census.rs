@@ -596,7 +596,10 @@ mod tests {
         serve_mark.take();
         let mut marks = CappedDeque::<Mark, Coalesce<Later>>::new(MARKS, &census).expect("built");
         let mut pairs = CappedDeque::<u8, Reserve>::new(PAIRS, &census).expect("built");
-        let _seal = CappedDeque::<u64, Reserve>::new(inf_store::limits::SEAL_MARKS, &census);
+        // Over the bytes `new` reserves while serving, so by the constructor that lends its slots.
+        const SEALS: Cap = inf_store::limits::SEAL_MARKS;
+        let seals = SEALS.entries_max() as usize;
+        let _seal = CappedDeque::<u64, Reserve>::new_unwritten(SEALS, seals, &census, |_| {});
         let _hole = CappedDeque::<u64, Reserve>::new(inf_store::limits::HOLE_MARKS, &census);
         for _ in 0..20 {
             marks.push(Mark);

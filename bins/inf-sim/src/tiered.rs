@@ -84,6 +84,7 @@ use crate::net::Plant;
 use crate::resp::reply_len;
 
 mod late;
+mod neighbours;
 mod support;
 
 use support::{
@@ -172,11 +173,11 @@ pub struct TieredScenario {
     /// M4.5-S37 (ADR-0093 D8): the shadow arm — `CONFIG SET
     /// tiered-shadow-overwrite yes` after the tiered DDL.
     pub shadow: bool,
-    /// Review 2026-08-30, F-L01-02: arm `tier_dir_open_fail` once — the
-    /// first tier-file creation's directory hold is refused (`EMFILE`
-    /// physics). Pre-fix the round carried the dropped writer's header
-    /// write; the driver answered `EBADF` forever and the flush wedged.
-    /// The flush-liveness oracle and the command audit stand on it.
+    /// Arm `tier_dir_open_fail` once — the first tier-file creation's
+    /// directory hold is refused (an I/O error with no errno, standing in for
+    /// descriptor exhaustion). A round that kept the dropped writer's header
+    /// write would be answered `EBADF` at every retry and wedge the flush. The
+    /// flush-liveness oracle and the command audit stand on it.
     pub dir_open_fault: bool,
     /// ADR-0117 D2's generator widening (see `DurableScenario`): one
     /// seed in four walks under a 1 KiB section bound, so the tiered
@@ -568,6 +569,9 @@ pub struct TieredNodeReport {
     /// record — the pairs whose second read re-resolved onto the promoted
     /// extent reference.
     pub promoted_extent_pairs: u64,
+    /// Phase 7f's commands on a cold key beside a cold neighbour of its hash,
+    /// each judged and none vacuous.
+    pub neighbour_rows: u64,
     /// Phase 7e: the rounds its burst was delivered in, 1 for the burst's
     /// own reads and one more for each round of re-reads.
     pub burst_rounds: u32,

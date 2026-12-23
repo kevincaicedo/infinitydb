@@ -15,7 +15,8 @@
 //! The window is a race. A binary that let a probe run beside a ring
 //! creation failed 42 of 500 boots here at the default four cells (debug;
 //! release: 43 of 500), so 100 boots miss it with probability about
-//! 0.92¹⁰⁰ ≈ 0.02 %. `INF_MEMLOCK_BOOT_BIN` names another build, to show
+//! 0.92¹⁰⁰ ≈ 0.02 %. That rate is of a 404 KiB ring; at today's 52 KiB
+//! it is unread. `INF_MEMLOCK_BOOT_BIN` names another build, to show
 //! the test red; `INF_MEMLOCK_BOOT_REQUIRE=1` (CI's Linux legs) makes the
 //! skip below a failure.
 //!
@@ -51,15 +52,16 @@ use std::time::Duration;
 use node::{BoxWide, ExclusiveLease, LeasedNode, Node, NodeBinary, NodeLock, Ulimit};
 
 const BOOTS: usize = 100;
-/// The shipped default: four rings of about 404 KiB each, so three
-/// killed boots whose rings the kernel has not uncharged yet still leave
-/// room for the next boot's four.
+/// The shipped default: four rings of 52 KiB each, so the killed boots
+/// whose rings the kernel has not uncharged yet leave room for the next
+/// boot's four.
 const CELLS: &str = "4";
 /// The kernel's default limit, in the KiB `ulimit -l` takes. The probe's
 /// pool (4096 buffers of 4 KiB) charges far more, so it is always refused.
 const MEMLOCK_KIB: u32 = 8 * 1024;
-/// Below one ring: a kernel that charges rings refuses a node here.
-const MEMLOCK_KIB_BELOW_ONE_RING: u32 = 64;
+/// Below one ring, 52 KiB as mapped (ADR-0179 A1.2): a kernel that charges
+/// rings refuses a node here.
+const MEMLOCK_KIB_BELOW_ONE_RING: u32 = 32;
 /// How many ancestors a holder's line names.
 const ANCESTORS: usize = 16;
 
@@ -79,6 +81,13 @@ impl Started<'_> {
         };
         status.expect("try_wait").is_some()
     }
+
+    fn port(&self) -> u16 {
+        match self {
+            Started::Shared(node) => node.port(),
+            Started::Leased(node) => node.port(),
+        }
+    }
 }
 
 /// How one boot ended, with everything the node wrote to stderr.
@@ -87,16 +96,12 @@ enum Boot {
     Exited(String),
 }
 
-/// Boots `infinityd` under a `memlock_kib` limit: shared through the node
-/// lock, or under `lease`. Served means `DBSIZE` answered: it scatters to
-/// every cell, so every cell's setup is done. A line is out some time after it
-/// is said, so a node that served is killed once its boot's lines are out.
-fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) -> Boot {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("probe address")
-        .port();
+/// Boots `infinityd` under a `memlock_kib` limit, or the one this process
+/// inherited: shared through the node lock, or under `lease`. Served means
+/// `DBSIZE` answered: it scatters to every cell, so every cell's setup is
+/// done. A line is out some time after it is said, so a node that served is
+/// killed once its boot's lines are out.
+fn boot(cells: &str, memlock_kib: Option<u32>, lease: Option<&ExclusiveLease<BoxWide>>) -> Boot {
     // One file for every boot of this process: they run one at a time. Each
     // removes it once its text is read.
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/e2e-memlock-boot");
@@ -108,16 +113,21 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         std::fs::remove_file(&said).expect("the boot's stderr file");
         whole
     };
-    let command = NodeBinary::built_or("INF_MEMLOCK_BOOT_BIN")
-        .command()
-        .ulimit(Ulimit::LockedKib(memlock_kib))
-        .args(["--port", &port.to_string(), "--cells", cells])
+    let command = NodeBinary::built_or("INF_MEMLOCK_BOOT_BIN").command();
+    let command = match memlock_kib {
+        Some(kib) => command.ulimit(Ulimit::LockedKib(kib)),
+        None => command,
+    };
+    let command = command
+        .on_free_port()
+        .args(["--cells", cells])
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&said).expect("the boot's stderr file")));
     let mut node = match lease {
         None => Started::Shared(command.spawn().expect("spawn infinityd under the node lock")),
         Some(lease) => Started::Leased(command.spawn_under(lease).expect("spawn infinityd")),
     };
+    let port = node.port();
     let deadline = hang::Deadline::hang("the node's boot");
     let served = loop {
         if node.try_exited() {
@@ -287,7 +297,7 @@ fn a_node_boots_under_the_default_memlock_limit() {
     // Engagement: where rings are not charged (an older kernel, or
     // CAP_IPC_LOCK) the race cannot occur and this test cannot go red. A
     // shared start: it reads nothing of the budget but its own refusal.
-    match boot("1", MEMLOCK_KIB_BELOW_ONE_RING, None) {
+    match boot("1", Some(MEMLOCK_KIB_BELOW_ONE_RING), None) {
         Boot::Served(_) => {
             let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
             let why = format!(
@@ -319,7 +329,21 @@ fn a_node_boots_under_the_default_memlock_limit() {
     // or by a node that just ended, whose rings and registered buffers the
     // kernel uncharges only after the process is gone. Wait until it boots.
     let deadline = hang::Deadline::hang("the user's pinned-memory budget");
-    while let Boot::Exited(stderr) = boot("1", MEMLOCK_KIB, Some(&lease)) {
+    // The page allocator refuses a ring with the same line. A refusal is a
+    // charge only if the same boot serves at the limit this process inherited
+    // (no limit above it: a hard limit is not the test's to raise), which the
+    // same holders can refuse.
+    while let Boot::Exited(stderr) = boot("1", None, Some(&lease)) {
+        deadline.check(|| {
+            format!(
+                "a one-cell node fails at the inherited limit, so no charge was read: {}; the \
+                 budget's holders: {}",
+                reason(&stderr),
+                holders(&lock)
+            )
+        });
+    }
+    while let Boot::Exited(stderr) = boot("1", Some(MEMLOCK_KIB), Some(&lease)) {
         deadline.check(|| {
             format!(
                 "a one-cell node fails under {MEMLOCK_KIB} KiB: {}; the budget's holders: {}",
@@ -334,7 +358,7 @@ fn a_node_boots_under_the_default_memlock_limit() {
     let idle = holder_lines(&lock);
     let mut failed = Vec::new();
     for index in 0..BOOTS {
-        match boot(CELLS, MEMLOCK_KIB, Some(&lease)) {
+        match boot(CELLS, Some(MEMLOCK_KIB), Some(&lease)) {
             Boot::Served(stderr) => assert!(
                 stderr.contains("fixed_buffers: false"),
                 "boot {index}: the probe was not refused, so it never charged up to the \

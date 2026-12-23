@@ -1,7 +1,8 @@
 //! The tiered scenario's late phases — 7c (a rebuilt winner carrying
 //! several tickets, ADR-0093 A10), 7d (two GETs of one cold blob key in
 //! flight together, issue #11), 7e (a cold burst on a quiet node, delivered
-//! a turn's allowance at a time, ADR-0181 R1), 8 (DISKFULL clamp → typed refusal →
+//! a turn's allowance at a time, ADR-0181 R1), 7f (cold keys of one hash,
+//! `neighbours`), 8 (DISKFULL clamp → typed refusal →
 //! reopen, ADR-0063), 9 (the S19 drop race through the wire), 10 and 10b
 //! (reboots after a DROP and a cut inside one, ADR-0100). Each phase is a
 //! straight-line script over [`Late`]; `Err(())` means "finish now" — the
@@ -34,7 +35,7 @@ pub(super) type Verdict<T = ()> = Result<T, ()>;
 
 impl Late<'_> {
     #[track_caller]
-    fn fail(&mut self, clause: Clause, what: String) {
+    pub(super) fn fail(&mut self, clause: Clause, what: String) {
         let seed = self.scenario.seed;
         self.report.violations.push(clause, format!("seed {seed:#x}: {what}"));
     }
@@ -60,6 +61,7 @@ pub(super) fn run(cx: &mut Late<'_>, node: Node, audit: MiniClient, total_keys: 
     };
     phase_7d(cx, &mut node, &mut audit)?;
     phase_7e(cx, &mut node, &mut audit)?;
+    neighbours::phase_7f(cx, &mut node, &mut audit)?;
     phase_8(cx, &mut node, &mut audit)?;
     listing_residue(cx, &mut node, &mut audit)?;
     phase_9(cx, &mut node, &mut audit)?;
@@ -527,17 +529,19 @@ fn phase_7d(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdi
     Ok(())
 }
 
+/// Keys one filler batch writes, each new.
+pub(super) const FILL_KEYS: u64 = 32;
+
 /// A filler batch on one cell: 32 inline 2 KiB writes whose keys share the
 /// hashtag `tag`, so the batch presses the one cell that owns them, then a
 /// few scheduler steps for MAINTAIN to demote and release.
-fn fill_batch(
+pub(super) fn fill_batch(
     cx: &mut Late<'_>,
     node: &mut Node,
     audit: &mut MiniClient,
     tag: &str,
     batch: u64,
 ) -> Verdict {
-    const FILL_KEYS: u64 = 32;
     for i in 0..FILL_KEYS {
         let key = format!("{{{tag}}}fill:{batch}:{i}").into_bytes();
         let value = value_bytes(b'f', 997, batch * FILL_KEYS + i, 2048);
@@ -774,7 +778,11 @@ const BURST_DEAD_RATIO_PCT: &[u8] = b"100";
 /// under a disk budget, so the namespace must have none, else VACUOUS.
 /// Returns the ratio it read, which the phase sets back after its last
 /// reply.
-fn burst_quiet(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdict<Vec<u8>> {
+pub(super) fn burst_quiet(
+    cx: &mut Late<'_>,
+    node: &mut Node,
+    audit: &mut MiniClient,
+) -> Verdict<Vec<u8>> {
     let seed = cx.scenario.seed;
     let info: &[&[u8]] = &[b"INF.NS", b"INFO", NS_NAME];
     let reply = match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, info) {

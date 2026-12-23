@@ -4,11 +4,15 @@
 //! writeback + unlink backlog (the prior gate-run leg's signature), spawn
 //! a durable node on a fresh data dir, and require every cell to publish
 //! RecoveryBoard-ready inside a tight bound. Pre-S01, ~1-in-10 such
-//! spawns wedged one cell forever inside a blocking boot fsync; post-S01
-//! the ready path is fsync-free, so a wedge here is a regression verdict.
+//! spawns wedged one cell forever inside a blocking boot fsync; now the
+//! boot-metadata syncs ride driver barriers, and on a fresh data dir the ready
+//! path still runs the checkpoint cell's direct-I/O probe (one direct write
+//! and one fdatasync); a wedge here is the harness's regression verdict.
 //!
-//! The gate-run spawn-retry stays in `m2rows` as a tripwire that must
-//! read zero; this harness never retries — a wedge is the finding.
+//! The gate-run spawn retry stays in `m2rows`, reported as
+//! `tripwire:spawn_retries` (0 or 1: whether the latest spawn needed it),
+//! which no gate row reads; this harness never retries — a wedge is the
+//! finding.
 //!
 //! Usage:
 //!   inf-bench boot-storm --infinityd-bin PATH [--cycles 500] [--cells 4]
@@ -206,6 +210,9 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
     println!("boot-storm: artifact {}", report_path.display());
     if wedges > 0 {
         return Err(format!("{wedges} wedge(s) — the S01 gate requires zero"));
+    }
+    if ready_ms.is_empty() {
+        return Err(format!("no node served in {cycles} cycles: {spawn_failstops} exited at boot"));
     }
     Ok(())
 }

@@ -457,9 +457,10 @@ impl Eq for ApplyArgs<'_> {}
 
 /// Fabric op vocabulary v0 (master plan §6.2). Decoded values borrow all
 /// byte payloads from the input frame.
-// `Write` dominates the size; boxing it would put an allocation on the
-// decode path of every fabric write — ops are transient stack values
-// consumed inside one drain callback, so the size spread is free.
+// `Apply` and `ApplyNs` dominate the size (their `ApplyArgs` holds the inline
+// argument slices); boxing them would put an allocation on the decode path of
+// every fabric apply — ops are transient stack values consumed inside one
+// drain callback, so the size spread is free.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op<'a> {
@@ -941,8 +942,9 @@ impl std::error::Error for CodecError {}
 /// `ApplyNs` names a default namespace (`ns < 16` — defaults ride
 /// `Op::Apply`; ADR-0015 D1); both are rejected before any bytes are
 /// written, mirroring what [`decode`] refuses. Also panics if a payload
-/// exceeds `u32::MAX` bytes (not reachable with in-contract key/value
-/// sizes).
+/// exceeds `u32::MAX` bytes: a request payload cannot (the parser bounds a
+/// frame); a reply payload has no such bound here (a remote `KEYS` or `SCAN`
+/// leg encodes its whole reply as one frame).
 pub fn encode(op: &Op<'_>, out: &mut Vec<u8>) {
     if let Op::Batch { ops } = op {
         for nested in ops {

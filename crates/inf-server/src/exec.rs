@@ -5,12 +5,15 @@
 //! Every command enters through the `inf-wire` registry (lookup → arity →
 //! key spec); no handler bypasses the metadata path (kernel rule). Reply
 //! bytes aim to be byte-identical to Redis 7.x/8.x — the compat-diff
-//! harness (`tests/compat`) is the oracle; documented deviations:
+//! harness (`tests/compat`) is the oracle. The generated compatibility matrix
+//! lists the deviations recorded for each command, among them the
 //! `HELLO`/`INFO`/`COMMAND`/`CLIENT LIST`/`LOLWUT`/`DEBUG OBJECT` payloads,
-//! keys > 255 B / values > 16 MiB − 1 / TTLs > ~34.8 y (record format v0
-//! bounds), `SELECT` limited to db 0 until namespaces v1 (M1-E4),
-//! `RANDOMKEY` two-level random, and `INCRBYFLOAT` f64 (Redis: long double)
-//! precision tails.
+//! values over 16 MiB − 1 and deadlines past ~34.8 y (record format v0
+//! bounds), and `RANDOMKEY`'s two-level draw. The record format also bounds
+//! keys at 255 B (`MAX_KEY_LEN`): a command that would store a longer key is
+//! refused with an error, and the matrix does not record that bound.
+//! `INCRBYFLOAT` computes in f64 (Redis: long double), and a tiered namespace
+//! renders 17 decimal places with trailing zeros trimmed.
 //!
 //! Wall-clock commands (`EXPIREAT`/`EXAT`/`EXPIRETIME` …) convert through
 //! the node's injected wall anchor ([`NodeInfo::wall_anchor`]) — internal
@@ -371,9 +374,10 @@ pub struct NodeState {
     pub fabric_rtt_p50_ns: Cell<u64>,
     pub cell: Cell<u16>,
     pub cells: Cell<u16>,
-    /// Wall-clock anchor `(internal_ms, unix_ms)` taken at one instant by
-    /// the assembly layer (bins read the system clock ONCE at boot; the sim
-    /// injects any anchor). `(0, 0)` ⇒ wall time == internal time.
+    /// Wall-clock anchor `(internal_ms, unix_ms)` set by the assembly layer:
+    /// `infinityd` reads the system clock once for each cell, beside the cell
+    /// clock's origin, and pairs that origin, internal ms 0, with its Unix
+    /// time; the simulator sets none. `(0, 0)` ⇒ wall time == internal time.
     pub wall_anchor: Cell<(u64, u64)>,
     /// Injected RNG state (SplitMix64 stream; RANDOMKEY) — seeded by the
     /// assembly layer, deterministic under DST (L7).
@@ -450,12 +454,49 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
-    /// The receives this cell's connections disarmed at a queue's high
-    /// water, and the due re-arms RESPOND withdrew because a buffer the
-    /// receive completed before its disarm landed refilled the queue after
-    /// the pop (ADR-0212 D7; cell scope, `# Tripwires`).
+    /// The receives this cell's connections disarmed at a queue's high water
+    /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
-    pub conn_rearms_withdrawn: Cell<u64>,
+    /// The cell's readers under ADR-0229 D7 (cell scope, `# Tripwires`):
+    /// stops at a queue's high water, a resumed reader's among them
+    /// (`conn_stops`); the most bytes a stopped connection's stash held
+    /// (`conn_stash_bytes_max`), and the bytes the stashes' growth moved
+    /// (`conn_stash_bytes_moved`); the most bytes a parser's carry held
+    /// after a feed (`conn_carry_bytes_max`).
+    pub conn_stops: Cell<u64>,
+    pub conn_stash_bytes_max: Cell<u64>,
+    pub conn_stash_bytes_moved: Cell<u64>,
+    /// Connections closed because their stash passed the receive pool's
+    /// bytes, derived never, and those whose stash the allocator refused.
+    pub conn_stash_closes: Cell<u64>,
+    pub conn_stash_alloc_refused: Cell<u64>,
+    pub conn_carry_bytes_max: Cell<u64>,
+    /// The bytes reserved for the occupied slots' queues, 37,408 B a slot at
+    /// its admission (ADR-0229 D7): the backing's, which is more than the
+    /// cap's entries take. Not resident bytes: the whole pages inside go
+    /// back to the kernel at the admission, an idle queue holds the page its
+    /// block begins in, and a queue that filled keeps what it wrote until
+    /// its close, so `conn_state_bytes`, which the resident attribution
+    /// sums, leaves them out.
+    pub conn_queue_reserved_bytes: Cell<u64>,
+    /// Accepts refused because their queue could not be built, answered as
+    /// one past `maxclients` is.
+    pub conn_queue_refused: Cell<u64>,
+    /// The cell's resume passes (ADR-0229 D7; cell scope, `# Tripwires`):
+    /// all of them, those whose lap reached every slot, the slots they
+    /// visited, each at most once a pass, and the most bytes one fed, as its
+    /// budget counts them.
+    pub resume_passes: Cell<u64>,
+    pub resume_laps: Cell<u64>,
+    pub resume_visits: Cell<u64>,
+    pub resume_pass_bytes_max: Cell<u64>,
+    /// Parks the cell took with a resume pass owed and no stall holding it,
+    /// derived never: a park waits for the next event, and the client with
+    /// it (ADR-0229 D7; cell scope, `# Tripwires`).
+    pub resume_owed_parks: Cell<u64>,
+    /// Parks refused because a resume pass was owed: the loop asked to
+    /// park and the veto bound.
+    pub resume_park_vetoes: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that
@@ -483,9 +524,14 @@ pub struct NodeState {
     /// commands dequeued from a closing or draining slot; inbox entries a
     /// draining slot's parser parsed; `Peer` run-outs that found no take of
     /// the inbox since their stamp and waited; deliveries a flushing slot
-    /// answered with nothing written. Lifetime counters, statistics only.
+    /// answered with nothing written. With them, of the readers that hold
+    /// kept bytes (ADR-0229 D7): resumes of one whose stream ended, and
+    /// `QUIT`s a draining slot's pump dequeued ahead of them. Lifetime
+    /// counters, statistics only.
     pub closed_queue_commands: Cell<u64>,
     pub closed_reader_entries: Cell<u64>,
+    pub closed_reader_resumes: Cell<u64>,
+    pub draining_reader_quits: Cell<u64>,
     pub reader_take_waits: Cell<u64>,
     pub flushing_deliveries_dropped: Cell<u64>,
     /// Replies PARSE wrote while the pump owed the connection earlier ones
@@ -1209,8 +1255,7 @@ pub fn execute(
         }
         CommandId::Flushall => {
             let mut w = RespWriter::new(out, cx.proto);
-            // A durable flush needs per-key Delete records (S10/S11 makes
-            // truncation cheap); refuse loudly until then (ADR-0015).
+            // A durable flush is not built: refuse (ADR-0015).
             if ks.ns_iter().any(|s| s.mode == inf_store::NsMode::Durable) {
                 return w.error("ERR FLUSHALL on a node with durable namespaces is not supported");
             }
@@ -1307,7 +1352,9 @@ pub fn execute(
             }
         }
     }
-    // Mutations refresh the cached pressure flag (no-op without a limit).
+    // Mutations refresh the cached pressure flags: the global half is a no-op
+    // without a limit, and the per-namespace half walks every named store on
+    // every write.
     if meta.flags.contains(CmdFlags::WRITE) {
         ks.refresh_pressure();
     }
@@ -2041,8 +2088,9 @@ fn scan(
             return w.error("ERR syntax error");
         }
     }
-    // Only strings exist until M3: a non-string TYPE filter yields nothing
-    // (cursor still advances — Redis shape).
+    // The TYPE filter compares its argument with `string` and reads no
+    // record's type: `TYPE string` returns every key, documents included, and
+    // any other type yields nothing (the cursor still advances — Redis shape).
     let type_excludes = type_filter.is_some_and(|t| !t.eq_ignore_ascii_case(b"string"));
     let mut hits: Vec<Vec<u8>> = Vec::new();
     let next = store.scan(cursor, count, now, |key| {
@@ -3164,11 +3212,12 @@ mod tests {
         }
     }
 
-    /// Review of 2026-08-30 (H2 / F-L13-06, F-L17-11, ADR-0098): `MSET` is
-    /// atomic — an over-bound pair anywhere refuses the whole command with
-    /// zero mutation, so an error reply implies nothing changed (the
-    /// premise the durable emission gate stands on). Pre-fix, the first
-    /// pair applied before the second pair's bounds check fired.
+    /// ADR-0098: on one cell's memory store an over-bound pair anywhere
+    /// refuses the whole `MSET` with zero mutation, so an error reply implies
+    /// nothing changed there (the premise the durable emission gate stands
+    /// on). A cross-cell `MSET` skips the bounds pre-pass and a tiered `MSET`
+    /// judges only its pairs' sizes first, then applies pair by pair; this
+    /// test covers neither.
     #[test]
     fn mset_bounds_failure_applies_nothing() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");

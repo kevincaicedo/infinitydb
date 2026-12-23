@@ -55,6 +55,9 @@ fn harness(seed: u64, cells: u16) -> DurableScenario {
         mem_writers: 0,
         ops_per_writer: 0,
         double_cut: false,
+        // Direct I/O, an odd seed's draw, floors a 16 KiB segment's ring to one 4 KiB block,
+        // under a record of `VALUE_BYTES`.
+        segment_bytes: 64 << 10,
         ..DurableScenario::m2_durable(seed)
     }
 }

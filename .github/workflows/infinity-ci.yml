@@ -102,6 +102,24 @@ jobs:
         run: ./scripts/check-release-asserts.sh
       - name: SAFETY.md inventory
         run: ./scripts/check-safety-inventory.sh
+      # ADR-0121: every crate root forbids or denies unsafe_code, and the deny
+      # set is the audited-leaf list.
+      - name: unsafe roots (ADR-0121)
+        run: ./scripts/check-unsafe-roots.sh
+      # ADR-0125: the production lines of a file and the columns of a line are
+      # counted.
+      - name: file length (ADR-0125)
+        run: ./scripts/check-file-length.sh
+      - name: line width (ADR-0125)
+        run: ./scripts/check-line-width.sh
+      # ADR-0143 D8: a command's identity is read from its row, and the legacy
+      # sites that compare it elsewhere only shrink.
+      - name: command predicates (ADR-0143 D8)
+        run: ./scripts/check-command-predicates.sh
+      # ADR-0165 D2: every saturating or wrapping call in a deny-arith scope is
+      # a counted row.
+      - name: arithmetic spellings (ADR-0165 D2)
+        run: ./scripts/check-arith-spellings.sh
       # ADR-0107 D1: the DST features never ride a normal dependency edge,
       # or `cargo build --workspace` would link infinityd against a
       # colliding hasher.
@@ -167,6 +185,16 @@ jobs:
           INF_MEMLOCK_BOOT_REQUIRE: '0'
       - name: doctests
         run: cargo test --doc --workspace --exclude compat
+      # ADR-0194 A2: the workspace's tests build inf-runtime without its
+      # `fault-points`, so the gate test runs here; and the near-wrap leg's
+      # control, named alone, is red when no test matches. One platform's legs
+      # are enough: neither reads a platform's own code.
+      - name: the fabric key past its generation field (ADR-0194 A2)
+        if: runner.os == 'Linux'
+        run: cargo nextest run --no-fail-fast -p inf-runtime --features fault-points --test gate
+      - name: the near-wrap leg's control (ADR-0194 A2)
+        if: runner.os == 'Linux'
+        run: cargo nextest run --no-fail-fast --workspace --no-tests=fail -E 'package(inf-sim) and test(=harness::capacity::near_wrap::tests::the_leg_at_the_default_generation_is_unengaged)'
 
   slim-build:
     # L11: workspace feature unification hides missing doc guards, so the
@@ -196,6 +224,10 @@ jobs:
         run: cargo nextest show-config version
       - name: slim clippy
         run: cargo clippy -p inf-server -p inf-store --no-default-features -- -D warnings
+      # `query` needs `doc` and adds to it, so an item `query` alone uses is
+      # gated on `query`.
+      - name: documents server without the query engine, clippy
+        run: cargo clippy -p inf-server --no-default-features --features doc -- -D warnings
       - name: slim libraries
         run: cargo build -p inf-server -p inf-store --no-default-features
       - name: slim symbols exclude document and query engines
@@ -568,22 +600,28 @@ jobs:
 
       - name: workflow YAML lint
         # A syntactically invalid workflow is otherwise only discovered when
-        # its schedule fires, so every workflow is parsed here.
+        # its schedule fires, so every workflow is parsed here, under either
+        # suffix GitHub reads; a run that finds none is red.
         run: |
           python3 - <<'PY'
           import pathlib, sys, yaml
+          files = sorted(p for p in pathlib.Path(".github/workflows").iterdir()
+                         if p.suffix in (".yml", ".yaml"))
           bad = 0
-          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+          for p in files:
               try:
-                  yaml.safe_load(p.read_text())
+                  yaml.safe_load(p.read_text(encoding="utf-8"))
                   print(f"ok   {p}")
               except yaml.YAMLError as e:
                   print(f"::error file={p}::invalid workflow YAML: {e}")
-                  bad = 1
-          sys.exit(bad)
+                  bad += 1
+          if not files:
+              print("::error::no workflow under .github/workflows")
+          print(f"workflow YAML: {len(files)} files parsed, {bad} invalid")
+          sys.exit(1 if bad or not files else 0)
           PY
 
       - name: website staleness gate (the committed site must match a fresh build)
         # website/build.py renders website/site from website/src and the
         # generated docs/compat-matrix.md; --check fails on any drift.
-        run: python3 website/build.py --check
+        run: python3 -I website/build.py --check

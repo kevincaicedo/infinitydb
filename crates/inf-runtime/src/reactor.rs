@@ -26,8 +26,10 @@
 //! Ops queued anywhere in steps 1–8 ride the single submit at the top of the
 //! next iteration (L3: one backend entry per iteration).
 //!
-//! The iteration histogram records **active** wall time (post-park to end of
-//! FABRIC-OUT) in microseconds — `loop_iter_p999_us` is the frozen tripwire.
+//! The iteration histogram records **active** wall time (from the driver's
+//! return to the end of FABRIC-OUT: the driver entry, with its submit, reap
+//! and any park, is excluded) in microseconds — `loop_iter_p999_us` is the
+//! frozen tripwire.
 
 use std::io;
 use std::mem::ManuallyDrop;
@@ -139,7 +141,12 @@ pub struct IterStats {
     pub submitted: u64,
     /// Whether the iteration began by parking (idle).
     pub parked: bool,
-    /// Active wall time (excludes park).
+    /// Whether it did work, the loop's own reading: the next entries poll
+    /// `spin_iters` times before one parks, and an iteration without work
+    /// spends one.
+    pub had_work: bool,
+    /// Active wall time, from the driver's return to the end of the iteration:
+    /// excludes the driver entry (submit and reap) and any park.
     pub active: Nanos,
 }
 
@@ -190,6 +197,12 @@ impl LoopCx<'_> {
     /// Report fabric messages moved (feeds `fabric_msgs_per_batch`).
     pub fn note_fabric(&mut self, msgs: u64) {
         self.fabric_msgs += msgs;
+    }
+
+    /// Report a feed of kept bytes to a parser: work for the idle decision,
+    /// though it completed no command.
+    pub fn note_feed(&mut self) {
+        self.turn.note_feed();
     }
 
     /// The loop's timer set at this turn's time: arm, cancel, close, read,
@@ -411,13 +424,15 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             self.cqes_total += reaped as u64;
         }
 
-        // Active time starts after the (possible) park. The groups refill
-        // and the iteration count, the cold turn's epoch, advances; nothing
-        // of the turn is built here (ADR-0181 R2).
+        // Active time starts at the driver's return: submit, reap and any park
+        // are excluded. The groups refill and the iteration count, the cold
+        // turn's epoch, advances; nothing of the turn is built here (ADR-0181
+        // R2).
         let start = self.clock.now();
         self.turn.begin_iteration();
 
         let commands;
+        let had_work;
         let fabric_msgs;
         let polled;
         {
@@ -498,9 +513,10 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             // ---- step 10: IDLE policy for the next iteration. A task
             // woken after run_ready (steps 5–8) is work too: parking on
             // top of it would delay it a full park timeout.
-            let had_work = reaped > 0
+            had_work = reaped > 0
                 || entries > 0
                 || commands > 0
+                || cx.turn.fed()
                 || fabric_msgs > 0
                 || fabric_pending
                 || !cx.ops.is_empty()
@@ -524,7 +540,7 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
             self.fabric_total += fabric_msgs;
         }
 
-        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, active })
+        Ok(IterStats { reaped, polled, commands, fabric_msgs, submitted, parked, had_work, active })
     }
 
     /// The serve mark, once, as the first iteration begins: the census its
@@ -788,11 +804,20 @@ mod turn {
         /// iteration bears (the first is 1), so no lend spends what the
         /// construction put there.
         cold_built_at: u64,
+        /// The iteration that last fed a parser kept bytes, 0 before any: a
+        /// mark compared for equality, so no iteration resets it.
+        fed_at: u64,
     }
 
     impl TurnLedger {
         pub(super) fn new(sched: GroupScheduler) -> TurnLedger {
-            TurnLedger { sched, iterations: 0, cold: ColdTurn::begin(), cold_built_at: 0 }
+            TurnLedger {
+                sched,
+                iterations: 0,
+                cold: ColdTurn::begin(),
+                cold_built_at: 0,
+                fed_at: 0,
+            }
         }
 
         /// An iteration begins: the groups refill and the epoch advances,
@@ -803,6 +828,16 @@ mod turn {
             // Canary: the loop builds a turn as each iteration begins.
             #[cfg(inf_canary_cold_turn_eager)]
             let _ = self.cold_turn();
+        }
+
+        /// This iteration fed a parser kept bytes.
+        pub(super) fn note_feed(&mut self) {
+            self.fed_at = self.iterations;
+        }
+
+        /// Whether this iteration fed a parser kept bytes.
+        pub(super) fn fed(&self) -> bool {
+            self.fed_at == self.iterations
         }
 
         /// Iterations begun.

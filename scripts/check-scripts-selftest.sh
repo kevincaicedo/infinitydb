@@ -38,6 +38,28 @@ unset CARGO_TARGET_DIR
 # shellcheck source=selftest-lib.sh
 . "$SCRIPT_DIR/selftest-lib.sh"
 
+# early_reader_forms <file>…: each line whose pipe ends in a reader that leaves early, as
+# `<file>:<line>: <text>`, and status 1; with none, a count line and status 0. `grep -q` leaves
+# at its first match and `head` at its last line: a writer still writing dies of SIGPIPE, and
+# under `pipefail` a match then reads as none, now and then, on a loaded box. `grep … >/dev/null`
+# reads to the end. A `head` with `|| true` behind it takes no verdict. Written for BSD awk.
+early_reader_forms() {
+    awk '
+        BEGIN {
+            pipe = "(^|[^|])[|]&?[ \t]*([A-Z_]+=[^ \t]*[ \t]+|command[ \t]+)?"
+            quiet = pipe "[ef]?grep[ \t]([^|;)]*[ \t])?(-[A-Za-z]*(q[A-Za-z]*|m[ \t]*[0-9]+)|--quiet|--silent|--max-count=?[0-9]*)([ \t;)]|$)"
+            first = pipe "head([ \t;)]|$)"
+        }
+        /^[ \t]*#/ { next }
+        $0 ~ quiet || ($0 ~ first && $0 !~ /[|][|] true/) { found++; print FILENAME ":" FNR ": " $0 }
+        { lines++ }
+        END {
+            if (found) exit 1
+            print "early readers: " ARGC - 1 " files, " lines " lines, none"
+        }
+    ' "$@"
+}
+
 # walk_forms <file>…: each line of the gates' scripts that lists a tree in a form whose failure
 # reads as a shorter scan, as `<file>:<line>: <form>: <text>`, and status 1; with none, a count
 # line and status 0. Comment lines are not code. A walk is find, git ls-files (git's global
@@ -243,6 +265,36 @@ printf '%s\n' '# done < <(find "$DIR" -name x)' '    for here, dirs, files in os
     >>"$work/walk-form-ok.sh"
 expect green "self-test: a comment, an os.walk with onerror, git_listing and prose are not refused" \
     walk_forms "$work/walk-form-ok.sh"
+}
+
+group_early_readers() {
+# No script of the gates pipes into a reader that leaves before its writer ends. Every script of
+# scripts/ is read, this one among them, so a plant spells its option through a variable.
+er_scope=("$SCRIPT_DIR"/*.sh)
+expect green "early-readers: no script of the gates pipes into a reader that leaves early" \
+    early_reader_forms "${er_scope[@]}"
+expect_output "early-readers: the scan reads every script" \
+    "early readers: ${#er_scope[@]} files, " early_reader_forms "${er_scope[@]}"
+q=q
+hd=head
+er_n=0
+for er_line in "if printf '%s' \"\$tree\" | grep -$q '^inf-store v'; then" "a | grep -${q}E x" "a | grep -F${q}x x" \
+    "a |grep -i -$q x" "a | grep --${q}uiet x" \
+    "a | LC_ALL=C grep -$q x" "a | grep -e x -$q" "a |& grep -$q x" "a | grep -m""1 x" "cite=\$(printf '%s' \"\$row\" | grep -o x | $hd -1)" "a | $hd"; do
+    er_n=$((er_n + 1))
+    printf '%s\n' "$er_line" >"$work/early-reader-$er_n.sh"
+    expect_red_because "early-readers: '$er_line' is refused (canary)" \
+        "early-reader-$er_n.sh:1: " early_reader_forms "$work/early-reader-$er_n.sh"
+done
+printf '%s\n' "# a | grep -$q x" "grep -$q x file" "a | grep -E x >/dev/null" "a | $hd -5 || true" \
+    "a | grep x-$q" "a || grep -$q x file" "a || $hd -1 file" >"$work/early-reader-ok.sh"
+expect green "early-readers: a comment, a file's own reader, a whole read and an unread status pass" \
+    early_reader_forms "$work/early-reader-ok.sh"
+# The race itself: a writer past a pipe's size, its match on the first line.
+early_race() { ( set -o pipefail; printf '%s\n' "$er_big" | grep "$@" '^match' >/dev/null ); }
+er_big=$(printf 'match\n'; awk 'BEGIN { for (i = 0; i < 200000; i++) print "a line of a dependency tree" }')
+expect red "early-readers: a match read as none, the writer killed (canary)" early_race "-$q"
+expect green "early-readers: the same match, read to the end" early_race -E
 }
 
 group_copies() {
@@ -574,8 +626,8 @@ expect_output "driver: two groups at once each see only their own fixture" \
 drv_own_log() { # each group's records hold its own labels only
     [ "$(cat "$work/drv-log/one/"* | grep -c '^label	one ')" -eq 2 ] &&
         [ "$(cat "$work/drv-log/two/"* | grep -c '^label	two ')" -eq 2 ] &&
-        ! cat "$work/drv-log/one/"* | grep -q '^label	two ' &&
-        ! cat "$work/drv-log/two/"* | grep -q '^label	one '
+        ! cat "$work/drv-log/one/"* | grep '^label	two ' >/dev/null &&
+        ! cat "$work/drv-log/two/"* | grep '^label	one ' >/dev/null
 }
 expect green "driver: two groups at once each write only their own case log" drv_own_log
 # A group's seconds come from the clock line its process prints; the OK line
@@ -1256,6 +1308,36 @@ do
     expect red "deny-list: planted '$snippet'" env INF_CHECK_ROOT="$root" $DENY
 done
 
+# libc's clocks, each by its call and by the import or the binding that names
+# it; the time types beside them are no clock.
+for snippet in 'pub fn t() { let _ = unsafe { libc::clock_gettime(1, &mut spec) }; }' \
+    'use libc::clock_gettime;' \
+    'pub fn t() { let _ = unsafe { libc::gettimeofday(&mut value, zone) }; }' \
+    'use libc::gettimeofday;' \
+    'pub fn t() { let _ = unsafe { libc::time(core::ptr::null_mut()) }; }' \
+    'use libc::time;' \
+    'pub const T: unsafe extern "C" fn(*mut i64) -> i64 = libc::time'
+do
+    root=$(fixture planted <<<"$snippet")
+    expect_red_because "deny-list: libc's clock in '$snippet'" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:1:" env INF_CHECK_ROOT="$root" $DENY
+done
+# `time` with no `libc::` before it: a group, a glob, a renamed crate, a path over two lines.
+for snippet in 'use libc::{c_int, time};' 'use libc::{time as now};' \
+    $'use libc::*;\npub fn t() -> i64 { return time(at) }' \
+    $'use libc as c;\npub fn t() -> i64 { c::time(at) }' \
+    $'pub fn t() -> i64 { libc::\n    time(at) }'
+do
+    root=$(fixture planted <<<"$snippet")
+    expect_red_because "deny-list: libc's time in '$snippet'" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:" env INF_CHECK_ROOT="$root" $DENY
+done
+root=$(fixture planted <<<'pub fn t(a: libc::timespec, b: libc::timeval, c: libc::time_t) {}')
+expect green "deny-list: libc's time types are not a clock" env INF_CHECK_ROOT="$root" $DENY
+root=$(fixture planted <<<$'use libc::{c_int, time_t};\nimpl T { pub fn time(&self) -> u64 { self.at.time() } }')
+expect green "deny-list: a method named time in a file that names libc is not a clock" \
+    env INF_CHECK_ROOT="$root" $DENY
+
 # ADR-0209 D4: every spelling of the environment pattern is red in production
 # code, and a denylist-allow marker with a reason admits none of them.
 for call in 'std::env::var("X")' 'std::env::var_os("X")' 'std::env::vars()' \
@@ -1349,6 +1431,26 @@ do
     expect_red_because "deny-list: not the release's line: $line" \
         "DENY-LISTED in cell code: crates/inf-runtime/src/uring.rs:1:" env INF_CHECK_ROOT="$root" $DENY
 done
+
+# The server asks the index by its search alone: the store's first cold slot
+# is any key's. A marker with a reason admits none, and the store may name it.
+search_plant() { # the one line of crates/<$1>/src/plane.rs
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/crates/$1/src"
+    printf '%s\n' "$2" >"$root/crates/$1/src/plane.rs"
+}
+search_line='matches!(table.lookup(key, hash, &[]), TieredLookup::Cold(now) if now == addr);'
+for line in "$search_line" "$search_line // denylist-allow: a fixture reason" \
+    'use inf_store::{LogicalAddr, TieredLookup as Answer};'
+do
+    search_plant inf-server "$line"
+    expect_red_because "deny-list: the server names the store's lookup: $line" \
+        "the server searches with KeySearch and still_at" env INF_CHECK_ROOT="$root" $DENY
+done
+search_plant inf-store "$search_line"
+expect green "deny-list: the store names its own lookup" env INF_CHECK_ROOT="$root" $DENY
+search_plant inf-server '// The answer of TieredLookup is no recheck.'
+expect green "deny-list: a comment names the store's lookup" env INF_CHECK_ROOT="$root" $DENY
 
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
@@ -4522,40 +4624,54 @@ expect green "red text: a red control's megabyte log prints under 8 KiB" test "$
 # planted one (RUSTFLAGS naming a cfg) as `planted …`. A run whose leg a marker
 # file names hangs (`hang-plain`, `hang-planted`, `hang-sim-plain`,
 # `hang-sim-planted`, `hang-preflight`, `hang-run`): it starts a stub node,
-# records both process ids in `pids`, says it has been running, and waits on a
-# FIFO nobody writes, at most 30 s, the stubs' own hang bound, far past every
-# deadline here. With `deaf` the node ignores SIGTERM. A planted test prints
+# records both process ids in `pids`, says it has been running, then passes the
+# lane's deadline itself: one line in the lane's tick FIFO, whose reader takes
+# it for the deadline's last second (pass_deadline). So no case waits for a
+# clock, and every deadline here is one a loaded box cannot pass (900 s a row's
+# own, 1200 s a lane copy's kind): a leg that must end does, however slowly.
+# The hung stub then waits on a FIFO nobody writes, at most 120 s, its own hang
+# bound: a lane that ends no run at its deadline finds it ended by itself, no
+# HUNG. With `real-clock` it passes nothing and the row's 1 s is the clock's.
+# With `deaf` the node ignores SIGTERM. A planted test prints
 # its witness and `FAILED` before it hangs, as a test whose harness cannot end
 # would; `hang-planted-<cfg>` hangs that cfg's planted test alone. A test's
-# build alone hangs with `hang-build` and takes 2 s with `slow-build`, a cargo
-# build (a simulator's, a node's) with `hang-cargo-build`; with
-# `leave-planted` a planted test that ends in time leaves its node running.
+# build alone hangs with `hang-build`, a cargo build (a simulator's, a node's)
+# with `hang-cargo-build`; with `leave-planted` a planted test that ends in
+# time leaves its node running.
 deadline_fixture() { # <name> [<row>]: a fixture directory with the stub cargo, its node and a rows file
     local name=$1 dir
     [ -n "$name" ] && [ -n "$work" ] || { echo "deadline_fixture: empty name or work dir" >&2; exit 2; }
     dir="$work/$name"
     mkdir -p "$dir"
     mkfifo "$dir/never"
+    mkdir "$dir/tmp"
     : >"$dir/pids"
-    echo "${2:-inf_canary_fixture crate-test fake test:suite the_row WITNESS: deadline=1s}" >"$dir/rows"
+    echo "${2:-inf_canary_fixture crate-test fake test:suite the_row WITNESS: deadline=900s}" >"$dir/rows"
     cat >"$dir/node" <<'EOF'
 #!/usr/bin/env bash
 here=$(cd "$(dirname "$0")" && pwd)
 [ ! -e "$here/deaf" ] || trap '' TERM
 exec 6<>"$here/never"
-read -r -t 30 -u 6 _ || true
-echo "a node outlived its run" >>"$here/late"
+read -r -t 120 -u 6 _ || true
 EOF
     cat >"$dir/hang" <<'EOF'
+# pass_deadline: the lane's deadline on this run passes now. The tick FIFO is
+# the lane's own (its work directory, the one under the fixture's TMPDIR), held
+# open here, so a line written before the lane's watcher opens it waits there.
+pass_deadline() {
+    [ ! -e "$here/real-clock" ] || return 0
+    exec 7<>"$(echo "$here"/tmp/sim-canaries.??????/tick)"
+    echo >&7
+}
 # hang <leg>: sourced by each stub; returns at once unless the leg hangs.
 hang() {
     [ -e "$here/hang-$1" ] || return 0
     "$here/node" &
     echo "$! $$" >>"$here/pids"
     echo "test the_row has been running for over 60 seconds"
+    pass_deadline
     exec 6<>"$here/never"
-    read -r -t 30 -u 6 _ || true
-    echo "a run outlived its deadline" >>"$here/late"
+    read -r -t 120 -u 6 _ || true
     exit 0
 }
 # leave <leg>: a node the leg starts and never reaps.
@@ -4576,7 +4692,6 @@ echo "$leg $*" >>"$here/calls"
 case " $* " in
 *" --no-run "*)
     hang build
-    if [ -e "$here/slow-build" ]; then exec 6<>"$here/never"; read -r -t 2 -u 6 _ || true; fi
     exit 0
     ;;
 esac
@@ -4658,18 +4773,26 @@ CANARY=./scripts/sim-canaries.sh
 export INF_CANARY_HOST=Linux
 # These cases judge rows one cfg's build at a time (K = 1).
 export INF_CANARY_BUILDS=1
+# The deadline is the clock's: with nothing passed to it, a control that never
+# ends is ended once its row's 1 s is over, no sooner. The one case that waits
+# for the clock: no run of it must end, or have started a node, inside the 1 s.
+dir=$(deadline_fixture deadline-clock "inf_canary_fixture crate-test fake test:suite the_row WITNESS: deadline=1s")
+: >"$dir/hang-plain"
+: >"$dir/real-clock"
+began=$(selftest_clock)
+expect_red_because "deadline: a run that never ends reads HUNG once the clock passes its deadline" "HUNG after 1 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+ended=$(selftest_clock)
+expect green "deadline: the clock's 1 s had passed" test $((ended - began)) -ge 10
+expect red "deadline: no process of the run the clock ended is left" deadline_alive "$dir"
 # A plain control that never ends reads HUNG at its row's deadline, a red
-# control: its whole group, the node it started too, is gone, well before the
-# stub's own 30 s, and its plant is neither built nor run.
+# control: its whole group, the node it started too, is gone, and its plant is
+# neither built nor run.
 dir=$(deadline_fixture deadline-plain)
 : >"$dir/hang-plain"
-began=$(selftest_clock)
-expect_red_because "deadline: a plain control that never ends reads HUNG, a red control" "HUNG after 1 s (the row's deadline) on the plain build: its process group is ended, and a canary needs a green control" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
-ended=$(selftest_clock)
+expect_red_because "deadline: a plain control that never ends reads HUNG, a red control" "HUNG after 900 s (the row's deadline) on the plain build: its process group is ended, and a canary needs a green control" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the hung control had started its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: no process of the hung control is left, its node's included" deadline_alive "$dir"
-expect green "deadline: the hung control ended within 10 s of its 1 s deadline" test $((ended - began)) -lt 100
 expect red "deadline: a row whose control hung builds and runs no plant" grep -q "^planted " "$dir/calls"
 expect green "deadline: the hung control's own last words are quoted" grep -qx "test the_row has been running for over 60 seconds" "$dir/run.log"
 expect green "deadline: the lane's verdict is FAILED" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -4678,46 +4801,43 @@ expect green "deadline: the lane's verdict is FAILED" grep -qx "sim-canaries: FA
 # end stalls the lane.
 dir=$(deadline_fixture deadline-planted)
 : >"$dir/hang-planted"
-began=$(selftest_clock)
-expect_red_because "deadline: a planted leg that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build: its process group is ended, and a hang is never a catch" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
-ended=$(selftest_clock)
+expect_red_because "deadline: a planted leg that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build: its process group is ended, and a hang is never a catch" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the hung planted leg had started its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: no process of the hung planted leg is left, its node's included" deadline_alive "$dir"
-expect green "deadline: the hung planted leg ended within 10 s of its 1 s deadline" test $((ended - began)) -lt 100
 expect red "deadline: a hung planted leg whose log holds its witness and FAILED is never caught" grep -q "caught:" "$dir/run.log"
 expect green "deadline: a hung planted leg fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # Beside a caught row a hung planted leg still fails the lane: the summary is
 # never `caught` with a row red.
-dir=$(deadline_fixture deadline-beside "inf_canary_a crate-test fake test:suite the_row WITNESS: deadline=1s")
-echo "inf_canary_b crate-test fake test:suite the_row WITNESS: deadline=1s" >>"$dir/rows"
+dir=$(deadline_fixture deadline-beside "inf_canary_a crate-test fake test:suite the_row WITNESS: deadline=900s")
+echo "inf_canary_b crate-test fake test:suite the_row WITNESS: deadline=900s" >>"$dir/rows"
 : >"$dir/hang-planted-inf_canary_b"
-expect_red_because "deadline: a hung planted leg beside a caught row fails the lane" "^sim-canaries: FAILED$" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a hung planted leg beside a caught row fails the lane" "^sim-canaries: FAILED$" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the row beside it was caught (the case's premise)" grep -q "^   caught: panicked: WITNESS: a stale effect$" "$dir/run.log"
-expect green "deadline: the other row read HUNG on its planted build" grep -q "HUNG after 1 s (the row's deadline) on the planted build" "$dir/run.log"
+expect green "deadline: the other row read HUNG on its planted build" grep -q "HUNG after 900 s (the row's deadline) on the planted build" "$dir/run.log"
 expect red "deadline: no process of the hung row is left" deadline_alive "$dir"
 # The Loom kind's two legs, each held to the row's deadline.
-dir=$(deadline_fixture deadline-loom-plain "inf_canary_fixture loom fake the_row WITNESS: deadline=1s")
+dir=$(deadline_fixture deadline-loom-plain "inf_canary_fixture loom fake the_row WITNESS: deadline=900s")
 : >"$dir/hang-plain"
-expect_red_because "deadline: a Loom model's control that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the plain build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a Loom model's control that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the hung Loom control had started its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: no process of the hung Loom control is left" deadline_alive "$dir"
 expect green "deadline: a hung Loom control fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
-dir=$(deadline_fixture deadline-loom-planted "inf_canary_fixture loom fake the_row WITNESS: deadline=1s")
+dir=$(deadline_fixture deadline-loom-planted "inf_canary_fixture loom fake the_row WITNESS: deadline=900s")
 : >"$dir/hang-planted"
-expect_red_because "deadline: a planted Loom model that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a planted Loom model that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect red "deadline: no process of the hung planted Loom model is left" deadline_alive "$dir"
 expect red "deadline: a hung planted Loom model is never caught" grep -q "caught:" "$dir/run.log"
 expect green "deadline: a hung planted Loom model fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # A row without a deadline of its own is held to its kind's: a lane copy
-# whose crate-test deadline is 1 s reads the hung control HUNG at it.
+# whose crate-test deadline is 1200 s reads the hung control HUNG at it.
 dir=$(deadline_fixture deadline-kind "inf_canary_fixture crate-test fake test:suite the_row WITNESS:")
 : >"$dir/hang-plain"
-deadline_lane "$dir" crate-test 1
-expect_red_because "deadline: a row with no deadline of its own is held to its kind's" "HUNG after 1 s (the crate-test deadline) on the plain build" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" crate-test 1200
+expect_red_because "deadline: a row with no deadline of its own is held to its kind's" "HUNG after 1200 s (the crate-test deadline) on the plain build" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect red "deadline: no process of the row held to its kind's deadline is left" deadline_alive "$dir"
 expect green "deadline: a control hung at its kind's deadline fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -4726,21 +4846,18 @@ expect green "deadline: a control hung at its kind's deadline fails the lane" gr
 # verdict is still its run's.
 dir=$(deadline_fixture deadline-leftover)
 : >"$dir/leave-planted"
-expect_output "deadline: a run that leaves a node alive has it named and ended" "^   left behind: the run ended with processes of its group alive ([0-9][0-9]* [^)]*); the group is ended$" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_output "deadline: a run that leaves a node alive has it named and ended" "^   left behind: the run ended with processes of its group alive ([0-9][0-9]* [^)]*); the group is ended$" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the run had left its node (the case's premise)" test -s "$dir/pids"
 expect red "deadline: the node a run left is not left after the lane" deadline_alive "$dir"
 expect green "deadline: the row that left a node is still caught" grep -q "^sim-canaries: 1 canaries caught" "$dir/run.log"
-# A test's build alone is no run: a build slower than the row's deadline is
-# caught as it always was, and a build that never ends reads HUNG at the build
-# deadline (here a lane copy's 1 s).
-dir=$(deadline_fixture deadline-slow-build)
-: >"$dir/slow-build"
-expect_output "deadline: a 2 s build beside a row's 1 s deadline is no hang" "^sim-canaries: 1 canaries caught" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+# A test's build alone is no run: beside a row's own 900 s, a build that never
+# ends reads HUNG at the build deadline (here a lane copy's 1200 s), so the
+# row's bounds no build.
 dir=$(deadline_fixture deadline-hung-build)
 : >"$dir/hang-build"
-deadline_lane "$dir" build 1
-expect_red_because "deadline: a build that never ends reads HUNG at the build deadline" "HUNG after 1 s (the build deadline) on the plain build" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" build 1200
+expect_red_because "deadline: a build that never ends reads HUNG at the build deadline" "HUNG after 1200 s (the build deadline) on the plain build" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect green "deadline: a hung build fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 expect green "deadline: the hung build had started its node (the case's premise)" test -s "$dir/pids"
@@ -4749,10 +4866,10 @@ expect red "deadline: no process of the hung build is left" deadline_alive "$dir
 # changes nothing it prints (its seconds aside), and its label and witness
 # leave the word out.
 dir=$(deadline_fixture deadline-normal)
-expect green "deadline: a row whose runs end within its deadline is caught" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect green "deadline: a row whose runs end within its deadline is caught" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 sed -e 's/: elapsed [0-9.]* s$/: elapsed s/' -e 's/ green in [0-9]* s / green in s /' "$work/log" >"$dir/own.log"
 echo "inf_canary_fixture crate-test fake test:suite the_row WITNESS:" >"$dir/rows"
-expect green "deadline: the same row on its kind's deadline is caught" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect green "deadline: the same row on its kind's deadline is caught" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 sed -e 's/: elapsed [0-9.]* s$/: elapsed s/' -e 's/ green in [0-9]* s / green in s /' "$work/log" >"$dir/kind.log"
 expect green "deadline: a row's own deadline changes nothing the row prints" cmp "$dir/own.log" "$dir/kind.log"
 expect green "deadline: the caught line quotes the witness, the deadline word left out" grep -qx "   caught: panicked: WITNESS: a stale effect" "$dir/own.log"
@@ -4764,24 +4881,24 @@ expect green "deadline: a leg's build is its run's command with --no-run" grep -
 dir=$(deadline_fixture deadline-grammar)
 for bad in "deadline=0s" "deadline=1" "deadline=01s" "deadline=100000s" "deadline=1m" "deadline=s" "deadline=1s WITNESS:" "deadline=1s deadline=2s"; do
     echo "inf_canary_fixture crate-test fake test:suite the_row $bad" >"$dir/rows"
-    expect_red_because "deadline: a row ending '$bad' is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row $bad" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+    expect_red_because "deadline: a row ending '$bad' is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row $bad" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 done
 expect red "deadline: no misspelt deadline reached a build" test -e "$dir/calls"
 echo "inf_canary_fixture loom fake the_row deadline=99999s" >"$dir/rows"
-expect_red_because "deadline: the deadline word is no part of a row's arity" "malformed row: inf_canary_fixture loom fake the_row deadline=99999s" env INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: the deadline word is no part of a row's arity" "malformed row: inf_canary_fixture loom fake the_row deadline=99999s" env TMPDIR="$dir/tmp" INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 echo "inf_canary_fixture loom fake the_row WITNESS: deadline=99999s" >"$dir/rows"
-expect_output "deadline: the table check reads a row with its own deadline" "table only: 1 rows well formed" env INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_output "deadline: the table check reads a row with its own deadline" "table only: 1 rows well formed" env TMPDIR="$dir/tmp" INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 # A row's words are split on tabs as on blanks, by the pre-pass and the run
 # alike: a misspelt deadline after a tab is refused, a sound one is the row's.
 printf 'inf_canary_fixture crate-test fake test:suite the_row WITNESS:\tdeadline=1\n' >"$dir/rows"
-expect_red_because "deadline: a misspelt deadline after a tab is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row WITNESS:.deadline=1$" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a misspelt deadline after a tab is refused before the first build" "malformed row: inf_canary_fixture crate-test fake test:suite the_row WITNESS:.deadline=1$" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 expect red "deadline: no misspelt deadline after a tab reached a build" test -e "$dir/calls"
 printf 'inf_canary_fixture loom fake the_row WITNESS:\tdeadline=99999s\n' >"$dir/rows"
-expect_output "deadline: a deadline after a tab is no part of a Loom row's arity" "table only: 1 rows well formed" env INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_output "deadline: a deadline after a tab is no part of a Loom row's arity" "table only: 1 rows well formed" env TMPDIR="$dir/tmp" INF_CANARY_TABLE_ONLY=1 INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 dir=$(deadline_fixture deadline-tab)
-printf 'inf_canary_fixture crate-test fake test:suite the_row WITNESS:\tdeadline=1s\n' >"$dir/rows"
+printf 'inf_canary_fixture crate-test fake test:suite the_row WITNESS:\tdeadline=900s\n' >"$dir/rows"
 : >"$dir/hang-plain"
-expect_red_because "deadline: a deadline after a tab holds the row's runs" "HUNG after 1 s (the row's deadline) on the plain build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+expect_red_because "deadline: a deadline after a tab holds the row's runs" "HUNG after 900 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 }
 
 group_sim_canaries_deadline_kinds() {
@@ -4793,38 +4910,35 @@ export INF_CANARY_BUILDS=1
 dir=$(deadline_fixture deadline-deaf)
 : >"$dir/hang-planted"
 : >"$dir/deaf"
-began=$(selftest_clock)
-expect_red_because "deadline: a hung run whose node ignores SIGTERM reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
-ended=$(selftest_clock)
+expect_red_because "deadline: a hung run whose node ignores SIGTERM reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the deaf node had started (the case's premise)" test -s "$dir/pids"
 expect red "deadline: the SIGKILL ended the node that ignores SIGTERM" deadline_alive "$dir"
-expect green "deadline: the deaf group ended within 15 s of its 1 s deadline" test $((ended - began)) -lt 150
 expect green "deadline: a hung run with a deaf node fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # A scenario's plain run that never ends: HUNG, and so is each row on the
 # same leg, which reads it and does not run it again.
 dir=$(deadline_fixture deadline-sim-plain)
 deadline_sims "$dir" inf_canary_a inf_canary_b
 : >"$dir/hang-sim-plain"
-printf '%s\n' "inf_canary_a fake-scenario TOKEN deadline=1s" "inf_canary_b fake-scenario TOKEN deadline=1s" >"$dir/rows"
-expect_red_because "deadline: a scenario's plain run that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the plain build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+printf '%s\n' "inf_canary_a fake-scenario TOKEN deadline=900s" "inf_canary_b fake-scenario TOKEN deadline=900s" >"$dir/rows"
+expect_red_because "deadline: a scenario's plain run that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the plain build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"
-expect green "deadline: each row on the hung leg reads HUNG" test "$(grep -c "HUNG after 1 s (the row's deadline) on the plain build" "$dir/run.log")" -eq 2
+expect green "deadline: each row on the hung leg reads HUNG" test "$(grep -c "HUNG after 900 s (the row's deadline) on the plain build" "$dir/run.log")" -eq 2
 expect green "deadline: the second row reads the hung leg above" grep -q "^== canary inf_canary_b scenario fake-scenario: on the plain build: hung above, not run again$" "$dir/run.log"
 expect green "deadline: the hung plain leg ran once" test "$(grep -c "^sim " "$dir/calls")" -eq 1
 expect red "deadline: no process of the hung simulator is left" deadline_alive "$dir"
 expect green "deadline: a hung simulator fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
-dir=$(deadline_fixture deadline-sim-planted "inf_canary_fixture fake-scenario TOKEN deadline=1s")
+dir=$(deadline_fixture deadline-sim-planted "inf_canary_fixture fake-scenario TOKEN deadline=900s")
 deadline_sims "$dir" inf_canary_fixture
 : >"$dir/hang-sim-planted"
-expect_red_because "deadline: a planted simulator that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+expect_red_because "deadline: a planted simulator that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a hung planted simulator whose log names its token is never caught" grep -q "caught:" "$dir/run.log"
 expect red "deadline: no process of the hung planted simulator is left" deadline_alive "$dir"
 expect green "deadline: a hung planted simulator fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
 # A binary row's instrument run, under the row's deadline, and its preflight,
-# under the binary kind's (here a lane copy's 1 s).
-bin_row="inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728 deadline=1s"
+# under the binary kind's (here a lane copy's 1200 s).
+bin_row="inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728 deadline=900s"
 bin_body='echo "bench $*" >>"$here/calls"
 case " $* " in *" --preflight "*) hang preflight; echo "host: Linux stub"; exit 0 ;; esac
 echo "T-OVER: reading 3200000 B a cell"
@@ -4833,7 +4947,7 @@ exit 1'
 dir=$(deadline_fixture deadline-bench-run "$bin_row")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 : >"$dir/hang-run"
-expect_red_because "deadline: an instrument run that never ends reads HUNG" "HUNG after 1 s (the row's deadline) on the planted build" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+expect_red_because "deadline: an instrument run that never ends reads HUNG" "HUNG after 900 s (the row's deadline) on the planted build" env TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a hung instrument run whose log holds its token is never caught" grep -q "caught:" "$dir/run.log"
 expect red "deadline: no process of the hung instrument run is left" deadline_alive "$dir"
@@ -4841,8 +4955,8 @@ expect green "deadline: a hung instrument run fails the lane" grep -qx "sim-cana
 dir=$(deadline_fixture deadline-bench-preflight "$bin_row")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 : >"$dir/hang-preflight"
-deadline_lane "$dir" binary 1
-expect_red_because "deadline: a preflight that never ends reads HUNG at the binary kind's deadline" "HUNG after 1 s (the binary deadline) in the preflight: its process group is ended" env -u CARGO_TARGET_DIR INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" binary 1200
+expect_red_because "deadline: a preflight that never ends reads HUNG at the binary kind's deadline" "HUNG after 1200 s (the binary deadline) in the preflight: its process group is ended" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a hung preflight builds no node" grep -q "build --release -p infinityd" "$dir/calls"
 expect red "deadline: no process of the hung preflight is left" deadline_alive "$dir"
@@ -4852,11 +4966,11 @@ expect green "deadline: a hung preflight fails the lane" grep -qx "sim-canaries:
 dir=$(deadline_fixture deadline-state-leg "inf_canary_fixture fake-scenario TOKEN")
 deadline_sims "$dir" inf_canary_fixture
 lane_patched "$dir" "      control_state+=(green)" "      control_state+=(gren)"
-expect_red_because "deadline: a plain leg's state no arm names is red" "red: the plain leg's state 'gren' is none the lane writes" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
+expect_red_because "deadline: a plain leg's state no arm names is red" "red: the plain leg's state 'gren' is none the lane writes" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
 dir=$(deadline_fixture deadline-state-preflight "inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 lane_patched "$dir" "      preflight_state+=(ok)" "      preflight_state+=(okay)"
-expect_red_because "deadline: a preflight's state no arm names is red" "red: the preflight's state 'okay' is none the lane writes" env -u CARGO_TARGET_DIR INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+expect_red_because "deadline: a preflight's state no arm names is red" "red: the preflight's state 'okay' is none the lane writes" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 }
 
 # A build the lane runs in its own output, and a build ahead, under the build
@@ -4871,13 +4985,13 @@ echo "T-OVER: reading 3200000 B a cell"
 hang run
 exit 1'
 # A simulator or node build the lane runs in its own output that never ends
-# reads HUNG at the build deadline (a lane copy's 1 s), and is no build: the
+# reads HUNG at the build deadline (a lane copy's 1200 s), and is no build: the
 # rows on it are red, the lane fails, and nothing of the build is left.
 dir=$(deadline_fixture deadline-sim-build "inf_canary_fixture fake-scenario TOKEN")
 deadline_sims "$dir" inf_canary_fixture
 : >"$dir/hang-cargo-build"
-deadline_lane "$dir" build 1
-expect_red_because "deadline: a simulator build that never ends reads HUNG at the build deadline" "^   HUNG after 1 s (the build deadline) building the plain inf-sim: its process group is ended$" env -u CARGO_TARGET_DIR INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" build 1200
+expect_red_because "deadline: a simulator build that never ends reads HUNG at the build deadline" "^   HUNG after 1200 s (the build deadline) building the plain inf-sim: its process group is ended$" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect green "deadline: the row on a hung simulator build reads its build failed" grep -q "red for another reason (the plain build failed" "$dir/run.log"
 expect green "deadline: a hung simulator build fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -4886,8 +5000,8 @@ expect red "deadline: no process of the hung simulator build is left" deadline_a
 dir=$(deadline_fixture deadline-node-build "inf_canary_fixture binary idle-resident T-OVER --plant-bytes-cell 3145728")
 deadline_stub "$dir" "$dir/bench" "$bin_body"
 : >"$dir/hang-cargo-build"
-deadline_lane "$dir" build 1
-expect_red_because "deadline: a node build that never ends reads HUNG at the build deadline" "^   HUNG after 1 s (the build deadline) building the plain infinityd: its process group is ended$" env -u CARGO_TARGET_DIR INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
+deadline_lane "$dir" build 1200
+expect_red_because "deadline: a node build that never ends reads HUNG at the build deadline" "^   HUNG after 1200 s (the build deadline) building the plain infinityd: its process group is ended$" env -u CARGO_TARGET_DIR TMPDIR="$dir/tmp" INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" bash "$dir/scripts/sim-canaries.sh"
 cp "$work/log" "$dir/run.log"
 expect red "deadline: a binary row on a hung node build runs no instrument" grep -q "^bench idle-resident --base" "$dir/calls"
 expect green "deadline: a hung node build fails the lane" grep -qx "sim-canaries: FAILED" "$dir/run.log"
@@ -7458,6 +7572,494 @@ for output in .artifacts/gate.log artifacts/claim.json tests/fuzz/artifacts/cras
     expect red "docs: tracked output is forbidden ($output)" env INF_CHECK_ROOT="$doc_root" $DOCS
     fx_git "$doc_root" rm -q --cached -f "$output"
 done
+}
+
+# ---------------------------------------------------------------- the website
+# The recipe's `python3 -I website/build.py --check`: the committed site is
+# byte-equal to a fresh render of its sources and the compatibility matrix,
+# and a red names each file and the command that clears it. The copy under test
+# is rendered here first, so a stale committed site is the recipe line's red
+# alone, and the control draws its render and its check from two processes.
+group_site() {
+site_root() { # <name>: a rendered copy of the site, its sources and the matrix
+    root="$work/site-$1"
+    fx_copy "$work/site" "$root"
+}
+site_check() { # <root>: the recipe's line there, its output on one line
+    local out status=0
+    out=$(cd "$1" && python3 -I website/build.py --check 2>&1) || status=$?
+    printf '%s\n' "$out" | tr '\n' '|'
+    return "$status"
+}
+site_fix() { # <root>: runs the command the red names, then checks again
+    local cmd
+    cmd=$(site_check "$1" | sed -n 's/.*; run \(python3 [a-z./]*\) and commit the result.*/\1/p')
+    [ -n "$cmd" ] || { echo "the red names no command"; return 1; }
+    # shellcheck disable=SC2086 # the command's words
+    (cd "$1" && $cmd) && site_check "$1"
+}
+site_red() { # <label> <file>: red naming that file alone, and the command
+    expect_red_because "site: $1 is red" \
+        "^$2|error: website/site is out of date; run python3 website/build.py and commit the result|$" \
+        site_check "$root"
+}
+site_render() { # <root>
+    (cd "$1" && python3 website/build.py)
+}
+mkdir -p "$work/site/docs"
+tree_copy website "$work/site/website"
+cp docs/compat-matrix.md "$work/site/docs/compat-matrix.md"
+expect green "site: the render writes the copy" site_render "$work/site"
+expect green "site: a fresh render checks green in a second process" site_check "$work/site"
+site_root matrix
+awk '!done && /^\| `/ { sub(/`/, "`PLANTED"); done = 1 } { print }' \
+    docs/compat-matrix.md >"$root/docs/compat-matrix.md"
+site_red "a matrix row changed and the site not rendered" "stale: site/docs/compat.html"
+expect green "site: the command the red names clears it" site_fix "$root"
+site_root byte
+printf ' ' >>"$root/website/site/index.html"
+site_red "a byte appended to a page" "stale: site/index.html"
+site_root missing
+mv "$root/website/site/docs/quickstart.html" "$work/site-missing.html"
+site_red "a page missing" "stale: site/docs/quickstart.html"
+site_root extra
+printf 'x' >"$root/website/site/.DS_Store"
+site_red "a file the render does not make" "extra: site/.DS_Store"
+expect green "site: the command the red names takes an extra file away" site_fix "$root"
+site_root link
+ln -s ../src "$root/website/site/src"
+site_red "a link to a directory, whose files the deploy would ship," "extra: site/src"
+expect green "site: the command the red names takes the link away" site_fix "$root"
+# Read as text, a CRLF page equals the LF page the render made, and the deploy
+# ships bytes no render makes.
+site_root crlf
+awk '{ printf "%s\r\n", $0 }' "$work/site/website/site/docs/compat.html" \
+    >"$root/website/site/docs/compat.html"
+site_red "a page made all CRLF" "stale: site/docs/compat.html"
+expect green "site: the command the red names clears a CRLF page" site_fix "$root"
+expect green "site: the cleared page is the render's, byte for byte" \
+    cmp "$work/site/website/site/docs/compat.html" "$root/website/site/docs/compat.html"
+}
+
+# ---------------------------------------------------- the workflows' twins
+# What a pull request's CI judges and what `just check` judges are one set of
+# lines, or the difference is a row with its reason. Every workflow file is
+# read: a job of a file that judges a change (any trigger but a schedule, a
+# dispatch or a push of tags alone) is bound or has a reason in JOBS, and a
+# file that judges none has one in FILES. Each `run:` of a bound job is a line
+# of the `check` recipe, a stage line read as the gates it names, or a row of
+# ROWS; and each line of the recipe is a `run:` of a bound job of a file that
+# runs on every pull request, or a row. A bound step or job carries no key that
+# could keep its red from counting, or a row names the key; the one exception
+# is `if: runner.os == 'Linux'` in a job with a Linux leg, and legs_cover says
+# which gates may not carry even that. Not read: what a script, an action or a
+# row's block runs, a job that is not bound, and a matrix's legs, build-test's
+# apart, which legs_cover reads.
+#
+# A line-and-indent reader of these files' layout, stdlib Python: a form it
+# does not parse is red, never skipped.
+group_workflow_twins() {
+workflow_twins() { # <root holding .github/workflows and justfile>
+    python3 -B -I - "$SCRIPT_DIR" "$1" <<'PY'
+import re, sys
+scripts, root = sys.argv[1:]
+sys.path.insert(0, scripts)
+from fuzz_targets import STAGE, check_recipe
+from source_files import WalkError, listing
+
+TOKEN, BOUND = "WORKFLOW-TWINS", "bound"
+CI, FULL, PAGES = "infinity-ci.yml", "infinity-ci-full.yml", "pages.yml"
+LINUX = "runner.os == 'Linux'"
+RELEASE = "a release build, too long for `check`"
+NIGHTLY = "the nightly toolchain, which `check` does not need"
+PLUMBING = "judges no source"
+# A line that is green in `check`'s workspace build can be red here. The maintainer decides these
+# builds' place in `check` by 2027-01-31.
+SOLO = "a package built alone, without the features the workspace's members turn on"
+JOBS = {
+    (CI, "build-test"): BOUND,
+    (CI, "slim-build"): BOUND,
+    (CI, "doc-intern-keys"): BOUND,
+    (CI, "website-gates"): BOUND,
+    (PAGES, "build"): BOUND,
+    (CI, "deny-manifests"): "`just deny`'s list; census_matrices holds the two together",
+    (CI, "cargo-deny"): "`just deny`; census_matrices holds the two together",
+    (CI, "benchmark-sanity"): RELEASE,
+    (CI, "client-smoke"): f"{RELEASE}, and four client toolchains",
+    (CI, "miri-canary"): NIGHTLY,
+    (CI, "fuzz-smoke"): f"{NIGHTLY}, and cargo-fuzz; `check` compiles every target",
+    (CI, "loom"): "`just loom`, a layer's own recipe",
+    (CI, "sim-smoke"): f"`just sim-smoke`, a layer's own recipe; its test step, {SOLO}",
+    (CI, "compat-diff"): "`just compat`, a layer's own recipe, with its oracles as services",
+    (CI, "kernel-matrix"): "the io_uring backend on a runner's kernel, a layer's own command",
+    (FULL, "miri"): NIGHTLY,
+    (FULL, "node-types"): f"{NIGHTLY}, whose rustdoc reads a block's error code",
+    (FULL, "fuzz-smoke"): f"{NIGHTLY}, and cargo-fuzz; `check` compiles every target",
+    (FULL, "fuzz-targets"): "the fuzz census, which `check`'s fuzz gate judges",
+    (FULL, "bench-build"): RELEASE,
+    (FULL, "authorize"): PLUMBING,
+    (FULL, "report"): PLUMBING,
+    (PAGES, "deploy"): PLUMBING,
+}
+FILES = {
+    "infinity-bench-weekly.yml": "a schedule",
+    "infinity-dst-nightly.yml": "a schedule",
+    "infinity-fuzz-nightly.yml": "a schedule",
+    "infinity-release.yml": f"a push of tags; its test of the locked matrix, {SOLO}",
+}
+COMPAT = "compat-diff runs compat, with its pinned oracles"
+# (the recipe's line, the bound job, its `run:` or `name: <the step's>`, the
+# keys the step carries, the reason); an empty side has no counterpart.
+ROWS = [
+    ("cargo nextest run --no-fail-fast --workspace", "build-test",
+     "cargo nextest run --no-fail-fast --workspace --exclude compat",
+     {"env.INF_MEMLOCK_BOOT_REQUIRE"}, COMPAT),
+    ("cargo test --doc --workspace", "build-test",
+     "cargo test --doc --workspace --exclude compat", set(), COMPAT),
+    ("./scripts/check-parent-doc-gates.sh", "", "", set(), "a runner checks out no parent"),
+    ("", "build-test", "cargo build --workspace --exclude inf-sim", set(), SOLO),
+    ("", "build-test", "cargo build -p inf-sim --features dst", set(), SOLO),
+    ("", "slim-build", "cargo build -p inf-server -p inf-store --no-default-features", set(), SOLO),
+    ("", "slim-build", "name: slim symbols exclude document and query engines", {"shell"}, SOLO),
+    ("", "website-gates", "name: workflow YAML lint", set(),
+     "it needs PyYAML and `check` is stdlib only; PyYAML reads YAML, not GitHub's grammar"),
+] + [("", job, "cargo install --locked cargo-nextest --version <pinned>", set(),
+      "installs the runner; check-nextest-config.sh holds its version")
+     for job in ("build-test", "slim-build", "doc-intern-keys")]
+USES = {"actions/checkout", "dtolnay/rust-toolchain", "Swatinem/rust-cache",
+        "actions/upload-pages-artifact"}
+TOP_KEYS = {"name", "on", "concurrency", "permissions", "env", "jobs"}
+TOP_ENV = {"CARGO_TERM_COLOR", "RUST_BACKTRACE"}  # what a line prints, not its verdict
+JOB_KEYS = {"name", "runs-on", "strategy", "timeout-minutes", "steps"}
+
+errors = []
+red = errors.append
+
+
+def uncommented(text):
+    return re.sub(r"(^|\s)#.*$", "", text).strip()
+
+
+def entries(file, lines, indent):
+    """{key: (value, the deeper lines under it)} of the `key: value` lines at one indent."""
+    found, last = {}, None
+    for n, line in lines:
+        if not uncommented(line):
+            continue
+        depth = len(line) - len(line.lstrip(" "))
+        entry = re.fullmatch(r"([A-Za-z_][\w-]*):(\s.*)?", line[indent:])
+        if depth == indent and entry and entry[1] not in found:
+            last = found[entry[1]] = (uncommented(entry[2] or ""), [])
+        elif depth > indent and last:
+            last[1].append((n, line))
+        else:
+            red(f"{file}:{n}: a form this reader does not parse: {line.strip()}")
+    return found
+
+
+def block(file, found, key):
+    """The lines under `key:`. A value on the key's own line holds what they would, and is red."""
+    value, lines = found.get(key, ("", []))
+    if value:
+        red(f"{file}: a form this reader does not parse: {key}: {value}")
+    return lines
+
+
+def steps_of(file, lines):
+    """The steps of a `steps:` list, each its entries."""
+    steps = []
+    for n, line in lines:
+        if line.startswith("      - "):
+            steps.append([(n, "        " + line[8:])])
+        elif steps and line.startswith("        "):
+            steps[-1].append((n, line))
+        else:
+            red(f"{file}:{n}: a step this reader does not parse: {line.strip()}")
+    return [(step[0][0], entries(file, step, 8)) for step in steps]
+
+
+def judging(file, triggers):
+    """The triggers that judge a change: all but a schedule, a dispatch, a push of tags alone."""
+    return [name for name, (value, under) in triggers.items()
+            if name not in ("schedule", "workflow_dispatch")
+            and not (name == "push" and not value and set(entries(file, under, 4)) == {"tags"})]
+
+
+def runs_on_linux(job):
+    label = job.get("runs-on", ("", []))[0]
+    if label == "${{ matrix.os }}":
+        matrix = [uncommented(line) for _, line in job.get("strategy", ("", []))[1]]
+        return any(line.startswith("os: [") and "ubuntu-" in line for line in matrix)
+    return label.startswith("ubuntu-")
+
+
+def read_step(file, job, n, step, linux):
+    """A bound step: its `run:` as a row spells it ("" for none), and the keys a row must name."""
+    where, carried = f"{file}:{n}: {job}", set()
+    for key, (value, under) in step.items():
+        if key == "env" and not value:
+            carried |= {f"env.{name}" for name in entries(file, under, 10)}
+        elif key == "if" and value == LINUX and linux and not under:
+            continue
+        elif key not in ("name", "run", "uses", "with"):
+            carried.add(key)
+    if "uses" in step:
+        action = step["uses"][0].split("@")[0]
+        if action not in USES or "run" in step:
+            red(f"{where}: a bound job uses `{action}`, no action of USES")
+        if action == "actions/checkout":
+            for name in entries(file, block(file, step, "with"), 10):
+                if name != "fetch-depth":
+                    red(f"{where}: its checkout carries `{name}:`, so it may judge another tree")
+        for key in sorted(carried):
+            red(f"{where}: `uses: {action}` carries `{key}:`")
+        return "", set()
+    value, under = step.get("run", ("", []))
+    if re.match(r"[|>]", value) and "name" in step:
+        return f"name: {step['name'][0]}", carried
+    if under or not re.match(r"[\w./]", value):
+        red(f"{where}: a `run:` this reader does not parse")
+        return "", set()
+    return re.sub(r"(?<=cargo-nextest --version )[\d.]+$", "<pinned>", value), carried
+
+
+recipe = []
+for text in check_recipe(root) or []:
+    line = uncommented(text)
+    if text.startswith(("#!", "-", "@")) or line.endswith("\\"):
+        red(f"justfile: a `check` line this reader does not parse: {text}")
+    words = line.split()
+    if words[:1] == [STAGE]:
+        recipe += [f"./scripts/{gate}" for gate in words[1:]]
+    elif line:
+        recipe.append(line)
+if not recipe:
+    red("SCOPE ERROR: the justfile's `check:` is absent, empty, or has a dependency or a parameter")
+try:
+    paths = [path for suffix in ("*.yml", "*.yaml")
+             for path in listing(f"{root}/.github/workflows", suffix)]
+except WalkError as err:
+    sys.exit(f"{TOKEN} SCOPE ERROR: {err}")
+
+jobs_seen, files_seen, steps_seen, on_every_pr = set(), set(), set(), set()
+rows = {(job, step): keys for _, job, step, keys, _ in ROWS if step}
+for path in paths:
+    file = path.name
+    top = entries(file, list(enumerate(path.read_text(encoding="utf-8").split("\n"), 1)), 0)
+    triggers = entries(file, top.get("on", ("", []))[1], 2)
+    if not triggers or top["on"][0]:
+        red(f"{file}: an `on:` this reader does not parse")
+    judges = judging(file, triggers)
+    if not judges:
+        files_seen.add(file)
+        if file not in FILES:
+            red(f"{file}: a workflow that judges no change, and no row of FILES gives its reason")
+        continue
+    for key in sorted(set(top) - TOP_KEYS):
+        red(f"{file}: a judging workflow carries `{key}:`, which its bound jobs inherit")
+    for name in sorted(set(entries(file, block(file, top, "env"), 2)) - TOP_ENV):
+        red(f"{file}: a judging workflow sets `{name}`, which its bound jobs inherit")
+    jobs = entries(file, block(file, top, "jobs"), 2)
+    for job in jobs:
+        jobs_seen.add((file, job))
+        if (file, job) not in JOBS:
+            red(f"{file}: {job}: a job that judges a change ({', '.join(judges)}), and no row of "
+                "JOBS places it")
+        if JOBS.get((file, job)) != BOUND:
+            continue
+        keys, runs = entries(file, block(file, jobs, job), 4), 0
+        for key in sorted(set(keys) - JOB_KEYS):
+            red(f"{file}: {job}: a bound job carries `{key}:`")
+        for n, step in steps_of(file, block(file, keys, "steps")):
+            run, carried = read_step(file, job, n, step, runs_on_linux(keys))
+            if not run:
+                continue
+            runs += 1
+            steps_seen.add((job, run))
+            if triggers.get("pull_request") == ("", []):
+                on_every_pr.add(run)
+            if run not in recipe and (job, run) not in rows:
+                red(f"{file}:{n}: {job}: no line of `check` and no row of ROWS: {run}")
+            for key in sorted(carried ^ rows.get((job, run), set())):
+                state = "carries" if key in carried else "no longer carries"
+                red(f"{file}:{n}: {job}: the step that runs {run} {state} `{key}:`")
+        if not runs:
+            red(f"{file}: {job}: a bound job that runs no line")
+
+if not paths or not steps_seen:
+    red(f"SCOPE ERROR: {len(paths)} workflows and {len(steps_seen)} bound steps read")
+excused = {line for line, *_ in ROWS if line}
+for line in recipe:
+    if line not in on_every_pr | excused:
+        red("justfile: a `check` line that no bound job runs on every pull request, and no row of "
+            f"ROWS: {line}")
+for file, job in sorted(set(JOBS) - jobs_seen):
+    red(f"a row of JOBS matches nothing: {file} {job}")
+for file in sorted(set(FILES) - files_seen):
+    red(f"a row of FILES matches nothing: {file}")
+for line in sorted(excused - set(recipe)):
+    red(f"a row of ROWS matches no line of `check`: {line}")
+for line in sorted(excused & on_every_pr):
+    red(f"a row of ROWS is not needed, a bound job runs the line: {line}")
+for job, run in sorted(set(rows) - steps_seen):
+    red(f"a row of ROWS matches no step of {job}: {run}")
+for job, run in sorted(rows):
+    if run in recipe:
+        red(f"a row of ROWS is not needed, `check` runs the step's line: {run}")
+if errors:
+    print("\n".join(f"{TOKEN}: {error}" for error in errors))
+    print(f"{TOKEN} FAILED: {len(errors)} red; JOBS, FILES and ROWS are workflow_twins's tables, "
+          "in scripts/check-scripts-selftest.sh")
+    sys.exit(1)
+bound = sum(state == BOUND for state in JOBS.values())
+print(f"{TOKEN} OK: {len(paths)} workflows, {len(files_seen)} judging no change; {bound} of "
+      f"{len(jobs_seen)} jobs bound, {len(steps_seen)} steps; {len(recipe)} lines of `check`; "
+      f"{len(ROWS)} rows")
+PY
+}
+expect green "workflow-twins: PR CI and the check recipe run the same lines, or a row says why" \
+    workflow_twins .
+expect_output "workflow-twins: the OK line counts what it read" \
+    "OK: [1-9][0-9]* workflows, .*; [1-9][0-9]* of [1-9][0-9]* jobs bound, [1-9][0-9]* steps; [1-9]" \
+    workflow_twins .
+# tw <label> <pattern> <file> <text> <replacement>: a copy of the workflows and
+# the justfile with one exact edit (an empty <text> makes the file) is red for
+# its own reason. A text that is not there once is a failed case, never a red.
+TW_CI=.github/workflows/infinity-ci.yml
+TW_FULL=.github/workflows/infinity-ci-full.yml
+TW_PAGES=.github/workflows/pages.yml
+mkdir -p "$work/twins/.github"
+tree_copy .github/workflows "$work/twins/.github/workflows"
+cp justfile "$work/twins/justfile"
+tw_n=0
+tw_run() { # <root> <file> <text> <replacement>
+    python3 -I - "$1/$2" "$3" "$4" <<'PY' && workflow_twins "$1"
+import sys
+path, old, new = sys.argv[1:]
+text = open(path, encoding="utf-8").read() if old else ""
+if text.count(old) != 1 and old:
+    sys.exit(f"the plant's text is there {text.count(old)} times")
+open(path, "w", encoding="utf-8").write(text.replace(old, new) if old else new)
+PY
+}
+tw() {
+    tw_n=$((tw_n + 1))
+    fx_copy "$work/twins" "$work/twins-$tw_n"
+    expect_red_because "workflow-twins: $1 is red" "$2" tw_run "$work/twins-$tw_n" "$3" "$4" "$5"
+}
+TW_STEP=$'      - name: dep-DAG law\n'
+TW_DAG=$'        run: ./scripts/check-dep-dag.sh\n'
+tw_step() { # <label> <pattern> <the lines under the dep-DAG step's run>
+    tw "$1" "$2" "$TW_CI" "$TW_DAG" "$TW_DAG$3"
+}
+# A line one side runs and the other does not.
+tw "a bound step that is no line of check" \
+    "infinity-ci.yml:[0-9]*: build-test: no line of .check. and no row of ROWS: ./scripts/check-planted.sh" \
+    "$TW_CI" "$TW_STEP" $'      - run: ./scripts/check-planted.sh\n'"$TW_STEP"
+tw "a bound step in a block" \
+    "infinity-ci.yml:[0-9]*: build-test: no line of .check. and no row of ROWS: name: planted" \
+    "$TW_CI" "$TW_STEP" $'      - name: planted\n        run: |\n          ./scripts/check-dep-dag.sh\n'"$TW_STEP"
+tw "the recipe without its website line" \
+    "infinity-ci.yml:[0-9]*: website-gates: no line of .check. and no row of ROWS: python3 -I website" \
+    justfile $'    python3 -I website/build.py --check\n' ''
+tw "the deploy's website line under another spelling" \
+    "pages.yml:[0-9]*: build: no line of .check. and no row of ROWS: python3 website/build.py --check" \
+    "$TW_PAGES" 'python3 -I website' 'python3 website'
+tw "the deploy without its website line" "pages.yml: build: a bound job that runs no line" \
+    "$TW_PAGES" $'        run: python3 -I website/build.py --check\n' $'        uses: actions/checkout@v4\n'
+tw "a recipe line no workflow runs" "and no row of ROWS: ./scripts/planted.sh" \
+    justfile $'    cargo fmt --all --check\n' $'    cargo fmt --all --check\n    ./scripts/planted.sh\n'
+tw "a gate of the stage no workflow runs" "and no row of ROWS: ./scripts/check-planted.sh" \
+    justfile ' check-dep-dag.sh ' ' check-dep-dag.sh check-planted.sh '
+tw "a gate CI runs and the stage lost" "no row of ROWS: ./scripts/check-dep-dag.sh" \
+    justfile ' check-dep-dag.sh ' ' '
+tw "the line-width step gone from CI" \
+    "justfile: a .check. line that no bound job runs .*: ./scripts/check-line-width.sh" \
+    "$TW_CI" $'        run: ./scripts/check-line-width.sh\n' $'        run: ./scripts/check-dep-dag.sh\n'
+tw "PR CI skipping some pull requests" \
+    "justfile: a .check. line that no bound job runs .*: ./scripts/check-dep-dag.sh" \
+    "$TW_CI" $'  pull_request:\n' $'  pull_request:\n    paths: [crates/**]\n'
+# A job or a file with no place, and a row that places nothing.
+tw "a job of PR CI no row places" "infinity-ci.yml: planted-job: a job that judges a change" \
+    "$TW_CI" $'jobs:\n' $'jobs:\n  planted-job:\n    runs-on: ubuntu-24.04\n'
+tw "a job of the full CI no row places" "infinity-ci-full.yml: planted-job: a job that judges a change" \
+    "$TW_FULL" $'jobs:\n' $'jobs:\n  planted-job:\n    runs-on: ubuntu-24.04\n'
+tw "a new workflow on pull requests" "plant.yaml: check: a job that judges a change (pull_request)" \
+    .github/workflows/plant.yaml '' $'on:\n  pull_request:\njobs:\n  check:\n    runs-on: x\n'
+tw "a new workflow on a schedule" "plant.yml: a workflow that judges no change, and no row of FILES" \
+    .github/workflows/plant.yml '' $'on:\n  schedule:\n    - cron: "0 0 * * *"\njobs:\n'
+tw "a scheduled workflow that now judges main" "infinity-dst-nightly.yml: fleet: a job that judges a change (push)" \
+    .github/workflows/infinity-dst-nightly.yml $'on:\n' $'on:\n  push:\n    branches: [main]\n'
+tw "a row of a file that judges a change" "a row of FILES matches nothing: infinity-fuzz-nightly.yml" \
+    .github/workflows/infinity-fuzz-nightly.yml $'on:\n' $'on:\n  pull_request:\n'
+tw "the release's push of tags and of a branch" "infinity-release.yml: meta: a job that judges a change (push)" \
+    .github/workflows/infinity-release.yml $'    tags: ["v*"]\n' $'    tags: ["v*"]\n    branches: [main]\n'
+tw "a row of a job that is gone" "a row of JOBS matches nothing: infinity-ci.yml loom" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom-models:\n'
+tw "a row of a step that is gone" "a row of ROWS matches no step of build-test: cargo build -p inf-sim" \
+    "$TW_CI" 'run: cargo build -p inf-sim --features dst' 'run: ./scripts/check-dep-dag.sh'
+tw "a row of a line the recipe lost" "a row of ROWS matches no line of .check.: cargo test --doc --workspace" \
+    justfile $'    cargo test --doc --workspace\n' ''
+tw "a row CI made needless" "a row of ROWS is not needed, a bound job runs the line: ./scripts/check-parent" \
+    "$TW_CI" "$TW_STEP" $'      - run: ./scripts/check-parent-doc-gates.sh\n'"$TW_STEP"
+tw "a row the recipe made needless" "a row of ROWS is not needed, .check. runs the step's line: cargo build" \
+    justfile $'    cargo fmt --all --check\n' \
+    $'    cargo fmt --all --check\n    cargo build --workspace --exclude inf-sim\n'
+# A key that keeps a bound step's red from counting, or its line from running.
+tw_step "a bound step that may fail" "carries .continue-on-error:." $'        continue-on-error: true\n'
+tw_step "a bound step under another if:" "check-dep-dag.sh carries .if:." $'        if: github.event_name == \'push\'\n'
+tw "a Linux step's if: that goes on over a line" "check-waker-atomics.sh carries .if:." \
+    "$TW_CI" $'        run: ./scripts/check-waker-atomics.sh\n' \
+    $'          && github.event_name == \'push\'\n        run: ./scripts/check-waker-atomics.sh\n'
+tw_step "a bound step's environment" "check-dep-dag.sh carries .env.INF_CHECK_ROOT:." \
+    $'        env:\n          INF_CHECK_ROOT: /tmp\n'
+tw_step "a bound step's directory" "carries .working-directory:." $'        working-directory: crates\n'
+tw "a row's key that is gone" "no longer carries .env.INF_MEMLOCK_BOOT_REQUIRE:." \
+    "$TW_CI" "          INF_MEMLOCK_BOOT_REQUIRE: '0'" ''
+tw "a Linux step in a job with no Linux leg" "check-waker-atomics.sh carries .if:." \
+    "$TW_CI" 'os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]' 'os: [macos-15]'
+tw "a bound job under an if:" "website-gates: a bound job carries .if:." \
+    "$TW_CI" $'  website-gates:\n' $'  website-gates:\n    if: github.actor == \'x\'\n'
+tw "a bound job that may fail" "website-gates: a bound job carries .continue-on-error:." \
+    "$TW_CI" $'  website-gates:\n' $'  website-gates:\n    continue-on-error: true\n'
+tw "a workflow's defaults" "infinity-ci.yml: a judging workflow carries .defaults:." \
+    "$TW_CI" $'jobs:\n' $'defaults:\n  run:\n    shell: bash\njobs:\n'
+tw "a workflow's environment" "infinity-ci.yml: a judging workflow sets .RUSTFLAGS." \
+    "$TW_CI" $'env:\n  CARGO_TERM_COLOR' $'env:\n  RUSTFLAGS: --cap-lints=allow\n  CARGO_TERM_COLOR'
+tw "an action the table does not hold" "a bound job uses .actions/planted., no action of USES" \
+    "$TW_CI" "$TW_STEP" $'      - uses: actions/planted@v1\n'"$TW_STEP"
+tw "a bound job's checkout of another commit" "its checkout carries .ref:." \
+    "$TW_CI" $'          fetch-depth: 0\n' $'          fetch-depth: 0\n          ref: main\n'
+# A form the reader does not parse, and an empty scope.
+tw "an on: list" "infinity-ci.yml: an .on:. this reader does not parse" \
+    "$TW_CI" $'on:\n  push:\n    branches: [main]\n  pull_request:\n' $'on: [push, pull_request]\n'
+tw "a quoted job" "infinity-ci.yml:[0-9]*: a form this reader does not parse: \"loom\":" \
+    "$TW_CI" $'\n  loom:\n' $'\n  "loom":\n'
+tw "a quoted run:" "build-test: a .run:. this reader does not parse" \
+    "$TW_CI" 'run: ./scripts/check-dep-dag.sh' 'run: "./scripts/check-dep-dag.sh"'
+tw "a run: over two lines" "build-test: a .run:. this reader does not parse" \
+    "$TW_CI" 'run: ./scripts/check-dep-dag.sh' $'run: ./scripts/check-dep-dag.sh\n          || true'
+tw "a workflow's environment in flow form" "infinity-ci.yml: a form this reader does not parse: env: {CARGO" \
+    "$TW_CI" $'env:\n  CARGO_TERM_COLOR: always\n  RUST_BACKTRACE: "1"\n' \
+    $'env: {CARGO_TERM_COLOR: always, RUSTFLAGS: --cap-lints=allow}\n'
+tw "a checkout's keys in flow form" "infinity-ci.yml: a form this reader does not parse: with: {fetch" \
+    "$TW_CI" $'        with:\n          fetch-depth: 0\n' $'        with: {fetch-depth: 0, ref: main}\n'
+tw "a new workflow's jobs in flow form" "plant.yaml: a form this reader does not parse: jobs: {check" \
+    .github/workflows/plant.yaml '' \
+    $'on:\n  pull_request:\njobs: {check: {runs-on: x, steps: [{run: ./scripts/check-planted.sh}]}}\n'
+tw "a bound job's steps in flow form" "infinity-ci.yml: a form this reader does not parse: steps: .{run" \
+    "$TW_CI" $'  slim-build:\n' $'  slim-build:\n    steps: [{run: ./scripts/check-planted.sh}]\n  slim-other:\n'
+tw "steps at another indent" "pages.yml:[0-9]*: a step this reader does not parse" \
+    "$TW_PAGES" $'      - name: Checkout\n        uses' $'    - name: Checkout\n      uses'
+tw "a recipe line whose red just ignores" "justfile: a .check. line this reader does not parse: -cargo fmt" \
+    justfile $'    cargo fmt --all --check\n' $'    -cargo fmt --all --check\n'
+tw "a recipe that is one script" "justfile: a .check. line this reader does not parse: #!/usr/bin/env bash" \
+    justfile $'\ncheck:\n' $'\ncheck:\n    #!/usr/bin/env bash\n'
+tw "a check recipe with a dependency" "SCOPE ERROR: the justfile's .check:. is absent, empty" \
+    justfile $'\ncheck:\n' $'\ncheck: fmt\n'
+rm -f "${work:?}/twins/.github/workflows/"*
+expect_red_because "workflow-twins: no workflow at all is red" "SCOPE ERROR: 0 workflows and 0 bound steps read" \
+    workflow_twins "$work/twins"
 }
 
 # ------------------------------------------------------------- lint-scopes
@@ -12268,7 +12870,8 @@ expect_output "target-dirs: the OK line counts the files read, the lines and the
     "target-dirs census OK: [0-9][0-9]* files git lists read .*; [0-9][0-9]* lines naming cargo's output layout in [0-9][0-9]* rows and 0 cargo config files below the checkout, each a row: export [0-9]" \
     td .
 # A row of this tree's table removed: the tree is red on that row's lines.
-td_row=$(grep -v '^#' scripts/target-dirs.tsv | grep -m1 $'\troot\t')
+td_row=$(grep -v '^#' scripts/target-dirs.tsv | grep $'\troot\t')
+td_row=${td_row%%$'\n'*}
 td_file=${td_row%%$'\t'*}
 grep -vxF -- "$td_row" scripts/target-dirs.tsv >"$TDW/short.tsv"
 expect_red_because "target-dirs: this tree with a root row removed is red on its line" \

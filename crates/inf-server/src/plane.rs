@@ -126,17 +126,16 @@ mod stream_producer;
 pub(crate) use stream_producer::{StreamMark, WholeOpen};
 mod table_lane;
 
+#[cfg(test)]
+use conn::HeadWait;
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, DueArm, Emitted,
-    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RunOut, SelfFrames,
-    Sink, SlotMut, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
+    Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
+    Queued, Received, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames, Sink, SlotMut,
+    StashRefusal, SweepClock, Taken,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-// The receive arm's states, read by the plane's tests; RESPOND reads them
-// through `Conn::arm_due_receive`.
-#[cfg(test)]
-use conn::RecvArm;
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
@@ -208,7 +207,7 @@ use crate::exec::{
     COLD_GAUGES, ColdGauge, ConnCx, ConnNamespace, NodeInfo, NodeState, TIER_FLUSH_GAUGES,
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
-use crate::limits::ACCEPT_RETRY;
+use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
@@ -367,206 +366,6 @@ const _: () = assert!(
     core::mem::size_of::<Gated>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
     "a gated verdict fits a parked entry"
 );
-
-/// A connection queue's entry: a command PARSE deferred to the pump, or a
-/// reply PARSE wrote while the pump owed the connection earlier replies (a
-/// `-LOADING` refusal, a protocol error), queued so it leaves after them.
-enum Queued {
-    Command(OwnedCmd),
-    Reply(OwnedReply),
-}
-
-impl Queued {
-    /// The heap bytes the entry holds.
-    fn mem(&self) -> usize {
-        match self {
-            Queued::Command(cmd) => cmd.mem(),
-            Queued::Reply(reply) => reply.bytes().len(),
-        }
-    }
-
-    /// Returns the entry's buffer to its pool.
-    fn recycle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-        self,
-        shared: &Shared<O, F>,
-    ) {
-        match self {
-            Queued::Command(cmd) => shared.recycle_cmd_buf(cmd.into_buf()),
-            Queued::Reply(reply) => shared.recycle_reply_buf(reply.into_bytes()),
-        }
-    }
-}
-
-/// A connection's queue, oldest entry first, with its byte account.
-#[allow(clippy::disallowed_types, reason = "container: A")]
-#[derive(Default)]
-pub(super) struct ConnQueue {
-    entries: VecDeque<Queued>,
-    bytes: QueueBytes,
-}
-
-/// A connection's queue account (ADR-0229 D7): the flat bytes of the
-/// commands PARSE queued, and of the one its pump took and holds until it
-/// executes it or stages its last op. Its two marks arm the receive beside
-/// the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` it disarms, and it re-arms
-/// at or under `CONN_QUEUE_BYTES_LOW_WATER`. A queued reply is no command
-/// and takes no charge here.
-#[derive(Default)]
-struct QueueBytes {
-    bytes: u64,
-}
-
-impl QueueBytes {
-    /// Whether an account of `bytes` is at its high water (ADR-0229 D7):
-    /// the one reading of the mark, by the receive's disarm once a received
-    /// buffer is queued; the bound that leaves the queue is
-    /// [`crate::limits::CONN_QUEUE_BYTES_HIGH_WATER`]'s crossing.
-    fn at_high_water(bytes: u64) -> bool {
-        // Canary: the mark is never read, so the count alone disarms the
-        // receive and PARSE queues whole buffers past the mark.
-        !cfg!(inf_canary_queue_bytes_unmarked)
-            && bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
-    }
-}
-
-/// An entry the pump took from its queue: a command it holds, or a reply.
-enum Taken {
-    Command(HeldCmd),
-    Reply(OwnedReply),
-}
-
-/// A command its pump took from the queue: its flat bytes, its charge, stay
-/// in the queue's account until [`ConnQueue::release`] takes it back, once
-/// the pump executed it or staged its last op, and hands the command back
-/// for recycling. Built only by the queue's pop and neither `Copy` nor
-/// `Clone`, so its bytes leave the account once, and the charge is the
-/// command's own length, never a second word beside it.
-#[must_use = "a held command's bytes return to its queue's account"]
-struct HeldCmd {
-    cmd: OwnedCmd,
-}
-
-impl core::ops::Deref for HeldCmd {
-    type Target = OwnedCmd;
-
-    fn deref(&self) -> &OwnedCmd {
-        &self.cmd
-    }
-}
-
-impl ConnQueue {
-    /// Queues `entries`, each command charged its flat bytes.
-    fn extend(&mut self, entries: Vec<Queued>) {
-        for entry in &entries {
-            if let Queued::Command(cmd) = entry {
-                self.bytes.bytes += cmd.len_bytes();
-            }
-        }
-        self.entries.extend(entries);
-    }
-
-    /// The oldest entry; a command comes held, its bytes still in the
-    /// account while the pump holds it.
-    fn pop_front(&mut self) -> Option<Taken> {
-        Some(match self.entries.pop_front()? {
-            Queued::Command(cmd) => {
-                // Canary: a command the pump takes leaves the account at
-                // once, so the receive re-arms while the pump holds it.
-                if cfg!(inf_canary_queue_held_uncharged) {
-                    self.bytes.bytes -= cmd.len_bytes();
-                }
-                Taken::Command(HeldCmd { cmd })
-            }
-            Queued::Reply(reply) => Taken::Reply(reply),
-        })
-    }
-
-    /// A held command's bytes leave the account, the pump having executed
-    /// it or staged its last op; the command returns for recycling.
-    fn release(&mut self, held: HeldCmd) -> OwnedCmd {
-        let bytes = if cfg!(inf_canary_queue_held_uncharged) { 0 } else { held.cmd.len_bytes() };
-        debug_assert!(self.bytes.bytes >= bytes, "a queue releases what it charged");
-        self.bytes.bytes -= bytes;
-        held.cmd
-    }
-
-    /// The account's bytes: queued commands and the one the pump holds.
-    pub(super) fn bytes(&self) -> u64 {
-        self.bytes.bytes
-    }
-
-    /// Whether a receive disarms: the count's high water or the bytes'.
-    fn at_high_water(&self) -> bool {
-        self.entries.len() >= PENDING_HIGH_WATER || QueueBytes::at_high_water(self.bytes.bytes)
-    }
-
-    /// Whether a disarmed receive re-arms: the count and the bytes each at
-    /// or under its low water.
-    fn at_low_water(&self) -> bool {
-        self.entries.len() <= PENDING_LOW_WATER
-            && self.bytes.bytes <= crate::limits::CONN_QUEUE_BYTES_LOW_WATER
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &Queued> {
-        self.entries.iter()
-    }
-
-    /// Takes every entry out, each command's bytes with it; a command the
-    /// pump holds stays charged until its release.
-    fn drain(&mut self) -> impl Iterator<Item = Queued> {
-        for entry in &self.entries {
-            if let Queued::Command(cmd) = entry {
-                self.bytes.bytes -= cmd.len_bytes();
-            }
-        }
-        self.entries.drain(..)
-    }
-}
-
-/// The queue's account (ADR-0229 D7): F1's queue oracle at its owner.
-#[cfg(test)]
-mod queue_bytes_tests {
-    use super::{ConnQueue, OwnedCmd, Queued};
-    use crate::limits::{CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_BYTES_LOW_WATER};
-
-    fn command(bytes: usize) -> Queued {
-        Queued::Command(OwnedCmd::from_staged(vec![0; bytes]))
-    }
-
-    /// A command its pump took stays charged until its release (K29), a
-    /// drained command leaves with the drain, and the byte marks arm the
-    /// receive beside the count's.
-    #[test]
-    fn a_held_command_stays_charged_until_its_release() {
-        let mut queue = ConnQueue::default();
-        let half = usize::try_from(CONN_QUEUE_BYTES_HIGH_WATER / 2).expect("fits");
-        queue.extend(vec![command(half), command(half), command(8)]);
-        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8);
-        assert!(queue.at_high_water(), "the bytes' high water disarms with three entries");
-        let Some(super::Taken::Command(held)) = queue.pop_front() else {
-            panic!("a held command");
-        };
-        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8, "the held command left");
-        let drained = queue.drain().count();
-        assert_eq!(drained, 2);
-        assert_eq!(queue.bytes() as usize, half, "the held command stays charged");
-        assert!(!queue.at_low_water(), "a held command keeps the receive disarmed");
-        let _ = queue.release(held);
-        assert_eq!(queue.bytes(), 0);
-        assert!(queue.at_low_water());
-        queue.extend(vec![command(usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits"))]);
-        assert!(queue.at_low_water(), "the low water re-arms at its value");
-    }
-}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct ConnKey {
@@ -737,6 +536,14 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
+    /// A reader was made Resuming, or a pass stopped at its budget: PARSE
+    /// owes a resume pass (ADR-0229 D7). Set where a reader resumes, so no
+    /// reader waits outside it; a reader that ends leaves it set, and the
+    /// pass that finds none clears it.
+    resume_owed: Cell<bool>,
+    /// The slab index the next resume pass begins at: a scan position, not
+    /// an identity, so each slot is read afresh at its visit.
+    resume_cursor: Cell<usize>,
     /// The marked slots whose receive is owed one `RecvArm` (ADR-0196
     /// A1.3): a pump's `QUIT` and the stop's mark have no loop context to
     /// push it, so RESPOND pushes it for each key still `Flushing` `Open`.
@@ -804,13 +611,15 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     table: Cell<&'static inf_wire::TableIndex>,
     /// Fabric-apply staged prefetch (M2.5 Phase H, ADR-0005 shape): FABRIC-IN
     /// stages drained applies, prefetches the whole batch's store lines, then
-    /// executes. Off by default until its binding A/B (`--fabric-apply-prefetch`).
+    /// executes. `ServerPlane::new` leaves it off; `infinityd` turns it on by
+    /// default (ADR-0030), and the simulator runs with it off.
     apply_prefetch: Cell<bool>,
     /// Parse-batch staged prefetch (M2.5 Phase H, the ADR-0029 second lever —
     /// the same ADR-0005 shape on the client parse loop's local fast path):
     /// PARSE stages fast-path commands (flat copy + hash + probe-line
-    /// prefetch), then executes the batch in parse order. Off by default
-    /// until its binding A/B (`--parse-batch-prefetch`).
+    /// prefetch), then executes the batch in parse order. `ServerPlane::new`
+    /// leaves it off; `infinityd` turns it on by default (ADR-0033), and in
+    /// the simulator only the index-build scenario's parse-stage entry does.
     parse_prefetch: Cell<bool>,
     /// Commands the parse stage executed, cumulative per boot, population
     /// this cell: the engagement count of a test that drives that entry.
@@ -844,11 +653,6 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     pub(crate) blind_overwrite_ceiling: Cell<bool>,
 }
 
-/// Commands queued behind an active pump before recv is disarmed (bounded
-/// everything — the backpressure watermark).
-const PENDING_HIGH_WATER: usize = 1024;
-/// Re-arm recv once the queue drains to this.
-const PENDING_LOW_WATER: usize = 64;
 /// Max fabric ops drained per FABRIC-IN step (bounded drain).
 const FABRIC_DRAIN_MAX: usize = 1024;
 /// The frames one FABRIC-IN drain at [`FABRIC_DRAIN_MAX`] can return, the
@@ -872,7 +676,7 @@ const REPLY_POOL_MAX: usize = 4096;
 const REPLY_POOL_BUF_CAP: usize = 4096;
 /// Deferred-command pool bounds (`OwnedCmd` flat buffers), mirroring the
 /// reply pool: the queue depth behind an active pump is bounded by
-/// `PENDING_HIGH_WATER` per connection, and buffers recycle at dispatch.
+/// `CONN_QUEUE_ENTRIES_HIGH_WATER` per connection, and buffers recycle at dispatch.
 const CMD_POOL_MAX: usize = 4096;
 const CMD_POOL_BUF_CAP: usize = 4096;
 /// Argv views for dispatch live on the stack up to this arity (M2.5
@@ -1373,6 +1177,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 inbox_takes: Cell::new(0),
                 reader_waiters,
                 reader_waiting: Cell::new(0),
+                resume_owed: Cell::new(false),
+                resume_cursor: Cell::new(0),
                 mark_rearms: RefCell::new(Vec::new()),
                 control: RefCell::new(None),
                 ddl_waiters,
@@ -1501,7 +1307,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let anchor = self.shared.wall_anchor();
         self.boot = Some(BootRecovery {
             // Loop-resident boots defer boot-metadata fsyncs into driver
-            // barriers (M2.5-S01): ready never blocks on the device.
+            // barriers (M2.5-S01), so those do not hold ready; blocking syncs
+            // remain on the boot path, among them the checkpoint cell's
+            // direct-I/O probe, the re-seal of an unsealed tier file, a dropped
+            // namespace's residue sweep, and a tiered replay's file creates,
+            // barriers and seals.
             rec: Recovery::new(
                 fs.clone(),
                 cell_id,
@@ -1777,8 +1587,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// tier row), spawn compaction read chains, drain the dropped
     /// namespaces' owners, and drain queued cold-read intents into
     /// `IoOp::TierRead`s — once per reactor iteration (the S10 admission
-    /// rule). Zero-cost when no tiered namespace was ever created: one
-    /// `None` check.
+    /// rule). A cell that is not durable pays one `None` check. A durable cell
+    /// always holds a `TierCell`: with no tiered namespace it takes the
+    /// directory pass, reads its held positions and returns.
     fn tier_maintain(&mut self, cx: &mut LoopCx<'_>) {
         use crate::tier_cell::TaskRoom;
         /// The plane's flush admission: a short borrow of the durable
@@ -2281,7 +2092,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let parser_limits = self.shared.parser_limits.get();
         let node = Rc::clone(&self.shared.node);
         let now_ms = cx.now.as_millis();
-        let inserted = tasks::admit_conn(cx.executor, &self.shared, |pump| {
+        let inserted = tasks::admit_conn(cx.executor, &self.shared, |pump, queue| {
             let conn_cx = ConnCx {
                 proto: Protocol::Resp2,
                 id: 0,
@@ -2294,13 +2105,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 node,
                 close_requested: Cell::new(false),
             };
-            Conn::admitted(pump, conn_cx, Link::new(fd, now_ms), ConnParser::new(parser_limits))
+            let link = Link::new(fd, now_ms);
+            Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits))
         });
         let Some(key) = inserted else {
             // Admission bound (batch 12): the slab is full below
-            // the token slot width, or the `conn` class is full (a closed
-            // connection's pump still ending holds its task) — the same
-            // refusal as the `maxclients` share.
+            // the token slot width, the `conn` class is full (a closed
+            // connection's pump still ending holds its task), or the
+            // allocator refused the queue — the same refusal as the
+            // `maxclients` share.
             self.refuse_accept(cx, fd);
             return;
         };
@@ -2375,7 +2188,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.blind_overwrite_ceiling.set(on);
     }
 
-    /// Live connections (tests, stats).
     /// Begins the graceful stop (ADR-0124 D2); idempotent. From the next
     /// MAINTAIN on, accepts are closed unanswered, every connection
     /// flushes and closes, a durable cell takes its stop checkpoint and
@@ -2858,6 +2670,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.push_close(cx, key, fd);
     }
 
+    /// `key`'s stash took no more bytes (ADR-0229 D7): the connection closes
+    /// unanswered, or, at a slot already closing, its reader alone ends. The
+    /// commands read before run.
+    fn close_on_stash(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
+        self.close_at_once(cx, key);
+        let owed = self.shared.with_conn(key, |conn| conn.mark(self.shared.step_at(key)));
+        debug_assert_ne!(owed, Some(true), "a closing slot holds no receive to arm");
+    }
+
     /// The peer of `key` is gone (a receive or send error): the slot's one
     /// `Close` goes out, its `Peer` parser kept for the entries reaped
     /// before the error.
@@ -3018,8 +2839,8 @@ pub use wire_rig::{BenchRig, RigObserver};
 mod capacity_tests;
 
 #[cfg(test)]
-#[path = "recv_arm_tests.rs"]
-mod recv_arm_tests;
+#[path = "reader_tests.rs"]
+mod reader_tests;
 
 #[cfg(test)]
 #[path = "window_tests.rs"]

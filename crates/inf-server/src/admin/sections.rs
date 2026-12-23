@@ -1,6 +1,10 @@
 //! `INFO` — the section renderers. Scope trap (documented, measured):
-//! the Memory section is a node fold, Tiering/Persistence/Tripwires/Caps
-//! are cell-scope; a reader multiplies by cells before comparing to RSS.
+//! the Memory section is a node fold when the node has a memory board, and
+//! says so in `memory_scope`; Tiering, Tripwires and Caps are cell-scope;
+//! Persistence is cell-scope except the values it renders from node state,
+//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones` and
+//! the `recover_node_tier_` fields. A reader multiplies the cell-scope fields
+//! by cells before comparing to RSS.
 
 use super::*;
 use inf_foundation::bounded::{CapFill, CensusPhase};
@@ -432,6 +436,8 @@ fn stats_section(
     // ADR-0123 A2, ADR-0196: a close's drain (cell scope).
     push(text, &format!("closed_queue_commands:{}", node.closed_queue_commands.get()));
     push(text, &format!("closed_reader_entries:{}", node.closed_reader_entries.get()));
+    push(text, &format!("closed_reader_resumes:{}", node.closed_reader_resumes.get()));
+    push(text, &format!("draining_reader_quits:{}", node.draining_reader_quits.get()));
     push(text, &format!("reader_take_waits:{}", node.reader_take_waits.get()));
     let dropped = node.flushing_deliveries_dropped.get();
     push(text, &format!("flushing_deliveries_dropped:{dropped}"));
@@ -478,6 +484,29 @@ fn cpu_section(text: &mut String, node: &NodeInfo) {
     push(text, &format!("used_cpu_sys:{sys:.6}"));
     push(text, &format!("used_cpu_user:{user:.6}"));
     text.push_str("\r\n");
+}
+
+/// The connections' readers under ADR-0229 D7 (cell scope, `# Tripwires`).
+fn push_readers(text: &mut String, node: &NodeInfo) {
+    // Receives disarmed at a queue's high water, the readers' stops, the
+    // most bytes a stopped one kept, the bytes its stash's growth moved, the
+    // most a parser carried, the queues' reserve and its refusals, and the
+    // passes that resume them (ADR-0229 D7; cell scope).
+    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
+    push(text, &format!("conn_stops:{}", node.conn_stops.get()));
+    push(text, &format!("conn_stash_bytes_max:{}", node.conn_stash_bytes_max.get()));
+    push(text, &format!("conn_stash_bytes_moved:{}", node.conn_stash_bytes_moved.get()));
+    push(text, &format!("conn_stash_closes:{}", node.conn_stash_closes.get()));
+    push(text, &format!("conn_stash_alloc_refused:{}", node.conn_stash_alloc_refused.get()));
+    push(text, &format!("conn_carry_bytes_max:{}", node.conn_carry_bytes_max.get()));
+    push(text, &format!("conn_queue_reserved_bytes:{}", node.conn_queue_reserved_bytes.get()));
+    push(text, &format!("conn_queue_refused:{}", node.conn_queue_refused.get()));
+    push(text, &format!("resume_passes:{}", node.resume_passes.get()));
+    push(text, &format!("resume_laps:{}", node.resume_laps.get()));
+    push(text, &format!("resume_visits:{}", node.resume_visits.get()));
+    push(text, &format!("resume_pass_bytes_max:{}", node.resume_pass_bytes_max.get()));
+    push(text, &format!("resume_owed_parks:{}", node.resume_owed_parks.get()));
+    push(text, &format!("resume_park_vetoes:{}", node.resume_park_vetoes.get()));
 }
 
 /// `INFO` — the tripwires lines.
@@ -551,10 +580,7 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
-    // Receives disarmed at a queue's high water, and due re-arms withdrawn
-    // over it (ADR-0212 D7; cell scope).
-    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
-    push(text, &format!("conn_rearms_withdrawn:{}", node.conn_rearms_withdrawn.get()));
+    push_readers(text, node);
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));
@@ -1453,15 +1479,14 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
 /// `INFO tiering` — this cell's slice of the M4 tiered-storage surface.
 ///
 /// Two shapes, deliberately: cell-aggregate `tiering_*` fields (the
-/// §3.3 degenerate-case contract — on a node with no durable-tiered
-/// namespace **every one of them is identically zero**, which the
-/// `inf-bench` m4 rows assert as a release blocker), and one
-/// `tiering_ns<id>:` line per tiered namespace carrying the watermarks,
-/// the budget, the M4-S13 write counters, and the M4-S16 write
-/// amplification. Per-namespace is not a nicety: a blended node-wide
-/// number hides a runaway tiered namespace behind a quiet one, which is
-/// why the ratio is per namespace and the only aggregate of it is a
-/// maximum.
+/// degenerate-case contract: the `inf-bench` m4 rows assert, as a release
+/// blocker, that the fields their list names read zero on a node with no
+/// durable-tiered namespace), and one `tiering_ns<id>:` line per tiered
+/// namespace carrying the watermarks, the budget, the M4-S13 write counters,
+/// and the M4-S16 write amplification. Per-namespace is not a nicety: a
+/// blended node-wide number hides a runaway tiered namespace behind a quiet
+/// one, which is why the ratio is per namespace and the only aggregate of it
+/// is a maximum.
 fn tiering_section(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // M4-S03: tiering code-path counters (this cell's slice), one group
     // of lines per story; each helper reads the counters it renders.

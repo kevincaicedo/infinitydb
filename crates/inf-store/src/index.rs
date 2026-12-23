@@ -1122,7 +1122,8 @@ impl<M: SlotMode> Index<M> {
     /// tables return the sidecar hash and never touch a record (a
     /// cold-address record read inside grow would be a disk walk — the
     /// §3.3 index-only rule).
-    /// M0 is stop-and-copy; M1 replaces this with split-order increments.
+    /// Growth is stop-and-copy: one synchronous pass allocates the new table
+    /// and reinserts every entry.
     pub fn grow(&mut self, mut hash_of: impl FnMut(M::Addr, u64) -> u64) {
         // Tombstone-heavy tables rehash at the same size (recycle), others double.
         let new_capacity =

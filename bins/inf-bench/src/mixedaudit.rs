@@ -420,8 +420,9 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
 
     // The tiered dataset has to exist before anything can read it cold.
     // A fill converges rather than benchmarks: the durable admission path
-    // answers typed refusals under sustained pipelined SETs, so the fill
-    // is checked on DBSIZE, not on its own error count (the S22 lesson).
+    // answers typed refusals under sustained pipelined SETs, so the fill's
+    // error count is reported, not judged. Nothing checks that the fill
+    // converged: no `DBSIZE` is issued.
     println!(
         "== mixed-audit: tiered fill ({TIER_KEYS} keys x {TIER_VALUE} B = 10x {TIER_MEM_BUDGET}) =="
     );
@@ -652,15 +653,15 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     let fine = "FineHistogram (256 sub-buckets/octave, <=0.391%)";
     let coarse = "LogHistogram (32 sub-buckets/octave, <=3.125%)";
     push(&leg_line("cache solo", &cache_solo, fine));
-    push(&leg_line("document solo", &doc_solo, fine));
-    push(&leg_line("tiered solo", &tier_solo, coarse));
+    push(&leg_line("document solo", &doc_solo, coarse));
+    push(&leg_line("tiered solo", &tier_solo, fine));
     push(&leg_line("cache mixed", &cache_mixed, fine));
-    push(&leg_line("document mixed", &doc_mixed, fine));
-    push(&leg_line("tiered mixed", &tier_mixed, coarse));
+    push(&leg_line("document mixed", &doc_mixed, coarse));
+    push(&leg_line("tiered mixed", &tier_mixed, fine));
     push("");
     push(&format!(
         "Tiered fill: {} keys at {:.0} sets/s, {} error replies (typed durable admission \
-         backpressure is a refusal, not a loss — the fill is checked on convergence).",
+         backpressure is a refusal, not a loss; the fill's convergence is not checked).",
         TIER_KEYS, tier_fill.ops_per_sec, tier_fill.errors
     ));
     push("");

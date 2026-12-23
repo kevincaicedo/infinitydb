@@ -103,7 +103,9 @@ pub const MANIFEST_EPOCH_V3: u32 = 3;
 /// is a 256 TiB cell log — corruption, not configuration.
 const MAX_SEGMENTS: usize = 1 << 20;
 /// Defensive bounds on tier sections (namespaces per cell) and files per
-/// namespace: 2²⁰ files × 1 GiB is a 1 EiB tier — corruption.
+/// namespace, refused at decode; a tier file is sized by its namespace's ring,
+/// at most 1 GiB, so the file bound is a decode limit, not a size no
+/// configuration reaches.
 const MAX_TIER_NS: usize = 1 << 16;
 const MAX_TIER_FILES: usize = 1 << 20;
 /// Logical addresses are 48-bit (§3.2 freeze).

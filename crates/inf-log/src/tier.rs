@@ -1086,9 +1086,11 @@ pub(crate) struct QueuedSeal<File> {
     pub(crate) confirmed_len: u64,
 }
 
-/// The one device-write funnel — every data byte reaches the fd here
-/// (batch flushes and partial tail frames alike), so the D6 write fault
-/// points cover the whole write surface.
+/// The seam drive's device-write funnel: every data byte the seam drive writes
+/// reaches the fd here (batch flushes and partial tail frames alike), so the
+/// D6 write fault points cover the seam drive. The server's reactor drive
+/// writes tier files through the driver; of the write and sync points it fires
+/// only `tier_fsync_err` and `tier_write_nospace`, at completion.
 fn device_write<File: SegmentFile>(file: &mut File, offset: u64, bytes: &[u8]) -> io::Result<()> {
     // ADR-0063 D4 `tier_write_nospace`: the device refuses the
     // allocation — no byte lands, the write fails `StorageFull`-typed.

@@ -1,5 +1,7 @@
-//! Injected randomness (L7): cells and the simulator draw entropy through
-//! this seam only, so every run is seed-replayable.
+//! Injected randomness (L7): the seam the simulator, its disk, `inf-bench` and
+//! the fault registry draw entropy through. A cell's own draws do not cross it:
+//! the SplitMix64 step is written out in `inf-store`'s eviction state,
+//! `inf-server`'s executor and `infinityd`'s run-id derivation.
 
 pub trait Entropy {
     fn next_u64(&mut self) -> u64;

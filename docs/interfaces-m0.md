@@ -301,7 +301,8 @@ impl Arena {
 > issues nothing; a re-arm while its receive is being cancelled waits for
 > both completions, and `Closed` follows the completions of every op the
 > close cancelled and of their cancellations. The ring's completion queue
-> is sized from the shares.
+> is 1,024 entries; a completion past it waits in the kernel, in order, for
+> the next entry.
 
 > (edition-2024 keyword), the Pin-sound `PollImmediate` shape,
 > `FabricGate<V>`, `submit_stats()`/`performance_tier`, fallible
@@ -455,9 +456,12 @@ impl Arena {
 > and returns `ColdReceipt`, not `()`; and `enqueue` takes the tiered
 > lifetime its pin key names. The three notes above summarize it. Built:
 > the two limits, `record_completion`'s signature, the `before_execute`
-> delivery with its park veto, the stored readiness and the identity pairs
-> with `ColdRefused::IdentityExhausted`. Not yet built: `enqueue`'s
-> lifetime argument, the preparation budget in `drain` and
+> delivery with its park veto, the stored readiness, the identity pairs
+> with `ColdRefused::IdentityExhausted`, and the lifetime in the pin key:
+> `enqueue` and `inflight_on` take a `PinKey`, made of a `LifetimeId` (the
+> namespace's `NsId`) and a `TierFileId` by its one constructor, and
+> `ColdDone::key` answers it where `ColdDone::file` answered the number.
+> Not yet built: the preparation budget in `drain` and
 > `drain_budgeted`, `ColdWait`'s cancellation notice, the retry timer and
 > the fixed storage.
 
@@ -1321,7 +1325,7 @@ sentence as "typed error on every command").
 /// {slot:24, gen:32} (the completion-token model); local commands execute
 /// synchronously (L6 fast path); remote-key commands run on a
 /// per-connection ordered pump future (FabricGate replies, WaitList credit
-/// backpressure, RecvDisarm past 1024 queued). Cross-cell = whole-argv
+/// backpressure, parse stopped and RecvDisarm at 1024 queued or 1 MiB). Cross-cell = whole-argv
 /// Op::Apply returning raw RESP bytes; DEL/EXISTS split per key (typed Int).
 pub struct ServerPlane<O: PlaneObserver + 'static = NoopObserver>;
 impl ServerPlane<O> {

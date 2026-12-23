@@ -185,3 +185,13 @@ tier = "node"
 platform = "linux"
 test = "inf-server::node_e2e::ql_stream_cancel::a_page_broken_after_its_stream_opened_answers_its_line_and_serves_the_next"
 expect = "stream-cancelled-line-alone"
+
+# A stopped connection whose kept bytes the allocator refuses (ADR-0229 D7):
+# it closes unanswered, the commands read before its stop run, and the next
+# connection is served.
+[[row]]
+point = "conn_stash_reserve_fail"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::stash_refused::a_refused_stash_closes_its_connection_and_the_commands_before_the_stop_run"
+expect = "stash-refused-closes-queue-ran"

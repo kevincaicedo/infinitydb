@@ -66,15 +66,10 @@ impl Server {
     /// fresh connection lands on either.
     fn spawn(dir: &Path) -> Server {
         let stderr = dir.join("stderr");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", &CELLS.to_string()])
+            .on_free_port()
+            .args(["--cells", &CELLS.to_string()])
             .args(["--accept-handoff", "on", "--device-probe", "off", "--data-dir"])
             .arg(dir)
             .stdout(Stdio::null())

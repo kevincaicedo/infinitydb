@@ -63,15 +63,10 @@ impl Server {
     /// One cell, no device probe.
     fn spawn(dir: &Path) -> Server {
         let stderr = dir.join("stderr");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", "1", "--device-probe", "off", "--data-dir"])
+            .on_free_port()
+            .args(["--cells", "1", "--device-probe", "off", "--data-dir"])
             .arg(dir)
             .stdout(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))

@@ -115,3 +115,16 @@ pub(crate) fn pushed(data: &StableBytes) -> Vec<u8> {
     // this address and unmodified for this read, which ends in the copy.
     unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len() as usize) }.to_vec()
 }
+
+#[cfg(test)]
+pub(crate) mod landing {
+    /// Lands `bytes` in a cold read's buffer as the driver would, for a test
+    /// rig that holds the op in the driver's place.
+    pub(crate) fn land_read(buf: &inf_runtime::StableBytesMut, bytes: &[u8]) {
+        assert!(bytes.len() <= buf.len() as usize, "the read overruns its window");
+        // SAFETY: the pool's buffer stays leased to the op until the rig
+        // records its completion, so it is live and nothing else reads or
+        // writes it; the copy stays inside the op's window (asserted above).
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len()) }
+    }
+}

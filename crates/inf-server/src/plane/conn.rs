@@ -6,9 +6,13 @@ use core::num::NonZeroU64;
 
 use super::*;
 
+mod queue;
+mod reader;
 mod slot;
 
-pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, RecvArm, SlotMut, StepAt};
+pub(super) use queue::{ConnQueue, HeldCmd, Queued, Taken};
+pub(super) use reader::{Reader, Received, ResumeAt, ResumeFeed, ResumeSpend, StashRefusal};
+pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, SlotMut, StepAt};
 use slot::{Slot, end_reader};
 
 /// Owned fabric outcome (decoded outcomes borrow ring slots; gate values
@@ -110,15 +114,24 @@ impl OwnedCmd {
 
 // ---- connection entry --------------------------------------------------------
 
-/// RESPOND's reading of a connection's receive (ADR-0212 D7).
-pub(super) enum DueArm {
-    /// Due, its queue below both high waters: the descriptor whose
-    /// `RecvArm` goes out.
-    Arm(RawFd),
-    /// Due, its queue at a high water again: left disarmed, nothing pushed.
-    Withdrawn,
-    /// Armed, disarmed and not yet due, or no receive.
-    NotDue,
+/// What a connection's head waits for: its oldest dispatched command not
+/// fully emitted, else its next queued one (ADR-0229 D10). `timeout` reads it
+/// in [`Conn::idleness`]. The pump writes `None` and `Destination` as it
+/// sleeps on them, and the take that wakes it writes `Server`, so a running
+/// pump and each of its other waits read `Server` with no write of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HeadWait {
+    /// Nothing: the pump read the queue empty with nothing pending and
+    /// parked. Whoever queues a command for it, or moves its slot, wakes it
+    /// by id.
+    None,
+    /// The server: the pump runs and owns the connection's execution order,
+    /// or waits on anything but its client.
+    Server,
+    /// The client's read: the head stream's chunk is in `out`, and its next
+    /// step waits for those bytes to leave. RESPOND's take wakes the pump
+    /// once they did, or `Closed`'s.
+    Destination,
 }
 
 /// A connection's slab entry: its context, its queue and its pump, which
@@ -132,10 +145,11 @@ pub(super) struct Conn {
     /// The connection's pump (ADR-0177 D2), made at its admission; it
     /// lives until the connection's slot retires.
     pub(super) pump: TaskId,
-    /// The pump read the queue empty with nothing pending and parked:
-    /// whoever queues a command for it, or moves its slot, wakes it by id.
-    /// While clear, the pump owns the connection's execution order.
-    pub(super) pump_parked: bool,
+    /// What the connection's head waits for, which `timeout` judges by.
+    /// Private to this file, so the plane cannot write a wait of the
+    /// server's as the client's: its writers are [`Conn::park_idle`],
+    /// [`Conn::stream_sent`] and [`Conn::take_pump`].
+    head: HeadWait,
     /// Remote-publish sequence (ADR-0101 D1): a subscribed connection's
     /// forwarded `PUBLISH` carries `(key, seq)` so the owner's fan leg
     /// back to this cell can pair the publisher's own frames with its
@@ -187,7 +201,7 @@ pub(super) struct Link {
     pub(super) fd: RawFd,
     /// Staged reply bytes awaiting RESPOND, one reply opened at a time.
     /// Private to this file, so the writers are [`Conn::emit`],
-    /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
+    /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_target`] lends PARSE, and a
     /// test's [`Link::test_reply`] (ADR-0218 D1).
     out: ReplyStream,
     /// The bytes of `out` still to leave before a stream's copied chunk
@@ -215,7 +229,7 @@ pub(super) struct Link {
     /// send issued and each send completed. One store per buffer and per
     /// send, never per command; [`Link::new`] seeds it at admission and
     /// [`Link::touch`] is its one writer after admission.
-    last_active_ms: u64,
+    pub(super) last_active_ms: u64,
     /// The publisher's own frames a tagged fan leg delivered, keyed by
     /// sequence; the pump emits each right after that publish's count
     /// reply (ADR-0101 D3/D4). Bounded by the in-flight window and empty
@@ -415,11 +429,12 @@ pub(super) enum Sink<'a> {
     Dropped(&'a mut ReplyStream),
 }
 
-/// One inbox entry's parse: the slot's parser and context, the sink, and
-/// what PARSE asks of the slot beside them.
+/// One feed's target: the slot's reader and context, the queue PARSE defers
+/// to, the sink, and what PARSE asks of the slot beside them.
 pub(super) struct ParseTarget<'a> {
-    pub(super) parser: &'a mut ConnParser,
+    pub(super) reader: &'a mut Reader,
     pub(super) cx: &'a mut ConnCx,
+    pub(super) queue: &'a mut ConnQueue,
     pub(super) sink: Sink<'a>,
     /// The pump owes the connection a reply, or holds a command of it.
     pub(super) pump_busy: bool,
@@ -546,12 +561,20 @@ pub(super) enum RunOut {
 
 impl Conn {
     /// The one constructor: an admitted connection, its receive armed.
-    pub(super) fn admitted(pump: TaskId, cx: ConnCx, link: Link, parser: ConnParser) -> Conn {
+    pub(super) fn admitted(
+        pump: TaskId,
+        cx: ConnCx,
+        queue: ConnQueue,
+        link: Link,
+        parser: ConnParser,
+    ) -> Conn {
         Conn {
             cx,
-            queue: ConnQueue::default(),
+            queue,
             pump,
-            pump_parked: false,
+            // Its pump has not run: the server owes the connection its
+            // first read of the queue.
+            head: HeadWait::Server,
             publish_seq: 0,
             streams: ConsumerStreams::new(),
             reserving: None,
@@ -623,14 +646,16 @@ impl Conn {
         (drifted, received, reserved)
     }
 
+    /// The entry's bytes and the heap's it holds, but its queue's reserve
+    /// (`conn_queue_reserved_bytes`), whose resident pages it does not count.
     pub(super) fn state_bytes(&self) -> usize {
         let slot = match self.slot() {
-            ConnSlot::Active { link, parser, .. } => link.bytes() + parser.buffered(),
+            ConnSlot::Active { link, reader } => link.bytes() + reader.state_bytes(),
             ConnSlot::Flushing { link, stream: PeerStream::Ended { by } } => {
-                link.bytes() + by.buffered()
+                link.bytes() + by.state_bytes()
             }
             ConnSlot::Flushing { link, stream: PeerStream::Open } => link.bytes(),
-            ConnSlot::Closing { by } | ConnSlot::Draining { by } => by.buffered(),
+            ConnSlot::Closing { by } | ConnSlot::Draining { by } => by.state_bytes(),
         };
         size_of::<Conn>()
             + slot
@@ -690,11 +715,14 @@ impl Conn {
     }
 
     /// Whether the copied chunk's bytes left `out`, or the slot stopped
-    /// sending: the receiver is then free and the stream Idle.
+    /// sending: the receiver is then free and the stream Idle. While they
+    /// have not, the head waits on the client's read.
     pub(super) fn stream_sent(&mut self) -> bool {
         if self.slot.parts().link().is_some_and(|link| link.chunk_left.is_some()) {
+            self.head = HeadWait::Destination;
             return false;
         }
+        debug_assert_eq!(self.head, HeadWait::Server, "the take that woke the pump wrote it");
         self.streams.sent();
         true
     }
@@ -753,15 +781,13 @@ impl Conn {
     }
 
     /// PARSE's one match on an entry's slot (ADR-0196 D1, D2, A1.1): the
-    /// parser and the sink of a slot that holds one, `None` for a slot that
+    /// reader and the sink of a slot that holds one, `None` for a slot that
     /// releases the entry. An active or half-closed slot lends its `out`
-    /// only while its pump is parked, owing nothing, and its received buffer
-    /// stores `timeout`'s clock (ADR-0193 D2); a closing or draining parser
-    /// renders into a recycled sink, made by `make_sink`.
-    pub(super) fn parse_sink<'a>(
+    /// only while its pump is parked, owing nothing. A closing or draining
+    /// reader renders into a recycled sink, made by `make_sink`.
+    pub(super) fn parse_target<'a>(
         &'a mut self,
         dropped_out: &'a mut Option<ReplyStream>,
-        now: Nanos,
         make_sink: impl FnOnce() -> ReplyStream,
     ) -> Option<ParseTarget<'a>> {
         // Canary: PARSE releases a `Peer` entry unparsed, flushing or closing.
@@ -774,29 +800,43 @@ impl Conn {
         if let ConnSlot::Draining { .. } = self.slot() {
             return None;
         }
-        // While the pump is not parked it owns the connection's order:
-        // every command defers behind what it holds.
-        let pump_busy = !self.pump_parked;
-        let (parser, sink, draining) = match self.slot.parts() {
-            SlotMut::Active { link, parser, recv: _ }
-            | SlotMut::Ended { link, by: ClosedBy::Peer { parser, taken_at: _ } } => {
-                link.touch(now);
+        // A pump that is not parked idle owns the connection's order: every
+        // command defers behind what it holds.
+        let pump_busy = self.head != HeadWait::None;
+        let (reader, sink, draining) = match self.slot.parts() {
+            SlotMut::Active { link, reader }
+            | SlotMut::Ended { link, by: ClosedBy::Peer { reader, taken_at: _ } } => {
                 // Canary: the output is lent whatever the pump owes.
                 let lent = !pump_busy || cfg!(inf_canary_parse_reply_around_queue);
-                (parser, if lent { Sink::Out(&mut link.out) } else { Sink::Owed }, false)
+                (reader, if lent { Sink::Out(&mut link.out) } else { Sink::Owed }, false)
             }
-            SlotMut::Closing { by: ClosedBy::Peer { parser, .. } } => {
-                (parser, Sink::Dropped(dropped_out.insert(make_sink())), false)
+            SlotMut::Closing { by: ClosedBy::Peer { reader, .. } } => {
+                (reader, Sink::Dropped(dropped_out.insert(make_sink())), false)
             }
-            SlotMut::Draining { by: ClosedBy::Peer { parser, .. } } => {
-                (parser, Sink::Dropped(dropped_out.insert(make_sink())), true)
+            SlotMut::Draining { by: ClosedBy::Peer { reader, .. } } => {
+                (reader, Sink::Dropped(dropped_out.insert(make_sink())), true)
             }
             SlotMut::Open { .. }
             | SlotMut::Ended { by: ClosedBy::Plane, .. }
             | SlotMut::Closing { by: ClosedBy::Plane }
             | SlotMut::Draining { by: ClosedBy::Plane } => return None,
         };
-        Some(ParseTarget { parser, cx: &mut self.cx, sink, pump_busy, draining })
+        let Conn { cx, queue, .. } = self;
+        Some(ParseTarget { reader, cx, queue, sink, pump_busy, draining })
+    }
+
+    /// A received buffer stores `timeout`'s clock at an active or
+    /// half-closed slot (ADR-0193 D2), parsed or kept.
+    pub(super) fn touch_link(&mut self, now: Nanos) {
+        match self.slot.parts() {
+            SlotMut::Active { link, .. } | SlotMut::Ended { link, by: ClosedBy::Peer { .. } } => {
+                link.touch(now)
+            }
+            SlotMut::Open { .. }
+            | SlotMut::Ended { by: ClosedBy::Plane, .. }
+            | SlotMut::Closing { .. }
+            | SlotMut::Draining { .. } => {}
+        }
     }
 
     /// The one push writer (ADR-0218 D1): one frame into an active slot's
@@ -814,7 +854,7 @@ impl Conn {
             SlotMut::Active { link, .. } => {
                 // Canary: the push waits behind the replies the pump owes.
                 #[cfg(inf_canary_push_hold_behind_pending)]
-                if !self.pump_parked {
+                if self.head != HeadWait::None {
                     let mut held = OpenReply::new(Vec::new());
                     write(MessageFrame { out: held.reply(), proto });
                     link.held_push.push(held.finish());
@@ -854,96 +894,132 @@ impl Conn {
         Some(link.self_push.swap_remove(at).1)
     }
 
-    /// Queues the commands one buffer deferred. An active slot whose queue
-    /// reached either high water, its count's or its bytes' (ADR-0212 D7),
-    /// disarms its receive: returns the descriptor
-    /// whose `RecvDisarm` goes out. No other state holds a receive to
-    /// disarm, so a `Peer` parser's queue grows only by the bytes read
-    /// before its end.
-    pub(super) fn enqueue(&mut self, deferred: Vec<Queued>) -> Option<RawFd> {
-        self.queue.extend(deferred);
+    /// The queue admits no frame: the reader stops where it is (ADR-0229
+    /// D7). Returns the descriptor whose `RecvDisarm` goes out, once a stop
+    /// of an active slot's open reader: a resuming one's receive is
+    /// disarmed, and no other state holds a receive.
+    pub(super) fn stop_reader(&mut self) -> Option<RawFd> {
         match self.slot.parts() {
-            SlotMut::Active { link, recv, .. }
-                if *recv == RecvArm::Armed && self.queue.at_high_water() =>
-            {
-                *recv = RecvArm::Disarmed;
-                Some(link.fd)
-            }
-            SlotMut::Active { .. }
-            | SlotMut::Open { .. }
+            SlotMut::Active { link, reader } => reader.stop().then_some(link.fd),
+            other @ (SlotMut::Open { .. }
             | SlotMut::Ended { .. }
             | SlotMut::Closing { .. }
-            | SlotMut::Draining { .. } => None,
+            | SlotMut::Draining { .. }) => {
+                let _ = other.reader().map(Reader::stop);
+                None
+            }
         }
     }
 
-    /// A held command's bytes leave the queue's account (ADR-0212 D7); a
-    /// disarmed receive whose queue is now at both low waters re-arms at
-    /// RESPOND. The command returns for recycling.
-    pub(super) fn release_held(&mut self, held: HeldCmd) -> OwnedCmd {
+    /// The pass fed every byte the reader held: it is open. Returns the
+    /// descriptor whose `RecvArm` goes out, an active slot's: the one place
+    /// a stopped connection's receive is armed again.
+    pub(super) fn open_reader(&mut self) -> Option<RawFd> {
+        match self.slot.parts() {
+            SlotMut::Active { link, reader } => {
+                debug_assert!(
+                    !self.queue.at_high_water(),
+                    "a receive armed with its queue at a high water"
+                );
+                reader.ran_out();
+                Some(link.fd)
+            }
+            // Canary: a half-closed slot's reader that ran out arms its receive.
+            #[cfg(inf_canary_resume_rearms_after_eof)]
+            SlotMut::Ended { link, by: ClosedBy::Peer { reader, .. } } => {
+                reader.ran_out();
+                Some(link.fd)
+            }
+            other @ (SlotMut::Open { .. }
+            | SlotMut::Ended { .. }
+            | SlotMut::Closing { .. }
+            | SlotMut::Draining { .. }) => {
+                let _ = other.reader().map(Reader::ran_out);
+                None
+            }
+        }
+    }
+
+    /// Whether the cell's resume pass has this connection's reader to parse.
+    pub(super) fn is_resuming(&mut self) -> bool {
+        self.slot.parts().reader().is_some_and(|reader| reader.is_resuming())
+    }
+
+    /// A held command's bytes leave the queue's account (ADR-0229 D7), which
+    /// may resume its reader. The command returns for recycling.
+    pub(super) fn release_held(
+        &mut self,
+        held: HeldCmd,
+        resume_owed: &Cell<bool>,
+        node: &NodeInfo,
+    ) -> OwnedCmd {
         let cmd = self.queue.release(held);
-        self.rearm_if_low();
+        self.resume_if_low(resume_owed, node);
         cmd
     }
 
-    /// A disarmed receive whose queue is at both low waters is due to
-    /// re-arm; RESPOND pushes it.
-    pub(super) fn rearm_if_low(&mut self) {
-        let low = self.queue.at_low_water();
-        if let SlotMut::Active { recv, .. } = self.slot.parts()
-            && *recv == RecvArm::Disarmed
-            && low
+    /// The pump's pop or release that leaves the queue at both low waters
+    /// resumes a stopped reader and owes the cell a resume pass: the one
+    /// place either happens.
+    pub(super) fn resume_if_low(&mut self, resume_owed: &Cell<bool>, node: &NodeInfo) {
+        // Canary: a stopped reader is never made Resuming.
+        if self.queue.at_low_water()
+            && !cfg!(inf_canary_reader_never_resumes)
+            && let Some(reader) = self.slot.parts().reader()
+            && reader.resume()
         {
-            *recv = RecvArm::RearmDue;
+            // Canary: the reader resumes and no pass is owed.
+            resume_owed.set(!cfg!(inf_canary_resume_pass_unowed));
+            // A reader outside an active slot is one whose stream ended.
+            let ended = u64::from(!matches!(self.slot(), ConnSlot::Active { .. }));
+            node.closed_reader_resumes.set(node.closed_reader_resumes.get() + ended);
         }
     }
 
-    /// RESPOND's arm of a due receive (ADR-0212 D7): a receive is armed only
-    /// below both high waters. A buffer completed before the disarm landed
-    /// may be parsed between the pop that made the receive due and RESPOND,
-    /// and refill the queue; the receive then stays disarmed, nothing is
-    /// pushed, and the next pop at both low waters makes it due again.
-    pub(super) fn arm_due_receive(&mut self) -> DueArm {
-        // Canary: RESPOND arms a due receive without reading its queue, so
-        // a buffer parsed after the pop arms it over the mark.
-        let over = self.queue.at_high_water() && !cfg!(inf_canary_queue_rearm_due_over_mark);
-        match self.slot.parts() {
-            SlotMut::Active { link, recv, .. } if *recv == RecvArm::RearmDue => {
-                if over {
-                    *recv = RecvArm::Disarmed;
-                    return DueArm::Withdrawn;
-                }
-                debug_assert!(
-                    !self.queue.at_high_water(),
-                    "a receive armed with its queue at a high water",
-                );
-                *recv = RecvArm::Armed;
-                DueArm::Arm(link.fd)
-            }
-            SlotMut::Active { .. }
-            | SlotMut::Open { .. }
-            | SlotMut::Ended { .. }
-            | SlotMut::Closing { .. }
-            | SlotMut::Draining { .. } => DueArm::NotDue,
-        }
-    }
-
-    /// The pump to wake, clearing its park flag in the same step.
+    /// The idle-parked pump to wake, its head the server's from this step.
+    /// `None` for a pump that runs or waits on anything else: what it waits
+    /// on wakes it, and it reads its queue then.
     pub(super) fn take_parked_pump(&mut self) -> Option<TaskId> {
-        core::mem::replace(&mut self.pump_parked, false).then_some(self.pump)
+        match self.head {
+            HeadWait::None => Some(self.take_pump()),
+            HeadWait::Server | HeadWait::Destination => None,
+        }
     }
 
     /// The pump `Closed` wakes: a parked one, or one whose stream entry is
     /// out, which waits on its stream and owes its Cancel (ADR-0229 D5).
     pub(super) fn take_close_wake(&mut self) -> Option<TaskId> {
         let parked = self.take_parked_pump();
-        parked.or_else(|| self.streams.out().then_some(self.pump))
+        parked.or_else(|| self.streams.out().then(|| self.take_pump()))
+    }
+
+    /// The pump's idle park, after an empty read of its queue with nothing
+    /// pending: the head waits for nothing until a take.
+    pub(super) fn park_idle(&mut self) {
+        self.head = HeadWait::None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn head(&self) -> HeadWait {
+        self.head
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_head_for_test(&mut self, head: HeadWait) {
+        self.head = head;
+    }
+
+    /// The pump, taken to be woken in this step: its head is the server's
+    /// until it sleeps again.
+    pub(super) fn take_pump(&mut self) -> TaskId {
+        self.head = HeadWait::Server;
+        self.pump
     }
 
     /// The peer's end of stream (ADR-0196 A1.1): an active slot becomes
-    /// `Flushing` `Peer`, keeping its parser for the entries reaped before
-    /// it and its `out` for their replies; nothing is pushed, and the
-    /// receive has ended, so `recv` leaves with `Active`. A marked slot's
+    /// `Flushing` `Peer`, its reader moved whole for the bytes it holds and
+    /// the entries reaped before it, its `out` for their replies; nothing is
+    /// pushed, and the receive has ended. A marked slot's
     /// stream ends (`Open` → `Ended`, no longer a receiver). Returns the
     /// pump to wake, so its empty read runs the run-out.
     pub(super) fn end_of_stream(&mut self, at: StepAt<'_>, inbox_takes: u64) -> Option<TaskId> {
@@ -951,8 +1027,8 @@ impl Conn {
         #[cfg(inf_canary_numsub_close_stays_counted)]
         let at = at.elsewhere();
         let reader_kept = self.step(at, |slot| match slot {
-            ConnSlot::Active { link, parser, recv: _ } => {
-                let by = ClosedBy::Peer { parser, taken_at: inbox_takes };
+            ConnSlot::Active { link, reader } => {
+                let by = ClosedBy::Peer { reader, taken_at: inbox_takes };
                 (ConnSlot::Flushing { link, stream: PeerStream::Ended { by } }, true)
             }
             ConnSlot::Flushing { link, stream: PeerStream::Open } => {
@@ -969,13 +1045,13 @@ impl Conn {
     }
 
     /// The peer is gone (a receive or send error): an active or flushing
-    /// slot becomes `Closing`, its unsent bytes dropped, a `Peer` parser
+    /// slot becomes `Closing`, its unsent bytes dropped, a `Peer` reader
     /// moving with its take count stamped. Returns the descriptor whose
     /// one `Close` goes out; a closing or draining slot returns none.
     pub(super) fn peer_gone(&mut self, at: StepAt<'_>, inbox_takes: u64) -> Option<RawFd> {
         self.step(at, |slot| match slot {
-            ConnSlot::Active { link, parser, recv: _ } => {
-                let by = ClosedBy::Peer { parser, taken_at: inbox_takes };
+            ConnSlot::Active { link, reader } => {
+                let by = ClosedBy::Peer { reader, taken_at: inbox_takes };
                 (ConnSlot::Closing { by }, Some(link.fd))
             }
             ConnSlot::Flushing { link, stream: PeerStream::Open } => {
@@ -996,7 +1072,7 @@ impl Conn {
         // Canary: the immediate close of a flushing slot drops its queue.
         #[cfg(inf_canary_flushing_kill_drops_queue)]
         if let ConnSlot::Flushing { .. } = self.slot() {
-            self.queue = ConnQueue::default();
+            self.queue.drain().for_each(drop);
         }
         // Canary: a kill's close leaves the lists' numbers as they were.
         #[cfg(inf_canary_numsub_kill_stays_counted)]
@@ -1035,7 +1111,8 @@ impl Conn {
             },
             ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => return None,
         };
-        let due = no_parser && link.out_is_empty() && !link.send_inflight && self.pump_parked;
+        let idle = self.head == HeadWait::None;
+        let due = no_parser && link.out_is_empty() && !link.send_inflight && idle;
         due.then_some(link.fd)
     }
 
@@ -1046,6 +1123,10 @@ impl Conn {
     /// caller, which counts the move.
     fn closed(&mut self, at: StepAt<'_>, inbox_takes: u64) -> bool {
         self.step(at, |slot| match slot {
+            // Canary: `Closed` drops the reader with the bytes it holds.
+            #[cfg(inf_canary_reader_dropped_at_closed)]
+            ConnSlot::Closing { .. } => (ConnSlot::Draining { by: ClosedBy::Plane }, true),
+            #[cfg(not(inf_canary_reader_dropped_at_closed))]
             ConnSlot::Closing { by } => (ConnSlot::Draining { by: by.stamped(inbox_takes) }, true),
             other @ (ConnSlot::Active { .. }
             | ConnSlot::Flushing { .. }
@@ -1057,7 +1138,7 @@ impl Conn {
     /// stop's mark): an active slot becomes `Flushing` `Open`, its parser
     /// dropped with its partial frame; a `Peer` parser of any other state
     /// ends. Returns whether the receive is owed one `RecvArm` (ADR-0196
-    /// A1.3: an active slot whose receive was not armed), so the marked
+    /// A1.3: an active slot whose reader was not open), so the marked
     /// slot reaps and releases what follows and reads its end of stream.
     pub(super) fn mark(&mut self, at: StepAt<'_>) -> bool {
         // Canary: the mark is a side flag and the slot stays active, so its
@@ -1068,9 +1149,9 @@ impl Conn {
             return false;
         }
         let owed = self.step(at, |slot| match slot {
-            ConnSlot::Active { link, parser: _, recv } => {
+            ConnSlot::Active { link, reader } => {
                 let open = ConnSlot::Flushing { link, stream: PeerStream::Open };
-                (open, recv != RecvArm::Armed)
+                (open, !reader.is_open())
             }
             ConnSlot::Flushing { link, stream: PeerStream::Ended { mut by } } => {
                 end_reader(&mut by);
@@ -1081,6 +1162,10 @@ impl Conn {
                 end_reader(&mut by);
                 (ConnSlot::Closing { by }, false)
             }
+            // Canary: a draining slot's `QUIT` keeps the reader and its bytes.
+            #[cfg(inf_canary_draining_reader_kept_at_quit)]
+            draining @ ConnSlot::Draining { .. } => (draining, false),
+            #[cfg(not(inf_canary_draining_reader_kept_at_quit))]
             ConnSlot::Draining { mut by } => {
                 end_reader(&mut by);
                 (ConnSlot::Draining { by }, false)
@@ -1093,17 +1178,20 @@ impl Conn {
 
     /// A `Peer` run-out at the pump's empty read, `Flushing` or `Draining`
     /// (ADR-0196 D2, A1.1): once a take of the inbox has completed since
-    /// `taken_at`, every entry reaped before the slot entered its `Peer`
-    /// state has been parsed, so the parser ends. `None` for a slot that
-    /// holds no `Peer` parser.
+    /// `taken_at` and the reader is open, every byte reaped before the slot
+    /// entered its `Peer` state has been parsed, so the reader ends. `None`
+    /// for a slot that holds no `Peer` reader.
     pub(super) fn run_out(&mut self, inbox_takes: u64) -> Option<RunOut> {
         let by = match self.slot.parts() {
             SlotMut::Ended { by, .. } | SlotMut::Draining { by } => by,
             SlotMut::Active { .. } | SlotMut::Open { .. } | SlotMut::Closing { .. } => return None,
         };
-        let ClosedBy::Peer { taken_at, .. } = by else { return None };
-        // Canary: the run-out's test reads false, so the parser never ends.
-        if inbox_takes == *taken_at || cfg!(inf_canary_draining_reader_never_ends) {
+        let ClosedBy::Peer { taken_at, reader } = by else { return None };
+        // Canary: the run-out's test reads false, so the reader never ends.
+        if inbox_takes == *taken_at
+            || !reader.is_open()
+            || cfg!(inf_canary_draining_reader_never_ends)
+        {
             return Some(RunOut::Wait);
         }
         end_reader(by);
@@ -1111,23 +1199,22 @@ impl Conn {
     }
 
     /// Whether the server owes this connection anything: `timeout`'s one
-    /// answer (ADR-0193 D1). It destructures the entry, its context, both
-    /// states it judges and their link whole, so a field that can hold work
-    /// does not compile without its term here. Bytes behind a send in flight are no
-    /// term: they wait on the client's read, and a client that does not read
-    /// its reply is closed, as Redis closes it.
+    /// answer (ADR-0193 D1, ADR-0229 D10). It destructures the entry, its
+    /// context, both states it judges and their link whole, and names every
+    /// [`HeadWait`], so a field that can hold work, or a wait of the head,
+    /// does not compile without its term here. Bytes behind a send in flight
+    /// are no term: they wait on the client's read, and a client that does
+    /// not read its reply is closed, as Redis closes it.
     pub(super) fn idleness(&self, clock: &SweepClock) -> Idleness {
         let Conn {
             cx,
             queue,
             pump: _,
-            pump_parked,
+            head,
             publish_seq: _,
-            // Out only while its pump runs the stream, which `pump_parked`
-            // reads.
+            // Out only while its pump runs the stream, which `head` reads.
             streams: _,
-            // Open only while its pump runs the command, which `pump_parked`
-            // reads.
+            // Open only while its pump runs the command, which `head` reads.
             reserving: _,
             slot,
             #[cfg(inf_canary_closing_slot_sends)]
@@ -1139,38 +1226,26 @@ impl Conn {
             #[cfg(inf_canary_conn_owner_lost)]
                 owner_lost: _,
         } = self;
-        // A partial frame in a parser waits on the client's bytes; a
-        // disarmed receive holds the queue at its high water, and a due
-        // re-arm is RESPOND's in this iteration.
-        let (link, unparsed) = match slot.read() {
-            ConnSlot::Active { link, parser: _, recv: _ } => (link, false),
-            ConnSlot::Flushing { link, stream } => (link, stream_unparsed(stream, clock)),
+        // A partial frame in an open reader waits on the client's bytes; a
+        // reader that is not open holds bytes the server owes a parse. Those
+        // of an active slot wait behind its head as its queue does; a
+        // flushing one is judged only once it holds none.
+        let (link, unparsed, flushing) = match slot.read() {
+            ConnSlot::Active { link, reader } => (link, !reader.is_open(), false),
+            ConnSlot::Flushing { link, stream } => (link, stream_unparsed(stream, clock), true),
             ConnSlot::Closing { by: _ } | ConnSlot::Draining { by: _ } => {
                 return Idleness::Closing;
             }
         };
-        // `close_requested` is set and read inside one command's execution,
-        // so no sweep sees it set; the rest is the connection's context.
-        let ConnCx {
-            proto: _,
-            id: _,
-            db: _,
-            ns: _,
-            sub_channels,
-            sub_patterns,
-            node: _,
-            close_requested: _,
-            program: _,
-            stream: _,
-        } = cx;
-        if !sub_channels.is_empty() || !sub_patterns.is_empty() {
+        if subscribed(cx) {
             return Idleness::Subscribed;
         }
         // The self-push stash holds frames only while the pump holds that
-        // publish's reply (ADR-0101 D4), which `pump_parked` reads.
+        // publish's reply (ADR-0101 D4), which `head` reads.
         let Link {
             fd: _,
             out,
+            // A stream's bytes still in `out`, which `head` reads.
             chunk_left: _,
             behind_frame: _,
             send_inflight,
@@ -1184,8 +1259,26 @@ impl Conn {
                 planted_send: _,
         } = link;
         let stalled = clock.now < clock.stall_end;
-        let unoffered = !out.is_empty() && !*send_inflight;
-        if stalled || !*pump_parked || !queue.is_empty() || unoffered || unparsed {
+        // What the server owes, by what the head waits for (ADR-0229 D10).
+        let owed = match head {
+            HeadWait::None => {
+                let unoffered = !out.is_empty() && !*send_inflight;
+                !queue.is_empty() || unoffered || unparsed
+            }
+            HeadWait::Server => true,
+            // The offer is owed while no send is in flight; with one, the
+            // bytes wait on the client's read, and so does whatever is queued
+            // behind them.
+            HeadWait::Destination => {
+                !*send_inflight
+                    || (flushing && unparsed)
+                    // Canary: a wait on the client's read is the server's.
+                    || cfg!(inf_canary_reply_destination_exempt)
+                    // Canary: a command queued behind the head exempts it.
+                    || (cfg!(inf_canary_reply_queue_exempts) && !queue.is_empty())
+            }
+        };
+        if stalled || owed {
             return Idleness::Serving { since_ms: *last_active_ms };
         }
         // Canary: idle since the clock alone, the stall's end ignored.
@@ -1198,13 +1291,34 @@ impl Conn {
     }
 }
 
-/// Whether a flushing slot's stream may hold an entry reaped before the end
-/// of stream that PARSE has not taken yet: a `Peer` parser stamped at the
-/// cell's current take count (ADR-0196 A1.1).
+/// Whether the connection holds a channel or a pattern. It destructures the
+/// context whole, so a field of it that can hold work does not compile
+/// without its term in [`Conn::idleness`].
+fn subscribed(cx: &ConnCx) -> bool {
+    // `close_requested` is set and read inside one command's execution, so
+    // no sweep sees it set; the rest is the connection's context.
+    let ConnCx {
+        proto: _,
+        id: _,
+        db: _,
+        ns: _,
+        sub_channels,
+        sub_patterns,
+        node: _,
+        close_requested: _,
+        program: _,
+        stream: _,
+    } = cx;
+    !sub_channels.is_empty() || !sub_patterns.is_empty()
+}
+
+/// Whether a flushing slot's stream may hold bytes reaped before the end of
+/// stream that PARSE has not parsed yet: a `Peer` reader stamped at the
+/// cell's current take count, or one that is not open (ADR-0196 A1.1).
 fn stream_unparsed(stream: &PeerStream, clock: &SweepClock) -> bool {
     match stream {
-        PeerStream::Ended { by: ClosedBy::Peer { parser: _, taken_at } } => {
-            *taken_at == clock.inbox_takes
+        PeerStream::Ended { by: ClosedBy::Peer { reader, taken_at } } => {
+            *taken_at == clock.inbox_takes || !reader.is_open()
         }
         PeerStream::Ended { by: ClosedBy::Plane } | PeerStream::Open => false,
     }
@@ -1334,20 +1448,23 @@ impl<T> ConnSlab<T> {
         Some(key)
     }
 
+    /// The slab's indices, occupied or not: the bound of a walk over them.
+    pub(super) fn indices(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The occupant of `index` now, its key read afresh.
+    pub(super) fn key_at(&self, index: usize) -> Option<ConnKey> {
+        let slot = u32::try_from(index).ok()?;
+        self.slots.get(index)?.as_ref()?;
+        Some(ConnKey { slot, generation: self.gens[index] })
+    }
+
     pub(super) fn get_mut(&mut self, key: ConnKey) -> Option<&mut T> {
         if self.gens.get(key.slot as usize) != Some(&key.generation) {
             return None;
         }
         self.slots.get_mut(key.slot as usize).and_then(Option::as_mut)
-    }
-
-    pub(super) fn keys(&self) -> Vec<ConnKey> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.is_some())
-            .map(|(slot, _)| ConnKey { slot: slot as u32, generation: self.gens[slot] })
-            .collect()
     }
 
     /// Every live connection, in slot order (the config sweep).

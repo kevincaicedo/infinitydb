@@ -39,6 +39,7 @@ use crate::state::StateHash;
 mod gated;
 mod near_wrap;
 mod orphan;
+mod reader;
 mod small_credit;
 
 /// The legs, each one row of `scripts/sim-smoke.sh` or one pinned red.
@@ -117,11 +118,32 @@ pub enum CloseLeg {
     /// its second held: the reply is the first peer's error, and the
     /// dropped leg's holder waits, Orphaned, for its late reply.
     Orphan,
+    /// Two clients whose 5,000 `SET`s behind a held `DEL` stop their
+    /// readers, one half-closed and one reset, each end read after the
+    /// receive's disarm: every `SET` lands, the first client's answered.
+    HalfCloseStopped,
+    /// The same with 1,500 `SET`s, a `QUIT` and 2,000 more: the `QUIT` runs
+    /// from bytes the readers kept, and none of the 2,000 does.
+    QueuedQuitStopped,
+    /// 20,000 `SET`s behind a held `DEL`, on a net that holds and reorders
+    /// its receive and cancel completions: the reader stops and resumes
+    /// several times, and every reply is read in order.
+    QueueFlood,
+    /// The same on loops that never spin, where the park's veto alone runs
+    /// an owed pass at once: no cell parks over one.
+    QueueFloodSpin0,
+    /// A `DEBUG SLEEP` the pump runs behind the held `DEL` stalls the cell
+    /// before the pops that resume the reader: the pass waits for the
+    /// stall's end, and the cell parks meanwhile.
+    QueueStall,
+    /// The flood on a pool of 64 buffers of 512 B, which its tail fills: no
+    /// stash passes the pool, and none is armed over.
+    QueueSmallPool,
 }
 
 impl CloseLeg {
     /// Every leg, in the order the help text lists them.
-    pub const ALL: [CloseLeg; 23] = [
+    pub const ALL: [CloseLeg; 29] = [
         CloseLeg::Tasks,
         CloseLeg::TasksLowered,
         CloseLeg::Fan,
@@ -145,6 +167,12 @@ impl CloseLeg {
         CloseLeg::GatedError,
         CloseLeg::HolderNearWrap,
         CloseLeg::Orphan,
+        CloseLeg::HalfCloseStopped,
+        CloseLeg::QueuedQuitStopped,
+        CloseLeg::QueueFlood,
+        CloseLeg::QueueFloodSpin0,
+        CloseLeg::QueueStall,
+        CloseLeg::QueueSmallPool,
     ];
 
     /// The legs red at this tree. Each runs in one ignored test of `reds`,
@@ -180,6 +208,12 @@ impl CloseLeg {
             CloseLeg::GatedError => "gated-error",
             CloseLeg::HolderNearWrap => "holder-near-wrap",
             CloseLeg::Orphan => "orphan",
+            CloseLeg::HalfCloseStopped => "half-close-stopped",
+            CloseLeg::QueuedQuitStopped => "queued-quit-stopped",
+            CloseLeg::QueueFlood => "queue-flood",
+            CloseLeg::QueueFloodSpin0 => "queue-flood-spin0",
+            CloseLeg::QueueStall => "queue-stall",
+            CloseLeg::QueueSmallPool => "queue-small-pool",
         }
     }
 
@@ -243,6 +277,20 @@ const HIGH_WATER: usize = 1_024;
 const RECV_BUFFERS: usize = 128;
 const RECV_BUFFER_BYTES: usize = 1_024;
 
+/// A leg's cells: each one's receive pool and its loop's polls before a park.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    recv_buffers: usize,
+    recv_buffer_bytes: usize,
+    spin_iters: u32,
+}
+
+impl Shape {
+    /// The legs' default: a small pool, and a few polls.
+    const SMALL: Shape =
+        Shape { recv_buffers: RECV_BUFFERS, recv_buffer_bytes: RECV_BUFFER_BYTES, spin_iters: 4 };
+}
+
 /// One scripted client of the leg.
 #[derive(Debug, Default)]
 struct Client {
@@ -275,6 +323,9 @@ struct Rig {
     held: Option<usize>,
     /// Each cell's loop iterations the harness ran.
     iterations: Vec<u64>,
+    /// Each cell's run of iterations that polled, neither parked nor working, up to its last one,
+    /// and the longest such run.
+    idle_polls: Vec<(u32, u32)>,
     clients: Vec<Client>,
     steps: u64,
     trace: Vec<u8>,
@@ -305,12 +356,12 @@ impl Rig {
     /// uncataloged at boot.
     fn with_namespaces(seed: u64, maxclients: u32, step_ns_max: u64, namespaces: &[NsSpec]) -> Rig {
         let each = [namespaces; CELLS as usize];
-        Rig::with_setup(seed, maxclients, step_ns_max, each, FROZEN_MESH, None)
+        Rig::with_setup(seed, maxclients, step_ns_max, each, FROZEN_MESH, None, Shape::SMALL)
     }
 
     /// The same with each cell's own `namespaces`, in cell order, on
     /// `mesh`, each cell's fabric holders built free at `first_generation`
-    /// when one is named.
+    /// when one is named and its loop and pool of `shape`.
     fn with_setup(
         seed: u64,
         maxclients: u32,
@@ -318,6 +369,7 @@ impl Rig {
         namespaces: [&[NsSpec]; CELLS as usize],
         mesh: inf_fabric::MeshConfig,
         first_generation: Option<u32>,
+        shape: Shape,
     ) -> Rig {
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let mut cells = Vec::new();
@@ -347,9 +399,9 @@ impl Rig {
                 false,
             )
             .unwrap_or_else(|refused| panic!("cell {i}'s assembly refused: {refused}"));
-            let config = LoopConfig { spin_iters: 4, ..Default::default() };
+            let config = LoopConfig { spin_iters: shape.spin_iters, ..Default::default() };
             let driver = SimDriver::new(Rc::clone(&net));
-            let pool = BufferPool::new(RECV_BUFFERS, RECV_BUFFER_BYTES);
+            let pool = BufferPool::new(shape.recv_buffers, shape.recv_buffer_bytes);
             let cell_loop = CellLoop::new(
                 driver,
                 Rc::clone(&clock),
@@ -371,6 +423,7 @@ impl Rig {
             step_ns_max,
             held: None,
             iterations: vec![0; usize::from(CELLS)],
+            idle_polls: vec![(0, 0); usize::from(CELLS)],
             clients: Vec::new(),
             steps: 0,
             trace: Vec::new(),
@@ -415,8 +468,11 @@ impl Rig {
                 continue;
             }
             let (cell_loop, plane) = &mut self.cells[index];
-            cell_loop.run_iteration(plane).expect("sim iteration");
+            let ran = cell_loop.run_iteration(plane).expect("sim iteration");
             self.iterations[index] += 1;
+            let (run, most) = &mut self.idle_polls[index];
+            *run = if ran.parked || ran.had_work { 0 } else { *run + 1 };
+            *most = (*most).max(*run);
         }
         if let Some(most) = self.tasks_most.as_mut() {
             for (cell, (cell_loop, _)) in self.cells.iter().enumerate() {
@@ -790,6 +846,12 @@ pub fn run_capacity_scenario(scenario: &CapacityScenario) -> CapacityReport {
         CloseLeg::GatedError => return gated::gated_error_leg(seed),
         CloseLeg::HolderNearWrap => near_wrap::holder_near_wrap_leg(seed),
         CloseLeg::Orphan => orphan::orphan_leg(seed),
+        CloseLeg::HalfCloseStopped => reader::half_close_stopped_leg(seed),
+        CloseLeg::QueuedQuitStopped => reader::queued_quit_stopped_leg(seed),
+        CloseLeg::QueueFlood => reader::queue_flood_leg(seed, Shape::SMALL.spin_iters),
+        CloseLeg::QueueFloodSpin0 => reader::queue_flood_leg(seed, 0),
+        CloseLeg::QueueStall => reader::queue_stall_leg(seed),
+        CloseLeg::QueueSmallPool => reader::queue_small_pool_leg(seed),
     };
     rig.report(leg)
 }

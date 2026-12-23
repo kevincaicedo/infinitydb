@@ -33,7 +33,7 @@ use inf_foundation::time::Nanos;
 use inf_log::flush::{ResidueAnswer, ResidueState};
 use inf_log::fs::SegmentFs;
 use inf_log::{NsId, TierFileMeta};
-use inf_runtime::{ColdReads, OwnerPhase, TierFileId, Timers};
+use inf_runtime::{ColdReads, OwnerPhase, PinKey, Timers};
 
 use super::{
     CellGrants, DrainPhase, Position, RetiringFile, TierCell, TierNs, TierRetireStats, drained,
@@ -127,8 +127,8 @@ struct WalkCx<'w, 'b, J> {
 }
 
 impl<J> WalkCx<'_, '_, J> {
-    fn pinned(&self, id: u32) -> bool {
-        self.cold.is_some_and(|c| c.inflight_on(TierFileId::new(id)) > 0)
+    fn pinned(&self, key: PinKey) -> bool {
+        self.cold.is_some_and(|c| c.inflight_on(key) > 0)
     }
 
     /// Offers one owner charging `bytes`, `room` checked first: `Err` hands
@@ -465,7 +465,7 @@ fn visit_owner<F: SegmentFs>(
         // Canary `inf_canary_retire_due_ignored`: a retried owner is offered
         // before its due.
         let early = cx.now < owner.due && !cfg!(inf_canary_retire_due_ignored);
-        if cx.pinned(owner.meta.id) || early {
+        if cx.pinned(t.pin_key(owner.meta.id)) || early {
             t.retiring.move_behind();
             cx.turn.charge_pass_over();
             continue;
@@ -529,7 +529,7 @@ fn visit_catalog<F: SegmentFs>(
             return Visited::End;
         }
         cx.turn.examined += 1;
-        let pinned = cx.pinned(id);
+        let pinned = cx.pinned(t.pin_key(id));
         if !pinned && let Some(end) = cx.offer_blocked() {
             return end;
         }

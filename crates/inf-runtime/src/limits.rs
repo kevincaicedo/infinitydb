@@ -15,6 +15,14 @@ use inf_foundation::bounded::{Cap, CapFill};
 /// nothing is dropped and no callback begins twice.
 pub const TIMER_DELIVERIES_PER_TURN: u32 = 64;
 
+/// The largest block a cell's ring asks the kernel's page allocator for in one piece (ADR-0179
+/// A1.1): 32 KiB, order 3 at 4 KiB pages. Above it the kernel calls a block costly and refuses it
+/// when its free memory is in small pieces, whatever is free; at or below it the kernel keeps
+/// trying, and calls the OOM killer before it refuses. Unit: bytes per block, two a ring. Owner:
+/// [`RingEntries::of`](crate::RingEntries::of), the one constructor of a ring's shape. Crossing:
+/// the shape does not compile.
+pub const RING_BLOCK_MAX: u64 = 32_768;
+
 /// The longest park a cell loop can be configured with (ADR-0003 A1.2.7): 100 ms. Every park a
 /// [`CellLoop`](crate::CellLoop) issues carries a timeout of at most its loop's
 /// [`ParkCeiling`](crate::ParkCeiling), and the ceiling is at most this: a wake no doorbell

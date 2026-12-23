@@ -741,10 +741,6 @@ impl Node {
         )
     }
 
-    /// M4.5-S27: a durable node with a deliberately tiny staging domain —
-    /// the pressure-regime injector (ADR-0083 D3): headroom below one
-    /// pipelined burst makes admission pressure deterministic on any
-    /// device, no degraded drive required.
     /// M4.5-S34 (ADR-0086): a durable node whose log segments are
     /// `Direct` — v3 frames, driver zero-fill, write-through `always`
     /// frames once pre-zeroed. Real `O_DIRECT` on the test directory.
@@ -779,6 +775,10 @@ impl Node {
         )
     }
 
+    /// M4.5-S27: a durable node with a deliberately tiny staging domain —
+    /// the pressure-regime injector (ADR-0083 D3): headroom below one
+    /// pipelined burst makes admission pressure deterministic on any
+    /// device, no degraded drive required.
     fn start_durable_small_staging(
         cells: u16,
         data_dir: &std::path::Path,
@@ -1013,9 +1013,10 @@ impl Node {
                 // 8 MiB RLIMIT_MEMLOCK, so a sibling test node's ring
                 // creation fails with ENOMEM. The rings alone fit.
                 let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+                let entries = inf_runtime::RingEntries::of::<256>();
                 let driver = match hold {
-                    Some(hold) => UringDriver::pinned(256, selections, hold),
-                    None => UringDriver::new(256, selections),
+                    Some(hold) => UringDriver::pinned(entries, selections, hold),
+                    None => UringDriver::new(entries, selections),
                 }
                 .expect("uring");
                 let mut config = inf_server::ConfigStore::default();
@@ -2430,10 +2431,32 @@ fn port_seed() -> u32 {
 /// live directory. A directory an earlier process of the same id left
 /// behind is cleared.
 fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+    data_dir_under(std::env::temp_dir(), tag)
+}
+
+/// A data directory in memory where the host mounts one (`/dev/shm`): a bound
+/// on the node's own pace then reads no device, and so none of the box's other
+/// writers. Elsewhere the temporary directory.
+fn memory_data_dir(tag: &str) -> MemoryDir {
+    let memory = std::path::PathBuf::from("/dev/shm");
+    MemoryDir(data_dir_under(if memory.is_dir() { memory } else { std::env::temp_dir() }, tag))
+}
+
+/// Removed at its drop, a red's too: what stays in `/dev/shm` is memory no
+/// process holds, until the host's next boot.
+struct MemoryDir(std::path::PathBuf);
+
+impl Drop for MemoryDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn data_dir_under(base: std::path::PathBuf, tag: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let call = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("inf-s08-{tag}-{}-{call}", std::process::id());
-    let dir = std::env::temp_dir().join(name);
+    let dir = base.join(name);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).expect("clear stale test dir");
     }
@@ -4202,9 +4225,12 @@ fn read_get(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 // ---- the paced-checkpoint fixture ----
 
-/// One `INFO` integer field from this connection's cell. Scope caveats
-/// apply: `Memory` is a node fold, `Tiering`/`Persistence` are
-/// cell-scope — multiply by cells before comparing to node totals.
+/// One `INFO` integer field from this connection's cell. Scope caveats apply:
+/// `Memory` is a node fold; `Tiering` is cell-scope, and `Persistence` is
+/// cell-scope except the values it renders from node state (among them
+/// `loading` and the `loading_*` fields, `ns_drop_tombstones`, the
+/// `recover_node_tier_` fields) — multiply the cell-scope fields by cells
+/// before comparing to node totals.
 fn scrape_u64(c: &mut TcpStream, section: &[u8], field: &str) -> u64 {
     info_text(c, section)
         .lines()
@@ -5662,16 +5688,17 @@ fn t_ckpt_seconds(share_bytes_per_s: f64, owed: f64, cap: f64, charged: f64, del
 /// footer behind its debt) plus 2 s of harness slack.
 // nextest-alone: 1.0-2.0 s. Its bound, about 3.5 s, is its subject and leaves
 // less slack than a hang bound, so the CPU and device that sibling test
-// processes take would move the verdict (ADR-0200 D7).
+// processes take would move the verdict (ADR-0200 D7). Its data is in memory:
+// another run's writes to the device are no sibling's (ADR-0240).
 #[test]
 fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
-    let dir = temp_data_dir("ckpt-overrun");
+    let dir = memory_data_dir("ckpt-overrun");
     let model = overrun_test_model();
     let key = key_for_cell(2, 0);
     let chunk = vec![b'v'; 900 << 10];
     let value_len = 4 * chunk.len();
     {
-        let node = Node::start_durable_with_device_model(2, &dir, model);
+        let node = Node::start_durable_with_device_model(2, &dir.0, model);
         let mut c = conn_on_cell(&node, 0);
         c.write_all(&cmd(&[
             b"INF.NS",
@@ -5720,14 +5747,13 @@ fn a_checkpoint_holding_a_value_above_the_class_cap_completes() {
         drop(c);
         node.stop();
     }
-    let node = Node::start_durable_with_device_model(2, &dir, model);
+    let node = Node::start_durable_with_device_model(2, &dir.0, model);
     let mut c = connect_use(&node, b"big");
     c.set_read_timeout(Some(hang::HANG)).expect("timeout");
     c.write_all(&cmd(&[b"GET", &key])).expect("write");
     assert_eq!(read_bulk(&mut c), vec![b'v'; value_len], "the value survives byte-exact");
     drop(c);
     node.stop();
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Creates R3's tiered namespace `t` (ADR-0178): `MEM-BUDGET 4mb`, a
@@ -6239,7 +6265,10 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
         }
     };
     assert!(info_u64(&info, "manifests_published") >= 1, "manifest published: {info}");
-    assert!(info_u64(&info, "segments_truncated") >= 2, "both sealed segments deleted: {info}");
+    assert!(
+        info_u64(&info, "segments_truncated") >= 2,
+        "both sealed segments truncated from the manifest: {info}"
+    );
 
     // Writes stopped: let the in-flight (paced — ADR-0221 D11) cycle drain,
     // then every sample must hold the steady-state bound — interval
@@ -11674,6 +11703,19 @@ mod ql_reply_limit;
 #[cfg(feature = "query")]
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
+
+/// `timeout` and clients that do not read, in a file of its own.
+#[cfg(feature = "doc")]
+#[path = "node_e2e/timeout_unread.rs"]
+mod timeout_unread;
+
+// ---------------------------------------------------------------------
+// ADR-0229 D7 — a stopped connection whose kept bytes are refused closes,
+// and the commands read before its stop run.
+// ---------------------------------------------------------------------
+
+#[path = "node_e2e/stash_refused.rs"]
+mod stash_refused;
 
 // ---------------------------------------------------------------------
 // ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.

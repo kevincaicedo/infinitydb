@@ -102,7 +102,7 @@ against them. Read in this order before your first substantive PR:
 Requirements:
 
 - **Rust 1.95** (the toolchain is pinned in `rust-toolchain.toml`).
-- **Linux with `io_uring`** to run the server (kernel 5.15+, 6.1+ recommended).
+- **Linux with `io_uring`** to run the server (kernel 5.15+, 6.15+ recommended).
   macOS builds and tests via `kqueue` for development/correctness, but is not
   a performance target.
 - **`/dev/shm` on a tmpfs that takes `O_DIRECT`** (Linux 6.6 or newer) for
@@ -225,18 +225,19 @@ bug in the docs: open an issue (or fix it in your first PR).
 
 ## The validation ladder
 
-Run these before opening a PR — CI runs the same checks. `just check` is
-the required baseline; `just deny` checks dependency licenses, advisories,
-bans and sources in every lock that holds a third-party crate — the
-workspace's and each fuzz workspace's, as CI does, one `cargo deny` run
-each:
+Run these before opening a PR. `just check` is the required baseline;
+`just deny` checks dependency licenses, advisories, bans and sources in
+every lock that holds a third-party crate — the workspace's and each fuzz
+workspace's, as CI does, one `cargo deny` run each:
 
 ```bash
 just check
 just deny
 ```
 
-`just check` runs `cargo fmt --check`; every mechanical gate under
+`just check` runs `cargo fmt --check`; the website check, which is red when
+the committed `website/site/` is not what `website/build.py` renders and
+names the command that fixes it; every mechanical gate under
 `scripts/` (dependency DAG, cell deny-list, fault points, fsync fail-stop,
 panic policy, release-assert inventory, unsafe inventory and crate roots,
 shipping features, file length and line width, lint ratchet and scopes,
@@ -250,6 +251,16 @@ after a red, and their doctests under `cargo test --doc`.
 The `check` recipe in the [`justfile`](justfile) is the exact list. While
 you edit one crate, its clippy and `cargo nextest run -p <crate>` are the
 quick loop.
+
+CI runs the lines of `just check` on every pull request, a few of them on its
+Linux legs alone. It leaves out `scripts/check-parent-doc-gates.sh`, which a
+plain clone skips too, and runs the `compat` tests in a job of their own,
+with pinned oracles. It also runs what `just check` does not: the layer
+checks below, release builds, a few packages built alone, and a parse of its
+own workflow files. The gates' self-test holds the two lists together
+(`workflow_twins` in `scripts/check-scripts-selftest.sh`): a line that only
+one of them runs, or a CI job without a place, is red until it has a row that
+gives the reason.
 
 Under nextest a static lock in a test target no longer keeps its tests
 apart, so `.config/nextest.toml` does: a lock that keeps tests apart puts

@@ -154,3 +154,12 @@ driver's read of an op's bytes, as a kernel's write reads them. It is
 called inside the push of the op that carries them, where point 3 holds
 the lease, and copies them out before that push returns; the cell's root
 tests write a simulated file with it (`root_cell::tests`).
+
+## `src/log_bytes.rs` — `landing::land_read` (`#[cfg(test)]`)
+
+- **What:** a test rig that stands in for the driver copies the disk's bytes
+  into a `TierRead`'s buffer.
+- **Why it is sound:** the buffer is leased to the op from its issue until
+  the rig records its completion (`ColdReads::record_completion`), so nothing
+  else reads or writes it meanwhile; the copy is asserted to fit the window.
+- **Reach:** no shipping build compiles it.

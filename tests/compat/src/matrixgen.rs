@@ -367,7 +367,11 @@ pub static DECLARED: &[Declared] = &[
              maxclients exceeds boot capacity; restart with --maxclients` and changes no key of \
              the `CONFIG SET`, and below the cell count every cell keeps one slot (ADR-0123 \
              A1); `timeout` closes idle \
-             unsubscribed connections at MAINTAIN resolution, and a connection the server owes a \
+             unsubscribed connections at MAINTAIN resolution, and as Redis does a client that \
+             does not read a reply past what the sockets hold, its own cell's or another's, \
+             whatever it queued behind it (ADR-0229 D10), and a client that reads, but too \
+             slowly for a send to complete within `timeout`, at a faster pace than Redis closes \
+             one at (ADR-0193 D2); a connection the server owes a \
              reply (a command queued or held, a byte unparsed, a reply not yet offered, its cell \
              stalled) is not closed by `timeout`, and a send is activity (ADR-0193); \
              `tcp-keepalive` applies to connections accepted after the change (ADR-0123); \
@@ -1100,7 +1104,14 @@ pub fn render() -> String {
     push("the remaining typed `-BUSY` emitters are the document exact late");
     push("admission and the tiered cold-read queue cap, both counted");
     push("(`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,");
-    push("not designed behaviour. A durable write whose record can never fit the");
+    push("not designed behaviour. One more is a tiered command's: when other clients");
+    push("or compaction move its key's record inside every wait of it, past 32 restarts");
+    push("it answers `BUSY the key kept changing under this command's cold reads —");
+    push("retry`, with nothing of that key changed. More than 32 clients that rewrite");
+    push("one blob key at the same moment reach it, by a plain `SET` too; an inline");
+    push("value is in RAM from the first of them, and the rest wait for nothing.");
+    push("`tiering_write_replans` counts the restarts of writes and deletes. A durable");
+    push("write whose record can never fit the");
     push("staging domain, plain or tiered, refuses up front with typed");
     push("`ERR write exceeds durable log staging capacity` — non-retryable by");
     push("design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is");

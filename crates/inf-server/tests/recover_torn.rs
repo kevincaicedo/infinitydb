@@ -102,7 +102,7 @@ fn resume_over_remnants_then_recover_again_is_clean() {
 }
 
 #[test]
-fn interior_corruption_refuses_to_start_naming_segment_and_offset() {
+fn interior_corruption_refuses_to_start_naming_the_segment() {
     let fs = MemFs::new();
     let config = cfg();
     let mut log = LogBuilder::new(&fs, &config);

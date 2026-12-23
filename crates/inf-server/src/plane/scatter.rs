@@ -453,8 +453,8 @@ async fn count_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// Cross-cell MSETNX: existence sweep, then the SET fan. Recorded deviation
-/// (compat matrix): check-then-set is not atomic across cells until M4
-/// transactions; single-cell MSETNX stays exact.
+/// (compat matrix): check-then-set is not atomic across cells, and the
+/// cross-cell path skips the bounds pre-pass; single-cell MSETNX stays exact.
 pub(super) async fn program_msetnx<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,

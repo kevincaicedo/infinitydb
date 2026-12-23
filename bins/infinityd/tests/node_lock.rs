@@ -238,22 +238,18 @@ fn a_stand_ins_piped_stderr_drains_from_its_start() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_served_node_holds_the_lock_on_fd_0() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("probe address")
-        .port()
-        .to_string();
     let lock = NodeLock::box_wide();
     let mut node = NodeBinary::built()
         .command()
-        .args(["--port", &port, "--cells", "1"])
+        .on_free_port()
+        .args(["--cells", "1"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn infinityd under the node lock");
     let deadline = hang::Deadline::hang("the node's boot");
-    while std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().expect("port"))).is_err() {
+    let port = node.port();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(node.try_wait().expect("try_wait").is_none(), "infinityd exited before serving");
         deadline.check(|| format!("infinityd never accepted on {port}"));
         std::thread::sleep(Duration::from_millis(5));
@@ -365,6 +361,76 @@ fn a_first_start_waits_behind_a_waiting_writer() {
     assert!(returned_at >= leased, "a first start passed a waiting writer: {report}");
     drop(holder);
     assert_clean(&*lock);
+}
+
+/// A start picks its port once it holds the lock, and two starts one lease
+/// releases pick two: while both wait behind the writer no pick is written,
+/// and past it each has its own, though neither stand-in listens on it. The
+/// cursor's lock is a description's own, so two threads stand for two
+/// processes.
+#[test]
+fn two_starts_one_lease_releases_pick_two_ports() {
+    let dir = scratch("port-pick");
+    let lock = Arc::new(NodeLock::at(&dir, WAITS));
+    let mut holder = lock.stand_in().arg(STAND_IN_S).spawn().expect("the holder");
+    let writer = ChildRun::writer(&dir, hang::HANG, Duration::ZERO);
+    wait_until("the writer takes the turnstile", || !raw_try(&dir, "turnstile", false));
+    let starters: Vec<_> = (0..2)
+        .map(|_| {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || {
+                let start = lock.stand_in().arg("0").on_free_port().spawn();
+                start.expect("a start on a free port").port()
+            })
+        })
+        .collect();
+    wait_until("both starts ask", || {
+        lock.live().process == 3 || starters.iter().any(|starter| starter.is_finished())
+    });
+    assert!(!dir.join("ports").exists(), "PICKED_BEFORE_THE_LOCK: a waiting start holds a port");
+    holder.kill().expect("end the holder");
+    holder.wait().expect("reap the holder");
+    let ports: Vec<u16> =
+        starters.into_iter().map(|starter| starter.join().expect("a starter")).collect();
+    assert_ne!(ports[0], ports[1], "ONE_PORT_TWICE: two starts picked one port");
+    let report = writer.finish();
+    assert_eq!(field(&report, "outcome"), "leased", "{report}");
+    drop(holder);
+    assert_clean(&*lock);
+}
+
+/// The pick goes round its range and passes over a port something answers on:
+/// from the last port it comes to the first, and never to a listener's.
+#[test]
+fn a_pick_goes_round_and_passes_over_a_listener() {
+    let dir = scratch("port-round");
+    let lock = NodeLock::at(&dir, WAITS);
+    let pick = || {
+        let start = lock.stand_in().arg("0").on_free_port().spawn();
+        start.expect("a start on a free port").port()
+    };
+    // A listener on a port of the range that another process does not hold.
+    let (listener, taken) = (10_001..20_000u16)
+        .find_map(|port| Some((std::net::TcpListener::bind(("127.0.0.1", port)).ok()?, port)))
+        .expect("a port of the range to listen on");
+    std::fs::write(dir.join("ports"), (taken - 1).to_string()).expect("the cursor");
+    let past = pick();
+    assert!(past > taken, "the pick after {} is {past}, {taken} listened on", taken - 1);
+    std::fs::write(dir.join("ports"), "19999").expect("the cursor");
+    let first = pick();
+    assert!(first < 19_999, "the round's next port after the last is {first}");
+    assert_ne!(first, taken, "a pick on a listener's port");
+    drop(listener);
+    assert_clean(&lock);
+}
+
+/// A command that states a port of its own is refused before it starts: the
+/// port was chosen before the lock's wait.
+#[test]
+#[should_panic(expected = "a command states no port of its own")]
+fn a_command_that_states_its_own_port_is_refused() {
+    let lock = NodeLock::at(&scratch("port-own"), WAITS);
+    let _ = lock.stand_in().args(["--port", "10007"]).spawn();
 }
 
 /// The settle: the writer holds both locks for its settle after the
@@ -721,19 +787,17 @@ fn planted_nodes() {
 
 /// One planted node: its start's wait, and whether it served.
 fn planted_node(index: u64, cells: &str, hold: Duration) -> (u128, bool) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|probe| probe.local_addr())
-        .expect("probe port")
-        .port();
     let asked = Instant::now();
     let mut node = NodeBinary::built()
         .command()
-        .args(["--port", &port.to_string(), "--cells", cells])
+        .on_free_port()
+        .args(["--cells", cells])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("a planted node");
     let waited = asked.elapsed().as_millis();
+    let port = node.port();
     let started = Instant::now();
     let up = loop {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {

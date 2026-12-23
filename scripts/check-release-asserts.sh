@@ -92,7 +92,7 @@ $(dirname "$f")/$value/mod.rs"
         case "$testfiles" in *"
 $f"*) continue ;; esac
         report=$(awk -v mode=report -f "$STRIP" "$f")
-        if printf '%s\n' "$report" | grep -q '^unterminated'; then
+        if printf '%s\n' "$report" | grep '^unterminated' >/dev/null; then
             echo "RELEASE-ASSERT SCOPE ERROR: $f — a test-only module never closed at its own indent"
             fail=1
             continue
@@ -131,12 +131,13 @@ while IFS=$'\t' read -r class count file kind message justification; do
     case "$class" in
         I|F|U) ;;
         C)
-            if [ -z "${justification:-}" ] || ! printf '%s' "$justification" | grep -Eq "$PTR_RE"; then
+            if [ -z "${justification:-}" ] || ! printf '%s' "$justification" | grep -E "$PTR_RE" >/dev/null; then
                 echo "RELEASE-ASSERT violation: C row without a proof pointer (path/from/root.rs:Symbol): $file $kind \"$message\""
                 fail=1
             fi
-            if printf '%s' "${justification:-}" | grep -Eq "$LINE_RE"; then
-                cite=$(printf '%s' "$justification" | grep -Eo "$LINE_RE" | head -1)
+            if printf '%s' "${justification:-}" | grep -E "$LINE_RE" >/dev/null; then
+                cite=$(printf '%s' "$justification" | grep -Eo "$LINE_RE")
+                cite=${cite%%$'\n'*}
                 echo "RELEASE-ASSERT violation: a line number is not a proof pointer — '$cite' in the C row $file $kind \"$message\" (name the function)"
                 fail=1
             fi

@@ -398,6 +398,50 @@ fn a_named_namespaces_remote_json_get_streams() {
     assert_eq!(held, 1, "the document is the namespace's");
 }
 
+/// The connection's [`HeadWait`] on cell 0.
+fn remote_head(rig: &Rig) -> HeadWait {
+    let mut head = None;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| head = Some(conn.head()));
+    head.expect("the client is connected")
+}
+
+/// The head waits on the client while a stream's chunk is in `out`, and on
+/// the server at each other wait of the stream (ADR-0229 D10): for its first
+/// outcome and for a step's result, the owner frozen at each. A `PING`
+/// queued behind it takes nothing of it, and once both are answered the pump
+/// is parked idle.
+#[test]
+fn the_head_waits_on_its_client_while_a_chunk_is_in_out() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    assert_eq!(remote_head(&rig), HeadWait::None, "a silent client's pump is parked");
+    rig.freeze(1, true);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(16);
+    assert_eq!(remote_head(&rig), HeadWait::Server, "its first outcome is the owner's to send");
+    rig.freeze(1, false);
+    rig.rounds(256);
+    assert_eq!(remote_head(&rig), HeadWait::Destination, "a chunk is in `out`, its client asleep");
+    rig.send(0, REMOTE, &frame(&[b"PING"]));
+    rig.rounds(16);
+    assert_eq!(remote_head(&rig), HeadWait::Destination, "a command behind the head moves nothing");
+    rig.freeze(1, true);
+    rig.hold_sends(0, REMOTE, false);
+    rig.rounds(64);
+    let (out, _, _) = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+    assert_eq!(out, 1, "engagement: the chunk left and the next step is out");
+    assert_eq!(remote_head(&rig), HeadWait::Server, "a step's result is the owner's to send");
+    rig.freeze(1, false);
+    let mut want = local;
+    want.extend_from_slice(b"+PONG\r\n");
+    let read = read_reply(&mut rig, 0, REMOTE, 0, want.len());
+    assert!(read == want, "the local reply byte for byte, then the PING's");
+    assert_eq!(remote_head(&rig), HeadWait::None, "its pump is parked again");
+}
+
 /// A close owes its open stream's Cancel (ADR-0229 D5, I33): a client
 /// reset with its stream open leaves no producer slot in use once the
 /// close drains, and its results reach its entry, none a stray. The close

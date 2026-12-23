@@ -145,8 +145,8 @@ const BLOBREF_META_LEN: usize = 4;
 /// · entries_before u64 · total_entries u64.
 const IDXSIDECAR_META_LEN: usize = 4 + 4 + 8 + 2 + 1 + 1 + 8 + 8;
 /// Structural cap on a sidecar key (`ORDERED_KEY_MAX`, restated here —
-/// `inf-log` never sees the tree; the two constants are cross-checked
-/// by the S06 round-trip test).
+/// `inf-log` never sees the tree; the two constants are kept equal by hand: no
+/// test or const assertion compares them).
 pub const IDXSIDECAR_KEY_MAX: usize = 1024;
 /// Fixed8 sidecar entry: key 8 B · entry_ref u64.
 const IDXSIDECAR_FIXED_ENTRY_LEN: usize = 8 + 8;
@@ -231,10 +231,13 @@ pub const DEFAULT_CKPT_SLICE_BYTES: u32 = 64 << 10;
 /// replay_budget_s)`, and a second trigger on records staged since the
 /// last begin at `replay_records_per_s × replay_budget_s`. α = 2 bounds
 /// the checkpoint's share of device writes to half the log's — (log +
-/// checkpoint) / log ≤ 1.5 by construction; the two caps keep recovery
-/// inside the boot gate in the same expression (recovery is bound by
-/// record count — [`DEFAULT_REPLAY_RECORDS_PER_S`] — and the M2 replay
-/// row by bytes; either alone lets the other shape escape).
+/// checkpoint) / log ≤ 1.5 by construction; the two caps bound replay by bytes
+/// and by record count (recovery is bound by record count —
+/// [`DEFAULT_REPLAY_RECORDS_PER_S`] — and the M2 replay row by bytes; either
+/// alone lets the other shape escape). Neither prices a record by its replay
+/// work: a document delta is one small record that can replay at the cost of
+/// its whole document, so a stream of large-document deltas can exceed the
+/// replay budget.
 pub const DEFAULT_CKPT_ALPHA: u64 = 2;
 /// The M2 replay gate's rate (≥ 1 GB/s/cell replay).
 pub const DEFAULT_REPLAY_BYTES_PER_S: u64 = 1 << 30;

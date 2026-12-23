@@ -91,7 +91,7 @@ live keys.
 | `EXPIRETIME` | full | M1 | readonly fast | 2 | 5 | 5 | a clamped deadline reads as the u40 bound (ADR-0111) |
 | `PEXPIRETIME` | full | M1 | readonly fast | 2 | 4 | 4 | a clamped deadline reads as the u40 bound (ADR-0111) |
 | `SELECT` | full | M1 | fast | 2 | 7 | 5 |  |
-| `CONFIG` | partial | M1 | admin | -2 | 41 | 38 | typed M1 key subset with frozen hot-reload classes; `proto-max-bulk-len` defaults to 16 MiB (Redis 512 MiB), floors at Redis's 1 MiB and applies per cell on the next MAINTAIN (ADR-0122); `maxclients` is divided per cell like `maxmemory` (a full cell refuses with Redis's error while a sibling may have headroom) and is at most the boot capacity `--maxclients` (default 10,000): a raise above it answers `-ERR maxclients exceeds boot capacity; restart with --maxclients` and changes no key of the `CONFIG SET`, and below the cell count every cell keeps one slot (ADR-0123 A1); `timeout` closes idle unsubscribed connections at MAINTAIN resolution, and a connection the server owes a reply (a command queued or held, a byte unparsed, a reply not yet offered, its cell stalled) is not closed by `timeout`, and a send is activity (ADR-0193); `tcp-keepalive` applies to connections accepted after the change (ADR-0123); `client-output-buffer-limit` enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 replicas exist; `save`/`appendonly` are accepted and inert (no RDB/AOF); `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; 0 disables caching), set by `--doc-path-cache-size`; larger boot requests are refused and slim builds omit the key (ADR-0146) |
+| `CONFIG` | partial | M1 | admin | -2 | 41 | 38 | typed M1 key subset with frozen hot-reload classes; `proto-max-bulk-len` defaults to 16 MiB (Redis 512 MiB), floors at Redis's 1 MiB and applies per cell on the next MAINTAIN (ADR-0122); `maxclients` is divided per cell like `maxmemory` (a full cell refuses with Redis's error while a sibling may have headroom) and is at most the boot capacity `--maxclients` (default 10,000): a raise above it answers `-ERR maxclients exceeds boot capacity; restart with --maxclients` and changes no key of the `CONFIG SET`, and below the cell count every cell keeps one slot (ADR-0123 A1); `timeout` closes idle unsubscribed connections at MAINTAIN resolution, and as Redis does a client that does not read a reply past what the sockets hold, its own cell's or another's, whatever it queued behind it (ADR-0229 D10), and a client that reads, but too slowly for a send to complete within `timeout`, at a faster pace than Redis closes one at (ADR-0193 D2); a connection the server owes a reply (a command queued or held, a byte unparsed, a reply not yet offered, its cell stalled) is not closed by `timeout`, and a send is activity (ADR-0193); `tcp-keepalive` applies to connections accepted after the change (ADR-0123); `client-output-buffer-limit` enforces `normal` and `pubsub`, the `slave` class is accepted and inert until M9 replicas exist; `save`/`appendonly` are accepted and inert (no RDB/AOF); `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; 0 disables caching), set by `--doc-path-cache-size`; larger boot requests are refused and slim builds omit the key (ADR-0146) |
 | `CLIENT` | partial | M1 | admin | -2 | 5 | 3 | KILL supports the ID filter form; LIST/INFO report the tracked fields (id, name, age, resp, db, sub, psub) — addr/fd are placeholders until peername capture, and idle/cmd/tot-*/buffer gauges are untracked zeros; a client whose end of stream the server has read keeps its LIST row, its `connected_clients` count and its admission share until its replies are sent and its connection closes, where Redis drops them when it reads the end of the stream (ADR-0196 A1.6) |
 | `LOLWUT` | partial | M1 | readonly | -1 | 0 | 0 | the whole reply is version art (nothing byte-comparable by design) |
 | `SUBSCRIBE` | full | M1 | fast | -2 | 5 | 4 |  |
@@ -316,8 +316,8 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 
 ### `INF.IDX`
 
-- InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; the program needs the node control plane, which the planeless compat candidate lacks (infinityd's index_ddl test pins the live replies)
-- InfinityDB extension (M4.5-S10): the node's fold of every cell's rows
+- InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; the program needs the node control plane, which the planeless compat candidate lacks (infinityd's index_ddl test pins the live replies). `CREATE`, `DROP` and `REBUILD` answer `+OK` or one error line, the same bytes in RESP2 and RESP3
+- InfinityDB extension (M4.5-S10): the node's fold of every cell's rows, arrays of bulk strings and integers, the same bytes in RESP2 and RESP3 (no RESP3 map). An element a cell, in cell order: `[cell, rows, reclaim]`. A row is 14 names, each before its value: `name`, `ns`, `id`, `generation`, `state`, `cell_state`, `entries`, `bytes`, `served`, `kept`, `parked`, `parked_by`, `mark`, `waiting_log`; `name`, `state`, `cell_state` and `parked` are bulk strings, the others integers. `reclaim` is `entries` and `chunks`, each before its integer
 - InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's tree detached into its reclaim queue and freed by MAINTAIN after the reply
 - InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree truncated in place and walked again
 - InfinityDB boundary (M4.5-S10, ADR-0024): an index declares on a named namespace only; one on a numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases are not supported`, a product boundary with no expiry
@@ -352,7 +352,14 @@ surface (no durable log). Mainstream Redis clients do not auto-retry
 the remaining typed `-BUSY` emitters are the document exact late
 admission and the tiered cold-read queue cap, both counted
 (`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,
-not designed behaviour. A durable write whose record can never fit the
+not designed behaviour. One more is a tiered command's: when other clients
+or compaction move its key's record inside every wait of it, past 32 restarts
+it answers `BUSY the key kept changing under this command's cold reads —
+retry`, with nothing of that key changed. More than 32 clients that rewrite
+one blob key at the same moment reach it, by a plain `SET` too; an inline
+value is in RAM from the first of them, and the rest wait for nothing.
+`tiering_write_replans` counts the restarts of writes and deletes. A durable
+write whose record can never fit the
 staging domain, plain or tiered, refuses up front with typed
 `ERR write exceeds durable log staging capacity` — non-retryable by
 design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is

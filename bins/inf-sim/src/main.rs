@@ -439,7 +439,7 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
-    // ADR-0212 D7: request bytes under a maximum-frame flood, a pipeline past the queue's mark,
+    // ADR-0229 D7: request bytes under a pipeline past the queue's mark, a maximum-frame flood,
     // the three lowering schedules and the grant, F1's bounds after every iteration, F4 at each
     // end and parse wait, and A2's rows F9 to F11.
     if scenario_name == "m45-request-bytes" {
@@ -448,12 +448,19 @@ fn main() {
             let reached = &report.reached;
             println!(
                 "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
-                 fifo waits {:?}, queue peak {} B, lowered under parked {:?}, origin lowered {}, \
+                 fifo waits {:?}, queue peak {} B, at the mark {} B, buffers after a disarm {}, \
+                 stops {}, stash peak {} B, resume passes {}, \
+                 lowered under parked {:?}, origin lowered {}, \
                  held at two values {}, later behind waiter {:?}, grant replied {}, schedule \
                  steps {:?}, legs refused {}, {} steps, hash {:#018x}",
                 reached.pair_peak,
                 reached.fifo_waits,
                 reached.queue_peak,
+                reached.mark_peak,
+                reached.late_buffers,
+                reached.stops,
+                reached.stash_peak,
+                reached.resume_passes,
                 reached.lowered_parked,
                 reached.origin_lowered,
                 reached.floor_stalled,
@@ -968,8 +975,8 @@ fn main() {
     // ADR-0103 (review of 2026-08-30, C14): the namespace-creation window
     // — a held catalog swap, probes attempting `USE`/`SET` inside it, a
     // cut, and the audit that an acked write never vanishes and no tail
-    // record is skipped for a namespace nothing explains. Sweep mode
-    // mirrors m4-cold's shape.
+    // record is skipped for a namespace nothing explains. Sweep mode iterates
+    // the shard's seeds.
     if scenario_name == "m2-ns-create-window" {
         let run_one = |seed: u64| inf_sim::run_ns_create_window_scenario(seed);
         if let Some(sweep) = &sweep {
@@ -1121,7 +1128,7 @@ fn main() {
             "inf-sim: sim_seconds={:.6} published={} delivered={} audits={} flushes={} \
              scan_walks={} replays_skipped={} plant_fired={} accept_resumes={} \
              fabric_skip_streak_max={} refused_clients={} idle_closed={} idle_survived={} \
-             shadow_checked={} shadow_unmodeled={:?}",
+             unread_closed={} unread_sipped={} shadow_checked={} shadow_unmodeled={:?}",
             report.sim_seconds,
             report.published,
             report.delivered,
@@ -1135,6 +1142,8 @@ fn main() {
             report.refused_clients,
             report.idle_closed,
             report.idle_survived,
+            report.unread_closed,
+            report.unread_sipped,
             report.shadow_checked,
             report.shadow_unmodeled
         );
@@ -1884,6 +1893,7 @@ struct TieredFold {
     rebuilt_fill_sets: u64,
     rebuilt_reboots: u64,
     promoted_extent_pairs: u64,
+    neighbour_rows: u64,
     cold_burst_reread_seeds: u64,
     listing_repeat_seeds: u64,
     listing_repeats_served: u64,
@@ -1961,6 +1971,7 @@ impl TieredFold {
         self.rebuilt_fill_sets += report.rebuilt_fill_sets;
         self.rebuilt_reboots += report.rebuilt_reboots;
         self.promoted_extent_pairs += report.promoted_extent_pairs;
+        self.neighbour_rows += report.neighbour_rows;
         self.cold_burst_reread_seeds += u64::from(report.burst_rounds > 1);
         self.listing_repeat_seeds += u64::from(report.listing_repeats);
         self.listing_repeats_served += report.listing_repeats_served;
@@ -2075,6 +2086,7 @@ impl TieredFold {
             rebuilt_fill_sets,
             rebuilt_reboots,
             promoted_extent_pairs,
+            neighbour_rows,
             listing_repeat_seeds,
             listing_repeats_served,
             ..
@@ -2096,7 +2108,8 @@ impl TieredFold {
              {rebuilt_tickets} tickets rebuilt, {rebuilt_multi_dels} DELs draining several, \
              {rebuilt_same_key_twins} same-key twins among them, {rebuilt_fill_sets} filler \
              writes, {rebuilt_reboots} reboots; {promoted_extent_pairs} cold blob GET pairs \
-             re-resolved onto a promoted reference; listing-repeat draw on \
+             re-resolved onto a promoted reference; {neighbour_rows} commands on a cold key \
+             beside a cold neighbour of its hash; listing-repeat draw on \
              {listing_repeat_seeds} seeds ({listing_repeats_served} repeats served)"
         )
     }
@@ -2188,6 +2201,7 @@ impl TieredFold {
             rebuilt_fill_sets,
             rebuilt_reboots,
             promoted_extent_pairs,
+            neighbour_rows,
             cold_burst_reread_seeds,
             listing_repeat_seeds,
             listing_repeats_served,
@@ -2211,6 +2225,7 @@ impl TieredFold {
              rebuilt_same_key_twins={rebuilt_same_key_twins} \
              rebuilt_fill_sets={rebuilt_fill_sets} rebuilt_reboots={rebuilt_reboots} \
              promoted_extent_pairs={promoted_extent_pairs} \
+             neighbour_rows={neighbour_rows} \
              cold_burst_reread_seeds={cold_burst_reread_seeds} \
              listing_repeat_seeds={listing_repeat_seeds} \
              listing_repeats_served={listing_repeats_served}"

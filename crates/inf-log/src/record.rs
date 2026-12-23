@@ -96,12 +96,13 @@ pub enum RecordType {
     ColdDisplace = 8,
     /// A string key now holds a value stored out of line in a blob
     /// extent (M4-S17, ADR-0061 D2): the record carries the reference
-    /// `{extent_id, offset, len}` — never the value bytes. Staged only
-    /// with a [`SealedExtent`](crate::SealedExtent) in hand, so the
-    /// extent is durable before this record can ack (the D3 ordering
-    /// rule). Replay re-creates the referencing store record; the
-    /// checkpoint walker emits it for RAM-resident extent records
-    /// exactly as it emits `StringPostImage` for plain strings.
+    /// `{extent_id, offset, len}` — never the value bytes. Its effect holds no
+    /// [`SealedExtent`](crate::SealedExtent); the extent is durable before
+    /// this record can ack because its barrier joins the commit ledger before
+    /// the record stages (the D3 ordering rule). Replay re-creates the
+    /// referencing store record; the checkpoint walker emits it for
+    /// RAM-resident extent records exactly as it emits `StringPostImage` for
+    /// plain strings.
     StringExtentRef = 9,
 }
 

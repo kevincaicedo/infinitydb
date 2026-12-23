@@ -195,8 +195,9 @@ fn wait_loaded(port: u16, cells: u16) -> Result<(), String> {
 /// ready on the RecoveryBoard (captured stderr shows N-1/N cells ready
 /// forever on an empty data dir) — root-caused and fixed at M2.5-S01
 /// (boot-metadata fsyncs off the ready path, driver barriers in the
-/// commit ledger). The retry mechanism stays as a **tripwire that must
-/// read zero** (`tripwire:spawn_retries`); a second wedge fails the run.
+/// commit ledger). The retry mechanism stays: `tripwire:spawn_retries` records
+/// whether the latest spawn needed its retry (0 or 1), no gate row reads it,
+/// and a second wedge on the same spawn fails the run.
 fn spawn_durable_loaded(
     m: &mut Measurements,
     infinityd: &str,
@@ -213,8 +214,8 @@ fn spawn_durable_loaded(
             }
             Err(e) if attempt == 0 => {
                 m.note(format!(
-                    "SPAWN RETRY ({label}): {e} — post-S01 this tripwire must read zero; \
-                     a firing retry is a regression finding, not a disclosure (server \
+                    "SPAWN RETRY ({label}): {e} — a retry is a regression finding, not a \
+                     disclosure, and no gate row reads `tripwire:spawn_retries` (server \
                      stderr in the capture dir when INF_GATERUN_STDERR_DIR is set)"
                 ));
             }

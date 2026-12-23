@@ -31,19 +31,21 @@
 //! in the drain pass that reads it; and no task holds such a local resource
 //! while it waits on a general credit or on the reply to a general op.
 //!
-//! Producer-side memory is exactly bounded: per destination, in-flight data
-//! frames ≤ `data_credits` (each frame consumes ≥ 1 credit) and staged
-//! replies ≤ the peer's outstanding ops ≤ `data_credits` — both 64-byte slot
-//! class (spills tripwired, see [`FabricStats::spilled_frames`]).
+//! Producer-side frame counts are bounded: per destination, in-flight op
+//! frames ≤ `data_credits + progress_credits` (each frame consumes ≥ 1 credit
+//! of its lane) and staged replies ≤ the peer's outstanding ops ≤ the same
+//! sum. Bytes are not: a pack over the inline capacity spills to a heap
+//! allocation of its own size, counted in [`FabricStats::spilled_frames`],
+//! which no gate reads.
 //!
 //! ## Doorbells
 //!
 //! One `AtomicBool` per directed pair. The producer rings it (`Release`)
 //! after publishing frames at FABRIC-OUT; the consumer takes it (`Acquire`
-//! swap) at FABRIC-IN. Single writer per side, no contended RMW storms. The
-//! parked-reactor wakeup integration (kqueue `EVFILT_USER` / uring
-//! `MSG_RING`) is server-layer work (E5) — at M0 cells poll doorbells each
-//! loop iteration, which the spin-then-park idle strategy already amortizes.
+//! swap) at FABRIC-IN. Single writer per side, no contended RMW storms. Cells
+//! poll doorbells each loop iteration; a producer also wakes a parked
+//! consumer, through the park flags and the wake callback
+//! [`CellFabric::set_wakeups`] installs.
 //!
 //! ## Validation notes (Linux box)
 //!
@@ -268,8 +270,10 @@ struct Inbound {
     skip_streak: u32,
 }
 
-/// Always-on fabric counters (feeds `fabric_msgs_per_batch` and the spill
-/// tripwire). Snapshot via [`CellFabric::stats`].
+/// Always-on fabric counters. Snapshot via [`CellFabric::stats`]. Outside this
+/// crate only the simulator and tests read them: `drain_skip_streak_max` in the
+/// drain-fairness oracle, `orphan_replies` in the orphan leg. No tripwire reads
+/// the spill count.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FabricStats {
     /// Frames published across all flushes.
@@ -714,8 +718,9 @@ impl CellFabric {
         self.out.iter().flatten().map(|o| o.staged.len() + usize::from(!o.pack.is_empty())).sum()
     }
 
-    /// Outstanding (un-replied) data ops toward `to` — the exact
-    /// producer-side memory bound: `outstanding ≤ data_credits` always.
+    /// Outstanding (un-replied) data ops toward `to`: a count of ops,
+    /// `outstanding ≤ data_credits` always. It bounds frames, not their bytes:
+    /// a spilled frame is a heap allocation of its own size.
     pub fn outstanding(&self, to: CellId) -> u32 {
         self.config.data_credits - self.outbound(to).credits
     }

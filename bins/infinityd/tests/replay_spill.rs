@@ -76,19 +76,13 @@ struct Server {
 }
 
 impl Server {
-    /// Four cells, pinned; `--port 0` gives every cell its own port and
-    /// only cell 0's is announced.
+    /// Four cells, pinned.
     fn spawn(dir: &Path) -> Result<Server, String> {
         let stderr = dir.join(format!("stderr-{}-{}", std::process::id(), unique()));
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("addr")
-            .port()
-            .to_string();
         let child = NodeBinary::built()
             .command()
-            .args(["--port", &port, "--cells", CELLS, "--pin-start", "4", "--pin-stride", "2"])
+            .on_free_port()
+            .args(["--cells", CELLS, "--pin-start", "4", "--pin-stride", "2"])
             .arg("--data-dir")
             .arg(dir)
             .args(["--device-probe", "off"])

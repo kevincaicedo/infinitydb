@@ -91,16 +91,29 @@ fn a_refused_backing_builds_nothing() {
     let built = CappedDeque::<u64, Reserve>::new(ENTRIES, &census).expect("built");
     assert_eq!(ALLOC.thread_allocations() - before, 1, "one allocation per deque");
     drop(built);
-    for refused_at in 0..2u8 {
+    // The constructor that lends its slots: the same one, and a refused one lends nothing.
+    let mut lent = 0;
+    let before = ALLOC.thread_allocations();
+    let built = CappedDeque::<u64, Reserve>::new_unwritten(ENTRIES, 1_100, &census, |slots| {
+        lent += slots.len();
+    });
+    assert_eq!(ALLOC.thread_allocations() - before, 1, "one allocation, its slots lent");
+    assert!(built.is_ok(), "built over more slots than its cap");
+    for refused_at in 0..3u8 {
         let guard = ALLOC.refuse_after(0).expect("no refusal armed");
         let outcome = match refused_at {
             0 => CappedDeque::<u64, Reserve>::new(ENTRIES, &census).map(drop),
+            1 => CappedDeque::<u64, Reserve>::new_unwritten(ENTRIES, 1_100, &census, |slots| {
+                lent += slots.len();
+            })
+            .map(drop),
             _ => CappedDeque::<Mark, Coalesce<Later>>::new(MARKS, &census).map(drop),
         };
         assert!(guard.was_triggered(), "the constructor reached the allocator");
         assert_eq!(outcome, Err(CapError::Alloc));
         drop(guard);
     }
+    assert_eq!(lent, 1_100, "the built deque's slots alone were lent");
     // The name keeps its row: a retry shares it, and nothing else was kept.
     assert_eq!(census.rows().count(), 2);
     let retry = CappedDeque::<u64, Reserve>::new(ENTRIES, &census).expect("the retry builds");

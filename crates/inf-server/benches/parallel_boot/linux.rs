@@ -46,7 +46,7 @@ use inf_log::{
     segment_file_name, write_manifest,
 };
 use inf_runtime::net::listen_reuseport;
-use inf_runtime::{BackendDriver, CellLoop, LoopConfig, UringDriver};
+use inf_runtime::{BackendDriver, CellLoop, LoopConfig, RingEntries, UringDriver};
 use inf_server::{DurableConfig, NodeInfo, NoopObserver, ServerPlane};
 use inf_store::{FsyncClass, KeyspaceSeed, NsMode, NsSpec, StoreConfig};
 
@@ -213,7 +213,8 @@ fn drive_cell(
     let (control, issuer, part, hold) = wiring;
     let mut pool = BufferPool::new(256, 4096);
     let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
-    let mut driver = UringDriver::pinned(256, selections, hold).expect("uring");
+    let mut driver =
+        UringDriver::pinned(RingEntries::of::<256>(), selections, hold).expect("uring");
     driver.register_pool(&mut pool).expect("register");
     let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
     let node = Rc::new(node);

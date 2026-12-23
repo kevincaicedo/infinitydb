@@ -7,12 +7,12 @@
 //! This module is **mechanism**; suspension policy stays with the caller
 //! (L6): a lookup that lands on a cold candidate returns
 //! [`TieredLookup::Cold`] — the command layer (S04's steel thread, S08's
-//! hardened path) fetches the bytes through the tier store, verifies the
-//! key, and on the ≈2⁻²² fingerprint false positive retries with the
-//! address excluded. Nothing here reads a disk byte or holds anything
-//! across a suspension: every entry point takes and returns plain
-//! addresses, so the resumed command re-resolves by contract (the M0
-//! custody rule).
+//! hardened path) fetches the bytes through the tier store and settles the
+//! candidate by the key they name, through [`KeySearch`]: on the ≈2⁻²²
+//! fingerprint false positive it searches on with that record excluded.
+//! Nothing here reads a disk byte or holds anything across a suspension:
+//! every entry point takes and returns plain addresses, so the resumed
+//! command re-resolves by contract (the M0 custody rule).
 //!
 //! Mutation surface (S02 + S05/S06): insert / [`update`] (the routed
 //! entry — in-place above the ro-boundary, copy-to-tail below) /
@@ -47,9 +47,11 @@ use crate::write_accounting::WriteAccounting;
 mod extent;
 mod flush;
 mod seal_marks;
+mod search;
 pub mod select;
 
 pub use flush::SealedFiles;
+pub use search::{ColdCandidate, KeySearch, Probed, Standing};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -242,8 +244,10 @@ struct DiskAdmission {
 
 /// Cap on remembered relocation origins per record (ADR-0059 D9): a
 /// record at cap defers further relocation until a covering swap
-/// drains its entry — deferral, never growth. Public so the plane's
-/// marker budgets derive from it (ADR-0093 A11) instead of restating it.
+/// drains its entry — deferral, never growth. Public for the plane (ADR-0093
+/// A11): the delete run's marker budget derives from it; the write admission's
+/// (`staged_worst`) is the literal `4 * marker`, which restates
+/// `RELOC_ORIGIN_CAP + 1`.
 pub const RELOC_ORIGIN_CAP: usize = 3;
 
 /// Cap on retained unconfirmed flush-chunk ends (~32 KiB worst case).
@@ -400,10 +404,10 @@ impl TieredTable {
         })
     }
 
-    /// The key hash under this table's secret (ADR-0232) — the same
-    /// value as the node's memory-mode stores, so batch pipelines hash
-    /// once regardless of table mode. An instance method: a hash is
-    /// meaningful only to the table whose hasher computed it.
+    /// The key hash under this table's secret (ADR-0232) — the same value the
+    /// node's memory-mode stores compute for the key, whatever the table mode.
+    /// An instance method: a hash is meaningful only to the table whose hasher
+    /// computed it.
     #[inline]
     #[must_use]
     pub fn hash_key(&self, key: &[u8]) -> u64 {
@@ -509,8 +513,9 @@ impl TieredTable {
 
     /// Deserializes a cold-fetched record image (the S04/S08 resume path
     /// and the test oracle's simulated tier store). The bytes come from a
-    /// CRC-protected tier page (S11); this trusts them like the arena
-    /// trusts its own writes.
+    /// CRC-protected tier page; the type tag is checked under `debug_assert!`
+    /// only (`RecordView::new`), so a release build reads them with no typed
+    /// refusal.
     pub fn decode_record(bytes: &[u8]) -> RecordParts<'_> {
         RecordParts::of(RecordView::new(bytes))
     }
@@ -1068,11 +1073,10 @@ impl TieredTable {
         Some(target)
     }
 
-    /// Counts one write replan (review of 2026-08-30, F-L06-03): the
-    /// plane resolved a key, suspended on an extent read, and found the
-    /// key's slot moved by the time it was ready to write — the write
-    /// re-resolves instead of mutating through a stale address. Always
-    /// on; rendered in `INFO tiering`.
+    /// Counts one replan: the plane resolved a key for a write or a delete,
+    /// suspended, and found the record moved or dead by the time it was
+    /// ready — it re-resolves instead of mutating through a stale address.
+    /// Always on; rendered in `INFO tiering`.
     pub fn note_write_replan(&mut self) {
         self.space.note_write_replan();
     }
@@ -1182,17 +1186,15 @@ impl TieredTable {
     }
 
     /// Charges device bytes written by a copy-forward compaction slice.
-    /// M4-S15 owns the call site (copy-forward does not exist yet); the
-    /// counter reads zero until then, and `INFO tiering` says zero
-    /// because it *is* zero — not because nothing counted it.
+    /// Called by the compaction slice (`tiered/compact.rs`) for each record it
+    /// copies forward.
     ///
-    /// **Note for the S15 author:** compaction's re-append must not
-    /// charge `user_bytes`. Relocating a live record is not new user
-    /// traffic, and charging it would inflate the denominator by exactly
-    /// the amount compaction inflates the numerator — hiding compaction's
-    /// cost inside the ratio meant to expose it. [`append`](Self::append)
-    /// charges, so copy-forward needs a non-charging placement path (or
-    /// this counter's sign is wrong).
+    /// Compaction's re-append does not charge `user_bytes`. Relocating a live
+    /// record is not new user traffic, and charging it would inflate the
+    /// denominator by exactly the amount compaction inflates the numerator —
+    /// hiding compaction's cost inside the ratio meant to expose it.
+    /// [`append`](Self::append) charges, so copy-forward places through a path
+    /// that does not.
     #[inline]
     pub fn note_compaction_bytes(&mut self, bytes: u64) {
         self.write.compaction_bytes += bytes;

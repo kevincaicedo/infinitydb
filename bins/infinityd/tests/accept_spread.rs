@@ -32,17 +32,12 @@ fn spawn(tag: &str, extra: &[&str]) -> Server {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("data dir");
     let stderr = dir.join("stderr");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-        .to_string();
     // `INF_ACCEPT_SPREAD_BIN` points the suite at another build — the
     // review's pre-fix red (batch 70) ran it against the batch-69 binary.
     let child = NodeBinary::built_or("INF_ACCEPT_SPREAD_BIN")
         .command()
-        .args(["--port", &port, "--cells", &CELLS.to_string(), "--data-dir"])
+        .on_free_port()
+        .args(["--cells", &CELLS.to_string(), "--data-dir"])
         .arg(&dir)
         .args(["--device-probe", "off"])
         .args(extra)

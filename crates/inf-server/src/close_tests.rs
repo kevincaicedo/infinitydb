@@ -458,7 +458,7 @@ fn marked(conn: &Conn) -> bool {
 fn assert_error_met_owed(node: &Node, cell: usize) {
     assert!(client_slot(node, cell, marked), "engagement: the error parsed");
     assert!(
-        client_slot(node, cell, |conn| !conn.pump_parked),
+        client_slot(node, cell, |conn| conn.head() != HeadWait::None),
         "engagement: the pump owed a reply when PARSE met the error"
     );
 }
@@ -523,7 +523,10 @@ fn protocol_error_with_nothing_owed_answers_at_once() {
     node.send(0, CLIENT, MALFORMED);
     node.rounds(1);
     assert!(client_slot(&node, 0, marked), "engagement: the error parsed");
-    assert!(client_slot(&node, 0, |conn| conn.pump_parked), "engagement: nothing was owed");
+    assert!(
+        client_slot(&node, 0, |conn| conn.head() == HeadWait::None),
+        "engagement: nothing was owed"
+    );
     node.rounds(4);
     assert!(node.closed(0).contains(&CLIENT), "the protocol error closes the connection");
     assert_eq!(written_text(&node, 0), PROTOCOL_ERROR, "the error alone, then the close");
@@ -688,22 +691,26 @@ fn half_closed_subscriber_not_counted() {
     }
 }
 
-/// The mark of an active slot whose receive is disarmed, as the high water
-/// leaves it, pushes one `RecvArm` (ADR-0196 A1.3), so the marked slot reads
-/// its end of stream; the end of stream then ends its stream.
+/// The mark of an active slot whose reader is stopped, its receive disarmed at the queue's high
+/// water, pushes one `RecvArm` (ADR-0196 A1.3), so the marked slot reads its end of stream; the
+/// end of stream then ends its stream. The mark is a `QUIT` the pump dequeues behind a remote
+/// head, so nothing behind it runs, the bytes the reader kept included.
 #[test]
 fn mark_rearms_a_disarmed_receive() {
-    let mut node = Node::new(1);
+    let mut node = Node::new(2);
+    let head = node.key_on(1, "mark");
     node.accept(0, CLIENT);
     let arms = node.recv_arms(0, CLIENT);
-    node.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        if let SlotMut::Active { recv, .. } = conn.slot_parts() {
-            *recv = RecvArm::Disarmed;
-        }
-    });
     node.hold_sends(0, CLIENT, true);
-    node.send(0, CLIENT, &frame(&[b"QUIT"]));
-    node.rounds(2);
+    let mut pipeline = [frame(&[b"GET", &head]), frame(&[b"QUIT"])].concat();
+    let ping = frame(&[b"PING"]);
+    (0..2 * crate::limits::CONN_QUEUE_ENTRIES_HIGH_WATER)
+        .for_each(|_| pipeline.extend_from_slice(&ping));
+    node.send(0, CLIENT, &pipeline);
+    node.rounds(6);
+    let counters = &node.cells[0].plane.shared.node;
+    assert_eq!(counters.conn_recv_disarms.get(), 1, "engagement: the pipeline disarms");
+    assert!(counters.conn_stash_bytes_max.get() > 0, "engagement: the stopped reader kept bytes");
     assert_eq!(client_slot(&node, 0, stream_of), "open", "engagement: the QUIT marked the slot");
     assert_eq!(
         node.recv_arms(0, CLIENT),
@@ -715,7 +722,7 @@ fn mark_rearms_a_disarmed_receive() {
     assert_eq!(client_slot(&node, 0, stream_of), "ended", "the end of stream ends the stream");
     node.hold_sends(0, CLIENT, false);
     node.rounds(4);
-    assert_eq!(written_text(&node, 0), "+OK\r\n", "the QUIT's +OK, then the close");
+    assert_eq!(written_text(&node, 0), "$-1\r\n+OK\r\n", "the QUIT's +OK, then the close");
     assert!(node.closed(0).contains(&CLIENT), "the marked slot closes once its +OK is sent");
 }
 
@@ -784,7 +791,10 @@ fn a_closed_connection_frees_its_conn_task() {
     node.accept(0, CLIENT);
     let owners = |node: &Node| node.cells[0].plane.conn_owners(node.cells[0].reactor.executor());
     assert_eq!(owners(&node).held, 1, "engagement: the connection's pump is alive");
-    assert!(client_slot(&node, 0, |conn| conn.pump_parked), "engagement: its pump is parked");
+    assert!(
+        client_slot(&node, 0, |conn| conn.head() == HeadWait::None),
+        "engagement: its pump is parked"
+    );
     node.reset(0, CLIENT);
     node.rounds(4);
     assert!(node.closed(0).contains(&CLIENT), "engagement: the Closed was reaped");
@@ -877,13 +887,20 @@ fn send_completed(rig: &Rig, at_ms: u64) {
     on_conn(rig, |conn| link(conn).send_completed(Nanos::from_millis(at_ms)));
 }
 
+/// A head at `Destination`: bytes in `out` behind a send issued at `at_ms`,
+/// its pump asleep until they leave.
+fn head_unread(rig: &Rig, at_ms: u64) {
+    replies_one_sent(rig, 2, at_ms);
+    on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Destination));
+}
+
 /// The peer's end of stream at the cell's current take count, its pump then
 /// parked, so the stream's term alone is read.
 fn half_closed(rig: &Rig) {
     let takes = rig.plane.shared.inbox_takes.get();
     on_conn_at(rig, |conn, at| {
         let _ = conn.end_of_stream(at, takes);
-        conn.pump_parked = true;
+        conn.set_head_for_test(HeadWait::None);
     });
 }
 
@@ -918,7 +935,7 @@ fn idle_rows() -> Vec<IdleRow> {
         ),
         row(
             "the pump holds a command",
-            |rig| on_conn(rig, |conn| conn.pump_parked = false),
+            |rig| on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Server)),
             1_000,
             SECOND_MS,
             Judged::Kept { counted: true },
@@ -927,7 +944,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a command queued",
             |rig| {
                 on_conn(rig, |conn| {
-                    conn.queue.extend(vec![Queued::Command(OwnedCmd::from_staged(Vec::new()))]);
+                    conn.queue.push(Queued::Command(OwnedCmd::from_staged(Vec::new())));
                 });
             },
             1_000,
@@ -1050,6 +1067,137 @@ fn idle_rows() -> Vec<IdleRow> {
                 shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
             },
             1_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a stopped reader",
+            |rig| on_conn(rig, |conn| assert!(conn.stop_reader().is_some())),
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a resuming reader",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                let shared = &rig.plane.shared;
+                on_conn(rig, |conn| conn.resume_if_low(&shared.resume_owed, &shared.node));
+                assert!(shared.resume_owed.get(), "engagement: the reader resumed");
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a half-closed slot's stopped reader after a take",
+            |rig| {
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+                half_closed(rig);
+                let shared = &rig.plane.shared;
+                shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
+            },
+            1_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "the head's chunk behind a send issued at 2 000 ms, 999 ms on",
+            |rig| head_unread(rig, 2_000),
+            2_999,
+            SECOND_MS,
+            Judged::Idle { closed: false },
+        ),
+        row(
+            "the head's chunk behind a send issued at 2 000 ms, 1 000 ms on",
+            |rig| head_unread(rig, 2_000),
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a command queued behind a head its client does not read",
+            |rig| {
+                head_unread(rig, 2_000);
+                on_conn(rig, |conn| {
+                    conn.queue.push(Queued::Command(OwnedCmd::from_staged(Vec::new())));
+                });
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a stopped reader behind a head its client does not read",
+            |rig| {
+                head_unread(rig, 2_000);
+                on_conn(rig, |conn| assert!(conn.stop_reader().is_some()));
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "the head's chunk left unoffered after a send completed at 2 500 ms",
+            |rig| {
+                head_unread(rig, 2_000);
+                send_completed(rig, 2_500);
+            },
+            3_500,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a head its client does not read, on a cell stalled until 7 000 ms",
+            |rig| {
+                head_unread(rig, 2_000);
+                rig.plane.shared.stall_until.set(Nanos::from_millis(7_000));
+            },
+            6_999,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a head the server serves, a send of an earlier reply in flight",
+            |rig| {
+                replies_one_sent(rig, 2, 2_000);
+                on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Server));
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a marked slot whose head its client does not read",
+            |rig| {
+                head_unread(rig, 2_000);
+                on_conn_at(rig, |conn, at| {
+                    let _ = conn.mark(at);
+                });
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Idle { closed: true },
+        ),
+        row(
+            "a half-closed slot's unread head with no take since its end of stream",
+            |rig| {
+                half_closed(rig);
+                head_unread(rig, 2_000);
+            },
+            3_000,
+            SECOND_MS,
+            Judged::Kept { counted: true },
+        ),
+        row(
+            "a half-closed slot's unread head after a take",
+            |rig| {
+                half_closed(rig);
+                head_unread(rig, 2_000);
+                let shared = &rig.plane.shared;
+                shared.inbox_takes.set(shared.inbox_takes.get().wrapping_add(1));
+            },
+            3_000,
             SECOND_MS,
             Judged::Idle { closed: true },
         ),

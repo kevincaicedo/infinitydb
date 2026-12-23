@@ -17,7 +17,7 @@ use std::os::fd::IntoRawFd;
 
 use inf_alloc::BufferPool;
 use inf_runtime::{
-    BackendDriver, CompletionToken, IoOp, SubmitPolicy, TokenClass, UringDriver, Wait,
+    BackendDriver, CompletionToken, IoOp, RingEntries, SubmitPolicy, TokenClass, UringDriver, Wait,
 };
 
 #[path = "support/uring_env.rs"]
@@ -30,7 +30,7 @@ const CLOSES: u32 = 16;
 #[test]
 fn a_variable_set_after_the_ring_is_built_changes_no_submit() {
     let config = uring_env::config().with_submit(SubmitPolicy::Batched);
-    let mut driver = UringDriver::new(256, config).expect("io_uring");
+    let mut driver = UringDriver::new(RingEntries::of::<256>(), config).expect("io_uring");
     uring_env::assert_engaged(&driver.capabilities());
     let mut pool = BufferPool::new(16, 4096);
     let mut out = Vec::new();

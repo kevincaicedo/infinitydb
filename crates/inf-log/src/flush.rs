@@ -1154,8 +1154,9 @@ impl<F: SegmentFs> TierFlush<F> {
             });
         };
         // `tier_dir_open_fail` on the seam drive: the create refused before
-        // the file exists (EMFILE physics) — the boot demote step's create
-        // refusal (ADR-0174 D5), typed, with no file left behind.
+        // the file exists (an I/O error with no errno, standing in for
+        // descriptor exhaustion) — the boot demote step's create refusal
+        // (ADR-0174 D5), typed, with no file left behind.
         if inf_foundation::fault::fire(crate::fault::TIER_DIR_OPEN_FAIL) {
             return Err(TierFlushError::Io {
                 path: self.config.shard_dir.join("cold"),

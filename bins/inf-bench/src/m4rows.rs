@@ -5,10 +5,11 @@
 //! crossover replicates (S24 instrument fix — see [`degenerate_row`]),
 //! Δ ≤ 1% on every metric (throughput,
 //! p99.9, RSS) — plus two report-enforced tripwires on the M4 leg:
-//! `log_records_appended == 0` (the M2 posture, carried) and **every
-//! `tiering_*` counter identically zero** (M4 §3.3: cache-profile users
-//! provably never execute tiering code; a nonzero counter aborts the run,
-//! not a human eyeball).
+//! `log_records_appended == 0` (the M2 posture, carried) and **the `tiering_*`
+//! counters this module lists identically zero** (a nonzero listed counter
+//! aborts the run). Counters outside the list, such as
+//! `tiering_cold_read_errors`, `tiering_promotions` and the `tiering_shadow_*`
+//! family, are not read.
 //!
 //! Tier honesty (L10): dev runs report measured values with non-binding
 //! verdicts on reference-box gates; the two zero tripwires are
@@ -160,10 +161,12 @@ fn degenerate_row(
     Ok(RowResult { rss_medians: Some((a_rss, b_rss)), m4_scrape })
 }
 
-/// The report-enforced M4-S03 tripwire: every tiering code-path counter on
-/// the M4 leg reads identically zero after the row (§3.3 "provably
-/// unexecuted"). Returns the summed counter total (0 on pass); any nonzero
-/// value aborts the run with the same teeth as the M2 zero-record assert.
+/// The report-enforced tiering tripwire: the tiering counters this function
+/// lists read zero on the M4 leg after the row; counters it does not list,
+/// such as `tiering_cold_read_errors`, `tiering_promotions` and the
+/// `tiering_shadow_*` family, are not read. Returns the summed counter total
+/// (0 on pass); any nonzero value aborts the run with the same teeth as the M2
+/// zero-record assert.
 fn assert_zero_tiering(
     scrape: &[BTreeMap<String, String>],
     row: &str,

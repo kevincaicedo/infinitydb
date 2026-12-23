@@ -66,8 +66,8 @@ impl SidecarScenario {
     #[must_use]
     pub fn m45_sidecar(seed: u64) -> SidecarScenario {
         // The corpus sizes the sidecar share of the checkpoint high
-        // enough (~40% of file bytes) that seeded mid-write cuts land
-        // inside the sidecar phase across the seed sweep.
+        // enough (~40% of file bytes) that a seed's mid-write cut can land
+        // inside the sidecar phase; the seed picks the phase.
         SidecarScenario { seed, cells: 2, docs: 3000, step_ns_max: 2_000_000 }
     }
 }
@@ -135,7 +135,8 @@ fn base(scenario: &SidecarScenario) -> DurableScenario {
         ckpt_interval_bytes: 1 << 30,
         // Slow the stream (~2 MiB/s of virtual time) so a checkpoint
         // spans many scheduler steps — the storm has a real window to
-        // land inside, and mid-write cuts land across every phase.
+        // land inside, and a mid-write cut can land in any phase; the seed
+        // picks which.
         ckpt_stream_bytes_per_sec: Some(2 << 20),
         ckpt_section_bytes: None,
         ckpt_section_bound: None,
@@ -403,8 +404,8 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);
     drive_until!(node, "stream open", any_ckpt_streaming(&node, scenario.cells));
     // A seeded handful of extra steps advances the stream into its
-    // body — across the sweep the cut lands in every phase, sidecar
-    // sections included (the file's tail ~40%).
+    // body — the seed picks the phase the cut lands in, sidecar sections
+    // included (the file's tail ~40%); no single run covers every phase.
     let extra = rng.next_u64() % 6;
     for _ in 0..extra {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {

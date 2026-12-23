@@ -39,7 +39,8 @@ cd website/site && python3 -m http.server 8000   # http://localhost:8000
 ```
 
 The output is a pure function of the inputs (no dates, seeded art), so
-`--check` is a byte comparison. CI runs it on every pull request
+`--check` is a byte comparison, line endings included. `just check` runs it
+before any gate that compiles; CI runs it on every pull request
 (`website-gates` in `.github/workflows/infinity-ci.yml`) and again before
 every deploy (`.github/workflows/pages.yml`). Edit `src/`, run the build,
 commit both.

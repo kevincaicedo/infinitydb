@@ -370,3 +370,38 @@ fn a_refused_plane_build_ends_the_node_unserved() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A ring the kernel refuses ends the boot by name (ADR-0179 A1.1) and is asked for once
+/// (ADR-0235 D4): exit 1, and one line with the errno and the shape. A plain build's rings are
+/// made and the node serves. Under `inf_canary_ring_refused` the second ring a node asks for is
+/// answered `ENOMEM` and every other is made, so a boot that asked again would serve; the line is
+/// read whole, and a boot that ended so is this test's red, `RING_REFUSED_BY_NAME:`.
+#[test]
+fn a_refused_ring_ends_the_boot_by_name() {
+    let dir = data_root("ring");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let stderr = dir.join("stderr");
+    let child = NodeBinary::built()
+        .command()
+        .args(["--port", "0", "--cells", "2", "--device-probe", "off"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
+        .spawn()
+        .expect("spawn infinityd");
+    if let Err((code, stderr)) = wait_up(Launched { child, stderr }) {
+        assert_eq!(code, 1, "{stderr}");
+        let line = stderr
+            .lines()
+            .find(|line| line.contains("driver setup (ring create)"))
+            .unwrap_or_else(|| panic!("no ring refusal's line: {stderr}"));
+        assert_eq!(
+            shape(line),
+            "infinityd: cell <n> failed: driver setup (ring create): Cannot allocate memory \
+             (os error 12) (512 entries: two kernel blocks of <n> KiB)",
+            "{stderr}"
+        );
+        assert!(line.ends_with(" blocks of 32 KiB)"), "{line}");
+        panic!("RING_REFUSED_BY_NAME: {line}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

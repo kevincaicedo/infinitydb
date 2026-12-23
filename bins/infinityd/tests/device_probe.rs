@@ -28,19 +28,22 @@ mod node;
 
 use node::{Node, NodeBinary};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port()
+/// A number no other call of this process gets, for the names of its files.
+fn unique() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn data_root() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/e2e-device-probe")
-        .join(format!("{}-{}", std::process::id(), free_port()));
+        .join(format!("{}-{}", std::process::id(), unique()));
     std::fs::create_dir_all(&root).expect("data root");
     root
 }
@@ -55,11 +58,11 @@ struct Server {
 /// boot slow — a generous deadline) or for the process to exit; returns
 /// the exit status and stderr on a refusal.
 fn spawn(dir: &Path, extra: &[&str]) -> Result<Server, (i32, String)> {
-    let port = free_port();
-    let stderr = dir.join(format!("stderr-{port}"));
+    let stderr = dir.join(format!("stderr-{}", unique()));
     let mut child = NodeBinary::built()
         .command()
-        .args(["--port", &port.to_string(), "--cells", "1", "--data-dir"])
+        .on_free_port()
+        .args(["--cells", "1", "--data-dir"])
         .arg(dir)
         .args(["--probe-seconds", "1"])
         .args(extra)
@@ -67,6 +70,7 @@ fn spawn(dir: &Path, extra: &[&str]) -> Result<Server, (i32, String)> {
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()
         .expect("spawn infinityd");
+    let port = child.port();
     let deadline = hang::Deadline::hang("the node's boot");
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {

@@ -337,8 +337,8 @@ The payoff is the simulator: the whole node, all cells included, runs on one
 thread with a virtual clock, simulated sockets and a simulated disk that
 loses, tears and reorders unsynced writes. The same seed gives the same
 execution, byte for byte, so a violation the simulator reports comes with
-the seed that replays it; a panic inside a sweep is not caught, and its
-seed is lost. See [How we know it works](#how-we-know-it-works).
+the seed that replays it; a panic inside a sweep is not caught, and the
+shard's results name its seed. See [How we know it works](#how-we-know-it-works).
 
 ### Memory is the product
 
@@ -488,9 +488,16 @@ a readiness-based backend. Only `inf-runtime` names io_uring or kqueue.
 
 **io_uring (Linux, the production backend).** The ring is created with
 `SINGLE_ISSUER` and `DEFER_TASKRUN`, falling back one flag at a time on
-kernels that reject them. On kernels that support them (6.0 and later) it
-uses multishot accept and multishot receive over a kernel-provided buffer
-group. On older 5.15-class kernels it runs a degraded mode with one-shot
+kernels that reject them. It has 512 submission entries and 1,024 completion
+entries, the largest shape whose two kernel blocks are at most 32 KiB each: a
+kernel may refuse a larger block while its free memory is in small pieces, and a
+refused ring ends the boot. `RingEntries` holds the bound, and a
+larger shape does not compile. A turn that queues more submissions enters the
+kernel once for each 512 of them, and reaps the completion queue before each
+enter. On kernels that support it (6.0 and later) the ring uses multishot
+receive over a kernel-provided buffer group. It uses multishot accept from 6.15:
+some earlier kernels lose the socket a multishot accept took when the completion
+queue is full. On older 5.15-class kernels it runs a degraded mode with one-shot
 operations and the same observable behaviour. At most half of the cell's
 buffer pool is handed to the kernel for receives, so the send path can always
 get a buffer. No operation uses registered (fixed) buffers: at boot the
@@ -597,11 +604,15 @@ and fewer than 256 replies are pending on the connection. One command then
 adds one operation per remote key when it is split across cells (at most
 1,023 under the parser's 1,024-argument cap), or one per other cell it
 reaches, so a connection has at most 31 operations in flight plus one
-command's: at most 1,054 on a node of up to 1,024 cells. If a connection
-has 1,024 commands queued, or 1 MiB of command bytes queued or held by its
-pump until it executes them or sends their last operation, the cell disarms
-its receive, so TCP flow control pushes back on the client; receiving resumes
-when the queue drains to 64 commands and 64 KiB.
+command's: at most 1,054 on a node of up to 1,024 cells. Before parsing each
+command the cell checks the connection's queue: at 1,024 entries, or 1 MiB of
+command bytes queued or held by its pump until it executes them or sends their
+last operation, it stops parsing that connection there and disarms its receive,
+so TCP flow control pushes back on the client. The command parsed last can take
+the queue past 1 MiB by its own size. Bytes that arrive after the stop are kept
+apart, at most one buffer pool's worth, and parsing resumes when the queue
+drains to 64 entries and 64 KiB; receiving resumes once the kept bytes are
+parsed.
 
 Besides remote keys, a few kinds of command always use the pump even when
 every key is local: commands on a named namespace (their acknowledgments may
@@ -1293,7 +1304,8 @@ expiry (the `EXPIRE` family and `SET` expiry options are refused, and `TTL`
 answers -1), no JSON documents and no secondary indexes. Their errors are
 typed: `DISKFULL` when the namespace's disk budget or the device is full,
 `STALLED` when a write waited longer than `TAIL-STALL-TIMEOUT` for flush
-progress, and `BUSY` when the cold-read queue is full.
+progress, and `BUSY` when the cold-read queue is full or when the key's record
+moved under a command's waits more than 32 times.
 
 ## JSON documents
 
@@ -1508,7 +1520,8 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
-| Queued commands per connection | 1,024 (resume at 64) | stop receiving; TCP pushes back |
+| Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |
+| Bytes kept for a stopped connection | the cell's receive pool, 16 MiB by default | the connection closes, counted in `conn_stash_closes`; never expected |
 | Remote ops / pending replies per connection, tested before each command | 32 / 256 | the pump dispatches no further command until replies arrive; one command then adds one op per remote key (at most 1,023 under the 1,024-argument cap) or one per other cell it reaches, so at most 31 plus one command's ops are in flight: 1,054 on a node of up to 1,024 cells |
 | Fabric credits per destination | 1,024 (1,023 for general traffic, one kept for the publish fan) | sender waits for a credit |
 | Request bytes per destination | two of the largest frame a cell sends (the parser's frame bound, never below a maximum value's program frame) for general traffic, or one frame of any size into an empty account, plus the publish fan's one leg | sender waits, oldest first: no later frame passes an older one |
@@ -1680,7 +1693,8 @@ plus scripts for the rules a compiler cannot see: the crate dependency table,
 the cell denylist and clock ban, fault-point and `fsync` fail-stop rules,
 the panic policy and the inventory of release assertions, `SAFETY.md`
 inventories and unsafe crate roots, test-only features kept out of shipping
-builds, file length and line width, and lint ratchets. It compiles every
+builds, file length and line width, and lint ratchets. It also compares the
+committed website byte for byte with a fresh render. It compiles every
 fuzz target too. Each fuzz crate is a workspace of its own, so its fuzzing
 features never reach a shipping build and the root workspace's clippy and
 tests never compile it; a script checks every target on the pinned toolchain
@@ -1692,7 +1706,10 @@ fail on exit 126 or 127 (a command that could not run); the Python fixtures
 it runs for the dependency table, the `SAFETY.md` inventories and the
 documentation artifacts do not check those codes. `just check` also tests
 the slim `inf-server` library build, and CI builds it and checks that its
-symbols contain no document or query code.
+symbols contain no document or query code. CI runs the lines of `just check`
+on every pull request; the self-test compares the workflows with the recipe,
+and a line that only one of them runs is red without a row that gives the
+reason.
 
 ### Exit gates
 

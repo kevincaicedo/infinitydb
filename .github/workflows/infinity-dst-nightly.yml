@@ -105,7 +105,14 @@ jobs:
           # runner (16 GB on 4 vCPUs, or 7 GB on 2) neither the memory nor the
           # time of builds ahead beside a run is measured.
           INF_CANARY_BUILDS: "1"
-        run: ./scripts/sim-canaries.sh
+        # The idle-resident rows read a node of 4 cells whose receive pools,
+        # 16 MiB a cell, are registered, and withhold their verdict when they
+        # are not. The image's RLIMIT_MEMLOCK, 8 MiB, refuses the first pool,
+        # so the step's shell, and every node under it, runs without one. Each
+        # row's preflight prints the limit it ran under.
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          ./scripts/sim-canaries.sh
 
   ql-sweep:
     runs-on: ubuntu-24.04

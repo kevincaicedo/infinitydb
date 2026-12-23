@@ -735,9 +735,9 @@ impl<F: SegmentFs> CkptCell<F> {
 /// remove it. `Unsupported` / `InvalidInput` (the kernel's `EINVAL` for a
 /// filesystem without `O_DIRECT`, at the open or at the first write)
 /// select `Buffered`, loudly; any other error is the boot's (a ckpt dir
-/// that cannot take a file cannot take a checkpoint either). Boot-time,
-/// blocking, before the cell loop runs — the same class as the create
-/// and remove beside it.
+/// that cannot take a file cannot take a checkpoint either). Blocking, on the
+/// cell thread during recovery and before the cell is ready: one direct write
+/// and one fdatasync, beside the create and remove.
 fn probe_direct<F: SegmentFs>(fs: &F, dir: &Path, cell: u16) -> io::Result<CkptIoMode> {
     let probe = dir.join(".direct-probe");
     let _ = fs.remove_file(&probe);

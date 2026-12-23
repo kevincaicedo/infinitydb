@@ -22,18 +22,15 @@
 //!   ticket set open on a real node (a boot pairs cold slots with their one RAM sibling before
 //!   serving; the reconciler would otherwise resolve them within its first rounds) so `DEL` meets a
 //!   winner carrying several tickets (review of 2026-08-30, F-L07-01, batch 23)
-//! - `cold_enqueue_full` — `plane::tiered::probe` + `plane::tiered::fetch_key` — the `ColdReads`
-//!   enqueue refuses `QueueFull` (the BUSY leg the review of 2026-08-30, C2′/F-L06-02/F-L06-04,
-//!   found
-//!   untestable deterministically): every read command answers the typed `BUSY cold-read queue
-//!   saturated` — `GET`, `MGET`, `EXISTS`/`TOUCH`, and a `SCAN` page alike — never a nil, a `:0`,
-//!   or
-//!   a silently shorter page
-//! - `cold_enqueue_unaddressable` — `plane::tiered::probe` + `plane::tiered::plan_key_fetch` — the
-//!   planned cold-read position is replaced with `i64::MAX + 1` right before `ColdReads::enqueue`,
-//!   so the real refusal runs: `enqueue` answers the permanent `Unrepresentable` (ADR-0167 D3),
-//!   and a cold `GET` and a `SCAN` page over cold keys answer the cold I/O error once, never
-//!   `BUSY`; the refused read changes no cold-read state
+//! - `cold_enqueue_full` — `plane::tiered::read_window` + `plane::tiered::plan_key_fetch` — the
+//!   `ColdReads` enqueue refuses `QueueFull`, which no test reaches deterministically without it:
+//!   every read command answers the typed `BUSY cold-read queue saturated` — `GET`, `MGET`,
+//!   `EXISTS`/`TOUCH`, and a `SCAN` page alike — never a nil, a `:0`, or a silently shorter page
+//! - `cold_enqueue_unaddressable` — `plane::tiered::read_window` +
+//!   `plane::tiered::plan_key_fetch` — the planned cold-read position is replaced with
+//!   `i64::MAX + 1` right before `ColdReads::enqueue`, so the real refusal runs: `enqueue` answers
+//!   the permanent `Unrepresentable` (ADR-0167 D3), and a cold `GET` and a `SCAN` page over cold
+//!   keys answer the cold I/O error once, never `BUSY`; the refused read changes no cold-read state
 //! - `ns_drop_before_meta` — `plane::ns_ddl::program_ns_drop` (after the name resolves and
 //!   the units are reserved, just before the catalog request) — the DDL stops with nothing
 //!   applied and nothing durable changed: every cell, the origin included, still serves the
@@ -112,6 +109,10 @@
 //!   page breaks there, as its progress invariant breaking would, so its stream is cancelled at
 //!   the connection's head before the page's line answers (ADR-0237 D8.4; ADR-0229 D5)
 //!   (crash-matrix row `stream-cancelled-line-alone`)
+//! - `conn_stash_reserve_fail` — a stopped connection's stash, where it grows — the allocator
+//!   refuses the bytes received after the stop (ADR-0229 D7): the connection closes unanswered,
+//!   counted, and the commands read before the stop run
+//!   (crash-matrix row `stash-refused-closes-queue-ran`)
 //!
 //! The sync-tier seal fsync has its own point (`inf_log::fault::FSYNC_ERR`);
 //! this one exists because the reactor tier defers the seal fsync through
@@ -139,6 +140,7 @@ pub const CATALOG_CUT_BEFORE_SWAP: &str = "catalog_cut_before_swap";
 pub const CATALOG_CUT_AFTER_SWAP: &str = "catalog_cut_after_swap";
 pub const CATALOG_CUT_AFTER_ANSWER: &str = "catalog_cut_after_answer";
 pub const QL_STREAM_ABANDONED: &str = "ql_stream_abandoned";
+pub const CONN_STASH_RESERVE_FAIL: &str = "conn_stash_reserve_fail";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -163,4 +165,5 @@ pub const ALL: &[&str] = &[
     CATALOG_CUT_AFTER_SWAP,
     CATALOG_CUT_AFTER_ANSWER,
     QL_STREAM_ABANDONED,
+    CONN_STASH_RESERVE_FAIL,
 ];

@@ -1759,8 +1759,8 @@ count the arrivals that found it full.
   > restates ADR-0158 whole and is the META envelope contract once
   > accepted: the bound and its band are unchanged. A META above 64 MiB is
   > refused by binaries built before ADR-0158, a recorded deviation (expiry
-  > 2026-12-31, or the first public tag if that comes earlier), after which
-  > it is a documented format boundary. Not built.
+  > the first public tag, ADR-0215 D3), after which it is a documented format
+  > boundary. Not built.
 
   Payload: magic `INFMAN1\0`, `epoch: u32 = 3` (ADR-0232 D6, the one the writer emits),
   `ckpt_id: u64`, packed `begin: u64`, `key_hash_id: u64`, count + u32
@@ -2263,8 +2263,9 @@ count the arrivals that found it full.
   3. **Legacy catalogs**: `Keyspace::seed_catalog` clamps a pre-rule
      entry's threshold to the bound (`seed_normalized_thresholds`,
      reported by the boot).
-  4. **`INFO tiering`** gains `tiering_write_replans` (writes that
-     re-resolved because the slot moved under an extent read).
+  4. **`INFO tiering`** gains `tiering_write_replans` (writes and
+     deletes that began again because the record they had chosen moved
+     or died in a wait: an extent's fetch, a shadow twin's read).
   5. **`inf-runtime::cold`**: an intent joins a merged read only on
      the same descriptor (`file` *and* `fd`).
 - **ADR-0100 amendment (2026-09-01) — namespace catalog v4 + the `DROP`

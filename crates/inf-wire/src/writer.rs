@@ -89,21 +89,26 @@ impl ReplyBuf {
 /// (ADR-0190 A1.1). [`ReplyStream::open`] starts each reply at the buffer's
 /// end; the buffer itself is read, sent, appended to and emptied only
 /// between replies, while no reply is borrowed, so a reply's start is its
-/// own.
+/// own. Every read of it starts past the bytes already sent.
 #[derive(Debug)]
 pub struct ReplyStream {
     reply: ReplyBuf,
+    /// The buffer's prefix already copied to a send, never more than it
+    /// holds; [`ReplyStream::consume`] alone decides when the rest moves over it.
+    sent: usize,
 }
 
-// The buffer's three words, the reply's start and its outcome: a field added
-// to `ReplyBuf` grows every connection's output and every owner's scratch.
-const _: () = assert!(size_of::<ReplyStream>() == 40, "a reply stream is five words");
+// The buffer's three words, the reply's start, its outcome and the sent
+// prefix: a field added to either type grows every connection's output and
+// every owner's scratch.
+const _: () = assert!(size_of::<ReplyStream>() == 48, "a reply stream is six words");
 
 impl ReplyStream {
     /// A stream over `buf`, which is cleared first.
     pub fn new(mut buf: Vec<u8>) -> ReplyStream {
         buf.clear();
-        ReplyStream { reply: ReplyBuf { bytes: buf, start: 0, outcome: ReplyOutcome::Success } }
+        let reply = ReplyBuf { bytes: buf, start: 0, outcome: ReplyOutcome::Success };
+        ReplyStream { reply, sent: 0 }
     }
 
     /// Opens the next reply at the buffer's end, `Success`, nothing written:
@@ -115,29 +120,43 @@ impl ReplyStream {
         &mut self.reply
     }
 
-    /// Every buffered byte, every reply written so far.
+    /// Every unsent byte, every reply written so far.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.reply.bytes
+        &self.reply.bytes[self.sent..]
     }
 
+    /// The unsent bytes.
     pub fn len(&self) -> usize {
-        self.reply.bytes.len()
+        self.reply.bytes.len().saturating_sub(self.sent)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.reply.bytes.is_empty()
+        self.len() == 0
     }
 
-    /// The buffer's allocation, for the connection's memory sum.
+    /// The buffer's allocation, a sent prefix it still holds included, for
+    /// the connection's memory sum.
     pub fn capacity(&self) -> usize {
         self.reply.bytes.capacity()
     }
 
-    /// The first `n` buffered bytes, sent: dropped, the rest moved to the
-    /// front. `n` is at most [`ReplyStream::len`], as the send path takes it.
+    /// The first `n` unsent bytes, sent. The rest moves to the front only
+    /// once it is no larger than the sent prefix it moves over, so a stream
+    /// moves at most the bytes it sends, whatever a peer pipelines, and holds
+    /// under twice its unsent bytes. `n` is at most [`ReplyStream::len`], as
+    /// the send path takes it.
     pub fn consume(&mut self, n: usize) {
-        debug_assert!(n <= self.reply.bytes.len(), "a send takes buffered bytes only");
-        self.reply.bytes.drain(..n);
+        debug_assert!(n <= self.len(), "a send takes unsent bytes only");
+        let sent = self.sent.saturating_add(n);
+        let rest = self.reply.bytes.len().saturating_sub(sent);
+        if rest == 0 {
+            self.discard();
+        } else if rest <= sent || cfg!(inf_canary_reply_compact_every_send) {
+            self.reply.bytes.drain(..sent);
+            self.sent = 0;
+        } else {
+            self.sent = sent;
+        }
     }
 
     /// A closed reply's bytes queued to send after every buffered byte.
@@ -148,10 +167,12 @@ impl ReplyStream {
     /// Every buffered byte dropped: a scratch's reset between rounds.
     pub fn discard(&mut self) {
         self.reply.bytes.clear();
+        self.sent = 0;
     }
 
-    /// The buffer, every buffered byte kept.
-    pub fn into_vec(self) -> Vec<u8> {
+    /// The buffer, every unsent byte kept and no other.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        self.reply.bytes.drain(..self.sent);
         self.reply.bytes
     }
 }
@@ -352,7 +373,9 @@ impl<'b> RespWriter<'b> {
         self.r.bytes.extend_from_slice(bytes);
     }
 
-    /// Bytes buffered for the connection, every pending reply included.
+    /// The buffer's end, an offset: the bytes written between two reads are
+    /// their difference. Every earlier reply counts, one already sent too
+    /// while the buffer holds it.
     pub fn buffered_bytes(&self) -> usize {
         self.r.bytes.len()
     }
@@ -780,6 +803,9 @@ impl core::fmt::Write for FmtBuf {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
     use super::*;
 
     fn render(proto: Protocol, f: impl FnOnce(&mut RespWriter<'_>)) -> Vec<u8> {
@@ -1165,5 +1191,148 @@ mod tests {
         assert_eq!(utoa(0, false, &mut buf), b"0");
         assert_eq!(utoa(i64::MAX as u64 + 1, false, &mut buf), b"9223372036854775808");
         assert_eq!(utoa(u64::MAX, false, &mut buf), b"18446744073709551615");
+    }
+
+    /// The pool buffer a turn copies out of a stream, at its default size.
+    const SEND_BYTES: usize = 4096;
+
+    /// Sends `n` bytes and answers how many bytes that moved: a call that shortens the buffer
+    /// moves what is unsent after it, one that does not moves none. The buffer's own length says
+    /// which, not the stream's count of what it sent.
+    fn send(stream: &mut ReplyStream, n: usize) -> u64 {
+        let held = stream.reply.bytes.len();
+        stream.consume(n);
+        if stream.reply.bytes.len() < held { stream.len() as u64 } else { 0 }
+    }
+
+    /// A pipeline answered whole before its first send: over the drain, the bytes moved down the
+    /// buffer are at most the bytes sent. A rest moved at every send is 610 bytes a byte sent.
+    #[test]
+    fn a_pipeline_moves_at_most_the_bytes_it_sends() {
+        let mut stream = ReplyStream::new(Vec::new());
+        for _ in 0..1_000_000 {
+            RespWriter::new(stream.open(), Protocol::Resp2).simple("OK");
+        }
+        let (mut sent, mut moved) = (0u64, 0u64);
+        while !stream.is_empty() {
+            let n = stream.len().min(SEND_BYTES);
+            moved += send(&mut stream, n);
+            sent += n as u64;
+        }
+        assert_eq!(sent, 5_000_000);
+        assert!(moved > 0, "VACUOUS: no send moved the rest down");
+        assert!(moved <= sent, "a pipeline moved more than it sent: {moved} of {sent}");
+    }
+
+    /// A reader slower than its replies: 64 KiB stay unsent while each turn queues what it
+    /// sends. The bytes moved are at most the bytes sent; a rest moved at every send is 16 a byte.
+    #[test]
+    fn a_held_backlog_moves_at_most_the_bytes_it_sends() {
+        let reply = OwnedReply::received(vec![b'x'; SEND_BYTES], ReplyOutcome::Success);
+        let reply = reply.expect("a reply has bytes");
+        let mut stream = ReplyStream::new(Vec::new());
+        for _ in 0..16 {
+            stream.emit(&reply);
+        }
+        let (mut sent, mut moved) = (0u64, 0u64);
+        for _ in 0..4_000 {
+            stream.emit(&reply);
+            moved += send(&mut stream, SEND_BYTES);
+            sent += SEND_BYTES as u64;
+        }
+        assert_eq!(stream.len(), 16 * SEND_BYTES, "the backlog is held");
+        assert!(moved > 0, "VACUOUS: no send moved the rest down");
+        assert!(moved <= sent, "a held backlog moved more than it sent: {moved} of {sent}");
+    }
+
+    #[derive(Clone, Debug)]
+    enum StreamStep {
+        Reply(usize),
+        RolledBack(usize),
+        Emit(usize),
+        /// A send of this many thousandths of the unsent bytes.
+        Send(usize),
+        Discard,
+    }
+
+    fn stream_step() -> impl Strategy<Value = StreamStep> {
+        prop_oneof![
+            8 => (0usize..600).prop_map(StreamStep::Reply),
+            2 => (0usize..600).prop_map(StreamStep::RolledBack),
+            4 => (1usize..600).prop_map(StreamStep::Emit),
+            10 => prop_oneof![4 => 0usize..=1000, 1 => Just(0), 1 => Just(1000)]
+                .prop_map(StreamStep::Send),
+            1 => Just(StreamStep::Discard),
+        ]
+    }
+
+    /// Bytes no other reply of the run holds at their place, so a read from a wrong offset shows.
+    fn body(next: &mut u64, length_bytes: usize) -> Vec<u8> {
+        let bytes: Vec<u8> = (*next..).take(length_bytes).map(|at| (at % 251) as u8).collect();
+        *next += length_bytes as u64;
+        bytes
+    }
+
+    /// A stream beside a plain vector cut at every send: what is unsent, its length, whether any
+    /// is and the vector it closes into are the model's after each step, and the buffer holds
+    /// under twice its unsent bytes or no sent byte.
+    #[test]
+    fn a_stream_reads_as_its_model() {
+        let [sends, rests] = [0u32; 2].map(core::cell::Cell::new);
+        let mut runner = TestRunner::new(ProptestConfig::with_source_file(file!()));
+        let run = runner.run(&prop::collection::vec(stream_step(), 1..200), |steps| {
+            let (mut stream, mut model) = (ReplyStream::new(Vec::new()), Vec::<u8>::new());
+            let mut next = 0u64;
+            for step in steps {
+                match step {
+                    StreamStep::Reply(length_bytes) => {
+                        let bytes = body(&mut next, length_bytes);
+                        RespWriter::new(stream.open(), Protocol::Resp2).encoded(&bytes);
+                        prop_assert_eq!(stream.reply.bytes(), &bytes[..]);
+                        model.extend_from_slice(&bytes);
+                    }
+                    StreamStep::RolledBack(length_bytes) => {
+                        let reply = stream.open();
+                        RespWriter::new(reply, Protocol::Resp2)
+                            .encoded(&body(&mut next, length_bytes));
+                        reply.clear();
+                    }
+                    StreamStep::Emit(length_bytes) => {
+                        let bytes = body(&mut next, length_bytes);
+                        model.extend_from_slice(&bytes);
+                        let reply = OwnedReply::received(bytes, ReplyOutcome::Success);
+                        stream.emit(&reply.expect("a reply has bytes"));
+                    }
+                    StreamStep::Send(thousandths) => {
+                        let n = model.len() * thousandths / 1000;
+                        stream.consume(n);
+                        model.drain(..n);
+                        sends.set(sends.get() + 1);
+                        rests.set(rests.get() + u32::from(n > 0 && model.len() > n));
+                    }
+                    StreamStep::Discard => {
+                        stream.discard();
+                        model.clear();
+                    }
+                }
+                prop_assert_eq!(stream.as_bytes(), &model[..]);
+                prop_assert_eq!(stream.len(), model.len());
+                prop_assert_eq!(stream.is_empty(), model.is_empty());
+                let held = stream.reply.bytes.len();
+                prop_assert!(
+                    held == model.len() || held < 2 * model.len(),
+                    "{} bytes held for {} unsent",
+                    held,
+                    model.len()
+                );
+            }
+            prop_assert_eq!(stream.into_vec(), model);
+            Ok(())
+        });
+        if let Err(failed) = run {
+            panic!("{failed}");
+        }
+        let (sends, rests) = (sends.get(), rests.get());
+        assert!(rests * 10 > sends, "VACUOUS: {rests} of {sends} sends left more than they sent");
     }
 }

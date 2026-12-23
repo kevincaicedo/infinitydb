@@ -55,19 +55,14 @@ impl Server {
     }
 }
 
-/// The memory-only binary at two cells, on a port the kernel picked.
+/// The memory-only binary at two cells.
 fn spawn() -> (Server, u16) {
     let stderr =
         std::env::temp_dir().join(format!("inf-pubsub-cross-{}.stderr", std::process::id()));
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("probe bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-        .to_string();
     let child = NodeBinary::built()
         .command()
-        .args(["--port", &port, "--cells", &CELLS.to_string()])
+        .on_free_port()
+        .args(["--cells", &CELLS.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
         .spawn()

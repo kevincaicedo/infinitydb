@@ -65,7 +65,8 @@ pub struct StoreConfig {
     /// Index pre-sizing (entries before the first rehash).
     pub initial_keys: usize,
     /// Seed for the eviction RNG stream (Morris rolls, random-policy slots).
-    /// Injected (L7); `Keyspace` derives a per-db stream from the node seed.
+    /// `Keyspace` derives a per-db and a per-namespace stream from it. It
+    /// defaults to 0, and neither the binary nor the simulator sets it.
     pub evict_seed: u64,
     /// Document arena settings (ADR-0037; unused without the `doc` feature).
     pub doc_arena: ArenaConfig,
@@ -838,9 +839,9 @@ impl StoreMut<'_> {
         self.get_with_hash(key, self.hash_key(key), now)
     }
 
-    /// `GET` with a precomputed hash — the batch pipeline path: EXECUTE
-    /// hashes and [`prefetch`](CellStore::prefetch)es a whole parse batch first,
-    /// then executes with the hashes it already has (L3/L4).
+    /// `GET` with a precomputed hash. Its only caller is [`get`](Self::get),
+    /// which hashes first; the prefetch stages hash on their own, and `execute`
+    /// hashes again.
     pub fn get_with_hash(&mut self, key: &[u8], hash: u64, now: Nanos) -> Option<&[u8]> {
         debug_assert_eq!(hash, self.hash_key(key));
         let Some((addr, len)) = self.resolve_hashed(key, hash, now) else {
@@ -1232,8 +1233,9 @@ impl StoreMut<'_> {
     /// Clears any TTL; a following `ExpireAt` record re-arms it, exactly
     /// mirroring emission order. Never consults eviction pressure: the OOM
     /// gate is a Keyspace-level DENYOOM concern and replay must not be
-    /// refused by `maxmemory` (recovery degrades loudly on real allocation
-    /// failure instead).
+    /// refused by `maxmemory` (recovery degrades loudly on a real allocation
+    /// failure of the upsert; a following `ExpireAt` whose TTL rewrite fails
+    /// is not reported).
     ///
     /// # Errors
     /// Arena/bounds failures only (`OpError::TooLarge`/`OutOfMemory`).
@@ -1707,8 +1709,9 @@ impl StoreMut<'_> {
         };
         // Rewrite with the new TTL-extension state. The ±5-byte extension
         // may cross a size class, so the record borrow must end before the
-        // write: copy out (TTL changes are rare; a same-class in-place
-        // specialization stays reserved).
+        // write: copy out. A TTL change that rewrites the record copies the
+        // value through the heap, so a sliding TTL pays O(value) per refresh
+        // (a same-class in-place specialization stays reserved).
         let value_owned = view.value().to_vec();
         let version = view.version().wrapping_add(1);
         let kind = match view.kind() {
