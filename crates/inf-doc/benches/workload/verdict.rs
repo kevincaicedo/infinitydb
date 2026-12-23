@@ -141,7 +141,7 @@ fn disposition(each: f64, wide: f64, command: f64, unit_name: &str) -> String {
 
 /// The append's two costs: the image's bytes, from the documents that are
 /// nearly all one string, and the items walked, from what the packed document
-/// costs beside the padded one of the same size.
+/// costs beside a padded one of as many bytes.
 fn append_rows(unit: Unit, command: f64, readings: &[Reading]) -> String {
     let at = |series, width| Spec { series, width, at: width };
     let [_, small, _, large] = SIZES;
@@ -153,13 +153,16 @@ fn append_rows(unit: Unit, command: f64, readings: &[Reading]) -> String {
     let Some(walked) = cost(readings, packed) else {
         return "| append, items | | | | UNREAD: an end of the curve has no cost |\n".to_string();
     };
-    let [near_bytes, far_bytes] = padded.map(|spec| find(readings, spec).work.written_bytes);
+    let written = |spec| find(readings, spec).work.written_bytes;
+    let [near_bytes, far_bytes] = padded.map(written);
     // Two instruction counts a few hundred apart are no price of a byte.
     let each_byte = ((far - near) / (far_bytes - near_bytes) as f64).max(0.0);
     // By the items the two hold, not the entries charged: a walk that is gone
     // charges none.
     let more = items(Series::AppendPacked, large) - items(Series::AppendPadded, large);
-    let added = walked - far;
+    // Of one text size, the packed document is the smaller image.
+    let spared = each_byte * far_bytes.saturating_sub(written(packed)) as f64;
+    let added = walked - (far - spared);
     let each_item = added / more as f64;
     let bytes_said = match unit {
         Unit::Instructions if far_bytes > COPY_BYTES_FREE_MAX => {

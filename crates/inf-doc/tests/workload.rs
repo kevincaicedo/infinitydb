@@ -40,7 +40,9 @@ fn readings(costs: Costs) -> Vec<Reading> {
     let read = |spec: Spec| {
         let Spec { series, width, at } = spec;
         let (entries, bytes) = match series {
-            Series::AppendPacked | Series::AppendPadded => (items(series, width), width),
+            // Items are fewer bytes on the tape than in text, a string as many.
+            Series::AppendPacked => (items(series, width), width * 3 / 4),
+            Series::AppendPadded => (items(series, width), width),
             Series::Length | Series::Last | Series::Pop => (width, 0),
             Series::Member | Series::MemberAbsent | Series::ElementTape | Series::ElementTree => {
                 (at, 0)
@@ -120,6 +122,15 @@ fn an_appends_bytes_are_judged_by_the_image_or_by_the_clock() {
     // One command at 1 MiB is 0.0092 a byte.
     assert_eq!(said(Unit::Nanoseconds, Costs { a_byte: 0.010, ..REWRITTEN }), "budget");
     assert_eq!(said(Unit::Nanoseconds, Costs { a_byte: 0.009, ..REWRITTEN }), "non-issue");
+}
+
+/// The packed document is the smaller image, so a clock's price of the bytes
+/// it spares is no part of its walk's.
+#[test]
+fn an_appends_walk_is_priced_beside_as_many_bytes() {
+    let read = readings(Costs { a_byte: 0.04, ..REWRITTEN });
+    let table = verdict::table(Unit::Nanoseconds, COMMAND, &read);
+    assert!(table.contains("| append, items | 48.00 per item walked |"), "{table}");
 }
 
 /// A curve with a point missing has no disposition, whichever point it is.
