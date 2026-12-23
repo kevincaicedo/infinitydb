@@ -131,6 +131,16 @@ fn phase_7c(
     let s0_v2 = rebuilt_value(b'i', 0);
     let s2_v = rebuilt_value(b'j', 0);
     let mut expected_live = total_keys;
+    // The three pre-cut keys, cold and staying so to the cut below: a commit's
+    // seal lets compaction bring one back (ADR-0247 D3).
+    let precut: [&[u8]; 3] = [t0, t2, s0];
+    match cooling::cool(&mut node, cx.rng, cx.clock, cx.disk, cx.scenario, "7c", &precut) {
+        Ok(written) => {
+            expected_live += written;
+            cx.report.commands_done += written;
+        }
+        Err(err) => bail7c!("phase-7c {err}"),
+    }
     inf_foundation::fault::arm(inf_server::fault::SHADOW_RECONCILE_READ_FAIL, FaultSpec::Always);
     if cx.scenario.shadow {
         // (1) s2 on the synchronous path (the arm off for one write,

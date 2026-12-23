@@ -201,17 +201,30 @@ impl Phase<'_, '_> {
         }
     }
 
-    /// Filler until every record written so far has left RAM.
+    /// Filler until every record written so far has left RAM, and each key of
+    /// the model stays out of it (ADR-0247 D3: a commit's seal lets
+    /// compaction bring one back).
     fn cool(&mut self) -> Verdict {
         let (_, below) = self.marks()?;
         for _ in 0..FILL_BATCHES_MAX {
             fill_batch(self.cx, self.node, &mut self.client, TAG, self.batches)?;
             self.batches += 1;
-            if self.marks()?.0 >= below {
+            if self.marks()?.0 >= below && self.stay_cold()? {
                 return Ok(());
             }
         }
         bail!(self, "NEIGHBOUR ROW VACUOUS: {FILL_BATCHES_MAX} filler batches left keys in RAM");
+    }
+
+    fn stay_cold(&mut self) -> Verdict<bool> {
+        for key in self.model.keys() {
+            match cooling::stays_cold(self.node, self.cx.scenario.cells, key) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(err) => bail!(self, "phase-7f {err}"),
+            }
+        }
+        Ok(true)
     }
 
     /// Tier reads the owner's device completed: the harness's own count.

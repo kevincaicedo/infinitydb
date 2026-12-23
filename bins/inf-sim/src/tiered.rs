@@ -1460,12 +1460,28 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     report.flushed_final_bytes = flushed_now;
 
     // ---- phase 6a: the tier-read fault probe (F-L04-02, ADR-0119 D2) ----
-    // The audited keys are cold again (phase 6 re-demoted them) and every
+    // The audited keys are cold again (phase 6 re-demoted them, and filler
+    // those a commit's seal let compaction bring back, ADR-0247 D3) and every
     // tier file exists: arm one `EIO` on the next read of each, GET every
     // audited key, and require each fault to reach the client as exactly
     // one typed reply — then the value on the retry (one op, not a dead
     // file) — and one counter increment. Leftovers are disarmed so no
     // later phase meets a fault its oracle never modeled.
+    let mut filler_keys = 0;
+    if !scenario.replay_above_window {
+        let held = observed.iter().filter(|(_, value)| value.as_slice() != b"$-1\r\n");
+        let held: Vec<&[u8]> = held.map(|(key, _)| key.as_slice()).collect();
+        match cooling::cool(&mut node, &mut rng, &clock, &disk, scenario, "6a", &held) {
+            Ok(written) => {
+                filler_keys += written;
+                report.commands_done += written;
+            }
+            Err(what) => {
+                fail(&mut report, seed, Clause::here(), what);
+                return finish(report, &observer, &clock);
+            }
+        }
+    }
     if scenario.tier_read_fault
         && let Err(what) = tier_read_fault_probe(
             &mut node,
@@ -1723,7 +1739,6 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     // stand on keys written pre-cut being cold again; in the
     // replay-above-window class no checkpoint publishes in the run, so
     // those newest records replay into the window and the rows do not run.
-    let mut filler_keys = 0;
     if scenario.shadow && !scenario.replay_above_window {
         report.open_rows = true;
         macro_rules! bail {
@@ -1787,11 +1802,13 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
         let mut candidates: Vec<&[u8]> = open_same_keys.iter().map(Vec::as_slice).collect();
         candidates.extend([open_fault_key.as_slice(), open_fence_key.as_slice()]);
         candidates.extend(open_triples.iter().map(|triple| triple[0].as_slice()));
-        match cooling::cool(&mut node, &mut rng, &clock, &disk, scenario, &candidates) {
-            Ok(written) => filler_keys = written,
+        match cooling::cool(&mut node, &mut rng, &clock, &disk, scenario, "6d", &candidates) {
+            Ok(written) => {
+                filler_keys += written;
+                report.commands_done += written;
+            }
             Err(err) => bail!("{err}"),
         }
-        report.commands_done += filler_keys;
         let pause: &[&[u8]] = &[b"CONFIG", b"SET", b"tiered-shadow-reconcile", b"no"];
         expect!(pause, b"+OK\r\n", "CONFIG SET tiered-shadow-reconcile no");
         let before = scrape!();
