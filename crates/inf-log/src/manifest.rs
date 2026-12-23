@@ -22,10 +22,10 @@
 //!   namespaces append per-namespace tier sections — `{ns, flushed
 //!   watermark, file set}` — so {ckpt, WAL segments, tier files,
 //!   watermarks} publish as one atomic unit and a checkpoint's address
-//!   references can never outrun the file set that resolves them (the
-//!   §3.1 corollary). Each file named is sealed and named whole
-//!   (ADR-0247 D3): recovery takes the ids alone, reads each file's range
-//!   from its own header and footer, and truncates nothing (D4.1).
+//!   references can never outrun the file set that resolves them. Each
+//!   file named is sealed and named whole (ADR-0247 D3): recovery takes
+//!   the ids alone, reads each file's range from its own header and
+//!   footer, and truncates nothing (D4.1).
 //! - **Epoch 3 (ADR-0232 D6):** the manifest names the **key-hash
 //!   identity** of the secret that placed its checkpoint's refs, so a
 //!   boot holding another secret refuses before applying any of them.
