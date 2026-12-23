@@ -902,10 +902,12 @@ pub const OWNER_PUBS: Cap =
     Cap::entries::<FABRIC_CREDITS_PER_PEER_MAX>("owner-pubs", CapFill::Serving);
 
 /// `always` verdicts one cell holds for one origin until its fsync
-/// watermark covers them (ADR-0177 D3, D6): a placeholder before the
-/// apply's first effect, filled after it, published by the `gated` task.
-/// The ceiling of `d`, census name `gated`. Unit, owner (`gated`) and
-/// crossing: as [`NS_APPLIES`].
+/// watermark covers them (ADR-0177 D3): each enters in the step that
+/// settles its apply, after its last effect (ADR-0255 D6), and leaves by
+/// the `gated` task. The ceiling of `d`, census name `gated`. Unit: entries
+/// per origin. Owner: the plane's `gated`. Crossing: the cell stops
+/// (`gated-verdict-unheld`), as the effect is staged and would have no
+/// reply; derived never, as an origin holds at most `d` un-replied ops.
 pub const GATED_VERDICTS: Cap =
     Cap::entries::<FABRIC_CREDITS_PER_PEER_MAX>("gated", CapFill::Serving);
 
