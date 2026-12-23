@@ -688,10 +688,7 @@ pub fn apply_ref_entries(
     section: &IckRefSection<'_>,
     max: usize,
 ) -> io::Result<usize> {
-    if section.first_index == 0 {
-        check_ref_section(table, section.ns)?;
-    }
-    replay_refs(table, section.ns, section.iter().take(max))
+    apply_refs(table, section.ns, section.first_index, section.iter().take(max))
 }
 
 /// [`apply_ref_entries`] run to completion over a whole section.
@@ -702,16 +699,18 @@ pub fn apply_ref_section(table: &mut TieredTable, section: &IckRefSection<'_>) -
     apply_ref_entries(table, section, usize::MAX).map(|_| ())
 }
 
-/// A ref section's checks and every entry over the section's facts
-/// (reachable by a test without a decoded section).
-#[cfg(test)]
+/// [`apply_ref_entries`] over the section's facts: the order check at the
+/// section's entry, then each ref.
 fn apply_refs(
     table: &mut TieredTable,
     ns: u32,
+    first_index: u32,
     refs: impl Iterator<Item = (u64, u64)>,
-) -> io::Result<()> {
-    check_ref_section(table, ns)?;
-    replay_refs(table, ns, refs).map(|_| ())
+) -> io::Result<usize> {
+    if first_index == 0 {
+        check_ref_section(table, ns)?;
+    }
+    replay_refs(table, ns, refs)
 }
 
 /// A ref section's order check (ADR-0174 R2).
@@ -1071,17 +1070,17 @@ mod tests {
         let hash = KeyHasher::default().hash(b"k");
         let refs = [(hash, 4096u64)];
         let mut t = table();
-        apply_refs(&mut t, 41, refs.iter().copied()).expect("refs first");
+        apply_refs(&mut t, 41, 0, refs.iter().copied()).expect("refs first");
         t.replay_upsert(&[], b"k", b"v", hash).expect("fits");
         assert_eq!(t.len(), 2, "two slots: the ref and this life's record (no rebuild yet)");
-        let err = apply_refs(&mut t, 41, refs.iter().copied())
+        let err = apply_refs(&mut t, 41, 0, refs.iter().copied())
             .expect_err("a ref section after an image of its namespace");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let text = err.to_string();
         assert!(text.contains("ns 41") && text.contains("ADR-0174 R2"), "{text}");
         let mut fresh = table();
         fresh.replay_upsert(&[], b"k", b"v", hash).expect("fits");
-        let err = apply_refs(&mut fresh, 41, refs.iter().copied())
+        let err = apply_refs(&mut fresh, 41, 0, refs.iter().copied())
             .expect_err("the first ref section after an image refuses too");
         assert!(err.to_string().contains("ADR-0174 R2"));
         assert!(!fresh.contains_pair(hash, LogicalAddr::from_raw(4096).expect("48-bit")));
@@ -1208,8 +1207,9 @@ mod tests {
         let mut recovered = built(&fs, &tier).expect("the unit opens");
         let origin = recovered.table.space().life_origin().to_raw();
         let hash = KeyHasher::default().hash(b"k");
-        apply_refs(&mut recovered.table, 17, [(hash, origin - 64)].into_iter()).expect("below it");
-        let err = apply_refs(&mut recovered.table, 17, [(hash, origin)].into_iter())
+        apply_refs(&mut recovered.table, 17, 0, [(hash, origin - 64)].into_iter())
+            .expect("below it");
+        let err = apply_refs(&mut recovered.table, 17, 0, [(hash, origin)].into_iter())
             .expect_err("DANGLING REF: a ref at the origin was replayed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("ADR-0247 D4.4"), "{err}");
