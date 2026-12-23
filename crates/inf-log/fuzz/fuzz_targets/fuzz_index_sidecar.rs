@@ -119,6 +119,11 @@ fuzz_target!(|data: &[u8]| {
             corrupted = true;
         }
     }
+    // Half the corrupted images get their sections' sums again, so what the
+    // corruption did to a body reaches the body's own checks.
+    if corrupted && data[0] & 0x80 != 0 {
+        resummed(&mut image);
+    }
     let fs2 = MemFs::new();
     fs2.create_dir_all(dir).expect("mem dir");
     let mut f = fs2.create_segment(&path, 0).expect("mem file");
@@ -177,3 +182,23 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(sections, u64::from(summary.sections), "every section delivers");
     }
 });
+
+/// Each index section's sum made to agree with its bytes: from the header
+/// on, a tag, a length, a count, the body and the sum, while the framing
+/// holds.
+fn resummed(image: &mut [u8]) {
+    const TAG: u8 = 6;
+    const FRAME: usize = 9;
+    // The header of one namespace, then its sum.
+    let mut at = 32 + 4 + 4;
+    while image.get(at) == Some(&TAG) {
+        let Some(len) = image.get(at + 1..).and_then(|rest| rest.first_chunk::<4>()) else {
+            return;
+        };
+        let end = at + FRAME + u32::from_le_bytes(*len) as usize;
+        let Some((framed, sum)) = image[at..].split_at_mut_checked(end - at) else { return };
+        let Some(sum) = sum.first_chunk_mut::<4>() else { return };
+        *sum = inf_simd::crc32c(framed).to_le_bytes();
+        at = end + 4;
+    }
+}
