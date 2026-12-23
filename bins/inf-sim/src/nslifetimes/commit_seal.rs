@@ -338,3 +338,32 @@ fn stop_over(point: &'static str, counter: &str) {
     fault::disarm(point);
     rig.drains_and_serves();
 }
+
+/// A namespace dropped while its commit's seal is owed (ADR-0247 D3): what a
+/// Draining namespace owes no commit waits for, so the unit is published with
+/// the barrier still held and names nothing of the namespace; the boot after
+/// a cut holds no file of it, and its name is taken again.
+#[test]
+fn a_drop_while_a_seal_is_owed_releases_the_commit_and_leaves_no_file() {
+    let mut rig = Rig::new();
+    rig.ask_under_a_held_barrier(&[b"INF.CKPT", b"WAIT"]);
+    let mut dropper = MiniClient::connect(&mut rig.run.node, 0);
+    dropper.send(&mut rig.run.node, &[b"INF.NS", b"DROP", NS]);
+    assert_eq!(rig.run.reply(&mut rig.admin).expect("the commit's answer"), OK);
+    assert!(rig.run.held(0).0 > 0, "VACUOUS: the seal's barrier landed ahead of the unit");
+    let unit = rig.unit().expect("a unit");
+    let named = unit.tiers.iter().find(|section| section.ns == rig.id);
+    assert!(named.is_none_or(|section| section.files.is_empty()), "a dropped file named");
+    rig.run.lift_holds();
+    assert_eq!(rig.run.reply(&mut dropper).expect("the drop's answer"), OK);
+    let Rig { run, scenario, observer, id, .. } = rig;
+    let Ok(mut run) = cut_and_boot(run, &scenario, SEED, &observer) else {
+        panic!("the boot after the drop was refused");
+    };
+    run.recover().expect("recovered");
+    run.idle(FLUSH_IDLE_STEPS).expect("the dropped directory's sweep");
+    assert_eq!(run.tier_files_of(id), 0, "a dropped namespace's file outlived the boot");
+    let mut admin = MiniClient::connect(&mut run.node, 0);
+    assert_eq!(run.create(&mut admin, NS).expect("a reply"), OK, "the name is taken again");
+    assert_eq!(run.report.violations.len(), 0, "{:?}", run.report.violations);
+}
