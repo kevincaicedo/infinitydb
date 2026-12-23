@@ -67,10 +67,13 @@ m2-ns-drop-window 0xd0a50004
 m2-ns-drop-window 0xd0a50000
 m2-ns-drop-window 0xd0a50001
 # m45-index-equiv, one seed a stage its power cut lands inside: idle, storm,
-# walk, ckpt, tail, lost.
-m45-index-equiv 0xA
-m45-index-equiv 0x4
-m45-index-equiv 0x0
-m45-index-equiv 0x2
-m45-index-equiv 0x7
-m45-index-equiv 0x3
+# walk, ckpt, tail, lost. All but the second load a checkpoint and replay its
+# tail; the first three carry a cursor whose index moved.
+m45-index-equiv 0xD
+m45-index-equiv 0xF
+m45-index-equiv 0x2F
+m45-index-equiv 0x1B
+m45-index-equiv 0x15
+m45-index-equiv 0x5
+# A cursor sent between two cells' flips of its index to Ready.
+m45-index-equiv 0xA151002B
