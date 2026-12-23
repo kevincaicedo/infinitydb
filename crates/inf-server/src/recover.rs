@@ -572,7 +572,7 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         phase: UnitPhase::Reconcile,
         entry: UnitEntry::None,
         budgeted: true,
-        unit: "a run of 256 rows of one loaded index, or the documents of one ref whose rows it took",
+        unit: "a run of 256 rows of one loaded index, or the documents of one ref it took rows of",
     },
     RecoveryUnit {
         phase: UnitPhase::Resume,
@@ -1777,8 +1777,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     let did = reconciled.report();
                     if did.rows_read > 0 {
                         inf_runtime::lines::say(format!(
-                            "cell {}: indexes reconciled with the documents that died in this boot: \
-                             {} rows read, {} refs taken, {} rows taken, {} put back, {} charges",
+                            "cell {}: indexes reconciled with the documents that died in this \
+                             boot: {} rows read, {} refs taken, {} rows taken, {} put back, \
+                             {} charges",
                             self.cell,
                             did.rows_read,
                             did.refs_taken,

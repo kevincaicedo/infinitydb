@@ -938,11 +938,6 @@ impl CellIndexes {
         self.table.discharge(id, issuer)
     }
 
-    /// Every loaded tree of the store vetoed with `cause` (ADR-0227 D19).
-    pub(crate) fn discard_loaded(&mut self, cause: StopCause) {
-        self.table.discard_loaded(cause);
-    }
-
     /// Tests and benches: `id` converges at once.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_converged(&mut self, id: IndexId) {
@@ -956,17 +951,6 @@ impl CellIndexes {
     /// [`AttachTable::word`]; a mark's read, [`AttachTable::read_mark`].
     pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64, bool)> {
         self.table.word(id)
-    }
-
-    /// The boot's edge between two phases (ADR-0250 D6).
-    pub(crate) fn set_replay(&mut self, phase: IndexReplay) {
-        self.replay = phase;
-    }
-
-    /// Tests: the store's phase.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn replay_for_tests(&self) -> IndexReplay {
-        self.replay
     }
 
     /// What this store's maintenance measures under (ADR-0227 D15, D20).

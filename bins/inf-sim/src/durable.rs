@@ -56,8 +56,10 @@ use crate::lift::LiftNs;
 use crate::net::{CellNet, Plant, SimDriver, listener_fd};
 use crate::resp::reply_len;
 use crate::root_judge::trace::{StepFacts, TraceWriter};
+pub(crate) use boot_shape::BootShape;
 
 mod audit;
+mod boot_shape;
 #[cfg(test)]
 mod ckpt_gate;
 mod commit;
@@ -2354,22 +2356,6 @@ pub(crate) fn boot(
     observer: &TraceObserver,
 ) -> std::io::Result<Node> {
     boot_shaped(scenario, BootShape::default(), data_dir, disk, clock, observer)
-}
-
-/// What a boot is given beside its scenario.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BootShape {
-    pub(crate) mesh: inf_fabric::MeshConfig,
-    /// A recovery step's budget, or the shipped one.
-    pub(crate) step_bytes: Option<u64>,
-    /// How far the boot's wall clock is behind the lives' before it.
-    pub(crate) wall_back_ms: u64,
-}
-
-impl Default for BootShape {
-    fn default() -> BootShape {
-        BootShape { mesh: crate::harness::FROZEN_MESH, step_bytes: None, wall_back_ms: 0 }
-    }
 }
 
 /// [`boot`] over `mesh`: a leg whose oracle reads a peer's credits

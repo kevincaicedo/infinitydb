@@ -8,7 +8,7 @@
 //! tail go through the boot's own path; the walk alone is timed.
 //!
 //! Shapes: `wide`, a row in each of four indexes a document; `deep`, one
-//! index and 1,000 rows a document; `keys`, 100 rows a document under string
+//! index and 1,000 rows a document; `long`, 100 rows a document under string
 //! keys of 1,000 bytes that share their first 980.
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_reconcile`
@@ -56,8 +56,8 @@ impl Shape {
         match name {
             "wide" => (shape(&["$.a", "$.b", "$.c", "$.d"], IndexKeyType::I64, 1), 10_000_000),
             "deep" => (shape(&["$.t[*]"], IndexKeyType::I64, 1_000), 40_000),
-            "keys" => (shape(&["$.t[*]"], IndexKeyType::Utf8, 100), 4_000),
-            other => panic!("INF_BENCH_SHAPE is wide, deep or keys, not {other}"),
+            "long" => (shape(&["$.t[*]"], IndexKeyType::Utf8, 100), 4_000),
+            other => panic!("INF_BENCH_SHAPE is wide, deep or long, not {other}"),
         }
     }
 

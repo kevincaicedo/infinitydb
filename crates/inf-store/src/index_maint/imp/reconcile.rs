@@ -10,13 +10,30 @@ use super::walk::insert_walked;
 use super::{AliasCtx, CellIndexes};
 use crate::death::EntryCharges;
 use crate::index_alias::{AliasWalk, alias_view};
-use crate::index_maint::attach::AttachState;
+use crate::index_maint::IndexReplay;
+use crate::index_maint::attach::{AttachState, StopCause};
 use crate::index_maint::meter::{Skips, StateMeter};
 use crate::index_reconcile::{NotedRefs, OwedRef, PutBack, TakeRun, Unreconciled};
 use crate::index_registry::IndexTree;
 use crate::ordered::{Keep, OrderedCursor, PkRef};
 
 impl CellIndexes {
+    /// Every loaded tree of the store vetoed with `cause` (ADR-0227 D19).
+    pub(crate) fn discard_loaded(&mut self, cause: StopCause) {
+        self.table.discard_loaded(cause);
+    }
+
+    /// The boot's edge between two phases (ADR-0250 D6).
+    pub(crate) fn set_replay(&mut self, phase: IndexReplay) {
+        self.replay = phase;
+    }
+
+    /// Tests: the store's phase.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replay_for_tests(&self) -> IndexReplay {
+        self.replay
+    }
+
     /// The loaded trees, by ordinal.
     pub(crate) fn loaded_mask(&self) -> u64 {
         self.table.loaded_mask()
