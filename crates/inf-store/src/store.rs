@@ -1002,7 +1002,15 @@ impl StoreMut<'_> {
 
     /// `EXISTS` (single key).
     pub fn exists(&mut self, key: &[u8], now: Nanos) -> bool {
-        self.resolve(key, now).is_some()
+        let found = self.resolve(key, now);
+        // The plant: a document's key is answered absent.
+        if cfg!(inf_canary_exists_misses_documents) {
+            return found.is_some_and(|(addr, len)| {
+                let view = RecordView::new(self.store.arena.bytes(addr, len));
+                view.type_tag() == TypeTag::String
+            });
+        }
+        found.is_some()
     }
 
     /// `STRLEN`. Missing keys are length 0; non-string records are

@@ -706,3 +706,59 @@ fn staged_commands_reaped_with_a_reset_run_unanswered() {
     rig.rounds(2);
     assert_eq!(rig.written(0, OTHER), b"$1\r\n2\r\n", "staged-write-lost: reaped, never run");
 }
+
+/// One command as the observer heard it: its connection, its words and its reply.
+type Heard = (ExecOrigin, Vec<Vec<u8>>, Vec<u8>);
+
+/// An observer that keeps every command its cell executed.
+#[derive(Default)]
+struct Listener(Vec<Heard>);
+
+impl PlaneObserver for Listener {
+    const READS_RETAINED: bool = false;
+
+    fn on_execute(
+        &mut self,
+        cell: CellId,
+        origin: ExecOrigin,
+        _: ExecScope,
+        argv: &[&[u8]],
+        reply: &[u8],
+        _: Nanos,
+    ) {
+        assert_eq!(cell, CellId(0), "the one cell");
+        self.0.push((origin, argv.iter().map(|word| word.to_vec()).collect(), reply.to_vec()));
+    }
+
+    fn on_stream(&mut self, _: CellId, _: StreamEvent<'_>) {}
+}
+
+/// A replay oracle hears a staged command as it hears an inline one: once, in the order it ran,
+/// from its own connection, with its own words and reply. Two connections are open and two were
+/// reset with their commands, whose replies no one is sent.
+#[test]
+fn a_staged_command_is_observed_as_an_inline_one() {
+    const CLIENTS: [RawFd; 4] = [100, 101, 102, 103];
+    let [inline, staged] = [false, true].map(|stage| {
+        let mut rig =
+            Rig::<Listener>::with_config(1, &[], inf_runtime::LoopConfig::default(), None);
+        rig.cells[0].plane.shared.parse_prefetch.set(stage);
+        CLIENTS.into_iter().for_each(|client| rig.accept(0, client));
+        let before = rig.cells[0].plane.parse_stage_commands();
+        for client in CLIENTS {
+            let pipeline: [&[&[u8]]; 4] =
+                [&[b"INCR", b"n"], &[b"GET", b"n"], &[b"SELECT", b"1"], &[b"INCR", b"n"]];
+            rig.send(0, client, &pipeline.map(frame).concat());
+        }
+        CLIENTS[2..].iter().for_each(|&client| rig.reset(0, client));
+        rig.rounds(8);
+        let ran = rig.cells[0].plane.parse_stage_commands() - before;
+        assert_eq!(ran, if stage { 12 } else { 0 }, "engagement: all but SELECT are staged");
+        CLIENTS[2..].iter().for_each(|&client| assert!(rig.written(0, client).is_empty()));
+        rig.cells[0].plane.shared.observer.get().0.clone()
+    });
+    let mut origins: Vec<ExecOrigin> = inline.iter().map(|heard| heard.0).collect();
+    origins.dedup();
+    assert_eq!((inline.len(), origins.len()), (16, 4), "each command, once, of its connection");
+    assert_eq!(staged, inline, "observed-alike");
+}

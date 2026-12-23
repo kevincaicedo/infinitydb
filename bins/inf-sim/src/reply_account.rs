@@ -6,8 +6,10 @@
 //!
 //! 0. **Paced.** Three clients of one cell write a pipeline each before one byte is read: `GET`s
 //!    of replies of [`REPLY_BYTES`], of keys on every cell, then small ones past the queue's count
-//!    mark. One reads nothing until its cell holds a command and stands still, one reads in draws,
-//!    one reads all it is sent. Every cell stalls as the seed draws.
+//!    mark. The first of them are its own cell's, more than the account has receivers, so PARSE's
+//!    stage promises them in runs and spends each one. One reads nothing until its cell holds a
+//!    command and stands still, one reads in draws, one reads all it is sent. Every cell stalls as
+//!    the seed draws.
 //! 1. **Pushed.** A RESP3 subscriber asks for a document of another cell that streams and reads
 //!    nothing, and with its frame open in the output messages arrive that wait behind it, more of
 //!    them than the account holds.
@@ -29,7 +31,8 @@
 //! holds the bytes it is owed, in order, and no other: a message never lands inside a frame.
 //! F6: ten seconds after `timeout 2` the client that reads nothing is closed and the slow reader
 //! is not. Engagement: a command was held on the paced cell and on the timeout's, the client that
-//! read nothing had a send waiting on its read, and the pushes passed the bound.
+//! read nothing had a send waiting on its read, the paced cell staged more commands than one run
+//! promises, and the pushes passed the bound.
 //!
 //! The streams' oracles (ADR-0249 D5). A connection has at most a stream for each entry it was
 //! admitted with, 32 on an even seed and the one it ships with on an odd one; the owners' streams
@@ -79,6 +82,9 @@ const RECEIVERS_MIN: u64 = 32;
 /// The `GET`s of a pipeline: large ones past the account, small ones past the queue's count mark.
 const LARGE_GETS: usize = 240;
 const SMALL_GETS: usize = 1_100;
+/// The large ones that lead a pipeline at its own cell, past a run of the widest account the
+/// smokes read (`--cells 33`).
+const OWN_GETS: usize = 48;
 /// What a client's socket holds unread before a send to it waits.
 const WINDOW_BYTES: usize = 8_192;
 /// The document past one chunk, and the messages that arrive behind its open frame, 4 MB.
@@ -113,6 +119,8 @@ pub struct Reached {
     pub walked: [u64; 3],
     /// Commands held for room on the paced cell and on the timeout's.
     pub holds: [u64; 2],
+    /// Commands PARSE's stage executed on the paced cell.
+    pub staged: u64,
     /// Whether the client that reads nothing had a send waiting on its read.
     pub send_waited: [bool; 2],
     /// Virtual milliseconds from `timeout` to the silent client's close.
@@ -202,7 +210,7 @@ fn boot(seed: u64, cells: u16) -> Run {
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
         node.rng_state.set(seed ^ (0xACC0_0000 + u64::from(cell)));
-        let (plane, serve_mark, timers, executor) = Plane::new(
+        let (mut plane, serve_mark, timers, executor) = Plane::new(
             CellId(cell),
             cells,
             listener_fd(cell),
@@ -217,6 +225,8 @@ fn boot(seed: u64, cells: u16) -> Run {
         if seed.is_multiple_of(2) {
             plane.set_conn_streams_for_sim(STREAMS_OPEN as u32);
         }
+        // As `infinityd` ships it: a run's receivers are promised and spent by the stage alone.
+        plane.set_parse_batch_prefetch(true);
         let reactor = CellLoop::new(
             SimDriver::new(Rc::clone(&net)),
             Rc::clone(&clock),
@@ -493,14 +503,15 @@ impl Run {
         );
     }
 
-    /// The pipeline of [`LARGE_GETS`] and [`SMALL_GETS`] on `client`, each key's owner drawn, its
-    /// own cell's half of them.
+    /// The pipeline of [`LARGE_GETS`] and [`SMALL_GETS`] on `client`: [`OWN_GETS`] of its own
+    /// cell's keys, then each key's owner drawn, its own cell's half of them.
     fn pipeline(&mut self, client: usize) {
         let (own, cells) = (self.clients[client].cell, self.cells());
         let (mut request, mut reply) = (Vec::new(), Vec::new());
         for at in 0..LARGE_GETS + SMALL_GETS {
             let draw = self.rng.next_u64();
-            let owner = if draw.is_multiple_of(2) { own } else { (draw >> 8) as usize % cells };
+            let here = at < OWN_GETS || draw.is_multiple_of(2);
+            let owner = if here { own } else { (draw >> 8) as usize % cells };
             let [large, small] = values(owner);
             let (stem, value) = if at < LARGE_GETS { ("large", large) } else { ("small", small) };
             request.extend(wire(&[b"GET", &self.key(owner, stem)]));
@@ -544,6 +555,7 @@ fn paced(run: &mut Run, cell: usize) {
     run.stalls = false;
     let _ = run.drive("paced-still", 64, |_| false);
     run.reached.holds[0] = run.cells[cell].node.conn_reply_holds.get();
+    run.reached.staged = run.cells[cell].plane.parse_stage_commands();
     run.reached.send_waited[0] = run.send_waits(silent);
     run.clients[silent].reads = Reads::Draws;
     run.settle("paced-read");
@@ -789,10 +801,11 @@ fn vacuous(run: &mut Run) {
     if !run.violations.is_empty() {
         return;
     }
-    let Reached { charged, holds, send_waited, streams, narrow, cut, .. } = run.reached;
+    let Reached { charged, holds, staged, send_waited, streams, narrow, cut, .. } = run.reached;
     let bound = run.bound();
     for (clause, engaged) in [
         ("paced-command-held", holds[0] > 0),
+        ("paced-runs-staged", staged * CHUNK_BYTES > bound),
         ("paced-send-waited", send_waited[0]),
         ("account-filled", charged[0] > bound - 2 * CHUNK_BYTES),
         ("pushes-past-the-bound", charged[1] > bound),

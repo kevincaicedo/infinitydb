@@ -67,21 +67,24 @@ m2-ns-drop-window 0xd0a50004
 m2-ns-drop-window 0xd0a50000
 m2-ns-drop-window 0xd0a50001
 # m45-index-equiv, one seed a stage its power cut lands inside: idle, storm,
-# walk, ckpt, tail, lost. All but the second load a checkpoint and replay its
-# tail; the first three carry a cursor whose index moved.
-m45-index-equiv 0xD
-m45-index-equiv 0xF
-m45-index-equiv 0x2F
-m45-index-equiv 0x1B
-m45-index-equiv 0x15
+# walk, ckpt, tail, lost. Each loads a checkpoint and replays its tail; the
+# first three carry a cursor whose index moved.
 m45-index-equiv 0x5
+m45-index-equiv 0x5F
+m45-index-equiv 0x2F
+m45-index-equiv 0x46
+m45-index-equiv 0xC9
+m45-index-equiv 0x65
+# And its boots' doors: four of them on an aged directory, then a clock behind
+# the cut.
+m45-index-equiv 0x12
+m45-index-equiv 0x52
 # A cursor sent between two cells' flips of its index to Ready.
-m45-index-equiv 0xA151002B
-# A cursor's page read in the step whose own advance of the clock ends one of
-# its documents: right at the clock the cells read.
+m45-index-equiv 0xA15100ED
+# Lives once red, for a page dated by the clock after its step and for a
+# deadline past at the boot. They boot dated documents now, and the stores'
+# named histories hold what they showed.
 m45-index-equiv 0xA1511721
-# A deadline past at the boot: the document's rows, loaded from its sidecar,
-# answered for the document written again at its key.
 m45-index-equiv 0xA1510F75
 m45-index-equiv 0xA151224A
 m45-index-equiv 0xC5A005B2
