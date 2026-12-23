@@ -475,17 +475,20 @@ fn each_next_read_marks_its_stream_asked() {
 #[test]
 fn nothing_follows_a_stream_cut_after_its_first_chunk() {
     let get = |_: &[u8], filler: &[u8]| frame(&[b"GET", filler]);
-    for entries in [1, N as u32] {
-        cut_with_behind(entries, get);
+    for (entries, messages) in [(1, 0), (1, 3), (N as u32, 0), (N as u32, 3)] {
+        cut_with_behind(entries, messages, get);
     }
-    cut_with_behind(N as u32, |key, _| frame(&[b"JSON.GET", key]));
-    cut_with_behind(N as u32, |_, _| [frame(&[b"SUBSCRIBE", b"c"]), frame(&[b"PING"])].concat());
+    for messages in [0, 3] {
+        cut_with_behind(N as u32, messages, |key, _| frame(&[b"JSON.GET", key]));
+        let subscribes = [frame(&[b"SUBSCRIBE", b"c"]), frame(&[b"PING"])].concat();
+        cut_with_behind(N as u32, messages, |_, _| subscribes);
+    }
 }
 
 /// A client that does not read yet, a stream with its first chunk in `out`, `behind` the stream's
-/// key and a 60 KB value of cell 0 sent in the same write, and the owner's database flushed; then
-/// the client reads.
-fn cut_with_behind(entries: u32, behind: impl FnOnce(&[u8], &[u8]) -> Vec<u8>) {
+/// key and a 60 KB value of cell 0 sent in the same write, `messages` for a channel it subscribed
+/// to waiting behind the frame, and the owner's database flushed; then the client reads.
+fn cut_with_behind(entries: u32, messages: usize, behind: impl FnOnce(&[u8], &[u8]) -> Vec<u8>) {
     let mut rig = Rig::new(2);
     rig.cells[0].plane.set_conn_streams_for_sim(entries);
     let (key, reply) = stored(&mut rig);
@@ -496,9 +499,20 @@ fn cut_with_behind(entries: u32, behind: impl FnOnce(&[u8], &[u8]) -> Vec<u8>) {
         rig.rounds(1);
     }
     rig.accept(0, CLIENT);
+    if messages > 0 {
+        rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat());
+        rig.rounds(8);
+    }
+    let start = rig.written(0, CLIENT).len();
     rig.hold_sends(0, CLIENT, true);
     rig.send(0, CLIENT, &[frame(&[b"JSON.GET", &key]), behind(&key, &filler)].concat());
     rig.rounds(64);
+    for _ in 0..messages {
+        rig.send(0, PUBLISHER, &frame(&[b"PUBLISH", b"news", &[b'm'; 3_000]]));
+        rig.rounds(8);
+    }
+    let told = rig.written(0, PUBLISHER);
+    assert!(told.ends_with(&b":1\r\n".repeat(messages)), "engagement: each message was counted");
     let served = rig.cells[1].plane.shared.observer.get().chunks.len();
     assert!(served > 0, "engagement: a chunk of the head's stream was served");
     rig.cells[1].plane.shared.store.borrow_mut().flush_all(inf_foundation::time::Nanos(1));
@@ -509,7 +523,7 @@ fn cut_with_behind(entries: u32, behind: impl FnOnce(&[u8], &[u8]) -> Vec<u8>) {
         rig.rounds(1);
         rounds += 1;
     }
-    let wire = rig.written(0, CLIENT);
+    let wire = rig.written(0, CLIENT).split_off(start);
     assert!(wire.len() > 60_000, "engagement: the first chunk was read: {}", wire.len());
     let own = wire.iter().zip(&reply).take_while(|(wire, reply)| wire == reply).count();
     let (more, whole) = (wire.len() - own, wire.len() >= reply.len());
