@@ -108,11 +108,15 @@ pub enum DiskCall {
     /// the inode at the call, empty when none does.
     Write { file: DiskFile, offset_bytes: u64, end_bytes: u64, through: bool, durable: bool },
     /// A data barrier on a file of a family (`sync_data`, the driver's
-    /// `fdatasync` on a file fd): every write made before it is durable.
-    /// The path logged is as a write's.
-    Sync { file: DiskFile },
-    /// A directory's barrier (`sync_dir`, a barrier on a directory fd):
-    /// the path logged is the directory.
+    /// `fdatasync` on a file fd), logged at its end: every write made before
+    /// it was sent is durable. `left_bytes` spans, from the first to past the
+    /// last, the bytes it left volatile, written while it was at the device;
+    /// `None` when it left none. The path logged is as a write's.
+    Sync { file: DiskFile, left_bytes: Option<(u64, u64)> },
+    /// A directory's barrier (`sync_dir`, a barrier on a directory fd),
+    /// logged at its end: it covers the names changed before it was sent
+    /// ([`SimDisk::name_durable`](super::SimDisk::name_durable)). The path
+    /// logged is the directory.
     DirectorySync,
     /// A rename from or onto a family's name, other than one onto
     /// `MANIFEST`: the path logged is the target, and the entry's
@@ -690,8 +694,8 @@ mod tests {
             ok(write(0, 4, false), &first),
             ok(write(4, 6, false), &first),
             ok(write(6, 8, true), &first),
-            ok(DiskCall::Sync { file: segment }, &first),
-            ok(DiskCall::Sync { file: segment }, &first),
+            ok(DiskCall::Sync { file: segment, left_bytes: None }, &first),
+            ok(DiskCall::Sync { file: segment, left_bytes: None }, &first),
             ok(DiskCall::DirectorySync, log),
             entry(
                 DiskCall::DirectorySync,
@@ -751,13 +755,13 @@ mod tests {
         };
         let expected = vec![
             ok(write(DiskFile::Root, 5), &root),
-            ok(DiskCall::Sync { file: DiskFile::Root }, &root),
+            ok(DiskCall::Sync { file: DiskFile::Root, left_bytes: None }, &root),
             ok(write(DiskFile::RootStaging, 4), &staged),
-            ok(DiskCall::Sync { file: DiskFile::RootStaging }, &staged),
+            ok(DiskCall::Sync { file: DiskFile::RootStaging, left_bytes: None }, &staged),
             LoggedCall { source: Some(staged.clone()), ..ok(DiskCall::Rename, &root) },
-            ok(DiskCall::Sync { file: DiskFile::MetaStaging }, &meta_staged),
+            ok(DiskCall::Sync { file: DiskFile::MetaStaging, left_bytes: None }, &meta_staged),
             LoggedCall { source: Some(meta_staged.clone()), ..ok(DiskCall::Rename, &meta) },
-            ok(DiskCall::Sync { file: DiskFile::Checkpoint }, &image),
+            ok(DiskCall::Sync { file: DiskFile::Checkpoint, left_bytes: None }, &image),
             ok(DiskCall::DirectorySync, shard),
             ok(DiskCall::Remove { file: DiskFile::Checkpoint }, &image),
         ];
@@ -821,7 +825,7 @@ mod tests {
         disk.inject(&path, crate::fs::sim::DeviceFault::SyncEio, 1).expect("armed");
         assert!(file.sync_data().is_err(), "the armed barrier fails");
         file.sync_data().expect("the next runs");
-        let sync = DiskCall::Sync { file: DiskFile::Segment };
+        let sync = DiskCall::Sync { file: DiskFile::Segment, left_bytes: None };
         let failed = CallResult::Failed(crate::fs::sim::eio().kind());
         let expected =
             vec![entry(sync, &path, failed, None), entry(sync, &path, CallResult::Ok, None)];

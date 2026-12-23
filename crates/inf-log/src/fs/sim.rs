@@ -119,9 +119,12 @@ use super::{
 };
 
 mod calls;
+mod pending;
 
 use calls::CallLog;
 pub use calls::{CallCursor, CallResult, DiskCall, DiskFile, DiskMark, DiskPhase, LoggedCall};
+use pending::Pending;
+pub use pending::SyncMark;
 
 /// Fake-fd base for file handles (dir handles sit above it). High
 /// enough that no simulated socket fd space collides. One fd per
@@ -404,12 +407,6 @@ impl StallModel {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PendingWrite {
-    offset: u64,
-    data: Vec<u8>,
-}
-
 /// A per-file device fault (F-L04-02): one file, one op class, a count.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DeviceFault {
@@ -501,11 +498,8 @@ struct Inode {
     durable: Vec<u8>,
     /// The OS view: durable + pending applied in issue order.
     os: Vec<u8>,
-    /// Un-fsynced writes, issue order.
-    pending: Vec<PendingWrite>,
-    /// Bytes no barrier wrote and none will: a failed one marked them clean
-    /// ([`DeviceFault::SyncEioClean`]).
-    marked_clean: bool,
+    /// The effects no barrier has committed.
+    pending: Pending,
     /// Preallocation target of a `Direct`-mode segment (ADR-0086 D8 as
     /// amended by ADR-0119): `fully_allocated` ⇔ the OS length reached
     /// it **and** `written` covers it. 0 for every other file (its own
@@ -529,11 +523,6 @@ struct Inode {
     /// `n` more direct writes to *this file* succeed, every later one
     /// answers `InvalidInput`. `None` on every other inode.
     direct_writes_left: Option<u64>,
-    /// A truncate since the last barrier: the in-place barrier cannot
-    /// replay pending writes over a shortened image (bytes a truncate
-    /// dropped and a later write re-zeroed would come back), so the next
-    /// `sync` images the file wholesale instead (rare — ADR-0056 D5).
-    truncated_since_sync: bool,
 }
 
 /// One open file description (F-L04-07): the fd's inode and the mode
@@ -599,11 +588,12 @@ impl Inode {
         }
     }
 
-    fn take_sync_fault(&mut self) -> bool {
+    /// Consumes one armed barrier fault at the end of the barrier sent at
+    /// `mark`: `true` when it must fail.
+    fn take_sync_fault(&mut self, mark: SyncMark) -> bool {
         if self.sync_clean_faults_left > 0 {
             self.sync_clean_faults_left -= 1;
-            self.marked_clean |= !self.pending.is_empty();
-            self.pending.clear();
+            self.pending.mark_clean(mark);
             return true;
         }
         let fire = self.sync_faults_left > 0;
@@ -619,13 +609,18 @@ impl Inode {
     }
 
     /// Whether a barrier or a cut committed the mapping of every sector of
-    /// `[offset, end)`: the bytes a write-through there made durable.
+    /// `[offset, end)`: the bytes a write-through there made durable. None is
+    /// while a truncate waits for its barrier.
     fn maps(&self, offset: u64, end: u64) -> bool {
+        if self.pending.truncated() {
+            return false;
+        }
         let (first, last) = self.sectors(offset, end);
         (first..last).all(|sector| self.committed.contains(sector))
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) {
+    /// The disk's `issued`th effect: bytes in the page cache.
+    fn write(&mut self, issued: u64, offset: u64, data: &[u8]) {
         let offset_usize = usize::try_from(offset).expect("offset fits usize");
         let end = offset_usize + data.len();
         if end > self.os.len() {
@@ -634,14 +629,31 @@ impl Inode {
         self.os[offset_usize..end].copy_from_slice(data);
         let (first, last) = self.sectors(offset, end as u64);
         self.written.set_range(first, last);
-        self.pending.push(PendingWrite { offset, data: data.to_vec() });
+        self.pending.write(issued, offset, data.to_vec());
+    }
+
+    /// The disk's `issued`th effect: the file's length. The OS view honors it
+    /// at once; the durable image takes it at the next barrier. A cut before
+    /// then may keep the truncate or lose it, and where it is lost the writes
+    /// beyond it may land (writeback that reached media before the journal's
+    /// commit). That is why ADR-0056 D5 syncs before any new flush.
+    fn truncate(&mut self, issued: u64, len: u64) {
+        self.os.resize(usize::try_from(len).expect("length fits usize"), 0);
+        self.pending.truncate(issued, len);
+        // A shrink deallocates in the OS view; a grow is a hole.
+        let (_, keep) = self.sectors(0, len);
+        self.written.truncate(keep);
     }
 
     /// Write-through (ADR-0086 D8, ADR-0119 D1): per sector, the bytes
     /// whose mapping is committed are durable at completion; the rest
     /// ride the cut like a plain write — a FUA write into a hole is data
-    /// the device holds under a mapping no barrier committed.
-    fn write_through(&mut self, offset: u64, data: &[u8]) {
+    /// the device holds under a mapping no barrier committed, and so is any
+    /// write behind a truncate that waits for its barrier.
+    fn write_through(&mut self, issued: u64, offset: u64, data: &[u8]) {
+        if self.pending.truncated() {
+            return self.write(issued, offset, data);
+        }
         let range_end = offset + data.len() as u64;
         let (first, last) = self.sectors(offset, range_end);
         let mut at = first;
@@ -657,7 +669,7 @@ impl Inode {
             if committed {
                 self.through_committed(from, piece);
             } else {
-                self.write(from, piece);
+                self.write(issued, from, piece);
             }
             at = run_end;
         }
@@ -680,103 +692,16 @@ impl Inode {
         self.durable[offset_usize..end].copy_from_slice(data);
         let (first, last) = self.sectors(offset, end as u64);
         self.written.set_range(first, last);
-        let range_end = offset + data.len() as u64;
-        let earlier = std::mem::take(&mut self.pending);
-        for write in earlier {
-            let write_end = write.offset + write.data.len() as u64;
-            if write_end <= offset || write.offset >= range_end {
-                self.pending.push(write);
-                continue;
-            }
-            // Keep the non-overlapping head and tail pieces (either may be
-            // empty); the overlapped middle is superseded.
-            if write.offset < offset {
-                let keep = (offset - write.offset) as usize;
-                self.pending
-                    .push(PendingWrite { offset: write.offset, data: write.data[..keep].to_vec() });
-            }
-            if write_end > range_end {
-                let from = (range_end - write.offset) as usize;
-                self.pending
-                    .push(PendingWrite { offset: range_end, data: write.data[from..].to_vec() });
-            }
-        }
+        self.pending.supersede(offset, end as u64);
     }
+}
 
-    /// fdatasync: data, length, and every written sector's mapping.
-    /// O(dirty bytes): the pending writes replay onto the durable image
-    /// in issue order (write-throughs already landed in both layers, and
-    /// trimmed what they superseded). After a truncate the replay would
-    /// resurrect bytes the OS view dropped, so that barrier images the
-    /// file wholesale (L04 perf row).
-    fn sync(&mut self) {
-        if self.truncated_since_sync {
-            // The image would write bytes the kernel holds clean.
-            assert!(!self.marked_clean, "a truncated file with clean unwritten bytes: no model");
-            note_copied(self.os.len());
-            self.durable.clear();
-            self.durable.extend_from_slice(&self.os);
-            self.truncated_since_sync = false;
-        } else {
-            for write in &self.pending {
-                let from = usize::try_from(write.offset).expect("offset fits usize");
-                let to = from + write.data.len();
-                note_copied(write.data.len());
-                if to > self.durable.len() {
-                    self.durable.resize(to, 0);
-                }
-                self.durable[from..to].copy_from_slice(&write.data);
-            }
-            // An unsynced create's `set_len` is holes: zeros in the OS view
-            // with no pending write to replay — the barrier commits the
-            // length (F-L04-05).
-            debug_assert!(self.durable.len() <= self.os.len(), "replayed image length");
-            self.durable.resize(self.os.len(), 0);
-        }
-        self.pending.clear();
-        self.committed = self.written.clone();
-    }
-
-    /// Power cut: seeded permutation over pending writes, per-sector
-    /// survival coin, surviving pieces applied over the durable image.
-    fn cut(&mut self, rng: &mut SplitMix64, sector: u64) {
-        let mut order: Vec<usize> = (0..self.pending.len()).collect();
-        for i in (1..order.len()).rev() {
-            let j = rng.next_below(i as u64 + 1) as usize;
-            order.swap(i, j);
-        }
-        let mut image = std::mem::take(&mut self.durable);
-        for idx in order {
-            let write = &self.pending[idx];
-            let mut at = write.offset;
-            let end = write.offset + write.data.len() as u64;
-            while at < end {
-                let sector_end = ((at / sector) + 1) * sector;
-                let piece_end = sector_end.min(end);
-                if rng.next_below(2) == 1 {
-                    let src_from = (at - write.offset) as usize;
-                    let src_to = (piece_end - write.offset) as usize;
-                    let dst_from = usize::try_from(at).expect("offset fits usize");
-                    let dst_to = usize::try_from(piece_end).expect("offset fits usize");
-                    if dst_to > image.len() {
-                        image.resize(dst_to, 0);
-                    }
-                    image[dst_from..dst_to].copy_from_slice(&write.data[src_from..src_to]);
-                    // The surviving piece's mapping committed with it; the
-                    // gap a resize opened stays a hole (ADR-0119 D1).
-                    let (first, last) = self.sectors(at, piece_end);
-                    self.committed.set_range(first, last);
-                }
-                at = piece_end;
-            }
-        }
-        self.durable = image;
-        self.os = self.durable.clone();
-        self.pending.clear();
-        self.marked_clean = false;
-        self.truncated_since_sync = false;
-        self.written = self.committed.clone();
-    }
+/// One pending metadata op of a directory, issued as the disk's `issued`th
+/// effect.
+#[derive(Clone, Debug)]
+struct QueuedMeta {
+    issued: u64,
+    op: MetaOp,
 }
 
 /// Per-directory pending metadata ops (issue order — the journal queue).
@@ -856,7 +781,10 @@ struct DiskState {
     /// Dir-fsync-committed namespace (what a cut starts from).
     durable_names: BTreeMap<PathBuf, u64>,
     /// Per-directory pending metadata ops, issue order.
-    pending_meta: BTreeMap<PathBuf, Vec<MetaOp>>,
+    pending_meta: BTreeMap<PathBuf, Vec<QueuedMeta>>,
+    /// Effects issued so far, on every file and directory. A cut does not
+    /// reset it, so a mark of the dead life covers no effect of the next.
+    issued: u64,
     inodes: BTreeMap<u64, Inode>,
     next_ino: u64,
     /// Open file descriptions by fd index (`raw_fd − FILE_FD_BASE`);
@@ -935,6 +863,23 @@ impl DiskState {
         }
     }
 
+    /// The next effect's place in the disk's issue order.
+    fn issue(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued - 1
+    }
+
+    /// The mark of a barrier sent now.
+    fn mark(&self) -> SyncMark {
+        SyncMark(self.issued)
+    }
+
+    /// Queues `op` on `dir`'s journal, for that directory's barrier.
+    fn queue_meta(&mut self, dir: PathBuf, op: MetaOp) {
+        let issued = self.issue();
+        self.pending_meta.entry(dir).or_default().push(QueuedMeta { issued, op });
+    }
+
     fn dead_check(&self) -> io::Result<()> {
         if self.ops_until_cut == Some(0) {
             return Err(io::Error::other("injected fault: power lost (sim disk dead)"));
@@ -1001,6 +946,7 @@ impl DiskState {
         data: &[u8],
         through: bool,
     ) -> io::Result<()> {
+        let issued = self.issue();
         let inode = self.inodes.get_mut(&open.ino).expect("open handle pins its inode");
         // Both tiers see the same direct-write physics (ADR-0088 D3 as
         // amended): alignment asserted, the refusal gate consulted.
@@ -1013,28 +959,30 @@ impl DiskState {
             return Err(eio());
         }
         if through {
-            inode.write_through(offset, data);
+            inode.write_through(issued, offset, data);
         } else {
-            inode.write(offset, data);
+            inode.write(issued, offset, data);
         }
         Ok(())
     }
 
-    /// A data barrier through an open file description: every write made
-    /// before it is durable, or none newly is when an armed fault fails it.
-    /// The call log holds it, with its result, when the file is of a logged
-    /// family.
-    fn sync_open(&mut self, open: OpenFile) -> io::Result<()> {
+    /// The end of a data barrier through an open file description: every
+    /// write made before it was sent, at `mark`, is durable, or none newly is
+    /// when an armed fault fails it. The call log holds it, with its result,
+    /// when the file is of a logged family.
+    fn sync_open(&mut self, open: OpenFile, mark: SyncMark) -> io::Result<()> {
         let inode = self.inodes.get_mut(&open.ino).expect("open handle pins its inode");
-        let result = if inode.take_sync_fault() {
+        let result = if inode.take_sync_fault(mark) {
             self.faults_fired += 1;
             Err(eio())
         } else {
-            inode.sync();
+            inode.sync(mark);
             Ok(())
         };
         if let Some((path, file)) = self.logged_name(open) {
-            self.calls.record(DiskCall::Sync { file }, &path, CallResult::of(&result));
+            let left_bytes = self.inodes[&open.ino].pending.volatile_span();
+            let call = DiskCall::Sync { file, left_bytes };
+            self.calls.record(call, &path, CallResult::of(&result));
         }
         result
     }
@@ -1058,18 +1006,23 @@ impl DiskState {
         OpenFile { ino, direct, logged }
     }
 
-    /// A directory's barrier, logged by the call.
-    fn sync_directory(&mut self, dir: &Path) {
-        self.commit_dir(dir);
+    /// The end of a directory's barrier sent at `mark`, logged by the call.
+    fn sync_directory(&mut self, dir: &Path, mark: SyncMark) {
+        self.commit_dir(dir, mark);
         self.calls.record(DiskCall::DirectorySync, dir, CallResult::Ok);
     }
 
-    /// Commits `dir`'s pending metadata ops to the durable namespace (the
-    /// dir barrier), then frees every inode the commit orphaned.
-    fn commit_dir(&mut self, dir: &Path) {
-        let ops = self.pending_meta.remove(dir).unwrap_or_default();
+    /// Commits the metadata ops of `dir` issued before `mark` to the durable
+    /// namespace (the dir barrier), then frees every inode the commit
+    /// orphaned.
+    fn commit_dir(&mut self, dir: &Path, mark: SyncMark) {
+        let mut ops = self.pending_meta.remove(dir).unwrap_or_default();
+        let later = ops.split_off(ops.partition_point(|queued| mark.covers(queued.issued)));
+        if !later.is_empty() {
+            self.pending_meta.insert(dir.to_path_buf(), later);
+        }
         let mut displaced = Vec::new();
-        for op in &ops {
+        for QueuedMeta { op, .. } in &ops {
             let victim = match op {
                 MetaOp::Create { .. } => None,
                 MetaOp::Rename { to, .. } => self.durable_names.get(to).copied(),
@@ -1099,10 +1052,7 @@ impl DiskState {
             ));
         };
         let parent = parent_dir(path);
-        self.pending_meta
-            .entry(parent)
-            .or_default()
-            .push(MetaOp::Remove { name: path.to_path_buf() });
+        self.queue_meta(parent, MetaOp::Remove { name: path.to_path_buf() });
         self.release_if_orphan(ino);
         Ok(())
     }
@@ -1117,7 +1067,7 @@ impl DiskState {
             .pending_meta
             .values()
             .flatten()
-            .any(|op| matches!(op, MetaOp::Create { ino: pending, .. } if *pending == ino));
+            .any(|queued| matches!(queued.op, MetaOp::Create { ino: made, .. } if made == ino));
         if creatable || self.open_files.values().any(|open| open.ino == ino) {
             return;
         }
@@ -1309,7 +1259,9 @@ impl SimDisk {
     /// Holds every standalone fdatasync on a file whose OS name `named`
     /// accepts until the hold is lifted with `None`: a device that keeps one
     /// class of barrier in its queue, the driver submitting the op only once
-    /// the hold lifts. A write's linked sync and a write-through write pass.
+    /// the hold lifts. It was sent when the loop submitted it, so it covers no
+    /// write made while it was held. A write's linked sync and a write-through
+    /// write pass.
     /// Arming replaces any hold armed before; with none armed every trace is
     /// unchanged.
     pub fn hold_syncs(&self, named: Option<fn(&Path) -> bool>) {
@@ -1523,14 +1475,13 @@ impl SimDisk {
     /// switch — the disk then serves the surviving image (the reboot).
     pub fn power_cut(&self, seed: u64) {
         let mut state = self.state.borrow_mut();
-        let sector = u64::from(state.cfg.sector_bytes.max(1));
         let mut rng = SplitMix64::new(seed);
 
         // 1. Metadata: seeded per-directory prefix (journal truncation).
         let pending = std::mem::take(&mut state.pending_meta);
         for (_dir, ops) in pending {
             let keep = rng.next_below(ops.len() as u64 + 1) as usize;
-            for op in &ops[..keep] {
+            for QueuedMeta { op, .. } in &ops[..keep] {
                 apply_meta(&mut state.durable_names, op);
             }
         }
@@ -1543,7 +1494,7 @@ impl SimDisk {
             .into_iter()
             .filter(|(ino, _)| reachable.contains(ino))
             .map(|(ino, mut inode)| {
-                inode.cut(&mut rng, sector);
+                inode.cut(&mut rng);
                 (ino, inode)
             })
             .collect();
@@ -1682,16 +1633,32 @@ impl SimDisk {
         Ok(n)
     }
 
-    /// Driver tier: execute an `Fdatasync` against a fake fd — a file
-    /// fd flushes the inode; a dir fd is the dir barrier.
+    /// The mark of a barrier the driver sends now: what it covers when it
+    /// ends ([`Self::driver_fdatasync_sent`]).
+    #[must_use]
+    pub fn sync_mark(&self) -> SyncMark {
+        self.state.borrow().mark()
+    }
+
+    /// Driver tier: an `Fdatasync` against a fake fd, sent and ended now —
+    /// a file fd flushes the inode; a dir fd is the dir barrier.
     ///
     /// # Errors
     /// As [`Self::driver_write_at`].
     pub fn driver_fdatasync(&self, fd: i32) -> io::Result<()> {
+        self.driver_fdatasync_sent(fd, self.sync_mark())
+    }
+
+    /// Driver tier: the end of an `Fdatasync` sent at `mark`. What was
+    /// issued on the file, or in the directory, since then stays volatile.
+    ///
+    /// # Errors
+    /// As [`Self::driver_write_at`].
+    pub fn driver_fdatasync_sent(&self, fd: i32, mark: SyncMark) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
         if let Some(dir) = state.dir_fds.get(&i64::from(fd)).cloned() {
-            state.sync_directory(&dir);
+            state.sync_directory(&dir, mark);
             return Ok(());
         }
         if i64::from(fd) >= DIR_FD_BASE {
@@ -1699,7 +1666,7 @@ impl SimDisk {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         let (open, _) = state.open_file_mut(fd)?;
-        state.sync_open(open)
+        state.sync_open(open, mark)
     }
 
     fn create_inode(&self, path: &Path, os: Vec<u8>, durable: Vec<u8>) -> io::Result<SimFile> {
@@ -1741,6 +1708,11 @@ impl SimDisk {
                 format!("{} exists", path.display()),
             ));
         }
+        // A length the create did not sync waits for the file's first barrier.
+        let mut pending = Pending::default();
+        if os.len() > durable.len() {
+            pending.extend(state.issue(), os.len() as u64);
+        }
         state.next_ino += 1;
         let ino = state.next_ino;
         let direct_writes_left =
@@ -1750,7 +1722,7 @@ impl SimDisk {
             Inode {
                 durable,
                 os,
-                pending: Vec::new(),
+                pending,
                 prealloc_target,
                 sector,
                 // Born sparse: a prealloc'd length is `set_len` on the std
@@ -1761,17 +1733,11 @@ impl SimDisk {
                 write_faults_left: 0,
                 sync_faults_left: 0,
                 sync_clean_faults_left: 0,
-                marked_clean: false,
                 direct_writes_left,
-                truncated_since_sync: false,
             },
         );
         state.os_names.insert(path.to_path_buf(), ino);
-        state
-            .pending_meta
-            .entry(parent)
-            .or_default()
-            .push(MetaOp::Create { name: path.to_path_buf(), ino });
+        state.queue_meta(parent, MetaOp::Create { name: path.to_path_buf(), ino });
         let fd = state.open_fd(ino, direct, DiskFile::of(path));
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
@@ -1858,11 +1824,7 @@ impl SimDisk {
         })?;
         // Replaces an existing destination atomically, like POSIX rename.
         let clobbered = state.os_names.insert(to.to_path_buf(), ino);
-        state
-            .pending_meta
-            .entry(parent)
-            .or_default()
-            .push(MetaOp::Rename { from: from.to_path_buf(), to: to.to_path_buf() });
+        state.queue_meta(parent, MetaOp::Rename { from: from.to_path_buf(), to: to.to_path_buf() });
         if let Some(old) = clobbered {
             state.release_if_orphan(old);
         }
@@ -2023,20 +1985,9 @@ impl SegmentFile for SimFile {
         state.tick_op()?;
         match &self.target {
             Target::File { ino, .. } => {
+                let issued = state.issue();
                 let inode = state.inodes.get_mut(ino).expect("open handle pins its inode");
-                let len = usize::try_from(len).expect("length fits usize");
-                // OS view honors the new length immediately; the durable
-                // image keeps the old tail until the next sync. Pending
-                // writes beyond the cut stay pending: a cut before the
-                // barrier can land them (writeback that reached media
-                // before an un-journaled truncate) — never after a
-                // barrier, which clears them. That is why ADR-0056 D5
-                // syncs before any new flush.
-                inode.os.resize(len, 0);
-                inode.truncated_since_sync = true;
-                // A shrink deallocates in the OS view; a grow is a hole.
-                let (_, keep) = inode.sectors(0, len as u64);
-                inode.written.truncate(keep);
+                inode.truncate(issued, len);
                 Ok(())
             }
             Target::Dir(dir, _) => {
@@ -2051,11 +2002,12 @@ impl SegmentFile for SimFile {
         match &self.target {
             Target::File { ino, fd, direct } => {
                 let open = state.handle_open(*fd, *ino, *direct);
-                state.sync_open(open)
+                let mark = state.mark();
+                state.sync_open(open, mark)
             }
             Target::Dir(dir, _) => {
-                let dir = dir.clone();
-                state.sync_directory(&dir);
+                let (dir, mark) = (dir.clone(), state.mark());
+                state.sync_directory(&dir, mark);
                 Ok(())
             }
         }
@@ -2223,7 +2175,8 @@ impl SegmentFs for SimDisk {
         // Counted once served: a barrier the dead switch refused never
         // blocked the ready path (M2.5-S01 oracle; L04 style row).
         state.sync_dir_calls += 1;
-        state.sync_directory(dir);
+        let mark = state.mark();
+        state.sync_directory(dir, mark);
         Ok(())
     }
 
@@ -2700,50 +2653,78 @@ mod model_tests {
         assert_eq!(digest, acc);
     }
 
-    /// The in-place barrier equals the clone it replaces on every op mix:
-    /// plain writes, write-throughs, truncates, barriers, cuts — the
-    /// durable image after each barrier is the OS image, byte for byte.
+    /// A barrier leaves the image of its sending, on every op mix: plain
+    /// writes, write-throughs, truncates and cuts, with up to three barriers
+    /// at the device at once and ended in any order. The reference is the OS
+    /// view cloned as each is sent; bytes a write-through made durable since
+    /// are put on it.
     #[test]
-    fn in_place_sync_matches_the_clone_reference() {
+    fn a_barrier_leaves_the_image_of_its_sending() {
+        let (mut late, mut empty) = (0, 0);
         for seed in 0..64u64 {
             let mut rng = SplitMix64::new(seed ^ 0x5C1E_0000);
             let mut inode = Inode { sector: 512, ..Inode::default() };
+            let mut issued = 0;
             // Odd seeds start as an unsynced create: a length the OS sees
-            // and no barrier has committed (F-L04-05).
+            // and no barrier has committed (ADR-0119 A2).
             if seed % 2 == 1 {
                 inode.os = vec![0; 4096];
+                inode.pending.extend(issued, 4096);
+                issued += 1;
             }
-            for step in 0..200u32 {
-                match rng.next_below(10) {
+            let mut sent: Vec<(SyncMark, Vec<u8>)> = Vec::new();
+            let mut ended = SyncMark(0);
+            for step in 0..300u32 {
+                let at = format!("seed {seed} step {step}");
+                match rng.next_below(12) {
                     0..=4 => {
                         let off = rng.next_below(8192);
                         let len = 1 + rng.next_below(2048) as usize;
                         let byte = (rng.next_below(256)) as u8;
-                        inode.write(off, &vec![byte; len]);
+                        inode.write(issued, off, &vec![byte; len]);
+                        issued += 1;
                     }
                     5 => {
                         let off = rng.next_below(8192);
-                        let len = 1 + rng.next_below(2048) as usize;
-                        inode.write_through(off, &vec![0xA5; len]);
+                        let len = 1 + rng.next_below(2048);
+                        for byte in (off..off + len).filter(|&byte| inode.maps(byte, byte + 1)) {
+                            let byte = byte as usize;
+                            for (_, image) in &mut sent {
+                                image.resize(image.len().max(byte + 1), 0);
+                                image[byte] = 0xA5;
+                            }
+                        }
+                        inode.write_through(issued, off, &vec![0xA5; len as usize]);
+                        issued += 1;
                     }
                     6 => {
-                        let len = rng.next_below(10_240) as usize;
-                        inode.os.resize(len, 0);
-                        let (_, keep) = inode.sectors(0, len as u64);
-                        inode.written.truncate(keep);
-                        inode.truncated_since_sync = true;
+                        let len = rng.next_below(10_240);
+                        inode.truncate(issued, len);
+                        issued += 1;
                     }
-                    7 | 8 => {
-                        inode.sync();
-                        assert_eq!(inode.durable, inode.os, "seed {seed} step {step}: barrier");
-                        assert!(inode.pending.is_empty());
+                    7 | 8 if sent.len() < 3 => sent.push((SyncMark(issued), inode.os.clone())),
+                    9 | 10 if !sent.is_empty() => {
+                        let one = rng.next_below(sent.len() as u64) as usize;
+                        let (mark, image) = sent.swap_remove(one);
+                        inode.sync(mark);
+                        // A barrier sent before one that has ended adds nothing.
+                        if mark >= ended {
+                            assert_eq!(inode.durable, image, "{at}: barrier");
+                            ended = mark;
+                        }
+                        late += u32::from(inode.pending.volatile_span().is_some());
+                        empty += u32::from(inode.pending.volatile_span().is_none());
                     }
-                    _ => {
-                        inode.cut(&mut rng, 512);
-                        assert_eq!(inode.durable, inode.os, "seed {seed} step {step}: cut");
+                    11 => {
+                        inode.cut(&mut rng);
+                        assert_eq!(inode.durable, inode.os, "{at}: cut");
+                        assert!(inode.pending.volatile_span().is_none(), "{at}: cut");
+                        sent.clear();
                     }
+                    _ => {}
                 }
             }
         }
+        assert!(late > 100 && empty > 100, "ends with bytes left {late}, with none {empty}");
     }
 }

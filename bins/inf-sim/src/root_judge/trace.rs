@@ -617,8 +617,8 @@ struct TailFile {
     path: PathBuf,
     /// The byte offset past the last frame placed.
     read_to: u64,
-    /// The spans written since the file's last barrier, in no order: a
-    /// write the disk logged durable takes its own span out.
+    /// The spans no barrier covers, in no order: a write the disk logged
+    /// durable takes its own span out.
     volatile: Vec<Span>,
 }
 
@@ -636,6 +636,16 @@ impl Span {
 }
 
 impl TailFile {
+    /// A barrier on the file ended: of what was volatile, only what lies in
+    /// the span it left stays so.
+    fn synced(&mut self, left: Option<Span>) {
+        self.volatile.retain_mut(|span| {
+            let Some(left) = left.filter(|left| left.meets(*span)) else { return false };
+            *span = Span { begin: span.begin.max(left.begin), end: span.end.min(left.end) };
+            true
+        });
+    }
+
     fn wrote(&mut self, span: Span, durable: bool) {
         let mut kept = Vec::new();
         for old in self.volatile.drain(..) {
@@ -1271,7 +1281,7 @@ impl TraceWriter {
         }
         let mut tails = self.new_frames(&disk, &calls);
         for (at, call) in calls.iter().enumerate() {
-            let owed = self.kinds_owed(call);
+            let owed = self.kinds_owed(&disk, call);
             for &kind in &owed {
                 *self.owed.entry(kind).or_insert(0) += 1;
             }
@@ -1292,7 +1302,7 @@ impl TraceWriter {
     /// entry alone. None is owed a call the grammar gives no line; each of
     /// those is named here. A call that no design makes is owed the line of
     /// its file's kind, which no arm writes.
-    fn kinds_owed(&self, call: &LoggedCall) -> Vec<&'static str> {
+    fn kinds_owed(&self, disk: &SimDisk, call: &LoggedCall) -> Vec<&'static str> {
         let ok = call.result == CallResult::Ok;
         match call.call {
             DiskCall::Write { file, durable, .. } => match file {
@@ -1306,7 +1316,7 @@ impl TraceWriter {
                 | DiskFile::CheckpointStaging
                 | DiskFile::Tier => Vec::new(),
             },
-            DiskCall::Sync { file } => match file {
+            DiskCall::Sync { file, .. } => match file {
                 DiskFile::Segment => vec!["tail-sync"],
                 DiskFile::CheckpointStaging | DiskFile::Tier => vec!["object-close"],
                 DiskFile::Root => vec!["root-sync"],
@@ -1323,7 +1333,7 @@ impl TraceWriter {
             DiskCall::ManifestRename => vec!["manifest-swap"],
             DiskCall::FinalClose => Vec::new(),
             DiskCall::DirectorySync => {
-                let names = self.names_in(&call.path).count();
+                let names = self.names_covered(disk, call).count();
                 match directory_of(&call.path) {
                     _ if names > 0 => vec!["object-name-sync"; names],
                     Some(_) => vec!["directory-sync"],
@@ -1346,12 +1356,18 @@ impl TraceWriter {
         }
     }
 
-    /// The objects whose final name `directory`'s next barrier covers.
-    fn names_in(
-        &self,
-        directory: &Path,
-    ) -> impl Iterator<Item = &(PathBuf, ObjectKind, ObjectName)> {
-        self.names_owed.iter().filter(move |owed| owed.0.parent() == Some(directory))
+    /// The objects whose final name `barrier`, a directory's, covers: not one
+    /// that took it while the barrier was at the device. One that failed is
+    /// read as having been owed them all.
+    fn names_covered<'a>(
+        &'a self,
+        disk: &'a SimDisk,
+        barrier: &'a LoggedCall,
+    ) -> impl Iterator<Item = &'a (PathBuf, ObjectKind, ObjectName)> {
+        self.names_owed.iter().filter(move |(name, ..)| {
+            name.parent() == Some(&*barrier.path)
+                && (barrier.result != CallResult::Ok || disk.name_durable(name))
+        })
     }
 
     /// After a power cut: an object's name the cut took is owed no barrier,
@@ -1429,13 +1445,15 @@ impl TraceWriter {
                     | DiskFile::Tier => {}
                 }
             }
-            DiskCall::Sync { file } => self.sync_line(disk, call, result, file),
+            DiskCall::Sync { file, left_bytes } => {
+                self.sync_line(disk, call, result, (file, left_bytes));
+            }
             DiskCall::SegmentCreate { .. } => {
                 if let Some(id) = segment_of(&call.path) {
                     self.segment_made(id, result);
                 }
             }
-            DiskCall::DirectorySync => self.directory_lines(call, result),
+            DiskCall::DirectorySync => self.directory_lines(disk, call, result),
             DiskCall::Rename => self.rename_lines(disk, data_dir, call, result),
             DiskCall::Remove { file } => self.remove_line(call, result, file),
             DiskCall::CheckpointCreate { .. } => {
@@ -1638,14 +1656,20 @@ impl TraceWriter {
         self.section_ns.iter().find(|&(_, &id)| id == ns).map(|(&section, _)| section)
     }
 
-    fn sync_line(&mut self, disk: &SimDisk, call: &LoggedCall, result: Outcome, file: DiskFile) {
+    fn sync_line(
+        &mut self,
+        disk: &SimDisk,
+        call: &LoggedCall,
+        result: Outcome,
+        (file, left_bytes): (DiskFile, Option<(u64, u64)>),
+    ) {
         match file {
             DiskFile::Segment => {
                 let Some(segment) = segment_of(&call.path) else { return };
                 let end = match result {
                     Outcome::Ok => {
                         if let Some(file) = self.tail.files.get_mut(&segment) {
-                            file.volatile.clear();
+                            file.synced(left_bytes.map(|(begin, end)| Span { begin, end }));
                         }
                         self.tail.durable_end()
                     }
@@ -1702,10 +1726,10 @@ impl TraceWriter {
 
     /// A directory's barrier: an `object-name-sync` for each object whose
     /// final name it covers, else the directory's own line.
-    fn directory_lines(&mut self, call: &LoggedCall, result: Outcome) {
-        let owed: Vec<_> = self.names_in(&call.path).cloned().collect();
+    fn directory_lines(&mut self, disk: &SimDisk, call: &LoggedCall, result: Outcome) {
+        let owed: Vec<_> = self.names_covered(disk, call).cloned().collect();
         if result == Outcome::Ok {
-            self.names_owed.retain(|owed| owed.0.parent() != Some(&*call.path));
+            self.names_owed.retain(|name| !owed.contains(name));
         }
         for (_, object, name) in &owed {
             self.push(Observation::ObjectNameSync { object: *object, name: *name, result });

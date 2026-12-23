@@ -523,37 +523,90 @@ fn a_barrier_that_marks_its_writes_clean_is_not_mended_by_the_next() {
     }
 }
 
-/// A barrier over a truncated file images it whole, which would write the bytes
-/// a failed one marked clean. The model refuses that, and only that: not where
-/// the failed barrier had nothing to write, nor behind a cut that took them.
+/// A barrier over a truncated file writes no byte a failed one marked clean:
+/// the length stands and the bytes read back as zeros after a cut.
 #[test]
-fn a_truncated_file_with_clean_unwritten_bytes_is_refused() {
+fn a_truncated_files_barrier_writes_no_byte_marked_clean() {
     use inf_log::fs::sim::DeviceFault;
-    let truncated_barrier = |unwritten: bool, cut: bool| {
-        let disk = SimDisk::new();
-        disk.create_dir_all(Path::new(DIR)).expect("dirs");
-        let name = path("clean");
-        let mut file = disk.create_meta(&name).expect("create");
-        disk.sync_dir(Path::new(DIR)).expect("its name");
-        file.write_at(0, b"kept").expect("write");
-        file.sync_data().expect("a good barrier");
-        if unwritten {
-            file.write_at(4, b"lost").expect("write");
-        }
-        disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
-        assert!(file.sync_data().is_err(), "the fault");
-        if cut {
-            drop(file);
-            disk.power_cut(1);
-            file = disk.open_write(&name).expect("its name survives");
-        }
-        file.truncate(2).expect("truncate");
-        file.sync_data().expect("a barrier over the truncated file");
-        assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"ke"[..]));
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let name = path("clean");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"kept").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.write_at(4, b"lost").expect("write");
+    disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
+    assert!(file.sync_data().is_err(), "the fault");
+    file.truncate(6).expect("truncate");
+    file.sync_data().expect("a barrier over the truncated file");
+    assert_eq!(disk.contents(&name).as_deref(), Some(&b"keptlo"[..]), "a reader is served");
+    assert_eq!(disk.cut_copy(1).contents(&name).as_deref(), Some(&b"kept\0\0"[..]));
+}
+
+/// The bytes of `name` a cut leaves, over many draws, with no repeat.
+fn cuts(disk: &SimDisk, name: &Path) -> std::collections::BTreeSet<Vec<u8>> {
+    (0..64).filter_map(|draw| disk.cut_copy(draw).contents(name)).collect()
+}
+
+/// A barrier covers the writes that stood on its file when it was sent
+/// (`fsync(2)`): one that lands while it is at the device is lost or kept by
+/// the cut's draw until another barrier, and a write before it is in every
+/// image.
+#[test]
+fn a_barrier_covers_no_write_made_since_it_was_sent() {
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let name = path("late");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"before").expect("write");
+    let sent = disk.sync_mark();
+    file.write_at(6, b" after").expect("write");
+    disk.driver_fdatasync_sent(file.raw_fd().expect("a sim fd"), sent).expect("the barrier's end");
+    let images = [b"before".to_vec(), b"before after".to_vec()];
+    assert_eq!(cuts(&disk, &name), images.clone().into());
+    disk.driver_fdatasync(file.raw_fd().expect("a sim fd")).expect("another barrier");
+    assert_eq!(cuts(&disk, &name), images[1..].to_vec().into_iter().collect());
+}
+
+/// A directory's barrier covers the names made before it was sent, and no
+/// name made while it was at the device.
+#[test]
+fn a_directorys_barrier_covers_no_name_made_since_it_was_sent() {
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let dir = disk.open_dir(Path::new(DIR)).expect("the directory's handle");
+    let _before = disk.create_meta(&path("before")).expect("create");
+    let sent = disk.sync_mark();
+    let _after = disk.create_meta(&path("after")).expect("create");
+    disk.driver_fdatasync_sent(dir.raw_fd().expect("a sim fd"), sent).expect("the barrier's end");
+    assert!(disk.name_durable(&path("before")) && !disk.name_durable(&path("after")));
+    let kept = |name: &str| {
+        let name = path(name);
+        (0..64).filter(|&draw| disk.cut_copy(draw).contents(&name).is_some()).count()
     };
-    truncated_barrier(false, false);
-    truncated_barrier(true, true);
-    let refused = std::panic::catch_unwind(|| truncated_barrier(true, false));
-    let why = refused.expect_err("the model wrote bytes the kernel holds clean");
-    assert!(why.downcast_ref::<&str>().is_some_and(|why| why.contains("no model")), "{why:?}");
+    assert_eq!(kept("before"), 64);
+    assert!((1..64).contains(&kept("after")), "the cut draws the later name");
+    disk.driver_fdatasync(dir.raw_fd().expect("a sim fd")).expect("another barrier");
+    assert!(disk.name_durable(&path("after")));
+}
+
+/// A truncate no barrier covers is kept by some cuts and lost by others, and
+/// a write made before it lands past the new length only where it is lost.
+#[test]
+fn a_cut_draws_a_truncate_no_barrier_covers() {
+    let disk = SimDisk::new();
+    disk.create_dir_all(Path::new(DIR)).expect("dirs");
+    let name = path("cut");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"kept").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.write_at(4, b"tail").expect("write");
+    file.truncate(2).expect("truncate");
+    let images = [&b"ke"[..], b"kept", b"kepttail"].map(<[u8]>::to_vec);
+    assert_eq!(cuts(&disk, &name), images.into());
+    file.sync_data().expect("a barrier over the truncate");
+    assert_eq!(cuts(&disk, &name), [b"ke".to_vec()].into());
 }

@@ -417,7 +417,12 @@ impl Rig {
             ) if !durable => {
                 self.uncovered.insert(id);
             }
-            (DiskCall::Sync { file: DiskFile::Segment }, Some(id), CallResult::Ok) => {
+            // A barrier that left a write volatile leaves the file uncovered.
+            (
+                DiskCall::Sync { file: DiskFile::Segment, left_bytes: None },
+                Some(id),
+                CallResult::Ok,
+            ) => {
                 self.uncovered.remove(&id);
             }
             (DiskCall::DirectorySync, _, CallResult::Ok) => {
