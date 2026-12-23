@@ -139,9 +139,9 @@ fn a_plain_set_of_a_proven_source_is_never_a_measurement() {
 }
 
 /// A load that began under the rows fails their run, whose figures are
-/// written; a run that overrode its env-check says it and stands as it was.
+/// written; a run with `--unsafe-env` says it, and its exit reads no box.
 #[test]
-fn others_beside_the_node_after_the_rows_fail_a_run_whose_env_check_passed() {
+fn others_beside_the_node_after_the_rows_fail_a_strict_run() {
     let gates = [gate("any", false)];
     let mut m = Measurements::new();
     m.set("probe:value", 0.5);
@@ -152,7 +152,7 @@ fn others_beside_the_node_after_the_rows_fail_a_run_whose_env_check_passed() {
         let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
         (result, std::fs::read_to_string(dir.join("report.md")).unwrap())
     };
-    let shared = |ok| EnvFacts::read(ok, ProbeResult::Fail("rustc 0.90".into()));
+    let shared = |strict| EnvFacts::read(strict, ProbeResult::Fail("rustc 0.90".into()));
     let (result, body) = report_of(&shared(true), "shared");
     let why = result.expect_err("the box was shared");
     assert!(why.contains("the box was shared as the rows ended: rustc 0.90"), "{why}");

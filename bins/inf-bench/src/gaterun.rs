@@ -626,7 +626,7 @@ pub(crate) fn env_gate(flags: &Flags, node: MeasuredNode) -> Result<EnvGate, Str
         }
         eprintln!("gate-run: CONTINUING WITH FAILED ENV-CHECK — results are not citation-grade");
     }
-    Ok(EnvGate { ok: env_ok, node })
+    Ok(EnvGate::new(flags, env_ok, node))
 }
 
 /// A passed or overridden env-check, and the node it was read for:
@@ -634,10 +634,17 @@ pub(crate) fn env_gate(flags: &Flags, node: MeasuredNode) -> Result<EnvGate, Str
 /// that began under them is in their figures.
 pub(crate) struct EnvGate {
     ok: bool,
+    /// No `--unsafe-env`: a run that asked for it is judged on neither read,
+    /// so what the box does cannot turn its exit code.
+    strict: bool,
     node: MeasuredNode,
 }
 
 impl EnvGate {
+    fn new(flags: &Flags, ok: bool, node: MeasuredNode) -> EnvGate {
+        EnvGate { ok, strict: !flags.bool("unsafe-env"), node }
+    }
+
     pub(crate) fn ok(&self) -> bool {
         self.ok
     }
@@ -650,13 +657,14 @@ impl EnvGate {
     fn after_rows(&self) -> EnvFacts {
         let probe = contention::collect::foreign_load(self.node.clone());
         let foreign_load_after = envcheck::ProbeOutcome::of(&probe);
-        EnvFacts { ok: self.ok, foreign_load_after }
+        EnvFacts { ok: self.ok, strict: self.strict, foreign_load_after }
     }
 }
 
 /// What a report says of the box.
 struct EnvFacts {
     ok: bool,
+    strict: bool,
     foreign_load_after: envcheck::ProbeOutcome,
 }
 
@@ -667,10 +675,11 @@ impl EnvFacts {
         EnvFacts::read(true, envcheck::ProbeResult::Pass)
     }
 
-    fn read(ok: bool, result: envcheck::ProbeResult) -> EnvFacts {
+    /// What the box read after the rows of a run whose env-check passed.
+    fn read(strict: bool, result: envcheck::ProbeResult) -> EnvFacts {
         let figure = Some("others took 0.21 of 24 CPUs".to_owned());
         let foreign_load_after = envcheck::ProbeOutcome { name: "foreign-load", result, figure };
-        EnvFacts { ok, foreign_load_after }
+        EnvFacts { ok: true, strict, foreign_load_after }
     }
 }
 
@@ -1253,6 +1262,15 @@ mod tests {
         assert_eq!(node(&apart), (MeasuredNode::Pinned(vec![4, 8]), 1));
         assert_eq!(node(&["--data-dir", "/d"]), (MeasuredNode::Floating, 0));
         assert_eq!(unsaid_args(&["--device-probe", "auto"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_run_that_asked_for_unsafe_env_is_not_strict() {
+        let strict = |args: &[String]| {
+            let flags = Flags::parse(args, &["unsafe-env"], &["unsafe-env"]).expect("flags");
+            EnvGate::new(&flags, true, MeasuredNode::Floating).strict
+        };
+        assert!(strict(&[]) && !strict(&["--unsafe-env".to_owned()]));
     }
 
     /// The fold counts a cell's domain once a cell and the node's once,

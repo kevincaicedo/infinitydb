@@ -79,9 +79,8 @@ pub(crate) fn finish_report(
     finish(milestone, gates, m, &env, reference_box, artifacts_root, header_facts)
 }
 
-/// Others beside the node after the rows fail a run whose env-check
-/// passed; the figures are written all the same. A run that overrode its
-/// env-check is not citable already and only says so.
+/// Others beside the node after the rows fail the run; its figures are
+/// written all the same. A run with `--unsafe-env` only says so.
 pub(super) fn finish(
     milestone: &str,
     gates: &[gates::Gate],
@@ -108,7 +107,7 @@ pub(super) fn finish(
         ProbeResult::Pass => env.foreign_load_after.detail().to_owned(),
         ProbeResult::Skipped(why) => format!("not read ({why})"),
         ProbeResult::Fail(why) => {
-            if env.ok {
+            if env.strict {
                 failures.push(format!("the box was shared as the rows ended: {why}"));
             }
             why.clone()
