@@ -1731,6 +1731,9 @@ ordered_rows=(
   # A document's rows leave its trees with it, at an expiry, an eviction or a delete. Planted, a
   # death keeps every second row, which no bracket's plant reaches.
   "inf_canary_death_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
+  # A death takes its rows and leaves every tree served. Planted, it stops them all, and the
+  # walk that follows rebuilds each right: no comparison of trees reads the loss.
+  "inf_canary_death_stops_trees m45-index-equiv equiv-rebuilt: --sweep 96 --seed 0xD5EE0000"
   # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
   # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
   "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
@@ -2783,8 +2786,9 @@ ordered_rows=(
   "inf_canary_ql_unpaid_meter_uncharged crate-test inf-query test:leg an_unpaid_records_meter_is_charged_with_its_handoff an unpaid record's meter uncharged"
   # A boot's cells flip an index to `Ready` one after another, and a leg on one not there yet
   # refuses as not ready (ADR-0216 D7). Planted, it refuses as moved, and a statement of an index
-  # that did not move is told to be issued again.
-  "inf_canary_ql_unready_as_moved m45-index-equiv cut-cursor: --sweep 96 --seed 0xD5EE0000"
+  # that did not move is told to be issued again: a fresh one in the sweep, one resumed under its
+  # cursor at a seed that sends it between the two flips.
+  "inf_canary_ql_unready_as_moved m45-index-equiv cut-cursor: --seed 0xA151002B"
   "inf_canary_ql_unready_as_moved m45-index-equiv equiv-window: --sweep 96 --seed 0xD5EE0000"
   # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count stops the reader,
   # and one client's 64 KiB SETs queue past the mark and one frame.

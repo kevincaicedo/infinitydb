@@ -6,8 +6,8 @@ use inf_server::BracketPlant;
 use inf_store::{AttachState, BackfillPhase, NsId, RebuildRequest};
 
 use super::{
-    Act, CELLS, CUT_STEPS, Clients, Cut, DOCS, INDEXES, Life, Moving, Node, Run,
-    SHORT_STORM_COMMANDS, Stormed, argv, below, drawn_members, key_of, loaded, storm,
+    Act, CELLS, CUT_STEPS, Carried, Clients, Cut, DOCS, INDEXES, Life, Moving, Node, Run,
+    SHORT_STORM_COMMANDS, Stormed, argv, below, check, drawn_members, key_of, loaded, rest, storm,
 };
 
 /// Documents a walk stage adds to the pool: a tick measures up to 1,024 of a
@@ -85,21 +85,39 @@ fn waited(
     Some(reached(node))
 }
 
-/// Cells whose stream is open, and cells that published a checkpoint.
-fn checkpoints(node: &Node) -> (usize, usize) {
-    let mut counts = (0, 0);
-    for cell in (0..usize::from(CELLS)).map(|cell| node.plane(cell)) {
-        counts.0 += usize::from(cell.durable_stats().is_some_and(|s| s.ckpt_in_progress == 1));
-        counts.1 += usize::from(cell.manifest_stats().is_some_and(|s| s.published > 0));
-    }
-    counts
+/// The checkpoints each cell has published since its boot: a stage's own are
+/// those past the first storm's.
+type Published = [u64; CELLS as usize];
+
+fn published(node: &Node) -> Published {
+    std::array::from_fn(|cell| node.plane(cell).manifest_stats().map_or(0, |s| s.published))
 }
 
-/// A drawn step of an open stream, while no cell has published: the window
+/// Cells whose stream is open, and cells that published a checkpoint past
+/// `before`'s.
+fn checkpoints(node: &Node, before: &Published) -> (usize, usize) {
+    let open = |cell: &usize| {
+        node.plane(*cell).durable_stats().is_some_and(|stats| stats.ckpt_in_progress == 1)
+    };
+    let past = published(node).iter().zip(before).filter(|(now, before)| now > before).count();
+    ((0..usize::from(CELLS)).filter(open).count(), past)
+}
+
+/// Whether the first storm's checkpoint, if one was begun, has ended on every
+/// cell, so the stage's request begins its own.
+fn no_stream_open(run: &mut Run<'_>, node: &mut Node) -> Option<bool> {
+    waited(run, node, WALK_STEPS_MAX, |node| checkpoints(node, &published(node)).0 == 0)
+}
+
+/// A drawn step of an open stream, while no cell has published it: the window
 /// may close first.
 fn inside_a_checkpoint(run: &mut Run<'_>, node: &mut Node, clients: &mut Clients) -> Option<bool> {
+    if !no_stream_open(run, node)? {
+        return Some(false);
+    }
+    let before = published(node);
     clients.ddl.send(node, &[b"INF.CKPT"]);
-    let inside = |node: &Node| matches!(checkpoints(node), (1.., 0));
+    let inside = |node: &Node| matches!(checkpoints(node, &before), (1.., 0));
     if !waited(run, node, EDGE_STEPS_MAX, inside)? {
         return Some(false);
     }
@@ -144,6 +162,21 @@ fn lost(run: &mut Run<'_>, node: &mut Node, clients: &mut Clients, ns: NsId) -> 
     landed
 }
 
+/// The second storm's own check, its DDL answered and its index served again:
+/// the cut rebuilds the tree it moved before the second check. The cursors the
+/// life keeps are the cut's, so none is asked here; `false` is a red.
+fn second_storm_holds(
+    run: &mut Run<'_>,
+    node: &mut Node,
+    clients: &mut Clients,
+    life: &mut Life,
+    ns: NsId,
+) -> bool {
+    let row = "the second storm";
+    rest(run, node, ns, row)
+        && check(run, node, clients, life, (ns, row, &Carried::default())).is_some()
+}
+
 pub(super) fn drawn(rng: &mut SplitMix64) -> usize {
     below(rng, STAGES.len())
 }
@@ -172,7 +205,11 @@ pub(super) fn run_to(
     };
     match stage {
         Stage::Idle if act == Act::None => Some(true),
-        Stage::Idle => stormed(run, node, Cut::Answered).map(|_| true),
+        Stage::Idle => {
+            stormed(run, node, Cut::Answered)?;
+            life.checks_owed += 1;
+            second_storm_holds(run, node, clients, life, ns).then_some(true)
+        }
         Stage::Storm => {
             let steps = run.rng.next_u64() % CUT_STEPS;
             stormed(run, node, Cut::Within(steps)).map(|end| end == Stormed::ToCut)
@@ -184,9 +221,11 @@ pub(super) fn run_to(
         }
         Stage::Checkpoint => inside_a_checkpoint(run, node, clients),
         Stage::Tail => {
+            let ended = no_stream_open(run, node)?;
+            let before = published(node);
             clients.ddl.send(node, &[b"INF.CKPT"]);
-            let published = |node: &Node| checkpoints(node).1 == usize::from(CELLS);
-            let published = waited(run, node, WALK_STEPS_MAX, published)?;
+            let all = |node: &Node| checkpoints(node, &before).1 == usize::from(CELLS);
+            let published = ended && waited(run, node, WALK_STEPS_MAX, all)?;
             let still = Moving::of(Act::None, ns, &INDEXES[moved]);
             storm(run, node, clients, life, (TAIL_COMMANDS, still, Cut::Answered))?;
             Some(published)

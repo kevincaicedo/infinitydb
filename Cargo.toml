@@ -232,6 +232,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_death_run_unbounded)',
     'cfg(inf_canary_death_scratch_kept)',
     'cfg(inf_canary_death_skips_delete)',
+    'cfg(inf_canary_death_stops_trees)',
     'cfg(inf_canary_del_refused_for_building)',
     'cfg(inf_canary_deque_lends_no_slot)',
     'cfg(inf_canary_divert_queue_only)',

@@ -150,6 +150,11 @@ impl CellIndexes {
             DeathHook::Masked(mask) => HookSet::Masked(mask),
         };
         let Some(root) = ctx.doc_root(dying) else { return DeathCharges::default() };
+        // The plant: a death stops the trees it should take its rows from.
+        if cfg!(inf_canary_death_stops_trees) {
+            self.hook_over();
+            return DeathCharges::default();
+        }
         let (walk, tally) =
             alias_view(ctx.index, hash, |a| a == dying, |a| ctx.inspect(a, hash, |_| false));
         self.store_counters.note_walk(tally.groups);

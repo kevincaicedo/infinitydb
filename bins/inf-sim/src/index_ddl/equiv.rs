@@ -2,20 +2,28 @@
 //! one life a seed on two cells. The truth is [`crate::index_truth`]'s: its
 //! own evaluator over what the store holds, values never encoded.
 //!
-//! A life: the corpus, two indexes declared before it and three after; a storm
-//! of writes, path verbs, deadlines and renames; check 1, and a page of three
-//! statements whose cursors the life keeps ([`carried`]); a drawn rebuild, or
-//! a drop and its re-creation, under a second storm; one power cut at a drawn
-//! stage ([`stage`]); the rebuild window; check 2; a third storm; check 3. One
-//! seed in four runs the eviction arm instead: a memory namespace under a
-//! budget its corpus is past, no cut, ending at check 1. A check stands at three points because a
-//! rebuild or a boot's walk repairs a wrong tree: check 1 sees the first
-//! storm's fault, check 3 the last's.
+//! A life: the corpus, two indexes declared before it and three after; in one
+//! life of two a checkpoint begun; a storm of writes, path verbs, deadlines
+//! and renames; check 1, and a page of three statements whose cursors the life
+//! keeps ([`carried`]); a drawn rebuild, or a drop and its re-creation, under a
+//! second storm, and a check there too where the cut waits for its end; one
+//! power cut at a drawn stage ([`stage`]); the rebuild window; check 2; a third
+//! storm; check 3. One seed in four runs the eviction arm instead: a memory
+//! namespace under a budget its corpus is past, no cut, ending at check 1.
+//!
+//! A check stands after each storm because a rebuild or a boot's walk repairs
+//! a wrong tree: check 2 reads what the boot walked, or loaded from the
+//! checkpoint's sidecars and carried over the log's tail. No write lands
+//! between two slices of a walk a check then reads: a cell's documents are one
+//! tick's walk, and the walk stage's more are cut at its first slice.
+//! `m45-ddl-cut`'s wide corpus holds that.
 //!
 //! The clauses:
 //! - `equiv-tree`: a served copy, decoded in tree order, is the truth's rows
 //!   sorted by value then reference, so one comparison holds both content and
 //!   order;
+//! - `equiv-rebuilt`: a storm no DDL runs in walks no document again: a copy
+//!   stopped and rebuilt is right whatever write it missed;
 //! - `equiv-docs`: the scan's documents over the cells are the wire's
 //!   `EXISTS`;
 //! - `equiv-probe`: a drained statement's items are the truth's rows in its
@@ -41,7 +49,7 @@ use inf_foundation::time::Clock;
 use inf_store::{AttachState, IndexKeyType, NsId};
 
 use carried::{Carried, Count, CutTally};
-use stage::STAGES;
+use stage::{STAGES, Stage};
 
 use super::{DdlScenario, LIMIT_LINES, MiniClient, Node, Run, STEPS_MAX, key_of, meta, ns_id};
 use crate::document::corpus_documents;
@@ -72,8 +80,9 @@ const REST_STEPS: u32 = 64;
 /// Seeds of a shard past which each of its own counts must have been met: a
 /// shard of 40 misses the eviction arm's quarter about once in 10⁵.
 const SHARD_SEEDS_JUDGED: u64 = 40;
-/// The same for the counts of a cut and its cursors: the rarest, a stale
-/// cursor, is met about once in 13 seeds, so none in 200 about once in 10⁶.
+/// The same for the counts of a cut and its cursors that fewer than one life
+/// in four meets: the rarest, a stale cursor, is met about once in 13 seeds, so
+/// none in 200 about once in 10⁶.
 const CUT_SEEDS_JUDGED: u64 = 200;
 /// Draws of a stage past which a shard must have landed a cut inside it.
 const STAGE_DRAWS_JUDGED: u64 = 8;
@@ -602,6 +611,10 @@ struct Life {
     /// Documents past the pool, which no index holds and no storm writes: a
     /// walk stage's ([`stage::FILLER`]), else none.
     filler: u64,
+    /// The checks the life's arm and its cut's stage come to.
+    checks_owed: u64,
+    /// A checkpoint was begun as the first storm was.
+    checkpointed: bool,
     shortfalls: BTreeMap<&'static str, Vec<String>>,
 }
 
@@ -962,7 +975,7 @@ fn settled_storm(
     life: &mut Life,
     (commands, ns, row): (u32, NsId, &'static str),
 ) -> bool {
-    let before = deaths(node, ns);
+    let (before, walked) = (deaths(node, ns), documents_walked(node));
     let still = Moving::of(Act::None, ns, &INDEXES[0]);
     if storm(run, node, clients, life, (commands, still, Cut::Answered)).is_none() {
         return false;
@@ -972,7 +985,18 @@ fn settled_storm(
     life.tally.expired += after.0 - before.0;
     life.tally.evicted += after.1 - before.1;
     life.tally.removes += after.2 - before.2;
-    rested
+    let again = documents_walked(node) - walked;
+    if again > 0 {
+        let text = format!("{row}: {again} documents walked again under a storm of writes alone");
+        violation(run, "equiv-rebuilt", text);
+    }
+    rested && again == 0
+}
+
+/// The documents every backfill of the node has walked, since its boot.
+fn documents_walked(node: &Node) -> u64 {
+    let walked = |cell| node.plane(cell).keyspace().idx_backfill_info().docs_scanned_total;
+    (0..usize::from(CELLS)).map(walked).sum()
 }
 
 fn rest(run: &mut Run<'_>, node: &mut Node, ns: NsId, row: &'static str) -> bool {
@@ -1423,9 +1447,22 @@ fn redeclare(run: &mut Run<'_>, node: &mut Node, ns: NsId, clients: &mut Clients
     }
 }
 
+/// A checkpoint begun as the first storm is: the boot after the cut loads each
+/// tree its sidecars hold and takes the storms' writes over it, the log's tail.
+fn checkpoint(run: &mut Run<'_>, node: &mut Node) {
+    let mut client = MiniClient::connect(node, 0);
+    let reply = run.call(node, &mut client, &[b"INF.CKPT"]);
+    run.expect_reply("equiv-setup", &reply, b"+OK\r\n");
+}
+
 fn run_life(run: &mut Run<'_>, mut node: Node, life: &mut Life) {
     let evicts = evicts(run);
+    life.checks_owed = if evicts { 1 } else { 3 };
     let Some((ns, mut clients)) = setup(run, &mut node, Arm::of(run.scenario.seed)) else { return };
+    life.checkpointed = !evicts && below(&mut run.rng, 2) == 0;
+    if life.checkpointed {
+        checkpoint(run, &mut node);
+    }
     let storm_a = (STORM_COMMANDS, ns, "check 1");
     if !settled_storm(run, &mut node, &mut clients, life, storm_a) {
         return;
@@ -1470,7 +1507,14 @@ fn over_the_cut(
     drop(clients);
     run.power_off(node, "equiv-boot");
     let mut node = run.start("equiv-boot")?;
+    let pages = life.tally.window_pages;
     rebuild_window(run, &mut node, life, (ns, carried));
+    if !run.red() {
+        // Each index's, but the one a cut may have met between its `DROP` and
+        // its `CREATE`.
+        let least = INDEXES.len() as u64 - 1;
+        life.owes("window_pages", "the boot", life.tally.window_pages - pages, least);
+    }
     // A red of the window goes on to the check, whose trees say what stood
     // behind a wrong page.
     if !run.until(&mut node, "equiv-boot", Node::ready) {
@@ -1479,6 +1523,9 @@ fn over_the_cut(
     let loaded = |cell| node.plane(cell).keyspace().idx_sidecar_info().loaded;
     let loaded: u64 = (0..usize::from(CELLS)).map(|cell| u64::from(loaded(cell))).sum();
     life.tally.cut.add(Count::SidecarsLoaded, loaded);
+    if life.checkpointed && stage != Stage::Tail {
+        life.tally.cut.add(Count::LoadedUnderStorms, loaded);
+    }
     let mut clients = connect(run, &mut node);
     carried.of_no_index(run, &mut node, &mut clients, life, ns);
     redeclare(run, &mut node, ns, &mut clients);
@@ -1495,6 +1542,7 @@ pub fn run_equiv_scenario(seed: u64) -> EquivReport {
         run_life(run, node, &mut life);
     });
     if report.violations.is_empty() {
+        life.owes("checks", "the life", life.tally.checks, life.checks_owed);
         life.owes("items_served", "the life", life.tally.items_served, 1);
         life.owes("removes", "the life", life.tally.removes, 1);
     }
@@ -1593,10 +1641,9 @@ impl crate::driver::Fold for EquivFold {
             format!("VACUOUS {count}: {seeds} seeds of {} short", self.seeds)
         });
         let of_the_life = self.tally.of_a_shard().map(|count| (SHARD_SEEDS_JUDGED, count));
-        let of_the_cut = self.tally.cut.of_a_shard().map(|count| (CUT_SEEDS_JUDGED, count));
         let owed = of_the_life
             .into_iter()
-            .chain(of_the_cut)
+            .chain(self.tally.cut.of_a_shard())
             .filter(|&(judged, (_, met))| met == 0 && self.seeds >= judged)
             .map(|(_, (count, _))| format!("VACUOUS {count}: none in {} seeds", self.seeds));
         let stages = STAGES.iter().zip(self.tally.drawn.iter().zip(self.tally.landed));
@@ -1618,6 +1665,21 @@ mod tests {
     fn report(short: &[&'static str], tally: EquivTally) -> EquivReport {
         let shortfalls = short.iter().map(|&count| (count, vec![String::new()])).collect();
         EquivReport { shortfalls, tally, ..EquivReport::default() }
+    }
+
+    /// Each count a shard owes, met once.
+    fn each_met() -> EquivTally {
+        EquivTally {
+            refused_unready: 1,
+            coerced: 1,
+            inexact: 1,
+            sparse: 1,
+            zeros: 1,
+            expired: 1,
+            evicted: 1,
+            cut: CutTally::once(),
+            ..EquivTally::default()
+        }
     }
 
     /// Every shard of a sweep, a residue class of its seeds, draws every arm
@@ -1672,21 +1734,49 @@ mod tests {
         assert!(items_fault(&wanted[..2], &wanted).is_some(), "one short");
     }
 
+    /// A cut's counts are owed past the seeds their rarity asks: those a life in
+    /// four meets past forty, a copy loaded under the storms among them, and
+    /// every one but the early page past two hundred.
+    #[test]
+    fn a_shard_owes_a_cuts_counts_by_their_rarity() {
+        let none_met = |seeds: u64| -> Vec<String> {
+            let tally = EquivTally { cut: CutTally::default(), ..each_met() };
+            EquivFold { seeds, tally, ..EquivFold::default() }.shard_end_clauses()
+        };
+        let owed = |names: &[&str], seeds: u64| -> Vec<String> {
+            names.iter().map(|name| format!("VACUOUS {name}: none in {seeds} seeds")).collect()
+        };
+        assert!(none_met(39).is_empty());
+        let often = [
+            "cursors_kept",
+            "exact_rests",
+            "shared_key_rests",
+            "scans_restarted",
+            "sidecars_loaded",
+            "loaded_under_storms",
+        ];
+        assert_eq!(none_met(40), owed(&often, 40));
+        assert_eq!(none_met(199), owed(&often, 199));
+        let every = [
+            "cursors_kept",
+            "early_refused",
+            "exact_rests",
+            "shared_key_rests",
+            "stale_cursors",
+            "scans_restarted",
+            "stamps_repeated",
+            "sidecars_loaded",
+            "loaded_under_storms",
+            "corpus_rows",
+        ];
+        assert_eq!(none_met(200), owed(&every, 200));
+    }
+
     /// One seed short of a count is a shard's allowance and a second is red;
     /// a count the shard itself owes is red at zero, once enough seeds ran.
     #[test]
     fn a_shard_judges_its_counts() {
-        let met = EquivTally {
-            refused_unready: 1,
-            coerced: 1,
-            inexact: 1,
-            sparse: 1,
-            zeros: 1,
-            expired: 1,
-            evicted: 1,
-            cut: CutTally::once(),
-            ..EquivTally::default()
-        };
+        let met = each_met();
         let mut fold = EquivFold::default();
         fold.absorb(&report(&["removes"], met));
         assert!(fold.shard_end_clauses().is_empty());

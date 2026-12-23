@@ -19,8 +19,9 @@ use std::collections::BTreeMap;
 use inf_store::{IndexId, NsId};
 
 use super::{
-    Asked, CELLS, Clients, INDEXES, Index, Item, LOADING, Life, MiniClient, Node, PAGES_MAX, Page,
-    Probe, Quiet, Row, Run, Typed, bulk_text, evicts, items_fault, lossy, served, truth, violation,
+    Asked, CELLS, CUT_SEEDS_JUDGED, Clients, INDEXES, Index, Item, LOADING, Life, MiniClient, Node,
+    PAGES_MAX, Page, Probe, Quiet, Row, Run, SHARD_SEEDS_JUDGED, Typed, bulk_text, evicts,
+    items_fault, lossy, served, truth, violation,
 };
 use crate::ql_dst::lines::{Class, allowed, line_of};
 
@@ -43,21 +44,27 @@ pub(super) enum Count {
     StampsRepeated,
     /// Copies a boot took from a published checkpoint, its tail replayed.
     SidecarsLoaded,
+    /// Those whose checkpoint was begun as the first storm was: the tail holds
+    /// that storm's writes and the second's.
+    LoadedUnderStorms,
     /// Rows of the index over the fuzz corpus's documents, at the checks.
     CorpusRows,
 }
 
-const COUNTS: [(Count, &str); 10] = [
-    (Count::CursorsKept, "cursors_kept"),
-    (Count::EarlyRefused, "early_refused"),
-    (Count::EarlyPaged, "early_paged"),
-    (Count::ExactRests, "exact_rests"),
-    (Count::SharedKeyRests, "shared_key_rests"),
-    (Count::StaleCursors, "stale_cursors"),
-    (Count::ScansRestarted, "scans_restarted"),
-    (Count::StampsRepeated, "stamps_repeated"),
-    (Count::SidecarsLoaded, "sidecars_loaded"),
-    (Count::CorpusRows, "corpus_rows"),
+/// Each count, its name, and the seeds of a shard past which it must have been
+/// met: a boot's timing alone decides the early page's, so none owes it.
+const COUNTS: [(Count, &str, Option<u64>); 11] = [
+    (Count::CursorsKept, "cursors_kept", Some(SHARD_SEEDS_JUDGED)),
+    (Count::EarlyRefused, "early_refused", Some(CUT_SEEDS_JUDGED)),
+    (Count::EarlyPaged, "early_paged", None),
+    (Count::ExactRests, "exact_rests", Some(SHARD_SEEDS_JUDGED)),
+    (Count::SharedKeyRests, "shared_key_rests", Some(SHARD_SEEDS_JUDGED)),
+    (Count::StaleCursors, "stale_cursors", Some(CUT_SEEDS_JUDGED)),
+    (Count::ScansRestarted, "scans_restarted", Some(SHARD_SEEDS_JUDGED)),
+    (Count::StampsRepeated, "stamps_repeated", Some(CUT_SEEDS_JUDGED)),
+    (Count::SidecarsLoaded, "sidecars_loaded", Some(SHARD_SEEDS_JUDGED)),
+    (Count::LoadedUnderStorms, "loaded_under_storms", Some(SHARD_SEEDS_JUDGED)),
+    (Count::CorpusRows, "corpus_rows", Some(CUT_SEEDS_JUDGED)),
 ];
 
 const _: () = {
@@ -81,13 +88,13 @@ impl CutTally {
     }
 
     pub(super) fn printed(&self) -> impl Iterator<Item = (&'static str, u64)> {
-        COUNTS.map(|(_, name)| name).into_iter().zip(self.0)
+        COUNTS.map(|(_, name, _)| name).into_iter().zip(self.0)
     }
 
-    /// The counts a shard owes once each: every one but the early page a
-    /// boot's timing alone decides.
-    pub(super) fn of_a_shard(&self) -> impl Iterator<Item = (&'static str, u64)> {
-        self.printed().filter(|(name, _)| *name != "early_paged")
+    /// The counts a shard owes once each, by the seeds past which it does.
+    pub(super) fn of_a_shard(&self) -> impl Iterator<Item = (u64, (&'static str, u64))> {
+        let owed = COUNTS.into_iter().zip(self.0);
+        owed.filter_map(|((_, name, judged), met)| Some((judged?, (name, met))))
     }
 
     #[cfg(test)]
