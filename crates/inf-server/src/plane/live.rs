@@ -242,6 +242,7 @@ async fn fill<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         from.clear();
         match window.merge.walks[walk].from() {
+            // reply-outcome-allow: a leg's argument, not a reply
             None => from.push(b'-'),
             Some(name) => {
                 from.push(b'(');

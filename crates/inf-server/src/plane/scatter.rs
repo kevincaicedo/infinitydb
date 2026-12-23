@@ -1062,6 +1062,7 @@ pub fn parse_live_page(reply: SuccessView<'_>, from: Option<&[u8]>) -> Option<Li
     let (elements, mut at) = parse_array_header(reply)?;
     let raw = reply.bytes();
     let count = elements.checked_sub(1).filter(|&count| count <= LIVE_PAGE_NAMES)?;
+    // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
     let stopped_at = match raw.get(at..)?.strip_prefix(b"$-1\r\n") {
         Some(rest) => {
             at = raw.len().checked_sub(rest.len())?;
