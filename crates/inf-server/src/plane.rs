@@ -209,7 +209,7 @@ use crate::exec::{
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
-use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
+use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -1437,6 +1437,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             let slot = board.slot(boot.cell_id);
                             slot.publish_tier_replay(stats.tier_replay);
                             slot.publish_step_facts(stats.step);
+                            let findings = self.shared.store.borrow().replay_findings().clone();
+                            let documents = DocReplayStats::new(&stats, &findings);
+                            slot.publish_doc_replay(documents, findings);
                             slot.mark_ready(
                                 stats.ckpt_records + stats.records_applied,
                                 stats.torn_truncated_at,

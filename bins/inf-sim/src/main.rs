@@ -2493,6 +2493,8 @@ struct DurableFold {
     replay_canary: bool,
     equivalence_checks: u64,
     documents_compared: u64,
+    dated_deltas: u64,
+    second_life_dated: u64,
     corpus_documents: u64,
     cut_classes: std::collections::BTreeMap<&'static str, u64>,
     // Frame-pipeline coverage (ADR-0087 D7): seeds whose cells reached
@@ -2569,6 +2571,8 @@ impl Fold for DurableFold {
         self.absorb_recycling(report);
         self.equivalence_checks += report.equivalence_checks;
         self.documents_compared += report.documents_compared;
+        self.dated_deltas += report.dated_deltas;
+        self.second_life_dated += report.second_life_dated;
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
         self.wedges.absorb(report.wedge_class);
@@ -2657,6 +2661,8 @@ impl DurableFold {
         let Self {
             equivalence_checks,
             documents_compared,
+            dated_deltas,
+            second_life_dated,
             pipelined_seeds,
             depth_max,
             waits_barrier,
@@ -2682,8 +2688,9 @@ impl DurableFold {
         } = self;
         format!(
             "{equivalence_checks} equivalence \
-             checks, {documents_compared} documents compared, cut classes [{}], frame pipeline \
-             [pipelined_seeds:{pipelined_seeds} depth_max:{depth_max} \
+             checks, {documents_compared} documents compared, {dated_deltas} dated deltas, \
+             {second_life_dated} dated patches of the second life, cut classes [{}], frame \
+             pipeline [pipelined_seeds:{pipelined_seeds} depth_max:{depth_max} \
              waits_barrier:{waits_barrier} \
              waits_rotation:{waits_rotation} waits_reorder:{waits_reorder}], device budget \
              [background_bytes:{budget_bytes} \
@@ -2744,6 +2751,8 @@ impl DurableFold {
             replay_canary,
             equivalence_checks,
             documents_compared,
+            dated_deltas,
+            second_life_dated,
             corpus_documents,
             pipelined_seeds,
             depth_max,
@@ -2771,7 +2780,8 @@ impl DurableFold {
         format!(
             "plant={plant:?} replay_canary={replay_canary} \
              equivalence_checks={equivalence_checks} \
-             documents_compared={documents_compared} corpus_documents={corpus_documents} \
+             documents_compared={documents_compared} dated_deltas={dated_deltas} \
+             second_life_dated={second_life_dated} corpus_documents={corpus_documents} \
              cut_classes=[{}] pipelined_seeds={pipelined_seeds} depth_max={depth_max} \
              waits_barrier={waits_barrier} waits_rotation={waits_rotation} \
              waits_reorder={waits_reorder} budget_background_bytes={budget_bytes} \

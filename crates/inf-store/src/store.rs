@@ -1248,10 +1248,37 @@ impl StoreMut<'_> {
         let _ = self.del(key, now);
     }
 
-    /// Replay TTL arm at an absolute internal deadline. Absent keys are a
-    /// no-op (idempotent re-apply of a delete-then-expire suffix).
-    pub fn replay_expire_at(&mut self, key: &[u8], at: InternalDeadline, now: Nanos) {
-        let _ = self.expire(key, Some(at), ExpireCond::Always, now);
+    /// Replay TTL arm at an absolute internal deadline: the second half of
+    /// the image logged before it, which carries the version the live record
+    /// had with its deadline set. So it moves no version: the next delta
+    /// names the image's (ADR-0043 D6), and one counted here would skip that
+    /// delta as stale. Absent keys are a no-op (idempotent re-apply of a
+    /// delete-then-expire suffix), and a record past its deadline is dropped.
+    ///
+    /// # Errors
+    /// Arena/bounds failures only, as [`replay_set`](Self::replay_set): the
+    /// deadline's bytes may ask for a slot of the next size class, and a
+    /// record left without its deadline would never expire.
+    pub fn replay_expire_at(
+        &mut self,
+        key: &[u8],
+        at: InternalDeadline,
+        now: Nanos,
+    ) -> Result<(), OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else { return Ok(()) };
+        let ms = match at {
+            InternalDeadline::At(at) if at.0 / 1_000_000 >= now.0 / 1_000_000 => {
+                (at.0 / 1_000_000).min(MAX_EXPIRE_MS)
+            }
+            InternalDeadline::At(_) | InternalDeadline::BeforeOrigin => {
+                let _ = self.free_record(self.hash_key(key), addr, len);
+                return Ok(());
+            }
+        };
+        let version = RecordView::new(self.store.arena.bytes(addr, len)).version();
+        #[cfg(inf_canary_replay_deadline_counts)]
+        let version = version.wrapping_add(1);
+        self.write_deadline(key, (addr, len), Some(ms), version)
     }
 
     /// `GETEX`: the value, with an optional TTL side effect (M1-S01). A
@@ -1707,13 +1734,29 @@ impl StoreMut<'_> {
                 return true;
             }
         };
+        let version = view.version().wrapping_add(1);
+        self.write_deadline(key, (addr, len), new_ms, version).is_ok()
+    }
+
+    /// The live record under `key`, its value carried, at `expire_at_ms` and
+    /// `version`.
+    ///
+    /// # Errors
+    /// Arena/bounds failures: the record stands as it was.
+    pub(crate) fn write_deadline(
+        &mut self,
+        key: &[u8],
+        (addr, len): (ArenaAddr, usize),
+        expire_at_ms: Option<u64>,
+        version: u32,
+    ) -> Result<(), OpError> {
         // Rewrite with the new TTL-extension state. The ±5-byte extension
         // may cross a size class, so the record borrow must end before the
         // write: copy out. A TTL change that rewrites the record copies the
         // value through the heap, so a sliding TTL pays O(value) per refresh
         // (a same-class in-place specialization stays reserved).
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
         let value_owned = view.value().to_vec();
-        let version = view.version().wrapping_add(1);
         let kind = match view.kind() {
             RecordKind::String { raw } => WriteKind::String { raw },
             RecordKind::StringExtent => WriteKind::StringExtent,
@@ -1723,20 +1766,20 @@ impl StoreMut<'_> {
                 // The plant: the carried document measured at the namespace's B.
                 #[cfg(inf_canary_expire_measured)]
                 if !self.idx_canary_measure_carried(key) {
-                    return false;
+                    return Err(OpError::OutOfMemory);
                 }
                 WriteKind::JsonDoc(self.store.idx.unchanged())
             }
             #[cfg(not(feature = "doc"))]
             RecordKind::JsonDoc => {
                 debug_assert!(false, "a slim build holds no document: replay refuses them");
-                return false;
+                return Err(OpError::WrongType);
             }
         };
-        let write = RecordWrite { value: &value_owned, version, expire_at_ms: new_ms, kind };
+        let write = RecordWrite { value: &value_owned, version, expire_at_ms, kind };
         // Carrying, not releasing: the value bytes (a document handle
         // included) move verbatim into the rewritten record (ADR-0037 D3).
-        self.write_record_carrying(key, Some((addr, len)), write).is_ok()
+        self.write_record_carrying(key, Some((addr, len)), write)
     }
 
     /// `RANDOMKEY` probe: first live key at/after a caller-rolled slot

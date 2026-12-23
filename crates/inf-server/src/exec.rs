@@ -694,6 +694,8 @@ pub struct NodeState {
     /// gauge the largest, the counters summed), taken with the tiered fold
     /// — zero without a recovery board.
     pub recover_step_facts: Cell<crate::recover::StepFacts>,
+    /// ADR-0043 A1.5: the node fold of the cells' document replay facts.
+    pub recover_doc_replay: Cell<crate::recover::DocReplayStats>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): plain SETs the
     /// ceiling arm wrote blind over a cold candidate.
     #[cfg(feature = "bench-diagnostics")]

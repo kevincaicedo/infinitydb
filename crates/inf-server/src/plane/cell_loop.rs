@@ -1594,6 +1594,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 // ADR-0174 D6's node fold, once: every cell has published.
                 node.recover_tier_replay.set(board.tier_replay_totals());
                 node.recover_step_facts.set(board.step_facts_totals());
+                node.recover_doc_replay.set(board.doc_replay_totals());
                 node.loading.set(0);
                 self.shared.loading.set(false);
                 self.loading_board = None;

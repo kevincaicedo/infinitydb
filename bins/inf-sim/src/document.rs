@@ -112,6 +112,8 @@ pub(crate) struct DocModel {
     x: Option<i64>,
     /// Index into [`corpus_documents`] — the fuzz-derived subtree.
     blob: Option<u32>,
+    /// The key has a deadline.
+    pub(crate) dated: bool,
 }
 
 impl DocModel {
@@ -159,7 +161,10 @@ fn ok_pending(key: Vec<u8>, state: Vec<u8>) -> Pending {
 /// replace, a root-member null delete, and `JSON.GET` audits. Among them,
 /// writes through a JSONPath filter, which log the document's full image
 /// (ADR-0246 D1): a filtered `NUMINCRBY`, and a `JSON.SET` through a filter
-/// that edits `meta.on` or creates it.
+/// that edits `meta.on` or creates it. A `PEXPIRE` the run never reaches
+/// dates the document, through its root `JSON.SET`s too, until a `PERSIST`:
+/// its patches between them follow images the log completes with an
+/// `ExpireAt`.
 pub(crate) fn next_document_command(
     writer: &mut Writer,
     scenario: &DurableScenario,
@@ -177,8 +182,9 @@ pub(crate) fn next_document_command(
             None
         };
         let seed_value = (writer.id as i64 + 1) * 1_000 + writer.sent as i64;
-        let model =
-            DocModel { values: (seed_value, seed_value), tag: 0, on: Some(true), x: None, blob };
+        let dated = writer.models.get(&key).is_some_and(|model| model.dated);
+        let values = (seed_value, seed_value);
+        let model = DocModel { values, tag: 0, on: Some(true), x: None, blob, dated };
         let state = model.render();
         let wire = encode(&[b"JSON.SET", &key, b"$", &state]);
         writer.models.insert(key.clone(), model);
@@ -186,6 +192,19 @@ pub(crate) fn next_document_command(
     }
     let model = writer.models.get_mut(&key).expect("existing document has a model");
     let roll = writer.rng.next_below(100);
+    if roll < 4 {
+        let state = model.render();
+        let wire = if model.dated {
+            encode(&[b"PERSIST", &key])
+        } else {
+            encode(&[b"PEXPIRE", &key, b"100000000"])
+        };
+        model.dated = !model.dated;
+        let expect = b":1\r\n".to_vec();
+        let pending =
+            Pending { key, state_after: Some(state), expect, mutates: true, taints: false };
+        return (wire, pending);
+    }
     if roll < 10 {
         let state = model.render();
         let wire = encode(&[b"JSON.GET", &key]);
@@ -285,13 +304,23 @@ pub(crate) fn next_document_command(
 pub(crate) struct EquivalenceStats {
     pub(crate) checks: u64,
     pub(crate) documents_compared: u64,
+    /// Tail deltas whose key's last record was its deadline: the patches a
+    /// replay that counts a deadline as a version drops (ADR-0043 D6).
+    pub(crate) dated_deltas: u64,
+    /// Patches the second life acknowledged on documents that came back
+    /// with a deadline (ADR-0043 A1.2).
+    pub(crate) second_life_dated: u64,
+    /// Deltas the first cut's boot says its checkpoint's images held.
+    pub(crate) stale_deltas_said: u64,
 }
 
-/// One document's layout-independent identity: §3.4 R3's currency.
+/// One document's identity, whatever its layout (ADR-0043 D6), and its
+/// deadline.
 struct DocImage {
     lineage: u64,
     version: u32,
     idoc: Vec<u8>,
+    deadline_ms: Option<u64>,
 }
 
 /// Walks one cell's persisted log tail with **prefix semantics** — stop
@@ -346,6 +375,7 @@ fn replay_shadow(
     shadow: &mut Keyspace,
     now: Nanos,
     canary: &mut bool,
+    dated_deltas: &mut u64,
 ) -> Result<(), String> {
     let anchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
     let shard = data_dir.join(format!("shard-{cell}"));
@@ -377,7 +407,24 @@ fn replay_shadow(
         }
     }
     let mut delta_seen = 0u64;
+    let mut dated = BTreeSet::new();
     walk_tail(disk, &log_dir, floor, begin, |record| {
+        match record {
+            RecordView::ExpireAt { ns, key, .. } => {
+                dated.insert((*ns, key.to_vec()));
+            }
+            RecordView::DocFull { ns, key, .. } | RecordView::Delete { ns, key } => {
+                dated.remove(&(*ns, key.to_vec()));
+            }
+            RecordView::DocDelta { ns, key, .. } => {
+                *dated_deltas += u64::from(dated.remove(&(*ns, key.to_vec())));
+            }
+            RecordView::StringPostImage { .. }
+            | RecordView::StringExtentRef { .. }
+            | RecordView::ColdDisplace { .. }
+            | RecordView::NsOp { .. }
+            | RecordView::CkptBegin { .. } => {}
+        }
         if matches!(record, RecordView::DocDelta { .. }) {
             let index = delta_seen;
             delta_seen += 1;
@@ -400,9 +447,10 @@ fn document_images(store: &inf_store::CellStore, now: Nanos) -> BTreeMap<Vec<u8>
     let mut images = BTreeMap::new();
     let mut cursor = 0u64;
     loop {
-        cursor = store.digest_checkpoint_images(cursor, 1024, now, |key, image, _expire| {
+        cursor = store.digest_checkpoint_images(cursor, 1024, now, |key, image, deadline_ms| {
             if let CheckpointImage::JsonDoc { lineage, version, idoc } = image {
-                let image = DocImage { lineage: lineage.get(), version, idoc: idoc.to_vec() };
+                let (lineage, idoc) = (lineage.get(), idoc.to_vec());
+                let image = DocImage { lineage, version, idoc, deadline_ms };
                 images.insert(key.to_vec(), image);
             }
         });
@@ -486,8 +534,8 @@ fn compare_documents(
     }
 }
 
-/// One document both sides hold: lineage, version, then the canonical
-/// serialization and the frozen idoc bytes under it.
+/// One document both sides hold: lineage, version, deadline, then the
+/// canonical serialization and the frozen idoc bytes under it.
 fn compare_document(
     mismatch: &mut Mismatches<'_>,
     key: &[u8],
@@ -511,6 +559,16 @@ fn compare_document(
             format!(
                 "version diverged: live {} vs replayed {}",
                 live_image.version, shadow_image.version
+            ),
+        );
+    }
+    if live_image.deadline_ms != shadow_image.deadline_ms {
+        mismatch.fail(
+            key,
+            Clause::here(),
+            format!(
+                "deadline diverged: live {:?} vs replayed {:?}",
+                live_image.deadline_ms, shadow_image.deadline_ms
             ),
         );
     }
@@ -581,7 +639,9 @@ pub(crate) fn equivalence_check(
             violations.push(Clause::here(), format!("{head}: seed_catalog: {err:?}"));
             return;
         }
-        if let Err(err) = replay_shadow(disk, &data_dir, cell, &mut shadow, now, &mut canary) {
+        let dated = &mut stats.dated_deltas;
+        if let Err(err) = replay_shadow(disk, &data_dir, cell, &mut shadow, now, &mut canary, dated)
+        {
             violations.push(Clause::here(), format!("{head}: shadow replay: {err}"));
             continue;
         }

@@ -42,6 +42,7 @@ mod live_set;
 mod ns;
 mod ordered;
 mod record;
+mod replay_note;
 mod router;
 #[cfg(feature = "doc")]
 mod scan_read;
@@ -147,6 +148,7 @@ pub use record::{
     ColdKey, ColdKeyError, EXTENT_REF_LEN, ExtentRef, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN,
     MAX_VAL_LEN, TypeTag, saturating_deadline,
 };
+pub use replay_note::ReplayFindings;
 pub use router::SlotRouter;
 #[cfg(feature = "test-support")]
 pub use store::ExpiryAudit;

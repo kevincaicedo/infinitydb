@@ -686,7 +686,7 @@ I	1	crates/inf-store/src/doc.rs	expect	document lineage space exhausted after 2^
 I	1	crates/inf-store/src/doc.rs	expect	domain counter overflow	byte-domain accounting of the doc store's own counters
 I	1	crates/inf-store/src/doc.rs	expect	domain counter underflow	byte-domain accounting of the doc store's own counters
 I	2	crates/inf-store/src/doc.rs	expect	idoc length is u24	documents are admitted ≤ DOC_MAX_BYTES (`store.rs` const-asserts it against `inf_doc::limits`), so a store-owned document freezes within u24
-I	1	crates/inf-store/src/doc.rs	expect	record resolved above	same-function sequencing: the record was resolved / type-checked in the preceding statement
+I	2	crates/inf-store/src/doc.rs	expect	record resolved above	same-call sequencing: replay_json_delta resolved the record at this clock before each, and no write between them frees it
 I	2	crates/inf-store/src/doc.rs	expect	store-owned valid documents always freeze within the format bound	documents are admitted ≤ DOC_MAX_BYTES (`store.rs` const-asserts it against `inf_doc::limits`), so a store-owned document freezes within u24
 I	1	crates/inf-store/src/doc.rs	expect	store-written document lineage is nonzero	the value prefix / handle is written by this module's own encoder (pair: encode ⇄ decode of a store-owned handle)
 I	1	crates/inf-store/src/doc.rs	expect	store-written handles hold 48-bit addresses	the value prefix / handle is written by this module's own encoder (pair: encode ⇄ decode of a store-owned handle)
