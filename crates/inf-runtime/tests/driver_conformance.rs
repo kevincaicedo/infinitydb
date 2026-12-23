@@ -791,10 +791,6 @@ fn wait_readable(fd: i32) {
 /// open (`recv-after-eof`), and the half-closed peer still reads what the
 /// server sends it, then its end of stream at the `Close`.
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "red on kqueue: a zero read leaves the level-triggered filter armed"
-)]
 fn eof_ends_the_receive() {
     const ENTERS_OPEN: usize = 8;
     let mut rig = Rig::new(8);
