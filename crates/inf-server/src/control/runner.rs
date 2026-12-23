@@ -204,10 +204,11 @@ fn document_findings(stats: DocReplayStats, keys: &[Vec<u8>]) -> String {
     let mut said = String::new();
     if rebased + merged + unfit > 0 {
         said = format!(
-            ", an earlier build's log carried over a restart: {rebased} dated documents read one \
-             version on, {merged} given back a patch that build had dropped, {unfit} later \
-             patches without a place beside it (ADR-0043 A1.3; what it last served is in a copy \
-             of the data directory made before this start)"
+            ", the log of an earlier build that restarted: every acknowledged write in it is \
+             applied in the log's order, on {rebased} dated documents one version on, on \
+             {merged} with a patch that build had stopped serving, {unfit} later patches \
+             changing nothing beside it (ADR-0043 A1.3); start no earlier build on this data \
+             directory again"
         );
     }
     if dropped > 0 {
