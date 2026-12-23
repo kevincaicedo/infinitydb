@@ -10,7 +10,7 @@
 //! | none | a command leaves the pump | `Waiting`, at the line's back |
 //! | open | the pump's next entry has its number | the entry joins its back |
 //! | `Waiting` | a lane task takes the line's front | `Running` |
-//! | `Running` | a command that waited is answered, more are left and a lane waits | `Waiting`, at the back |
+//! | `Running` | an answered command waited; more are left, a lane waits | `Waiting`, at the back |
 //! | `Running` | its last command is answered | none, in that step |
 
 use inf_foundation::bounded::{Cap, CapCensus, CapError, CappedLists, ListEnds, TakenSlot};

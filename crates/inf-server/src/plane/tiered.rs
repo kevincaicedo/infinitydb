@@ -147,8 +147,9 @@ enum Resolved {
         version: u32,
         encoded_len: usize,
     },
-    /// Blob-resident record: the value fetched from its extent. `encoded_len` is the 24-byte-reference record's
-    /// length — the displacement/accounting unit, never the value's.
+    /// Blob-resident record: the value fetched from its extent. `encoded_len`
+    /// is the 24-byte-reference record's length — the displacement/accounting
+    /// unit, never the value's.
     Extent {
         addr: LogicalAddr,
         value: Vec<u8>,
