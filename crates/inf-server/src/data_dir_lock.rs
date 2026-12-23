@@ -349,7 +349,7 @@ pub(crate) fn still_owned(pinned: &Pinned, data_dir: &Path) -> Result<(), DataDi
 /// The flock holder of the inode `at`, as `proc` shows it.
 #[allow(clippy::disallowed_types, reason = "boot: a refusal's text, before serving")]
 fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
-    let pid = flock_pid(|| File::open(proc.join("locks")), at)?;
+    let pid = holder_pid(|| File::open(proc.join("locks")), at)?;
     let read = |name: &str| {
         #[allow(clippy::disallowed_methods, reason = "boot: a refusal's text, before serving")]
         let bytes = std::fs::read(proc.join(format!("{pid}/{name}")));
@@ -374,14 +374,14 @@ fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
 /// two of them, anywhere on the machine, moves the lines up and hides the one
 /// that stood next. No other file names the holder of a lock its process has
 /// left to a ring, so one that a pass does not show is looked for in another.
-fn flock_pid<R: Read>(mut locks: impl FnMut() -> io::Result<R>, at: &str) -> Option<u32> {
+fn holder_pid<R: Read>(mut locks: impl FnMut() -> io::Result<R>, at: &str) -> Option<u32> {
     /// A page of the kernel's on every target: more `read`s are more cuts.
     const PIECE_BYTES: usize = 64 << 10;
     let mut left = PROC_LOCKS_READ_BYTES_MAX;
     for _ in 0..PROC_LOCKS_PASSES_MAX {
         let mut table = BufReader::with_capacity(PIECE_BYTES, locks().ok()?.take(left));
         let mut lines = table.by_ref().lines().map_while(Result::ok);
-        if let Some(pid) = lines.find_map(|line| flock_at(&line, at)) {
+        if let Some(pid) = lines.find_map(|line| holder_at(&line, at)) {
             return Some(pid);
         }
         left = table.get_ref().limit();
@@ -393,7 +393,7 @@ fn flock_pid<R: Read>(mut locks: impl FnMut() -> io::Result<R>, at: &str) -> Opt
 /// `at`: `1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`. A
 /// waiter's has `->` after its number, and a line the read's bound cut may end
 /// inside the inode.
-fn flock_at(line: &str, at: &str) -> Option<u32> {
+fn holder_at(line: &str, at: &str) -> Option<u32> {
     let mut fields = line.split_whitespace().skip(1);
     (fields.next()? == "FLOCK").then_some(())?;
     let pid = fields.nth(2)?;
@@ -583,7 +583,7 @@ mod tests {
     /// that were made.
     fn over(tables: &[&str], at: &str) -> (Option<u32>, usize) {
         let mut passes = 0;
-        let pid = flock_pid(
+        let pid = holder_pid(
             || {
                 passes += 1;
                 Ok(Table(tables[(passes - 1).min(tables.len() - 1)].as_bytes()))
