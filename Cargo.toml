@@ -940,11 +940,12 @@ dbg_macro = "deny"
 todo = "deny"
 
 # The crates whose code the tests burn CPU in, at opt-level 1. Unoptimized, the
-# workspace's test line held 4,720 s of CPU, a test of 200 s among them; with
-# these, 1,990 and 45. The price is the build: after an edit of inf-foundation
-# the line's takes 950 CPU seconds against 365. inf-server stays unoptimized: it
-# would take 370 more off the tests and put 430 on the builds, and building one
-# of its own test binaries after an edit would take five times the CPU.
+# workspace's test line held 4,720 s of CPU, one test 200 of them; with these it
+# holds 1,990, and that test 41. The price is the build: after an edit of
+# inf-foundation the line's takes 950 CPU seconds against 365. inf-server stays
+# unoptimized: it would take 360 more off the tests and put 430 on the builds,
+# and building one of its own test binaries after an edit would take five times
+# the CPU.
 # `test` inherits `dev`, so a test run and `cargo build` stay one build that
 # shares every unit, and a path into target/debug names it (ADR-0204 D3). Debug
 # assertions and overflow checks keep their `dev` values: each package of ours
