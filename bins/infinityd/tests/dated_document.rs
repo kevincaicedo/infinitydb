@@ -29,12 +29,19 @@ mod node;
 #[path = "support/resp_client.rs"]
 mod resp_client;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::TcpStream;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::Duration;
 
+use inf_doc::apply::{ApplyOp, Number};
+use inf_log::{
+    DocLineage, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp, Lsn, NsId, ReaderConfig,
+    RecordView, SegmentId, SegmentReader, segment_file_name,
+};
 use node::{Node, NodeBinary};
 use resp_client::Client;
 
@@ -177,8 +184,10 @@ fn met(client: &mut Client) -> [u64; 4] {
     let info = client.call(&[b"INFO", b"persistence"]);
     let info = String::from_utf8_lossy(&info);
     MET.map(|name| {
-        let line = info.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
-        line.unwrap_or_else(|| panic!("no {name}")).trim().parse().expect("a count")
+        let mut said = info.lines().filter_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+        let line = said.next().unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(said.next(), None, "{name} is said twice");
+        line.trim().parse().expect("a count")
     })
 }
 
@@ -243,4 +252,111 @@ fn an_acknowledged_patch_of_a_dated_document_outlives_a_kill() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Appends one frame of the next life to the killed node's log, as an earlier
+/// build's node would have after its restart: `patches` are the keys, the
+/// versions they name and what they add to `$.qty`.
+fn append_life(dir: &Path, patches: &[(&[u8], u32, i64)]) {
+    let log_dir = dir.join("data/shard-0/log");
+    let config = ReaderConfig::default();
+    let mut reader = SegmentReader::open(&inf_server::StdSegmentFs, &log_dir, SegmentId(0), config)
+        .expect("the log's first segment");
+    let mut images: BTreeMap<Vec<u8>, (DocLineage, u32)> = BTreeMap::new();
+    let mut last = None;
+    while let Some(frame) = reader.next_frame().expect("whole frames") {
+        last = frame.stamp();
+        for record in frame.records() {
+            if let RecordView::DocFull { key, lineage, idoc, .. } = record.expect("a record").1 {
+                images.insert(key.to_vec(), (lineage, idoc.len() as u32));
+            }
+        }
+    }
+    let (end, last) = (reader.offset(), last.expect("a stamped frame"));
+    let program = inf_doc::path::compile(b"$.qty").expect("path");
+    let mut frame = FrameBuilder::new();
+    for &(key, base_version, by) in patches {
+        let (lineage, post_len) = images[key];
+        let mut operand = Vec::new();
+        let op = ApplyOp::NumIncrBy(Number::I64(by));
+        let opcode = inf_doc::encode_apply_op(&op, &mut operand) as u8;
+        frame.append(&RecordView::DocDelta {
+            ns: NsId(inf_store::FIRST_NAMED_NS_ID),
+            key,
+            lineage,
+            base_version,
+            match_count: 1,
+            post_len,
+            opcode,
+            program: program.as_bytes(),
+            operand: &operand,
+        });
+    }
+    let first = Lsn::new(SegmentId(0), end + FRAME_HEADER_LEN as u32);
+    let stamp = FrameStamp { epoch: last.epoch + 1, seq: 1, covered_lsn: u64::from(end) };
+    let bytes = frame.finalize(first, stamp, FrameLayout::Packed).to_vec();
+    let path = log_dir.join(segment_file_name(SegmentId(0)));
+    let file = std::fs::OpenOptions::new().write(true).open(path).expect("the segment");
+    file.write_all_at(&bytes, u64::from(end)).expect("the frame");
+}
+
+/// What a boot met of an earlier build's log reaches the operator: the four
+/// counts in `INFO persistence`, and the cell's recovered line with the keys
+/// (ADR-0043 A1.5). No other build is needed: the later life is written here.
+#[test]
+fn a_boot_says_what_it_met_of_an_earlier_builds_log() {
+    let dir = scratch(HISTORIES.len());
+    let (mut node, mut client) = boot(NodeBinary::built(), &dir, 0).expect("the first boot");
+    client.ok(&[b"INF.NS", b"CREATE", b"app", b"MODE", b"durable", b"FSYNC", b"always"]);
+    client.ok(&[b"INF.NS", b"USE", b"app"]);
+    // Each document stands at version 1, and at 2 with its deadline; it is
+    // longer than its patch, which so logs a delta and no image.
+    let document = format!(r#"{{"qty":7,"pad":"{}"}}"#, "x".repeat(200));
+    for key in [&b"rebased"[..], b"merged", b"dropped"] {
+        client.ok(&[b"JSON.SET", key, b"$", document.as_bytes()]);
+        let armed = client.call(&[b"PEXPIRE", key, DEADLINE_MS]);
+        assert_eq!(armed, b":1\r\n");
+    }
+    client.call(&[b"JSON.NUMINCRBY", b"merged", b"$.qty", b"1"]);
+    node.kill().expect("SIGKILL");
+    // Its drop waits for the exit, which gives the directory's lock back.
+    drop(node);
+    append_life(
+        &dir,
+        &[
+            (b"rebased", 3, 10),
+            (b"merged", 3, 20),
+            // A sum past 64 bits beside the patch that build had dropped.
+            (b"merged", 4, i64::MAX),
+            (b"dropped", 1, 40),
+        ],
+    );
+
+    let (mut node, mut client) = boot(NodeBinary::built(), &dir, 1).expect("the log is healthy");
+    client.ok(&[b"INF.NS", b"USE", b"app"]);
+    let mut read = |key: &[u8]| {
+        let reply = client.call(&[b"JSON.GET", key, b"$.qty"]);
+        String::from_utf8_lossy(&reply).lines().nth(1).unwrap_or_default().to_owned()
+    };
+    assert_eq!([read(b"rebased"), read(b"merged"), read(b"dropped")], ["[17]", "[28]", "[7]"]);
+    assert_eq!(met(&mut client), [1, 1, 1, 1]);
+    let deadline = hang::Deadline::hang("the cell's recovered line");
+    let line = loop {
+        let said = std::fs::read_to_string(dir.join("node.1.log")).unwrap_or_default();
+        if let Some(line) = said.lines().find(|line| line.contains("cell 0 recovered")) {
+            break line.to_owned();
+        }
+        deadline.check(|| format!("no recovered line: {said}"));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    for said in [
+        "1 dated documents one version on",
+        "1 with a patch that build had stopped serving",
+        "1 later patches changing nothing",
+        r#"first keys "rebased" "merged"; start no earlier build on this data directory again"#,
+        r#"1 acknowledged document patches DROPPED (ADR-0043 A1.4), first keys "dropped""#,
+    ] {
+        assert!(line.contains(said), "{said:?} is not in {line:?}");
+    }
+    node.kill().expect("SIGKILL");
 }

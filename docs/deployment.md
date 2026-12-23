@@ -293,6 +293,34 @@ What this rests on, and what is outside it:
   killed and started again on the same image, and **an owner on another
   machine**.
 
+### Upgrading a node that keeps JSON documents with a TTL
+
+An earlier alpha build could lose an acknowledged patch of a JSON document that
+has a deadline: a start after a crash, or after a stop without its checkpoint,
+dropped the first patch behind the document's last whole image, and a later one
+could make a healthy log refuse to start. This build reads such a log in its
+order (ADR-0043 A1). The order of the upgrade matters:
+
+- **Stop the earlier build cleanly first**: `SIGTERM`, exit status 0, with
+  `--shutdown-checkpoint` on, its default. Then start this build.
+- **After any other stop, start no earlier build on that directory again.** This
+  build's first start is the repair; one more start of the earlier build can
+  drop a patch for good.
+
+A start that met such a log says so in its `recovered` line and counts it in
+`INFO persistence`: `doc_replay_rebased_docs`, `doc_replay_merged_docs` and
+`doc_replay_unfit_deltas`. `doc_deltas_dropped` above 0 is an acknowledged patch
+that start did not apply. All four are 0 on a log this build wrote.
+
+Since this build, the first patch after every start of a document that has a
+deadline writes the whole document to the log, once; the patches behind it write
+themselves alone. A node that patches many large ones right after a start writes
+their full size.
+
+The `recovered` line names at most four keys a cell for either case, each cut to
+its first 64 bytes. **Keys are written to standard error as they are**, bytes
+that are no text replaced: treat the node's log as holding client data.
+
 ## Configuration
 
 Configuration uses the Redis `CONFIG` command surface. The most relevant keys

@@ -1439,7 +1439,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             slot.publish_step_facts(stats.step);
                             let findings = self.shared.store.borrow().replay_findings().clone();
                             let documents = DocReplayStats::new(&stats, &findings);
-                            slot.publish_doc_replay(documents, findings.keys);
+                            slot.publish_doc_replay(documents, findings);
                             slot.mark_ready(
                                 stats.ckpt_records + stats.records_applied,
                                 stats.torn_truncated_at,

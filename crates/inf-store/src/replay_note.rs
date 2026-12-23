@@ -21,20 +21,34 @@ pub struct ReplayFindings {
     /// Deltas behind a document that no image can have taken them from: each
     /// is an acknowledged write this boot did not replay (A1.4).
     pub dropped_deltas: u64,
-    /// The first keys of any count, cut to [`KEY_BYTES_NAMED`](Self::KEY_BYTES_NAMED).
-    pub keys: Vec<Vec<u8>>,
+    /// The first keys of the three readings, each cut to
+    /// [`KEY_BYTES_NAMED`](Self::KEY_BYTES_NAMED).
+    pub read_keys: Vec<Vec<u8>>,
+    /// The first keys of the dropped deltas, apart from the others: a loss
+    /// is named however many documents read well before it.
+    pub dropped_keys: Vec<Vec<u8>>,
 }
 
 impl ReplayFindings {
-    /// The keys a boot names; the counts hold the rest.
+    /// The keys a boot names in each list; the counts hold the rest.
     pub const KEYS_NAMED: usize = 4;
     pub const KEY_BYTES_NAMED: usize = 64;
 
     #[cfg(feature = "doc")]
-    pub(crate) fn name(&mut self, key: &[u8]) {
+    pub(crate) fn name_read(&mut self, key: &[u8]) {
+        Self::name(&mut self.read_keys, key);
+    }
+
+    #[cfg(feature = "doc")]
+    pub(crate) fn name_dropped(&mut self, key: &[u8]) {
+        Self::name(&mut self.dropped_keys, key);
+    }
+
+    #[cfg(feature = "doc")]
+    fn name(keys: &mut Vec<Vec<u8>>, key: &[u8]) {
         let key = &key[..key.len().min(Self::KEY_BYTES_NAMED)];
-        if self.keys.len() < Self::KEYS_NAMED && !self.keys.iter().any(|named| named == key) {
-            self.keys.push(key.to_vec());
+        if keys.len() < Self::KEYS_NAMED && !keys.iter().any(|named| named == key) {
+            keys.push(key.to_vec());
         }
     }
 
@@ -165,15 +179,18 @@ impl ReplayNote {
 mod tests {
     use super::*;
 
-    /// A boot line is bounded whatever the log holds: four keys, each cut.
+    /// A boot line is bounded whatever the log holds: four keys a list, each
+    /// cut; and a dropped delta's key is named behind any number of others.
     #[test]
     fn a_boot_names_a_few_keys_and_cuts_a_long_one() {
         let mut findings = ReplayFindings::default();
         for id in 0..6 {
-            findings.name(&[b'a' + id; 100]);
-            findings.name(&[b'a' + id; 100]);
+            findings.name_read(&[b'a' + id; 100]);
+            findings.name_read(&[b'a' + id; 100]);
         }
+        findings.name_dropped(b"lost");
         let named: Vec<Vec<u8>> = (0..4).map(|id| vec![b'a' + id; 64]).collect();
-        assert_eq!(findings.keys, named);
+        assert_eq!(findings.read_keys, named);
+        assert_eq!(findings.dropped_keys, [b"lost"]);
     }
 }
