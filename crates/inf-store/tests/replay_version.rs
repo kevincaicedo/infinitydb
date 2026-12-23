@@ -17,9 +17,7 @@ use std::collections::BTreeMap;
 
 use inf_doc::apply::{ApplyOp, Number, apply};
 use inf_doc::path::{EntryMeter, EvalLimits, compile};
-use inf_doc::{
-    CanonicalDoc, HEADER_LEN, JsonParser, PathProgram, TapeDoc, encode_apply_op,
-};
+use inf_doc::{CanonicalDoc, HEADER_LEN, JsonParser, PathProgram, TapeDoc, encode_apply_op};
 use inf_foundation::time::Nanos;
 use inf_log::{FsyncClass, NsId, RecordView, decode_record};
 use inf_store::{
@@ -116,13 +114,7 @@ struct Node {
 
 impl Node {
     fn new() -> Node {
-        Node {
-            ks: keyspace(),
-            now_ms: ORIGIN_MS,
-            log: Vec::new(),
-            checkpoint: None,
-            walk: None,
-        }
+        Node { ks: keyspace(), now_ms: ORIGIN_MS, log: Vec::new(), checkpoint: None, walk: None }
     }
 
     fn now(&self) -> Nanos {
@@ -243,11 +235,9 @@ impl Node {
         let opts = JsonSetOptions { expire, ..JsonSetOptions::default() };
         let document = CanonicalDoc::validate(&idoc).expect("canonical");
         match self.store().json_set(key, &document, opts, now) {
-            Ok(JsonSetOutcome::Applied) => {
-                let decision = self.store().json_log_full(key, now).expect("live");
-                let (value, deadline) = full_of(decision);
-                self.stage_value(key, &value, deadline);
-            }
+            // The wire's `JSON.SET` only keeps a deadline; a past one here
+            // leaves no live record, as `EXPIRE`'s does.
+            Ok(JsonSetOutcome::Applied) => self.stage_images(&[key]),
             Ok(JsonSetOutcome::Removed) => self.stage(&RecordView::Delete { ns: NS, key }),
             Ok(JsonSetOutcome::Skipped) | Err(_) => {}
         }
@@ -529,7 +519,11 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 1024, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig {
+        cases: 1024,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn a_replayed_store_is_the_live_one(ops in proptest::collection::vec(op(), 1..80)) {
@@ -593,4 +587,19 @@ fn a_dated_documents_log_of_two_patches_boots() {
         Op::Restart,
     ])
     .expect("a healthy log boots");
+}
+
+/// A record is live through its deadline's millisecond and gone after it, in
+/// the replayed store as in the live one.
+#[test]
+fn a_record_at_its_deadlines_millisecond_is_replayed() {
+    let document = Op::Document(0, 7, Ttl::After(5));
+    let string = Op::String(1, 7, Ttl::After(5));
+    let node = history(&[document.clone(), string.clone(), Op::Pass(5), Op::Restart]);
+    let mut node = node.expect("the deadline's millisecond");
+    let now = node.now();
+    assert_eq!(state(&mut node.ks, now).len(), 2, "both live at their deadline");
+    let mut node = history(&[document, string, Op::Pass(6), Op::Restart]).expect("one past it");
+    let now = node.now();
+    assert!(state(&mut node.ks, now).is_empty(), "both gone past it");
 }
