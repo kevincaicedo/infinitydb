@@ -165,6 +165,7 @@ fn corpus_seeds_replay_green() {
         ran += 1;
     }
     assert!(ran >= 4, "corpus unexpectedly small ({ran} entries)");
+    assert!(!landed.is_empty(), "no equivalence life in the corpus, so none was judged below");
     for stage in 0..landed.first().map_or(0, |stages| stages.len()) {
         assert!(landed.iter().any(|lives| lives[stage] > 0), "no cut lands inside stage {stage}");
     }

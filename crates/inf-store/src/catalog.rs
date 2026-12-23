@@ -739,11 +739,12 @@ fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
         );
     }
     // The plant: a payload that moves one index leaves out another, Ready.
-    let moves = index.entries.iter().any(|e| e.state != IndexState::Ready);
-    if cfg!(inf_canary_catalog_index_left_out) && moves {
+    if cfg!(inf_canary_catalog_index_left_out)
+        && index.entries.iter().any(|e| e.state != IndexState::Ready)
+        && let Some(at) = index.entries.iter().position(|e| e.state == IndexState::Ready)
+    {
         let mut short = index.clone();
-        let ready = short.entries.iter().position(|e| e.state == IndexState::Ready);
-        ready.into_iter().for_each(|at| drop(short.entries.remove(at)));
+        short.entries.remove(at);
         return encode_index_section_unchecked(&short, out);
     }
     encode_index_section_unchecked(index, out);
