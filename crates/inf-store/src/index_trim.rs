@@ -9,10 +9,16 @@
 use core::num::NonZeroU32;
 use core::ops::Deref;
 use std::cell::Cell;
+#[cfg(feature = "doc")]
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::index_alias::AliasView;
 use crate::index_key::IndexKeyType;
+#[cfg(feature = "doc")]
+use crate::index_maint::IndexReplay;
+#[cfg(feature = "doc")]
+use crate::index_reconcile::NotedRefs;
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexMemory, IndexTree};
 use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{IDX_RECLAIM_QUEUE_MAX, POOL_SPARE_CHUNKS_KEEP};
@@ -33,6 +39,17 @@ struct Counts {
     /// Set while a bracket's span is live on the cell: one bracket a cell at
     /// a time (ADR-0139 A1.1). Every store reads it beside its own open mark.
     bracket_guard: Cell<bool>,
+    /// The refs of the documents that died in this boot (ADR-0250 D9).
+    #[cfg(feature = "doc")]
+    noted: RefCell<NotedRefs>,
+    /// The bytes the boot's walk holds beside that filter: the table of the
+    /// refs whose rows left one store's trees.
+    #[cfg(feature = "doc")]
+    taken_bytes: Cell<u64>,
+    /// The phase of a store the boot has not met yet: its first record makes
+    /// it, in the images or after them.
+    #[cfg(feature = "doc")]
+    unmet: Cell<IndexReplay>,
 }
 
 impl CellTrees {
@@ -46,6 +63,24 @@ impl CellTrees {
     #[inline]
     pub(crate) fn set_guard(&self, held: bool) {
         self.0.bracket_guard.set(held);
+    }
+
+    /// The cell's filter of dead refs; empty outside a boot.
+    #[cfg(feature = "doc")]
+    pub(crate) fn noted(&self) -> &RefCell<NotedRefs> {
+        &self.0.noted
+    }
+
+    /// The bytes of the boot's walk beside the filter, set after each unit.
+    #[cfg(feature = "doc")]
+    pub(crate) fn taken_bytes(&self) -> &Cell<u64> {
+        &self.0.taken_bytes
+    }
+
+    /// The phase a store made from here on begins in.
+    #[cfg(feature = "doc")]
+    pub(crate) fn unmet_replay(&self) -> &Cell<IndexReplay> {
+        &self.0.unmet
     }
 
     /// Stores with a marked tree.
@@ -182,6 +217,13 @@ impl MarkedTree {
         let removed = self.tree.remove(key, aliases);
         self.refresh();
         removed
+    }
+
+    #[cfg(feature = "doc")]
+    pub(crate) fn take(&mut self, key: &[u8], owed: &crate::index_reconcile::OwedRef) -> bool {
+        let taken = self.tree.take(key, owed);
+        self.refresh();
+        taken
     }
 
     /// Owns what `ins` inserts can draw (ADR-0139 D5): its chunks are spares,
@@ -431,6 +473,8 @@ impl AttachedTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "doc")]
+    use crate::index_reconcile::OwedRef;
     use crate::instance::InstanceIssuer;
 
     // The bench's pair differs by the mark alone: the mark follows what the
@@ -455,6 +499,17 @@ mod tests {
             assert!(tree.remove(&key(i), &AliasView::unaliased_for_tests(at(i))));
         }
         assert!(tree.is_marked(), "the emptied heap's last chunks are spares");
+        #[cfg(feature = "doc")]
+        {
+            for i in 0..20_000 {
+                assert_eq!(tree.insert(&key(i), at(i)), Ok(true));
+            }
+            assert!(!tree.is_marked());
+            for i in 0..20_000 {
+                assert!(tree.tree.take(&key(i), &OwedRef::for_tests(at(i))));
+            }
+            assert!(tree.is_marked(), "taken by the reconciliation, as removed");
+        }
     }
 
     /// A retired tree leaves the queue a budget at a time: each step frees at
