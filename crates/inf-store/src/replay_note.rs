@@ -160,3 +160,20 @@ impl ReplayNote {
         note
     }
 }
+
+#[cfg(all(test, feature = "doc"))]
+mod tests {
+    use super::*;
+
+    /// A boot line is bounded whatever the log holds: four keys, each cut.
+    #[test]
+    fn a_boot_names_a_few_keys_and_cuts_a_long_one() {
+        let mut findings = ReplayFindings::default();
+        for id in 0..6 {
+            findings.name(&[b'a' + id; 100]);
+            findings.name(&[b'a' + id; 100]);
+        }
+        let named: Vec<Vec<u8>> = (0..4).map(|id| vec![b'a' + id; 64]).collect();
+        assert_eq!(findings.keys, named);
+    }
+}

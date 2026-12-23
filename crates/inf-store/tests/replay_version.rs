@@ -802,6 +802,29 @@ fn a_dated_documents_log_of_two_patches_boots() {
     .expect("a healthy log boots");
 }
 
+/// The first patch after a boot logs an image of a dated document (ADR-0043
+/// A1.2), and of no other: a boot does not make every document pay one.
+#[test]
+fn only_a_dated_document_logs_an_image_at_its_first_patch_after_a_boot() {
+    for (ttl, image) in [(Ttl::Clear, false), (Ttl::After(HOUR_MS), true)] {
+        let document = Op::Document(0, 7, ttl);
+        let patch = Op::Patch(0, Patch::Number(1));
+        let ops = [document, Op::Restart(Build::This), patch.clone(), patch];
+        let node = history(&ops).expect("no record is lost");
+        let life = node.life;
+        let mut images = Vec::new();
+        for (_, bytes) in node.log.iter().filter(|(of, _)| *of == life) {
+            match decode_record(bytes).expect("a record").0 {
+                RecordView::DocFull { .. } => images.push(true),
+                RecordView::DocDelta { .. } => images.push(false),
+                RecordView::ExpireAt { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(images, [image, false], "image: {image}");
+    }
+}
+
 /// A record is live through its deadline's millisecond and gone after it, in
 /// the replayed store as in the live one.
 #[test]
@@ -860,11 +883,25 @@ fn an_earlier_builds_restart_is_read_as_the_log_orders_it() {
     let dated = Op::Document(0, 7, Ttl::After(HOUR_MS));
     let number = |by| Op::Patch(0, Patch::Number(by));
     let earlier = Op::Restart(Build::Earlier);
-    let rows: [(&str, Vec<Op>, i64, Met); 6] = [
+    let rows: [(&str, Vec<Op>, i64, Met); 7] = [
         (
             "a: patched one version on",
             vec![dated.clone(), earlier.clone(), number(1)],
             8,
+            (1, 0, 0),
+        ),
+        (
+            "a: the later patches name what the first one left",
+            vec![
+                dated.clone(),
+                earlier.clone(),
+                number(1),
+                earlier.clone(),
+                number(1),
+                earlier.clone(),
+                number(1),
+            ],
+            10,
             (1, 0, 0),
         ),
         (
