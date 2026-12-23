@@ -555,11 +555,12 @@ mod tests {
 
     const MINE: &str = "3: FLOCK  ADVISORY  READ 7 103:02:99 0 EOF\n";
 
-    /// A waiter's line, another lock's and another inode's name no holder.
+    /// A waiter's line, another lock's, another inode's and another device's name no holder.
     #[test]
     fn a_holder_is_the_flock_at_the_directorys_own_inode() {
         let others = "1: POSIX  ADVISORY  WRITE 5 103:02:99 0 EOF\n\
                       2: FLOCK  ADVISORY  WRITE 5 103:02:98 0 EOF\n\
+                      4: FLOCK  ADVISORY  WRITE 5 103:03:99 0 EOF\n\
                       2: -> FLOCK  ADVISORY  WRITE 5 103:02:99 0 EOF\n";
         let holder = |locks: &str| holder_of("proc", locks, b"flock\n", b"7 (flock) S 1 7");
         assert_eq!(holder(others), None);
