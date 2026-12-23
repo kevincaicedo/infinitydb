@@ -614,7 +614,7 @@ fn main() {
             println!(
                 "inf-sim: m4-recovery seed {seed:#x}: {} lives, {} refs, {} images, {} tail \
                  records, {} cut-before-publish, {} flush-lag, {} keys audited, {} live-set \
-                 entries, {} relocations, {} retired, {} unlinked, {} left-to-boot-gc, \
+                 entries ({} restored onto a longer file), {} relocations, {} retired, {} unlinked, {} left-to-boot-gc, \
                  {} blobs, {} orphans-planted, {} blob-reclaims, shadow {} opened / {} open at a \
                  cut / {} re-formed / {} same-key / {} collision, {} collide-ops, {} \
                  settled-at-boot, \
@@ -637,6 +637,7 @@ fn main() {
                 report.flush_lag_lives,
                 report.keys_audited,
                 report.live_entries_emitted,
+                report.longer_files_restored,
                 report.relocations,
                 report.files_retired,
                 report.files_unlinked,
@@ -1597,6 +1598,7 @@ struct RecoveryFold {
     cuts_before: u64,
     flush_lag: u64,
     live_entries: u64,
+    longer_files: u64,
     relocations: u64,
     files_retired: u64,
     files_unlinked: u64,
@@ -1667,6 +1669,7 @@ impl Fold for RecoveryFold {
         self.cuts_before += report.cut_before_publish;
         self.flush_lag += report.flush_lag_lives;
         self.live_entries += report.live_entries_emitted;
+        self.longer_files += report.longer_files_restored;
         self.relocations += report.relocations;
         self.files_retired += report.files_retired;
         self.files_unlinked += report.files_unlinked;
@@ -1687,6 +1690,7 @@ impl Fold for RecoveryFold {
             cuts_before,
             flush_lag,
             live_entries,
+            longer_files,
             relocations,
             files_retired,
             files_unlinked,
@@ -1714,7 +1718,7 @@ impl Fold for RecoveryFold {
         format!(
             "refs={refs} images={images} cut_before_publish={cuts_before} \
              flush_lag_lives={flush_lag} live_set_entries={live_entries} \
-             relocations={relocations} files_retired={files_retired} \
+             longer_files_restored={longer_files} relocations={relocations} files_retired={files_retired} \
              files_unlinked={files_unlinked} unlinks_boot_gc={boot_gc} \
              blobs={blobs} blob_orphans={blob_orphans} blob_reclaims={blob_reclaims} \
              shadow_opened={shadow_opened} shadow_at_cut={shadow_at_cut} \
@@ -1745,6 +1749,7 @@ impl RecoveryFold {
             cuts_before,
             flush_lag,
             live_entries,
+            longer_files,
             relocations,
             files_retired,
             files_unlinked,
@@ -1772,7 +1777,8 @@ impl RecoveryFold {
         format!(
             "{refs} refs, {images} images, \
              {cuts_before} cut-before-publish lives, {flush_lag} flush-lag lives, \
-             {live_entries} live-set entries, {relocations} relocations, \
+             {live_entries} live-set entries ({longer_files} restored onto a longer file), \
+             {relocations} relocations, \
              {files_retired} retired, {files_unlinked} unlinked, \
              {boot_gc} left-to-boot-gc, {blobs} blobs, {blob_orphans} orphans-planted, \
              {blob_reclaims} blob-reclaims; shadow {shadow_opened} opened, \

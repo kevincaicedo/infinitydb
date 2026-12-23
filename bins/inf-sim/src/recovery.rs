@@ -64,9 +64,11 @@ use inf_store::{
     apply_live_set_section, apply_ref_section, forced_collision_pair, recover_tiered_ns,
 };
 
+mod live_entries;
 mod seal_census;
 mod shadow;
 
+use live_entries::{WrittenEntries, WrittenEntry};
 pub use seal_census::SealCensus;
 use seal_census::census_boot_files;
 
@@ -331,6 +333,9 @@ pub struct RecoveryReport {
     /// `.ick` 0x04 live-set entries emitted across all publishes
     /// (M4-S14 — coverage disclosed, never assumed).
     pub live_entries_emitted: u64,
+    /// Restored files longer than the entry they were restored from, the
+    /// pipeline having filed on before the commit's seal (ADR-0247 A1).
+    pub longer_files_restored: u64,
     /// Copy-forward records relocated across all lives (M4-S15 —
     /// coverage disclosed: a sweep that never compacted proves nothing).
     pub relocations: u64,
@@ -806,6 +811,10 @@ const P_TAG: u64 = 0x9E37_79B9_7F4A_7C15;
 const LONG_RECORDS_PER_LIFE: u64 = 8;
 const LONG_OPS_PAST_TARGET: u64 = 256;
 
+/// Mutations between an image's live-set entries and its commit's seal:
+/// enough that a flush files whole records past the entry.
+const OPS_PAST_THE_ENTRY: u32 = 64;
+
 /// Maintain rounds a parked live write waits through before the harness
 /// calls it refused: each round demotes until it makes no progress, so
 /// one frees the window above the budget; the rest are margin.
@@ -842,6 +851,10 @@ struct Run {
     /// checkpoint: the two-crash row takes its keys from the latter.
     walk_refs: Vec<(u64, u64)>,
     published_refs: Vec<(u64, u64)>,
+    /// The live-set entries the walk in progress wrote, and those of the
+    /// published checkpoint.
+    walk_entries: WrittenEntries,
+    published_entries: WrittenEntries,
     /// The two-crash row's keys: (key, hash, the ref's address).
     two_crash: Vec<(Vec<u8>, u64, u64)>,
     report: RecoveryReport,
@@ -1935,9 +1948,9 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
 /// The M4-S14 post-recovery consistency oracle: enumerate the recovered
 /// index through a pinned walk (every slot below the walk watermark emits
 /// as a ref) and bucket the slots by catalogue file. A recovered file's
-/// slot count must equal its bucket exactly, and its byte counters obey the
-/// sound-direction rule (`dead ≤ len`; restored byte-exact means fully
-/// dead). A file a demoting boot sealed (ADR-0174 D5) answers by bytes:
+/// slot count must equal its bucket exactly, and its dead bytes lie between
+/// what its entry in the published image gives and what the records its slots
+/// name leave (ADR-0247 A1; restored byte-exact means fully dead). A file a demoting boot sealed (ADR-0174 D5) answers by bytes:
 /// byte-exact, its live bytes equal to the lengths of the records its
 /// slots name, read from the tier bytes — the dead-byte census. A boot
 /// that wrote no tier file walks from the manifested watermark; one that
@@ -1947,6 +1960,7 @@ fn check_live_set(
     tier: &TierNsManifest,
     (disk, flush): (&SimDisk, &TierFlush<SimDisk>),
     walk_id: u64,
+    entries: &WrittenEntries,
     report: &mut RecoveryReport,
     life_index: u64,
 ) {
@@ -1982,11 +1996,9 @@ fn check_live_set(
                 continue;
             };
             *counts.entry(file.id).or_default() += 1;
-            if tier.files.iter().all(|m| m.id != file.id) {
-                let head = read_cold(disk, flush, addr, TieredTable::RECORD_HEADER_LEN);
-                let len = head.map_or(0, |h| TieredTable::record_len_from_header(&h) as u64);
-                *live_bytes.entry(file.id).or_default() += len;
-            }
+            let head = read_cold(disk, flush, addr, TieredTable::RECORD_HEADER_LEN);
+            let len = head.map_or(0, |h| TieredTable::record_len_from_header(&h) as u64);
+            *live_bytes.entry(file.id).or_default() += len;
         }
         if cursor == 0 {
             break;
@@ -2004,7 +2016,7 @@ fn check_live_set(
         let in_file =
             |f: &&TierFileMeta| addr >= f.base.to_raw() && addr < f.base.to_raw() + f.data_len;
         let Some(file) = catalogue.iter().find(in_file) else { continue };
-        if addr < w && tier.files.iter().all(|m| m.id != file.id) {
+        if addr < w {
             let head = read_cold(disk, flush, addr, TieredTable::RECORD_HEADER_LEN);
             let len = head.map_or(0, |h| TieredTable::record_len_from_header(&h) as u64);
             *live_bytes.entry(file.id).or_default() += len;
@@ -2012,7 +2024,7 @@ fn check_live_set(
     }
     table.end_ckpt_walk();
     for f in table.live_set().files() {
-        check_file(f, &counts, &live_bytes, report, life_index);
+        check_file(f, &counts, &live_bytes, entries, report, life_index);
     }
 }
 
@@ -2021,10 +2033,12 @@ fn check_file(
     f: &inf_store::FileLiveSet,
     counts: &BTreeMap<u32, u64>,
     live_bytes: &BTreeMap<u32, u64>,
+    entries: &WrittenEntries,
     report: &mut RecoveryReport,
     life_index: u64,
 ) {
     let want = counts.get(&f.id).copied().unwrap_or(0);
+    let live = live_bytes.get(&f.id).copied().unwrap_or(0);
     if f.dead_bytes > f.data_len {
         report.violations.push(
             Clause::here(),
@@ -2053,8 +2067,13 @@ fn check_file(
                 ),
             );
         }
+        let entry = entries.get(&f.id).copied();
+        if let Some(breach) = live_entries::breach(f, live, entry) {
+            report.violations.push(Clause::here(), format!("life {life_index}: {breach}"));
+        }
+        let longer = live_entries::past_entry(f, entry).is_some_and(|past| past > 0);
+        report.longer_files_restored += u64::from(longer);
     } else {
-        let live = live_bytes.get(&f.id).copied().unwrap_or(0);
         if !f.byte_exact || f.data_len - f.dead_bytes.min(f.data_len) != live {
             report.violations.push(
                 Clause::here(),
@@ -2161,6 +2180,7 @@ fn seeded_op(rng: &mut SplitMix64, threshold: u32) -> Op {
 #[must_use]
 pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
     let mut rng = SplitMix64::new(scenario.seed ^ 0x4EC0_7E4Fu64);
+    let mut filing = SplitMix64::new(scenario.seed ^ 0xF11E_0247);
     // The table's key hasher (ADR-0232 D2): seed-derived, one value for
     // every life of the run (the checkpoint's refs are its outputs).
     let hasher = KeyHasher::from_seed(scenario.seed ^ 0x4B45_5948);
@@ -2181,6 +2201,8 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         walk_image_bytes: 0,
         walk_refs: Vec::new(),
         published_refs: Vec::new(),
+        walk_entries: WrittenEntries::new(),
+        published_entries: WrittenEntries::new(),
         two_crash: Vec::new(),
         report: RecoveryReport { spec_variant: spec.variant, ..RecoveryReport::default() },
     };
@@ -2278,6 +2300,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         let covered = run.tail.len();
         run.walk_image_bytes = 0;
         run.walk_refs.clear();
+        run.walk_entries.clear();
         let w = life.table.begin_ckpt_walk(ckpt_id + 1).to_raw();
         let begin_lsn = Lsn::new(SegmentId(u32::try_from(life_index + 1).expect("small")), 64);
         let mut writer = SyncIckWriter::create_v2(
@@ -2396,6 +2419,8 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                 .append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact)
                 .expect("live set");
             run.report.live_entries_emitted += 1;
+            let written = WrittenEntry { data_len: f.data_len, dead_bytes: f.dead_bytes };
+            run.walk_entries.insert(f.id, written);
         }
         // Blob-reference emission (M4-S17, ADR-0061 D6): the reference
         // map's cold entries — the identity a released record's death
@@ -2405,6 +2430,23 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         }
         writer.finish().expect("finish ick");
         life.table.end_ckpt_walk();
+
+        // Half the commits, the pipeline files on between the entries above
+        // and the seal, as a cell under load does (ADR-0247 A1). Drawn from
+        // its own stream; a lagging life never flushes, and the two-crash
+        // row's life keeps the replay unit it measured.
+        if !life.flush_lag
+            && !cut_before_publish
+            && !two_crash_life
+            && filing.next_u64().is_multiple_of(2)
+        {
+            for _ in 0..OPS_PAST_THE_ENTRY {
+                let key = seeded_key(&mut filing, scenario.keys, &pairs);
+                let op = seeded_op(&mut filing, run.spec.blob_threshold);
+                run.apply_op(&mut life, &key, op);
+            }
+            run.maintain(&mut life);
+        }
 
         // The commit's seals (ADR-0247 D3), on the seam drive: every file
         // below the walk's watermark is sealed before the unit names it. A
@@ -2458,6 +2500,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             run.tail.drain(..covered);
             run.published_image_bytes = run.walk_image_bytes;
             run.published_refs = std::mem::take(&mut run.walk_refs);
+            run.published_entries = std::mem::take(&mut run.walk_entries);
             // In-life dangling oracle: every model key still serves with
             // the retired files gone (a slot naming a detached file
             // surfaces here as a read failure, before any crash).
@@ -2592,6 +2635,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             &tier,
             (&disk, &handed.flush),
             manifest.ckpt_id + 1,
+            &run.published_entries,
             &mut run.report,
             life_index,
         );
