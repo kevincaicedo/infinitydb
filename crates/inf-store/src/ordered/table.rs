@@ -24,17 +24,16 @@ const DOUBLINGS: u32 = (POOL_CHUNK_NODES_MAX / POOL_CHUNK_NODES_MIN).ilog2();
 
 const _: () = {
     // Only the last table before its limit has all its room, a power of two,
-    // so no growth moves more headers than half the limit.
-    assert!(POOL_CHUNKS_MAX.is_power_of_two());
-    assert!(HEAP_CHUNKS_MAX.is_power_of_two());
-    assert!(HEAP_CHUNKS_MAX <= POOL_CHUNKS_MAX);
-    assert!(TABLE_HEADERS_MIN.is_power_of_two());
-    // The slot's bits hold every slot, and the chunk's every chunk.
-    assert!(POOL_CHUNK_NODES_MAX.is_power_of_two());
-    assert!(POOL_CHUNK_NODES_MIN.is_power_of_two());
-    assert!(POOL_FIRST_CHUNK_NODES <= POOL_CHUNK_NODES_MIN);
-    assert!(POOL_CHUNK_NODES_MIN <= POOL_CHUNK_NODES_MAX);
-    assert!((POOL_CHUNKS_MAX as u64) << SLOT_BITS <= NONE as u64);
+    // so no growth finds more headers held than half the limit.
+    assert!(POOL_CHUNKS_MAX.is_power_of_two(), "a pool's limit is a table's room");
+    assert!(HEAP_CHUNKS_MAX.is_power_of_two(), "the heap's limit is a table's room");
+    assert!(HEAP_CHUNKS_MAX <= POOL_CHUNKS_MAX, "no table is longer than a pool's");
+    assert!(TABLE_HEADERS_MIN.is_power_of_two(), "the least room is a power of two");
+    assert!(POOL_CHUNK_NODES_MAX.is_power_of_two(), "an id's low bits name every slot");
+    assert!(POOL_CHUNK_NODES_MIN.is_power_of_two(), "a doubling ends at the largest chunk");
+    assert!(POOL_FIRST_CHUNK_NODES <= POOL_CHUNK_NODES_MIN, "the first chunk is the least");
+    assert!(POOL_CHUNK_NODES_MIN <= POOL_CHUNK_NODES_MAX, "the ladder goes up");
+    assert!((POOL_CHUNKS_MAX as u64) << SLOT_BITS <= NONE as u64, "every id is below the null one");
 };
 
 /// The chunk and the slot an id names.
