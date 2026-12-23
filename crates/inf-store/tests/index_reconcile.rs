@@ -288,12 +288,12 @@ impl Node {
     fn write<R>(
         &mut self,
         ns: NsId,
-        key: &[u8],
+        keys: &[&[u8]],
         mutate: impl FnOnce(&mut StoreMut<'_>, Nanos) -> R,
     ) -> R {
         let now = self.now();
         self.ks.idx_bracket_enter(ns).expect("the guard is free");
-        let bracket = self.ks.idx_bracket_begin(ns, &[key], None).expect("small documents");
+        let bracket = self.ks.idx_bracket_begin(ns, keys, None).expect("small documents");
         let result = mutate(&mut self.ks.ns_store_mut(ns).expect("registered"), now);
         self.ks.idx_bracket_commit(ns, bracket);
         self.ks.idx_bracket_exit(ns);
@@ -329,7 +329,7 @@ impl Node {
     fn set_document(&mut self, ns: NsId, key: &[u8], idoc: &[u8]) {
         let document = CanonicalDoc::validate(idoc).expect("canonical");
         // A string at the key refuses the document.
-        let set = self.write(ns, key, |store, now| {
+        let set = self.write(ns, &[key], |store, now| {
             store.json_set(key, &document, JsonSetOptions::default(), now)
         });
         if set.is_ok() {
@@ -342,7 +342,7 @@ impl Node {
     /// cadence puts in its place.
     fn patch(&mut self, ns: NsId, key: &[u8], path: &str, op: &ApplyOp<'_>) {
         let program = compile(path.as_bytes()).expect("path");
-        let patched = self.write(ns, key, |store, now| {
+        let patched = self.write(ns, &[key], |store, now| {
             match store.json_patch_scalar(key, &program, op, now) {
                 Ok(Some(JsonScalarPatch::Number(_) | JsonScalarPatch::Toggled(_))) => true,
                 Ok(Some(JsonScalarPatch::Unsupported(_))) => {
@@ -407,7 +407,7 @@ impl Node {
             Step::Expire(store, id, after_ms) => {
                 let at = Nanos::from_millis(self.now_ms + u64::from(after_ms));
                 let (ns, key) = (STORES[store], key(id));
-                let dated = self.write(ns, &key, |s, now| {
+                let dated = self.write(ns, &[&key], |s, now| {
                     s.expire(&key, Some(InternalDeadline::At(at)), ExpireCond::Always, now)
                 });
                 if dated {
@@ -416,13 +416,23 @@ impl Node {
             }
             Step::Delete(store, id) => {
                 let (ns, key) = (STORES[store], key(id));
-                if self.write(ns, &key, |s, now| s.del(&key, now)) {
+                if self.write(ns, &[&key], |s, now| s.del(&key, now)) {
                     self.stage(&RecordView::Delete { ns, key: &key });
+                }
+            }
+            Step::Rename(store, from, to) => {
+                let (ns, source, target) = (STORES[store], key(from), key(to));
+                let moved =
+                    self.write(ns, &[&source, &target], |s, now| s.rename(&source, &target, now));
+                // One key named twice is a write of nothing.
+                if moved.expect("under the store's bounds") && from != to {
+                    self.stage(&RecordView::Delete { ns, key: &source });
+                    self.stage_image(ns, &target);
                 }
             }
             Step::Text(store, id) => {
                 let (ns, key) = (STORES[store], key(id));
-                self.write(ns, &key, |s, now| s.set(&key, b"text", SetOptions::default(), now))
+                self.write(ns, &[&key], |s, now| s.set(&key, b"text", SetOptions::default(), now))
                     .expect("set");
                 self.stage_image(ns, &key);
             }
@@ -558,6 +568,8 @@ enum Step {
     Push(usize, usize, char),
     Expire(usize, usize, u8),
     Delete(usize, usize),
+    /// The value and its deadline, whole, to another key of the store.
+    Rename(usize, usize, usize),
     Text(usize, usize),
     Wait(u8),
     Wheel,
@@ -846,6 +858,18 @@ fn histories() -> Vec<(&'static str, Vec<Step>, Boot)> {
                 vec![set(7, "a")],
                 cut(),
                 vec![Step::Expire(0, 2, 10), Step::Add(0, 2, 5), Step::Push(0, 2, 'c')],
+                rows(),
+            ]),
+            Boot::at(50),
+        ),
+        (
+            // The key it moves to is imaged live, and written whole with a
+            // deadline by a command that is no write of a document.
+            "moved over an imaged document with its deadline, the file cut after",
+            of(vec![
+                vec![Step::Set(0, 3, 1, "b"), set(7, "a"), Step::Expire(0, 2, 10)],
+                cut(),
+                vec![Step::Rename(0, 2, 3), Step::Add(0, 3, 5)],
                 rows(),
             ]),
             Boot::at(50),
@@ -1269,6 +1293,7 @@ fn step() -> impl Strategy<Value = Step> {
         6 => (store(), id(), 1u8..60).prop_map(|(s, k, ms)| Step::Expire(s, k, ms)),
         1 => (store(), id()).prop_map(|(s, k)| Step::Delete(s, k)),
         1 => (store(), id()).prop_map(|(s, k)| Step::Text(s, k)),
+        2 => (store(), id(), id()).prop_map(|(s, from, to)| Step::Rename(s, from, to)),
         3 => (1u8..40).prop_map(Step::Wait),
         2 => Just(Step::Wheel),
         2 => Just(Step::Begin),
