@@ -61,6 +61,20 @@ pub fn specs() -> Vec<Spec> {
     specs
 }
 
+/// The elements under `$.items` of a document of `width`, for the series that
+/// have them.
+pub fn items(series: Series, width: u64) -> u64 {
+    match series {
+        // An item is at most 62 bytes of text and a comma.
+        Series::AppendPacked => width / 72,
+        Series::AppendPadded => 8,
+        Series::Length | Series::Last | Series::Pop => width,
+        Series::Member | Series::MemberAbsent | Series::ElementTape | Series::ElementTree => {
+            unreachable!("no items")
+        }
+    }
+}
+
 /// What one operation answered, and the bytes of the image it wrote.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Answer {
@@ -83,12 +97,13 @@ impl Point {
     pub fn build(spec: Spec) -> Point {
         let width = usize::try_from(spec.width).expect("a fixture's width");
         let at = usize::try_from(spec.at).expect("a fixture's position");
+        let held = || usize::try_from(items(spec.series, spec.width)).expect("a fixture's items");
         let (json, path) = match spec.series {
-            // An item is at most 62 bytes of text and a comma.
-            Series::AppendPacked => (sized(width, width / 72), "$.items".to_string()),
-            Series::AppendPadded => (sized(width, 8), "$.items".to_string()),
-            Series::Length | Series::Pop => (counted(width), "$.items".to_string()),
-            Series::Last => (counted(width), "$.items[-1].id".to_string()),
+            Series::AppendPacked | Series::AppendPadded => {
+                (sized(width, held()), "$.items".to_string())
+            }
+            Series::Length | Series::Pop => (counted(held()), "$.items".to_string()),
+            Series::Last => (counted(held()), "$.items[-1].id".to_string()),
             Series::Member => {
                 let json = doc_corpus::wide_object(CANONICAL_SEED, width);
                 let path = format!("$.{}", doc_corpus::wide_object_key(&json, at));
