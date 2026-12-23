@@ -467,7 +467,12 @@ impl<F: SegmentFs> NsTierMap<F> {
         let path = self.cold_dir.join(tier_file_name(named.id));
         work.file_ops += 1;
         work.tier_reads += 2;
-        let (header, footer) = probe_tier_file(&self.fs, &path)?;
+        let (header, footer) = probe_tier_file(&self.fs, &path).map_err(|err| {
+            if err.kind() != io::ErrorKind::NotFound {
+                return err;
+            }
+            invalid(format!("tier file {}: named by the unit and not there", path.display()))
+        })?;
         let found = header.identity;
         if (found.cell, found.ns) != (self.flush_config.cell, self.flush_config.ns) {
             return Err(invalid(format!(
@@ -1251,6 +1256,22 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("tier-000002.itier") && text.contains("not sealed"), "{text}");
         assert_eq!(names.map(|name| fs.contents(&cold.join(name))), before, "nothing repaired");
+    }
+
+    /// A named file that is not there refuses the open as damage to the unit
+    /// (ADR-0247 D4.1), in a line that names it, and no other file is
+    /// touched.
+    #[test]
+    fn a_named_file_that_is_not_there_refuses_the_open_by_its_name() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let mut tier = mapped_unit(&fs);
+        let last = *tier.files.last().expect("three files");
+        tier.files.push(TierFileRange { id: 9, base: last.end(), durable_len: 1 });
+        let err = built(&fs, &tier).err().expect("NO REFUSAL: a unit without its file opened");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("tier-000009.itier"), "{err}");
+        let unnamed = std::path::Path::new("shard-0/ns-17/cold/tier-000003.itier");
+        assert!(fs.contents(unnamed).is_some(), "a refused open removed a file");
     }
 
     /// A named file whose header names another cell or namespace refuses the
