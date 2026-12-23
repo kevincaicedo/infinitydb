@@ -74,6 +74,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         documents_compared: 0,
         dated_deltas: 0,
         second_life_dated: 0,
+        stale_deltas_said: 0,
         corpus_documents_used: 0,
         cut_classes: Vec::new(),
         frames_in_flight_max: 0,
@@ -1527,6 +1528,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     report.documents_compared = equivalence.documents_compared;
     report.dated_deltas = equivalence.dated_deltas;
     report.second_life_dated = equivalence.second_life_dated;
+    report.stale_deltas_said = equivalence.stale_deltas_said;
 
     finish(report, &observer, &clock)
 }

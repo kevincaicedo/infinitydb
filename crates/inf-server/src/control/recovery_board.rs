@@ -342,3 +342,22 @@ impl RecoveryBoard {
         self.start_unix_ms
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recover::DocReplayStats;
+
+    /// The node's fold is each cell's counts summed, each in its own place.
+    #[test]
+    fn the_nodes_document_replay_is_its_cells_summed() {
+        let board = RecoveryBoard::new(2, 0);
+        for (cell, counts) in [(0, [1, 2, 3, 4, 5, 6]), (1, [10, 20, 30, 40, 50, 60])] {
+            let slot = board.slot(cell);
+            slot.publish_doc_replay(DocReplayStats::from_array(counts), vec![vec![cell as u8]]);
+            assert_eq!(slot.doc_replay().to_array(), counts);
+            assert_eq!(slot.doc_replay_keys(), [[cell as u8]]);
+        }
+        assert_eq!(board.doc_replay_totals().to_array(), [11, 22, 33, 44, 55, 66]);
+    }
+}

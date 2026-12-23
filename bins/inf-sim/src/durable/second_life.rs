@@ -102,6 +102,18 @@ impl Hands<'_> {
         Err("second life: recovery stalled".to_string())
     }
 
+    /// The deltas the node says its images held (`INFO persistence`, ADR-0043
+    /// A1.5).
+    fn stale_said(&mut self, node: &mut Node) -> Result<u64, String> {
+        let mut client = MiniClient::connect(node, 0);
+        let info = self.call(&mut client, node, &[b"INFO", b"persistence"])?;
+        let info = String::from_utf8_lossy(&info);
+        let field = info.lines().find_map(|line| line.strip_prefix("doc_deltas_skipped_stale:"));
+        field
+            .and_then(|count| count.trim().parse().ok())
+            .ok_or_else(|| format!("second life: INFO persistence without the count: {info}"))
+    }
+
     /// What a boot's replay met that no log of this build holds.
     fn findings(&self, node: &Node, after: &str) -> Result<(), String> {
         for cell in 0..usize::from(self.scenario.cells) {
@@ -125,6 +137,8 @@ impl Hands<'_> {
         violations: &mut Violations,
     ) -> Result<(), (Clause, String)> {
         self.findings(&node, "the first cut").map_err(|what| (Clause::here(), what))?;
+        equivalence.stale_deltas_said +=
+            self.stale_said(&mut node).map_err(|what| (Clause::here(), what))?;
         let dated = &mut equivalence.second_life_dated;
         let acked = self.patch(&mut node, writers, dated).map_err(|what| (Clause::here(), what))?;
         drop(node);

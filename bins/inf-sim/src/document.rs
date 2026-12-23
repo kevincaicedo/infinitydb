@@ -310,6 +310,8 @@ pub(crate) struct EquivalenceStats {
     /// Patches the second life acknowledged on documents that came back
     /// with a deadline (ADR-0043 A1.2).
     pub(crate) second_life_dated: u64,
+    /// Deltas the first cut's boot says its checkpoint's images held.
+    pub(crate) stale_deltas_said: u64,
 }
 
 /// One document's identity, whatever its layout (ADR-0043 D6), and its

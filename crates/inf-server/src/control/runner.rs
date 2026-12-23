@@ -309,3 +309,30 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each kind of finding is said once, with its count; a boot that met
+    /// none says nothing, whatever the checkpoint's image held.
+    #[test]
+    fn a_recovered_line_says_only_what_no_log_of_this_build_holds() {
+        let keys = [b"k".to_vec(), vec![0xff]];
+        let said = |counts| document_findings(DocReplayStats::from_array(counts), &keys);
+        assert_eq!(said([7, 9, 0, 0, 0, 0]), "");
+        let earlier = said([0, 0, 1, 2, 3, 0]);
+        for part in ["on 1 dated documents", "on 2 with a patch", "3 later patches"] {
+            assert!(earlier.contains(part), "{part}: {earlier}");
+        }
+        assert!(earlier.contains("start no earlier build on this data directory"), "{earlier}");
+        assert!(earlier.ends_with("first keys \"k\" \"\u{fffd}\""), "{earlier}");
+        assert!(!earlier.contains("DROPPED"), "{earlier}");
+        for alone in [[0, 0, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 0]] {
+            assert!(said(alone).contains("an earlier build"), "{alone:?}");
+        }
+        let dropped = said([0, 0, 0, 0, 0, 4]);
+        assert!(dropped.contains("4 acknowledged document patches DROPPED"), "{dropped}");
+        assert!(!dropped.contains("an earlier build"), "{dropped}");
+    }
+}
