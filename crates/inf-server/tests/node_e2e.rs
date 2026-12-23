@@ -1154,13 +1154,13 @@ impl Node {
                 // A hard end (the crash-equivalent stop) retires the cell's
                 // transport here, on its own thread, while the control thread
                 // or the pump runs the worker; a drained stop already did.
+                let deadline = hang::Deadline::hang("a cell's tier-file transport to retire");
                 inf_server::retire_with(
-                    i as u16,
                     || plane.retire_step(),
-                    |_| {
+                    |hold| {
+                        deadline.check(|| format!("cell {i} stands at {hold:?}"));
                         #[allow(clippy::disallowed_methods)] // harness thread
                         std::thread::sleep(Duration::from_millis(1));
-                        true
                     },
                 );
                 dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default)

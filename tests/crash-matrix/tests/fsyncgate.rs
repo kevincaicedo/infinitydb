@@ -150,13 +150,13 @@ fn start_node(
         }
         // The row's hard end retires the cell's transport on its thread
         // while the control thread's worker runs.
+        let deadline = hang::Deadline::hang("the cell's tier-file transport to retire");
         inf_server::retire_with(
-            0,
             || plane.retire_step(),
-            |_| {
+            |hold| {
+                deadline.check(|| format!("the cell stands at {hold:?}"));
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
-                true
             },
         );
     });

@@ -211,34 +211,6 @@ pub fn window_reading(
     })
 }
 
-/// A window's quantile: its bucket's upper bound and width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quantile {
-    pub upper_us: u64,
-    pub width_us: u64,
-}
-
-/// The `per_mille` quantile of `after` less `before`, by the exact ceiling
-/// of its rank, under [`window_reading`]'s checks.
-pub fn window_quantile(
-    before: &Snapshot,
-    after: &Snapshot,
-    per_mille: u16,
-) -> Result<Quantile, String> {
-    let samples = window_reading(before, after, 0)?.samples;
-    let rank = (u128::from(samples) * u128::from(per_mille)).div_ceil(1000);
-    let (mut seen, mut below) = (0u128, 0);
-    for (index, (&begin, &end)) in before.counts.iter().zip(after.counts.iter()).enumerate() {
-        let upper = LogHistogram::bucket_upper_bound(index).ok_or("a bucket past the schema")?;
-        seen += u128::from(delta(begin, end, "loop histogram bucket")?);
-        if seen >= rank {
-            return Ok(Quantile { upper_us: upper, width_us: upper - below });
-        }
-        below = upper;
-    }
-    Err("missing loop histogram percentile".into())
-}
-
 #[derive(Debug)]
 pub struct CellWindow {
     pub cell: u16,
@@ -397,19 +369,6 @@ mod tests {
         assert_eq!(read(&[(0, 998), (3, 2)]).p999_us, 3, "rank 999 of 1,000 past 998");
         assert_eq!(read(&[(0, 999), (3, 2)]).p999_us, 3, "rank 1,000 of 1,001 past 999");
         assert_eq!(read(&[(0, 1_000), (3, 1)]).p999_us, 0, "rank 1,000 of 1,001 at 1,000");
-    }
-
-    /// 1,000 iterations of which one is slow: p99.9 is the quick one's bucket, and p100 the slow's.
-    #[test]
-    fn a_quantile_reads_its_ranks_bucket_and_its_width() {
-        let before = snapshot(0, 2, &[(7, 5)]);
-        let after = snapshot(0, 2, &[(7, 1_004), (4_000, 1)]);
-        let read = |per_mille| window_quantile(&before, &after, per_mille).expect("a window");
-        assert_eq!(read(999), Quantile { upper_us: 7, width_us: 1 });
-        assert_eq!(read(500), read(999));
-        let slow = read(1000);
-        assert!(slow.upper_us >= 4_000 && slow.width_us == 64, "{slow:?}");
-        assert!(window_quantile(&after, &after, 999).is_err(), "an empty window");
     }
 
     /// The bar's bucket, [1,984, 2,016), is counted over a 2 ms bar and the

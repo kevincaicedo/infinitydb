@@ -736,7 +736,6 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_resume_budget_refuses_first)',
     'cfg(inf_canary_resume_budget_unowed)',
     'cfg(inf_canary_resume_carry_untested)',
-    'cfg(inf_canary_resume_lap_tenfold)',
     'cfg(inf_canary_resume_pass_unbudgeted)',
     'cfg(inf_canary_resume_pass_unowed)',
     'cfg(inf_canary_resume_rearms_after_eof)',

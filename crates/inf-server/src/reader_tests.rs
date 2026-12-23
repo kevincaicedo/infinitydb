@@ -549,19 +549,25 @@ fn a_slot_reused_after_a_cut_is_read_afresh() {
     assert_eq!(rig.recv_arms(0, NEXT), 1, "slot-reuse: the new occupant is armed once");
 }
 
-/// A pass's lap is the slab's slots, each visited at most once, whatever its readers.
+/// A resume lap costs the slab's slots, one visit each, though one reader of 2,501 resumes: a pass
+/// no budget cuts ends after that many.
 #[test]
-fn a_pass_visits_each_slot_at_most_once() {
+fn a_lap_over_2500_idle_slots_visits_each_at_most_once() {
+    const IDLE: RawFd = 2_500;
     let mut rig = Rig::new(2);
     let head = rig.key_on(1, "lap");
-    [CLIENT, OTHER].into_iter().for_each(|fd| rig.accept(0, fd));
+    rig.accept(0, CLIENT);
+    (0..IDLE).for_each(|idle| rig.accept(0, 1_000 + idle));
     let arms = rig.recv_arms(0, CLIENT);
     rig.send(0, CLIENT, &numbered(&head, 0..BEHIND_HEAD));
     drained(&mut rig, CLIENT, arms, &numbered_replies(0..BEHIND_HEAD));
     let slots = rig.cells[0].plane.shared.conns.borrow().indices() as u64;
-    let (passes, visits) = (node(&rig).resume_passes.get(), node(&rig).resume_visits.get());
-    assert!(passes > 0 && slots >= 2, "engagement: {passes} passes over {slots} slots");
-    assert!(visits <= passes * slots, "lap-bound: {visits} visits, {passes} passes, {slots} slots");
+    assert!(slots > IDLE as u64, "engagement: {slots} slots");
+    let counters = node(&rig);
+    let (passes, laps) = (counters.resume_passes.get(), counters.resume_laps.get());
+    assert!(laps > 0 && passes == laps, "engagement: {passes} passes, {laps} of them whole laps");
+    let visits = counters.resume_visits.get();
+    assert_eq!(visits, laps * slots, "lap-bound: {laps} laps over {slots} slots");
 }
 
 /// A pass that queues a command for a pump parked on its empty queue wakes it: the kept bytes hold

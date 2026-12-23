@@ -11,11 +11,6 @@ pub(crate) struct LoopScraper {
 }
 
 impl LoopScraper {
-    /// The scraper of `stream`'s one cell.
-    pub fn of(stream: TcpStream) -> LoopScraper {
-        LoopScraper { streams: vec![stream] }
-    }
-
     pub fn connect(port: u16, cells: u16) -> Result<Self, String> {
         if cells == 0 {
             return Err("no loop histogram cells requested".into());

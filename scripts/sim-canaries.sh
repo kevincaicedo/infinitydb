@@ -3146,9 +3146,6 @@ ordered_rows=(
   "inf_canary_resume_budget_unowed crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there reader-order"
   # ADR-0229 D7: the pass tests before each of a carry's frames. Planted, the carry's feed runs none.
   "inf_canary_resume_carry_untested crate-test inf-server lib a_carry_past_the_count_stops_at_the_mark_again conn-queue-full-past-admit"
-  # ADR-0229 D7: a pass visits each slot once. Planted, ten times, which `inf-bench resume-walk`
-  # reads on a quiet box by hand (no row kind runs it against a planted node).
-  "inf_canary_resume_lap_tenfold crate-test inf-server lib a_pass_visits_each_slot_at_most_once lap-bound"
   # ADR-0229 D7: a pass feeds at most its budget, a frame and two buffers. Planted, all kept.
   "inf_canary_resume_pass_unbudgeted crate-test inf-server lib a_pass_stops_at_its_budget_and_goes_on_there resume-budget"
   # ADR-0229 D7: a reader that resumes owes the cell a pass. Planted, none runs.
