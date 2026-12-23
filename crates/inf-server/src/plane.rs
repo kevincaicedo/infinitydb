@@ -174,8 +174,8 @@ pub use scatter::{
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
 use shared::{
-    ApplyGate, CREATE_LEG_ARGS, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome,
-    NsApplyRead, Parked, ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply,
+    ApplyGate, CREATE_LEG_ARGS, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
+    ParkedDeques, ParkedFull, PeerDeques, Watermark, apply_drop, handle_ns_apply,
     path_limit_to_fan, tier_to_fan,
 };
 pub(crate) use tasks::PlaneStarted;
@@ -275,14 +275,6 @@ impl OwnerPub {
     }
 }
 
-/// One origin's `always` verdict slot (ADR-0177 D3, D6): `Open` from before
-/// the apply's first effect, named by its [`GatedTicket`]'s number, then the
-/// reply that waits for this cell's fsync watermark to cover its `seq`.
-pub(super) enum Gated {
-    Open { ticket: u32 },
-    Verdict(GatedVerdict),
-}
-
 /// A gated reply: the fabric token it answers, its record's `seq`, and its
 /// bytes and outcome (ADR-0190 D1), the bytes behind one pointer.
 pub(super) struct GatedVerdict {
@@ -314,10 +306,6 @@ impl GatedVerdict {
         };
         GatedVerdict { token, seq, reply: bytes, outcome }
     }
-
-    fn parked_bytes(&self) -> u64 {
-        self.reply.len() as u64
-    }
 }
 
 impl Parked for NsApply {
@@ -340,21 +328,13 @@ impl Parked for OwnerPub {
     }
 }
 
-impl Parked for Gated {
+impl Parked for GatedVerdict {
     fn parked_bytes(&self) -> u64 {
-        match self {
-            Gated::Open { .. } => 0,
-            Gated::Verdict(verdict) => verdict.parked_bytes(),
-        }
+        self.reply.len() as u64
     }
 
-    /// An open slot is its apply's, still running; a verdict waits for the
-    /// `gated` task.
     fn waits(&self) -> bool {
-        match self {
-            Gated::Open { .. } => false,
-            Gated::Verdict(_) => true,
-        }
+        true
     }
 }
 
@@ -369,7 +349,7 @@ const _: () = assert!(
     "a parked publish fits a parked entry"
 );
 const _: () = assert!(
-    core::mem::size_of::<Gated>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
+    core::mem::size_of::<GatedVerdict>() <= crate::limits::PARKED_ENTRY_BYTES_MAX,
     "a gated verdict fits a parked entry"
 );
 
@@ -524,7 +504,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// to one write per fsync, M4.5-S29). The one `gated` task publishes
     /// every verdict the watermark covers (ADR-0015 D6: the client-visible
     /// ack never precedes this cell's fsync).
-    gated: Rc<GatedBook>,
+    gated: GatedBook,
     /// The `gated` task, made at plane start and never ending, found no
     /// verdict pending and parked; FABRIC-IN wakes it when one waits.
     gated_pump_parked: Cell<bool>,
@@ -1131,7 +1111,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
             PlaneFabric::new(fabric, &census).map_err(PlaneBuildError::PairCharges)?;
-        let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
+        let gated = GatedBook::new(parked.gated, Rc::clone(&node));
         #[cfg(feature = "query")]
         let scan = query::scan_cell::ScanCell::new(timers.scan_pace, &census)
             .map_err(PlaneBuildError::ScanWaits)?;

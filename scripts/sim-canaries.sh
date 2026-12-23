@@ -1755,10 +1755,9 @@ ordered_rows=(
   # once, before an entry, so the host gives their pages back. Planted, it lends none.
   "inf_canary_deque_lends_no_slot crate-test inf-foundation lib the_loan_is_every_slot_and_the_cap_is_not_the_backing slots-unlent:"
   # The divert parks an origin's durable apply behind its pump while the pump is applying or
-  # holds its work (ADR-0083 D1), so an origin has one open gated slot, its back (ADR-0177 D6).
-  # Planted, the queue alone diverts: a flat write runs inline while a tiered write of the same
-  # origin holds its slot on a held cold read, and the flat write's open stops the cell.
-  "inf_canary_divert_queue_only m0-capacity second-open-slot --close-leg gated-cold"
+  # holds its work (ADR-0083 D1): one connection's commands take effect in the order it sent them
+  # (ADR-0255 D1). Planted, the queue alone diverts, and an apply passes the one its pump holds.
+  "inf_canary_divert_queue_only crate-test inf-server lib a_flat_apply_waits_behind_the_one_its_pump_holds divert-passed-the-pump"
   # ADR-0156 D3: a dropped namespace's tier files leave only through the
   # control thread's worker. Planted, the walk unlinks them on the cell, and
   # the disk logs a cell-marked tier-file unlink after recovery.
@@ -1893,10 +1892,9 @@ ordered_rows=(
   # and the share's fans stay within the gate's holders (ADR-0177 D4). Planted, it grants
   # without a unit: each fan holds a holder a leg until its last is sent, and the gate fills.
   "inf_canary_gate_units_unbounded m0-capacity gate-full --close-leg fan"
-  # An `always` apply whose verdict is a reply drops its gated ticket, which releases its slot
-  # (ADR-0177 D6), so its origin's next apply opens one. Planted, the drop releases nothing, the
-  # error's slot stays at the origin's back, and the next write's open stops the cell.
-  "inf_canary_gated_drop_kept m0-capacity second-open-slot --close-leg gated-error"
+  # A verdict settled behind one of a later record takes that record's `seq` (ADR-0255 D6), so
+  # its origin's deque stays in `seq` order. Planted, it keeps its own.
+  "inf_canary_gated_seq_unordered crate-test inf-server lib a_verdict_settled_behind_a_later_record_waits_for_both gated-seq-unordered"
   # The gated task publishes an `always` verdict only once the owner's fsync watermark covers
   # its record (ADR-0177 D3). Planted, it publishes every filled front, so a remote `always`
   # write is acknowledged before it is durable and the power cut loses it. The lane seed's cut

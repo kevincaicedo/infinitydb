@@ -170,23 +170,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
     }
 
-    /// The gate an apply from `origin` runs under ([`ApplyGate::open`]): its
-    /// slot opened before its first effect when its reading gates its
-    /// verdict on this cell's watermark (ADR-0177 D6), `Err` at a full deque.
-    pub(super) fn gate_open(
-        &self,
-        origin: CellId,
-        read: NsApplyRead,
-    ) -> Result<ApplyGate<GatedTicket>, ParkedFull> {
-        ApplyGate::open(&self.gated, origin, read)
-    }
-
     /// The divert, ADR-0083 D1's one statement: an apply from `from` in `ns`
     /// joins `from`'s FIFO pump instead of running inline when `ns` is tiered
     /// (it can suspend on a cold read, M4-S26), or durable while the pump is
-    /// applying or holds `from`'s work. Nothing overtakes an apply in
-    /// progress, so an origin has one open gated slot, its back (ADR-0177
-    /// D6), which the gated deque's `second-open-slot` check holds.
+    /// applying or holds `from`'s work: one connection's commands take effect
+    /// in the order it sent them (ADR-0255 D1).
     pub(super) fn diverts_to_pump(&self, from: CellId, ns: NsId) -> bool {
         let store = self.store.borrow();
         // The origin's pump holds its order while it is not parked.
@@ -966,7 +954,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         from: CellId,
         argv: &[&[u8]],
         read: NsApplyRead,
-        gate: ApplyGate<GatedTicket>,
+        gate: ApplyGate<Watermark>,
         proto: Protocol,
         ns: NsId,
         program: bool,
@@ -1057,7 +1045,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     fn settle_ns_apply(
         &self,
         read: NsApplyRead,
-        gate: ApplyGate<GatedTicket>,
+        gate: ApplyGate<Watermark>,
         ns: NsId,
         argv: &[&[u8]],
         out: &ReplyBuf,
@@ -1079,9 +1067,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             next.filter(|_| gate.waits.is_some())
         });
         match gate.settle(staged) {
-            Some((seq, ticket)) => {
+            Some((seq, Watermark)) => {
                 self.durable.borrow_mut().as_mut().expect("staged above").note_gated_ack();
-                NsApplyOutcome::Gated(seq, ticket)
+                NsApplyOutcome::Gated(seq)
             }
             None => NsApplyOutcome::Reply,
         }
@@ -1219,42 +1207,28 @@ impl NsApplyRead {
     }
 }
 
-/// One apply's gating decision (ADR-0015 D6, ADR-0177 D6), from its one
-/// reading: the reading's fsync class, the one the apply stages with, and
-/// what the apply's verdict waits behind when the reading gates it (an
-/// `always` write): a peer origin's [`GatedTicket`], a client's
-/// [`ClientAck`], and on a read-only leg nothing (`Infallible`). Its fields
-/// are private, so the constructors below are the only ones, and a `Gated`
-/// outcome holds what it waits behind. It keeps the class, not the reading:
-/// a future that holds the gate beside the command's row holds the row once.
+/// One apply's gating decision (ADR-0015 D6), from its one reading: the
+/// reading's fsync class, the one the apply stages with, and whether its
+/// verdict waits for this cell's watermark ([`Watermark`], an `always`
+/// write), which a read-only leg never does (`Infallible`). It holds no slot
+/// of a gated deque: a peer origin's verdict takes one after the apply's
+/// last effect, in the step that settles it ([`GatedBook::settle`],
+/// ADR-0255 D6), so a gate crosses the apply's suspensions and nothing else
+/// of the deque does. Its fields are private, so the constructors below are
+/// the only ones. It keeps the class, not the reading: a future that holds
+/// the gate beside the command's row holds the row once.
 pub(super) struct ApplyGate<G> {
     class: Option<FsyncClass>,
     waits: Option<G>,
 }
 
-/// A client's gated reply waits on its own ack-gate waiter, made at its arm
-/// (ADR-0015 D6): the gate carries no slot.
-pub(super) struct ClientAck;
+/// A reply that waits until this cell's fsync watermark covers its record.
+pub(super) struct Watermark;
 
-impl ApplyGate<GatedTicket> {
-    /// A peer origin's apply: its slot at the back of `origin`'s gated deque
-    /// opened now, before the apply's first effect, iff `read` gates (ADR-0177
-    /// D6); `Err` at a full deque. A gate that settles to nothing drops its
-    /// ticket, which releases the slot.
-    pub(super) fn open(
-        book: &Rc<GatedBook>,
-        origin: CellId,
-        read: NsApplyRead,
-    ) -> Result<ApplyGate<GatedTicket>, ParkedFull> {
-        let waits = if read.gates() { Some(GatedBook::open(book, origin)?) } else { None };
-        Ok(ApplyGate { class: read.class, waits })
-    }
-}
-
-impl ApplyGate<ClientAck> {
-    /// A client's command: its reply waits on its own waiter iff `read` gates.
-    pub(super) fn client(read: NsApplyRead) -> ApplyGate<ClientAck> {
-        ApplyGate { class: read.class, waits: read.gates().then_some(ClientAck) }
+impl ApplyGate<Watermark> {
+    /// A command whose reply waits for the watermark iff `read` gates.
+    pub(super) fn on_watermark(read: NsApplyRead) -> ApplyGate<Watermark> {
+        ApplyGate { class: read.class, waits: read.gates().then_some(Watermark) }
     }
 }
 
@@ -1275,8 +1249,7 @@ impl<G> ApplyGate<G> {
 
     /// The apply's end: `staged` is the `seq` of the effect it staged, if
     /// any. `Some` iff it staged and its gate waits, with what it waits
-    /// behind; otherwise the wait drops (a ticket releases its slot). A
-    /// staged `seq` under an `always` class whose gate does not wait is a
+    /// behind. A staged `seq` under an `always` class whose gate does not wait is a
     /// command that stages without the registry's WRITE bit: its reply would
     /// leave before its fsync, so the cell stops first.
     pub(super) fn settle(self, staged: Option<u64>) -> Option<(u64, G)> {
@@ -1296,7 +1269,7 @@ pub(super) enum NsApplyOutcome {
     Reply,
     /// `always` write: ship the reply only once seq is durable; the verdict
     /// goes into the ticket's slot.
-    Gated(u64, GatedTicket),
+    Gated(u64),
     /// Staging pressure (M4.5-S27, ADR-0083 D1): nothing executed or
     /// staged — the apply parks on the origin's FIFO pump and retries
     /// when the drain wakes it, instead of refusing with `-BUSY`.
@@ -1766,14 +1739,6 @@ impl<T: Parked> PeerDeques<T> {
         Some(entry)
     }
 
-    /// `origin`'s newest entry, its bytes subtracted from the gauge.
-    pub(super) fn pop_back(&mut self, origin: CellId, node: &NodeState) -> Option<T> {
-        let index = self.index(origin);
-        let entry = self.deques[index].pop_back()?;
-        self.popped(node, &entry);
-        Some(entry)
-    }
-
     /// The oldest entry of the first origin with one, from the rotation's
     /// cursor: at most `cells − 1` origins read, and the cursor moves past
     /// the one served, so every origin is served in turn.
@@ -1824,7 +1789,7 @@ fn parked_removed(node: &NodeState, bytes: u64) {
 pub(super) struct ParkedDeques {
     pub(super) ns_applies: PeerDeques<NsApply>,
     pub(super) owner_pubs: PeerDeques<OwnerPub>,
-    pub(super) gated: PeerDeques<Gated>,
+    pub(super) gated: PeerDeques<GatedVerdict>,
 }
 
 impl ParkedDeques {
@@ -1844,37 +1809,40 @@ impl ParkedDeques {
     }
 }
 
-/// The gated deques, the next ticket of each origin and the node's gauge
-/// (ADR-0177 D6): the one `Rc` each [`GatedTicket`] holds, so a ticket's drop
-/// releases its slot with nothing else borrowed.
+/// The gated deques and the node's gauge. A verdict enters its origin's in
+/// one step, after its apply's last effect (ADR-0255 D6), so a deque holds
+/// verdicts alone and an apply in progress holds none of it.
 pub(super) struct GatedBook {
-    deques: RefCell<PeerDeques<Gated>>,
-    /// Per origin, in the deques' order, the number its next slot takes.
-    next: Box<[Cell<u32>]>,
+    deques: RefCell<PeerDeques<GatedVerdict>>,
     node: Rc<NodeInfo>,
 }
 
 impl GatedBook {
-    pub(super) fn new(deques: PeerDeques<Gated>, node: Rc<NodeInfo>) -> GatedBook {
-        let next = (0..deques.deques.len()).map(|_| Cell::new(0)).collect();
-        GatedBook { deques: RefCell::new(deques), next, node }
+    pub(super) fn new(deques: PeerDeques<GatedVerdict>, node: Rc<NodeInfo>) -> GatedBook {
+        GatedBook { deques: RefCell::new(deques), node }
     }
 
-    /// Opens a slot at the back of `origin`'s deque and returns its ticket.
-    /// The divert keeps one apply of an origin in progress, so its back is
-    /// not open here; past that a second apply overtook the first, and the
-    /// cell stops before the second's first effect.
-    pub(super) fn open(book: &Rc<GatedBook>, origin: CellId) -> Result<GatedTicket, ParkedFull> {
-        let mut deques = book.deques.borrow_mut();
+    /// `origin`'s next verdict, at the back of its deque. A lane settles a
+    /// record staged before another apply's, whose verdict is in already, so
+    /// the verdict waits for the larger of its own `seq` and the back's: the
+    /// deque stays in `seq` order, and none leaves before its record is
+    /// durable. The deque holds the origin's data credits and every entry an
+    /// un-replied operation of it, this one included, so there is room; past
+    /// that an effect would have no reply, and the cell stops.
+    pub(super) fn settle(&self, origin: CellId, mut verdict: GatedVerdict) {
+        let mut deques = self.deques.borrow_mut();
         let index = deques.index(origin);
-        assert!(
-            !matches!(deques.deques[index].back(), Some(Gated::Open { .. })),
-            "second-open-slot: a second apply of one origin in progress"
-        );
-        let ticket = book.next[index].get();
-        deques.publish_with(origin, &book.node, || Gated::Open { ticket })?;
-        book.next[index].set(ticket.wrapping_add(1));
-        Ok(GatedTicket { book: Rc::clone(book), origin, ticket, filled: false })
+        if let Some(back) = deques.deques[index].back() {
+            // Canary: the verdict keeps its own `seq` behind a larger one.
+            #[cfg(not(inf_canary_gated_seq_unordered))]
+            {
+                verdict.seq = verdict.seq.max(back.seq);
+            }
+            #[cfg(inf_canary_gated_seq_unordered)]
+            let _ = back;
+        }
+        let settled = deques.publish_with(origin, &self.node, || verdict);
+        assert!(settled.is_ok(), "gated-verdict-unheld: an origin holds more than its credits");
     }
 
     /// Whether a verdict waits for the `gated` task.
@@ -1893,79 +1861,11 @@ impl GatedBook {
     }
 }
 
-/// An open gated slot at the back of its origin's deque (ADR-0177 D6): made
-/// only by [`GatedBook::open`], not `Clone`, filled once by [`GatedTicket::fill`]
-/// or released by its drop, which leaves the deque as it was before the
-/// apply. It holds no borrow, so it crosses the apply's suspension; the back
-/// stays its own because an origin has one apply in progress at a time
-/// ([`Shared::diverts_to_pump`]). Its `u32` wraps: it is compared with its
-/// origin's one open slot only.
-#[must_use = "a ticket is filled with its verdict, or its drop releases the slot"]
-pub(super) struct GatedTicket {
-    book: Rc<GatedBook>,
-    origin: CellId,
-    ticket: u32,
-    /// Set first by `fill`: the drop of a filled ticket releases nothing.
-    filled: bool,
-}
-
-impl GatedTicket {
-    /// The apply was gated: its slot becomes `verdict`, which the `gated`
-    /// task publishes once the watermark covers its `seq`. The slot is the
-    /// back of its origin's deque (`open`'s check); past that the verdict
-    /// would wedge its origin behind a slot no fill reaches: the cell stops.
-    /// The ticket is disarmed before the compare, so a failed compare
-    /// unwinds through a drop that releases nothing: one panic.
-    pub(super) fn fill(mut self, verdict: GatedVerdict) {
-        self.filled = true;
-        let book = &self.book;
-        let mut deques = book.deques.borrow_mut();
-        let index = deques.index(self.origin);
-        let bytes = verdict.parked_bytes();
-        let back = deques.deques[index].back_mut();
-        assert!(
-            matches!(back, Some(Gated::Open { ticket }) if *ticket == self.ticket),
-            "a filled ticket's slot is the back of its origin's deque"
-        );
-        if let Some(back) = back {
-            *back = Gated::Verdict(verdict);
-            parked_added(&book.node, bytes);
-            deques.waiting += 1;
-        }
-    }
-}
-
-impl Drop for GatedTicket {
-    /// The apply was not gated (a reply, a park, a refusal, an arm that
-    /// forgot, teardown): its slot goes, and the deque is as it was before
-    /// the apply. Past the compare a pop would drop another apply's verdict,
-    /// so the cell stops first.
-    fn drop(&mut self) {
-        if self.filled {
-            return;
-        }
-        // Canary: the drop releases nothing, and the slot stays open.
-        if cfg!(inf_canary_gated_drop_kept) {
-            return;
-        }
-        let book = &self.book;
-        let mut deques = book.deques.borrow_mut();
-        let index = deques.index(self.origin);
-        let back = deques.deques[index].back();
-        assert!(
-            matches!(back, Some(Gated::Open { ticket }) if *ticket == self.ticket),
-            "a released ticket's slot is the back of its origin's deque"
-        );
-        deques.pop_back(self.origin, &book.node);
-    }
-}
-
-impl PeerDeques<Gated> {
+impl PeerDeques<GatedVerdict> {
     /// Pops every verdict at a front that `watermark` covers, at most
     /// `budget`, from the rotation's cursor, handing each to `publish` with
     /// its origin; returns how many it published and the smallest `seq` of
-    /// a verdict left at a front. A placeholder holds its origin's queue:
-    /// nothing behind it is reached (it is always the back).
+    /// a verdict left at a front.
     pub(super) fn take_covered(
         &mut self,
         watermark: u64,
@@ -1978,7 +1878,7 @@ impl PeerDeques<Gated> {
         let mut pending: Option<u64> = None;
         for step in 0..peers {
             let index = (self.rotation + step) % peers;
-            while let Some(Gated::Verdict(front)) = self.deques[index].front() {
+            while let Some(front) = self.deques[index].front() {
                 #[cfg(not(inf_canary_gated_ignores_watermark))]
                 let covered = front.seq <= watermark;
                 // Canary: every filled front is published, durable or not.
@@ -1996,7 +1896,7 @@ impl PeerDeques<Gated> {
                     return (published, pending);
                 }
                 let origin = self.origin(index);
-                if let Some(Gated::Verdict(verdict)) = self.pop_front(origin, node) {
+                if let Some(verdict) = self.pop_front(origin, node) {
                     publish(origin, verdict);
                     published += 1;
                 }
@@ -2074,7 +1974,7 @@ mod parked_tests {
         assert_eq!(node.fabric_parked_bytes_max.get(), 45, "the high water stays");
     }
 
-    /// A seeded history of publishes and pops at both ends against one
+    /// A seeded history of publishes and pops against one
     /// `VecDeque` per origin: after every op the entries, the gauge (the
     /// models' byte sum) and its high water agree.
     #[test]
@@ -2100,13 +2000,9 @@ mod parked_tests {
                             refused += 1;
                         }
                     }
-                    2 => {
+                    _ => {
                         let got = parked.pop_front(CellId(origin), &node).map(|b| b.0);
                         assert_eq!(got, queue.pop_front(), "seed {seed}");
-                    }
-                    _ => {
-                        let got = parked.pop_back(CellId(origin), &node).map(|b| b.0);
-                        assert_eq!(got, queue.pop_back(), "seed {seed}");
                     }
                 }
                 let sum: u64 = model.iter().flatten().sum();
@@ -2123,78 +2019,26 @@ mod parked_tests {
     fn book(cells: u16, entries: u32) -> Rc<GatedBook> {
         let (node, _) = NodeInfo::try_default().expect("fixture cache allocation");
         let node = Rc::new(node);
-        Rc::new(GatedBook::new(deques::<Gated>(1, cells, entries), node))
+        Rc::new(GatedBook::new(deques::<GatedVerdict>(1, cells, entries), node))
     }
 
-    /// A second apply of one origin opening its slot while the first holds
-    /// its own, which the divert rules out: the cell stops before the
-    /// second's first effect.
-    #[test]
-    #[should_panic(expected = "second-open-slot: a second apply of one origin in progress")]
-    fn a_second_open_slot_of_one_origin_stops_the_cell() {
-        let book = book(3, 4);
-        let _earlier = GatedBook::open(&book, CellId(0)).expect("room");
-        let _later = GatedBook::open(&book, CellId(0));
-    }
-
-    /// A verdict published behind an open slot, past `open`'s check: the
-    /// ticket's fill finds the verdict at the back, and the cell stops rather
-    /// than wedge the origin behind a slot no fill reaches.
-    #[test]
-    #[should_panic(expected = "a filled ticket's slot is the back of its origin's deque")]
-    fn a_fill_behind_another_verdict_stops_the_cell() {
-        let book = book(3, 4);
-        let earlier = GatedBook::open(&book, CellId(0)).expect("room");
-        let other = || Gated::Verdict(verdict(2, 1));
-        book.deques.borrow_mut().publish_with(CellId(0), &book.node, other).expect("room");
-        earlier.fill(verdict(1, 1));
-    }
-
-    /// The same, at a release: the pop would drop the other verdict, so the
-    /// cell stops first.
-    #[test]
-    #[should_panic(expected = "a released ticket's slot is the back of its origin's deque")]
-    fn a_release_behind_another_verdict_stops_the_cell() {
-        let book = book(3, 4);
-        let earlier = GatedBook::open(&book, CellId(0)).expect("room");
-        let other = || Gated::Verdict(verdict(2, 1));
-        book.deques.borrow_mut().publish_with(CellId(0), &book.node, other).expect("room");
-        drop(earlier);
-    }
-
-    /// A `Gated` outcome carries what it waits behind, and a staged `always`
-    /// write waits (ADR-0015 D6, ADR-0177 D6): over class × read or write ×
-    /// staged or not, a gate settles to its wait iff its reading is an
-    /// `always` write and the apply staged; an unstaged waiting gate releases
-    /// its slot, so the origin's deque is its before-state. A client's gate
-    /// reads the same predicate.
+    /// A staged `always` write waits (ADR-0015 D6): over class × read or
+    /// write × staged or not, a gate settles to its wait iff its reading is
+    /// an `always` write and the apply staged.
     #[test]
     fn a_gate_settles_only_a_staged_write_of_a_gating_reading() {
-        let book = book(3, 4);
-        let classes = [None, Some(FsyncClass::Everysec), Some(FsyncClass::Always)];
-        for class in classes {
+        for class in [None, Some(FsyncClass::Everysec), Some(FsyncClass::Always)] {
             for meta in [lookup(b"GET"), lookup(b"SET")] {
                 for staged in [None, Some(7)] {
                     let read = NsApplyRead { meta, class };
                     let case = format!("{class:?}, write {}, staged {staged:?}", read.is_write());
-                    if class == Some(FsyncClass::Always) && !read.is_write() && staged.is_some() {
+                    let always = class == Some(FsyncClass::Always);
+                    if always && !read.is_write() && staged.is_some() {
                         continue; // the fail-stop, its own test below
                     }
-                    let waits = class == Some(FsyncClass::Always) && read.is_write();
-                    let gate = ApplyGate::open(&book, CellId(0), read).expect("room");
-                    match gate.settle(staged) {
-                        Some((seq, ticket)) => {
-                            assert!(waits && staged == Some(seq), "{case}: settled to a wait");
-                            drop(ticket);
-                        }
-                        None => assert!(!(waits && staged.is_some()), "{case}: no wait"),
-                    }
-                    let deques = book.deques.borrow();
-                    let index = deques.index(CellId(0));
-                    assert!(deques.deques[index].is_empty(), "{case}: the before-state");
-                    drop(deques);
-                    let client = ApplyGate::client(read).settle(staged);
-                    assert_eq!(client.is_some(), waits && staged.is_some(), "{case}: a client");
+                    let settled = ApplyGate::on_watermark(read).settle(staged).map(|(seq, _)| seq);
+                    let waits = always && read.is_write();
+                    assert_eq!(settled, staged.filter(|_| waits), "{case}");
                 }
             }
         }
@@ -2207,34 +2051,28 @@ mod parked_tests {
     #[should_panic(expected = "a staged `always` write's gate waits")]
     fn a_staged_always_reading_that_is_not_a_write_stops_the_cell() {
         let read = NsApplyRead { meta: lookup(b"GET"), class: Some(FsyncClass::Always) };
-        let _ = ApplyGate::client(read).settle(Some(1));
+        let _ = ApplyGate::on_watermark(read).settle(Some(1));
     }
 
-    /// The gated deque (ADR-0177 D3, D6): an open slot waits for nothing,
-    /// fills with its verdict or is released by its ticket's drop; the
-    /// watermark publishes each origin's covered fronts in `seq` order and
-    /// stops at an open slot; the smallest uncovered front is the one
-    /// awaited; a budget ends a pass with the rest left.
+    /// The gated deque (ADR-0177 D3, ADR-0255 D6): the watermark publishes
+    /// each origin's covered fronts in `seq` order; the smallest uncovered
+    /// front is the one awaited; a budget ends a pass with the rest left.
     #[test]
     fn gated_verdicts_publish_under_the_watermark_in_seq_order() {
         let book = book(3, 4);
-        let first = GatedBook::open(&book, CellId(0)).expect("room");
-        assert!(!book.waits(), "an open slot is its apply's, still running");
-        first.fill(verdict(5, 10));
-        GatedBook::open(&book, CellId(2)).expect("room").fill(verdict(3, 7));
-        let running = GatedBook::open(&book, CellId(0)).expect("room");
-        assert_eq!(book.node.fabric_parked_bytes.get(), 17, "an open slot is no bytes");
+        book.settle(CellId(0), verdict(5, 10));
+        book.settle(CellId(2), verdict(3, 7));
+        assert_eq!(book.node.fabric_parked_bytes.get(), 17);
         let mut sent = Vec::new();
         let (published, pending) = book.take_covered(4, 1_024, |to, v| sent.push((to.0, v.seq)));
         assert_eq!((published, pending, sent.as_slice()), (1, Some(5), &[(2u16, 3u64)][..]));
         let (published, pending) = book.take_covered(9, 1_024, |to, v| sent.push((to.0, v.seq)));
-        assert_eq!((published, pending), (1, None), "the open slot holds origin 0's queue");
+        assert_eq!((published, pending), (1, None));
         assert_eq!(sent, [(2, 3), (0, 5)]);
-        drop(running);
         assert!(!book.waits());
         assert_eq!(book.node.fabric_parked_bytes.get(), 0);
         for seq in [10, 11, 12] {
-            GatedBook::open(&book, CellId(2)).expect("room").fill(verdict(seq, 1));
+            book.settle(CellId(2), verdict(seq, 1));
         }
         let (published, _) = book.take_covered(u64::MAX, 2, |_, _| {});
         assert_eq!(published, 2, "the budget ends the pass");
@@ -2243,104 +2081,32 @@ mod parked_tests {
         assert_eq!(book.node.fabric_parked_refused.get(), 0);
     }
 
-    /// One origin's slot in the model: open under its ticket's number, or a
-    /// verdict's `seq` and bytes.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Slot {
-        Open(u32),
-        Verdict(u64, u64),
+    /// A verdict settled behind one of a later record (a lane's `MSET` whose
+    /// last pair waited while the pump staged another connection's write)
+    /// takes the later record's `seq`: the deque stays in `seq` order, and
+    /// both leave at the watermark that covers both.
+    #[test]
+    fn a_verdict_settled_behind_a_later_record_waits_for_both() {
+        let book = book(3, 4);
+        for seq in [9, 5, 7] {
+            book.settle(CellId(0), verdict(seq, 1));
+        }
+        let mut sent = Vec::new();
+        let pass = book.take_covered(8, 1_024, |_, v| sent.push((v.token.0, v.seq)));
+        assert_eq!(pass, (0, Some(9)));
+        let pass = book.take_covered(9, 1_024, |_, v| sent.push((v.token.0, v.seq)));
+        assert_eq!((pass, sent), ((3, None), vec![(9, 9), (5, 9), (7, 9)]), "gated-seq-unordered");
     }
 
-    /// A seeded history of tickets opened, filled and dropped over three
-    /// origins at `d` = 8 (the plain build's cap: the credits), against one
-    /// `VecDeque` per origin: after every step each deque equals its model,
-    /// the gauge is the model's verdict bytes, and each pass publishes the
-    /// model's covered fronts. A ticket dropped at any step releases its
-    /// slot, so the origin's next open is not refused for it.
+    /// An origin holds at most its credits un-replied, and the deque holds as
+    /// many: a verdict past them stops the cell, never leaves an effect with
+    /// no reply.
     #[test]
-    fn a_seeded_history_of_tickets_keeps_each_origin_at_its_model() {
-        let origins = [CellId(0), CellId(2), CellId(3)];
-        for seed in 0..32 {
-            let book = book(4, 8);
-            let mut model: [VecDeque<Slot>; 3] = Default::default();
-            let mut tickets: [Option<GatedTicket>; 3] = Default::default();
-            let mut numbers = [0u32; 3];
-            let (mut seq, mut watermark, mut refused) = (0u64, 0u64, 0u64);
-            let mut rng = SplitMix64::new(seed);
-            for _ in 0..600 {
-                let at = rng.next_below(3) as usize;
-                match rng.next_below(5) {
-                    0 | 1 if tickets[at].is_none() => {
-                        let opened = GatedBook::open(&book, origins[at]);
-                        assert_eq!(opened.is_ok(), model[at].len() < 8, "seed {seed}");
-                        match opened {
-                            Ok(ticket) => {
-                                model[at].push_back(Slot::Open(numbers[at]));
-                                numbers[at] = numbers[at].wrapping_add(1);
-                                tickets[at] = Some(ticket);
-                            }
-                            Err(ParkedFull) => refused += 1,
-                        }
-                    }
-                    2 => {
-                        if let Some(ticket) = tickets[at].take() {
-                            seq += 1;
-                            let bytes = 1 + rng.next_below(64);
-                            ticket.fill(verdict(seq, bytes as usize));
-                            *model[at].back_mut().expect("its slot") = Slot::Verdict(seq, bytes);
-                        }
-                    }
-                    3 => {
-                        if let Some(ticket) = tickets[at].take() {
-                            drop(ticket);
-                            assert!(matches!(model[at].pop_back(), Some(Slot::Open(_))));
-                        }
-                    }
-                    _ => {
-                        watermark += rng.next_below(4);
-                        let mut sent = Vec::new();
-                        let _ = book.take_covered(watermark, usize::MAX, |to, v| {
-                            sent.push((to, v.seq));
-                        });
-                        let mut expected = Vec::new();
-                        for (index, queue) in model.iter_mut().enumerate() {
-                            while let Some(&Slot::Verdict(front, _)) = queue.front()
-                                && front <= watermark
-                            {
-                                expected.push((origins[index], front));
-                                queue.pop_front();
-                            }
-                        }
-                        sent.sort_unstable();
-                        expected.sort_unstable();
-                        assert_eq!(sent, expected, "seed {seed}: the pass's published set");
-                    }
-                }
-                let deques = book.deques.borrow();
-                for (index, queue) in model.iter().enumerate() {
-                    let held: Vec<Slot> = deques.deques[deques.index(origins[index])]
-                        .iter()
-                        .map(|slot| match slot {
-                            Gated::Open { ticket } => Slot::Open(*ticket),
-                            Gated::Verdict(v) => Slot::Verdict(v.seq, v.parked_bytes()),
-                        })
-                        .collect();
-                    assert_eq!(held, Vec::from(queue.clone()), "seed {seed}: origin {index}");
-                }
-                let bytes: u64 = model
-                    .iter()
-                    .flatten()
-                    .map(|slot| if let Slot::Verdict(_, b) = slot { *b } else { 0 })
-                    .sum();
-                assert_eq!(book.node.fabric_parked_bytes.get(), bytes, "seed {seed}: the gauge");
-                let waits = model.iter().flatten().any(|slot| matches!(slot, Slot::Verdict(..)));
-                assert_eq!(book.waits(), waits, "seed {seed}");
-            }
-            drop(tickets);
-            let _ = book.take_covered(u64::MAX, usize::MAX, |_, _| {});
-            assert!(!book.waits(), "seed {seed}");
-            assert_eq!(book.node.fabric_parked_bytes.get(), 0, "seed {seed}");
-            assert_eq!(book.node.fabric_parked_refused.get(), refused, "seed {seed}");
+    #[should_panic(expected = "gated-verdict-unheld")]
+    fn a_verdict_past_the_origins_credits_stops_the_cell() {
+        let book = book(3, 2);
+        for seq in 1..=3 {
+            book.settle(CellId(0), verdict(seq, 1));
         }
     }
 }

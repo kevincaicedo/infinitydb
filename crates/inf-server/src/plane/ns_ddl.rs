@@ -344,10 +344,10 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     // totality is asserted by a table-iterating test.
     let keyspace_level = keyspace_level(meta, argv);
     if !keyspace_level && shared.store.borrow().is_tiered(ns) {
-        let gate = ApplyGate::client(NsApplyRead::new(meta, class));
+        let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
         match tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate).await {
             tiered::TieredReply::Done(reply) => pending.push_back(PendingReply::Done(reply)),
-            tiered::TieredReply::Gated { reply, seq, gate: ClientAck } => {
+            tiered::TieredReply::Gated { reply, seq, gate: Watermark } => {
                 shared
                     .durable
                     .borrow_mut()
@@ -419,7 +419,8 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     };
     #[cfg(feature = "doc")]
     shared.end_bracket(ns, begun);
-    if let Some((seq, ClientAck)) = ApplyGate::client(NsApplyRead::new(meta, class)).settle(staged)
+    if let Some((seq, Watermark)) =
+        ApplyGate::on_watermark(NsApplyRead::new(meta, class)).settle(staged)
     {
         shared.durable.borrow_mut().as_mut().expect("staged above").note_gated_ack();
         pending.push_back(PendingReply::Durable { seq, reply });

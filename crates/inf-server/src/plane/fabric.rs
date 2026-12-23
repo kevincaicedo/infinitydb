@@ -180,17 +180,8 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 staged.push((from, token, StagedReply::Int(n)));
                 return;
             }
-            // An `always` write's verdict waits on the watermark, so its
-            // slot is published before the apply's first effect (ADR-0177
-            // D6): no step after an effect can be refused.
             let read = NsApplyRead::of(shared, NsId(ns), argv);
-            let gate = match shared.gate_open(from, read) {
-                Ok(gate) => gate,
-                Err(ParkedFull) => {
-                    staged.push((from, token, StagedReply::Refused));
-                    return;
-                }
-            };
+            let gate = ApplyGate::on_watermark(read);
             let start = scratch.len();
             let reply = scratch.open();
             let (outcome, opened) =
@@ -207,13 +198,14 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 return;
             }
             match outcome {
-                NsApplyOutcome::Gated(seq, ticket) => {
+                // An `always` write's verdict waits on the watermark: the
+                // `gated` task publishes it.
+                NsApplyOutcome::Gated(seq) => {
                     let verdict = GatedVerdict::new(shared, token, seq, reply.detach());
-                    ticket.fill(verdict);
+                    shared.gated.settle(from, verdict);
                 }
                 NsApplyOutcome::Reply => {
-                    // The error, or a reply not gated, leaves at once: its
-                    // slot was released at the apply's settle.
+                    // The error, or a reply not gated, leaves at once.
                     let outcome = reply.outcome();
                     staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
                 }

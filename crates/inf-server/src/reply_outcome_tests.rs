@@ -309,6 +309,33 @@ fn tiered_namespace(cells: &Cells) {
     }
 }
 
+/// ADR-0083 D1, ADR-0255 D1: an origin's flat durable apply waits behind the
+/// one its pump holds. The pump has taken that one, so the queue is empty and
+/// only the pump's flag says that it applies; a pump that is parked with
+/// nothing queued diverts nothing.
+#[test]
+fn a_flat_apply_waits_behind_the_one_its_pump_holds() {
+    let cells = Cells::new();
+    let (origin, ns) = (CellId(1), TIERED);
+    let shared = &cells.planes[0].shared;
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let spec = NsSpec {
+        id: ns,
+        name: b"flat".to_vec(),
+        mode: NsMode::Durable,
+        fsync: Some(inf_store::FsyncClass::Everysec),
+        policy: None,
+        maxmemory: None,
+        tier: None,
+        path_entries_max: None,
+    };
+    shared.store.borrow_mut().ns_create(spec, &census).expect("a fresh flat namespace");
+    shared.ns_pump_parked.borrow_mut()[1] = true;
+    assert!(!shared.diverts_to_pump(origin, ns), "a parked pump holds nothing");
+    shared.ns_pump_parked.borrow_mut()[1] = false;
+    assert!(shared.diverts_to_pump(origin, ns), "divert-passed-the-pump");
+}
+
 /// Makes `key`'s record cold in `shared`'s tiered table, then overwrites
 /// it through the shadow path, the store's own sequence: the watermarks
 /// are advanced past the record as a flush would advance them (no flush
@@ -447,8 +474,7 @@ fn reply_outcome_tiered_scan_refusal_is_the_reply() {
     let meta = lookup(leg[0]).expect("a registered command");
     let class = peer.store.borrow().ns_fsync_class(TIERED);
     let origin = ExecOrigin::Fabric(CellId(0));
-    let gate =
-        peer.gate_open(CellId(0), NsApplyRead::new(meta, class)).expect("a read opens no slot");
+    let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
     let own = tiered::dispatch_tiered(peer, origin, TIERED, meta, leg, Protocol::Resp2, gate);
     let tiered::TieredReply::Done(expected) = cells.drive(own, no_answer) else {
         panic!("a read is never gated on a durable write");

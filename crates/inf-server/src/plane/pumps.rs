@@ -85,21 +85,13 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         apply_flat_one(shared, from, item, &argv, read).await;
         return;
     }
-    // The verdict's slot before the tiered apply's first effect, its ticket
-    // held across the cold reads (ADR-0177 D6).
-    let gate = match shared.gate_open(from, read) {
-        Ok(gate) => gate,
-        Err(ParkedFull) => return refuse_parked(shared, from, item.token),
-    };
     let applied = match tiered_meta(shared, read, &argv, item.proto) {
         Ok(meta) => {
             let origin = ExecOrigin::Fabric(from);
+            let gate = ApplyGate::on_watermark(read);
             tiered::dispatch_tiered(shared, origin, item.ns, meta, &argv, item.proto, gate).await
         }
-        Err(reply) => {
-            drop(gate);
-            tiered::TieredReply::Done(reply)
-        }
+        Err(reply) => tiered::TieredReply::Done(reply),
     };
     match applied {
         tiered::TieredReply::Done(reply) => {
@@ -118,38 +110,24 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // covers `seq`, and the origin matches it by token —
         // per-connection reply order is the origin's pending-FIFO's job,
         // not this queue's.
-        tiered::TieredReply::Gated { reply, seq, gate: ticket } => {
+        tiered::TieredReply::Gated { reply, seq, gate: Watermark } => {
             shared
                 .durable
                 .borrow_mut()
                 .as_mut()
                 .expect("tiered implies the durable plane")
                 .note_gated_ack();
-            let verdict = GatedVerdict::new(shared, item.token, seq, reply);
-            ticket.fill(verdict);
+            shared.gated.settle(from, GatedVerdict::new(shared, item.token, seq, reply));
         }
     }
-}
-
-/// An op whose verdict a full gated deque refused before any effect:
-/// answered `Refused`, the cross-cell error its client reads (derived
-/// never, ADR-0177 D6).
-fn refuse_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    from: CellId,
-    token: FabricToken,
-) {
-    shared.fabric.borrow_mut().reply(from, token, &staged_outcome(&[], &StagedReply::Refused));
 }
 
 /// One fabric-origin flat-namespace apply on the pump (M4.5-S27,
 /// ADR-0083 D1): admission parks on `drained` — pacing, the same shape
 /// the local pump has always had — and on admission success execution
 /// and staging run with no await between, so apply order is the pump's
-/// FIFO. A gated `always` verdict fills the placeholder it took before
-/// that effect, for the `gated` task, exactly like the tiered arm
-/// (ADR-0082: never awaited in FIFO custody); a parked attempt gives its
-/// placeholder back before it waits. `execute_ns_owned` counts the gated
+/// FIFO. A gated `always` verdict goes to the `gated` task, exactly like
+/// the tiered arm (ADR-0082: never awaited in FIFO custody). `execute_ns_owned` counts the gated
 /// ack itself.
 async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -160,10 +138,7 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
 ) {
     let (ns, proto, token, program) = (item.ns, item.proto, item.token, item.program);
     loop {
-        let gate = match shared.gate_open(from, read) {
-            Ok(gate) => gate,
-            Err(ParkedFull) => return refuse_parked(shared, from, token),
-        };
+        let gate = ApplyGate::on_watermark(read);
         let mut reply = OpenReply::new(shared.take_reply_buf());
         let applied =
             shared.execute_ns_owned(from, argv, read, gate, proto, ns, program, reply.reply());
@@ -189,9 +164,8 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
                 shared.recycle_reply_buf(reply.into_bytes());
                 return;
             }
-            NsApplyOutcome::Gated(seq, ticket) => {
-                let verdict = GatedVerdict::new(shared, token, seq, reply);
-                ticket.fill(verdict);
+            NsApplyOutcome::Gated(seq) => {
+                shared.gated.settle(from, GatedVerdict::new(shared, token, seq, reply));
                 return;
             }
         }
