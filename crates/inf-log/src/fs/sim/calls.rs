@@ -101,12 +101,11 @@ pub enum DiskCall {
     /// exists after the call, whatever its result.
     SegmentCreate { left_file: bool },
     /// A write to a tail segment, `ROOT` or `ROOT.new`: the bytes
-    /// `[offset_bytes, end_bytes)`. `through`: a write-through. `durable`:
-    /// its bytes are durable at its completion with no barrier, true of a
-    /// write-through that succeeded over sectors a barrier had committed and
-    /// of no other write. The path logged is the first name that reaches
-    /// the inode at the call, empty when none does.
-    Write { file: DiskFile, offset_bytes: u64, end_bytes: u64, through: bool, durable: bool },
+    /// `[offset_bytes, end_bytes)`. `through`: a write-through, whose bytes
+    /// are durable at its completion where it succeeded. The path logged is
+    /// the first name that reaches the inode at the call, empty when none
+    /// does.
+    Write { file: DiskFile, offset_bytes: u64, end_bytes: u64, through: bool },
     /// A data barrier on a file of a family (`sync_data`, the driver's
     /// `fdatasync` on a file fd), logged at its end: every write made before
     /// it was sent is durable. `left_bytes` spans, from the first to past the
@@ -680,7 +679,6 @@ mod tests {
             offset_bytes,
             end_bytes,
             through,
-            durable: false,
         };
         let ok = |call, path: &Path| entry(call, path, CallResult::Ok, Some(mark));
         let expected = vec![
@@ -746,13 +744,8 @@ mod tests {
         disk.remove_file(&image).expect("remove");
         disk.remove_file(&other).expect("remove");
         let ok = |call, path: &Path| entry(call, path, CallResult::Ok, None);
-        let write = |file, end_bytes| DiskCall::Write {
-            file,
-            offset_bytes: 0,
-            end_bytes,
-            through: false,
-            durable: false,
-        };
+        let write =
+            |file, end_bytes| DiskCall::Write { file, offset_bytes: 0, end_bytes, through: false };
         let expected = vec![
             ok(write(DiskFile::Root, 5), &root),
             ok(DiskCall::Sync { file: DiskFile::Root, left_bytes: None }, &root),
@@ -786,30 +779,6 @@ mod tests {
         assert!(disk.remove_file(&made).is_err(), "the disk is dead");
         assert!(disk.create_meta(&log.join("ckpt-000001.ick.new")).is_err(), "dead");
         assert!(from.peek().is_empty(), "a refused call leaves no entry: {:?}", from.peek());
-    }
-
-    /// A write-through's entry says whether its bytes are durable: over
-    /// sectors no barrier committed they are not, and a cut can take them.
-    #[test]
-    fn a_write_through_into_a_hole_is_not_logged_durable() {
-        let disk = SimDisk::new();
-        let log = Path::new("shard-0/log");
-        disk.create_dir_all(log).expect("dirs");
-        let mut file = disk.create_segment(&log.join("seg-000001.ilog"), 1024).expect("create");
-        let fd = file.raw_fd().expect("a file handle has an fd");
-        let at = inf_foundation::FileOffset::new(0).expect("an offset in range");
-        let mut calls = disk.call_cursor();
-        let mut durable = || match calls.take().last().map(|entry| entry.call) {
-            Some(DiskCall::Write { through: true, durable, .. }) => durable,
-            other => panic!("no write-through logged: {other:?}"),
-        };
-        disk.driver_write_through(fd, at, &[7; 512]).expect("into a hole");
-        assert!(!durable(), "no barrier committed the sector");
-        file.sync_data().expect("barrier");
-        disk.driver_write_through(fd, at, &[8; 512]).expect("over the committed sector");
-        assert!(durable(), "the sector's mapping is committed");
-        disk.driver_write_through(fd, at, &[9; 1024]).expect("one sector past it");
-        assert!(!durable(), "half of it is a hole");
     }
 
     /// A barrier an armed fault fails is logged with its error, and what it

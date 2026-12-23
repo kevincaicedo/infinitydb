@@ -83,11 +83,10 @@
 //! full `written` coverage of the file's length at its preallocation
 //! target — the `st_blocks × 512 ≥ st_size` fact the std tier reads — so
 //! a torn zero-fill (full length, holes underneath) reads `false` here
-//! as it does on the device. A write-through persists only the sectors
-//! whose mapping is committed; into a hole it is a plain write (the
-//! extent commit no barrier delivered — ADR-0086's "FUA on an unwritten
-//! extent" hazard), so a rotor that *assumes* pre-zeroing loses acked
-//! frames at the cut and the durability oracle catches it.
+//! as it does on the device. A write-through is durable at completion with
+//! its own mapping (ADR-0253 D3), as `RWF_DSYNC` on a direct write is. Into
+//! a hole it costs an extent commit and loses nothing, so what a rotor that
+//! *assumes* pre-zeroing shows is a count, [`SimDisk::throughs_unmapped`].
 //!
 //! **Per-file faults** (F-L04-02): [`SimDisk::inject`] arms `EIO` on the
 //! next `n` reads or writes of one file — the single-op device failure
@@ -509,8 +508,8 @@ struct Inode {
     sector: u64,
     /// Sectors backed by written storage in the OS view (`st_blocks`).
     written: SectorMap,
-    /// Sectors whose mapping a barrier or a cut committed: the only ones
-    /// a write-through persists without a barrier (ADR-0119 D1).
+    /// Sectors whose mapping a barrier, a write-through or a cut committed
+    /// (ADR-0253 D1).
     committed: SectorMap,
     /// Per-file faults armed (F-L04-02): the next `n` reads / writes on
     /// this inode answer `EIO` and touch nothing.
@@ -608,9 +607,9 @@ impl Inode {
         (offset / self.sector, end.div_ceil(self.sector))
     }
 
-    /// Whether a barrier or a cut committed the mapping of every sector of
-    /// `[offset, end)`: the bytes a write-through there made durable. None is
-    /// while a truncate waits for its barrier.
+    /// Whether the mapping of every sector of `[offset, end)` is committed, so
+    /// that a write-through there commits no extent of its own. None is while
+    /// a truncate waits for its barrier.
     fn maps(&self, offset: u64, end: u64) -> bool {
         if self.pending.truncated() {
             return false;
@@ -621,15 +620,20 @@ impl Inode {
 
     /// The disk's `issued`th effect: bytes in the page cache.
     fn write(&mut self, issued: u64, offset: u64, data: &[u8]) {
-        let offset_usize = usize::try_from(offset).expect("offset fits usize");
-        let end = offset_usize + data.len();
+        self.show(offset, data);
+        self.pending.write(issued, offset, data.to_vec());
+    }
+
+    /// Puts bytes in the OS view, with the storage behind them.
+    fn show(&mut self, offset: u64, data: &[u8]) {
+        let from = usize::try_from(offset).expect("offset fits usize");
+        let end = from + data.len();
         if end > self.os.len() {
             self.os.resize(end, 0);
         }
-        self.os[offset_usize..end].copy_from_slice(data);
+        self.os[from..end].copy_from_slice(data);
         let (first, last) = self.sectors(offset, end as u64);
         self.written.set_range(first, last);
-        self.pending.write(issued, offset, data.to_vec());
     }
 
     /// The disk's `issued`th effect: the file's length. The OS view honors it
@@ -643,56 +647,6 @@ impl Inode {
         // A shrink deallocates in the OS view; a grow is a hole.
         let (_, keep) = self.sectors(0, len);
         self.written.truncate(keep);
-    }
-
-    /// Write-through (ADR-0086 D8, ADR-0119 D1): per sector, the bytes
-    /// whose mapping is committed are durable at completion; the rest
-    /// ride the cut like a plain write — a FUA write into a hole is data
-    /// the device holds under a mapping no barrier committed, and so is any
-    /// write behind a truncate that waits for its barrier.
-    fn write_through(&mut self, issued: u64, offset: u64, data: &[u8]) {
-        if self.pending.truncated() {
-            return self.write(issued, offset, data);
-        }
-        let range_end = offset + data.len() as u64;
-        let (first, last) = self.sectors(offset, range_end);
-        let mut at = first;
-        while at < last {
-            let committed = self.committed.contains(at);
-            let mut run_end = at + 1;
-            while run_end < last && self.committed.contains(run_end) == committed {
-                run_end += 1;
-            }
-            let from = (at * self.sector).max(offset);
-            let to = (run_end * self.sector).min(range_end);
-            let piece = &data[(from - offset) as usize..(to - offset) as usize];
-            if committed {
-                self.through_committed(from, piece);
-            } else {
-                self.write(issued, from, piece);
-            }
-            at = run_end;
-        }
-    }
-
-    /// The durable half of a write-through: lands in both layers, and any
-    /// earlier pending write overlapping the range is trimmed — on media
-    /// the FUA-acknowledged bytes are the newest content of those sectors
-    /// and a superseded cached write cannot land over them later.
-    fn through_committed(&mut self, offset: u64, data: &[u8]) {
-        let offset_usize = usize::try_from(offset).expect("offset fits usize");
-        let end = offset_usize + data.len();
-        if end > self.os.len() {
-            self.os.resize(end, 0);
-        }
-        self.os[offset_usize..end].copy_from_slice(data);
-        if end > self.durable.len() {
-            self.durable.resize(end, 0);
-        }
-        self.durable[offset_usize..end].copy_from_slice(data);
-        let (first, last) = self.sectors(offset, end as u64);
-        self.written.set_range(first, last);
-        self.pending.supersede(offset, end as u64);
     }
 }
 
@@ -826,6 +780,8 @@ struct DiskState {
     stall: Option<StallModel>,
     /// Per-file faults consumed (F-L04-02): the engagement witness.
     faults_fired: u64,
+    /// Write-throughs whose mapping was not all committed ([`Inode::maps`]).
+    throughs_unmapped: u64,
     /// `Some`: the barriers its scope admits, on files whose name its
     /// predicate accepts, are held by the driver until the hold lifts
     /// ([`SimDisk::hold_syncs`], [`SimDisk::hold_barriers`]).
@@ -928,12 +884,7 @@ impl DiskState {
         let result = self.write_inode(open, offset, data, through);
         if let Some((path, file)) = self.logged_name(open).filter(|(_, file)| file.logs_writes()) {
             let end_bytes = offset.saturating_add(data.len() as u64);
-            // A write-through into sectors no barrier committed is a plain
-            // write until one does (ADR-0119 D1).
-            let durable = through
-                && result.is_ok()
-                && self.inodes.get(&open.ino).is_some_and(|ino| ino.maps(offset, end_bytes));
-            let call = DiskCall::Write { file, offset_bytes: offset, end_bytes, through, durable };
+            let call = DiskCall::Write { file, offset_bytes: offset, end_bytes, through };
             self.calls.record(call, &path, CallResult::of(&result));
         }
         result
@@ -959,6 +910,9 @@ impl DiskState {
             return Err(eio());
         }
         if through {
+            if !inode.maps(offset, offset + data.len() as u64) {
+                self.throughs_unmapped += 1;
+            }
             inode.write_through(issued, offset, data);
         } else {
             inode.write(issued, offset, data);
@@ -1175,6 +1129,17 @@ impl SimDisk {
     #[must_use]
     pub fn write_reorder_armed(&self) -> bool {
         self.state.borrow().stall.as_ref().is_some_and(|m| m.cfg.opens_write_reorder_window())
+    }
+
+    /// Write-throughs that committed an extent of their own: over a hole, a
+    /// zero-fill no barrier has ended on, or behind a truncate that waits.
+    /// Each is durable and costs the device a journal commit. A rotor writes
+    /// through behind its fill's barrier, so it makes none, but for a segment
+    /// a boot resumes in after a kill (no cut) ahead of that barrier
+    /// (ADR-0253 D4).
+    #[must_use]
+    pub fn throughs_unmapped(&self) -> u64 {
+        self.state.borrow().throughs_unmapped
     }
 
     /// Driver ops that named a closed file descriptor (the state's
@@ -2687,14 +2652,13 @@ mod model_tests {
                     5 => {
                         let off = rng.next_below(8192);
                         let len = 1 + rng.next_below(2048);
-                        for byte in (off..off + len).filter(|&byte| inode.maps(byte, byte + 1)) {
-                            let byte = byte as usize;
-                            for (_, image) in &mut sent {
-                                image.resize(image.len().max(byte + 1), 0);
-                                image[byte] = 0xA5;
-                            }
+                        let (from, to) = (off as usize, (off + len) as usize);
+                        for (_, image) in &mut sent {
+                            image.resize(image.len().max(to), 0);
+                            image[from..to].fill(0xA5);
                         }
                         inode.write_through(issued, off, &vec![0xA5; len as usize]);
+                        assert!(inode.durable[from..to].iter().all(|&b| b == 0xA5), "{at}");
                         issued += 1;
                     }
                     6 => {

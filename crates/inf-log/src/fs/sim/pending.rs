@@ -34,6 +34,9 @@ enum Effect {
     Extend { end: u64 },
     /// `ftruncate`: the length in the journal, not yet committed.
     Truncate { len: u64 },
+    /// A write-through made while a truncate waits: durable at once, and put
+    /// again over that truncate where a barrier or a cut commits it.
+    Through { offset: u64, data: Vec<u8> },
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +70,10 @@ impl Pending {
         self.push(issued, Effect::Write { offset, data });
     }
 
+    pub(super) fn through(&mut self, issued: u64, offset: u64, data: Vec<u8>) {
+        self.push(issued, Effect::Through { offset, data });
+    }
+
     /// Whether a truncate waits for a barrier.
     pub(super) fn truncated(&self) -> bool {
         self.effects.iter().any(|held| matches!(held.effect, Effect::Truncate { .. }))
@@ -77,7 +84,7 @@ impl Pending {
     pub(super) fn volatile_span(&self) -> Option<(u64, u64)> {
         let spans = self.effects.iter().filter_map(|held| match &held.effect {
             Effect::Write { offset, data } => Some((*offset, offset + data.len() as u64)),
-            Effect::Extend { .. } | Effect::Truncate { .. } => None,
+            Effect::Extend { .. } | Effect::Truncate { .. } | Effect::Through { .. } => None,
         });
         spans.reduce(|hull, span| (hull.0.min(span.0), hull.1.max(span.1)))
     }
@@ -119,7 +126,7 @@ impl Pending {
 }
 
 /// The durable half of a file: its bytes and length, and the sectors whose
-/// mapping survives a cut (ADR-0119 D1).
+/// mapping survives a cut (ADR-0253 D1).
 struct Medium<'a> {
     bytes: &'a mut Vec<u8>,
     committed: &'a mut SectorMap,
@@ -146,6 +153,24 @@ impl Medium<'_> {
 }
 
 impl Inode {
+    /// A write-through, the `RWF_DSYNC` of the drivers: at its completion its
+    /// bytes are durable with their own mapping and the length that reaches
+    /// them, over a hole as over a block a barrier committed, and nothing
+    /// beside them is (ADR-0253 D3).
+    pub(super) fn write_through(&mut self, issued: u64, offset: u64, data: &[u8]) {
+        let end = offset + data.len() as u64;
+        self.show(offset, data);
+        // On media these are the range's newest bytes: no earlier cached
+        // write lands over them.
+        self.pending.supersede(offset, end);
+        let behind_a_truncate = self.pending.truncated();
+        let (mut medium, pending) = self.medium();
+        medium.write(offset, data);
+        if behind_a_truncate {
+            pending.through(issued, offset, data.to_vec());
+        }
+    }
+
     /// The file's durable half beside its uncommitted effects.
     fn medium(&mut self) -> (Medium<'_>, &mut Pending) {
         let medium = Medium {
@@ -175,14 +200,24 @@ impl Inode {
                     }
                 }
                 Effect::Truncate { len } => medium.truncate(len),
+                Effect::Through { offset, data } => medium.write(offset, &data),
             }
+        }
+        // A truncate of the barrier's was issued before these bytes.
+        for held in &pending.effects {
+            if let Effect::Through { offset, data } = &held.effect {
+                medium.write(*offset, data);
+            }
+        }
+        if !pending.truncated() {
+            pending.effects.retain(|held| !matches!(held.effect, Effect::Through { .. }));
         }
     }
 
     /// The power cut: a seeded prefix of the truncates survives, as the
-    /// journal's order leaves them; the writes land in a seeded permutation,
-    /// a survival coin per sector, none past a surviving truncate issued
-    /// after it.
+    /// journal's order leaves them, each write-through made since on top; the
+    /// writes land in a seeded permutation, a survival coin per sector, none
+    /// past a surviving truncate issued after it.
     pub(super) fn cut(&mut self, rng: &mut SplitMix64) {
         let effects = std::mem::take(&mut self.pending.effects);
         let mut writes: Vec<(usize, u64, &[u8])> = Vec::new();
@@ -191,7 +226,7 @@ impl Inode {
             match &held.effect {
                 Effect::Write { offset, data } => writes.push((at, *offset, data)),
                 Effect::Truncate { len } => truncates.push((at, *len)),
-                Effect::Extend { .. } => {}
+                Effect::Extend { .. } | Effect::Through { .. } => {}
             }
         }
         for i in (1..writes.len()).rev() {
@@ -203,8 +238,14 @@ impl Inode {
         if !truncates.is_empty() {
             let survived = rng.next_below(truncates.len() as u64 + 1) as usize;
             truncates.truncate(survived);
-            for &(_, len) in &truncates {
-                medium.truncate(len);
+            for (at, held) in effects.iter().enumerate() {
+                match &held.effect {
+                    Effect::Truncate { len } if truncates.iter().any(|kept| kept.0 == at) => {
+                        medium.truncate(*len);
+                    }
+                    Effect::Through { offset, data } => medium.write(*offset, data),
+                    Effect::Truncate { .. } | Effect::Write { .. } | Effect::Extend { .. } => {}
+                }
             }
         }
         for (issued_at, offset, data) in writes {

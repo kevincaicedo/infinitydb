@@ -1305,8 +1305,8 @@ impl TraceWriter {
     fn kinds_owed(&self, disk: &SimDisk, call: &LoggedCall) -> Vec<&'static str> {
         let ok = call.result == CallResult::Ok;
         match call.call {
-            DiskCall::Write { file, durable, .. } => match file {
-                DiskFile::Segment if durable && ok => vec!["tail-write", "tail-sync"],
+            DiskCall::Write { file, through, .. } => match file {
+                DiskFile::Segment if through && ok => vec!["tail-write", "tail-sync"],
                 DiskFile::Segment => vec!["tail-write"],
                 DiskFile::Root => vec!["root-write"],
                 DiskFile::RootStaging => vec!["snap-write"],
@@ -1424,13 +1424,13 @@ impl TraceWriter {
     ) {
         let result = outcome(call.result);
         match call.call {
-            DiskCall::Write { file, offset_bytes, end_bytes, durable, .. } => {
+            DiskCall::Write { file, offset_bytes, end_bytes, through } => {
                 let length = Some(end_bytes.saturating_sub(offset_bytes));
                 let (offset, edits) = (Some(offset_bytes), Vec::new());
                 match file {
                     DiskFile::Segment => {
                         let span = Span { begin: offset_bytes, end: end_bytes };
-                        self.tail_write((at, call), span, durable, tails);
+                        self.tail_write((at, call), span, through, tails);
                     }
                     DiskFile::Root => {
                         self.root_write(disk, call, result, (offset_bytes, end_bytes))
@@ -1488,17 +1488,16 @@ impl TraceWriter {
     }
 
     /// A tail write's line, with the places it brought into the file. A
-    /// write the disk logged durable is its own barrier, so that line
-    /// follows. No line is written, and one is owed, for a write through an
-    /// fd whose file has no name left, one over bytes an earlier write of
-    /// this take wrote, one into a file that cannot be read, one whose bytes
-    /// the tail's reader refuses, and one that brings a record no command
-    /// sent.
+    /// write-through is its own barrier, so that line follows. No line is
+    /// written, and one is owed, for a write through an fd whose file has no
+    /// name left, one over bytes an earlier write of this take wrote, one
+    /// into a file that cannot be read, one whose bytes the tail's reader
+    /// refuses, and one that brings a record no command sent.
     fn tail_write(
         &mut self,
         (at, call): (usize, &LoggedCall),
         span: Span,
-        durable: bool,
+        through: bool,
         tails: &mut BTreeMap<u32, TailNow>,
     ) {
         let result = outcome(call.result);
@@ -1511,7 +1510,7 @@ impl TraceWriter {
             self.take_spans.push((segment, span));
             let file = self.tail.files.entry(segment).or_default();
             file.path.clone_from(&call.path);
-            file.wrote(span, durable);
+            file.wrote(span, through);
             if span.begin < file.read_to {
                 file.read_to = span.begin;
                 self.tail.forget(segment, |_, placed| placed.frame.end > span.begin);
@@ -1525,7 +1524,7 @@ impl TraceWriter {
         }
         let end = places.last().copied().unwrap_or(self.tail.written_end());
         self.push(Observation::TailWrite { segment, end, result, places });
-        if durable && result == Outcome::Ok {
+        if through && result == Outcome::Ok {
             let end = self.tail.durable_end();
             self.push(Observation::TailSync { segment, end, result });
         }
