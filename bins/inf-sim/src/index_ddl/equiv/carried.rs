@@ -12,7 +12,8 @@
 //!   boot is another run of the node (ADR-0231 D5).
 //!
 //! The eviction arm cuts nothing: its cursors resume in the run that issued
-//! them, every one exactly.
+//! them, every one exactly, under a clause of its own, `kept-cursor`, so a red
+//! or a count of the cut's is never this arm's.
 
 use std::collections::BTreeMap;
 
@@ -22,9 +23,9 @@ use inf_store::{IndexId, NsId};
 use super::{
     Asked, CELLS, CUT_SEEDS_JUDGED, Clients, INDEXES, Index, Item, LOADING, Life, MiniClient, Node,
     PAGES_MAX, Page, Probe, Quiet, Row, Run, SHARD_SEEDS_JUDGED, Typed, bulk_text, evicts,
-    items_fault, lossy, serves, truth, violation,
+    items_fault, lossy, served, serves, truth, violation,
 };
-use crate::ql_dst::lines::{Class, allowed, line_of};
+use crate::ql_dst::lines::{Class, Line, allowed, line_of};
 
 /// What the lives' cuts and cursors met, one count each.
 #[derive(Clone, Copy, Debug)]
@@ -53,19 +54,19 @@ pub(super) enum Count {
 }
 
 /// Each count, its name, and the seeds of a shard past which it must have been
-/// met: a boot's timing alone decides the early page's, so none owes it.
-const COUNTS: [(Count, &str, Option<u64>); 11] = [
-    (Count::CursorsKept, "cursors_kept", Some(SHARD_SEEDS_JUDGED)),
-    (Count::EarlyRefused, "early_refused", Some(CUT_SEEDS_JUDGED)),
-    (Count::EarlyPaged, "early_paged", None),
-    (Count::ExactRests, "exact_rests", Some(SHARD_SEEDS_JUDGED)),
-    (Count::SharedKeyRests, "shared_key_rests", Some(SHARD_SEEDS_JUDGED)),
-    (Count::StaleCursors, "stale_cursors", Some(CUT_SEEDS_JUDGED)),
-    (Count::ScansRestarted, "scans_restarted", Some(SHARD_SEEDS_JUDGED)),
-    (Count::StampsRepeated, "stamps_repeated", Some(CUT_SEEDS_JUDGED)),
-    (Count::SidecarsLoaded, "sidecars_loaded", Some(SHARD_SEEDS_JUDGED)),
-    (Count::LoadedUnderStorms, "loaded_under_storms", Some(SHARD_SEEDS_JUDGED)),
-    (Count::CorpusRows, "corpus_rows", Some(CUT_SEEDS_JUDGED)),
+/// met.
+const COUNTS: [(Count, &str, u64); 11] = [
+    (Count::CursorsKept, "cursors_kept", SHARD_SEEDS_JUDGED),
+    (Count::EarlyRefused, "early_refused", CUT_SEEDS_JUDGED),
+    (Count::EarlyPaged, "early_paged", SHARD_SEEDS_JUDGED),
+    (Count::ExactRests, "exact_rests", SHARD_SEEDS_JUDGED),
+    (Count::SharedKeyRests, "shared_key_rests", SHARD_SEEDS_JUDGED),
+    (Count::StaleCursors, "stale_cursors", CUT_SEEDS_JUDGED),
+    (Count::ScansRestarted, "scans_restarted", SHARD_SEEDS_JUDGED),
+    (Count::StampsRepeated, "stamps_repeated", CUT_SEEDS_JUDGED),
+    (Count::SidecarsLoaded, "sidecars_loaded", SHARD_SEEDS_JUDGED),
+    (Count::LoadedUnderStorms, "loaded_under_storms", SHARD_SEEDS_JUDGED),
+    (Count::CorpusRows, "corpus_rows", CUT_SEEDS_JUDGED),
 ];
 
 const _: () = {
@@ -94,8 +95,7 @@ impl CutTally {
 
     /// The counts a shard owes once each, by the seeds past which it does.
     pub(super) fn of_a_shard(&self) -> impl Iterator<Item = (u64, (&'static str, u64))> {
-        let owed = COUNTS.into_iter().zip(self.0);
-        owed.filter_map(|((_, name, judged), met)| Some((judged?, (name, met))))
+        COUNTS.into_iter().zip(self.0).map(|((_, name, judged), met)| (judged, (name, met)))
     }
 
     #[cfg(test)]
@@ -268,18 +268,82 @@ fn scan_answered(run: &mut Run<'_>, node: &Node, ns: NsId, token: Stamped, reply
     violation(run, "cut-scan", text);
 }
 
-/// The truth's rows past `on` that `probe` reads in one cell's documents, by
-/// the clock of the reader they are held against: a step moves the clock at its
-/// end, past what its cells read.
+/// One request to a boot, from its sending to its answer, and what its page is
+/// held against.
+pub(super) struct Bracket<'a> {
+    index: &'a Index,
+    probe: Probe,
+    /// The row its cursor stands on, none of a fresh statement.
+    on: Option<Row>,
+    /// Every cell served the index as it was sent: no flip is left to refuse
+    /// it for.
+    ready: bool,
+    /// The clock the step's cells read: a step moves it at its end.
+    read_at: Nanos,
+    /// Each cell's rows of the request at the first step of the bracket it
+    /// served the index at, `None` before one: its leg reads no earlier.
+    before: [Option<Vec<Row>>; CELLS as usize],
+}
+
+impl<'a> Bracket<'a> {
+    pub(super) fn of(index: &'a Index, probe: Probe, on: Option<Row>) -> Bracket<'a> {
+        let (ready, read_at) = (false, Nanos(0));
+        Bracket { index, probe, on, ready, read_at, before: Default::default() }
+    }
+
+    /// The request sent, or sent again: what an earlier one could have read is
+    /// not this one's.
+    pub(super) fn sent(&mut self, node: &Node, ns: NsId) {
+        self.ready = served(node, ns, self.index);
+        self.before = Default::default();
+    }
+
+    /// A step's start, by the clock its cells read.
+    pub(super) fn step_starts(&mut self, read_at: Nanos) {
+        self.read_at = read_at;
+    }
+
+    pub(super) fn step_ends(&mut self, node: &Node, ns: NsId) {
+        let Bracket { index, probe, on, read_at, before, .. } = self;
+        for (cell, before) in before.iter_mut().enumerate() {
+            if before.is_none() && serves(node, cell, ns, index) {
+                *before = Some(rest_of(node, (ns, cell), (index, probe, on.as_ref()), *read_at));
+            }
+        }
+    }
+
+    /// Whether `line` may answer the request: not ready, only where a cell did
+    /// not serve the index as it was sent.
+    pub(super) fn admits(&self, line: Line) -> bool {
+        !(self.ready && matches!(line, Line::NotReady(_)))
+    }
+
+    /// Whether every cell served the index at some step of the bracket.
+    pub(super) fn served(&self) -> bool {
+        self.before.iter().all(Option::is_some)
+    }
+
+    /// Whether `page`, answered by `now`, is the head of the request's rows.
+    pub(super) fn holds(&self, node: &Node, ns: NsId, page: &Page, now: Nanos) -> bool {
+        let of = (self.index, &self.probe, self.on.as_ref());
+        let after = (0..self.before.len()).map(|cell| rest_of(node, (ns, cell), of, now));
+        let before: Option<Vec<_>> = self.before.iter().cloned().collect();
+        before.is_some_and(|before| is_the_rests_head(node, page, &merged(before), &merged(after)))
+    }
+}
+
+/// The truth's rows that `probe` reads in one cell's documents, those past `on`
+/// where a cursor stands on it, by the clock of the reader they are held
+/// against: a step moves the clock at its end, past what its cells read.
 fn rest_of(
     node: &Node,
     (ns, cell): (NsId, usize),
-    (index, probe, on): (&Index, &Probe, &Row),
+    (index, probe, on): (&Index, &Probe, Option<&Row>),
     read_at: Nanos,
 ) -> Vec<Row> {
     let keyspace = node.plane(cell).keyspace();
     let mut rows = truth(&keyspace, ns, index.path, index.key_type, read_at).rows;
-    rows.retain(|row| row > on && probe.reads(&row.0));
+    rows.retain(|row| on.is_none_or(|on| row > on) && probe.reads(&row.0));
     rows
 }
 
@@ -295,8 +359,6 @@ pub(super) struct BootStep<'a> {
     pub(super) ns: NsId,
     /// What the boot reads each index's binding as.
     pub(super) bindings: &'a BTreeMap<Vec<u8>, (IndexId, u64)>,
-    /// The clock its cells read.
-    pub(super) read_at: Nanos,
 }
 
 /// A cursor sent to a boot from its first step until a page or a line answers
@@ -305,19 +367,24 @@ pub(super) struct Early<'a> {
     kept: &'a Kept,
     client: MiniClient,
     sent: bool,
-    /// Each cell's rest at the first step of the bracket it served the index
-    /// at, `None` before one: its leg reads no earlier.
-    before: [Option<Vec<Row>>; CELLS as usize],
+    /// An index cursor's, none of a `.SCAN`'s.
+    bracket: Option<Bracket<'a>>,
 }
 
 impl Carried {
     /// Each cursor's first request to a boot, on a connection of its own.
     pub(super) fn early(&self, node: &mut Node) -> Vec<Early<'_>> {
-        let connected = |kept| {
+        let connected = self.kept.iter().map(|kept| {
             let client = MiniClient::connect(node, 1);
-            Early { kept, client, sent: false, before: Default::default() }
-        };
-        self.kept.iter().map(connected).collect()
+            let bracket = match &kept.reads {
+                Reads::Index { index, probe, on, .. } => {
+                    Some(Bracket::of(index, probe.clone(), Some(on.clone())))
+                }
+                Reads::Scan { .. } => None,
+            };
+            Early { kept, client, sent: false, bracket }
+        });
+        connected.collect()
     }
 
     /// The cursors whose index the boot did not read, sent before it is
@@ -361,11 +428,14 @@ impl Carried {
                     let rest = Asked { index, held: &held, texts: &quiet.texts, probe };
                     let first = rest.rows().next();
                     let shared = first.is_some_and(|row| row.0 == on.0);
-                    life.tally.cut.add(Count::ExactRests, u64::from(first.is_some()));
-                    life.tally.cut.add(Count::SharedKeyRests, u64::from(shared));
+                    // The arm that cuts nothing meets neither count: they are
+                    // the cut's.
+                    life.tally.cut.add(Count::ExactRests, u64::from(cut && first.is_some()));
+                    life.tally.cut.add(Count::SharedKeyRests, u64::from(cut && shared));
+                    let clause = if cut { "cut-cursor" } else { "kept-cursor" };
                     let wanted = rest.wanted();
-                    if let Some(items) = kept.drained(run, node, clients, "cut-cursor") {
-                        kept.judge(run, "cut-cursor", &items, &wanted);
+                    if let Some(items) = kept.drained(run, node, clients, clause) {
+                        kept.judge(run, clause, &items, &wanted);
                     }
                 }
                 Reads::Scan { token, .. } if cut => {
@@ -375,7 +445,9 @@ impl Carried {
                     kept.restarted(run, node, life, (ns, *token), &reply);
                 }
                 Reads::Scan { first, .. } => {
-                    let Some(rest) = kept.drained(run, node, clients, "cut-scan") else { return };
+                    let Some(rest) = kept.drained(run, node, clients, "kept-cursor") else {
+                        return;
+                    };
                     let mut items: Vec<Item> = first.iter().cloned().chain(rest).collect();
                     items.sort();
                     let texts = quiet.texts.values();
@@ -383,7 +455,7 @@ impl Carried {
                         .filter_map(|(key, reply)| Some((key.clone(), bulk_text(reply)?)))
                         .collect();
                     wanted.sort();
-                    kept.judge(run, "cut-scan", &items, &wanted);
+                    kept.judge(run, "kept-cursor", &items, &wanted);
                 }
             }
             if run.red() {
@@ -468,11 +540,18 @@ impl Kept {
 }
 
 impl Early<'_> {
-    pub(super) fn send(&mut self, node: &mut Node) {
-        if !self.sent {
+    /// A step's start: the cursor sent, where none is outstanding.
+    pub(super) fn send(&mut self, node: &mut Node, ns: NsId, read_at: Nanos) {
+        let sends = !std::mem::replace(&mut self.sent, true);
+        if sends {
             let Kept { statement, cursor, .. } = self.kept;
             self.client.send(node, &[b"INF.QL", statement.as_bytes(), cursor]);
-            self.sent = true;
+        }
+        if let Some(bracket) = &mut self.bracket {
+            if sends {
+                bracket.sent(node, ns);
+            }
+            bracket.step_starts(read_at);
         }
     }
 
@@ -485,46 +564,40 @@ impl Early<'_> {
         step: &BootStep<'_>,
     ) -> bool {
         let ns = step.ns;
-        if let Reads::Index { index, probe, on, .. } = &self.kept.reads {
-            for (cell, before) in self.before.iter_mut().enumerate() {
-                if before.is_none() && serves(node, cell, ns, index) {
-                    *before = Some(rest_of(node, (ns, cell), (index, probe, on), step.read_at));
-                }
-            }
+        if let Some(bracket) = &mut self.bracket {
+            bracket.step_ends(node, ns);
         }
         let Some(reply) = self.client.recv(node) else { return false };
         if reply == LOADING {
             self.sent = false;
             return false;
         }
-        match &self.kept.reads {
-            Reads::Scan { token, .. } => self.kept.restarted(run, node, life, (ns, *token), &reply),
-            Reads::Index { index, probe, bound, on } => {
+        match (&self.kept.reads, &self.bracket) {
+            (Reads::Scan { token, .. }, _) => {
+                self.kept.restarted(run, node, life, (ns, *token), &reply);
+            }
+            (Reads::Index { .. }, None) => unreachable!("an index cursor's request has a bracket"),
+            (Reads::Index { index, bound, .. }, Some(bracket)) => {
                 let class = match step.bindings.get(index.name.as_bytes()) {
                     None => Class::BootGone,
                     Some(pair) if pair == bound => Class::BootKept,
                     Some(_) => Class::BootMoved,
                 };
-                if self.kept.is_line_of(class, &reply) {
+                let line = line_of(&reply, "ex", index.name);
+                if line.is_some_and(|line| allowed(&[class], false, line) && bracket.admits(line)) {
                     life.tally.cut.add(Count::EarlyRefused, 1);
                     return true;
                 }
                 let page = Page::parse(&reply).filter(|_| class == Class::BootKept);
                 let now = run.clock.now();
-                let after = merged(
-                    (0..self.before.len())
-                        .map(|cell| rest_of(node, (ns, cell), (index, probe, on), now)),
-                );
-                let before: Option<Vec<_>> = self.before.iter_mut().map(Option::take).collect();
-                let served = before.is_some();
-                let right = page
-                    .zip(before.map(merged))
-                    .is_some_and(|(page, before)| is_the_rests_head(node, &page, &before, &after));
+                let right = page.is_some_and(|page| bracket.holds(node, ns, &page, now));
                 life.tally.cut.add(Count::EarlyPaged, u64::from(right));
                 if !right {
                     let text = format!(
-                        "{:?} sent early, {class:?}, served {served}, answered {:?}",
+                        "{:?} sent early, {class:?}, served {}, ready as sent {}, answered {:?}",
                         self.kept.statement,
+                        bracket.served(),
+                        bracket.ready,
                         lossy(&reply)
                     );
                     violation(run, "cut-cursor", text);
@@ -535,7 +608,7 @@ impl Early<'_> {
     }
 }
 
-/// Whether a page sent before the rest is the head of the cursor's rest: its
+/// Whether a page sent before the rest is the head of its request's rows: its
 /// rows among `before`'s in order, and none of `after`'s up to its last one
 /// left out, or none at all when the page ends the statement. A deadline may
 /// take a row between the two.
@@ -551,4 +624,22 @@ fn is_the_rests_head(node: &Node, page: &Page, before: &[Row], after: &[Row]) ->
     let read = |row: &&Row| page.cursor.is_none() || last.is_some_and(|last| *row <= last);
     let mut items = page.items.iter().map(|(key, _)| hasher.hash(key));
     after.iter().filter(read).all(|row| items.any(|entry_ref| entry_ref == row.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bracket, INDEXES, Line, Probe, Typed};
+
+    /// A request sent once every cell served the index is refused for no cell
+    /// yet to; one sent before may be, and either as moved, by its class.
+    #[test]
+    fn a_served_index_refuses_no_request_as_not_ready() {
+        let probe = Probe { lo: Typed::I64(0), hi: None, at_an_edge: false };
+        let mut bracket = Bracket::of(&INDEXES[0], probe, None);
+        let backfilling = Line::NotReady("backfilling");
+        assert!(bracket.admits(backfilling));
+        bracket.ready = true;
+        assert!(!bracket.admits(backfilling));
+        assert!(bracket.admits(Line::Stale));
+    }
 }
