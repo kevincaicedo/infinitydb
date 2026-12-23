@@ -54,7 +54,7 @@ use crate::gaterun::{
 };
 use crate::load::{LoadSpec, make_key, render, run as run_load};
 use crate::m2rows::delta_pct;
-use crate::resp::{connect, encode_command, reply_len, request};
+use crate::resp::{connect, encode_command, parse_info, reply_len, request};
 use crate::writeamp;
 
 /// One deterministic-from-seed key shape shared by the loader and every
@@ -1230,6 +1230,14 @@ fn control(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
     Err("server stayed in LOADING for 10 s".into())
 }
 
+/// The node that serves on `port`, by the process its INFO names.
+fn attached_node(port: u16) -> Result<MeasuredNode, String> {
+    let info = parse_info(&request(&mut connect("127.0.0.1", port)?, &[b"INFO"])?);
+    let pid = info.get("process_id").and_then(|v| v.parse().ok());
+    pid.map(MeasuredNode::Attached)
+        .ok_or_else(|| format!("INFO on port {port} names no process_id: which node is it?"))
+}
+
 /// DBSIZE on the row namespace over one connection (USE is per-conn state).
 /// Namespace key count summed across all cells. On a live node `DBSIZE`
 /// over a named namespace answers with the **connected cell's** share
@@ -1240,7 +1248,7 @@ fn ns_dbsize(port: u16, ns: &str, cells: u16) -> Result<u64, String> {
     let mut seen: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
     for _ in 0..512 {
         let mut stream = connect("127.0.0.1", port)?;
-        let info = crate::resp::parse_info(&request(&mut stream, &[b"INFO"])?);
+        let info = parse_info(&request(&mut stream, &[b"INFO"])?);
         let cell: u16 = info.get("cell").and_then(|v| v.parse().ok()).unwrap_or(0);
         if seen.contains_key(&cell) {
             continue;
@@ -1355,7 +1363,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
     };
     let pins = ["--pin-start", &pin_start];
     let node = match attach_port {
-        Some(_) => MeasuredNode::Floating,
+        Some(port) => attached_node(port)?,
         None => MeasuredNode::of_args(&pins, cells)?,
     };
     let env = env_gate(&flags, node)?;
@@ -2023,6 +2031,26 @@ mod tests {
         cell.remove("tiering_cold_p99_us");
         let err = split_section(&[cell], true, None).expect_err("missing cold field must refuse");
         assert!(err.contains("cold split"), "{err}");
+    }
+
+    /// The node a soak drives is known by its own INFO, or not driven.
+    #[test]
+    fn an_attached_node_is_the_process_its_info_names() {
+        let serve = |info: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+            let port = listener.local_addr().expect("its address").port();
+            let node = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("the harness");
+                let mut asked = [0; 64];
+                assert!(stream.read(&mut asked).expect("INFO") > 0);
+                write!(stream, "${}\r\n{info}\r\n", info.len()).expect("the reply");
+            });
+            let attached = attached_node(port);
+            node.join().expect("the node");
+            attached
+        };
+        assert_eq!(serve("cell:0\r\nprocess_id:4242\r\n"), Ok(MeasuredNode::Attached(4242)));
+        assert!(serve("cell:0\r\n").is_err_and(|why| why.contains("names no process_id")));
     }
 
     #[test]

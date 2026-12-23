@@ -31,7 +31,7 @@ fn window(ran: &[(u32, Thread, u64)]) -> Window {
 fn probe(node: MeasuredNode, window: Window) -> ForeignLoad {
     let cells = match &node {
         MeasuredNode::Pinned(cpus) => cpus.clone(),
-        MeasuredNode::Floating => Vec::new(),
+        MeasuredNode::Floating | MeasuredNode::Attached(_) => Vec::new(),
     };
     let beside = cells.iter().flat_map(|&cell| [(cell + 1, cell), (cell, cell)]).collect();
     ForeignLoad { node, beside, window: Reading::Value(window) }
@@ -101,6 +101,16 @@ fn a_process_that_ended_in_the_window_is_counted() {
     let why = refusal(pinned(), Window { ran_ns: ran.ran_ns + SECOND, ..ran });
     let named = "others took 1.10 of 24 CPUs: bash (pid 900) 0.10, ended in it 1.00";
     assert!(why.starts_with(named), "{why}");
+}
+
+/// A node the run was told to drive is the run's, and only that one.
+#[test]
+fn an_attached_node_is_not_foreign() {
+    let node = [(500, at(500, 1, "infinityd"), 4 * SECOND)];
+    passes(MeasuredNode::Attached(500), window(&node));
+    assert!(
+        refusal(MeasuredNode::Attached(501), window(&node)).contains("infinityd (pid 500) 4.00")
+    );
 }
 
 /// A run time before the window is not the window's; a thread born in it is

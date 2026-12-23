@@ -10,8 +10,8 @@
 //!   ran on last, and a thread free to move leaves a core that a cell keeps
 //!   busy.
 //!
-//! Others are all but the harness, the nodes it started, and the kernel: its
-//! threads, whose work after a row is mostly
+//! Others are all but the harness, the nodes it started, a node it was told
+//! to drive, and the kernel: its threads, whose work after a row is mostly
 //! the row's own writeback, and interrupts. A load that comes and goes
 //! between the reading before the rows and the one after them is not seen.
 
@@ -39,6 +39,9 @@ pub enum MeasuredNode {
     Pinned(Vec<usize>),
     /// Its cells run where the scheduler puts them.
     Floating,
+    /// A node another program started, by its process: it is not judged as
+    /// foreign, and where its cells are bound is not known here.
+    Attached(u32),
 }
 
 impl MeasuredNode {
@@ -144,8 +147,12 @@ struct Others<'w> {
 
 impl ForeignLoad {
     fn others<'w>(&self, window: &'w Window) -> Others<'w> {
+        let attached = match self.node {
+            MeasuredNode::Attached(pid) => Some(pid),
+            MeasuredNode::Pinned(_) | MeasuredNode::Floating => None,
+        };
         let parents = window.parents();
-        let is_root = |pid| pid == window.harness;
+        let is_root = |pid| pid == window.harness || Some(pid) == attached;
         let ours: BTreeSet<u32> =
             parents.keys().copied().filter(|&pid| line_of(&parents, pid).any(is_root)).collect();
         // What started the harness waits for it, bound where the harness is.
@@ -254,7 +261,7 @@ pub mod collect {
     pub fn foreign_load(node: MeasuredNode) -> ForeignLoad {
         let cells = match &node {
             MeasuredNode::Pinned(cpus) => cpus.as_slice(),
-            MeasuredNode::Floating => &[],
+            MeasuredNode::Floating | MeasuredNode::Attached(_) => &[],
         };
         // A host that names no siblings has none to share a core with.
         let core = |cpu: usize| thread_siblings(cpu).unwrap_or_else(|_| vec![cpu]);
