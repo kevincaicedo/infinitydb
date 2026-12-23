@@ -661,6 +661,27 @@ mod tests {
         assert!(kind("wide-array=1,wide-object=1").is_err());
     }
 
+    /// The command writes the set its flag names, whichever side of the
+    /// other flags it stands, and refuses a flag it does not know.
+    #[test]
+    fn the_diagnostic_flag_writes_the_diagnostic_shapes() {
+        let home = std::env::temp_dir().join(format!("inf-diagnostic-{}", std::process::id()));
+        let seed = CANONICAL_SEED.to_string();
+        let run = |flags: &[&str], directory: &str| {
+            let out = home.join(directory);
+            let mut args = flags.to_vec();
+            args.extend(["--seed", &seed, "--out", out.to_str().expect("a UTF-8 path")]);
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            cmd_doc_corpus(&args).map(|()| std::fs::read_to_string(out.join("manifest.toml")))
+        };
+        let written = run(&["--diagnostic"], "diagnostic").expect("written").expect("a manifest");
+        assert_eq!(written, include_str!("../diagnostic-doc-corpus.toml"));
+        let written = run(&[], "gate").expect("written").expect("a manifest");
+        assert_eq!(written, include_str!("../m3-doc-corpus.toml"));
+        assert!(run(&["--diagnostics"], "unknown").is_err());
+        std::fs::remove_dir_all(&home).expect("the test's own directory");
+    }
+
     #[test]
     fn a_refused_pipe_leaves_no_file() {
         let path = std::env::temp_dir().join(format!("inf-mixed-pipe-{}", std::process::id()));
