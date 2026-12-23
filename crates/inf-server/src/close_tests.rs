@@ -1243,15 +1243,34 @@ fn sweep_at(node: &mut Node, at_ms: u64) {
 /// The connection that configures and publishes beside [`CLIENT`].
 const ADMIN: RawFd = 77;
 
+/// The two classes of client an output limit judges.
+#[derive(Clone, Copy)]
+enum LimitClass {
+    Normal,
+    Subscriber,
+}
+
+impl LimitClass {
+    const ALL: [LimitClass; 2] = [LimitClass::Normal, LimitClass::Subscriber];
+
+    fn name(self) -> &'static str {
+        match self {
+            LimitClass::Normal => "normal",
+            LimitClass::Subscriber => "pubsub",
+        }
+    }
+}
+
 /// A node of one cell under the output limit `<class> <limit>`, its `CLIENT` of that class.
-fn limited(class: &str, limit: &str) -> Node {
+fn limited(class: LimitClass, limit: &str) -> Node {
     let mut node = Node::new(1);
     [CLIENT, ADMIN].into_iter().for_each(|fd| node.accept(0, fd));
-    let limit = format!("{class} {limit}");
+    let limit = format!("{} {limit}", class.name());
     let set = [b"CONFIG".as_slice(), b"SET", b"client-output-buffer-limit", limit.as_bytes()];
     node.send(0, ADMIN, &frame(&set));
-    if class == "pubsub" {
-        node.send(0, CLIENT, &frame(&[b"SUBSCRIBE", b"channel"]));
+    match class {
+        LimitClass::Normal => {}
+        LimitClass::Subscriber => node.send(0, CLIENT, &frame(&[b"SUBSCRIBE", b"channel"])),
     }
     sweep_at(&mut node, 5_000);
     assert_eq!(node.written(0, ADMIN), b"+OK\r\n");
@@ -1260,13 +1279,15 @@ fn limited(class: &str, limit: &str) -> Node {
 
 /// Holds 400 bytes and more of output for `CLIENT`, which reads nothing: its first send stays in
 /// flight, and the second reply is what its connection holds.
-fn overfill(node: &mut Node, class: &str) {
+fn overfill(node: &mut Node, class: LimitClass) {
     let payload = [b'x'; 400];
     node.hold_sends(0, CLIENT, true);
     for _ in 0..2 {
         match class {
-            "pubsub" => node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", &payload])),
-            _ => node.send(0, CLIENT, &frame(&[b"ECHO", &payload])),
+            LimitClass::Normal => node.send(0, CLIENT, &frame(&[b"ECHO", &payload])),
+            LimitClass::Subscriber => {
+                node.send(0, ADMIN, &frame(&[b"PUBLISH", b"channel", &payload]));
+            }
         }
         node.rounds(2);
     }
@@ -1281,10 +1302,9 @@ fn output_kills(node: &Node) -> u64 {
 /// rule's least wait, not a limit turned off, and a client that drains in time starts again.
 #[test]
 fn a_soft_output_limit_closes_its_client_in_the_second_after_its_seconds() {
-    for (class, seconds) in ["normal", "pubsub"].into_iter().flat_map(|c| [(c, 0), (c, 1), (c, 3)])
-    {
+    for (class, seconds) in LimitClass::ALL.into_iter().flat_map(|c| [(c, 0), (c, 1), (c, 3)]) {
         let mut node = limited(class, &format!("0 256 {seconds}"));
-        let limit = format!("{class}, {seconds} s");
+        let limit = format!("{}, {seconds} s", class.name());
         sweep_at(&mut node, 9_600);
         overfill(&mut node, class);
         node.hold_sends(0, CLIENT, false);
@@ -1307,11 +1327,16 @@ fn a_soft_output_limit_closes_its_client_in_the_second_after_its_seconds() {
 /// Zero bytes turn a limit off, whatever its seconds, and are not a limit every client is over.
 #[test]
 fn an_output_limit_of_zero_bytes_closes_nobody() {
-    for (class, seconds) in ["normal", "pubsub"].into_iter().flat_map(|c| [(c, 0), (c, 1)]) {
+    for (class, seconds) in LimitClass::ALL.into_iter().flat_map(|c| [(c, 0), (c, 1)]) {
         let mut node = limited(class, &format!("0 0 {seconds}"));
         overfill(&mut node, class);
         sweep_at(&mut node, 60_000);
-        assert_eq!(output_kills(&node), 0, "{class}, {seconds} s: an output limit that is off");
+        assert_eq!(
+            output_kills(&node),
+            0,
+            "{}, {seconds} s: an output limit that is off",
+            class.name()
+        );
         node.hold_sends(0, CLIENT, false);
         node.rounds(4);
         assert!(!node.written(0, CLIENT).is_empty(), "engagement: the client held output");
