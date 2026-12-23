@@ -20,6 +20,8 @@ const EVERYSEC: &[u8] = b"everysec";
 const ALWAYS: &[u8] = b"always";
 /// Steps after which a burst has arrived, crossed and met what holds it.
 const SETTLE_STEPS: usize = 24;
+/// The simulated node's receive buffer.
+const RECEIVE: usize = 1024;
 /// Lanes an origin's `APPEND`s and `SETRANGE`s may hold open (ADR-0255 D3).
 const JUDGED_LANES: usize = 128;
 /// The refusal past them.
@@ -129,6 +131,12 @@ impl Rig {
     /// A counter of the owner's cell.
     fn owner(&self, read: impl Fn(&inf_server::NodeInfo) -> u64) -> u64 {
         read(&self.node().nodes[OWNER])
+    }
+
+    /// Operations the origin has sent the owner and not yet settled.
+    fn sent(&self) -> u32 {
+        let free = self.node().plane(ORIGIN).pair_credits_for_sim(CellId(OWNER as u16));
+        inf_server::limits::FABRIC_CREDITS_PER_PEER - free
     }
 
     fn step(&mut self) {
@@ -242,30 +250,47 @@ fn bulk(value: &[u8]) -> Vec<u8> {
     crate::durable::bulk(value)
 }
 
-/// One connection's pipeline around two blob writes reads what the same
-/// pipeline reads on a node of one cell, which has no lane: the read, the
-/// count and the small write behind them wait for both.
+/// One connection's pipeline behind a blob write reads what the same pipeline
+/// reads on a node of one cell, which has no lane. Other blob writes hold the
+/// window's units, so the write waits, and what is behind it must wait for it:
+/// the small write, the read of the blob's key and the count. The pipeline is a
+/// whole number of receives, so its last one holds the blob's end and all that
+/// follows, and the origin sends the four at once.
 #[test]
 fn a_pipeline_around_a_blob_reads_as_on_one_cell() {
     let (k, j) = (owned("k", 0), owned("j", 0));
+    let behind: [&[&[u8]]; 3] = [&[b"SET", &j, b"1"], &[b"GET", &k], &[b"DBSIZE"]];
+    let after: usize = behind.iter().map(|argv| encode(argv).len()).sum();
+    let mut second = blob(b'2');
+    let sent = encode(&[b"SET", &k, &second]).len() + after;
+    second.resize(VALUE_LEN + sent.next_multiple_of(RECEIVE) - sent, b'2');
     let replies = |cells: u16| {
         let mut rig = Rig::new(cells, ALWAYS, b"4kb", None);
-        let client = rig.users(usize::from(cells) - 1, 1)[0];
-        rig.send(client, &[b"SET", &k, &blob(b'1')]);
-        rig.send(client, &[b"SET", &k, &blob(b'2')]);
-        rig.send(client, &[b"GET", &k]);
-        rig.send(client, &[b"DBSIZE"]);
-        rig.send(client, &[b"SET", &j, b"1"]);
+        let cell = usize::from(cells) - 1;
+        let client = rig.users(cell, 1)[0];
+        assert_eq!(rig.call(client, &[b"SET", &k, &blob(b'1')]), OK);
+        let writers = rig.users(cell, WINDOW_ENTRIES);
+        rig.withhold(Some(is_extent), None);
+        for (n, &writer) in writers.iter().enumerate() {
+            rig.send(writer, &[b"SET", &owned("w", n), &blob(b'w')]);
+        }
+        rig.settle();
+        rig.send(client, &[b"SET", &k, &second]);
+        behind.iter().for_each(|argv| rig.send(client, argv));
+        if cells > 1 {
+            let whole = WINDOW_ENTRIES as u32 + 4;
+            rig.until("VACUOUS: the pipeline at the owner", |rig| rig.sent() == whole);
+        }
+        rig.settle();
+        rig.withhold(None, None);
         rig.drain();
-        let lanes = rig.owner(|node| node.blob_lanes_opened.get());
-        assert_eq!(lanes > 0, cells > 1, "lanes are a peer's");
         let replies = rig.replies(client);
         rig.finish();
         replies
     };
     let one_cell = replies(1);
-    let read = bulk(&blob(b'2'));
-    assert_eq!(one_cell, [OK, OK, &read, b":1\r\n", OK], "one cell");
+    let count = format!(":{}\r\n", WINDOW_ENTRIES + 2).into_bytes();
+    assert_eq!(one_cell, [OK, OK, &bulk(&second), &count], "one cell");
     assert!(replies(2) == one_cell, "pipeline-reordered: the lane's replies are not one cell's");
 }
 
