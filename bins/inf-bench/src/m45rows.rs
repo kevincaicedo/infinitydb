@@ -27,6 +27,9 @@
 //! `inf-store`'s `ordered_memory` bench (`--index-memory <log>`, and
 //! `--index-memory-base <log>` for the control).
 //!
+//! Row 7 (`--only-s17`): the indexed corpus's rows; today what an index
+//! costs a write, over the wire at 0, 1 and 4 indexes.
+//!
 //! The defect row 1 pins: fabric
 //! tiered applies were serialized one-per-fsync-window per origin FIFO
 //! (the pump held its queue across the durable-ack wait), so a tiered
@@ -54,6 +57,8 @@ use crate::load::{LoadSpec, run as run_load};
 use crate::resp::{connect, request};
 
 mod index_memory;
+mod index_rows;
+mod ql_load;
 mod s37;
 mod s39b;
 mod s39d;
@@ -168,6 +173,10 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let only_s42 = flags.bool("only-s42");
     // `--only-s14`: row 6, the `.SCAN` foreground storm (ADR-0241 D6).
     let only_s14 = flags.bool("only-s14");
+    // `--only-s17`: row 7, the indexed corpus; `--smoke` runs its every leg
+    // small and gives no verdict.
+    let only_s17 = flags.bool("only-s17");
+    let smoke = flags.bool("smoke");
     if usize::from(only_s27)
         + usize::from(only_s29)
         + usize::from(only_s35)
@@ -178,11 +187,21 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         + usize::from(only_s37)
         + usize::from(only_s42)
         + usize::from(only_s14)
+        + usize::from(only_s17)
         > 1
     {
-        return Err("--only-s14, --only-s27, --only-s29, --only-s35, --only-s36, --only-s37, \
-                    --only-s39b, --only-s39d, --only-s40 and --only-s42 exclude each other"
+        return Err("--only-s14, --only-s17, --only-s27, --only-s29, --only-s35, --only-s36, \
+                    --only-s37, --only-s39b, --only-s39d, --only-s40 and --only-s42 exclude each \
+                    other"
             .into());
+    }
+    if smoke {
+        // Beside other work and with no verdict, so no environment to admit
+        // and no report to write.
+        if !only_s17 {
+            return Err("--smoke is --only-s17's".into());
+        }
+        return index_rows::smoke(&infinityd, &data_root, &gates_list);
     }
 
     let env_ok = env_gate(flags)?;
@@ -268,6 +287,19 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
+        );
+    }
+    if only_s17 {
+        m.note("--only-s17: every other row was skipped; their gate keys are absent");
+        index_rows::index_rows(&infinityd, &data_root, &gates_list, &mut m)?;
+        return finish_report(
+            "m4.5",
+            &gates_list,
+            &m,
+            env_ok,
+            reference_box,
+            &flags.str_or("artifacts-root", ".artifacts/m4.5/s17"),
+            &format!("binary {infinityd} · the indexed corpus's rows only"),
         );
     }
     if only_s42 {
