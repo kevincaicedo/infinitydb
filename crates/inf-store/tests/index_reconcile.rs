@@ -848,16 +848,18 @@ fn each_named_history_boots_to_the_documents_rows() {
         for fresh_origin in [true, false] {
             for narrow in [None, narrow(u64::MAX, u64::MAX)] {
                 let booted = boot(&node, &Boot { fresh_origin, narrow, ..clocks.clone() });
-                // A clock set back discards; every other history loads.
-                let behind = reasons(&booted).contains(&Some(SidecarRebuildReason::ClockBehind));
-                let loaded = reasons(&booted) == [None; 4];
-                assert!(behind != loaded && behind == (clocks.clock_ms < 0), "VACUOUS: {name}");
                 if let Err(fault) = booted.verdict {
                     let filter = if narrow.is_some() { "narrow" } else { "shipped" };
                     red.push(format!(
                         "{name}, a fresh origin {fresh_origin}, the filter {filter}: {fault}"
                     ));
+                    continue;
                 }
+                // A clock set back discards; every other history loads.
+                let decided = reasons(&booted);
+                let behind = decided.contains(&Some(SidecarRebuildReason::ClockBehind));
+                let as_owed = if clocks.clock_ms < 0 { behind } else { decided == [None; 4] };
+                assert!(as_owed, "{name}: {decided:?}");
             }
         }
     }
