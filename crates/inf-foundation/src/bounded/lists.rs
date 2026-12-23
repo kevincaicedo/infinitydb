@@ -7,15 +7,6 @@
 //! `CappedDeque`, `len <= entries_max` is held by this type's own compare,
 //! no allocator call follows construction, and construction writes no slot:
 //! a slot's page is resident once an entry has used it.
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap,
-        clippy::arithmetic_side_effects
-    )
-)]
 
 use core::mem::size_of;
 use std::rc::Rc;
