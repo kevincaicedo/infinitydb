@@ -326,7 +326,12 @@ fn a_waiting_stream_is_due_a_keep_a_period_after_its_last_answer() {
     assert_eq!(streams.owed_step(index, true).map(|step| step.action), Some(StreamAction::Keep));
     assert_eq!(streams.sent(&entry, true).told(), Some(PRODUCER));
     assert_eq!(stage(&mut streams, &entry), (1, StreamAction::Next), "in the Keep's place");
-    assert!(lands(&mut streams, index, (id, 1), chunk(true, b"y")));
+    let landed = streams.deliver(index, (id, 1), chunk(false, b"y"), sends_at(12_000));
+    assert_eq!(landed.map(Owes::told), Some(None), "the Keep it replaced is not sent after it");
+    streams.copied(&entry, true);
+    assert_eq!(streams.sent(&entry, true).told(), Some(PRODUCER));
+    assert_eq!(stage(&mut streams, &entry), (2, StreamAction::Next));
+    assert!(lands(&mut streams, index, (id, 2), chunk(true, b"z")));
     assert_eq!(keeps_wanted(&mut streams, 60_000), [], "an ended stream is not kept");
     streams.close(entry);
 }
