@@ -303,10 +303,15 @@ fn a_subscriber_ends_its_messages_whatever_its_account_holds() {
 
 /// A subscriber's `PING` and `QUIT` queued behind a `SUBSCRIBE` the pump runs, on a node of
 /// cells, wait for no room either. The message published after them is not written, and each is
-/// answered in its place.
+/// answered in its place, as its mode has it.
 #[test]
 fn a_subscribers_queued_commands_wait_for_no_room() {
-    let (mut rig, before, messages) = unread_subscriber(2, b"3");
+    queued_behind_a_subscribe(b"3", b">", b"+PONG\r\n");
+    queued_behind_a_subscribe(b"2", b"*", b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+}
+
+fn queued_behind_a_subscribe(proto: &[u8], push: &[u8], pong: &[u8]) {
+    let (mut rig, before, messages) = unread_subscriber(2, proto);
     let feed = [frame(&[b"SUBSCRIBE", b"more"]), frame(&[b"PING"]), frame(&[b"QUIT"])].concat();
     rig.send(0, CLIENT, &feed);
     rig.rounds(8);
@@ -314,8 +319,8 @@ fn a_subscribers_queued_commands_wait_for_no_room() {
     assert_eq!(node.conn_reply_holds.get(), 0, "subscriber-held: a queued command waits");
     send_whole(&mut rig, 0, OTHER, &publish_news());
     rig.rounds(8);
-    let answers = b">3\r\n$9\r\nsubscribe\r\n$4\r\nmore\r\n:2\r\n+PONG\r\n+OK\r\n";
-    let want = [messages, answers.to_vec()].concat();
+    let confirmed = b"3\r\n$9\r\nsubscribe\r\n$4\r\nmore\r\n:2\r\n";
+    let want = [&messages[..], push, confirmed, pong, b"+OK\r\n"].concat();
     let read = read_on(&mut rig, before);
     assert!(read == want, "subscriber-held: {} B read of {}", read.len(), want.len());
 }

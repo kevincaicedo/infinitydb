@@ -841,7 +841,7 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     if let Some(meta) = meta
         && well_formed
         && restricted
-        && !pubsub::allowed_in_subscriber_mode(meta.id)
+        && pubsub::subscriber_mode_answers(meta.id)
     {
         // The gate must use the Redis allowlist, not "commands the plane
         // routes to the pub/sub engine": `PUBSUB`/`PUBLISH` are plane
@@ -1440,7 +1440,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     if let Some(meta) = meta
         && well_formed
         && restricted
-        && !pubsub::allowed_in_subscriber_mode(meta.id)
+        && pubsub::subscriber_mode_answers(meta.id)
     {
         pending.push_back(PendingReply::Done(restricted_reply(shared, meta, argv, proto)));
         return true;

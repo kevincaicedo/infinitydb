@@ -435,7 +435,7 @@ const KNOWN: [Known; 4] = [
 ];
 
 /// The cases each `KNOWN` row covers, measured on this tree.
-const KNOWN_CASES: [u64; 4] = [11_280, 720, 698, 5_662];
+const KNOWN_CASES: [u64; 4] = [11_280, 720, 704, 5_662];
 
 /// Client cases compared on the node with a control plane: the DDL
 /// program's forms at every state, lane and dispatcher, measured.
