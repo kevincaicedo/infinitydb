@@ -638,6 +638,11 @@ impl Keyspace {
         let retired = self.idx_reclaim_memory();
         total.idx_tree_bytes += retired.idx_tree_bytes;
         total.idx_slack_bytes += retired.idx_slack_bytes;
+        // A boot's reconciliation is the cell's, no store's.
+        #[cfg(feature = "doc")]
+        {
+            total.doc_scratch_bytes += self.idx_boot_scratch_bytes();
+        }
         total
     }
 

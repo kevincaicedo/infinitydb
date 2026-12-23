@@ -67,6 +67,13 @@ impl NotedRefs {
         }
     }
 
+    pub(crate) fn held_bytes(&self) -> u64 {
+        match self {
+            NotedRefs::Noted { words, .. } => (words.capacity() * size_of::<u64>()) as u64,
+            NotedRefs::None | NotedRefs::Lost => 0,
+        }
+    }
+
     pub(crate) fn holds(&self, entry_ref: PkRef) -> bool {
         match self {
             NotedRefs::Noted { words, shift } => {
@@ -237,6 +244,15 @@ impl StoreWalk {
     fn begin() -> StoreWalk {
         StoreWalk::Take { ord: 0, cursor: OrderedCursor::from_start(), taken: None }
     }
+
+    /// The bytes of the store's table.
+    fn held_bytes(&self) -> u64 {
+        let taken = match self {
+            StoreWalk::Take { taken, .. } => taken.as_ref(),
+            StoreWalk::PutBack { taken, .. } => Some(taken),
+        };
+        taken.map_or(0, |taken| (taken.slots.capacity() * size_of::<u64>()) as u64)
+    }
 }
 
 /// What a unit of the second half found in the table, and the slot it goes on
@@ -302,6 +318,7 @@ impl ReconcileWalk {
                 self.stores.pop();
             }
         }
+        ks.idx_set_taken_bytes(self.at.held_bytes());
         let charges = self.report.charges - charges;
         ReconcileStep::Working { bytes: self.bytes - bytes, charges }
     }

@@ -684,6 +684,9 @@ struct Booted {
     verdict: Result<(), String>,
     /// The bytes its units of the walk passed.
     bytes: u64,
+    /// The memory the reconciliation held after the log's last record and
+    /// after each unit.
+    held: Vec<u64>,
 }
 
 /// Boots `node`'s file and log, and judges each tree at its commit, after
@@ -744,8 +747,13 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
         booting.ks.replay_frame(*life);
         booting.replay(record);
     }
-    let (mut bytes, mut charges) = (0, 0);
+    let (mut bytes, mut charges, mut held) = (0, 0, Vec::new());
     let reconciled = loop {
+        held.push(booting.ks.idx_boot_scratch_for_tests());
+        // The cell's figure holds it, beside what an idle cell keeps.
+        let scratch = booting.ks.report().doc_scratch_bytes;
+        let idle = scratch - held[held.len() - 1];
+        assert!(idle < 1 << 19, "{idle} bytes of scratch beside {held:?}");
         booting.tick();
         match loader.reconcile(&mut booting.ks) {
             ReconcileStep::Working { bytes: passed, charges: spent } => {
@@ -764,7 +772,8 @@ fn boot(node: &Node, boot: &Boot) -> Booted {
     let found = booting.ks.replay_findings();
     let findings = (found.rebased_docs, found.merged_docs, found.unfit_deltas);
     let rows = loader.commit_ready(&mut booting.ks, reconciled);
-    Booted { rows, report, findings, verdict: judge(booting), bytes }
+    assert_eq!(booting.ks.idx_boot_scratch_for_tests(), 0, "held past the commit");
+    Booted { rows, report, findings, verdict: judge(booting), bytes, held }
 }
 
 fn judge(booting: Booting<'_>) -> Result<(), String> {
@@ -1171,6 +1180,48 @@ fn a_store_made_before_the_boot_notes_its_dead() {
     assert_eq!(booted.verdict, Ok(()));
     assert_eq!(reasons(&booted), [None; 4]);
     assert_eq!((booted.report.refs_taken, booted.report.rows_put_back), (2, 0));
+}
+
+/// What a boot holds to reconcile is in the cell's memory figure: the filter
+/// from the first death, and the table of the store it walks while it walks.
+#[test]
+fn the_walks_memory_is_the_cells_scratch() {
+    let filter = 1 << 23;
+    let mut steps = vec![Step::Set(0, 2, 7, "a"), Step::Expire(0, 2, 10), Step::Set(1, 3, 1, "a")];
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    let node = play(&steps);
+    let held = boot(&node, &Boot::at(50)).held;
+    assert_eq!((held[0], held[held.len() - 1]), (filter, filter), "no table before or after");
+    // The one row of each of the store's two trees, twice, in slots of eight
+    // bytes.
+    assert_eq!(held.iter().max(), Some(&(filter + 4 * 8)));
+    assert_eq!(boot(&node, &Boot::at(5)).held, [0], "no document died");
+}
+
+/// The cell keeps no more scratch after a document of a megabyte of rows than
+/// after a small one, and no filter once its boot has loaded no tree.
+#[test]
+fn the_walk_keeps_neither_a_documents_rows_nor_a_filter_nobody_asks() {
+    let mut node = Node::new();
+    let tags: Vec<String> = (0..1_000).map(|tag| format!("\"{tag:01000}\"")).collect();
+    node.set_document(STORES[0], &key(0), &json(&format!(r#"{{"n":1,"t":[{}]}}"#, tags.join(","))));
+    node.step(&Step::Expire(0, 0, 10));
+    node.publish();
+    // Written again in the tail, it stands: its rows leave and go back.
+    node.step(&Step::Delete(0, 0));
+    node.set_document(STORES[0], &key(0), &json(&format!(r#"{{"n":2,"t":[{}]}}"#, tags.join(","))));
+    let booted = boot(&node, &Boot { narrow: narrow(99, u64::MAX), ..Boot::at(50) });
+    assert_eq!(booted.verdict, Ok(()));
+    assert!(booted.report.rows_put_back > 1_000, "VACUOUS: {:?}", booted.report);
+
+    // Dead at the boot's clock, and the sections sealed after it.
+    let mut steps = vec![Step::Set(0, 2, 7, "a"), Step::Expire(0, 2, 10)];
+    steps.extend([Step::Begin, Step::Images(9), Step::Images(9), Step::Wait(20)]);
+    steps.extend(vec![Step::Rows(9); 4]);
+    let refused = boot(&play(&steps), &Boot::at(-5));
+    assert_eq!(reasons(&refused), [Some(SidecarRebuildReason::ClockBehind); 4]);
+    assert_eq!((refused.held, refused.verdict), (vec![0], Ok(())));
 }
 
 /// An evaluation's charges count beside the rows it moves: a document of

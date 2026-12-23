@@ -42,6 +42,10 @@ struct Counts {
     /// The refs of the documents that died in this boot (ADR-0250 D9).
     #[cfg(feature = "doc")]
     noted: RefCell<NotedRefs>,
+    /// The bytes the boot's walk holds beside that filter: the table of the
+    /// refs whose rows left one store's trees.
+    #[cfg(feature = "doc")]
+    taken_bytes: Cell<u64>,
     /// The phase of a store the boot has not met yet: its first record makes
     /// it, in the images or after them.
     #[cfg(feature = "doc")]
@@ -65,6 +69,12 @@ impl CellTrees {
     #[cfg(feature = "doc")]
     pub(crate) fn noted(&self) -> &RefCell<NotedRefs> {
         &self.0.noted
+    }
+
+    /// The bytes of the boot's walk beside the filter, set after each unit.
+    #[cfg(feature = "doc")]
+    pub(crate) fn taken_bytes(&self) -> &Cell<u64> {
+        &self.0.taken_bytes
     }
 
     /// The phase a store made from here on begins in.

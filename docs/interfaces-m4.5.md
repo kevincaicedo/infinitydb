@@ -392,7 +392,8 @@ Status column tracks arrival.
   under which the cell passes `IDX_RECONCILE_CHARGES_MAX` (2²⁵ charges) and
   each later one that takes a row commit none of their trees:
   `Rebuilt{Unreconciled}`. A boot in which no document died reads nothing and
-  makes no filter.
+  makes no filter. The filter (8 MiB) and the table of the store it walks (at
+  most 16 MiB) count in `used_memory_doc_scratch` until the commit.
 - **The decision record (L10):** per index per boot on the registry
   (`sidecar_boot()` — `Loaded{entries}` / `Rebuilt{reason}`, reasons
   `SidecarRebuildReason`); `INFO stats` renders the fold

@@ -1151,6 +1151,18 @@ impl Keyspace {
         self.trees.noted()
     }
 
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_set_taken_bytes(&self, bytes: u64) {
+        self.trees.taken_bytes().set(bytes);
+    }
+
+    /// The memory the boot's reconciliation holds: its filter and the table
+    /// of the store it walks (ADR-0250 D9). 0 outside a boot.
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_boot_scratch_bytes(&self) -> u64 {
+        self.trees.noted().borrow().held_bytes() + self.trees.taken_bytes().get()
+    }
+
     /// `finish_load`: a complete stream's tree holds the tail (ADR-0223 D19).
     #[cfg(feature = "doc")]
     pub(crate) fn idx_mark_loaded(&mut self, ns: NsId, id: IndexId) {
@@ -1192,6 +1204,12 @@ impl Keyspace {
     pub fn idx_replay_for_tests(&self, ns: NsId) -> crate::index_maint::IndexReplay {
         self.ns_store(ns)
             .map_or_else(|| self.trees.unmet_replay().get(), |store| store.idx.replay_for_tests())
+    }
+
+    /// Tests: the memory the boot's reconciliation holds.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_boot_scratch_for_tests(&self) -> u64 {
+        self.idx_boot_scratch_bytes()
     }
 
     /// Tests: whether the boot's filter of dead refs is held.
