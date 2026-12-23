@@ -180,7 +180,7 @@ jobs:
         env:
           # memlock_boot skips where the kernel charges no ring to
           # RLIMIT_MEMLOCK. Ubuntu's charges none from 7.0.0-43 on, and both
-          # Linux images run one built over it (arm64's from 20261129.199 on),
+          # Linux images run one built over it (arm64's from 20261122.193 on),
           # so no leg engages the test. A deviation, expiry 2027-01-31: read
           # the kernel again at each new image, and '1' on a leg that charges.
           INF_MEMLOCK_BOOT_REQUIRE: '0'

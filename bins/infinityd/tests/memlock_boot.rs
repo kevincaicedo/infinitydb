@@ -294,8 +294,9 @@ fn skip_is_failure() -> bool {
 
 #[test]
 fn a_node_boots_under_the_default_memlock_limit() {
-    // Engagement: where rings are not charged (an older kernel, or
-    // CAP_IPC_LOCK) the race cannot occur and this test cannot go red. A
+    // Engagement: where rings are not charged (a kernel before 6.14, from
+    // 7.3 or with its backport, as Ubuntu's from 7.0.0-43; or CAP_IPC_LOCK)
+    // the race cannot occur and this test cannot go red. A
     // shared start: it reads nothing of the budget but its own refusal.
     match boot("1", Some(MEMLOCK_KIB_BELOW_ONE_RING), None) {
         Boot::Served(_) => {
