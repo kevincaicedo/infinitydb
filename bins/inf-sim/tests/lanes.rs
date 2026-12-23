@@ -299,12 +299,37 @@ fn every_optimized_package_checks_its_build_profile() {
     assert!(ours > 0, "VACUOUS: no package of ours has an opt-level in [profile.dev.package.*]");
 }
 
-/// The packages `[profile.dev.package.<name>]` tables name.
-fn optimized_dev_packages(cargo: &str) -> Vec<&str> {
-    cargo
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("[profile.dev.package.")?.strip_suffix(']'))
-        .collect()
+/// The packages the dev and test profiles' package tables name, however TOML
+/// spells the header: with quotes, spaces, a comment behind it or a version. A
+/// spelling that sets a package outside a table of its own is refused.
+fn optimized_dev_packages(cargo: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut table = String::new();
+    for line in cargo.lines() {
+        let bare: String =
+            line.chars().take_while(|&c| c != '#').filter(|c| !" \t\"'".contains(*c)).collect();
+        if bare.starts_with('[') {
+            table = bare;
+            let name = ["[profile.dev.package.", "[profile.test.package."]
+                .iter()
+                .find_map(|head| table.strip_prefix(head));
+            if let Some(name) = name {
+                // A package id (`path+file:///…#name`) is cut at its `#` and holds a colon.
+                let name = name.strip_suffix(']').filter(|name| !name.contains(':'));
+                let name = name.unwrap_or_else(|| panic!("Cargo.toml: `{line}` names no package"));
+                names.push(name.split('@').next().expect("one part").to_owned());
+            }
+        } else if ["[profile]", "[profile.dev.package]", "[profile.test.package]"]
+            .contains(&table.as_str())
+        {
+            assert!(bare.is_empty(), "Cargo.toml: `{line}` sets a profile outside its own table");
+        } else if ["[profile.dev]", "[profile.test]"].contains(&table.as_str()) {
+            assert!(!bare.starts_with("package"), "Cargo.toml: `{line}` is no table of its own");
+        } else if table.is_empty() {
+            assert!(!bare.starts_with("profile"), "Cargo.toml: `{line}` is no table of its own");
+        }
+    }
+    names
 }
 
 /// The three lines, together and in this order: the tests are compiled.
@@ -317,7 +342,25 @@ fn includes_build_profile(root: &str) -> bool {
 #[test]
 fn an_optimized_package_without_the_two_tests_is_seen() {
     let table = "[profile.dev.package.inf-a]\nopt-level = 1\n[profile.dev.package.\"*\"]\n";
-    assert_eq!(optimized_dev_packages(table), ["inf-a", "\"*\""]);
+    assert_eq!(optimized_dev_packages(table), ["inf-a", "*"]);
+    for header in [
+        "[profile.dev.package.\"inf-a\"]",
+        "[profile.dev.package.'inf-a'] # why",
+        "[ profile.dev.package.inf-a ]",
+        "[profile.\"dev\".package.\"inf-a@0.1.0\"]",
+        "[profile.test.package.inf-a]",
+    ] {
+        assert_eq!(optimized_dev_packages(header), ["inf-a"], "{header}");
+    }
+    for refused in [
+        "[profile.dev.package]\ninf-a = { opt-level = 1 }\n",
+        "[profile.dev]\npackage.inf-a.opt-level = 1\n",
+        "[profile]\ndev.package.inf-a.opt-level = 1\n",
+        "profile.dev.package.inf-a.opt-level = 1\n",
+        "[profile.dev.package.\"path+file:///x#inf-a\"]\n",
+    ] {
+        assert!(std::panic::catch_unwind(|| optimized_dev_packages(refused)).is_err(), "{refused}");
+    }
     let with =
         "\n#[cfg(test)]\n#[path = \"../../../tests/build_profile.rs\"]\nmod build_profile;\n";
     assert!(includes_build_profile(with));
