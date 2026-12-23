@@ -170,8 +170,11 @@ LINTS = {
     # (its whole file), where check-raw-tier.sh's table says. ADR-0222 D3:
     # `hold:` names whose hold of a data directory is made or given back.
     # ADR-0189 D2: `catalog:` is the catalog writer's one `META` swap.
+    # ADR-0243 D2: `unlink:` names the receipt an unlink stands behind, or why
+    # it needs none.
     "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:",
-                                         "meter:", "raw:", "manifest:", "hold:", "catalog:")),
+                                         "meter:", "raw:", "manifest:", "hold:", "catalog:",
+                                         "unlink:")),
     "disallowed_types": ("item", ("fs-seam:", "boot:", "control-thread:", "container:")),
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
@@ -828,7 +831,14 @@ if diagnostics:
         manifest = path in {"inf_log::manifest_envelope", "inf_log::write_manifest"}
         # ADR-0189 D2: the write of the catalog's `META`, the writer's swap's.
         catalog = path == "inf_log::meta::write_meta"
-        listing = path.startswith("inf_log::") and not manifest and not catalog
+        # ADR-0243 D2: the unlinks of the filesystem seam.
+        unlink = path in {
+            "inf_log::fs::SegmentFs::remove_file", "inf_log::fs::SegmentFs::unlink_tier",
+            "inf_log::fs::remove_listed", "inf_log::flush::unlink_tier_file",
+            "inf_log::blob::unlink_extent_file", "inf_log::blob::unlink_quarantined_file",
+            "inf_log::scan::cut_segments",
+        }
+        listing = path.startswith("inf_log::") and not manifest and not catalog and not unlink
         # ADR-0222 D3: what drops a data directory's lock, makes a hold, or
         # drops or frees a ring's entry of it.
         hold = path in {"std::fs::File::unlock", "libc::flock", "libc::syscall"} or path.startswith(
@@ -860,6 +870,8 @@ if diagnostics:
             classes = {"manifest"}
         elif catalog:
             classes = {"catalog"}
+        elif unlink:
+            classes = {"unlink"}
         elif listing:
             classes = {"listing"}
         elif meter:

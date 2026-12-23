@@ -850,7 +850,12 @@ pub fn unlink_extent_file<F: SegmentFs>(fs: &F, shard_dir: &Path, id: ExtentId) 
         return Err(crate::fault::injected(crate::fault::BLOB_UNLINK_FAIL));
     }
     let path = shard_dir.join("cold").join(extent_file_name(id));
-    match fs.remove_file(&path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(&path);
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -927,7 +932,12 @@ pub fn unlink_quarantined_file<F: SegmentFs>(
         return Err(crate::fault::injected(crate::fault::BLOB_UNLINK_FAIL));
     }
     let path = shard_dir.join("cold").join(quarantined_file_name(id));
-    match fs.remove_file(&path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(&path);
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }

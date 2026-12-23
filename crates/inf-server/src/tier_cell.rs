@@ -1767,6 +1767,10 @@ fn reclaim_extents<F: SegmentFs>(fs: &F, table: &mut TieredTable, t: &TierNs<F>)
         units += 1;
         let extent_id = candidate.extent_id;
         let id = ExtentId(extent_id);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: `BootDurable`, by the reclaim epoch: the killing record is durable"
+        )]
         let outcome = match candidate.origin {
             // Refcount-proven death: the count is the proof
             // (ADR-0061 D5) — unlink as always.

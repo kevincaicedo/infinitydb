@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! M2-S18 sim-disk model tests (ADR-0020 D6): barrier semantics, tear
 //! granularity, rename/dir-fsync ordering, metadata prefix ordering,
 //! driver-op execution, the dead switch — each verified against the

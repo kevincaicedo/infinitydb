@@ -86,8 +86,22 @@ def catalog(path):
     return path in CATALOG_WRITES
 
 
+# ADR-0243 D2: the unlinks of the filesystem seam.
+UNLINKS = {
+    "inf_log::fs::SegmentFs::remove_file", "inf_log::fs::SegmentFs::unlink_tier",
+    "inf_log::fs::remove_listed", "inf_log::flush::unlink_tier_file",
+    "inf_log::blob::unlink_extent_file", "inf_log::blob::unlink_quarantined_file",
+    "inf_log::scan::cut_segments",
+}
+
+
+def unlink(path):
+    return path in UNLINKS
+
+
 def listing(path):
-    return path.startswith("inf_log::") and not manifest(path) and not catalog(path)
+    return (path.startswith("inf_log::") and not manifest(path) and not catalog(path)
+            and not unlink(path))
 
 
 # ADR-0209 D3, A1.2: every `std::env` entry, and libc's environment spellings
@@ -136,6 +150,7 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # each lands with its own plant (the lint-scopes gate requires the entry for
 # every public type of `bounded` with a lifetime parameter). A whole
 # directory listing is an `inf_log::` method of its own family (ADR-0202 D7),
+# an unlink of the filesystem seam one of its (ADR-0243 D2),
 # a write of a MANIFEST one of another (ADR-0221 D5), the write of the
 # catalog's `META` one of its own (ADR-0189 D2), a start of the entry
 # meter an `EntryMeter` method of its (ADR-0217 D6), and what drops or makes a
@@ -143,6 +158,7 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
           ("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
+          ("disallowed-methods", "disallowed_methods", unlink, "unlink", 7),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", catalog, "catalog write", 1),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
@@ -233,10 +249,10 @@ for at, codes in sorted(seen.items()):
         errors.append(f"{at}: unmarked diagnostic {sorted(codes)}")
 # nine decoder/enum, 41 stable APIs, two alias/UFCS bypasses, 11 containers,
 # 11 slot types across an await, three discarded publishes, three whole
-# listings, two writes of a MANIFEST, eight std::env functions and two of their
+# listings, seven unlinks, two writes of a MANIFEST, eight std::env functions and two of their
 # bypasses, three entry meter starts, two of the data directory's hold
-if len(plants) < 97:
-    errors.append(f"{len(plants)} plants; expected at least 97")
+if len(plants) < 104:
+    errors.append(f"{len(plants)} plants; expected at least 104")
 if messages == 0:
     errors.append("clippy produced no diagnostics; the probe did not run")
 
@@ -308,8 +324,8 @@ if errors:
         print(f"lint-scopes probe: {disclosed[2:]}")
     sys.exit(1)
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
-      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, two "
-      "MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
+      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, seven "
+      "unlinks, two MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
       "eight "
       f"std::env functions (four libc environment entries resolved-only), two of a directory hold's "
       f"(its seven third-party entries resolved-only), five filesystem types, "

@@ -402,6 +402,7 @@ pub(super) fn is_manifest(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: the calls whose log is asked")]
 mod tests {
     use std::path::Path;
 

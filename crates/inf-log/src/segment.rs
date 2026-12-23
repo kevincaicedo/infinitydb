@@ -1301,6 +1301,11 @@ impl<F: SegmentFs> SegmentRotor<F> {
             Err(LogError::Io { source, .. })
                 if source.kind() == io::ErrorKind::AlreadyExists && self.refused == Some(id) =>
             {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unlink: none needed: a name this life's refused create left, with \
+                              no frame"
+                )]
                 self.fs
                     .remove_file(&self.log_dir.join(segment_file_name(id)))
                     .map_err(|source| creation_refused(id, source))?;
@@ -1330,6 +1335,11 @@ impl<F: SegmentFs> SegmentRotor<F> {
         };
         let adopted = adopted();
         if adopted.is_err() && fresh {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: a name this life made and did not adopt, with no \
+                          frame"
+            )]
             let _ = self.fs.remove_file(&self.log_dir.join(segment_file_name(id)));
         }
         adopted

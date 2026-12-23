@@ -2640,6 +2640,11 @@ impl ControlInbox {
                 }
                 ControlMsg::Notice(notice) => self.writer.notice(notice),
                 ControlMsg::Unlink(path) => {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "unlink: a durable MANIFEST swap forgot the file ahead of the \
+                                  message"
+                    )]
                     let _ = fs.remove_file(&path);
                 }
                 #[cfg(inf_canary_retire_bell_in_channel)]

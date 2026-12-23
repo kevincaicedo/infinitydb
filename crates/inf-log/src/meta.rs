@@ -111,7 +111,12 @@ pub(crate) fn write_envelope<F: SegmentFs>(
 ) -> io::Result<()> {
     let staged_path = dir.join(staging_name);
     // Step 1 (stale-staging remove; no fault point): absent is fine.
-    match fs.remove_file(&staged_path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: none needed: a staging name, which nothing reads"
+    )]
+    let removed = fs.remove_file(&staged_path);
+    match removed {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),

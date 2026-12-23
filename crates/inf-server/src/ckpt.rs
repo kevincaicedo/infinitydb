@@ -662,6 +662,10 @@ impl<F: SegmentFs> CkptCell<F> {
         say(format!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell));
         self.phase = CkptPhase::Idle; // drops the stream + fd first
         self.block_wait.ended();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: a staging name, which nothing reads"
+        )]
         let _ = self.fs.remove_file(&self.dir.join(ick_staging_file_name(id)));
         self.next_id = id + 1;
         self.stats.aborted += 1;
@@ -740,6 +744,7 @@ impl<F: SegmentFs> CkptCell<F> {
 /// and one fdatasync, beside the create and remove.
 fn probe_direct<F: SegmentFs>(fs: &F, dir: &Path, cell: u16) -> io::Result<CkptIoMode> {
     let probe = dir.join(".direct-probe");
+    #[allow(clippy::disallowed_methods, reason = "unlink: none needed: the probe's own file")]
     let _ = fs.remove_file(&probe);
     let refused = |err: &io::Error| {
         matches!(err.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
@@ -751,10 +756,18 @@ fn probe_direct<F: SegmentFs>(fs: &F, dir: &Path, cell: u16) -> io::Result<CkptI
     });
     match attempt {
         Ok(()) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: the probe's own file"
+            )]
             fs.remove_file(&probe)?;
             Ok(CkptIoMode::Direct)
         }
         Err(err) if refused(&err) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: the probe's own file"
+            )]
             let _ = fs.remove_file(&probe);
             say(format!(
                 "cell {cell}: checkpoint staging falls back to buffered I/O — O_DIRECT refused \
@@ -765,6 +778,10 @@ fn probe_direct<F: SegmentFs>(fs: &F, dir: &Path, cell: u16) -> io::Result<CkptI
             Ok(CkptIoMode::Buffered)
         }
         Err(err) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: the probe's own file"
+            )]
             let _ = fs.remove_file(&probe);
             Err(err)
         }
@@ -1197,7 +1214,12 @@ impl<F: SegmentFs> ManifestCell<F> {
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
         let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-        match self.fs.remove_file(&staged) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: a staging name, which nothing reads"
+        )]
+        let removed = self.fs.remove_file(&staged);
+        match removed {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -1320,6 +1342,10 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// Inline unlink for tiers without a control thread (never fatal:
     /// survivors are re-collected by boot GC).
     pub fn unlink_now(&self, path: &std::path::Path) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: a durable MANIFEST swap forgot the file ahead of the call"
+        )]
         let _ = self.fs.remove_file(path);
     }
 

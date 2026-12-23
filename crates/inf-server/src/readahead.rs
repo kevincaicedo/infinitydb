@@ -288,12 +288,20 @@ impl<F: SegmentFs> SegmentFs for ReadAheadFs<F> {
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: the seam's forward: its caller names the receipt"
+        )]
         self.inner.remove_file(path)
     }
 
     fn unlink_tier(&self, path: &Path) -> io::Result<()> {
         // Explicit forward (ADR-0156 D3): the trait default would fire
         // `tier_unlink_fail` here, above the wrapped tier's own call.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: the seam's forward: its caller names the receipt"
+        )]
         self.inner.unlink_tier(path)
     }
 }
