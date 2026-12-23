@@ -524,6 +524,24 @@ fn a_barrier_that_marks_its_writes_clean_is_not_mended_by_the_next() {
     }
 }
 
+/// A scenario disarms after its oracle: every fault it armed is counted, and
+/// none is left for a later phase.
+#[test]
+fn clearing_the_faults_counts_and_disarms_each_kind() {
+    use inf_log::fs::sim::DeviceFault::{ReadEio, SyncEio, SyncEioClean, WriteEio};
+    let disk = disk();
+    let name = path("armed");
+    let mut file = disk.create_segment(&name, 0).expect("create");
+    for (count, fault) in (1..).zip([ReadEio, WriteEio, SyncEio, SyncEioClean]) {
+        disk.inject(&name, fault, count).expect("armed");
+        assert_eq!(disk.clear_faults(), count, "{fault:?}");
+    }
+    file.write_at(0, b"kept").expect("no write fault is left");
+    file.sync_data().expect("no sync fault is left");
+    file.read_at(0, &mut [0; 4]).expect("no read fault is left");
+    assert_eq!((disk.faults_fired(), disk.clear_faults()), (0, 0));
+}
+
 /// A barrier over a truncated file writes no byte a failed one marked clean:
 /// the length stands and the bytes read back as zeros after a cut.
 #[test]

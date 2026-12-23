@@ -1380,10 +1380,14 @@ impl SimDisk {
         let mut state = self.state.borrow_mut();
         let mut left = 0;
         for inode in state.inodes.values_mut() {
-            left += inode.read_faults_left + inode.write_faults_left + inode.sync_faults_left;
-            inode.read_faults_left = 0;
-            inode.write_faults_left = 0;
-            inode.sync_faults_left = 0;
+            for armed in [
+                &mut inode.read_faults_left,
+                &mut inode.write_faults_left,
+                &mut inode.sync_faults_left,
+                &mut inode.sync_clean_faults_left,
+            ] {
+                left += std::mem::take(armed);
+            }
         }
         left
     }
