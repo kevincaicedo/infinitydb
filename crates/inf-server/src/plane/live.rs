@@ -44,9 +44,9 @@ impl Walk {
         Walk { bytes: reply.into_bytes(), names: spans.names, taken: 0, goes_on }
     }
 
-    /// The asking cell's page, copied into `bytes`: its borrow of the registry ends with the step.
+    /// The asking cell's page, copied into the empty `bytes`: its borrow of the registry ends with
+    /// the step.
     fn copied(page: &LivePage<'_>, mut bytes: Vec<u8>) -> Walk {
-        bytes.clear();
         let mut copy = |name: &[u8]| {
             let start = bytes.len();
             bytes.extend_from_slice(name);
@@ -158,8 +158,9 @@ impl PagesWindow<'_, '_> {
         #[cfg(test)]
         poll_meter::paged();
         let mut conns = shared.conns.borrow_mut();
-        let asker = conns.get_mut(asker);
-        let own = asker.and_then(|conn| conn.names_it_alone_counts(self.listing.kind));
+        let alone = conns.get_mut(asker).is_some_and(|conn| conn.counts_itself_only());
+        // Canary: its own names are left out of the list.
+        let own = (alone && !cfg!(inf_canary_live_own_unlisted)).then_some(asker);
         let registry = shared.pubsub.borrow();
         let from = self.merge.walks[OWN].from();
         let Some(page) = registry.live_page(self.listing, from, own) else {

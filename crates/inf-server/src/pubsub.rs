@@ -53,8 +53,8 @@ use members::{Left, Members};
 
 #[cfg(test)]
 pub(crate) use members::take_member_reads;
+pub(crate) use names::Standing;
 pub use names::Subscriptions;
-pub(crate) use names::{NameSet, Standing};
 #[cfg(test)]
 pub(crate) use names::{SetReads, charge_for_test, lower_bound_for_test};
 
@@ -1200,16 +1200,16 @@ impl<K: Copy + Ord> PubSubCell<K> {
 
     /// The names `listing` asks that a connection of this cell receives, a page of them from the
     /// one after `from` on (ADR-0248 D14): a name is live by the number `NUMSUB` sums, never by
-    /// the routing index. `own` holds the asker's, where its own `PUBLISH` alone counts it: they
-    /// are live too, in the one walk, so the page's one stop repeats and passes none. The page is
-    /// one step's work and goes on by name, so a change of the set before the next one neither
-    /// repeats nor passes a name that stands. `None` where a list's number is past its members, as
+    /// the routing index. `own` is the asker, where its own `PUBLISH` alone counts it: the names it
+    /// receives are live too, as [`receives`](Self::receives) says. The page is one step's work
+    /// and goes on by name, so a change of the set before the next one neither repeats nor passes
+    /// a name that stands. `None` where a list's number is past its members, as
     /// [`receivers`](Self::receivers).
     pub(crate) fn live_page<'a>(
         &'a self,
         listing: Listing<'_>,
         from: Option<&[u8]>,
-        own: Option<&'a NameSet>,
+        own: Option<K>,
     ) -> Option<LivePage<'a>> {
         let kind = listing.kind;
         let local = match kind {
@@ -1223,34 +1223,27 @@ impl<K: Copy + Ord> PubSubCell<K> {
             from.map_or(Bound::Unbounded, Bound::Excluded)
         };
         let lists = local.receiving.range::<[u8], _>((after, Bound::Unbounded));
-        let counts = lists.map(|(name, list)| (&name[..], list.receivers()));
+        let counts = lists.map(|(name, list)| {
+            let own = own.is_some_and(|conn| list.conns.holds(conn));
+            (&name[..], list.receivers().map(|count| count + u32::from(own)))
+        });
         // Canary: the names the routing index holds, as their deltas say.
         #[cfg(inf_canary_live_reads_index)]
         let counts = self.indexed_after(kind, after);
         // Canary: a reserved name is live.
         #[cfg(inf_canary_live_counts_reserved)]
         let counts = local.with_reserved(counts.collect(), after);
-        let mut counts = counts.peekable();
-        let own = own.map(|names| names.range((after, Bound::Unbounded)));
-        let mut own = own.into_iter().flatten().peekable();
         let mut page = LivePage::default();
         let mut run = PageRun::default();
         let mut visited = None;
-        loop {
-            let listed = counts.peek().map(|&(name, _)| name);
-            let held = own.peek().map(|&(name, _)| name);
-            let Some(name) = listed.into_iter().chain(held).min() else { break };
+        for (name, receivers) in counts {
             if !run.takes(name) {
                 page.stopped_at = visited;
                 break;
             }
             visited = Some(name);
-            let receivers = counts.next_if(|&(listed, _)| listed == name);
-            let mut live = receivers.map_or(Some(0), |(_, count)| count)? > 0;
-            if let Some((_, standing)) = own.next_if(|&(held, _)| held == name) {
-                live |= standing == Standing::Confirmed;
-            }
-            if live && listing.pattern.is_none_or(|pattern| glob_match(pattern, name, false)) {
+            let matches = |pattern| glob_match(pattern, name, false);
+            if receivers? > 0 && listing.pattern.is_none_or(matches) {
                 page.names.push(name);
             }
         }

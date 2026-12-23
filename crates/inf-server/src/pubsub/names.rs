@@ -3,7 +3,6 @@
 //! name is found, gained and ended in O(log S), the one walk of a set is metered under test, and
 //! nothing outside copies one.
 
-use core::ops::Bound;
 use std::collections::BTreeMap;
 
 use inf_wire::{Domain, Refusal};
@@ -63,17 +62,9 @@ impl NameSet {
         self.names.contains_key(name)
     }
 
-    /// The first `count` names in order, each with its standing.
+    /// The first `count` names in order, each with its standing: the set's one walk.
     pub(crate) fn first(&self, count: usize) -> impl Iterator<Item = (&[u8], Standing)> {
-        self.range((Bound::Unbounded, Bound::Unbounded)).take(count)
-    }
-
-    /// The names within `bounds` in order, each with its standing: the set's one walk.
-    pub(crate) fn range(
-        &self,
-        bounds: (Bound<&[u8]>, Bound<&[u8]>),
-    ) -> impl Iterator<Item = (&[u8], Standing)> {
-        self.names.range::<[u8], _>(bounds).map(|(name, standing)| {
+        self.names.iter().take(count).map(|(name, standing)| {
             meter::entry();
             (&name[..], *standing)
         })

@@ -70,6 +70,13 @@ fn a_half_closed_subscriber_is_not_listed() {
             let read = exchange(&mut rig, &mut asker, &[&ask, &[b"PUBLISH", &name, b"m"]]);
             let want = listed(kind, &[]) + ":0\r\n";
             assert_eq!(read, want, "live-window-listed: {kind:?}, {cells} cells");
+            // `INFO`'s gauges are the routing index's: it bears the name until the slot is gone.
+            let node = &rig.cells[usize::from(cells) - 1].plane.shared.node;
+            let gauge = match kind {
+                SubKind::Channel => &node.pubsub_channels,
+                SubKind::Pattern => &node.pubsub_patterns,
+            };
+            assert_eq!(gauge.get(), 1, "live-gauge: {kind:?}, {cells} cells");
         }
     }
 }
@@ -258,13 +265,15 @@ fn every_page_of_names_is_listed_once() {
     }
 }
 
-/// The work of one page, and of one poll of the asker: 1,000 names, then three of 30,002 bytes, on
-/// a lone cell and on a peer.
+/// The work of one page, and of one poll of the asker: 1,000 names, then three long ones, the
+/// second as long as the bound on a page's bytes past its first name, on a lone cell and on a peer.
 #[test]
 fn a_page_visits_no_more_than_its_bounds() {
     const LONG: usize = 30_002;
+    const BOUND: usize = crate::limits::LIVE_PAGE_BYTES;
     let small: Vec<Vec<u8>> = (0..1_000).map(|n| format!("n{n:03}").into_bytes()).collect();
-    let long: Vec<Vec<u8>> = (b'a'..=b'c').map(|byte| vec![byte; LONG]).collect();
+    let long = [(b'a', LONG), (b'b', BOUND), (b'c', LONG)];
+    let long: Vec<Vec<u8>> = long.iter().map(|&(byte, length)| vec![byte; length]).collect();
     for kind in KINDS {
         for cells in [1u16, 2] {
             let mut most = pubsub::PageRun::default();
@@ -297,7 +306,7 @@ fn a_page_visits_no_more_than_its_bounds() {
             let leg = format!("{kind:?}, {cells} cells: {most:?}");
             assert!(most.names <= crate::limits::LIVE_PAGE_NAMES, "live-page-unbounded: {leg}");
             assert!(most.bytes <= crate::limits::LIVE_PAGE_BYTES, "live-page-unbounded: {leg}");
-            assert_eq!((most.names, most.bytes), (256, LONG), "engagement: {leg}");
+            assert_eq!((most.names, most.bytes), (256, BOUND), "engagement: {leg}");
             let poll = publish::poll_meter::take_most();
             assert_eq!((poll.merged, poll.pages), (256, 1), "live-poll-unbounded: {leg}");
         }
@@ -318,8 +327,10 @@ fn a_half_closed_asker_lists_itself() {
             let mut other = Client::connect(&mut rig, 0, 101, Protocol::Resp3);
             let key = rig.key_on(1, "k");
             exchange(&mut rig, &mut other, &[&[verb(kind, false), b"m", b"o"]]);
-            rig.freeze(OWNER, frozen);
             let ask = lists(kind);
+            let before = exchange(&mut rig, &mut other, &[&ask]);
+            assert_eq!(before, listed(kind, &[b"m", b"o"]), "engagement, another asker: {leg}");
+            rig.freeze(OWNER, frozen);
             let pipeline: &[&[&[u8]]] =
                 &[&[b"GET", &key], &[verb(kind, false), b"n"], &[verb(kind, false), b"o"], &ask];
             let mut read = exchange(&mut rig, &mut a, pipeline);
@@ -449,14 +460,18 @@ fn a_pattern_filters_every_page() {
             let read = asked(&mut rig, &mut asker, ask);
             assert!(read == listed(SubKind::Channel, &live), "{pattern}, {cells}: {read:.60}");
         }
-        let read = asked(&mut rig, &mut asker, &[b"PUBSUB", b"CHANNELS", b"none*"]);
-        assert_eq!(read, "*0\r\n", "{cells} cells");
+        for pattern in [&b"none*"[..], b"N*"] {
+            let read = asked(&mut rig, &mut asker, &[b"PUBSUB", b"CHANNELS", pattern]);
+            assert_eq!(read, "*0\r\n", "{cells} cells, {pattern:?}");
+        }
     }
 }
 
 /// Every page of every peer is listed however few units the command has: behind 30 and 31 `GET`s to
-/// a frozen owner a leg goes out once the oldest is settled, and each cell holds two pages of names
-/// that no other does, each asked for once. Control: no `GET`, a unit for each leg.
+/// a frozen owner a leg goes out once the oldest is settled. Each cell holds two pages of names,
+/// each asked for once; the last two cells hold the same, so their second pages are asked for
+/// together. A poll takes a page's names at most, whatever the walks hold. Control: no `GET`, a
+/// unit for each leg.
 #[test]
 fn a_full_window_lists_every_page() {
     const OWNER: usize = 1;
@@ -469,13 +484,15 @@ fn a_full_window_lists_every_page() {
                 let mut client =
                     Client::connect(&mut rig, cell, 100 + cell as RawFd, Protocol::Resp3);
                 let names: Vec<Vec<u8>> =
-                    (0..300).map(|n| format!("n{n:03}:{cell}").into_bytes()).collect();
+                    (0..300).map(|n| format!("n{n:03}:{}", cell.min(2)).into_bytes()).collect();
                 subscribed(&mut rig, &mut client, kind, &names);
                 all.extend(names);
             }
             all.sort();
+            all.dedup();
             let all: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
             let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
+            publish::poll_meter::take_most();
             let key = rig.key_on(1, "k");
             let get: &[&[u8]] = &[b"GET", &key];
             let ask = lists(kind);
@@ -492,7 +509,59 @@ fn a_full_window_lists_every_page() {
                 |cell: &wire_rig::RigCell| cell.plane.shared.pubsub.borrow().paged_for_test().0;
             let pages: Vec<usize> = rig.cells.iter().map(pages).collect();
             assert_eq!(pages, [2; 4], "window-asked-again: {leg}");
+            let poll = publish::poll_meter::take_most();
+            assert_eq!(poll.merged, crate::limits::LIVE_PAGE_NAMES, "live-poll-unbounded: {leg}");
         }
+    }
+}
+
+/// A list gives every buffer it took back to the asking cell's pool: its own walk's pages, its
+/// peers' last ones and its two bodies. Control: the same cell's `GET`s.
+#[test]
+fn a_list_gives_its_buffers_back() {
+    for kind in KINDS {
+        for cells in [1u16, 2] {
+            let mut rig = Rig::new(cells);
+            for cell in 0..usize::from(cells) {
+                let mut client =
+                    Client::connect(&mut rig, cell, 100 + cell as RawFd, Protocol::Resp3);
+                // Short of a pooled buffer's bound, all of them.
+                let names: Vec<Vec<u8>> =
+                    (0..300).map(|n| format!("{n:03}").into_bytes()).collect();
+                subscribed(&mut rig, &mut client, kind, &names);
+            }
+            let mut asker = Client::connect(&mut rig, 0, 200, Protocol::Resp2);
+            let ask = lists(kind);
+            let get: &[&[u8]] = &[b"GET", b"k"];
+            let pooled = [ask.as_slice(), get].map(|command| {
+                let mut pooled = || {
+                    asked(&mut rig, &mut asker, command);
+                    rig.cells[0].plane.shared.reply_pool.borrow().len()
+                };
+                let warm = (0..4).map(|_| pooled()).last();
+                (warm, (0..8).map(|_| pooled()).last())
+            });
+            for (warm, after) in pooled {
+                assert_eq!(warm, after, "live-buffer-lost: {kind:?}, {cells} cells");
+            }
+        }
+    }
+}
+
+/// A leg that asks for neither a `NUMSUB` nor a `LIVE` answer is refused, never read as one of
+/// them. Control: a `LIVE` leg.
+#[test]
+fn a_leg_of_another_question_is_refused() {
+    let rig = Rig::new(2);
+    for (question, answers) in [(&b"LIVE"[..], true), (b"CHANNELS", false)] {
+        let argv: [&[u8]; 4] = [b"INF.PUBSUB", question, b"c", b"-"];
+        let shared = &rig.cells[0].plane.shared;
+        let (mut scratch, mut staged) = (ReplyStream::new(Vec::new()), Vec::new());
+        let token = FabricToken(0);
+        publish::handle_pubsub_apply(shared, CellId(1), token, &argv, &mut scratch, &mut staged);
+        let answered = matches!(staged[..], [(_, _, StagedReply::Bytes(..))]);
+        assert_eq!(answered, answers, "live-leg-misread");
+        assert_eq!(matches!(staged[..], [(_, _, StagedReply::Refused)]), !answers);
     }
 }
 
