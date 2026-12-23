@@ -891,7 +891,13 @@ pub fn quarantine_extent_file<F: SegmentFs>(
     id: ExtentId,
 ) -> io::Result<()> {
     let cold = shard_dir.join("cold");
-    match fs.rename(&cold.join(extent_file_name(id)), &cold.join(quarantined_file_name(id))) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let renamed =
+        fs.rename(&cold.join(extent_file_name(id)), &cold.join(quarantined_file_name(id)));
+    match renamed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -910,7 +916,13 @@ pub fn revive_extent_file<F: SegmentFs>(
     id: ExtentId,
 ) -> io::Result<bool> {
     let cold = shard_dir.join("cold");
-    match fs.rename(&cold.join(quarantined_file_name(id)), &cold.join(extent_file_name(id))) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let renamed =
+        fs.rename(&cold.join(quarantined_file_name(id)), &cold.join(extent_file_name(id)));
+    match renamed {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),

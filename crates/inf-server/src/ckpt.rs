@@ -20,6 +20,7 @@ use inf_alloc::AlignedBox;
 use inf_foundation::KeyHashId;
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
+use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
 use inf_runtime::lines::say;
@@ -588,7 +589,12 @@ impl<F: SegmentFs> CkptCell<F> {
         {
             self.phase = CkptPhase::Idle;
         }
-        if let Err(err) = self.fs.rename(&staged, &self.dir.join(ick_file_name(id))) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: the staged file is synced, and no file has its name"
+        )]
+        let renamed = self.fs.rename(&staged, &self.dir.join(ick_file_name(id)));
+        if let Err(err) = renamed {
             self.abort("publish", &err.to_string());
             return None;
         }
@@ -918,7 +924,7 @@ pub(crate) struct ManifestCell<F: SegmentFs> {
     sync_seq: u64,
     /// Stale-file unlink queue (filled once per publish from one dir
     /// listing; drained ≤ [`MAX_UNLINKS_PER_SLICE`] per slice).
-    gc_queue: Vec<PathBuf>,
+    gc_queue: Vec<DueUnlink>,
     stats: ManifestStats,
     /// The canary's: an image a refused open abandoned, for the driver to
     /// hand back.
@@ -1100,7 +1106,12 @@ impl<F: SegmentFs> ManifestCell<F> {
             image.id()
         ));
         self.stats.abandoned += 1;
-        self.gc_queue.push(self.ckpt_dir.join(ick_file_name(image.id())));
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: no MANIFEST names an image abandoned ahead of its swap"
+        )]
+        let due = DueUnlink::of(self.ckpt_dir.join(ick_file_name(image.id())));
+        self.gc_queue.push(due);
         self.phase = SwapPhase::Idle;
         image
     }
@@ -1276,7 +1287,12 @@ impl<F: SegmentFs> ManifestCell<F> {
         let renamed = if inf_foundation::fault::fire(inf_log::fault::MANIFEST_RENAME_FAIL) {
             Err(io::Error::other("injected fault: manifest_rename_fail"))
         } else {
-            self.fs.rename(&staged, &committed).and_then(|()| self.fs.open_dir(&self.shard_dir))
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: the staged image is synced and takes the name whole"
+            )]
+            let swapped = self.fs.rename(&staged, &committed);
+            swapped.and_then(|()| self.fs.open_dir(&self.shard_dir))
         };
         match renamed {
             Ok(dir) => {
@@ -1328,25 +1344,30 @@ impl<F: SegmentFs> ManifestCell<F> {
                 parse_ick_file_name(&name).is_some_and(|id| Some(id) != self.named_ckpt);
             let orphan_new = name.ends_with(".ick.new");
             if stale_ick || orphan_new {
-                self.gc_queue.push(self.ckpt_dir.join(name));
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unlink: the durable MANIFEST swap that called this names another"
+                )]
+                let due = DueUnlink::of(self.ckpt_dir.join(name));
+                self.gc_queue.push(due);
             }
         }
     }
 
-    /// A path whose delegated unlink must be retried next slice (control
+    /// A file whose delegated unlink must be retried next slice (control
     /// queue was full) — it joins the GC queue, so nothing is ever lost.
-    pub fn defer_unlink(&mut self, path: PathBuf) {
-        self.gc_queue.push(path);
+    pub fn defer_unlink(&mut self, due: DueUnlink) {
+        self.gc_queue.push(due);
     }
 
     /// Inline unlink for tiers without a control thread (never fatal:
     /// survivors are re-collected by boot GC).
-    pub fn unlink_now(&self, path: &std::path::Path) {
+    pub fn unlink_now(&self, due: &DueUnlink) {
         #[allow(
             clippy::disallowed_methods,
-            reason = "unlink: a durable MANIFEST swap forgot the file ahead of the call"
+            reason = "unlink: the job: whoever made it names the receipt"
         )]
-        let _ = self.fs.remove_file(path);
+        let _ = self.fs.remove_file(due.path());
     }
 
     /// Drain up to `budget` queued stale-file unlinks — **delegated** to
@@ -1355,16 +1376,16 @@ impl<F: SegmentFs> ManifestCell<F> {
     pub fn gc_slice(&mut self, budget: usize, control: Option<&crate::ControlHandle>) -> u32 {
         let mut done = 0u32;
         while done < budget as u32 {
-            let Some(path) = self.gc_queue.pop() else { break };
+            let Some(due) = self.gc_queue.pop() else { break };
             match control {
                 Some(control) => {
-                    if !control.request_unlink(path.clone()) {
+                    if !control.request_unlink(due.clone()) {
                         // Queue full: keep it for the next slice.
-                        self.gc_queue.push(path);
+                        self.gc_queue.push(due);
                         break;
                     }
                 }
-                None => self.unlink_now(&path),
+                None => self.unlink_now(&due),
             }
             self.stats.ick_orphans_removed += 1;
             done += 1;
@@ -1612,8 +1633,9 @@ mod tests {
                     ckpt.hand_back(Some(image.begin()));
                     assert!(manifest.idle(), "the next attempt's transition");
                     assert_eq!(manifest.stats().abandoned, 1);
-                    let queued = [ckpt.dir.join(ick_file_name(1))];
-                    assert_eq!(manifest.gc_queue, queued, "its `.ick` is queued for unlink");
+                    let queued: Vec<_> = manifest.gc_queue.iter().map(DueUnlink::path).collect();
+                    let ick = ckpt.dir.join(ick_file_name(1));
+                    assert_eq!(queued, [ick], "its `.ick` is queued for unlink");
                 }
             }
         }

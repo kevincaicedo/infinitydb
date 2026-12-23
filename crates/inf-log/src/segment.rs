@@ -1370,7 +1370,12 @@ impl<F: SegmentFs> SegmentRotor<F> {
         };
         let Ok(file) = opened else { return Ok(PoolTake::Failed) };
         let to = self.log_dir.join(segment_file_name(id));
-        if self.fs.rename(&pooled.path, &to).is_err() {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: a durable MANIFEST swap forgot the segment ahead of the pool"
+        )]
+        let renamed = self.fs.rename(&pooled.path, &to);
+        if renamed.is_err() {
             return Ok(PoolTake::Failed);
         }
         if !deferred {

@@ -284,6 +284,10 @@ impl<F: SegmentFs> SegmentFs for ReadAheadFs<F> {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: the seam's forward: its caller names the receipt"
+        )]
         self.inner.rename(from, to)
     }
 

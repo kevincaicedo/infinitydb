@@ -2529,6 +2529,7 @@ mod stall_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: a simulated disk's own names")]
 mod model_tests {
     use super::*;
 

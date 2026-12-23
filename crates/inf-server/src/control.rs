@@ -56,6 +56,7 @@ use inf_foundation::issue::{
     Partition, PartitionRefused, RequestWord,
 };
 use inf_foundation::{CellCount, CellId};
+use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
 use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::ddl::{
@@ -1664,7 +1665,7 @@ pub(crate) enum ControlMsg {
     /// on the loop. The named file is already outside every recovery
     /// unit (below the durable manifest's floor / not the named `.ick`),
     /// so any thread may delete it; failure is re-collected by boot GC.
-    Unlink(PathBuf),
+    Unlink(DueUnlink),
     /// The canary's wake as a message: the bell rings into this channel
     /// instead of the worker's own wake.
     #[cfg(inf_canary_retire_bell_in_channel)]
@@ -2169,10 +2170,10 @@ impl ControlHandle {
         self.requests_sent.load(Ordering::Relaxed)
     }
     /// Delegates one blocking unlink to the control thread (M2-S11/S12).
-    /// Non-blocking: `false` = queue full — the caller keeps the path and
+    /// Non-blocking: `false` = queue full — the caller keeps the file and
     /// retries next MAINTAIN slice (bounded local queue, never a stall).
-    pub fn request_unlink(&self, path: PathBuf) -> bool {
-        self.sender.try_post(ControlMsg::Unlink(path))
+    pub fn request_unlink(&self, due: DueUnlink) -> bool {
+        self.sender.try_post(ControlMsg::Unlink(due))
     }
 
     /// True once the writer has answered every request numbered at or
@@ -2668,13 +2669,12 @@ impl ControlInbox {
                     self.writer.readiness(batch, fs, data_dir)?;
                 }
                 ControlMsg::Notice(notice) => self.writer.notice(notice),
-                ControlMsg::Unlink(path) => {
+                ControlMsg::Unlink(due) => {
                     #[allow(
                         clippy::disallowed_methods,
-                        reason = "unlink: a durable MANIFEST swap forgot the file ahead of the \
-                                  message"
+                        reason = "unlink: the job: whoever made it names the receipt"
                     )]
-                    let _ = fs.remove_file(&path);
+                    let _ = fs.remove_file(due.path());
                 }
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => {}
@@ -3007,11 +3007,12 @@ fn handle_msg(
             swap_or_stop(writer.readiness(batch, &StdSegmentFs, data_dir));
         }
         ControlMsg::Notice(notice) => writer.notice(notice),
-        ControlMsg::Unlink(path) => {
+        ControlMsg::Unlink(due) => {
+            let path = due.path();
             // Never fatal: the file is outside every recovery
             // unit; a survivor is re-collected at boot.
             #[allow(clippy::disallowed_methods, reason = "control-thread: retired file unlink")]
-            if let Err(err) = std::fs::remove_file(&path)
+            if let Err(err) = std::fs::remove_file(path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
                 say(format!("control: unlink {} failed: {err}", path.display()));

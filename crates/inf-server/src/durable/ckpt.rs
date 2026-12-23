@@ -5,6 +5,7 @@
 use super::*;
 
 use inf_foundation::FileOffsetRefused;
+use inf_log::fs::DueUnlink;
 use inf_log::{IckStream, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
@@ -953,17 +954,24 @@ impl<F: SegmentFs> DurableCell<F> {
                 // is renamed into the next id by a later MAINTAIN prealloc.
                 match self.rotor.forget_sealed(id) {
                     SealedDisposal::Recycled => {}
-                    SealedDisposal::Unlink(path) => match control {
-                        Some(control) => {
-                            if !control.request_unlink(path.clone()) {
-                                // Queue full: the path joins the GC queue
-                                // and retries next slice (bounded, never
-                                // a stall).
-                                self.manifest.defer_unlink(path);
+                    SealedDisposal::Unlink(path) => {
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "unlink: `floor` is a durable MANIFEST's, and no recovery reads below it"
+                        )]
+                        let due = DueUnlink::of(path);
+                        match control {
+                            Some(control) => {
+                                if !control.request_unlink(due.clone()) {
+                                    // Queue full: the file joins the GC queue
+                                    // and retries next slice (bounded, never
+                                    // a stall).
+                                    self.manifest.defer_unlink(due);
+                                }
                             }
+                            None => self.manifest.unlink_now(&due),
                         }
-                        None => self.manifest.unlink_now(&path),
-                    },
+                    }
                 }
                 self.manifest.note_truncated(1);
                 units += 1;

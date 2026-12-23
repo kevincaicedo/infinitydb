@@ -831,12 +831,14 @@ if diagnostics:
         manifest = path in {"inf_log::manifest_envelope", "inf_log::write_manifest"}
         # ADR-0189 D2: the write of the catalog's `META`, the writer's swap's.
         catalog = path == "inf_log::meta::write_meta"
-        # ADR-0243 D2: the unlinks of the filesystem seam.
+        # ADR-0243 D2: what takes a name away through the filesystem seam.
         unlink = path in {
             "inf_log::fs::SegmentFs::remove_file", "inf_log::fs::SegmentFs::unlink_tier",
             "inf_log::fs::remove_listed", "inf_log::flush::unlink_tier_file",
             "inf_log::blob::unlink_extent_file", "inf_log::blob::unlink_quarantined_file",
-            "inf_log::scan::cut_segments",
+            "inf_log::scan::cut_segments", "inf_log::fs::DueUnlink::of",
+            "inf_log::fs::SegmentFs::rename", "inf_log::blob::quarantine_extent_file",
+            "inf_log::blob::revive_extent_file",
         }
         listing = path.startswith("inf_log::") and not manifest and not catalog and not unlink
         # ADR-0222 D3: what drops a data directory's lock, makes a hold, or

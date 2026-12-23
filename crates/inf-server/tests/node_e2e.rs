@@ -1326,7 +1326,8 @@ impl Node {
                 self.port
             ));
             std::fs::write(&sentinel, b"drain").expect("write drain sentinel");
-            while !control.request_unlink(sentinel.clone()) {
+            let due = inf_log::fs::DueUnlink::of(sentinel.clone());
+            while !control.request_unlink(due.clone()) {
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(Duration::from_millis(1));
             }

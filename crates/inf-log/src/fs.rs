@@ -233,6 +233,24 @@ pub trait DirStream {
     fn next_batch(&mut self, batch: &mut NameBatch) -> io::Result<BatchEnd>;
 }
 
+/// A file whose unlink another turn or another thread performs. No queue
+/// takes a bare path: the site that makes one names the receipt the file's
+/// end stands behind (ADR-0243 D2, a lint), so whoever holds one may unlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct DueUnlink(PathBuf);
+
+impl DueUnlink {
+    pub fn of(path: PathBuf) -> DueUnlink {
+        DueUnlink(path)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// What removing a listed name found (ADR-0202 D3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[must_use]

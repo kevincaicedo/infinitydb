@@ -86,12 +86,15 @@ def catalog(path):
     return path in CATALOG_WRITES
 
 
-# ADR-0243 D2: the unlinks of the filesystem seam.
+# ADR-0243 D2: what takes a name away through the filesystem seam: its unlinks,
+# the unlink another turn performs, and its renames.
 UNLINKS = {
     "inf_log::fs::SegmentFs::remove_file", "inf_log::fs::SegmentFs::unlink_tier",
     "inf_log::fs::remove_listed", "inf_log::flush::unlink_tier_file",
     "inf_log::blob::unlink_extent_file", "inf_log::blob::unlink_quarantined_file",
-    "inf_log::scan::cut_segments",
+    "inf_log::scan::cut_segments", "inf_log::fs::DueUnlink::of",
+    "inf_log::fs::SegmentFs::rename", "inf_log::blob::quarantine_extent_file",
+    "inf_log::blob::revive_extent_file",
 }
 
 
@@ -158,7 +161,7 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 CENSUS = (("disallowed-methods", "disallowed_methods", line, "last line", 2),
           ("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
-          ("disallowed-methods", "disallowed_methods", unlink, "unlink", 7),
+          ("disallowed-methods", "disallowed_methods", unlink, "unlink", 11),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", catalog, "catalog write", 1),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
@@ -249,10 +252,10 @@ for at, codes in sorted(seen.items()):
         errors.append(f"{at}: unmarked diagnostic {sorted(codes)}")
 # nine decoder/enum, 41 stable APIs, two alias/UFCS bypasses, 11 containers,
 # 11 slot types across an await, three discarded publishes, three whole
-# listings, seven unlinks, two writes of a MANIFEST, eight std::env functions and two of their
+# listings, eleven unlinks and renames, two writes of a MANIFEST, eight std::env functions and two of their
 # bypasses, three entry meter starts, two of the data directory's hold
-if len(plants) < 104:
-    errors.append(f"{len(plants)} plants; expected at least 104")
+if len(plants) < 108:
+    errors.append(f"{len(plants)} plants; expected at least 108")
 if messages == 0:
     errors.append("clippy produced no diagnostics; the probe did not run")
 
@@ -324,8 +327,8 @@ if errors:
         print(f"lint-scopes probe: {disclosed[2:]}")
     sys.exit(1)
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
-      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, seven "
-      "unlinks, two MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
+      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, eleven "
+      "unlinks and renames, two MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
       "eight "
       f"std::env functions (four libc environment entries resolved-only), two of a directory hold's "
       f"(its seven third-party entries resolved-only), five filesystem types, "

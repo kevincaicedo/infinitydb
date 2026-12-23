@@ -136,6 +136,10 @@ pub(crate) fn write_envelope<F: SegmentFs>(
     if inf_foundation::fault::fire(crate::fault::MANIFEST_RENAME_FAIL) {
         return Err(crate::fault::injected(crate::fault::MANIFEST_RENAME_FAIL));
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: none needed: the staged image is synced and takes the name whole"
+    )]
     fs.rename(&staged_path, &dir.join(committed_name))?;
     // Step 6: the barrier making the name durable.
     sync_names(fs, dir)

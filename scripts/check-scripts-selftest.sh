@@ -8360,6 +8360,8 @@ ls_case green "unlink statement fixture" 'pub fn f(fs: &F) {
 }'
 ls_api_diag inf_log::fs::SegmentFs::remove_file 2
 expect green "lint-scopes: an unlink under unlink" ls_api_run
+ls_api_diag inf_log::fs::SegmentFs::rename 2
+expect green "lint-scopes: a rename under unlink" ls_api_run
 ls_api_diag std::fs::read 2
 expect red "lint-scopes: an unlink allow cannot hide a filesystem call" ls_api_run
 ls_api_diag inf_log::fs::SegmentFs::list_dir 2
@@ -8370,6 +8372,11 @@ ls_case green "listing statement over an unlink fixture" 'pub fn f(fs: &F) {
 }'
 ls_api_diag inf_log::blob::unlink_extent_file 2
 expect red "lint-scopes: a listing allow cannot hide an unlink" ls_api_run
+for ls_name in inf_log::fs::DueUnlink::of inf_log::fs::SegmentFs::rename \
+    inf_log::blob::quarantine_extent_file inf_log::blob::revive_extent_file; do
+    ls_api_diag "$ls_name" 2
+    expect red "lint-scopes: a listing allow cannot hide $ls_name" ls_api_run
+done
 # ADR-0217 D6: an entry meter is started only under `meter:`, and `meter:`
 # admits no other API.
 ls_case green "meter statement fixture" 'pub fn f() {
