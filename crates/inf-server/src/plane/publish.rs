@@ -1154,8 +1154,10 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at
 /// once; the soft cap kills once more than `soft_s` whole seconds of the
-/// clock have passed continuously over it, as Redis does: a cap of N seconds
-/// kills in the second after them, and one of 0 in the first. The kill is
+/// clock have passed continuously over it, seconds counted as Redis counts
+/// them: a cap of N kills in the second after them, and one of 0 in the
+/// first. Back under it, the count starts afresh, where Redis keeps the
+/// first time over of a client whose output drained whole. The kill is
 /// the CLIENT KILL handshake (registry mark + MAINTAIN sweep close) —
 /// delivery never touches another connection's I/O state directly, and the
 /// connection (with its buffered output) frees on close.
