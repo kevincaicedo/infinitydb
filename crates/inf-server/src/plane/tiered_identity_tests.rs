@@ -676,7 +676,7 @@ fn a_spoiled_window_is_a_read_error_only_of_a_record_that_stands() {
 }
 
 /// The key's blob record moves inside each read of its extent, `moves` times
-/// or at every one: a write and a delete begin again on the record that
+/// or at every one: a write and a delete that answer the old value begin again on the record that
 /// stands, each time counted, and past [`KEY_RESTARTS_MAX`] answer the typed
 /// retry with nothing changed.
 #[test]
@@ -685,10 +685,9 @@ fn a_blob_that_moves_inside_its_extents_read_is_begun_again_a_bounded_number_of_
     let grown = [new.as_slice(), b"!"].concat();
     let key: &[u8] = b"hot";
     let busy = format!("-{ERR_KEY_KEPT_CHANGING}\r\n");
-    let rows: [(&[&[u8]], String, String); 4] = [
+    let rows: [(&[&[u8]], String, String); 3] = [
         (&[b"APPEND", key, b"!"], format!(":{}\r\n", grown.len()), bulk(&grown)),
         (&[b"GETSET", key, b"set"], bulk(&new), bulk(b"set")),
-        (&[b"DEL", key], ":1\r\n".to_owned(), "$-1\r\n".to_owned()),
         (&[b"GETDEL", key], bulk(&new), "$-1\r\n".to_owned()),
     ];
     for (argv, want, after) in &rows {
@@ -721,6 +720,48 @@ fn a_blob_that_moves_inside_its_extents_read_is_begun_again_a_bounded_number_of_
             let after = if ends { after } else { &bulk(&new) };
             assert_eq!(&rig.reply(&[b"GET", key]), after, "{what}: the value after");
         }
+    }
+}
+
+/// A command that needs none of a blob's bytes opens no extent (ADR-0255 D2):
+/// not a write or a delete that displaces it, and not a reader of its length,
+/// its type or its presence. One that answers or extends the value reads it
+/// once.
+#[test]
+fn a_command_that_needs_no_byte_of_a_blob_reads_no_extent() {
+    let key: &[u8] = b"hot";
+    let old = vec![b'o'; BLOB_BYTES];
+    let blob = vec![b'n'; BLOB_BYTES];
+    let grown = format!(":{}\r\n", BLOB_BYTES + 1);
+    let length = format!(":{BLOB_BYTES}\r\n");
+    let rows: [(&[&[u8]], &str, usize); 17] = [
+        (&[b"SET", key, b"small"], "+OK\r\n", 0),
+        (&[b"SET", key, &blob], "+OK\r\n", 0),
+        (&[b"SET", key, &blob, b"XX"], "+OK\r\n", 0),
+        (&[b"SET", key, &blob, b"NX"], "$-1\r\n", 0),
+        (&[b"SETNX", key, b"small"], ":0\r\n", 0),
+        (&[b"MSET", key, &blob, b"other", b"1"], "+OK\r\n", 0),
+        (&[b"DEL", key], ":1\r\n", 0),
+        (&[b"UNLINK", key], ":1\r\n", 0),
+        (&[b"STRLEN", key], &length, 0),
+        (&[b"SETRANGE", key, b"0", b""], &length, 0),
+        (&[b"EXISTS", key], ":1\r\n", 0),
+        (&[b"TYPE", key], "+string\r\n", 0),
+        (&[b"TTL", key], ":-1\r\n", 0),
+        (&[b"APPEND", key, b"!"], &grown, 1),
+        (&[b"SETRANGE", key, b"0", b"x"], &length, 1),
+        (&[b"GETRANGE", key, b"0", b"2"], "$3\r\nooo\r\n", 1),
+        (&[b"INCR", key], "-ERR value is not an integer or out of range\r\n", 1),
+    ];
+    for (argv, want, extents) in rows {
+        let what = argv.iter().map(|a| String::from_utf8_lossy(&a[..a.len().min(9)]));
+        let what = what.collect::<Vec<_>>().join(" ");
+        let rig = Rig::new(BLOB_THRESHOLD);
+        rig.ok(&[b"SET", key, &old]);
+        let mut reads = 0;
+        let reply = rig.run(argv, |read| reads = read + 1);
+        assert_eq!((seen(&reply), reads), (seen(want), extents), "{what}");
+        assert_eq!(rig.plane.shared.node.blob_extents_read.get(), extents as u64, "{what}");
     }
 }
 

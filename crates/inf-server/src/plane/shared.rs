@@ -1675,14 +1675,11 @@ impl<T: Parked> PeerDeques<T> {
     /// The deque of `origin`: cells below this one keep their id, cells
     /// above it shift down by one.
     fn index(&self, origin: CellId) -> usize {
-        debug_assert_ne!(origin, self.cell, "a cell parks no work for itself");
-        let id = usize::from(origin.0);
-        if origin.0 > self.cell.0 { id - 1 } else { id }
+        super::tasks::peer_index(self.cell, origin)
     }
 
     fn origin(&self, index: usize) -> CellId {
-        let id = u16::try_from(index).unwrap_or(u16::MAX);
-        if id >= self.cell.0 { CellId(id + 1) } else { CellId(id) }
+        super::tasks::peer_at(self.cell, index)
     }
 
     /// Whether an entry of some origin waits for a task.
@@ -1690,20 +1687,10 @@ impl<T: Parked> PeerDeques<T> {
         self.waiting > 0
     }
 
-    /// Whether `origin` has no entry parked.
-    pub(super) fn is_empty_for(&self, origin: CellId) -> bool {
-        self.deques[self.index(origin)].is_empty()
-    }
-
     /// Entries parked for `origin`.
     #[cfg(test)]
     pub(super) fn len_for(&self, origin: CellId) -> usize {
         self.deques[self.index(origin)].len()
-    }
-
-    /// Origins with an entry parked, in id order: at most `cells − 1`.
-    pub(super) fn origins_waiting(&self) -> impl Iterator<Item = CellId> + '_ {
-        (0..self.deques.len()).filter(|&i| !self.deques[i].is_empty()).map(|i| self.origin(i))
     }
 
     /// Reserves `origin`'s next entry, then builds it with `make`, so
@@ -1760,16 +1747,12 @@ impl<T: Parked> PeerDeques<T> {
             debug_assert!(self.waiting > 0, "a waiting entry was counted");
             self.waiting = self.waiting.saturating_sub(1);
         }
-        #[cfg(not(inf_canary_parked_bytes_kept))]
         parked_removed(node, entry.parked_bytes());
-        // Canary: a pop subtracts nothing, so the gauge keeps every byte.
-        #[cfg(inf_canary_parked_bytes_kept)]
-        let _ = (node, entry);
     }
 }
 
 /// `bytes` more parked on the cell: the gauge and its high water.
-fn parked_added(node: &NodeState, bytes: u64) {
+pub(super) fn parked_added(node: &NodeState, bytes: u64) {
     let now = node.fabric_parked_bytes.get() + bytes;
     node.fabric_parked_bytes.set(now);
     if now > node.fabric_parked_bytes_max.get() {
@@ -1778,7 +1761,11 @@ fn parked_added(node: &NodeState, bytes: u64) {
 }
 
 /// `bytes` fewer parked on the cell.
-fn parked_removed(node: &NodeState, bytes: u64) {
+pub(super) fn parked_removed(node: &NodeState, bytes: u64) {
+    // Canary: nothing is subtracted, so the gauge keeps every byte.
+    if cfg!(inf_canary_parked_bytes_kept) {
+        return;
+    }
     let now = node.fabric_parked_bytes.get();
     debug_assert!(now >= bytes, "the gauge holds every parked entry's bytes");
     node.fabric_parked_bytes.set(now.saturating_sub(bytes));
@@ -1787,7 +1774,7 @@ fn parked_removed(node: &NodeState, bytes: u64) {
 /// The three per-origin deques a plane parks its peers' work in (ADR-0177
 /// D6), built with the plane, before anything serves, on its census.
 pub(super) struct ParkedDeques {
-    pub(super) ns_applies: PeerDeques<NsApply>,
+    pub(super) ns_applies: NsApplies,
     pub(super) owner_pubs: PeerDeques<OwnerPub>,
     pub(super) gated: PeerDeques<GatedVerdict>,
 }
@@ -1802,7 +1789,7 @@ impl ParkedDeques {
     ) -> Result<ParkedDeques, CapError> {
         let cap = |ceiling: &Cap| crate::limits::per_origin(ceiling, data_credits);
         Ok(ParkedDeques {
-            ns_applies: PeerDeques::new(cell, cells, cap(&crate::limits::NS_APPLIES)?, census)?,
+            ns_applies: NsApplies::new(cell, cells, cap(&crate::limits::NS_APPLIES)?, census)?,
             owner_pubs: PeerDeques::new(cell, cells, cap(&crate::limits::OWNER_PUBS)?, census)?,
             gated: PeerDeques::new(cell, cells, cap(&crate::limits::GATED_VERDICTS)?, census)?,
         })
@@ -1961,7 +1948,7 @@ mod parked_tests {
                 .expect("room");
         }
         assert_eq!(node.fabric_parked_bytes.get(), 10 + 12 + 13 + 10);
-        assert_eq!(parked.origins_waiting().collect::<Vec<_>>(), [CellId(0), CellId(2), CellId(3)]);
+        assert_eq!([0u16, 2, 3].map(|origin| parked.len_for(CellId(origin))), [2, 1, 1]);
         let full = parked.publish_with(CellId(0), &node, || panic!("a full deque builds nothing"));
         assert!(full.is_err());
         assert_eq!(node.fabric_parked_refused.get(), 1);

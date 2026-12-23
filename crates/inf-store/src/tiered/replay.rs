@@ -1151,7 +1151,9 @@ impl TieredTable {
         value: &[u8],
         hash: u64,
     ) -> Result<Placement, ReplayRefusal> {
-        let admitted = self.admit_inline(key, value).map_err(ReplayRefusal::TooLarge)?;
+        let admitted = self
+            .admit_inline(key, value, self.blob.threshold())
+            .map_err(ReplayRefusal::TooLarge)?;
         self.replay_place(replay, markers, hash, admitted.len(), |t| t.apply_image(admitted, hash))
     }
 

@@ -56,7 +56,33 @@ impl Default for BlobConfig {
     }
 }
 
+/// A namespace's `BLOB-THRESHOLD` as one command read it (ADR-0255 D2):
+/// once, at its head, and kept to its end, the store's own test included, so
+/// a key lowered while a command waits changes nothing for that command.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlobThreshold(u32);
+
+impl BlobThreshold {
+    /// Whether a value of `len` bytes is stored in an extent.
+    #[inline]
+    pub fn takes_extent(self, len: usize) -> bool {
+        len >= self.bytes()
+    }
+
+    /// The least length stored in an extent.
+    #[inline]
+    pub fn bytes(self) -> usize {
+        self.0 as usize
+    }
+}
+
 impl BlobConfig {
+    /// The threshold, for one command to keep.
+    #[inline]
+    pub fn threshold(&self) -> BlobThreshold {
+        BlobThreshold(self.threshold_bytes)
+    }
+
     /// Panics on nonsense bounds (config validation is loud — the
     /// `CompactionConfig` posture).
     pub fn validate(&self) {

@@ -475,8 +475,9 @@ fn reply_outcome_tiered_scan_refusal_is_the_reply() {
     let class = peer.store.borrow().ns_fsync_class(TIERED);
     let origin = ExecOrigin::Fabric(CellId(0));
     let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
-    let own = tiered::dispatch_tiered(peer, origin, TIERED, meta, leg, Protocol::Resp2, gate);
-    let tiered::TieredReply::Done(expected) = cells.drive(own, no_answer) else {
+    let seat = tiered::MayWait::own_task();
+    let own = tiered::dispatch_tiered(peer, origin, TIERED, meta, leg, Protocol::Resp2, gate, seat);
+    let Ok(tiered::TieredReply::Done(expected)) = cells.drive(own, no_answer) else {
         panic!("a read is never gated on a durable write");
     };
     assert!(expected.is_error(), "the peer's tiered SCAN refuses MATCH");

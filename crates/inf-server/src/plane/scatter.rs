@@ -309,7 +309,10 @@ pub(super) async fn ns_run_local<O: PlaneObserver + 'static, F: SegmentFs + Clon
         let Some(gate) = ApplyGate::read_only(NsApplyRead::new(meta, class)) else {
             return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
         };
-        match tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate).await {
+        let seat = tiered::MayWait::own_task();
+        let Ok(reply) =
+            tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate, seat).await;
+        match reply {
             tiered::TieredReply::Done(reply) => reply,
             tiered::TieredReply::Gated { gate, .. } => match gate {},
         }

@@ -42,7 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op, Outcome,
+    ApplyArgs, CellFabric, ErrCode, FabricToken, LaneNumber, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS,
+    Op, Outcome,
 };
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
@@ -85,6 +86,7 @@ mod dispatch;
 mod fabric;
 mod guards;
 mod idx_ddl;
+mod ns_applies;
 mod ns_ddl;
 mod observer;
 #[cfg(feature = "test-support")]
@@ -153,6 +155,7 @@ use fabric::{
 };
 #[cfg(feature = "doc")]
 pub use json_gather::parse_json_mget_leg;
+use ns_applies::NsApplies;
 use ns_ddl::{
     SendNow, SendRefused, Sent, dispatch_ns, program_ckpt, program_ns_ddl, send_apply,
     send_apply_ns, send_fan_leg, send_streamed, try_send_apply,
@@ -161,7 +164,7 @@ use publish::{
     SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
     handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
-use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
+use pumps::{compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump};
 use scatter::{
     CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
     extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
@@ -248,6 +251,8 @@ pub(super) struct NsApply {
     proto: Protocol,
     /// The frame's program mark (ADR-0115), carried to the pump.
     program: bool,
+    /// Its connection's number at its origin (ADR-0255 D3).
+    lane: LaneNumber,
 }
 
 /// One fabric-origin PUBLISH parked at the owner cell: its origin is its
@@ -492,7 +497,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// the owner-side `-BUSY` refusal — and whenever the pump already
     /// holds this origin's work (FIFO = apply order). Each origin's deque
     /// is over its data credits `d` (ADR-0177 D6).
-    ns_applies: RefCell<PeerDeques<NsApply>>,
+    ns_applies: RefCell<NsApplies>,
     /// Per origin, its pump read the origin's queue empty and parked:
     /// FABRIC-IN wakes it when it queues an apply. While clear the pump
     /// holds the origin's order, which the divert reads.

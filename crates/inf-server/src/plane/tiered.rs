@@ -36,16 +36,21 @@ use super::*;
 use crate::exec::Argv;
 use crate::limits::KEY_RESTARTS_MAX;
 use inf_runtime::ColdRefused;
-use inf_store::{ColdCandidate, KeySearch, LogicalAddr, Probed, Standing, TieredTable};
+use inf_store::{
+    BlobThreshold, ColdCandidate, KeySearch, LogicalAddr, Probed, Standing, TieredTable,
+};
 use inf_wire::{Domain, Refusal};
+mod seat;
 #[cfg(test)]
 #[path = "tiered_identity_tests.rs"]
 mod tiered_identity_tests;
 mod write;
 
+pub(super) use seat::{LeftBy, MayWait, OnPump, Seat};
+use seat::{Terms, writes_blob_by_arguments};
 use write::{
-    TWIN_SCRATCH_CAP, append, del, error_bytes, getdel, getset, incr, incrbyfloat, mset, set_cmd,
-    setnx, setrange,
+    Ended, TWIN_SCRATCH_CAP, append, del, ended, error_bytes, getdel, getset, incr, incrbyfloat,
+    mset, set_cmd, setnx, setrange,
 };
 // `pumps` reconciles shadow twins through the tiered read path.
 pub(super) use write::read_cold_record;
@@ -142,12 +147,34 @@ enum Resolved {
         version: u32,
         encoded_len: usize,
     },
-    /// Blob-resident record: the value fetched from its extent (M4-S17
-    /// wired by M4-S26). `encoded_len` is the 24-byte-reference record's
+    /// Blob-resident record: the value fetched from its extent. `encoded_len` is the 24-byte-reference record's
     /// length — the displacement/accounting unit, never the value's.
     Extent {
         addr: LogicalAddr,
         value: Vec<u8>,
+        version: u32,
+        encoded_len: usize,
+    },
+    /// Terminal typed reply (I/O error, saturation, dropped namespace).
+    Fail(&'static str),
+}
+
+/// Where one key's record is, as far as RAM and the record's own bytes say: an
+/// extent is named, never opened (ADR-0255 D2). It is current in the borrow it
+/// is asked in: no suspension follows the check of its key.
+enum Located {
+    Miss,
+    Ram(InlineAddr),
+    Cold {
+        addr: LogicalAddr,
+        value: Vec<u8>,
+        version: u32,
+        encoded_len: usize,
+    },
+    /// The record is a reference: the value is in the extent it names.
+    Reference {
+        addr: LogicalAddr,
+        ext: inf_store::ExtentRef,
         version: u32,
         encoded_len: usize,
     },
@@ -180,9 +207,10 @@ enum WriteBlock {
     /// The extent-seal window gave no unit (ADR-0163 D2): the writer's turn,
     /// parked in the window's queue — the write loop holds it, awaits it,
     /// re-resolves and reserves with it. A park always carries its turn, so
-    /// the loop never re-runs without a wake. Nothing was created; no reply
-    /// of its own.
-    ExtentWindow(crate::durable::ExtentTurn),
+    /// the loop never re-runs without a wake, and the word of a task that may
+    /// wait, so no apply pump waits here (ADR-0255 D2). Nothing was created; no
+    /// reply of its own.
+    ExtentWindow(crate::durable::ExtentTurn, MayWait),
     /// Terminal typed reply.
     Reply(OwnedReply),
 }
@@ -235,8 +263,10 @@ impl WriteGuard {
 /// it stages with the gate's fsync class (tiered ⊆ durable — ADR-0062 D1),
 /// and a staged write's reply is gated when the gate waits.
 /// One future, so the gate is held across the command beside its arguments
-/// and never copied into a second frame.
-pub(super) async fn dispatch_tiered<O, F, G>(
+/// and never copied into a second frame. The namespace's threshold is read
+/// here, once; `Err` leaves the caller's pump before any effect (ADR-0255 D2).
+#[allow(clippy::too_many_arguments, reason = "the execution funnel's one context")]
+pub(super) async fn dispatch_tiered<O, F, G, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     origin: ExecOrigin,
     ns: NsId,
@@ -244,23 +274,38 @@ pub(super) async fn dispatch_tiered<O, F, G>(
     argv: &[&[u8]],
     proto: Protocol,
     gate: ApplyGate<G>,
-) -> TieredReply<G>
+    seat: S,
+) -> Result<TieredReply<G>, S::Leave>
 where
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
 {
+    let terms = Terms { seat, class: gate.class(), threshold: blob_threshold(shared, ns) };
+    if writes_blob_by_arguments(meta.id, argv, terms.threshold) {
+        seat.stay(LeftBy::Arguments)?;
+    }
     let started = shared.now.get();
     let cold_before = cold_issued(shared);
-    let outcome = run_command(shared, ns, meta, argv, proto, gate.class()).await;
+    let outcome = run_command(shared, ns, meta, argv, proto, terms).await?;
     note_served(shared, origin, ns, argv, (started, cold_before), &outcome);
     let (reply, staged) = match outcome {
         TierWrite::Done(reply) => (reply, None),
         TierWrite::Staged { reply, seq } => (reply, Some(seq)),
     };
-    match gate.settle(staged) {
+    Ok(match gate.settle(staged) {
         Some((seq, gate)) => TieredReply::Gated { reply, seq, gate },
         None => TieredReply::Done(reply),
-    }
+    })
+}
+
+/// The namespace's threshold now. One that was dropped has none, and any
+/// answers: the command finds no table and says so.
+fn blob_threshold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+) -> BlobThreshold {
+    let ks = shared.store.borrow();
+    ks.tiered_store(ns).map_or_else(Default::default, TieredTable::blob_config).threshold()
 }
 
 /// A served tiered command's service time and execution, recorded after its
@@ -317,42 +362,43 @@ fn cold_issued<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column tiered_handler")]
-async fn run_command<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn run_command<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     meta: &'static inf_wire::CommandMeta,
     argv: &[&[u8]],
     proto: Protocol,
-    class: Option<FsyncClass>,
-) -> TierWrite {
-    match meta.id {
-        CommandId::Get => read_value(shared, ns, argv.arg(1), proto).await,
-        CommandId::Mget => mget(shared, ns, argv, proto).await,
+    terms: Terms<S>,
+) -> Result<TierWrite, S::Leave> {
+    let seat = terms.seat;
+    Ok(match meta.id {
+        CommandId::Get => read_value(shared, ns, argv.arg(1), proto, seat).await?,
+        CommandId::Mget => mget(shared, ns, argv, proto, seat).await?,
         CommandId::Exists | CommandId::Touch => exists(shared, ns, argv, proto).await,
         CommandId::Strlen => strlen(shared, ns, argv.arg(1), proto).await,
         CommandId::Type => type_cmd(shared, ns, argv.arg(1), proto).await,
         CommandId::Ttl | CommandId::Pttl => ttl(shared, ns, argv.arg(1), proto).await,
-        CommandId::Getrange | CommandId::Substr => getrange(shared, ns, argv, proto).await,
+        CommandId::Getrange | CommandId::Substr => getrange(shared, ns, argv, proto, seat).await?,
         CommandId::Dbsize => dbsize(shared, ns, proto).await,
         CommandId::Scan => scan(shared, ns, argv, proto).await,
-        CommandId::Set => set_cmd(shared, ns, argv, proto, class).await,
-        CommandId::Setnx => setnx(shared, ns, argv, proto, class).await,
-        CommandId::Getset => getset(shared, ns, argv, proto, class).await,
-        CommandId::Getdel => getdel(shared, ns, argv, proto, class).await,
+        CommandId::Set => set_cmd(shared, ns, argv, proto, terms).await?,
+        CommandId::Setnx => setnx(shared, ns, argv, proto, terms).await?,
+        CommandId::Getset => getset(shared, ns, argv, proto, terms).await?,
+        CommandId::Getdel => getdel(shared, ns, argv, proto, terms).await?,
         CommandId::Getex => {
             if argv.len() > 2 {
-                return done_error(shared, proto, ERR_NO_EXPIRY);
+                return Ok(done_error(shared, proto, ERR_NO_EXPIRY));
             }
-            read_value(shared, ns, argv.arg(1), proto).await
+            read_value(shared, ns, argv.arg(1), proto, seat).await?
         }
-        CommandId::Append => append(shared, ns, argv, proto, class).await,
-        CommandId::Setrange => setrange(shared, ns, argv, proto, class).await,
+        CommandId::Append => append(shared, ns, argv, proto, terms).await?,
+        CommandId::Setrange => setrange(shared, ns, argv, proto, terms).await?,
         CommandId::Incr | CommandId::Decr | CommandId::IncrBy | CommandId::DecrBy => {
-            incr(shared, ns, meta.id, argv, proto, class).await
+            incr(shared, ns, meta.id, argv, proto, terms).await?
         }
-        CommandId::IncrByFloat => incrbyfloat(shared, ns, argv, proto, class).await,
-        CommandId::Mset => mset(shared, ns, argv, proto, class).await,
-        CommandId::Del | CommandId::Unlink => del(shared, ns, argv, proto, class).await,
+        CommandId::IncrByFloat => incrbyfloat(shared, ns, argv, proto, terms).await?,
+        CommandId::Mset => mset(shared, ns, argv, proto, terms).await?,
+        CommandId::Del | CommandId::Unlink => del(shared, ns, argv, proto, terms).await?,
         CommandId::Expire
         | CommandId::Pexpire
         | CommandId::Expireat
@@ -361,7 +407,7 @@ async fn run_command<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         | CommandId::Setex
         | CommandId::Psetex => done_error(shared, proto, ERR_NO_EXPIRY),
         _ => done_error(shared, proto, ERR_UNSUPPORTED),
-    }
+    })
 }
 
 fn done_error<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -438,17 +484,17 @@ fn unaddressable_plant(offset: u64) -> u64 {
 
 /// Serves a verified cold record image: the ADR-0085 promotion offer
 /// first (reads only — `promote`), then the inline value or the extent
-/// fetch. `image` is the verbatim record the resolve loop fetched and
+/// reference. `image` is the verbatim record the resolve loop fetched and
 /// key-verified; promotion relocates exactly these bytes, so a
 /// re-encode can never re-type the record (the ADR-0059 D2 rule).
-async fn serve_cold_image<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+fn serve_cold_image<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     hash: u64,
     addr: LogicalAddr,
     image: Vec<u8>,
     promote: PromoteOnCold,
-) -> Resolved {
+) -> Located {
     let (version, encoded_len, ext) = {
         let parts = TieredTable::decode_record(&image);
         (parts.version, parts.encoded_len, parts.extent_ref())
@@ -464,64 +510,96 @@ async fn serve_cold_image<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         }
     }
     match ext {
-        Some(ext) => match fetch_extent(shared, ns, ext).await {
-            Ok(value) => Resolved::Extent { addr, value, version, encoded_len },
-            Err(line) => Resolved::Fail(line),
-        },
+        Some(ext) => Located::Reference { addr, ext, version, encoded_len },
         None => {
             let value = TieredTable::decode_record(&image).value.to_vec();
-            Resolved::Cold { addr, value, version, encoded_len }
+            Located::Cold { addr, value, version, encoded_len }
         }
     }
 }
 
-/// Resolves one key: RAM hit, verified cold fetch, or miss — the S08
-/// hardened loop.
-/// Counting wrapper over [`resolve_inner`]: every terminal `Fail` —
-/// which every consumer now surfaces typed (review of 2026-08-30, C2′)
-/// — increments the always-on `cold_read_errors` counter, so the
-/// failure rate is scrapeable (`INFO tiering`), not just visible
-/// per-reply (L10).
-async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// Resolves one key to its value's bytes: [`locate`], then the extent of a
+/// reference, which only a task that may wait reads. On a pump the command
+/// leaves instead, as `left_by`, with the extent unopened (ADR-0255 D2).
+async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     key: &[u8],
     hash: u64,
     promote: PromoteOnCold,
-) -> Resolved {
-    let resolved = resolve_inner(shared, ns, key, hash, promote).await;
-    if matches!(resolved, Resolved::Fail(_))
-        && let Some(table) = shared.store.borrow_mut().tiered_store_mut(ns)
-    {
-        table.note_cold_read_error();
-    }
-    resolved
+    seat: S,
+    left_by: LeftBy,
+) -> Result<Resolved, S::Leave> {
+    Ok(match locate(shared, ns, key, hash, promote).await {
+        Located::Miss => Resolved::Miss,
+        Located::Ram(inline) => Resolved::Ram(inline),
+        Located::Cold { addr, value, version, encoded_len } => {
+            Resolved::Cold { addr, value, version, encoded_len }
+        }
+        Located::Fail(line) => Resolved::Fail(line),
+        Located::Reference { addr, ext, version, encoded_len } => {
+            let may_wait = seat.stay(left_by)?;
+            match fetch_extent(shared, ns, ext, may_wait).await {
+                Ok(value) => Resolved::Extent { addr, value, version, encoded_len },
+                Err(line) => {
+                    note_read_failed(shared, ns);
+                    Resolved::Fail(line)
+                }
+            }
+        }
+    })
 }
 
-/// Serves a RAM-resident record by its type: an inline record as itself,
-/// a `StringExtent` record's value from its extent (chunked async reads).
+/// Counts a read whose failure its command answers typed.
+fn note_read_failed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+) {
+    if let Some(table) = shared.store.borrow_mut().tiered_store_mut(ns) {
+        table.note_cold_read_error();
+    }
+}
+
+/// Finds one key's record: RAM hit, verified cold fetch, or miss — the S08
+/// hardened loop. What a write that does not need the old value asks.
+/// Counting wrapper over [`locate_inner`]: every terminal `Fail` —
+/// which every consumer now surfaces typed (review of 2026-08-30, C2′)
+/// — increments the always-on `cold_read_errors` counter, so the
+/// failure rate is scrapeable (`INFO tiering`), not just visible
+/// per-reply (L10).
+async fn locate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    key: &[u8],
+    hash: u64,
+    promote: PromoteOnCold,
+) -> Located {
+    let located = locate_inner(shared, ns, key, hash, promote).await;
+    if matches!(located, Located::Fail(_)) {
+        note_read_failed(shared, ns);
+    }
+    located
+}
+
+/// Names a RAM-resident record by its type: an inline record as itself, a
+/// `StringExtent` record by the extent it refers to.
 /// The probe's RAM arm and the re-resolve after a cold wait both come
 /// here — a reference a concurrent read promoted into RAM while this one
 /// waited is the second's case (issue #11). No await separates the
 /// caller's lookup from this borrow, so the table and the record stand.
-async fn resolve_ram<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+fn locate_ram<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     addr: LogicalAddr,
-) -> Resolved {
-    let (ext, version, encoded_len) = {
-        let ks = shared.store.borrow();
-        let table = ks.tiered_store(ns).expect("resolved on this table");
-        if let Some(inline) = InlineAddr::of(table, addr) {
-            return Resolved::Ram(inline);
-        }
-        let parts = table.record(addr);
-        (inf_store::ExtentRef::decode(parts.value), parts.version, parts.encoded_len)
-    };
-    match fetch_extent(shared, ns, ext).await {
-        Ok(value) => Resolved::Extent { addr, value, version, encoded_len },
-        Err(line) => Resolved::Fail(line),
+) -> Located {
+    let ks = shared.store.borrow();
+    let table = ks.tiered_store(ns).expect("resolved on this table");
+    if let Some(inline) = InlineAddr::of(table, addr) {
+        return Located::Ram(inline);
     }
+    let parts = table.record(addr);
+    let ext = inf_store::ExtentRef::decode(parts.value);
+    Located::Reference { addr, ext, version: parts.version, encoded_len: parts.encoded_len }
 }
 
 /// What a candidate's reads ended in.
@@ -605,63 +683,64 @@ fn take_window(window: &[u8], skip: usize, held: usize, image: &mut Vec<u8>) -> 
 /// The search: a RAM record answers, a cold candidate is read, and its bytes
 /// settle it. Each turn excludes one record for good or spends a restart, and
 /// a restart needs another command or MAINTAIN to have moved the record.
-async fn resolve_inner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn locate_inner<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     key: &[u8],
     hash: u64,
     promote: PromoteOnCold,
-) -> Resolved {
+) -> Located {
     let mut search = KeySearch::new(key, hash);
     let mut restarts: u8 = 0;
     loop {
         let probed = match shared.store.borrow().tiered_store(ns) {
             Some(table) => search.probe(table),
-            None => return Resolved::Fail(ERR_NS_DROPPED),
+            None => return Located::Fail(ERR_NS_DROPPED),
         };
         let candidate = match probed {
-            Probed::Ram(addr) => return resolve_ram(shared, ns, addr).await,
-            Probed::Miss => return Resolved::Miss,
+            Probed::Ram(addr) => return locate_ram(shared, ns, addr),
+            Probed::Miss => return Located::Miss,
             Probed::Cold(candidate) => candidate,
         };
         match fetch_candidate(shared, ns, &search, &candidate).await {
             Fetched::Image(image) => {
                 let record_key = TieredTable::decode_record(&image).key;
                 if let Some(addr) = search.read(candidate, record_key) {
-                    return serve_cold_image(shared, ns, hash, addr, image, promote).await;
+                    return serve_cold_image(shared, ns, hash, addr, image, promote);
                 }
             }
             #[cfg(not(inf_canary_promoted_extent_inline))]
-            Fetched::Ram(addr) => return resolve_ram(shared, ns, addr).await,
+            Fetched::Ram(addr) => return locate_ram(shared, ns, addr),
             #[cfg(inf_canary_promoted_extent_inline)]
-            Fetched::Ram(addr) => return Resolved::Ram(InlineAddr::unchecked(addr)),
+            Fetched::Ram(addr) => return Located::Ram(InlineAddr::unchecked(addr)),
             Fetched::Gone => {
                 restarts += 1;
                 if restarts > KEY_RESTARTS_MAX {
-                    return Resolved::Fail(ERR_KEY_KEPT_CHANGING);
+                    return Located::Fail(ERR_KEY_KEPT_CHANGING);
                 }
             }
             #[cfg(inf_canary_retry_excludes_unread)]
             Fetched::Behind => {
                 let _ = search.read(candidate, b"");
             }
-            Fetched::Fail(line) => return Resolved::Fail(line),
+            Fetched::Fail(line) => return Located::Fail(line),
         }
     }
 }
 
 // ---- read commands ----
 
-async fn read_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn read_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     key: &[u8],
     proto: Protocol,
-) -> TierWrite {
+    seat: S,
+) -> Result<TierWrite, S::Leave> {
     let hash = shared.hasher.hash(key);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
+    match resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent).await? {
         Resolved::Miss => w.null(),
         Resolved::Ram(inline) => {
             let addr = inline.addr();
@@ -683,21 +762,22 @@ async fn read_value<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => w.bulk(&value),
         Resolved::Fail(message) => w.error(message),
     }
-    TierWrite::Done(reply.finish())
+    Ok(TierWrite::Done(reply.finish()))
 }
 
-async fn mget<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn mget<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     argv: &[&[u8]],
     proto: Protocol,
-) -> TierWrite {
+    seat: S,
+) -> Result<TierWrite, S::Leave> {
     let mut reply = OpenReply::new(shared.take_reply_buf());
     RespWriter::new(reply.reply(), proto).array_header(argv.len() - 1);
     for key in &argv[1..] {
         let hash = shared.hasher.hash(key);
         let mut w = RespWriter::new(reply.reply(), proto);
-        match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
+        match resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent).await? {
             Resolved::Ram(inline) => {
                 let addr = inline.addr();
                 let ks = shared.store.borrow();
@@ -713,11 +793,11 @@ async fn mget<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Resolved::Fail(message) => {
                 reply.clear();
                 RespWriter::new(reply.reply(), proto).error(message);
-                return TierWrite::Done(reply.finish());
+                return Ok(TierWrite::Done(reply.finish()));
             }
         }
     }
-    TierWrite::Done(reply.finish())
+    Ok(TierWrite::Done(reply.finish()))
 }
 
 async fn exists<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -729,14 +809,14 @@ async fn exists<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let mut count = 0i64;
     for key in &argv[1..] {
         let hash = shared.hasher.hash(key);
-        match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
-            Resolved::Ram(_) | Resolved::Cold { .. } | Resolved::Extent { .. } => count += 1,
-            Resolved::Miss => {}
+        match locate(shared, ns, key, hash, PromoteOnCold::Read).await {
+            Located::Ram(_) | Located::Cold { .. } | Located::Reference { .. } => count += 1,
+            Located::Miss => {}
             // Unreadable ≠ absent (C2′/F-L06-04): EXISTS is exactly what
             // a cache-fill path uses to decide whether to overwrite, so
             // a partial count under a failed read would license
             // overwriting live data. Typed, whole-command, like GET.
-            Resolved::Fail(message) => return done_error(shared, proto, message),
+            Located::Fail(message) => return done_error(shared, proto, message),
         }
     }
     let mut reply = OpenReply::new(shared.take_reply_buf());
@@ -753,18 +833,18 @@ async fn strlen<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let hash = shared.hasher.hash(key);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
-        Resolved::Miss => w.int(0),
-        Resolved::Ram(inline) => {
+    match locate(shared, ns, key, hash, PromoteOnCold::Read).await {
+        Located::Miss => w.int(0),
+        Located::Ram(inline) => {
             let addr = inline.addr();
             let ks = shared.store.borrow();
             let table = ks.tiered_store(ns).expect("resolved on this table");
             w.int(table.record(addr).value.len() as i64);
         }
-        Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => {
-            w.int(value.len() as i64);
-        }
-        Resolved::Fail(message) => w.error(message),
+        Located::Cold { value, .. } => w.int(value.len() as i64),
+        // The reference holds the value's length: no extent is read for it.
+        Located::Reference { ext, .. } => w.int(ext.len.cast_signed()),
+        Located::Fail(message) => w.error(message),
     }
     TierWrite::Done(reply.finish())
 }
@@ -778,10 +858,10 @@ async fn type_cmd<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let hash = shared.hasher.hash(key);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
-        Resolved::Ram(_) | Resolved::Cold { .. } | Resolved::Extent { .. } => w.simple("string"),
-        Resolved::Miss => w.simple("none"),
-        Resolved::Fail(message) => w.error(message),
+    match locate(shared, ns, key, hash, PromoteOnCold::Read).await {
+        Located::Ram(_) | Located::Cold { .. } | Located::Reference { .. } => w.simple("string"),
+        Located::Miss => w.simple("none"),
+        Located::Fail(message) => w.error(message),
     }
     TierWrite::Done(reply.finish())
 }
@@ -795,23 +875,24 @@ async fn ttl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let hash = shared.hasher.hash(key);
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
+    match locate(shared, ns, key, hash, PromoteOnCold::Read).await {
         // No expiry on tiered namespaces in M4: live keys never expire.
-        Resolved::Ram(_) | Resolved::Cold { .. } | Resolved::Extent { .. } => w.int(-1),
-        Resolved::Miss => w.int(-2),
-        Resolved::Fail(message) => w.error(message),
+        Located::Ram(_) | Located::Cold { .. } | Located::Reference { .. } => w.int(-1),
+        Located::Miss => w.int(-2),
+        Located::Fail(message) => w.error(message),
     }
     TierWrite::Done(reply.finish())
 }
 
-async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     argv: &[&[u8]],
     proto: Protocol,
-) -> TierWrite {
+    seat: S,
+) -> Result<TierWrite, S::Leave> {
     let (Some(start), Some(end)) = (parse_i64(argv.arg(2)), parse_i64(argv.arg(3))) else {
-        return done_error(shared, proto, "ERR value is not an integer or out of range");
+        return Ok(done_error(shared, proto, "ERR value is not an integer or out of range"));
     };
     let key = argv.arg(1);
     let hash = shared.hasher.hash(key);
@@ -827,7 +908,7 @@ async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             w.bulk(&value[from as usize..=(to as usize)]);
         }
     };
-    match resolve(shared, ns, key, hash, PromoteOnCold::Read).await {
+    match resolve(shared, ns, key, hash, PromoteOnCold::Read, seat, LeftBy::Extent).await? {
         Resolved::Miss => w.bulk(b""),
         Resolved::Ram(inline) => {
             let addr = inline.addr();
@@ -838,7 +919,7 @@ async fn getrange<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Resolved::Cold { value, .. } | Resolved::Extent { value, .. } => slice_of(&value, &mut w),
         Resolved::Fail(message) => w.error(message),
     }
-    TierWrite::Done(reply.finish())
+    Ok(TierWrite::Done(reply.finish()))
 }
 
 async fn scan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -1204,7 +1285,9 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     ext: inf_store::ExtentRef,
+    _: MayWait,
 ) -> Result<Vec<u8>, &'static str> {
+    shared.node.blob_extents_read.set(shared.node.blob_extents_read.get() + 1);
     debug_assert_eq!(ext.offset, 0, "v1 extent references start at 0");
     // The hold lives as long as the reader: a drop meanwhile holds the
     // namespace's owner (ADR-0148 D3).
@@ -1278,19 +1361,19 @@ async fn fetch_extent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
 
 // ---- small helpers ----
 
-fn int_write_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+fn int_write_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, L>(
     shared: &Rc<Shared<O, F>>,
     proto: Protocol,
-    outcome: Result<(u64, Option<Vec<u8>>), OwnedReply>,
+    outcome: Result<(u64, Option<Vec<u8>>), Ended<L>>,
     int_of: impl FnOnce(Option<&[u8]>) -> i64,
-) -> TierWrite {
+) -> Result<TierWrite, L> {
     match outcome {
         Ok((seq, old_value)) => {
             let mut reply = OpenReply::new(shared.take_reply_buf());
             RespWriter::new(reply.reply(), proto).int(int_of(old_value.as_deref()));
-            TierWrite::Staged { reply: reply.finish(), seq }
+            Ok(TierWrite::Staged { reply: reply.finish(), seq })
         }
-        Err(err) => TierWrite::Done(err),
+        Err(end) => ended(end),
     }
 }
 

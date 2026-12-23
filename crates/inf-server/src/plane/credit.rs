@@ -38,8 +38,8 @@ use core::fmt;
 use std::rc::Rc;
 
 use inf_fabric::{
-    ApplyArgs, CellFabric, FabricStats, FabricToken, MeshConfig, Op, Outcome, ProgressToken,
-    SendError, encoded_len,
+    ApplyArgs, CellFabric, FabricStats, FabricToken, LaneNumber, MeshConfig, Op, Outcome,
+    ProgressToken, SendError, encoded_len,
 };
 use inf_foundation::bounded::{Admission, CapCensus, CapError, CappedMap, MapBuilt, MapRetired};
 use inf_foundation::{CellId, KeySlot};
@@ -654,8 +654,9 @@ impl<'a> PointOp<'a> {
         ns: u32,
         args: ApplyArgs<'a>,
         program: bool,
+        lane: LaneNumber,
     ) -> PointOp<'a> {
-        PointOp::new(Op::ApplyNs { token, slot, cmd, ns, args, program })
+        PointOp::new(Op::ApplyNs { token, slot, cmd, ns, args, program, lane })
     }
 
     pub(super) fn adopt_conn(token: FabricToken, fd: u32) -> PointOp<'static> {
@@ -1478,7 +1479,7 @@ mod tests {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
 
-    use inf_fabric::{ApplyArgs, FabricToken, Mesh, MeshConfig, Outcome};
+    use inf_fabric::{ApplyArgs, FabricToken, LaneNumber, Mesh, MeshConfig, Outcome};
     use inf_foundation::bounded::CapCensus;
     use inf_foundation::{CellId, KeySlot};
 
@@ -1714,6 +1715,7 @@ mod tests {
             ns: 16,
             args,
             program: true,
+            lane: LaneNumber::default(),
         };
         let lowered = inf_wire::ParserLimits::for_bulk_cap(1 << 20).max_frame_bytes;
         let fmax = crate::limits::frame_bytes_max(lowered);
@@ -1741,6 +1743,7 @@ mod tests {
                 16,
                 ApplyArgs::EMPTY,
                 true,
+                LaneNumber::default(),
             ),
             PointOp::adopt_conn(plane.next_token(), 7),
         ];

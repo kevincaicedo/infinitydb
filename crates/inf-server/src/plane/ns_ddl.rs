@@ -345,7 +345,10 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     let keyspace_level = keyspace_level(meta, argv);
     if !keyspace_level && shared.store.borrow().is_tiered(ns) {
         let gate = ApplyGate::on_watermark(NsApplyRead::new(meta, class));
-        match tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate).await {
+        let seat = tiered::MayWait::own_task();
+        let Ok(reply) =
+            tiered::dispatch_tiered(shared, origin, ns, meta, argv, proto, gate, seat).await;
+        match reply {
             tiered::TieredReply::Done(reply) => pending.push_back(PendingReply::Done(reply)),
             tiered::TieredReply::Gated { reply, seq, gate: Watermark } => {
                 shared
@@ -1530,8 +1533,16 @@ pub(super) async fn send_apply_ns<
         return Err(SendRefused::Reply(too_many_args_reply(proto)));
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
-    let mut op = PointOp::apply_ns(FabricToken(0), slot, cmd_byte(proto, 0), ns.0, args, program);
+    let (cmd, lane) = (cmd_byte(proto, 0), lane_number(units));
+    let mut op = PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, program, lane);
     send_op(shared, units, to, proto, Hop::Unrecorded, Staging::Point(&mut op)).await
+}
+
+/// The lane number of the connection whose task holds `units` (ADR-0255 D3):
+/// its slot at this cell. A task of no connection sends as slot 0, whose
+/// commands it may wait for and never passes.
+fn lane_number(units: &GateUnits) -> LaneNumber {
+    LaneNumber::of_slot(units.connection_slot().unwrap_or(0))
 }
 
 /// Ships `argv` whole to its owner `to` with the stream entry its connection
@@ -1564,7 +1575,8 @@ pub(super) async fn send_streamed<
         }
         ScatterScope::Ns(ns) => {
             let cmd = cmd_byte(proto, 0);
-            (PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, false), Hop::Unrecorded)
+            let lane = lane_number(units);
+            (PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, false, lane), Hop::Unrecorded)
         }
     };
     let mut op = op.with_opener(Some(entry.opener()));

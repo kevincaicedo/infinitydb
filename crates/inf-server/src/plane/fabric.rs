@@ -130,7 +130,8 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             };
             staged.push((from, token, reply));
         }
-        Op::ApplyNs { token, cmd, ns, args, program, .. } => {
+        Op::ApplyNs { token, cmd, ns, args, program, lane, .. } => {
+            let from_lane = (from, lane);
             // Named-namespace apply (ADR-0015 D1): the namespace
             // travels as an explicit id; the owner resolves class and
             // semantics authoritatively (never trusting the origin).
@@ -152,7 +153,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             // (namespace isolation). `fabric_in` wakes the pump after
             // this batch.
             if shared.diverts_to_pump(from, NsId(ns)) {
-                park_ns_apply(shared, from, token, NsId(ns), proto, argv, program, staged);
+                park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
                 return;
             }
             // A scattered `DBSIZE` leg on a memory namespace (the tiered
@@ -214,7 +215,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 // with `-BUSY` (M4.5-S27, ADR-0083 D1).
                 NsApplyOutcome::Park => {
                     reply.clear();
-                    park_ns_apply(shared, from, token, NsId(ns), proto, argv, program, staged);
+                    park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
                 }
             }
         }
@@ -253,13 +254,14 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     }
 }
 
-/// Parks an apply on its origin's pump (ADR-0177 D6): the origin's deque
-/// reserves first, then the argv is copied flat, so a full deque, derived
+/// Parks an apply on its origin's pump (ADR-0177 D6), with its connection's
+/// lane number: the origin's pool gives a slot first, then the argv is copied
+/// flat, so a full pool, derived
 /// never, answers `Refused` before any effect and copies nothing.
 #[allow(clippy::too_many_arguments)] // one parked apply's fields, as FABRIC-IN holds them
 fn park_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    from: CellId,
+    (from, lane): (CellId, LaneNumber),
     token: FabricToken,
     ns: NsId,
     proto: Protocol,
@@ -271,7 +273,7 @@ fn park_ns_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         let mut buf = shared.take_cmd_buf();
         buf.clear();
         stage_argv_block(&mut buf, argv);
-        NsApply { token, args: OwnedCmd::from_staged(buf), ns, proto, program }
+        NsApply { token, args: OwnedCmd::from_staged(buf), ns, proto, program, lane }
     });
     if let Err(ParkedFull) = parked {
         staged.push((from, token, StagedReply::Refused));

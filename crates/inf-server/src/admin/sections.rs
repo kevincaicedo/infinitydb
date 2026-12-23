@@ -573,6 +573,11 @@ fn tripwires_section(
     push(text, &format!("fabric_parked_bytes:{}", node.fabric_parked_bytes.get()));
     push(text, &format!("fabric_parked_bytes_max:{}", node.fabric_parked_bytes_max.get()));
     push(text, &format!("fabric_parked_refused:{}", node.fabric_parked_refused.get()));
+    push(text, &format!("blob_lanes_opened:{}", node.blob_lanes_opened.get()));
+    push(text, &format!("blob_lane_turns:{}", node.blob_lane_turns.get()));
+    push(text, &format!("blob_writes_refused:{}", node.blob_writes_refused.get()));
+    push(text, &format!("blob_extents_made:{}", node.blob_extents_made.get()));
+    push(text, &format!("blob_extents_read:{}", node.blob_extents_read.get()));
     // The request bytes in flight to peers, now and their high water
     // (ADR-0212 D7; cell scope).
     push(text, &format!("fabric_request_bytes:{}", node.fabric_request_bytes.get()));

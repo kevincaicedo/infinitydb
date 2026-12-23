@@ -74,7 +74,7 @@ pub use doc::{
 pub use evict::{EvictStats, EvictionPolicy};
 pub use extents::{
     BLOB_MAX_BYTES_DEFAULT, BLOB_RECLAIM_PER_SLICE_DEFAULT, BLOB_THRESHOLD_DEFAULT, BlobConfig,
-    ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
+    BlobThreshold, ExtentRefs, ExtentStats, ReclaimCandidate, ReclaimOrigin,
 };
 pub use index::{
     ChainPos, HomeGroupCursor, Index, LegWork, MemoryMode, ProbeEnd, SlotMode, TieredMode,

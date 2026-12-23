@@ -1350,6 +1350,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     }
 
     fn maintain(&mut self, cx: &mut LoopCx<'_>) {
+        // The executor's pass may have opened lanes: their tasks are ready for
+        // the next one, which the loop does not park before.
+        tasks::spawn_lanes(cx.executor, &self.shared);
         self.shared.now.set(cx.now);
         self.drive_stop();
         // ---- the scan pace's arm a park this iteration owes (ADR-0241 D6):

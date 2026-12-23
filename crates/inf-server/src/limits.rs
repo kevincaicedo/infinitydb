@@ -886,7 +886,8 @@ const _: () = assert!(
 /// diverts or parks an apply to its origin's pump. The ceiling of the
 /// per-origin cap `d` (`per_origin`), under the census name `ns-applies`,
 /// filled while serving. Unit: entries per origin. Owner: the plane's
-/// `ns_applies`. Crossing: before any effect the op is answered `Refused`
+/// `ns_applies`, where the origin's queue and its lanes share them (ADR-0255
+/// D3). Crossing: before any effect the op is answered `Refused`
 /// (`ERR cross-cell execution failed` to its client) and
 /// `fabric_parked_refused` counts it; derived never, as an origin holds at
 /// most `d` un-replied ops.
@@ -971,6 +972,26 @@ pub const NS_APPLY_TASKS: Cap =
 /// `owner-pub-tasks`, filled whole at assembly. Unit, owner and crossing:
 /// as [`NS_APPLY_TASKS`].
 pub const OWNER_PUB_TASKS: Cap = Cap::entries::<1>("owner-pub-tasks", CapFill::Assembly);
+
+/// `blob-lane` tasks one cell holds (ADR-0255 D3): each runs lanes, one at a
+/// time, and ends when none waits. As many as the extents a cell has in
+/// flight, so a lane that writes one finds a unit when it finds a task but
+/// for the cell's own connections. Census name `blob-lane-tasks`. Unit: tasks
+/// per cell of a node of more than one. Owner: the plane's task table.
+/// Crossing: pace; a lane waits in line, holding nothing but its commands.
+pub const BLOB_LANE_TASKS: Cap = Cap::entries::<16>("blob-lane-tasks", CapFill::Serving);
+
+/// Lanes of one origin that an `APPEND` or a `SETRANGE` opened, a write only
+/// its owner can judge (ADR-0255 D3). Unit: lanes per origin. Owner: the
+/// plane's `ns_applies`. Crossing: the next such write is answered
+/// `-TRYAGAIN` before any effect and `blob_writes_refused` counts it.
+pub const BLOB_WRITES_JUDGED_MAX: u32 = 128;
+
+/// Bytes one `blob-lane` task's slot takes at most: 16 of them are resident
+/// at a cell that has peers. Unit: bytes per task slot. Owner: `lane_task`,
+/// whose stride the task table's test reads. Crossing: none at run time; a
+/// wider future fails that test.
+pub const BLOB_LANE_FUTURE_BYTES_MAX: usize = 8 << 10;
 
 /// `gated` tasks one cell holds (ADR-0177 D2, D3): the one long-lived task
 /// that publishes the cell's `always` verdicts, made at plane start. Census
@@ -1069,6 +1090,7 @@ pub(crate) struct PeerTaskCaps {
     pub(crate) ns_apply: Cap,
     pub(crate) owner_pub: Cap,
     pub(crate) gated: Cap,
+    pub(crate) blob_lane: Cap,
 }
 
 /// The caps of a cell holding `conn_share` connection slots of a node of
@@ -1093,7 +1115,12 @@ pub(crate) const fn plane_task_caps(
                 Ok(cap) => cap,
                 Err(refused) => return Err(refused),
             };
-            Some(PeerTaskCaps { ns_apply, owner_pub: OWNER_PUB_TASKS, gated: GATED_TASKS })
+            Some(PeerTaskCaps {
+                ns_apply,
+                owner_pub: OWNER_PUB_TASKS,
+                gated: GATED_TASKS,
+                blob_lane: BLOB_LANE_TASKS,
+            })
         }
     };
     Ok(PlaneTaskCaps {
@@ -1113,6 +1140,7 @@ const TASK_CEILINGS: PlaneTaskCaps = PlaneTaskCaps {
         ns_apply: NS_APPLY_TASKS,
         owner_pub: OWNER_PUB_TASKS,
         gated: GATED_TASKS,
+        blob_lane: BLOB_LANE_TASKS,
     }),
     compact: COMPACT_TASKS,
     shadow: SHADOW_TASKS,
@@ -1128,8 +1156,11 @@ const fn task_slots(caps: &PlaneTaskCaps) -> u32 {
         + compact.entries_max()
         + shadow.entries_max()
         + idx_rebuild.entries_max();
-    if let Some(PeerTaskCaps { ns_apply, owner_pub, gated }) = peers {
-        slots += ns_apply.entries_max() + owner_pub.entries_max() + gated.entries_max();
+    if let Some(PeerTaskCaps { ns_apply, owner_pub, gated, blob_lane }) = peers {
+        slots += ns_apply.entries_max()
+            + owner_pub.entries_max()
+            + gated.entries_max()
+            + blob_lane.entries_max();
     }
     slots
 }
@@ -1316,8 +1347,11 @@ pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
     match peers {
         None => own,
         // The `owner-pub` pump's one unit per peer, its own slots aside: the
-        // `ns-apply` class's `cells − 1` slots. `gated` sends nothing.
-        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _ }) => own + ns_apply.entries_max(),
+        // `ns-apply` class's `cells − 1` slots. `gated` and `blob-lane` send
+        // nothing.
+        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _, blob_lane: _ }) => {
+            own + ns_apply.entries_max()
+        }
     }
 }
 

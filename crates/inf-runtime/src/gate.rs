@@ -170,9 +170,26 @@ pub struct GateUnits {
     book: Rc<UnitBook>,
     count: u32,
     free: Cell<u32>,
+    /// The slot of the connection the task serves, if it serves one.
+    slot: Option<u32>,
 }
 
 impl GateUnits {
+    /// These units, as those of the task that serves the connection in
+    /// `slot`: what the task sends carries its connection's number from here
+    /// (ADR-0255 D3).
+    #[must_use]
+    pub fn of_connection(mut self, slot: u32) -> GateUnits {
+        self.slot = Some(slot);
+        self
+    }
+
+    /// The slot of the connection the task serves; `None` for a task that
+    /// serves none.
+    pub fn connection_slot(&self) -> Option<u32> {
+        self.slot
+    }
+
     /// The units issued to this task.
     pub fn count(&self) -> u32 {
         self.count
@@ -421,7 +438,7 @@ impl<V, C: Cleanup<V>> FabricGate<V, C> {
             return None;
         }
         self.units.issued.set(issued);
-        Some(GateUnits { book: Rc::clone(&self.units), count, free: Cell::new(count) })
+        Some(GateUnits { book: Rc::clone(&self.units), count, free: Cell::new(count), slot: None })
     }
 
     /// The units this gate has not issued: the most a task admitted now may

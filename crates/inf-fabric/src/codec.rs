@@ -73,9 +73,45 @@ pub const MAX_BATCH_OPS: usize = 256;
 const HEADER_LEN: usize = 8;
 
 /// Header flag bit 0 (ADR-0115): the `Apply`/`ApplyNs` argv was composed
-/// by a plane program, not copied from a client. Every other bit stays
-/// reserved; the bit on any other opcode is [`CodecError::FlagNotApplicable`].
+/// by a plane program, not copied from a client. The bit on any other opcode
+/// is [`CodecError::FlagNotApplicable`]. Bits 1 to 15 are an `ApplyNs`'s
+/// [`LaneNumber`], and reserved on every other opcode.
 pub const FLAG_PROGRAM: u16 = 1;
+
+/// Bits of an `ApplyNs` frame's flags that carry its lane number (ADR-0255
+/// D3), above [`FLAG_PROGRAM`]. Crossing: past 2^15 connections a cell, two
+/// share a number, so one may wait for the other; no order is lost.
+pub const LANE_NUMBER_BITS: u32 = 15;
+
+const _: () = assert!(LANE_NUMBER_BITS + 1 == u16::BITS, "the program bit and the lane number");
+
+/// The number a connection's `ApplyNs` frames carry (ADR-0255 D3): its slot at
+/// its origin cell, modulo 2^15. The owner keeps the commands of one origin
+/// and number in the order they were sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneNumber(u16);
+
+impl LaneNumber {
+    /// The number of the connection in `slot`.
+    pub const fn of_slot(slot: u32) -> LaneNumber {
+        LaneNumber((slot & ((1 << LANE_NUMBER_BITS) - 1)) as u16)
+    }
+
+    /// The number, under 2^15.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
+    /// The header flags that carry it, bit 0 clear.
+    const fn flags(self) -> u16 {
+        self.0 << 1
+    }
+
+    /// The number `flags` carry, whatever bit 0 is.
+    const fn from_flags(flags: u16) -> LaneNumber {
+        LaneNumber(flags >> 1)
+    }
+}
 
 const OP_READ: u8 = 1;
 const OP_WRITE: u8 = 2;
@@ -496,6 +532,8 @@ pub enum Op<'a> {
         ns: u32,
         args: ApplyArgs<'a>,
         program: bool,
+        /// Its connection's number, in the header's flags (ADR-0255 D3).
+        lane: LaneNumber,
     },
     /// Per-destination coalescing of non-batch data ops (one destination).
     /// `Reply` and nested `Batch` are rejected by [`encode`]/[`decode`].
@@ -757,11 +795,10 @@ const fn prefixed_len(len: usize) -> usize {
 impl Op<'_> {
     fn header_flags(&self) -> u16 {
         match self {
-            Op::Apply { program: true, .. } | Op::ApplyNs { program: true, .. } => FLAG_PROGRAM,
+            Op::Apply { program, .. } => u16::from(*program) * FLAG_PROGRAM,
+            Op::ApplyNs { program, lane, .. } => u16::from(*program) * FLAG_PROGRAM | lane.flags(),
             Op::Read { .. }
             | Op::Write { .. }
-            | Op::Apply { .. }
-            | Op::ApplyNs { .. }
             | Op::Batch { .. }
             | Op::Reply { .. }
             | Op::AdoptConn { .. }
@@ -1706,12 +1743,14 @@ fn decode_frame(buf: &[u8]) -> Result<(Op<'_>, usize), CodecError> {
     Ok((Op::Batch { ops }, header.end))
 }
 
-/// One validated frame header: the opcode, the program flag and the
-/// payload it delimits; `end` is the frame's total length in the buffer.
+/// One validated frame header: the opcode, its flags' program bit and lane
+/// number, and the payload it delimits; `end` is the frame's total length in
+/// the buffer.
 #[derive(Clone, Copy)]
 struct FrameHeader<'a> {
     opcode: u8,
     program: bool,
+    lane: LaneNumber,
     payload: &'a [u8],
     end: usize,
 }
@@ -1726,22 +1765,22 @@ fn decode_header(buf: &[u8]) -> Result<FrameHeader<'_>, CodecError> {
     }
     let opcode = buf[1];
     let flags = u16::from_le_bytes([buf[2], buf[3]]);
-    if flags & !FLAG_PROGRAM != 0 {
+    if flags & !FLAG_PROGRAM != 0 && opcode != OP_APPLY_NS {
         return Err(CodecError::ReservedFlags(flags));
     }
-    let program = flags == FLAG_PROGRAM;
+    let program = flags & FLAG_PROGRAM != 0;
     if program && !matches!(opcode, OP_APPLY | OP_APPLY_NS) {
         return Err(CodecError::FlagNotApplicable(opcode));
     }
     let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
     let end = HEADER_LEN.checked_add(len).ok_or(CodecError::Truncated)?;
     let payload = buf.get(HEADER_LEN..end).ok_or(CodecError::Truncated)?;
-    Ok(FrameHeader { opcode, program, payload, end })
+    Ok(FrameHeader { opcode, program, lane: LaneNumber::from_flags(flags), payload, end })
 }
 
 /// Decodes a non-batch payload; the caller has already routed `OP_BATCH`.
 fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
-    let FrameHeader { opcode, program, payload, .. } = header;
+    let FrameHeader { opcode, program, lane, payload, .. } = header;
     let mut reader = Reader { buf: payload };
     let op = match opcode {
         OP_READ => {
@@ -1781,7 +1820,7 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
                 return Err(CodecError::ApplyNsDefault(ns));
             }
             let args = reader.apply_args()?;
-            Op::ApplyNs { token, slot, cmd, ns, args, program }
+            Op::ApplyNs { token, slot, cmd, ns, args, program, lane }
         }
         OP_BATCH => return Err(CodecError::NestedBatch),
         OP_REPLY => {
@@ -2313,6 +2352,7 @@ mod tests {
                 ns: 16,
                 args: args(),
                 program: false,
+                lane: LaneNumber::default(),
             };
             let apply = Op::Apply {
                 token: token(1, 2),
@@ -2326,8 +2366,15 @@ mod tests {
         }
         let slices = vec![b"".as_slice(); MAX_APPLY_ARGS];
         let args = ApplyArgs::new(&slices).unwrap();
-        let widest =
-            Op::ApplyNs { token: token(1, 2), slot: slot(3), cmd: 0, ns: 16, args, program: false };
+        let widest = Op::ApplyNs {
+            token: token(1, 2),
+            slot: slot(3),
+            cmd: 0,
+            ns: 16,
+            args,
+            program: false,
+            lane: LaneNumber::default(),
+        };
         assert_eq!(encoded_len(&widest) - MAX_APPLY_ARGS, APPLY_FRAME_OVERHEAD_BYTES_MAX);
     }
 
@@ -2474,6 +2521,7 @@ mod tests {
                 args: ApplyArgs::new(&[b"a".as_slice(), b"".as_slice(), b"ccc".as_slice()])
                     .unwrap(),
                 program,
+                lane: LaneNumber::default(),
             });
         }
         round_trip(&Op::Batch {
@@ -2493,6 +2541,7 @@ mod tests {
                     ns: u32::MAX,
                     program: false,
                     args: ApplyArgs::EMPTY,
+                    lane: LaneNumber::default(),
                 },
             ],
         });
@@ -2658,10 +2707,65 @@ mod tests {
             frame[2] = 1;
             assert_eq!(decode(&frame), Err(CodecError::FlagNotApplicable(frame[1])), "{op:?}");
         }
-        // A reserved bit beside the program bit is still reserved.
+        // A lane number's bit beside the program bit is an `ApplyNs`'s alone.
         let mut reserved = golden.to_vec();
         reserved[2] = 3;
         assert_eq!(decode(&reserved), Err(CodecError::ReservedFlags(3)));
+    }
+
+    /// ADR-0255 D3: an `ApplyNs` carries its connection's lane number in
+    /// header bits 1 to 15, beside the program bit, and no byte more; the
+    /// number of every other opcode is a reserved flag. Hostile values: 0, 1,
+    /// the largest number, the first two slots that share one.
+    #[test]
+    fn a_lane_number_rides_an_apply_ns_in_its_flags_alone() {
+        let argv = [b"ab".as_slice()];
+        let frame = |lane: LaneNumber, program: bool| {
+            let args = ApplyArgs::new(&argv).unwrap();
+            let op = Op::ApplyNs {
+                token: token(2, 0x91),
+                slot: slot(5),
+                cmd: 0x23,
+                ns: 16,
+                args,
+                program,
+                lane,
+            };
+            let mut out = Vec::new();
+            encode(&op, &mut out);
+            assert_eq!(out.len(), encoded_len(&op));
+            assert_eq!(decode(&out), Ok(op), "{lane:?}, program {program}");
+            out
+        };
+        let last = (1 << LANE_NUMBER_BITS) - 1;
+        let golden: [(u32, bool, [u8; 2]); 6] = [
+            (0, false, [0, 0]),
+            (0, true, [1, 0]),
+            (1, false, [2, 0]),
+            (0x1234, true, [0x69, 0x24]),
+            (last, false, [0xFE, 0xFF]),
+            (last, true, [0xFF, 0xFF]),
+        ];
+        let bare = frame(LaneNumber::default(), false);
+        for (slot, program, flags) in golden {
+            let out = frame(LaneNumber::of_slot(slot), program);
+            assert_eq!(out[2..4], flags, "slot {slot}, program {program}");
+            assert_eq!((&out[..2], &out[4..]), (&bare[..2], &bare[4..]), "the flags alone move");
+        }
+        assert_eq!(LaneNumber::of_slot(last + 1), LaneNumber::of_slot(0));
+        assert_eq!(LaneNumber::of_slot(last + 2).get(), 1);
+        assert_eq!(LaneNumber::of_slot(u32::MAX).get(), last as u16);
+        for op in [
+            Op::Read { token: token(1, 2), slot: slot(3), key: b"key" },
+            Op::Reply { token: token(1, 1), outcome: Outcome::Ok },
+            Op::Batch { ops: Vec::new() },
+            Op::AdoptConn { token: token(0, 1), fd: 9 },
+        ] {
+            let mut out = Vec::new();
+            encode(&op, &mut out);
+            out[2] = 2;
+            assert_eq!(decode(&out), Err(CodecError::ReservedFlags(2)), "{op:?}");
+        }
     }
 
     #[test]
@@ -2696,6 +2800,7 @@ mod tests {
             ns: 16,
             program: false,
             args: ApplyArgs::EMPTY,
+            lane: LaneNumber::default(),
         });
         round_trip(&Op::ApplyNs {
             token: token(0, u64::from(u32::MAX)),
@@ -2704,6 +2809,7 @@ mod tests {
             ns: u32::MAX,
             program: false,
             args: ApplyArgs::new(&[b"key".as_slice()]).unwrap(),
+            lane: LaneNumber::default(),
         });
         let owned: Vec<Vec<u8>> = (0..MAX_APPLY_ARGS).map(|i| vec![i as u8; i]).collect();
         let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
@@ -2714,6 +2820,7 @@ mod tests {
             ns: 1 << 20,
             program: false,
             args: ApplyArgs::new(&slices).unwrap(),
+            lane: LaneNumber::default(),
         });
     }
 
@@ -2748,6 +2855,7 @@ mod tests {
                 ns: 16,
                 args,
                 program: true,
+                lane: LaneNumber::default(),
             });
         }
     }
@@ -2796,6 +2904,7 @@ mod tests {
             ns: 16,
             program: false,
             args: ApplyArgs::new(&[b"ab".as_slice()]).unwrap(),
+            lane: LaneNumber::default(),
         };
         let golden: &[u8] = &[
             0, 6, 0, 0, 19, 0, 0, 0, // header: v0, ApplyNs, flags 0, len 19
@@ -2825,6 +2934,7 @@ mod tests {
                 ns: 15,
                 program: false,
                 args: ApplyArgs::EMPTY,
+                lane: LaneNumber::default(),
             },
             &mut out,
         );
@@ -3494,6 +3604,7 @@ mod tests {
             ns: u32,
             args: Vec<Vec<u8>>,
             program: bool,
+            lane: u32,
         },
         Batch {
             ops: Vec<OwnedOp>,
@@ -3539,7 +3650,7 @@ mod tests {
                         program: *program,
                     }
                 }
-                OwnedOp::ApplyNs { token, slot, cmd, ns, args, program } => {
+                OwnedOp::ApplyNs { token, slot, cmd, ns, args, program, lane } => {
                     let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
                     Op::ApplyNs {
                         token: FabricToken(*token),
@@ -3548,6 +3659,7 @@ mod tests {
                         ns: *ns,
                         args: ApplyArgs::new(&slices).unwrap(),
                         program: *program,
+                        lane: LaneNumber::of_slot(*lane),
                     }
                 }
                 OwnedOp::Batch { ops } => Op::Batch { ops: ops.iter().map(Self::to_op).collect() },
@@ -3601,15 +3713,11 @@ mod tests {
                 any::<u8>(),
                 16..=u32::MAX, // ns < 16 is not encodable (ADR-0015 D1)
                 prop::collection::vec(bytes.clone(), 0..3 * MAX_INLINE_APPLY_ARGS),
-                any::<bool>()
+                any::<bool>(),
+                0..1u32 << LANE_NUMBER_BITS
             )
-                .prop_map(|(token, slot, cmd, ns, args, program)| OwnedOp::ApplyNs {
-                    token,
-                    slot,
-                    cmd,
-                    ns,
-                    args,
-                    program
+                .prop_map(|(token, slot, cmd, ns, args, program, lane)| {
+                    OwnedOp::ApplyNs { token, slot, cmd, ns, args, program, lane }
                 }),
             (any::<u64>(), outcome())
                 .prop_map(|(token, outcome)| OwnedOp::Reply { token, outcome }),
