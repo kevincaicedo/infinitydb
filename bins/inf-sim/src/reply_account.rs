@@ -765,7 +765,9 @@ fn read_lost(run: &mut Run, client: usize, replies: &[Vec<u8>]) {
             continue;
         }
         let own = reply.iter().zip(rest).take_while(|(reply, read)| reply == read).count();
-        if own > 0 && own == rest.len() {
+        // A stream alone is cut, behind its first chunk: a reply that came whole is never short.
+        let streamed = reply.len() as u64 > CHUNK_BYTES && own as u64 >= CHUNK_BYTES / 2;
+        if streamed && own == rest.len() {
             run.reached.cut += 1;
             return;
         }
