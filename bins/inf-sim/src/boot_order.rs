@@ -24,6 +24,7 @@ use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, bui
 
 mod drops;
 mod failed_sync;
+mod gaps;
 mod trailing;
 mod unlinks;
 
@@ -103,13 +104,6 @@ impl Entry {
     /// A value past the tiered namespace's 4 KiB blob threshold.
     const fn blob(key: &'static str) -> Entry {
         Entry { class: Class::Blob, key, pad: 8 << 10 }
-    }
-
-    /// Its frame a third or a quarter of a segment: four rotate the log. A
-    /// `Direct` frame is a block already, and its ring takes no larger one.
-    fn part_of_a_segment(self, io_mode: SegmentIoMode) -> Entry {
-        let pad = if io_mode == SegmentIoMode::Buffered { 5_500 } else { 0 };
-        Entry { pad, ..self }
     }
 
     fn padded(self, pad: usize) -> Entry {
@@ -220,6 +214,8 @@ struct Record {
     /// The namespaces the client connects to in each life.
     classes: &'static [Class],
     written: Vec<Entry>,
+    /// How many were written before each life after the first began.
+    lives: Vec<usize>,
     /// Deleted under `everysec` with nothing acknowledged after: a cut may
     /// take the `DEL` back, and then the whole value is there.
     deleted: Vec<Entry>,
@@ -233,7 +229,7 @@ impl Record {
     fn of(classes: &'static [Class]) -> Record {
         let (written, deleted) = (Vec::new(), Vec::new());
         let (answered, owed) = (Vec::new(), Vec::new());
-        Record { classes, written, deleted, answered, owed }
+        Record { classes, written, lives: Vec::new(), deleted, answered, owed }
     }
 
     fn reply(&mut self, asked: Asked, reply: &[u8]) {
@@ -299,6 +295,8 @@ struct Cuts {
     pair: Option<(Entry, Entry)>,
     /// Images that hold the pair's later frame and not its earlier one.
     holes: u32,
+    /// Those of them that hold some of the earlier one's bytes.
+    torn: u32,
     red: Vec<String>,
 }
 
@@ -492,6 +490,7 @@ impl Rig {
         assert!(empty, "VACUOUS: no empty segment after the last with data");
         self.life = None;
         self.record.answered.clear();
+        self.record.lives.push(self.record.written.len());
         self.disk.hold_barriers(None);
     }
 
@@ -546,6 +545,7 @@ impl Rig {
             && landed_in(image, earlier).is_none()
         {
             cuts.holes += 1;
+            cuts.torn += u32::from(names_key(image, earlier));
         }
         let at = format!("seed {:#x} step {} draw {draw}", self.scenario.seed, cuts.step);
         let read = match read_after_cut(&self.scenario, image, self.clock.now(), &self.record) {
@@ -575,6 +575,25 @@ impl Rig {
                 cuts.red.push(format!("ACKNOWLEDGED OVER A LOSS: {at}: {} is gone", entry.key));
             } else {
                 cuts.taken += 1;
+            }
+        }
+        // What a life wrote is served as far as it goes: nothing behind a
+        // write that is gone. An older life's last write may be gone under a
+        // later one's first, and is while nothing is acknowledged over it.
+        let mut lives = self.record.written.as_slice();
+        for at in self.record.lives.iter().rev().chain([&0]) {
+            let (earlier, life) = lives.split_at(*at);
+            lives = earlier;
+            let gone = |entry: &&Entry| read[entry.key] == b"$-1\r\n";
+            let kept = life.iter().filter(|entry| !self.record.deleted.contains(entry));
+            let mut behind = kept.skip_while(|entry| !gone(entry));
+            let first = behind.next().map_or("", |entry| entry.key);
+            if let Some(served) = behind.find(|entry| !gone(entry)) {
+                let what = format!("{} is served and {first} is gone", served.key);
+                cuts.red.push(format!(
+                    "NOT A PREFIX: seed {:#x} step {} draw {draw}: {what}",
+                    self.scenario.seed, cuts.step
+                ));
             }
         }
     }
@@ -667,20 +686,43 @@ fn one_segment_left(io_mode: SegmentIoMode) -> Rig {
     rig
 }
 
-/// The first life, killed with its last rotation's seal still out: a frame in
-/// the sealed segment and one in the next, neither under a barrier.
-fn two_segments_left(io_mode: SegmentIoMode) -> (Rig, [SegmentId; 2]) {
+/// The first life with its last rotation's seal still out: frames in the
+/// sealed segment and in the next, none under a barrier.
+fn a_seal_out(io_mode: SegmentIoMode) -> (Rig, [SegmentId; 2]) {
     let mut rig = settled(io_mode);
     rig.disk.hold_barriers(Some(any_segment));
     let mut landed = Vec::new();
-    for entry in [OLD, FILL, MORE, MID] {
-        landed.push(rig.write_landed(entry.part_of_a_segment(io_mode)));
+    // `Buffered`: three frames fill the 16 KiB segment, and the one that
+    // rotates is of one sector, which a cut keeps or takes whole. A `Direct`
+    // frame is a block already, and its ring takes no larger one.
+    let pads = match io_mode {
+        SegmentIoMode::Buffered => [5_500, 5_500, 4_700, 380],
+        SegmentIoMode::Direct => [0; 4],
+    };
+    for (entry, pad) in [OLD, FILL, MORE, MID].into_iter().zip(pads) {
+        landed.push(rig.write_landed(entry.padded(pad)));
     }
     let (sealed, last) = (landed[0], landed[3]);
     assert_eq!(last, sealed.next(), "VACUOUS: the seal's segment and one more");
     rig.until("a next segment", |rig| rig.segment(last.next()).is_some());
-    rig.kill(&[sealed, last]);
     (rig, [sealed, last])
+}
+
+/// The sealed segment's last written frame, and the next segment's first,
+/// answered after it.
+fn over_a_rotation(rig: &Rig, sealed: SegmentId) -> (Entry, Entry) {
+    let written = &rig.record.written;
+    let in_the_next = |entry: &Entry| rig.landed_in(*entry) == Some(sealed.next());
+    let later = written.iter().position(in_the_next).expect("a frame in the next segment");
+    assert_eq!(rig.landed_in(written[later - 1]), Some(sealed), "VACUOUS: no frame before it");
+    (written[later - 1], written[later])
+}
+
+/// That life killed.
+fn two_segments_left(io_mode: SegmentIoMode) -> (Rig, [SegmentId; 2]) {
+    let (mut rig, left) = a_seal_out(io_mode);
+    rig.kill(&left);
+    (rig, left)
 }
 
 /// Runs `leg` in both I/O classes, prints each one's counts, and refuses the

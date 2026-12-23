@@ -7,15 +7,21 @@
 //! recovery-for-append derives an epoch above everything it observed.
 //! The beyond-the-data-end attestation taxonomy lives in
 //! `recover_torn.rs`; scan mechanics in `inf-log/tests/tail_scan.rs`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::PathBuf;
 
+use inf_foundation::KeyHasher;
 use inf_log::FrameLayout;
+use inf_log::ckpt::SyncIckWriter;
 use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, NsId, RecordView, SegmentId, SegmentRotor,
-    create_cell_dirs, segment_file_name,
+    FRAME_HEADER_LEN, FrameBuilder, FrameStamp, Lsn, Manifest, NsId, RecordView, SegmentId,
+    SegmentRotor, create_cell_dirs, segment_file_name, write_manifest,
 };
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, TierSpec};
 
@@ -135,6 +141,13 @@ impl HandLog {
     /// Append one legacy v1 frame (magic `IFR1`, 20-byte header, no stamp)
     /// at the current cursor; returns its base offset.
     fn v1_frame(&mut self, key: &[u8], value: &[u8]) -> u32 {
+        let at = self.offset;
+        self.offset += self.v1_frame_in(SegmentId(0), at, key, value);
+        at
+    }
+
+    /// Place one v1 frame at `offset` of `segment`; returns its length.
+    fn v1_frame_in(&self, segment: SegmentId, offset: u32, key: &[u8], value: &[u8]) -> u32 {
         let record = RecordView::StringPostImage { ns: NS, key, value };
         let mut body = Vec::new();
         record.encode_into(&mut body);
@@ -143,15 +156,22 @@ impl HandLog {
         frame.extend_from_slice(b"IFR1");
         frame.extend_from_slice(&frame_len.to_le_bytes());
         frame.extend_from_slice(&1u32.to_le_bytes());
-        frame.extend_from_slice(&0u32.to_le_bytes());
-        frame.extend_from_slice(&(self.offset + 20).to_le_bytes());
+        frame.extend_from_slice(&segment.0.to_le_bytes());
+        frame.extend_from_slice(&(offset + 20).to_le_bytes());
         frame.extend_from_slice(&body);
         let crc = inf_simd::crc32c(&frame);
         frame.extend_from_slice(&crc.to_le_bytes());
-        let at = self.offset;
-        self.poke(at, &frame);
-        self.offset += frame_len;
-        at
+        self.poke_in(segment, offset, &frame);
+        frame_len
+    }
+
+    /// Place a recycled life's frame at `offset` of `segment`: whole, and
+    /// stamped for segment 9, which it was written in.
+    fn foreign_frame_in(&self, segment: SegmentId, offset: u32, stamp: FrameStamp) {
+        let mut b = FrameBuilder::new();
+        b.append(&RecordView::StringPostImage { ns: NS, key: b"foreign", value: b"stale" });
+        let first = Lsn::new(SegmentId(9), offset + FRAME_HEADER_LEN as u32);
+        self.poke_in(segment, offset, b.finalize(first, stamp, FrameLayout::Packed));
     }
 }
 
@@ -462,6 +482,251 @@ fn a_lifted_hole_replays_tiered_pairs_and_serves_them() {
     assert_eq!(stats.segments, 2);
     assert_eq!(stats.stale_residue_slacks, 1);
     assert_eq!(rotor.resume_epoch(), 3);
+}
+
+/// What a boot does with one shape of the segments behind segment 0.
+enum Boot {
+    /// Opens, serves these keys, and discards that many frames behind the
+    /// prefix's end.
+    Serves(&'static [u8], u64),
+    /// Refuses, and says so.
+    Refuses(&'static str),
+}
+
+/// A segment's first frame is asked whether it continues the prefix
+/// (ADR-0243 D6): over every step of the sequence and the epoch, an empty
+/// segment, a recycled one, a torn end and a v1 log. Segment 0 holds `a` and
+/// `b`, epoch 2's sequences 1 and 2, but where a row says otherwise.
+#[test]
+fn a_segments_first_frame_continues_the_prefix_or_is_a_gap() {
+    use Boot::{Refuses, Serves};
+    const S1: SegmentId = SegmentId(1);
+    const S2: SegmentId = SegmentId(2);
+    type Build = fn(&mut HandLog);
+    let prefix = |log: &mut HandLog| {
+        log.v2_frame(b"a", b"1", stamp(2, 1, 0));
+        log.v2_frame(b"b", b"2", stamp(2, 2, 0));
+    };
+    let nothing = |_: &mut HandLog| {};
+    let v1 = |log: &mut HandLog| {
+        log.v1_frame(b"a", b"1");
+        log.v1_frame(b"b", b"2");
+    };
+    let torn = |log: &mut HandLog| {
+        log.v2_frame(b"a", b"1", stamp(2, 1, 0));
+        log.v2_frame(b"b", b"2", stamp(2, 2, 0));
+        log.poke(log.offset + 9, &[0x99; 7]);
+    };
+    fn c_at(log: &HandLog, segment: SegmentId, stamp: FrameStamp) -> u32 {
+        log.v2_frame_in(segment, 0, b"c", b"3", stamp)
+    }
+    let rows: &[(&str, Build, Build, Boot)] = &[
+        ("a fresh log", nothing, nothing, Serves(b"", 0)),
+        ("an empty next segment", prefix, nothing, Serves(b"ab", 0)),
+        (
+            "a hole's residue a later life resumed ahead of",
+            prefix,
+            |log| {
+                let beyond = log.offset + 63;
+                let ghost = stamp(2, 4, u64::from(log.offset));
+                log.v2_frame_in(SegmentId(0), beyond, b"d", b"4", ghost);
+                c_at(log, S1, stamp(3, 1, 0));
+            },
+            Serves(b"abc", 0),
+        ),
+        ("the next sequence", prefix, |log| _ = c_at(log, S1, stamp(2, 3, 0)), Serves(b"abc", 0)),
+        ("the last one again", prefix, |log| _ = c_at(log, S1, stamp(2, 2, 0)), Serves(b"ab", 1)),
+        ("one missing", prefix, |log| _ = c_at(log, S1, stamp(2, 4, 0)), Serves(b"ab", 1)),
+        ("the greatest", prefix, |log| _ = c_at(log, S1, stamp(2, u64::MAX, 0)), Serves(b"ab", 1)),
+        ("an epoch below", prefix, |log| _ = c_at(log, S1, stamp(1, 3, 0)), Serves(b"ab", 0)),
+        ("a later life", prefix, |log| _ = c_at(log, S1, stamp(3, 1, 0)), Serves(b"abc", 0)),
+        ("its first missing", prefix, |log| _ = c_at(log, S1, stamp(3, 2, 0)), Serves(b"ab", 1)),
+        (
+            "a later life behind a gap, attesting nothing past it",
+            prefix,
+            |log| {
+                c_at(log, S1, stamp(2, 4, 0));
+                log.prealloc(S2);
+                log.v2_frame_in(S2, 0, b"d", b"4", stamp(3, 1, 0));
+            },
+            Serves(b"ab", 2),
+        ),
+        (
+            "a later life behind a gap, attesting past it",
+            prefix,
+            |log| {
+                let end = c_at(log, S1, stamp(2, 4, 0));
+                log.prealloc(S2);
+                log.v2_frame_in(S2, 0, b"d", b"4", stamp(3, 1, Lsn::new(S1, end).to_u64()));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
+            "the gap's own segment attesting past it",
+            prefix,
+            |log| {
+                let end = c_at(log, S1, stamp(2, 4, 0));
+                let covered = Lsn::new(S1, end).to_u64();
+                log.v2_frame_in(S1, end, b"d", b"4", stamp(2, 5, covered));
+            },
+            Refuses("covered data was lost"),
+        ),
+        (
+            "an empty segment between",
+            prefix,
+            |log| {
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 3, 0));
+            },
+            Serves(b"abc", 0),
+        ),
+        (
+            "an empty segment between and one frame missing",
+            prefix,
+            |log| {
+                log.prealloc(S2);
+                c_at(log, S2, stamp(2, 4, 0));
+            },
+            Serves(b"ab", 1),
+        ),
+        (
+            "an empty first segment",
+            nothing,
+            |log| _ = c_at(log, S1, stamp(1, 1, 0)),
+            Serves(b"c", 0),
+        ),
+        (
+            "an empty first segment and the second's first missing",
+            nothing,
+            |log| _ = c_at(log, S1, stamp(1, 2, 0)),
+            Serves(b"", 1),
+        ),
+        (
+            "a recycled segment's old frames behind the live ones",
+            prefix,
+            |log| {
+                let end = c_at(log, S1, stamp(2, 3, 0));
+                log.foreign_frame_in(S1, end, stamp(1, 7, 0));
+                log.prealloc(S2);
+                log.v2_frame_in(S2, 0, b"d", b"4", stamp(2, 4, 0));
+            },
+            Serves(b"abcd", 0),
+        ),
+        (
+            "a frame lost ahead of a recycled segment's old ones",
+            prefix,
+            |log| {
+                let end = c_at(log, S1, stamp(2, 3, 0));
+                log.foreign_frame_in(S1, end, stamp(1, 7, 0));
+                log.prealloc(S2);
+                log.v2_frame_in(S2, 0, b"d", b"4", stamp(2, 5, 0));
+            },
+            Serves(b"abc", 1),
+        ),
+        ("a torn last frame", torn, |log| _ = c_at(log, S1, stamp(2, 4, 0)), Serves(b"ab", 1)),
+        (
+            "a torn last frame a later life resumed past",
+            torn,
+            |log| _ = c_at(log, S1, stamp(3, 1, 0)),
+            Serves(b"abc", 0),
+        ),
+        ("a v1 log, then a life", v1, |log| _ = c_at(log, S1, stamp(1, 1, 0)), Serves(b"abc", 0)),
+        (
+            "a v1 log, its first missing",
+            v1,
+            |log| _ = c_at(log, S1, stamp(1, 2, 0)),
+            Serves(b"ab", 1),
+        ),
+        (
+            "a v1 log over two segments",
+            v1,
+            |log| _ = log.v1_frame_in(S1, 0, b"c", b"3"),
+            Serves(b"abc", 0),
+        ),
+        (
+            "a v1 frame after a v2 one",
+            prefix,
+            |log| _ = log.v1_frame_in(S1, 0, b"c", b"3"),
+            Refuses("format-v1 frame follows a v2 frame"),
+        ),
+    ];
+    for (what, first, rest, want) in rows {
+        let fs = MemFs::new();
+        let mut log = HandLog::new(&fs);
+        first(&mut log);
+        log.prealloc(S1);
+        rest(&mut log);
+        let mut ks = fresh_keyspace();
+        let booted = recover(&fs, &mut ks);
+        match (booted, want) {
+            (Ok((rotor, stats)), Serves(keys, discarded)) => {
+                for key in [b'a', b'b', b'c', b'd'] {
+                    let there = get(&mut ks, &[key]).is_some();
+                    assert_eq!(there, keys.contains(&key), "{what}: {}", char::from(key));
+                }
+                assert_eq!(get(&mut ks, b"foreign"), None, "{what}");
+                assert_eq!(stats.beyond_frames_discarded, *discarded, "{what}");
+                if *discarded > 0 && !keys.contains(&b'c') {
+                    // The log goes on at the prefix's end, ahead of the gap.
+                    assert_eq!(rotor.active_segment(), SegmentId(0), "{what}");
+                    assert_eq!(rotor.active_written(), log.offset, "{what}");
+                }
+            }
+            (Err(err), Refuses(why)) => assert!(err.to_string().contains(why), "{what}: {err}"),
+            (Ok((_, stats)), Refuses(why)) => panic!("{what}: opened, not {why:?}: {stats:?}"),
+            (Err(err), Serves(..)) => panic!("{what}: refused: {err}"),
+        }
+    }
+}
+
+/// The recovery unit's first segment is any life's middle: the checkpoint's
+/// floor took what came before it, and its first frame is asked nothing. A
+/// frame missing behind it is a gap as anywhere.
+#[test]
+fn the_unit_first_segment_begins_at_any_sequence() {
+    for (missing, keys) in [(false, &b"cd"[..]), (true, b"c")] {
+        let fs = MemFs::new();
+        let mut log = HandLog::new(&fs);
+        log.v2_frame(b"a", b"1", stamp(2, 1, 0));
+        log.prealloc(SegmentId(1));
+        let records = [
+            RecordView::CkptBegin { ns: NS, ckpt_id: 1 },
+            RecordView::StringPostImage { ns: NS, key: b"c", value: b"3" },
+        ];
+        log.records_in(SegmentId(1), 0, &records, stamp(2, 7, 0));
+        log.prealloc(SegmentId(2));
+        let next = if missing { 9 } else { 8 };
+        log.v2_frame_in(SegmentId(2), 0, b"d", b"4", stamp(2, next, 0));
+        let begin = Lsn::new(SegmentId(1), FRAME_HEADER_LEN as u32);
+        let shard = std::path::Path::new("data/shard-0");
+        SyncIckWriter::create(
+            fs.clone(),
+            &shard.join("ckpt"),
+            &cfg().ckpt,
+            CELL,
+            1,
+            begin,
+            &[NS.0],
+        )
+        .and_then(SyncIckWriter::finish)
+        .expect("the image");
+        let manifest = Manifest {
+            ckpt_id: 1,
+            begin_lsn: begin,
+            segments: vec![begin.segment],
+            tiers: Vec::new(),
+            key_hash_id: KeyHasher::default().identity(),
+        };
+        write_manifest(&fs, shard, &manifest).expect("the manifest");
+
+        let mut ks = fresh_keyspace();
+        let (rotor, stats) = recover(&fs, &mut ks).expect("the unit opens");
+        for key in [b'a', b'c', b'd'] {
+            assert_eq!(get(&mut ks, &[key]).is_some(), keys.contains(&key), "{missing}: {key}");
+        }
+        assert_eq!(stats.beyond_frames_discarded, u64::from(missing));
+        assert_eq!(rotor.active_segment(), SegmentId(if missing { 1 } else { 2 }));
+    }
 }
 
 /// A kill between two removals of the boot's (ADR-0243 D6): the next one
