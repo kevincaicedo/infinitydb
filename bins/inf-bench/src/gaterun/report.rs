@@ -1,7 +1,8 @@
 //! Diagnostic reports preserve missing measurements and operational failures.
 use std::time::SystemTime;
 
-use super::{Measurements, gates};
+use super::{EnvFacts, EnvGate, Measurements, gates};
+use crate::envcheck::ProbeResult;
 
 struct Verdicts {
     table: String,
@@ -69,7 +70,23 @@ pub(crate) fn finish_report(
     milestone: &str,
     gates: &[gates::Gate],
     m: &Measurements,
-    env_ok: bool,
+    env: &EnvGate,
+    reference_box: bool,
+    artifacts_root: &str,
+    header_facts: &str,
+) -> Result<(), String> {
+    let env = env.after_rows();
+    finish(milestone, gates, m, &env, reference_box, artifacts_root, header_facts)
+}
+
+/// Others on the measured cores after the rows fail a run whose env-check
+/// passed; the figures are written all the same. A run that overrode its
+/// env-check is not citable already and only says so.
+pub(super) fn finish(
+    milestone: &str,
+    gates: &[gates::Gate],
+    m: &Measurements,
+    env: &EnvFacts,
     reference_box: bool,
     artifacts_root: &str,
     header_facts: &str,
@@ -87,6 +104,16 @@ pub(crate) fn finish_report(
     let (generator_report, generator_error) = m.generator_verdict(milestone);
     let mut failures = m.failures.clone();
     failures.extend(generator_error);
+    let after = match &env.foreign_load_after {
+        ProbeResult::Pass => "none over the bound".into(),
+        ProbeResult::Skipped(why) => format!("not read ({why})"),
+        ProbeResult::Fail(why) => {
+            if env.ok {
+                failures.push(format!("the measured cores were shared as the rows ended: {why}"));
+            }
+            why.clone()
+        }
+    };
     let error = verdicts.error(&failures);
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -94,9 +121,9 @@ pub(crate) fn finish_report(
         .as_secs();
     let mut report = format!(
         "# {} gate-run report\n\ndate: {stamp} (unix) · {header_facts}\n\
-         env-check: {}\ntier: {}\n\n",
+         env-check: {}\nforeign load after the rows: {after}\ntier: {}\n\n",
         milestone.to_uppercase(),
-        if env_ok { "OK" } else { "FAILED (overridden — NOT citation-grade)" },
+        if env.ok { "OK" } else { "FAILED (overridden — NOT citation-grade)" },
         if reference_box { "reference-box (binding thresholds)" } else { "dev (non-binding)" },
     );
     report.push_str(&generator_report);

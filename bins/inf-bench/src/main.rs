@@ -36,7 +36,9 @@
 
 mod blobset;
 mod bootstorm;
+mod carriers;
 mod cli;
+mod contention;
 mod doc_corpus;
 mod envcheck;
 mod finehist;

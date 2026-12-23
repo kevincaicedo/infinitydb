@@ -49,6 +49,7 @@
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
+use crate::contention::MeasuredCores;
 use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, median, scrape_cells, spawn_infinityd,
     sum_field,
@@ -204,7 +205,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         return index_rows::smoke(&infinityd, &data_root, &gates_list);
     }
 
-    let env_ok = env_gate(flags)?;
+    let env = env_gate(flags, MeasuredCores::of(flags, cells)?)?;
     // Admission before any row (the S35 2026-08-21 lesson: three
     // "binding" FUA arms wrote to tmpfs behind a note): a binding run or
     // a FUA arm on a memory filesystem refuses here.
@@ -236,7 +237,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("index memory rows only · log {log}"),
@@ -249,7 +250,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S27 row only · {arms_note}"),
@@ -266,7 +267,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -283,7 +284,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
@@ -296,7 +297,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &flags.str_or("artifacts-root", ".artifacts/m4.5/s17"),
             &format!("binary {infinityd} · the indexed corpus's rows only"),
@@ -309,7 +310,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -340,7 +341,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -369,7 +370,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -388,7 +389,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -404,7 +405,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S36 row only · {arms_note}"),
@@ -417,7 +418,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "m4.5",
             &gates_list,
             &m,
-            env_ok,
+            &env,
             reference_box,
             &artifacts_root,
             &format!(
@@ -570,7 +571,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         "m4.5",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!("binary {infinityd} · cells {cells} · {replicates} replicates · {arms_note}"),

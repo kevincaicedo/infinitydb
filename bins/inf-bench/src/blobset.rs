@@ -63,10 +63,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::cli::Flags;
+use crate::contention::MeasuredCores;
 use crate::envcheck;
 use crate::finehist::FineHistogram;
 use crate::gaterun::{
-    CLOCK_TICKS_PER_S, ServerGuard, admit_device_root, env_gate, read_proc, spawn_infinityd,
+    CLOCK_TICKS_PER_S, EnvGate, ServerGuard, admit_device_root, env_gate, read_proc,
+    spawn_infinityd,
 };
 use crate::resp::{connect, encode_command, reply_len, request};
 
@@ -986,10 +988,10 @@ fn point_table(points: &[Point]) -> String {
     out
 }
 
-fn env_header(flags: &Flags, env_ok: bool, filesystem: &str, command: &str) -> String {
+fn env_header(flags: &Flags, env: &EnvGate, filesystem: &str, command: &str) -> String {
     let stamp =
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let probes: Vec<String> = envcheck::run_system_probes()
+    let probes: Vec<String> = envcheck::run_system_probes(env.cores())
         .iter()
         .map(|o| {
             let result = match &o.result {
@@ -1008,7 +1010,7 @@ fn env_header(flags: &Flags, env_ok: bool, filesystem: &str, command: &str) -> S
     format!(
         "date: {stamp} (unix)\ntier: {tier}\nenv-check: {}\ndata-root filesystem: {filesystem}\n\
          probes: {}\ncommand: {command}\n",
-        if env_ok { "OK" } else { "FAILED (overridden — not citation-grade)" },
+        if env.ok() { "OK" } else { "FAILED (overridden — not citation-grade)" },
         probes.join("; ")
     )
 }
@@ -1068,7 +1070,7 @@ fn plant_reply_err() -> Result<(), String> {
 
 /// The run's arguments, parsed and validated once at the boundary.
 struct BlobSetArgs {
-    env_ok: bool,
+    env: EnvGate,
     binary: String,
     data_root: String,
     filesystem: String,
@@ -1085,7 +1087,7 @@ struct BlobSetArgs {
 
 impl BlobSetArgs {
     fn parse(flags: &Flags, plant: Plant) -> Result<BlobSetArgs, String> {
-        let env_ok = env_gate(flags)?;
+        let env = env_gate(flags, MeasuredCores::of(flags, flags.u16_or("cells", 4)?)?)?;
         let reference_box = flags.bool("reference-box");
         let binary = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
         let data_root = flags.require("data-root")?.to_string();
@@ -1114,7 +1116,7 @@ impl BlobSetArgs {
             Plant::None | Plant::ReplyErr => flags.str_or("blob-threshold", "4kb"),
         };
         Ok(BlobSetArgs {
-            env_ok,
+            env,
             binary,
             data_root,
             filesystem,
@@ -1217,7 +1219,7 @@ pub fn cmd_blob_set(args: &[String]) -> Result<(), String> {
     }
     let run = BlobSetArgs::parse(&flags, plant)?;
     let command = format!("inf-bench blob-set {}", args.join(" "));
-    let header = env_header(&flags, run.env_ok, &run.filesystem, &command);
+    let header = env_header(&flags, &run.env, &run.filesystem, &command);
     let points = run_points(&run)?;
     let outcome = outcome_of(&points);
     let report = render_report(&points, &header, outcome);

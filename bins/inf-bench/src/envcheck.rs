@@ -11,6 +11,7 @@
 //! tracked as Linux-validation-pending in the crate README.
 
 use crate::cli::Flags;
+use crate::contention::{self, MeasuredCores};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeResult {
@@ -338,8 +339,9 @@ pub struct ProbeOutcome {
     pub result: ProbeResult,
 }
 
-/// Run every probe against live host readings.
-pub fn run_system_probes() -> Vec<ProbeOutcome> {
+/// Run every probe against live host readings; the last reads one window of
+/// who else runs on `cores`.
+pub fn run_system_probes(cores: &MeasuredCores) -> Vec<ProbeOutcome> {
     let probes: Vec<Box<dyn Probe>> = vec![
         Box::new(GitDirtyTree { porcelain: collect::git_porcelain() }),
         Box::new(CpufreqGovernor { readings: collect::cpufreq_governors() }),
@@ -347,6 +349,7 @@ pub fn run_system_probes() -> Vec<ProbeOutcome> {
         Box::new(ThermalThrottle { readings: collect::thermal_throttle_counts() }),
         Box::new(PowerSource { pmset_batt: collect::pmset_batt() }),
         Box::new(LowPowerMode { pmset_settings: collect::pmset_settings() }),
+        Box::new(contention::collect::foreign_load(cores.clone())),
     ];
     probes.iter().map(|p| ProbeOutcome { name: p.name(), result: p.check() }).collect()
 }
@@ -394,11 +397,16 @@ pub fn print_table(outcomes: &[ProbeOutcome]) {
 }
 
 pub fn cmd_env_check(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(args, &["allow-dirty"], &["allow-dirty"])?;
-    let allow_dirty = flags.bool("allow-dirty");
+    let known = ["allow-dirty", "cells", "pin-start", "pin-stride"];
+    let flags = Flags::parse(args, &["allow-dirty"], &known)?;
+    let cores = MeasuredCores::of(&flags, flags.u16_or("cells", 4)?)?;
+    env_check(flags.bool("allow-dirty"), &cores)
+}
 
+/// The probes over the cores a run is about to measure, printed and judged.
+pub fn env_check(allow_dirty: bool, cores: &MeasuredCores) -> Result<(), String> {
     println!("inf-bench env-check");
-    let outcomes = run_system_probes();
+    let outcomes = run_system_probes(cores);
     print_table(&outcomes);
 
     let verdict = evaluate(&outcomes, allow_dirty);

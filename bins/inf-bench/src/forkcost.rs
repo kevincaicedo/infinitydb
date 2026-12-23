@@ -98,6 +98,7 @@ use std::time::{Duration, Instant};
 
 use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
 use crate::cli::Flags;
+use crate::contention::MeasuredCores;
 use crate::gaterun::{CLOCK_TICKS_PER_S, env_gate, read_proc, scrape_cells, spawn_infinityd};
 use crate::load::split::{CellSplit, Placement, Split};
 use crate::load::{LoadSpec, run_checked, split_line};
@@ -402,10 +403,11 @@ fn run(args: &[String]) -> Outcome {
         Ok(options) => options,
         Err(why) => return Outcome::NoVerdict(why),
     };
-    let env_ok = match env_gate(&flags) {
-        Ok(env_ok) => env_ok,
-        Err(why) => return Outcome::NoVerdict(why),
-    };
+    let env_ok =
+        match MeasuredCores::of(&flags, options.cells).and_then(|cores| env_gate(&flags, cores)) {
+            Ok(env) => env.ok(),
+            Err(why) => return Outcome::NoVerdict(why),
+        };
     let outcome = measure(&options, &generator, env_ok);
     if env_ok { outcome } else { outcome.not_citable() }
 }
@@ -557,7 +559,7 @@ fn generator_affinity() -> Result<Vec<usize>, String> {
 }
 
 /// A kernel CPU list, `0-3,8,10-11`.
-fn parse_cpu_list(list: &str) -> Result<Vec<usize>, String> {
+pub(crate) fn parse_cpu_list(list: &str) -> Result<Vec<usize>, String> {
     let number = |text: &str| {
         text.trim().parse::<usize>().map_err(|e| format!("the CPU list `{list}`: {e}"))
     };

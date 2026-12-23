@@ -15,6 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
+use crate::contention::{self, MeasuredCores};
 use crate::envcheck;
 use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
@@ -602,13 +603,9 @@ pub(crate) fn load_gates(flags: &Flags, milestone: &str) -> Result<Vec<gates::Ga
 
 /// The env-check refusal shared by every gate campaign (M0-S18 AC):
 /// `--unsafe-env` records the violation and continues, explicitly
-/// non-citation-grade. Returns whether the env passed.
-pub(crate) fn env_gate(flags: &Flags) -> Result<bool, String> {
-    let mut env_args: Vec<String> = Vec::new();
-    if flags.bool("allow-dirty") {
-        env_args.push("--allow-dirty".into());
-    }
-    let env_verdict = envcheck::cmd_env_check(&env_args);
+/// non-citation-grade. `cores` are those the campaign's node runs on.
+pub(crate) fn env_gate(flags: &Flags, cores: MeasuredCores) -> Result<EnvGate, String> {
+    let env_verdict = envcheck::env_check(flags.bool("allow-dirty"), &cores);
     let env_ok = env_verdict.is_ok();
     if let Err(e) = env_verdict {
         if !flags.bool("unsafe-env") {
@@ -618,7 +615,46 @@ pub(crate) fn env_gate(flags: &Flags) -> Result<bool, String> {
         }
         eprintln!("gate-run: CONTINUING WITH FAILED ENV-CHECK — results are not citation-grade");
     }
-    Ok(env_ok)
+    Ok(EnvGate { ok: env_ok, cores })
+}
+
+/// A passed or overridden env-check, and the cores it read, which
+/// [`finish_report`] reads again once the rows ended: a load that began
+/// under them is in their figures.
+pub(crate) struct EnvGate {
+    ok: bool,
+    cores: MeasuredCores,
+}
+
+impl EnvGate {
+    pub(crate) fn ok(&self) -> bool {
+        self.ok
+    }
+
+    pub(crate) fn cores(&self) -> &MeasuredCores {
+        &self.cores
+    }
+
+    /// The box before the rows, and who is on the measured cores now that
+    /// no node and no generator runs.
+    fn after_rows(&self) -> EnvFacts {
+        let probe = contention::collect::foreign_load(self.cores.clone());
+        EnvFacts { ok: self.ok, foreign_load_after: envcheck::Probe::check(&probe) }
+    }
+}
+
+/// What a report says of the box.
+struct EnvFacts {
+    ok: bool,
+    foreign_load_after: envcheck::ProbeResult,
+}
+
+#[cfg(test)]
+impl EnvFacts {
+    /// An env-check that passed, and nobody else on the cores after the rows.
+    fn quiet() -> EnvFacts {
+        EnvFacts { ok: true, foreign_load_after: envcheck::ProbeResult::Pass }
+    }
 }
 
 mod report;
@@ -900,10 +936,10 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     let reference_box = flags.bool("reference-box");
 
     // 1. env-check refusal (M0-S18 AC).
-    let env_ok = env_gate(flags)?;
+    let env = env_gate(flags, MeasuredCores::of(flags, cells)?)?;
 
     let mut m = Measurements::new();
-    if !env_ok {
+    if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     if !reference_box {
@@ -1173,7 +1209,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         "m0",
         &gates_list,
         &m,
-        env_ok,
+        &env,
         reference_box,
         &artifacts_root,
         &format!("cells: {cells} · replicates: {replicates} · duration: {duration}s"),
@@ -1206,11 +1242,11 @@ mod tests {
         let mut gates = one_gate();
         gates[0].tier = "linux-reference-box".into();
         for reference_box in [false, true] {
-            let result = finish_report(
+            let result = report::finish(
                 "m0",
                 &gates,
                 &Measurements::new(),
-                true,
+                &EnvFacts::quiet(),
                 reference_box,
                 root,
                 "test",
@@ -1396,15 +1432,17 @@ mod tests {
         let mut m = Measurements::new();
         m.set("probe:value", 0.5);
         m.row_open("silent row");
-        let err = finish_report("m4", &one_gate(), &m, true, false, root, "unit test")
-            .expect_err("an unreported row is refused");
+        let err =
+            report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
+                .expect_err("an unreported row is refused");
         assert!(err.contains("silent row"), "{err}");
         assert!(err.contains("invalid row"), "{err}");
         assert!(!dir.exists(), "the refusal must not leave a report directory behind");
 
         // The same run with the disposition filled writes its report.
         m.row_write_amp("n/a (no tiered namespace)");
-        finish_report("m4", &one_gate(), &m, true, false, root, "unit test").expect("reported");
+        report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
+            .expect("reported");
         assert!(dir.exists(), "the reported run wrote its artifact");
         let _ = std::fs::remove_dir_all(&dir);
     }

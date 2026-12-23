@@ -361,7 +361,9 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m4/s20");
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
     let reference_box = flags.bool("reference-box");
-    let env_ok = crate::gaterun::env_gate(&flags)?;
+    let start = pin_start.parse().map_err(|e| format!("--pin-start: {e}"))?;
+    let cores = crate::contention::MeasuredCores::pinned(start, 1, cells)?;
+    let env_ok = crate::gaterun::env_gate(&flags, cores)?.ok();
 
     let guard = DataDirGuard::create(
         PathBuf::from(&data_root).join(format!("inf-m4-s20-{}", std::process::id())),
