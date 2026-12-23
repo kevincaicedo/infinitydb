@@ -688,6 +688,49 @@ fn sim_write_through_outlives_the_truncate_ahead_of_it() {
     assert_eq!(images(&disk), [[[0; 512], [3; 512]].concat()].into(), "the newer bytes stand");
 }
 
+/// A truncate takes the mapping with the bytes: while it waits, and past its
+/// length once it is committed, a write-through commits an extent of its own;
+/// where one landed since, the mapping is its own.
+#[test]
+fn sim_a_truncate_takes_the_mapping_with_the_bytes() {
+    let disk = SimDisk::new();
+    let dir = Path::new("d");
+    disk.create_dir_all(dir).expect("dir");
+    let path = dir.join("f");
+    let mut file = disk.create_segment(&path, 0).expect("create");
+    disk.sync_dir(dir).expect("name");
+    let fd = file.raw_fd().expect("sim fd");
+    let through = |at: u32, byte: u8| {
+        disk.driver_write_through(fd, FileOffset::from_u32_bytes(at), &[byte; 512]).expect("lands");
+        disk.throughs_unmapped()
+    };
+    commit_extent(&disk, fd, 1536);
+    assert_eq!(through(512, 1), 0, "over a committed mapping");
+    file.truncate(0).expect("truncate");
+    assert_eq!((through(512, 2), through(1024, 3)), (1, 2), "a truncate waits");
+    let stands = [[0u8; 512], [2; 512], [3; 512]].concat();
+    for draw in 0..64 {
+        assert_eq!(disk.cut_copy(draw).contents(&path), Some(stands.clone()), "draw {draw}");
+    }
+    disk.driver_fdatasync(fd).expect("the truncate's barrier");
+    assert_eq!(through(512, 4), 2, "mapped by the write-through behind the truncate");
+    assert_eq!(through(0, 5), 3, "the truncate took this one");
+}
+
+/// A shrink deallocates: the length grown back over it is a hole.
+#[test]
+fn sim_a_segment_shrunk_and_grown_back_is_not_fully_allocated() {
+    let disk = SimDisk::new();
+    let dir = Path::new("d");
+    disk.create_dir_all(dir).expect("dir");
+    let mut file = disk.create_segment(&dir.join("seg"), 1024).expect("create");
+    file.write_at(0, &[0; 1024]).expect("fill");
+    assert!(file.fully_allocated().expect("fact"), "every sector written");
+    file.truncate(512).expect("shrink");
+    file.truncate(1024).expect("grow");
+    assert!(!file.fully_allocated().expect("fact"), "a hole under the full length");
+}
+
 /// F-L04-01: a torn zero-fill — full length because the top sector
 /// survived, holes underneath — reads `fully_allocated() == false`, as
 /// `st_blocks` does on the device. The old length-based rule read `true`

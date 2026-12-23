@@ -2487,18 +2487,18 @@ mod model_tests {
     }
 
     /// Perf row (L04): an fdatasync costs the dirty bytes, not the file —
-    /// 1000 barriers over a 4 KiB write on a 64 MiB segment copy 4 MB,
+    /// 1000 barriers over two 2 KiB writes on a 64 MiB segment copy 4 MB,
     /// not 64 GB.
     #[test]
     fn fdatasync_copies_dirty_bytes_not_the_file() {
         let (_disk, mut file) = disk_with("seg-000000.ilog", 64 << 20);
         copied();
         for i in 0..1000u64 {
-            file.write_at(i * 4096, &[7u8; 4096]).expect("write");
+            file.write_at(i * 4096, &[7u8; 2048]).expect("write");
+            file.write_at(i * 4096 + 2048, &[7u8; 2048]).expect("write");
             file.sync_data().expect("fsync");
         }
-        let bytes = copied();
-        assert!(bytes <= 1000 * 4096 * 2, "1000 barriers copied {bytes} bytes (O(file) per fsync)");
+        assert_eq!(copied(), 1000 * 4096, "a barrier copies its writes' bytes, each once");
     }
 
     /// A driver file fd reads the OS names of its own inode alone, beside

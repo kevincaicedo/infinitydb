@@ -546,7 +546,7 @@ fn a_truncated_files_barrier_writes_no_byte_marked_clean() {
 
 /// The bytes of `name` a cut leaves, over many draws, with no repeat.
 fn cuts(disk: &SimDisk, name: &Path) -> std::collections::BTreeSet<Vec<u8>> {
-    (0..64).filter_map(|draw| disk.cut_copy(draw).contents(name)).collect()
+    (0..256).filter_map(|draw| disk.cut_copy(draw).contents(name)).collect()
 }
 
 /// A barrier covers the writes that stood on its file when it was sent
@@ -609,4 +609,59 @@ fn a_cut_draws_a_truncate_no_barrier_covers() {
     assert_eq!(cuts(&disk, &name), images.into());
     file.sync_data().expect("a barrier over the truncate");
     assert_eq!(cuts(&disk, &name), [b"ke".to_vec()].into());
+}
+
+/// Writes a failed barrier marked clean leave the length the last of them
+/// gave the file, and none of their bytes, behind the next barrier.
+#[test]
+fn writes_marked_clean_leave_the_length_they_reached() {
+    use inf_log::fs::sim::DeviceFault;
+    let disk = disk();
+    let name = path("clean");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"kept").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.write_at(4, b"ab").expect("write");
+    file.write_at(6, b"cdef").expect("write");
+    disk.inject(&name, DeviceFault::SyncEioClean, 1).expect("armed");
+    assert!(file.sync_data().is_err(), "the fault");
+    file.sync_data().expect("the next barrier");
+    assert_eq!(cuts(&disk, &name), [b"kept\0\0\0\0\0\0".to_vec()].into());
+}
+
+/// Of two truncates no barrier covers a cut keeps none, the first or both,
+/// never the second alone, and neither bounds a write made after it.
+#[test]
+fn a_cut_keeps_a_prefix_of_the_truncates() {
+    let disk = disk();
+    let name = path("twice");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"abcdef").expect("write");
+    file.sync_data().expect("a good barrier");
+    file.truncate(4).expect("truncate");
+    file.truncate(1).expect("truncate");
+    let lengths = [&b"abcdef"[..], b"abcd", b"a"].map(<[u8]>::to_vec);
+    assert_eq!(cuts(&disk, &name), lengths.clone().into());
+    file.write_at(2, b"xy").expect("write");
+    let written = [&b"abxyef"[..], b"abxy", b"a\0xy"].map(<[u8]>::to_vec);
+    assert_eq!(cuts(&disk, &name), lengths.into_iter().chain(written).collect());
+}
+
+/// Writes no barrier covers reach media in any order: of three that overlap,
+/// the middle one is seen on top, below, and between the others.
+#[test]
+fn a_cut_lands_overlapping_writes_in_any_order() {
+    let disk = disk();
+    let name = path("order");
+    let mut file = disk.create_meta(&name).expect("create");
+    disk.sync_dir(Path::new(DIR)).expect("its name");
+    file.write_at(0, b"aa").expect("write");
+    file.write_at(1, b"bbb").expect("write");
+    file.write_at(3, b"cc").expect("write");
+    let images = cuts(&disk, &name);
+    for order in [&b"abbbc"[..], b"aabcc", b"abbcc", b"aabbc"] {
+        assert!(images.contains(order), "no cut left {}", String::from_utf8_lossy(order));
+    }
 }

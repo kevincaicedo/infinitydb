@@ -269,3 +269,22 @@ impl Inode {
         self.written = self.committed.clone();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Pending;
+
+    /// The span reaches from the lowest write to the end of the highest, in
+    /// whatever order they were made, and a length or a truncate is none.
+    #[test]
+    fn the_volatile_span_is_the_hull_of_the_writes() {
+        let mut pending = Pending::default();
+        pending.extend(1, 64);
+        pending.truncate(2, 32);
+        assert_eq!(pending.volatile_span(), None);
+        for (issued, offset, len) in [(3, 8, 2), (4, 2, 3), (5, 6, 1)] {
+            pending.write(issued, offset, vec![0; len]);
+        }
+        assert_eq!(pending.volatile_span(), Some((2, 10)));
+    }
+}
