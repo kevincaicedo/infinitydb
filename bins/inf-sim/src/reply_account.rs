@@ -247,7 +247,7 @@ fn boot(seed: u64, cells: u16) -> Run {
     }
 }
 
-fn wire(argv: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn wire(argv: &[&[u8]]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", argv.len()).into_bytes();
     argv.iter().for_each(|arg| out.extend_from_slice(&bulk(arg)));
     out

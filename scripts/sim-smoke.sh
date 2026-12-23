@@ -186,6 +186,7 @@ rows=(
   # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
   "m45-reply-account --verify-determinism"
   "m45-reply-account --cells 33 --verify-determinism"
+  "m45-reply-keep --verify-determinism"
   # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
   "m45-reply-retained --verify-determinism"
   "m45-scan-pace --verify-determinism"

@@ -3079,6 +3079,13 @@ ordered_rows=(
   # The head is the oldest dispatched command, so a held one behind it reads nothing (ADR-0229 D10).
   # Planted, a held command reads as the client's while the head waits on its owner.
   "inf_canary_reply_held_is_destination crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit head-wait"
+  # A stream that waits its turn is kept at its producer while its client takes its sends (ADR-0249
+  # D9, K45 to K47). Planted: no Keep is sent, so an open ends a live client's stream; a silent
+  # client's are kept too, so an open is refused past its silence; a Keep stamps its stream and not
+  # the entries it holds, so an open's bytes take the version a live client waits for.
+  "inf_canary_reply_keep_unsent m45-reply-keep stream.live_reader_kept"
+  "inf_canary_reply_keep_silent m45-reply-keep stream.silent_reader_ends"
+  "inf_canary_reply_keep_skips_entries m45-reply-keep stream.live_reader_kept"
   # A held command puts its pump to sleep only over an empty window. Planted, it sleeps beside the
   # replies it owes, with no byte in the output whose send would wake it.
   "inf_canary_reply_held_sleeps_in_window crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit reply-stalled"

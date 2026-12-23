@@ -545,6 +545,26 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0249 D9: a stream that waits is kept at a full producer while its client reads, and
+    // gives way once its client is silent.
+    if scenario_name == "m45-reply-keep" {
+        let exit =
+            driver::run_single(seed, determinism, inf_sim::run_reply_keep_scenario, |report| {
+                let reached = &report.reached;
+                println!(
+                    "inf-sim: scenario m45-reply-keep seed {seed:#x}: {} Keeps, opens refused late \
+                 {:?}, a silent client gave way after {} ms, {} pauses, {} steps, hash {:#018x}",
+                    reached.keeps,
+                    reached.refused_late,
+                    reached.gave_way_ms,
+                    reached.pauses,
+                    report.scheduler_steps,
+                    report.trace_hash
+                );
+                Ok(())
+            });
+        std::process::exit(exit.code());
+    }
     // ADR-0229 A2: the retained account's port over the armed effect log, K39's row, the
     // flush, expiry and write phases, the drain check and FB15/FB16's liveness counters.
     if scenario_name == "m45-reply-retained" {
