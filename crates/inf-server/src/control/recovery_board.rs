@@ -132,10 +132,17 @@ impl CellRecoverySlot {
         self.state.store(1, Ordering::Release);
     }
 
+    /// A fact stored behind the release store of `mark_ready` is one a reader
+    /// that saw the cell ready may miss.
+    fn assert_unpublished(&self) {
+        debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "published behind mark_ready");
+    }
+
     /// Publishes this cell's tiered boot replay facts (owning cell, once,
     /// before [`mark_ready`](Self::mark_ready), whose release store makes
     /// them visible to a reader that saw the cell ready).
     pub fn publish_tier_replay(&self, stats: crate::recover::TierReplayStats) {
+        self.assert_unpublished();
         for (slot, value) in self.tier_replay.iter().zip(stats.to_array()) {
             slot.store(value, Ordering::Relaxed);
         }
@@ -144,6 +151,7 @@ impl CellRecoverySlot {
     /// Publishes this cell's step facts (owning cell, once, before
     /// [`mark_ready`](Self::mark_ready), as the tiered facts are).
     pub fn publish_step_facts(&self, facts: crate::recover::StepFacts) {
+        self.assert_unpublished();
         for (slot, value) in self.step_facts.iter().zip(facts.to_array()) {
             slot.store(value, Ordering::Relaxed);
         }
@@ -156,6 +164,7 @@ impl CellRecoverySlot {
         stats: crate::recover::DocReplayStats,
         findings: inf_store::ReplayFindings,
     ) {
+        self.assert_unpublished();
         for (slot, value) in self.doc_replay.iter().zip(stats.to_array()) {
             slot.store(value, Ordering::Relaxed);
         }
