@@ -390,9 +390,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let indices = self.shared.conns.borrow().indices();
         let begin = self.shared.resume_cursor.get();
         let mut spend = ResumeSpend::default();
-        let (mut cut, mut visits) = (false, 0);
+        let mut cut = false;
         for step in 0..indices {
-            visits += 1;
             let index = (begin + step) % indices;
             if self.resume_slot(cx, index, &mut spend, staging) == Visit::Cut {
                 self.shared.resume_cursor.set(index);
@@ -405,7 +404,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let node = &self.shared.node;
         node.resume_passes.set(node.resume_passes.get() + 1);
         node.resume_laps.set(node.resume_laps.get() + u64::from(!cut));
-        node.resume_visits.set(node.resume_visits.get() + visits);
+        node.resume_visits.set(node.resume_visits.get() + spend.visits);
         node.resume_pass_bytes_max.set(node.resume_pass_bytes_max.get().max(spend.fed_bytes()));
     }
 
@@ -422,6 +421,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     ) -> Visit {
         let mut dropped_out: Option<ReplyStream> = None;
         let mut commands = 0;
+        spend.visits += 1;
         let (visit, wake_pump) = {
             let mut conns = self.shared.conns.borrow_mut();
             let Some(key) = conns.key_at(index) else { return Visit::Done };
