@@ -568,6 +568,17 @@ mod tests {
         assert_eq!(mine, Some(LockHolder { pid: 7, process: living }));
     }
 
+    /// A table that is asked for a page of the kernel's a `read` at least:
+    /// each `read` more is one more place for a pass to miss a line.
+    struct Table<'a>(&'a [u8]);
+
+    impl Read for Table<'_> {
+        fn read(&mut self, piece: &mut [u8]) -> io::Result<usize> {
+            assert!(piece.len() >= 4_096, "a read of {} bytes", piece.len());
+            self.0.read(piece)
+        }
+    }
+
     /// The pid a run of tables shows, each a pass of its own, and the passes
     /// that were made.
     fn over(tables: &[&str], at: &str) -> (Option<u32>, usize) {
@@ -575,7 +586,7 @@ mod tests {
         let pid = flock_pid(
             || {
                 passes += 1;
-                Ok(tables[(passes - 1).min(tables.len() - 1)].as_bytes())
+                Ok(Table(tables[(passes - 1).min(tables.len() - 1)].as_bytes()))
             },
             at,
         );
