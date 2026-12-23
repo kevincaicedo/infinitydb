@@ -15,6 +15,7 @@
 //! [`ServerPlane::idx_rebuild`]: inf_server::ServerPlane::idx_rebuild
 
 use crate::driver::Clause;
+use crate::index_truth::{Row, tree_rows, truth_rows};
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 use inf_server::BracketPlant;
@@ -55,7 +56,7 @@ struct Wire<'a> {
 #[derive(PartialEq, Eq)]
 struct Db0 {
     keys: usize,
-    tree: std::collections::BTreeSet<(Vec<u8>, u64)>,
+    tree: Vec<Row>,
 }
 
 impl Wire<'_> {
@@ -153,7 +154,8 @@ fn judge(report: &mut BackfillReport, row: &'static str, proto: usize, reply: &[
 fn db0(node: &Node) -> Db0 {
     let ks = node.plane(0).keyspace();
     let keys = ks.db(0).map_or(0, |store| store.len());
-    Db0 { keys, tree: super::cell_tree(&ks, inf_store::NsId(0), TRIM_INDEX) }
+    let tree = tree_rows(&ks, inf_store::NsId(0), TRIM_INDEX, inf_store::IndexKeyType::Utf8);
+    Db0 { keys, tree }
 }
 
 /// `point` fired once since it was armed, or the clause that says otherwise;
@@ -585,11 +587,10 @@ fn restarted_and_admitted(
         return;
     };
     judge(report, "first-backfill-reopened", 0, &reply, b"+OK\r\n");
-    let program = inf_doc::path::compile(b"$.price").expect("a path");
     let ks = node.plane(0).keyspace();
-    let truth =
-        super::cell_truth(&ks, ns, &program, inf_store::IndexKeyType::F64, wire.clock.now());
-    if super::cell_tree(&ks, ns, FIRST_BACKFILL) != truth {
+    let f64 = inf_store::IndexKeyType::F64;
+    let truth = truth_rows(&ks, ns, "$.price", f64, wire.clock.now());
+    if tree_rows(&ks, ns, FIRST_BACKFILL, f64) != truth {
         report.violations.push(
             Clause::here(),
             "first-backfill: the restarted walk's tree is not its truth".into(),

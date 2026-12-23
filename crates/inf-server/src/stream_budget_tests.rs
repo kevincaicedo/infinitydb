@@ -364,6 +364,36 @@ fn a_receiver_refused_at_the_open_answers_one_whole_tryagain() {
     }
 }
 
+/// A stream whose next receiver is refused, its first chunk already in `out` (ADR-0249 D4), is
+/// cancelled at its producer and ends its connection after that chunk: the client reads a prefix
+/// of the reply, then the close, and no byte of the `PING` behind it.
+#[test]
+fn a_receiver_refused_behind_a_chunk_ends_its_connection_after_it() {
+    use inf_foundation::fault::{self, FaultSpec};
+    for entries in [crate::limits::CONN_STREAMS_MAX, N as u32] {
+        let mut rig = Rig::new(2);
+        rig.cells[0].plane.set_conn_streams_for_sim(entries);
+        let (key, reply) = stored(&mut rig);
+        rig.accept(0, CLIENT);
+        fault::arm(crate::fault::REPLY_RECEIVER_REFUSED, FaultSpec::Nth(2));
+        rig.send(0, CLIENT, &[frame(&[b"JSON.GET", &key]), frame(&[b"PING"])].concat());
+        let mut rounds = 0;
+        while !rig.closed(0).contains(&CLIENT) && rounds < ROUNDS_MAX {
+            rig.rounds(1);
+            rounds += 1;
+        }
+        let fired = fault::fired(crate::fault::REPLY_RECEIVER_REFUSED);
+        fault::disarm_all();
+        assert_eq!(fired, 1, "engagement: one receiver refused, {entries} entries");
+        assert!(rounds < ROUNDS_MAX, "refused-stream-served: its connection stays open");
+        let wire = rig.written(0, CLIENT);
+        assert!(wire.len() > 60_000, "engagement: the first chunk was read: {}", wire.len());
+        assert!(wire.len() < reply.len(), "the reply is cut");
+        assert!(reply.starts_with(&wire), "bytes-behind-cut: {entries} entries");
+        assert_eq!(streams(&rig), (0, 1), "stream-leaked: the refused stream's slot");
+    }
+}
+
 /// The key of cell 0's one connection.
 fn one_connection(rig: &Rig) -> ConnKey {
     let mut keys = Vec::new();

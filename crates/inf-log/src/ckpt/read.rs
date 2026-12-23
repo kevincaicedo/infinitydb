@@ -517,7 +517,7 @@ type BlobRefHandler<'a, E> = &'a mut dyn FnMut(IckBlobRefSection<'_>) -> Result<
 /// soft class must stay countable, L10).
 type IdxSidecarHandler<'a, E> = &'a mut dyn FnMut(IckIdxSidecarStep<'_>) -> Result<(), E>;
 
-/// One index-sidecar delivery (M4.5-S06, ADR-0078 D4): tag 0x06 is the
+/// One index-sidecar delivery (M4.5-S06, ADR-0250 D4): tag 0x06 is the
 /// file's only *soft* body class — a section whose body fails its CRC
 /// or canon arrives as `Damaged` (counted by the applier; per-index
 /// outcomes resolve through the loader's completeness rules) and the
@@ -532,7 +532,7 @@ pub enum IckIdxSidecarStep<'a> {
     Damaged { at: u64 },
 }
 
-/// One validated index-sidecar section (v2, ADR-0078 D2/D3): one
+/// One validated index-sidecar section (v2, ADR-0250 D2/D3): one
 /// converged index's `(typed key bytes, entry_ref)` pairs, strictly
 /// ascending — per-section dispatch, tight per-entry loop (the
 /// [`IckRefSection`] posture).
@@ -552,7 +552,7 @@ pub struct IckIdxSidecarSection<'a> {
     pub fixed8: bool,
     /// This is the index's last section; `total_entries` is meaningful.
     pub final_section: bool,
-    /// The maintenance rules the writer stated (ADR-0078 A2): decoded
+    /// The maintenance rules the writer stated (ADR-0250 D2): decoded
     /// and surfaced, never judged here — the loader owns the compare.
     pub maint_rules: IdxSidecarRules,
     /// Ordinal of this section's first pair within the index's whole
@@ -560,6 +560,9 @@ pub struct IckIdxSidecarSection<'a> {
     pub entries_before: u64,
     /// Whole-stream cardinality (0 unless `final_section`).
     pub total_entries: u64,
+    /// The writer's wall clock when it sealed the section (ADR-0250 D10),
+    /// where the section states one: surfaced, never judged here.
+    pub cut_unix_ms: Option<u64>,
     entries: &'a [u8],
 }
 
@@ -574,7 +577,7 @@ impl IckIdxSidecarSection<'_> {
     }
 
     /// True for the zero-entry FINAL shape (the empty converged tree —
-    /// legal for tag 0x06 exactly there, ADR-0078 D2).
+    /// legal for tag 0x06 exactly there, ADR-0250 D2).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -931,7 +934,7 @@ impl IckLiveSetSection<'_> {
     }
 }
 
-/// Body audit for a well-framed, CRC-clean 0x06 section (ADR-0078 D3):
+/// Body audit for a well-framed, CRC-clean 0x06 section (ADR-0250 D3):
 /// meta shape, known flags, scheme, key bounds, entry-count agreement,
 /// and the strictly-ascending canon — iterative, bounded by the body
 /// length (L9). `None` is a **body-class** verdict: the caller delivers
@@ -946,7 +949,7 @@ fn parse_idx_sidecar_body(body: &[u8], record_count: u32) -> Option<IckIdxSideca
         _ => return None,
     };
     let flags = body[IDXSIDECAR_FLAGS_AT];
-    if flags & !(IDXSIDECAR_FLAG_FINAL | IDXSIDECAR_RULES_MASK) != 0 {
+    if flags & !(IDXSIDECAR_FLAG_FINAL | IDXSIDECAR_RULES_MASK | IDXSIDECAR_FLAG_CUT) != 0 {
         return None;
     }
     let final_section = flags & IDXSIDECAR_FLAG_FINAL != 0;
@@ -954,8 +957,15 @@ fn parse_idx_sidecar_body(body: &[u8], record_count: u32) -> Option<IckIdxSideca
     if !final_section && (total_entries != 0 || record_count == 0) {
         return None;
     }
+    // The field is framed by its own bit, never by the rules.
+    let (cut_unix_ms, entries) = match (flags & IDXSIDECAR_FLAG_CUT, &body[IDXSIDECAR_META_LEN..]) {
+        (0, entries) => (None, entries),
+        (_, rest) => {
+            let (cut, entries) = rest.split_first_chunk::<IDXSIDECAR_CUT_LEN>()?;
+            (Some(u64::from_le_bytes(*cut)), entries)
+        }
+    };
     // Entry audit: exact count and the strictly-ascending pair canon.
-    let entries = &body[IDXSIDECAR_META_LEN..];
     let mut rest = entries;
     let mut decoded: u32 = 0;
     let mut prev: Option<(&[u8], u64)> = None;
@@ -981,6 +991,7 @@ fn parse_idx_sidecar_body(body: &[u8], record_count: u32) -> Option<IckIdxSideca
         maint_rules: IdxSidecarRules::from_flags(flags),
         entries_before: le_u64(&body[20..28]),
         total_entries,
+        cut_unix_ms,
         entries,
     })
 }
@@ -1133,7 +1144,7 @@ impl<File: SegmentFile> IckReader<File> {
     /// blob-ref, and index-sidecar sections arrive whole, post-audit
     /// (shape, CRC, per-entry invariants), one callback per section
     /// (M4-S12/S14/S17, M4.5-S06 — ADR-0057 D3/D6, ADR-0058 D3,
-    /// ADR-0061 D6, ADR-0078 D3/D4).
+    /// ADR-0061 D6, ADR-0250 D3/D4).
     ///
     /// # Errors
     /// As [`next_step`](Self::next_step).
@@ -1501,7 +1512,7 @@ impl<File: SegmentFile> IckReader<File> {
         };
         walk.idx_sidecar(step).map_err(|error| IckApplyError::Apply { section, error })?;
         // Sidecar entries join neither `records_total` nor the per-ns
-        // counts (ADR-0078 D2, mirroring the writer): no soft-class body
+        // counts (ADR-0250 D2, mirroring the writer): no soft-class body
         // byte may be load-bearing for the footer audit.
         Ok(self.finish_section(frame, 0)?)
     }
@@ -1760,7 +1771,7 @@ pub fn read_ick<F: SegmentFs, E>(
 }
 
 /// [`read_ick`] with the v2 arms (M4-S12/S14/S17, M4.5-S06 — ADR-0057
-/// D3/D6, ADR-0058 D3, ADR-0061 D6, ADR-0078 D3/D4): the hybrid load
+/// D3/D6, ADR-0058 D3, ADR-0061 D6, ADR-0250 D3/D4): the hybrid load
 /// recovery drives — records through `apply`, validated ref sections
 /// through `on_refs`, validated live-set sections through
 /// `on_live_set`, blob refs through `on_blob_refs`, and index-sidecar
@@ -1922,7 +1933,7 @@ mod tests {
     }
 
     /// One Fixed8 pair under a FINAL meta whose `flags` byte is `flags`.
-    fn final_body(flags: u8) -> Vec<u8> {
+    fn final_body(flags: u8, cut: Option<u64>) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&16u32.to_le_bytes()); // ns
         body.extend_from_slice(&1u32.to_le_bytes()); // index id
@@ -1934,32 +1945,55 @@ mod tests {
         body.extend_from_slice(&0u64.to_le_bytes()); // entries_before
         body.extend_from_slice(&1u64.to_le_bytes()); // total_entries
         assert_eq!(body.len(), IDXSIDECAR_META_LEN);
+        body.extend(cut.into_iter().flat_map(u64::to_le_bytes));
         body.extend_from_slice(&7u64.to_be_bytes());
         body.extend_from_slice(&9u64.to_le_bytes());
         body
     }
 
-    /// ADR-0078 A2: the reader decodes the rules bits at every value the
-    /// field can carry and judges none of them — a pre-A2 body (`flags`
-    /// 0 or 1) surfaces rules 0 — while bits 4–7 stay a body-class
-    /// failure. Writer bound ≤ reader bound: `IdxSidecarRules` cannot
-    /// hold a value past three bits.
+    /// ADR-0250 D2: the reader decodes the rules bits at every value the
+    /// field can carry and judges none of them — a body of `flags` 0 or 1
+    /// surfaces rules 0 — and the cut where bit 4 says it is there, while
+    /// bits 5–7 stay a body-class failure. Writer bound ≤ reader bound:
+    /// `IdxSidecarRules` cannot hold a value past three bits.
     #[test]
     fn sidecar_rules_bits_are_surfaced_never_judged() {
         for version in 0..=IdxSidecarRules::MAX {
             let rules = IdxSidecarRules::new(version).expect("three bits");
-            let body = final_body(IDXSIDECAR_FLAG_FINAL | rules.to_flag_bits());
-            let section = parse_idx_sidecar_body(&body, 1).expect("a canonical body");
-            assert_eq!(section.maint_rules, rules);
-            assert!(section.final_section);
+            for cut in [None, Some(0), Some(u64::MAX)] {
+                let stated = if cut.is_some() { IDXSIDECAR_FLAG_CUT } else { 0 };
+                let flags = IDXSIDECAR_FLAG_FINAL | rules.to_flag_bits() | stated;
+                let body = final_body(flags, cut);
+                let section = parse_idx_sidecar_body(&body, 1).expect("a canonical body");
+                assert_eq!((section.maint_rules, section.cut_unix_ms), (rules, cut));
+                assert!(section.final_section);
+                assert_eq!(section.iter().collect::<Vec<_>>(), [(&7u64.to_be_bytes()[..], 9)]);
+            }
         }
         assert_eq!(IdxSidecarRules::new(IdxSidecarRules::MAX + 1), None);
-        let body = final_body(IDXSIDECAR_FLAG_FINAL);
+        let body = final_body(IDXSIDECAR_FLAG_FINAL, None);
         let pre_a2 = parse_idx_sidecar_body(&body, 1).expect("a pre-A2 body");
         assert_eq!(pre_a2.maint_rules, IdxSidecarRules::PRE_A2);
-        for reserved in [0x10u8, 0x20, 0x40, 0x80] {
-            let body = final_body(IDXSIDECAR_FLAG_FINAL | reserved);
+        for reserved in [0x20u8, 0x40, 0x80] {
+            let body = final_body(IDXSIDECAR_FLAG_FINAL | reserved, None);
             assert!(parse_idx_sidecar_body(&body, 1).is_none(), "bit {reserved:#04x} is reserved");
         }
+    }
+
+    /// The check of the reader that knew no cut: it refuses the bit, never
+    /// frames past it, so its boot rebuilds the index. The bit without the
+    /// field, and the field without the bit, are refused here.
+    #[test]
+    fn a_cut_is_framed_by_its_own_bit() {
+        let rules = IdxSidecarRules::new(2).expect("three bits").to_flag_bits();
+        let stated = final_body(IDXSIDECAR_FLAG_FINAL | rules | IDXSIDECAR_FLAG_CUT, Some(5));
+        let known_then = IDXSIDECAR_FLAG_FINAL | IDXSIDECAR_RULES_MASK;
+        assert_ne!(stated[IDXSIDECAR_FLAGS_AT] & !known_then, 0, "an earlier reader's refusal");
+        let mut unstated = stated.clone();
+        unstated[IDXSIDECAR_FLAGS_AT] &= !IDXSIDECAR_FLAG_CUT;
+        assert!(parse_idx_sidecar_body(&unstated, 1).is_none(), "eight bytes too many");
+        let missing = final_body(IDXSIDECAR_FLAG_FINAL | rules | IDXSIDECAR_FLAG_CUT, None);
+        assert!(parse_idx_sidecar_body(&missing, 1).is_none(), "eight bytes too few");
+        assert!(parse_idx_sidecar_body(&stated[..IDXSIDECAR_META_LEN + 7], 0).is_none());
     }
 }

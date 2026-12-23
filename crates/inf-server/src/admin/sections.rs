@@ -1154,7 +1154,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         // Ticks a walk's units ended (ADR-0227 D20 rule 1).
         push(text, &format!("idx_walk_ticks_cut:{}", backfill.walk_ticks_cut));
     }
-    // M4.5-S06 (ADR-0078 D6): this boot's sidecar rebuild-vs-load
+    // M4.5-S06 (ADR-0250 D6): this boot's sidecar rebuild-vs-load
     // fold (per-index rows ride `INF.IDX LIST` at S10; damaged
     // sections are unattributable and counted here — L10).
     {
@@ -1163,6 +1163,10 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_sidecar_rebuilt:{}", sidecar.rebuilt));
         push(text, &format!("idx_sidecar_entries_loaded:{}", sidecar.entries_loaded));
         push(text, &format!("idx_sidecar_damaged:{}", sidecar.damaged_sections));
+        // The refs of the documents that died in this boot whose rows were
+        // taken, and the rows no document holds (ADR-0250 D12).
+        push(text, &format!("idx_sidecar_reconcile_refs:{}", sidecar.reconcile_refs));
+        push(text, &format!("idx_sidecar_rows_removed:{}", sidecar.rows_removed));
     }
 }
 

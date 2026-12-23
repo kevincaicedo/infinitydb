@@ -130,6 +130,11 @@ pub const REPLAY_TIER_BYTE_CHARGE: u64 = 1;
 /// 1 GiB/s pays. Owner and crossing: as [`REPLAY_TIER_BYTE_CHARGE`].
 pub const REPLAY_BARRIER_CHARGE_BYTES: u64 = 4 << 20;
 
+/// The recovery step budget's price of one charge of the index
+/// reconciliation (ADR-0250 D9), beside the rows it reads at their bytes.
+/// Owner and crossing: as [`REPLAY_TIER_BYTE_CHARGE`].
+pub const RECONCILE_CHARGE_BYTES: u64 = 64;
+
 /// Bytes read by the process supervisor for one CPU sample. An oversized
 /// procfs record is refused and the read board retains its preceding sample.
 pub const PROCESS_STAT_BYTES_MAX: u64 = 16 * 1024;

@@ -974,6 +974,17 @@ def moves_in(source, label, name=FIRST_MOVES):
 
 
 GATE_TEXT = (Path(os.environ["INF_SCRIPT_DIR"]) / "check-lint-scopes.sh").read_text()
+# ADR-0251 D1: the day the rows are judged at is the UTC date, whatever the box's zone, or
+# INF_CHECK_TODAY for a past tree. The OK line names it.
+JUDGED = os.environ.get("INF_CHECK_TODAY", "")
+try:
+    if JUDGED and not DATE.fullmatch(JUDGED):
+        raise ValueError
+    today = datetime.date.fromisoformat(JUDGED) if JUDGED else datetime.datetime.now(datetime.timezone.utc).date()
+except ValueError:
+    print(f"LINT-SCOPES SCOPE ERROR: INF_CHECK_TODAY={JUDGED!r} is not YYYY-MM-DD")
+    sys.exit(1)
+JUDGED = f"rows judged on {today} ({'INF_CHECK_TODAY' if JUDGED else 'UTC'})"
 MOVES = moves_in(GATE_TEXT, SELF)
 if MOVES is None:
     print("LINT-SCOPES SCOPE ERROR: the gate spells no CONTAINER_EXPIRY_MOVES line")
@@ -1213,7 +1224,6 @@ for (f, key), sites in sorted(keys.items()):
     if len(sites) > 1:
         errors.append(f"{f}: {len(sites)} `container:` allows share the item key `{key}` "
                       f"({', '.join(sites)}) — the table cannot tell them apart")
-today = datetime.date.today()
 orphan_rows, orphan_allows = {}, {}  # (file, record) -> row keys with no allow; allows with no row
 for (f, key), (count, record, due) in sorted(crows.items()):
     sites = [s for s in exempt if (s[0], s[3]) == (f, key)]
@@ -1359,7 +1369,7 @@ scope += (f"; container exemptions: {len(crows)} row(s), counts {csum}/{CONTAINE
           f"{len(backing)}/{BACKING_SITES} capped-backing, "
           + ("counts judged against the census" if diagnostics else "counts judged in the ratchet's API pass")
           + f", {backstop_files} cell file(s) read as text for a banned name outside an allow"
-          + "; expiry moves " + (", ".join(f"{r}={d}" for r, d in sorted(MOVES.items())) or "none")
+          + f"; {JUDGED}; expiry moves " + (", ".join(f"{r}={d}" for r, d in sorted(MOVES.items())) or "none")
           + "; second move " + (", ".join(f"{r}={d}" for r, d in sorted(MOVES_2.items())) or "none"))
 scope += "".join(f"; {f} counted from its text (compiled only on {os_name})" for f, os_name in sorted(text_counted.items()))
 if test_module_files:

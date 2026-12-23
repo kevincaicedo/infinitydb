@@ -598,6 +598,27 @@ fn a_limits_close_between_two_slices_leaves_nothing_behind() {
     }
 }
 
+/// A reply past a chunk that no stream carries, an `MGET`'s of values on the other cell, is more
+/// than the receiver it was promised: the most a connection was charged holds it as it enters.
+#[test]
+fn a_gathered_reply_past_a_chunk_is_charged_as_it_enters() {
+    let mut rig = Rig::new(2);
+    let keys = ["a", "b", "c", "d"].map(|name| rig.key_on(1, name));
+    rig.accept(1, WRITER);
+    for key in &keys {
+        send_whole(&mut rig, 1, WRITER, &frame(&[b"SET", key, &[b'v'; 40_000]]));
+    }
+    rig.accept(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    let [a, b, c, d] = &keys;
+    rig.send(0, CLIENT, &frame(&[b"MGET", a, b, c, d]));
+    rig.rounds(32);
+    let held = rig.cells[0].plane.conn_reply_bytes_for_sim();
+    let most = node(&rig).conn_reply_bytes_max.get();
+    assert!(held >= 160_000, "engagement: the reply stands in the output: {held} B");
+    assert!(held <= most, "reply-uncharged: {held} B held, {most} B charged at the most");
+}
+
 /// A stream a subscriber opens past its account's bound: its receiver holds a chunk, so it is
 /// charged one, as its messages are, whatever room there was (ADR-0249 D8 (c)).
 #[cfg(feature = "doc")]
