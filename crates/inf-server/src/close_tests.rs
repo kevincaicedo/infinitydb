@@ -888,6 +888,26 @@ fn send_completed(rig: &Rig, at_ms: u64) {
     on_conn(rig, |conn| link(conn).send_completed(Nanos::from_millis(at_ms)));
 }
 
+/// A client takes what it is offered while no send waits on it, or one offered under three Keep
+/// periods ago (ADR-0249 D9): each send is stamped as it is offered, and one taken leaves no age.
+#[test]
+fn a_client_is_live_for_three_periods_after_each_offer() {
+    let rig = Rig::admitted();
+    let live = |rig: &Rig, ms: u64| {
+        let mut live = false;
+        on_conn(rig, |conn| live = link(conn).client_takes(StallMs::new(ms)));
+        live
+    };
+    assert!(live(&rig, 90_000), "nothing is offered it");
+    for offered in [20_000, 50_000] {
+        replies_one_sent(&rig, 1, offered);
+        assert!(live(&rig, offered + 5_999), "offered-live");
+        assert!(!live(&rig, offered + 6_000), "offered-silent");
+        send_completed(&rig, offered + 7_000);
+        assert!(live(&rig, offered + 7_000), "it took the send");
+    }
+}
+
 /// A head at `Destination`: bytes in `out` behind a send issued at `at_ms`,
 /// its pump asleep until they leave.
 fn head_unread(rig: &Rig, at_ms: u64) {
