@@ -329,7 +329,7 @@ impl Rig {
 }
 
 impl<O: PlaneObserver + Default + 'static> Rig<O> {
-    fn with_config(
+    pub(super) fn with_config(
         cells: u16,
         namespaces: &[inf_store::NsSpec],
         config: LoopConfig,
