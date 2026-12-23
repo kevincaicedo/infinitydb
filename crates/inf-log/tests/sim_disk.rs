@@ -567,7 +567,7 @@ fn a_barrier_covers_no_write_made_since_it_was_sent() {
     let images = [b"before".to_vec(), b"before after".to_vec()];
     assert_eq!(cuts(&disk, &name), images.clone().into());
     disk.driver_fdatasync(file.raw_fd().expect("a sim fd")).expect("another barrier");
-    assert_eq!(cuts(&disk, &name), images[1..].to_vec().into_iter().collect());
+    assert_eq!(cuts(&disk, &name), images[1..].iter().cloned().collect());
 }
 
 /// A directory's barrier covers the names made before it was sent, and no

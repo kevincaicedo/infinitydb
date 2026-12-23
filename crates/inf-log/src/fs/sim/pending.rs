@@ -7,8 +7,6 @@
 //! `fsync(2)` promises the data modified when it is called, and
 //! `io_uring_enter(2)` promises nothing of a write not completed by then.
 
-use std::collections::VecDeque;
-
 use inf_foundation::rng::{Entropy, SplitMix64};
 
 use super::{Inode, SectorMap, note_copied};
@@ -47,13 +45,13 @@ struct Uncommitted {
 /// A file's uncommitted effects, in issue order.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Pending {
-    effects: VecDeque<Uncommitted>,
+    effects: Vec<Uncommitted>,
 }
 
 impl Pending {
     fn push(&mut self, issued: u64, effect: Effect) {
-        debug_assert!(self.effects.back().is_none_or(|last| last.issued <= issued), "issue order");
-        self.effects.push_back(Uncommitted { issued, effect });
+        debug_assert!(self.effects.last().is_none_or(|last| last.issued <= issued), "issue order");
+        self.effects.push(Uncommitted { issued, effect });
     }
 
     /// A length set with no barrier at a create.
@@ -102,12 +100,12 @@ impl Pending {
         let earlier = std::mem::take(&mut self.effects);
         for held in earlier {
             let Effect::Write { offset: from, data } = &held.effect else {
-                self.effects.push_back(held);
+                self.effects.push(held);
                 continue;
             };
             let (from, to) = (*from, from + data.len() as u64);
             if to <= offset || from >= end {
-                self.effects.push_back(held);
+                self.effects.push(held);
                 continue;
             }
             if from < offset {
@@ -163,7 +161,8 @@ impl Inode {
     /// order, and what was issued since stays volatile. O(bytes committed).
     pub(super) fn sync(&mut self, mark: SyncMark) {
         let (mut medium, pending) = self.medium();
-        while let Some(held) = pending.effects.pop_front_if(|held| mark.covers(held.issued)) {
+        let covered = pending.effects.partition_point(|held| mark.covers(held.issued));
+        for held in pending.effects.drain(..covered) {
             match held.effect {
                 Effect::Write { offset, data } => {
                     note_copied(data.len());
