@@ -1178,7 +1178,7 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   ref for a namespace that has staged an image, and `apply_ref_section`
   refuses a ref section for a namespace that already holds a record of
   this life. A tag-8 marker naming an address below the life origin (the
-  manifested `flushed`) removes that exact slot as above; one at or above
+  named files' greatest end, ADR-0247 D4.4) removes that exact slot as above; one at or above
   it is a counted no-op (`markers_skipped`), and its mutation resolves by
   key. Replay reads cold bytes where it settles a pair: a tail `DEL`
   reads each same-hash cold slot at or above the life origin, and a RAM

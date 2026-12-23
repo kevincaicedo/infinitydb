@@ -1608,8 +1608,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             self.begin_lsn = Some(manifest.begin_lsn);
             self.manifest = Some(manifest);
             // Tiered namespaces recover first (M4-S26; ADR-0174 D4): the
-            // tier map maps manifested files, seeds the new life at the
-            // manifested flushed watermark, and swaps the recovered table
+            // tier map maps the named files, seeds the new life at their
+            // greatest end (ADR-0247 D4.4), and swaps the recovered table
             // in — checkpoint entries and tail records then apply onto the
             // recovered life, never the fresh one.
             MapThen::Ckpt

@@ -75,8 +75,8 @@
 #                         id; the file is named by no MANIFEST, so a cut
 #                         that keeps its name leaves it to the boot's
 #                         sweep of unnamed tier files, which removes it
-#                         before the namespace serves, and the manifested
-#                         file recovers at its manifested length
+#                         before the namespace serves, and the named
+#                         file recovers whole
 #   boot-refuses-typed-then-recovers — a boot settle read that fails
 #                         (ADR-0174 D3: a settle that cannot read or
 #                         verify its slot refuses the boot) is the

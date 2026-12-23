@@ -23,10 +23,9 @@
 //!   watermark, file set}` — so {ckpt, WAL segments, tier files,
 //!   watermarks} publish as one atomic unit and a checkpoint's address
 //!   references can never outrun the file set that resolves them (the
-//!   §3.1 corollary). The manifest names **logical durable ranges**, not
-//!   physical files — a sealed file's physical extent may exceed its
-//!   manifested range in the disclosed capacity-seal edge; recovery
-//!   truncates only unsealed files (seal is terminal, ADR-0056 D5).
+//!   §3.1 corollary). Each file named is sealed and named whole
+//!   (ADR-0247 D3): recovery takes the ids alone, reads each file's range
+//!   from its own header and footer, and truncates nothing (D4.1).
 //! - **Epoch 3 (ADR-0232 D6):** the manifest names the **key-hash
 //!   identity** of the secret that placed its checkpoint's refs, so a
 //!   boot holding another secret refuses before applying any of them.
@@ -121,10 +120,9 @@ const TIER_FILE_LEN: usize = 4 + 8 + 8;
 
 /// One tier file's manifested logical range: `[base, base + durable_len)`
 /// of address space is durably resolvable through file `id`
-/// (`tier-{id:06}.itier`). `durable_len` is the *manifested* durable
-/// prefix — for the at-most-one unsealed file it is the recovery
-/// truncation length (ADR-0056 D5); a sealed file's physical bytes may
-/// exceed it in the disclosed capacity-seal edge (excess is inert).
+/// (`tier-{id:06}.itier`), a sealed file named whole (ADR-0247 D3): the
+/// range is the one its header and footer state, which recovery reads
+/// there and not here (D4.1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TierFileRange {
     /// File id (`tier-{id:06}.itier` under `shard-k/cold/`).
@@ -149,7 +147,8 @@ impl TierFileRange {
 }
 
 /// One tiered namespace's durable tier state: the flushed watermark (the
-/// next boot life's origin — ADR-0057 D6) and the file ranges that,
+/// next boot life begins at the ranges' greatest end, and not at it —
+/// ADR-0247 D4.4) and the file ranges that,
 /// together with ADR-0052 ring-top gaps, tile `[0, flushed)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TierNsManifest {

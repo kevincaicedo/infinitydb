@@ -81,8 +81,8 @@ pub enum SealReason {
     RingTopGap = 2,
     /// Orderly close (shutdown, tests).
     Shutdown = 3,
-    /// Sealed by recovery at the manifested watermark (ADR-0056 D5 —
-    /// recovery never resumes appends into recovered frames).
+    /// Sealed by an earlier build's recovery, at the length its unit named.
+    /// Read, and never written: no open seals a file (ADR-0247 D4.2).
     Recovered = 4,
     /// Barrier seal under tail-allocation backpressure (ADR-0056 D8):
     /// a stalled writer waits on `flushed` progress, the pipeline is
@@ -773,8 +773,8 @@ impl<F: SegmentFs> TierWriter<F> {
     ///
     /// # Errors
     /// As [`sync`](Self::sync); a failure mid-seal leaves the file
-    /// unsealed on disk (no footer or a torn one) — recovery treats it
-    /// per the manifested watermark (D5), the seal is redone by rule.
+    /// unsealed on disk (no footer or a torn one): no unit names it, and
+    /// the next boot removes it (ADR-0247 D4.3).
     pub fn seal(mut self, reason: SealReason) -> Result<(SealOutcome, F::File), TierWriteFailure> {
         self.flush_batch().map_err(TierWriteFailure::Write)?;
         if self.tail_fill > 0 {
@@ -787,8 +787,8 @@ impl<F: SegmentFs> TierWriter<F> {
         // ADR-0056 D6 `tier_footer_torn`: crash physics between the data
         // reaching the device and the footer's durability — a prefix of
         // the footer lands, the process dies (the typed error stands in
-        // for death). Recovery sees an unsealed file and re-seals at the
-        // manifested watermark (the crash-matrix row's contract).
+        // for death). No unit names the unsealed file, and the next boot
+        // removes it (the crash-matrix row's contract).
         if inf_foundation::fault::fire(crate::fault::TIER_FOOTER_TORN) {
             // The CRC cover torn inside its sector — the CRC-refuse input
             // (D7) — written as the whole legal block (F-L04-14): a

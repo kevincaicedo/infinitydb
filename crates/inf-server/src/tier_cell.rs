@@ -1958,8 +1958,8 @@ fn advance_round<F: SegmentFs>(
             let all_done = (0..writes).all(|index| state(index) == Some(OpState::Done));
             // A planted canary: the barrier group is offered once every
             // write is sent, done or not — the write-then-barrier order
-            // ADR-0178 T4 keeps (the cut's boot must refuse a tier frame
-            // the device never held below the manifested watermark).
+            // ADR-0178 T4 keeps (the cut's boot must refuse a named file
+            // with a frame the device never held).
             let all_sent = (0..writes).all(|index| state(index) != Some(OpState::Unsent));
             if all_done || (cfg!(inf_canary_tier_barrier_early) && all_sent) {
                 round.enter_barriers(&t.flush);

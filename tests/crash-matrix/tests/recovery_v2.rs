@@ -237,9 +237,8 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
         );
     }
     // …and every surviving cold file is exactly a manifested one (the
-    // batch-1 files beyond the old unit are gone; the old unit's partial
-    // file either resealed at its manifested length or — when batch 1's
-    // rotation sealed it — survives with inert excess, ADR-0057 D5).
+    // batch-1 files beyond the old unit are gone; each file the old
+    // unit names is sealed and stays whole, ADR-0247 D3).
     let survivors: Vec<String> = fs
         .list_dir(&Path::new(SHARD).join("cold"))
         .expect("cold dir")

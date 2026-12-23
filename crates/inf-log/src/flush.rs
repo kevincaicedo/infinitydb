@@ -433,9 +433,8 @@ impl<F: SegmentFs> TierFlush<F> {
     /// A recovered pipeline (M4-S12, ADR-0057 D6): `sealed` seeds the
     /// catalog with the previous lives' named files, each sealed, so the next
     /// checkpoint's manifest names old and new files uniformly and cold
-    /// reads resolve through one catalog. Entries carry **manifested**
-    /// lengths — a sealed file's inert physical excess is not readable
-    /// address space.
+    /// reads resolve through one catalog. Each entry is the range the file
+    /// itself states: its header's base, its footer's length (ADR-0247 D4.1).
     ///
     /// # Panics
     /// Panics on a zero capacity/slice config, a catalog not strictly

@@ -38,7 +38,7 @@ pub struct FileLiveSet {
     /// First logical address of the file's range.
     pub base: u64,
     /// Bytes filed so far (equals `TierFileMeta::data_len` once sealed;
-    /// the manifested `durable_len` for a recovered file).
+    /// its footer's for a recovered file).
     pub data_len: u64,
     /// Bytes of records in `[base, base + data_len)` attributed dead at
     /// their repoint/delete moment. Exact when `byte_exact`; otherwise a
