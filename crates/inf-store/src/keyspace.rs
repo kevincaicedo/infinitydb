@@ -1769,7 +1769,7 @@ impl Keyspace {
                 };
                 // Replay maintenance (ADR-0072 D4): a string image over a
                 // document key is an overwrite death — the same bracket,
-                // the same code path, dialed by the store's replay mode.
+                // the same code path, where the store's boot phase brackets.
                 #[cfg(feature = "doc")]
                 let maint = store.idx_replay_begin(key);
                 let outcome = store.replay_set(key, value, now);

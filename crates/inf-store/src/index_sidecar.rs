@@ -289,9 +289,8 @@ impl SidecarLoader {
     /// Checkpoint end (the reader's `Done`), or a log read from its start:
     /// discard every stream still open, then bracket the tail's records on every
     /// namespace with a loaded index (ADR-0250 D6) — before the first
-    /// tail record applies. Idempotent: a no-checkpoint boot reaches
-    /// [`commit_ready`](Self::commit_ready) without an ick phase, and
-    /// the commit path finishes an untouched loader itself.
+    /// tail record applies. Idempotent: [`reconcile`](Self::reconcile), whose
+    /// proof the commit takes, finishes a loader nobody finished.
     pub fn finish_load(&mut self, ks: &mut Keyspace) {
         if self.finished {
             return;

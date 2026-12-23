@@ -1120,7 +1120,7 @@ impl Keyspace {
     }
 
     /// The loader's commit gate (ADR-0250 D6): a tree the tail vetoed is
-    /// queued again, empty; `true` iff it was vetoed.
+    /// queued again, empty. Answers the veto's cause, if it had one.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_discharge_veto(
         &mut self,
