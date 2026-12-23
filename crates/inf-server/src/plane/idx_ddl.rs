@@ -979,7 +979,9 @@ impl CellFacts {
             Some(AttachState::Parked(ParkedBy::Stop(cause))) => match cause {
                 StopCause::OwnMeasure => ("measure", None),
                 StopCause::Shortage => ("shortage", None),
-                StopCause::Over | StopCause::Sweep | StopCause::Loss => ("degrade", None),
+                StopCause::Over | StopCause::Sweep | StopCause::Loss | StopCause::Unreconciled => {
+                    ("degrade", None)
+                }
             },
             Some(
                 AttachState::Loaded

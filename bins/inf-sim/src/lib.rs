@@ -57,6 +57,8 @@
 )]
 
 pub mod backfill;
+#[cfg(test)]
+mod boot_order;
 pub mod bootstorm;
 mod census;
 pub mod coldstorm;
@@ -68,6 +70,7 @@ pub mod durable;
 pub mod extent_window;
 pub mod harness;
 pub mod index_ddl;
+mod index_truth;
 // The catalog writer's swap cuts: they arm fault points, so they need the
 // registry `dst` compiles in.
 #[cfg(all(test, feature = "dst"))]
@@ -84,6 +87,7 @@ pub mod pressure;
 pub mod push_order;
 pub mod ql_dst;
 pub mod recovery;
+pub mod reply_account;
 pub mod reply_retained;
 pub mod request_bytes;
 pub mod resp;
@@ -110,6 +114,7 @@ pub use extent_window::{
 };
 pub use harness::capacity::{CapacityReport, CapacityScenario, CloseLeg, run_capacity_scenario};
 pub use harness::{PubTarget, Scenario, SimReport, run_scenario};
+pub use index_ddl::equiv::{EquivReport, run_equiv_scenario};
 pub use index_ddl::{DdlReport, DdlScenario, Landing, run_ddl_cut_scenario, run_ddl_scenario};
 pub use nscreate::{NsCreateWindowReport, run_ns_create_window_scenario};
 pub use nsddl::{NsDdlRaceReport, run_ns_ddl_race_scenario};
@@ -121,6 +126,7 @@ pub use ql_dst::{QlDdlScenario, QlReport, QlTtlScenario, StormScenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
+pub use reply_account::{ReplyAccountReport, run_reply_account_scenario};
 pub use reply_retained::{ReplyRetainedReport, run_reply_retained_scenario};
 pub use request_bytes::{RequestBytesReport, run_request_bytes_scenario};
 pub use scan_pace::{ScanPaceReport, run_scan_pace_scenario};
@@ -178,9 +184,11 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m45-backfill"),
     ScenarioRow::single("m45-ddl"),
     ScenarioRow::sweeps("m45-ddl-cut"),
+    ScenarioRow::sweeps("m45-index-equiv"),
     ScenarioRow::single("m45-sidecar"),
     ScenarioRow::sweeps("m45-push-order"),
     ScenarioRow::single("m45-request-bytes"),
+    ScenarioRow::single("m45-reply-account"),
     ScenarioRow::single("m45-reply-retained"),
     ScenarioRow::single("m45-scan-pace"),
     ScenarioRow::sweeps("m45-ql-storm"),
@@ -536,3 +544,7 @@ mod dst_build {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

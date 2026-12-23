@@ -3,19 +3,20 @@
 
 use core::convert::Infallible;
 
+use inf_wire::Refusal;
+
 use super::conn::Delivery;
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
-use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES};
+use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES};
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
 /// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0218
 /// D1). At dispatch the context gains the names and the cell reserves them,
 /// a delivery target of none; the 0→1 deltas are acknowledged; then one step
-/// makes them delivery targets and writes the confirmations. Returns `false`
-/// when the connection is gone.
+/// makes them delivery targets and writes the confirmations.
 pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -23,15 +24,21 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     kind: SubKind,
     names: &[&[u8]],
     drained: Drained<'_>,
-) -> bool {
+) -> Subscribed {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) =
-        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, frames.reply()))
-    else {
-        return false;
-    };
+    let cells = shared.cells;
+    let gained =
+        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, cells, frames.reply()));
     let frames = frames.finish();
-    let added = changes.into_iter().filter(|(_, added)| *added).map(|(name, _)| name).collect();
+    let added = match gained {
+        Some(Ok(added)) => added,
+        Some(Err(refusal)) => {
+            shared.recycle_reply_buf(frames.into_bytes());
+            return Subscribed::Refused(refusal);
+        }
+        None => return Subscribed::Vacant,
+    };
+    shared.names_gained.set(shared.names_gained.get() + added.len());
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     // Canary: an ack awaited that no delta asked for.
     #[cfg(inf_canary_push_await_without_delta)]
@@ -49,36 +56,80 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     shared.recycle_reply_buf(frames.into_bytes());
     if emitted == Emitted::Vacant {
         flush_sub_deltas(shared, units, notes).await;
-        return false;
+        return Subscribed::Vacant;
     }
-    true
+    Subscribed::Confirmed
 }
 
-/// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0218
+/// How a subscription left its connection.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Subscribed {
+    /// Every name confirmed, its confirmations written.
+    Confirmed,
+    /// The connection's bound refused the command whole (ADR-0248 D8): no
+    /// name, no reservation, no delta. Its one reply is the caller's, once
+    /// the barrier's receipt is spent.
+    Refused(Refusal),
+    /// The connection is gone.
+    Vacant,
+}
+
+/// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0248
 /// D1): one step ends the subscriptions and writes the confirmations; then
 /// the 1→0 deltas ship, and their acks are awaited before the pump's next
-/// command. Returns `false` when the connection is gone.
+/// command. A bare form ends [`SUBSCRIPTION_SLICE_NAMES`] a step, each step
+/// that rule whole and each past the first on a later turn of the cell, so a
+/// push for a name it has not ended may lie between two of its slices'
+/// confirmations. The pump runs nothing else meanwhile: no name is gained
+/// between two steps, and a slot that stops counting there is read anew.
+/// Returns `false` when the connection is gone.
 pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     kind: SubKind,
     names: &[&[u8]],
-    drained: Drained<'_>,
+    mut drained: Drained<'_>,
 ) -> bool {
-    let names = (!names.is_empty()).then_some(names);
-    let step = ConfirmStep::Unsubscribe { key, kind, names };
-    let (emitted, notes) =
-        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
-    flush_sub_deltas(shared, units, notes).await;
-    emitted != Emitted::Vacant
+    let bare = names.is_empty();
+    let ends = if bare { Ends::First(SUBSCRIPTION_SLICE_NAMES) } else { Ends::Named(names) };
+    loop {
+        let step = ConfirmStep::Unsubscribe { key, kind, ends };
+        let (emitted, notes) = shared.conns.borrow_mut().confirm(
+            drained.lend(),
+            &mut shared.pubsub.borrow_mut(),
+            step,
+        );
+        flush_sub_deltas(shared, units, notes).await;
+        if emitted == Emitted::Vacant {
+            return false;
+        }
+        let names_left = |conn: &mut Conn| !conn.cx.subscriptions.names(kind).is_empty();
+        if !bare || shared.with_conn(key, names_left) != Some(true) {
+            return true;
+        }
+        next_slice_turn(shared).await;
+    }
+}
+
+/// The wait between two slices of a connection's names (ADR-0248 D1): the
+/// cell's MAINTAIN ends it, for one connection a turn. A yield would resume
+/// in the same iteration, which would then run every slice.
+async fn next_slice_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    // Canary: a slice yields in place of its wait for a turn.
+    if cfg!(inf_canary_subs_slice_yields) {
+        YieldOnce::default().await;
+    } else {
+        shared.slice_waiters.wait(()).await;
+    }
 }
 
 /// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
 /// routes to the channel's owner; PUBSUB is an introspection program over
 /// the owner views.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column pubsub")]
-#[allow(clippy::disallowed_types, reason = "container: A")]
 pub(super) async fn dispatch_pubsub<
     'u,
     O: PlaneObserver + 'static,
@@ -90,7 +141,7 @@ pub(super) async fn dispatch_pubsub<
     id: CommandId,
     argv: &[&[u8]],
     proto: Protocol,
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> bool {
     match id {
         CommandId::Publish => {
@@ -107,6 +158,7 @@ pub(super) async fn dispatch_pubsub<
                 // subscribed to its own channel gets its frames *after* the
                 // count reply (Redis order) via a trailing Done entry.
                 let (acc, self_frames) = deliver_local(shared, channel, payload, Some(key));
+                let own = self_frames.map(|own| charge_own(shared, key, own));
                 let targets = shared.pubsub.borrow().fan_targets(channel, shared.cell.0);
                 let mut legs = CountedLegs::new(acc, proto);
                 for cell in targets {
@@ -134,7 +186,9 @@ pub(super) async fn dispatch_pubsub<
                     }
                 }
                 pending.push_back(PendingReply::Counted(legs));
-                pending.extend(trailing_self_frames(self_frames));
+                if let Some(own) = own {
+                    pending.push_frames(own);
+                }
             } else {
                 // ADR-0101 D1: a subscribed publisher tags the forward
                 // with `(conn, seq)` so the owner's fan leg back to this
@@ -145,8 +199,7 @@ pub(super) async fn dispatch_pubsub<
                 // nothing and keep the three-arg form.
                 let seq = shared
                     .with_conn(key, |conn| {
-                        let subscribed =
-                            !conn.cx.sub_channels.is_empty() || !conn.cx.sub_patterns.is_empty();
+                        let subscribed = !conn.cx.subscriptions.is_empty();
                         subscribed.then(|| {
                             conn.publish_seq += 1;
                             conn.publish_seq
@@ -187,6 +240,18 @@ pub(super) async fn dispatch_pubsub<
         _ => unreachable!("the barrier drains the subscribe family's window"),
     }
     true
+}
+
+/// A publisher's own frames charged to its connection in the step that
+/// rendered them, before its fan can suspend (ADR-0229 D8).
+fn charge_own<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    own: SelfFrames,
+) -> (OwnedReply, ReplyGrant) {
+    let frames = own.into_reply();
+    let grant = shared.with_conn(key, |conn| conn.hold_frames(&frames));
+    (frames, grant.unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE)))
 }
 
 /// Ships one subscription transition: channel deltas go to the owner cell,
@@ -267,10 +332,11 @@ pub(super) async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + 
     while legs.oldest().await.is_some() {}
 }
 
-/// Removes a draining connection from the local registries once its queue
-/// is empty, returning the cell-level transitions to notify. The names
-/// move out of the context's two lists, the ones that went 1→0 into the
-/// notes, so nothing is copied.
+/// Takes a draining connection's first `SUBSCRIPTION_SLICE_NAMES` names out
+/// of its context and the local registries (ADR-0248 D1), once its queue is
+/// empty: nothing reads or sends for it any more, so no name is gained
+/// between two steps. The names move, the ones that went 1→0 into the notes,
+/// so nothing is copied.
 pub(super) fn unsubscribe_closed_conn<
     O: PlaneObserver + 'static,
     F: SegmentFs + Clone + 'static,
@@ -281,19 +347,38 @@ pub(super) fn unsubscribe_closed_conn<
 ) -> SubNotes {
     let mut notes = Vec::new();
     let side = conn.side();
-    let cx = &mut conn.cx;
+    let subscriptions = &mut conn.cx.subscriptions;
     let mut ps = shared.pubsub.borrow_mut();
-    for channel in cx.sub_channels.drain(..) {
-        if ps.release(SubKind::Channel, &channel, key, side) {
-            notes.push((SubKind::Channel, channel, -1));
+    let kinds = [SubKind::Channel, SubKind::Pattern];
+    subscriptions.end_first(&kinds, SUBSCRIPTION_SLICE_NAMES, |kind, name, _| {
+        if ps.release(kind, &name, key, side) {
+            notes.push((kind, name, -1));
         }
-    }
-    for pattern in cx.sub_patterns.drain(..) {
-        if ps.release(SubKind::Pattern, &pattern, key, side) {
-            notes.push((SubKind::Pattern, pattern, -1));
-        }
-    }
+    });
     notes
+}
+
+/// Ends a draining connection's subscriptions, whose first slice's `notes`
+/// these are: each slice's 1→0 deltas are acknowledged before the next slice
+/// is taken, on a later turn of the cell.
+pub(super) async fn end_closed_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    key: ConnKey,
+    mut notes: SubNotes,
+) {
+    loop {
+        flush_sub_deltas(shared, units, notes).await;
+        let names_left = shared.with_conn(key, |conn| !conn.cx.subscriptions.is_empty());
+        // Canary: the removal ran at `Closed` and is not run again here.
+        if names_left != Some(true) || cfg!(inf_canary_registry_dropped_at_closed) {
+            return;
+        }
+        next_slice_turn(shared).await;
+        let slice = shared.with_conn(key, |conn| unsubscribe_closed_conn(shared, key, conn));
+        let Some(slice) = slice else { return };
+        notes = slice;
+    }
 }
 
 /// The owner-side publish pump: fabric-origin PUBLISHes drain strictly in
@@ -493,12 +578,6 @@ async fn fan_unreserved<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
 /// leg keeps the three-arg form.
 fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])> {
     item.tag().filter(|_| cell == origin.0)
-}
-
-/// A publisher subscribed to its own channel reads its frames after its
-/// count reply (Redis order), as a trailing reply.
-fn trailing_self_frames(own: Option<SelfFrames>) -> Option<PendingReply<'static>> {
-    own.map(|own| PendingReply::Done(own.into_reply()))
 }
 
 /// PUBSUB introspection over the cell registries: CHANNELS merges the owner
@@ -1153,7 +1232,11 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at
-/// once; the soft cap kills after `soft_ms` continuously over. The kill is
+/// once; the soft cap kills once more than `soft_s` whole seconds of the
+/// clock have passed continuously over it, seconds counted as Redis counts
+/// them: a cap of N kills in the second after them, and one of 0 in the
+/// first. Back under it, the count starts afresh, where Redis keeps the
+/// first time over of a client whose output drained whole. The kill is
 /// the CLIENT KILL handshake (registry mark + MAINTAIN sweep close) —
 /// delivery never touches another connection's I/O state directly, and the
 /// connection (with its buffered output) frees on close.
@@ -1164,17 +1247,17 @@ pub(super) fn enforce_output_cap(
     now_ms: u64,
     caps: (u64, u64, u64),
 ) {
-    let (hard, soft, soft_ms) = caps;
+    let (hard, soft, soft_s) = caps;
     if conn.cob_kill_sent {
         return;
     }
     let used = conn.out_len() as u64;
     let over_hard = hard > 0 && used > hard;
-    let soft_expired = if soft > 0 && soft_ms > 0 && used > soft {
+    let soft_expired = if soft > 0 && used > soft {
         if conn.cob_soft_since_ms == 0 {
             conn.cob_soft_since_ms = now_ms.max(1);
         }
-        now_ms.saturating_sub(conn.cob_soft_since_ms) >= soft_ms
+        (now_ms / 1_000).saturating_sub(conn.cob_soft_since_ms / 1_000) > soft_s
     } else {
         conn.cob_soft_since_ms = 0;
         false

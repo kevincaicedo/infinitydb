@@ -54,9 +54,9 @@ pub const ACK_MAP: Cap = Cap::entries::<ACK_MAP_ENTRIES>("ack-map", CapFill::Ser
 /// Its reason is a batch's time, a sift a wake: 1,024 woken read 0.13 to 0.41 ms with up to
 /// 50,000 waits queued. At least one by its type, as a zero budget would strand every
 /// acknowledgment; at most the loop's default `exec_budget`, as waking more than one EXECUTE
-/// pass polls runs no task sooner (a test holds both). The durable config carries it, so a
-/// test may lower it. Unit: waits between two LOG steps of a cell. Owner: the cell's
-/// `DurableCell`. Crossing: pacing, the later LOG steps waking the rest in LSN order.
+/// pass polls runs no task sooner, at one pass a turn (a test holds both). The durable config
+/// carries it, so a test may lower it. Unit: waits between two LOG steps of a cell. Owner: the
+/// cell's `DurableCell`. Crossing: pacing, the later LOG steps waking the rest in LSN order.
 // 1,024 built from the least non-zero count: a construction with no refusal to handle.
 pub const ACK_WAKES_PER_TURN: NonZeroU32 = NonZeroU32::MIN.saturating_add(1_024 - 1);
 
@@ -129,6 +129,11 @@ pub const REPLAY_TIER_BYTE_CHARGE: u64 = 1;
 /// drain): 4 MiB, about 4 ms of the flush barrier a device that moves
 /// 1 GiB/s pays. Owner and crossing: as [`REPLAY_TIER_BYTE_CHARGE`].
 pub const REPLAY_BARRIER_CHARGE_BYTES: u64 = 4 << 20;
+
+/// The recovery step budget's price of one charge of the index
+/// reconciliation (ADR-0250 D9), beside the rows it reads at their bytes.
+/// Owner and crossing: as [`REPLAY_TIER_BYTE_CHARGE`].
+pub const RECONCILE_CHARGE_BYTES: u64 = 64;
 
 /// Bytes read by the process supervisor for one CPU sample. An oversized
 /// procfs record is refused and the read board retains its preceding sample.
@@ -576,8 +581,8 @@ pub const BOOT_FILE_OP_CHARGE_BYTES: u64 = 128 << 10;
 /// window for each failed retry.
 pub const ACCEPT_RETRY: Nanos = Nanos::from_millis(100);
 
-/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0218
-/// A2). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
+/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0248
+/// D4). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
 /// leg, or the next poll, takes the rest.
 // Canary: one leg asks a whole command's names.
 pub const NUMSUB_LEG_NAMES: usize =
@@ -754,6 +759,64 @@ pub(crate) const fn step_routes(
         },
     }
 }
+
+/// A connection's reply account in receivers of one reply chunk (ADR-0229
+/// D8), times [`inf_fabric::limits::REPLY_CHUNK_BYTES_MAX`] its bytes: 2 MiB
+/// on a node of up to 32 cells. One receiver a gate unit of its task, or one
+/// for every cell where there are more, so a gather with a leg at every cell
+/// fits an empty account. Unit: receivers per connection. Owner: the
+/// connection's `ConnReplyBytes`. Crossing: pace. A command whose receivers
+/// do not fit waits unexecuted with every command behind it until the client
+/// reads; past [`CONN_QUEUE_BYTES_HIGH_WATER`] its receive stops, so a client
+/// that writes on without reading blocks in its write. A push passes it, and
+/// so does a reply over a chunk rendered whole.
+#[must_use]
+pub fn conn_reply_receivers(cells: u16) -> u32 {
+    // Canary: an account of eight receivers.
+    if cfg!(inf_canary_reply_account_short) {
+        return 8;
+    }
+    GATE_UNITS_PER_CONN_TASK.max(u32::from(cells))
+}
+
+/// The streams one connection may have open, its budget's entries (ADR-0249
+/// D5). One until a stream that waits its turn is kept (ADR-0249 D8 (d)): it
+/// reads as stalled after 10 s behind its connection's earlier output, and an
+/// open at a full cell then closes a client that reads. Unit: entries per
+/// connection. Owner: the connection's `StreamBudget`. Crossing: pace. With
+/// none free the pump dispatches nothing more until a stream ends, and keeps
+/// emitting.
+pub const CONN_STREAMS_MAX: u32 = 1;
+
+/// The largest empty output block a connection keeps for its next reply
+/// (ADR-0249 D8). Unit: bytes of one buffer's capacity per connection.
+/// Owner: the connection's `ConnReplyBytes`. Crossing: none a client sees;
+/// a larger one is freed with its last byte, and a kept one when a
+/// reservation needs its room.
+pub const CONN_OUT_KEEP_BYTES: usize = 65_536;
+
+/// The most one connection's subscriptions make its node hold (ADR-0248 D8):
+/// a channel's copies on its connection, in its cell's list and at its owner,
+/// a pattern's first two and one on every cell, each with its overhead. Unit:
+/// bytes a connection, by the charge of `pubsub::Subscriptions`; the node's
+/// sum over its connections has no bound. Owner: the connection's
+/// `Subscriptions`. Crossing: refuse. A `SUBSCRIBE` or `PSUBSCRIBE` that
+/// would pass it answers `-ERR subscription limit reached` whole, before any
+/// name changes; one of names held already is served.
+pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
+
+/// The names one step of a bare `UNSUBSCRIBE` or `PUNSUBSCRIBE`, or of a
+/// closing connection's removal from its cell's registries, ends (ADR-0248
+/// D1). Unit: names a step, a close's of both kinds together. Owner:
+/// `plane::publish`, its `unsubscribe` and `unsubscribe_closed_conn`.
+/// Crossing: a continuation. The names left wait for the cell's next turn,
+/// one connection a turn and one more for each step's worth of names the
+/// cell's clients gained in it, so the cell serves its other clients between
+/// two steps. The client of a bare form past it may read a message between two
+/// confirmations, for a name not yet ended. A closing connection receives
+/// nothing; its slot stands until its last name's end, so a cell at its boot
+/// share refuses an accept until then (ADR-0123 A1).
+pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame
 /// (ADR-0229 D7), beside [`CONN_QUEUE_ENTRIES_HIGH_WATER`]: the bytes of the
@@ -1226,13 +1289,6 @@ pub const TIER_RETIRE_VISITS_PER_TURN: u32 = 64;
 /// its catalog's end or its list's pass, for the next turn.
 pub const TIER_RETIRE_OFFERS_PER_TURN: u32 = 8;
 
-/// Waits a threaded test fixture's retirement of one cell's transport takes
-/// at most, each the caller's own (about a millisecond in every fixture).
-/// Owner: `retire_with`, which alone waits on it. Crossing: the fixture's
-/// test fails naming the cell, and its backings are not dropped.
-#[cfg(any(test, feature = "test-support"))]
-pub const RETIRE_ATTEMPTS_MAX: u32 = 5_000;
-
 /// A pool of wait nodes for a test's own gates and lists.
 #[cfg(test)]
 pub(crate) const TEST_WAIT_NODES: Cap = Cap::entries::<64>("test-wait-nodes", CapFill::Serving);
@@ -1327,9 +1383,16 @@ pub const OWNER_WRITES_POLL_MS: u64 = 2;
 /// destructor, with a line naming each cell not ended and its last report.
 pub const STOP_GRACE_MS: u64 = 5_000;
 
-/// Bytes read of `/proc/locks` to name who holds the data directory's lock
-/// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
+/// Bytes read of `/proc/locks`, over every pass, to name who holds the data
+/// directory's lock (ADR-0222 D2). Owner: the wait's lines. A holder past
+/// them is not named.
 pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;
+
+/// Passes over `/proc/locks` to name that holder: one pass can miss a lock
+/// that is held throughout. Owner: the wait's lines. Crossing: a holder none
+/// of them shows is not named; the refusal, which is the lock's own answer,
+/// stands.
+pub const PROC_LOCKS_PASSES_MAX: u32 = 8;
 
 /// S: a producer cell's stream slots and its hold table's owner records,
 /// one of each a stream over one chunk, over every connection of the node,
@@ -1457,8 +1520,8 @@ mod tests {
     use super::ACK_WAKES_PER_TURN;
 
     /// The wake budget's two bounds (ADR-0177 A2.1): at most the loop's default EXECUTE budget,
-    /// which polls that many tasks a pass, so waking more runs nothing sooner; and the value the
-    /// limit's doc reasons from.
+    /// which polls that many tasks a pass, so at one pass a turn waking more runs nothing sooner;
+    /// and the value the limit's doc reasons from.
     #[test]
     fn the_wake_budget_is_at_most_one_execute_pass() {
         let exec_budget = inf_runtime::LoopConfig::default().exec_budget;
@@ -1674,6 +1737,18 @@ mod tests {
             return Err("declared twice");
         }
         value.parse().map_err(|_| "not a number")
+    }
+
+    /// A connection's receivers follow its node's cells (ADR-0249 D8): one a gate unit of its task,
+    /// and one for every cell past those, so the widest gather, a leg at every cell, fits an empty
+    /// account at any cell count.
+    #[test]
+    fn a_connections_receivers_follow_the_cell_count() {
+        for (cells, receivers) in
+            [(1, 32), (4, 32), (32, 32), (33, 33), (64, 64), (1_024, 1_024), (u16::MAX, 65_535)]
+        {
+            assert_eq!(super::conn_reply_receivers(cells), receivers, "receivers at {cells} cells");
+        }
     }
 
     /// A page's receivers (ADR-0241 D2.3), read from the one count the

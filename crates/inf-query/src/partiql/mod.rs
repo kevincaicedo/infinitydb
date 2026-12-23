@@ -16,7 +16,7 @@ mod parse;
 
 pub use cache::{QL_STATEMENT_CACHE_DOMAIN, STATEMENT_CACHE_DEFAULT_ENTRIES, StatementCache};
 
-use inf_store::{IndexSpec, NsId};
+use inf_store::{IndexSpec, IndexState, NsId};
 
 use crate::access::{Access, AccessProgram};
 use crate::predicate::PredicateVm;
@@ -126,6 +126,17 @@ pub(crate) fn statement_size_gate(text: &[u8], max_bytes: usize) -> Result<(), Q
 pub struct QlError {
     pub offset: usize,
     pub kind: QlErrorKind,
+}
+
+impl QlError {
+    /// The refusal of an index in `state`, which serves no statement: the
+    /// compile's on its own cell, and the coordinator's where a leg's cell
+    /// has yet to serve it.
+    #[must_use]
+    pub fn index_not_ready(name: &[u8], state: IndexState) -> QlError {
+        let name = String::from_utf8_lossy(name).into_owned();
+        QlError { offset: 0, kind: QlErrorKind::IndexNotReady { name, state: state.name() } }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

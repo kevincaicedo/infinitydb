@@ -26,6 +26,9 @@
 //!       ⇒ 10 GiB total), INF_BOOT_REPS (default 3, rebuild-free — the
 //!       node is torn down and re-booted over the same images).
 
+#[path = "../../../../bins/infinityd/tests/support/hang.rs"]
+mod hang;
+
 use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -269,13 +272,13 @@ fn drive_cell(
     }
     // The bench's hard end retires the cell's transport on its own thread
     // while the control thread's worker runs.
+    let deadline = hang::Deadline::hang("a cell's tier-file transport to retire");
     inf_server::retire_with(
-        i as u16,
         || plane.retire_step(),
-        |_| {
+        |hold| {
+            deadline.check(|| format!("cell {i} stands at {hold:?}"));
             #[allow(clippy::disallowed_methods)] // bench harness thread, not cell code
             std::thread::sleep(std::time::Duration::from_millis(1));
-            true
         },
     );
 }
@@ -310,12 +313,12 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let catalog = inf_server::load_catalog(root).expect("catalog");
+    let catalog = inf_store::DurableCatalog::open(&StdSegmentFs, root).expect("catalog");
     let cell_count = inf_foundation::CellCount::new(cells).expect("a valid bench topology");
     let (control, issuers, parts) = inf_server::spawn_control(
         StdSegmentFs,
         root.to_path_buf(),
-        catalog.as_ref(),
+        &catalog,
         cell_count,
         boot_unix_ms,
         None,

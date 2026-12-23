@@ -207,6 +207,10 @@ pub struct RigObserver {
     pub(super) chunks: Vec<u8>,
     pub(super) ended: u64,
     pub(super) aborted: u64,
+    /// The `Next`s read that marked their stream `Asked`, where the store's
+    /// effect log is armed.
+    #[cfg(feature = "test-support")]
+    pub(super) asked: u64,
 }
 
 impl PlaneObserver for RigObserver {
@@ -231,6 +235,18 @@ impl PlaneObserver for RigObserver {
             StreamEvent::End { .. } => self.ended += 1,
             StreamEvent::Abort { .. } => self.aborted += 1,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn on_retained(
+        &mut self,
+        _: CellId,
+        step: RetainedStep,
+        batch: &[inf_store::RetainedEffect],
+        _: &inf_store::RetainedRead,
+    ) {
+        let asked = |effect: &_| matches!(effect, inf_store::RetainedEffect::Asked { .. });
+        self.asked += u64::from(matches!(step, RetainedStep::Ask) && batch.iter().any(asked));
     }
 }
 

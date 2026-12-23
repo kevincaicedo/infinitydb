@@ -806,15 +806,16 @@ mod tests {
         assert!(drained > FABRIC_DRAIN_MAX, "the drain passes its budget: {drained}");
         let answers = ProducerOut::for_drain().answers.capacity();
         assert!(drained <= answers, "{drained} answers past the room of {answers}");
-        let (pumps, grants) = StreamWakes::for_drain().room();
+        let (pumps, grants, opened) = StreamWakes::for_drain().room();
         assert!(drained <= pumps, "{drained} pump wakes past their room of {pumps}");
         assert!(drained <= grants, "{drained} grants past their room of {grants}");
+        assert!(drained <= opened, "{drained} opened streams past their room of {opened}");
         // The chunk begun eight frames under the budget is the worst case,
         // and the rooms are exactly that.
         assert_eq!(drained, crate::plane::FABRIC_DRAIN_FRAMES_MAX, "the bound is reached");
     }
 
-    /// The drain's three rooms as the idle bill names them, one entry a
+    /// The drain's four rooms as the idle bill names them, one entry a
     /// frame, `FABRIC_DRAIN_FRAMES_MAX` entries each: a producer's answer,
     /// a pump's `TaskId` and a grant's `CellId`, and the capped streams'
     /// room, at the build's sizes.
@@ -826,6 +827,8 @@ mod tests {
         assert_eq!(size_of::<super::StepAnswer>(), 40, "a producer's answer");
         assert_eq!(size_of::<inf_runtime::TaskId>(), 24, "a pump wake");
         assert_eq!(size_of::<CellId>(), 2, "a grant");
+        let opened = size_of::<(CellId, crate::plane::credit::StepRoute)>();
+        assert_eq!(opened, 16, "an opened stream's first step");
         // And the S streams a cap may end in one open, noted at the build.
         assert_eq!(size_of::<StreamId>(), 16, "a capped stream");
     }

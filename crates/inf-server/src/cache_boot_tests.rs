@@ -185,8 +185,8 @@ fn refused_builds() -> [(&'static str, crate::ConfigStore, KeyspaceSeed, PlaneBu
         path_entries_max: None,
     };
     let mut catalog = inf_store::NsCatalog::empty();
-    catalog.entries = vec![twice(16), twice(17)];
-    let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog };
+    (catalog.next_id, catalog.entries) = (18, vec![twice(16), twice(17)]);
+    let seed = super::seed_tests::cataloged(&catalog);
     [
         (
             "gate holders",

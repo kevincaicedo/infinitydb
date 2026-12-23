@@ -2,6 +2,7 @@
 //! here (reduced command quota in debug); the nightly fleet runs every line
 //! at full scenario size via the CLI.
 
+use inf_sim::index_ddl::equiv::run_equiv_single;
 use inf_sim::{
     BackfillScenario, BootStormScenario, CombinedScenario, DurableScenario, RecoveryScenario,
     Scenario, SidecarScenario, TieredScenario, run_backfill_scenario, run_boot_storm_scenario,
@@ -16,7 +17,7 @@ fn parse_seed(text: &str) -> u64 {
     )
 }
 
-// nextest-long: 70 s
+// nextest-long: 49 s
 #[test]
 fn corpus_seeds_replay_green() {
     let text = include_str!("../seeds/corpus.txt");
@@ -130,6 +131,16 @@ fn corpus_seeds_replay_green() {
             ran += 1;
             continue;
         }
+        if name == "m45-index-equiv" {
+            let report = run_equiv_single(seed);
+            assert!(
+                report.ok(),
+                "corpus seed {line} regressed: violations={:?}",
+                report.violations
+            );
+            ran += 1;
+            continue;
+        }
         let mut scenario = match name {
             "m0-smoke" => Scenario::m0_smoke(seed),
             "m0-adversarial" => Scenario::m0_adversarial(seed),
@@ -177,7 +188,7 @@ fn the_drop_race_filler_leg_meets_its_held_read() {
 /// these pages answer more steps after their send than their device took
 /// reads, a page on each cell, and an oracle that counted steps from the send
 /// would call every one of them one read an entry.
-// nextest-long: 15 s
+// nextest-long: 19 s
 #[test]
 fn a_scan_page_is_judged_by_the_steps_its_reads_took() {
     let scenario = TieredScenario::m4_tiered(0x51ee_07f7);
@@ -197,7 +208,6 @@ fn a_scan_page_is_judged_by_the_steps_its_reads_took() {
 /// set aside for another reader, at every seed, and the run is red without
 /// them; this seed's counts hold the oracle's whole population, so a phase
 /// that swells or hides the pages of another shows here.
-// nextest-long: 37 s
 #[test]
 fn the_scan_batching_oracle_judges_pages_and_sets_others_aside() {
     let report = run_tiered_scenario(&TieredScenario::m4_tiered(0x51ee_082e));

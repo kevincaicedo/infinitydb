@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::driver::Clause;
+use crate::index_truth::{difference, tree_rows, truth_rows};
 
 /// The reply a read answers when a value's blob extent cannot be read, as
 /// the wire carries it: the audit holds its own copy, sharing only the wire
@@ -363,7 +364,6 @@ pub(super) fn lift_plant_oracle(
     }
     lift_regime_index_oracle(node, rng, clock, disk, scenario, "after the transition boot", report);
     let (_, path, key_type) = LIFT_INDEX;
-    let program = compile(path.as_bytes()).expect("valid index path");
     let now = clock.now();
     for plant in planted {
         let ks = node.plane(plant.cell).keyspace();
@@ -371,7 +371,7 @@ pub(super) fn lift_plant_oracle(
         else {
             continue;
         };
-        let truth = crate::backfill::cell_truth(&ks, ns, &program, key_type, now);
+        let truth = truth_rows(&ks, ns, path, key_type, now);
         let hash = ks.hasher().hash(&plant.doc_key);
         if !truth.iter().any(|(_, h)| *h == hash) {
             report.violations.push(Clause::here(), format!(
@@ -476,23 +476,20 @@ pub(super) fn lift_regime_index_oracle(
         );
         return;
     }
-    let program = compile(path.as_bytes()).expect("valid index path");
     let now = clock.now();
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
-        let truth = crate::backfill::cell_truth(&ks, ns, &program, key_type, now);
-        let tree = crate::backfill::cell_tree(&ks, ns, id);
+        let truth = truth_rows(&ks, ns, path, key_type, now);
+        let tree = tree_rows(&ks, ns, id, key_type);
         if tree != truth {
             let cell16 = u16::try_from(cell).expect("cell fits u16");
             report.violations.push(
                 Clause::here(),
                 format!(
                     "LIFT REGIME INDEX VIOLATION seed {:#x} cell {cell}: index tree ≠ scan-derived \
-                 truth {context} ({} tree entries vs {} derived; sidecars loaded {}, stale \
-                 slacks lifted {})",
+                 truth {context} ({}; sidecars loaded {}, stale slacks lifted {})",
                     scenario.seed,
-                    tree.len(),
-                    truth.len(),
+                    difference(&truth, &tree),
                     ks.idx_sidecar_info().loaded,
                     node.control.recovery_board().slot(cell16).residue().stale_residue_slacks
                 ),
@@ -569,7 +566,7 @@ pub(crate) fn survival_audit(
     debug_assert_eq!(scenario.workload, DurableWorkload::KeyValue);
     let data_dir = PathBuf::from("node");
     let catalog =
-        match load_catalog_from(disk, &data_dir) {
+        match inf_server::load_catalog_from(disk, &data_dir) {
             Ok(Some(catalog)) => catalog,
             other => {
                 tally.violations.push(Clause::here(), format!(

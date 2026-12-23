@@ -2,8 +2,20 @@
 //! traffic, cuts, reboots, and the per-phase oracles it drives.
 
 use super::commit::CommitOracle;
+use super::second_life::Hands;
 use super::*;
 use crate::driver::{Clause, Violations};
+
+/// The node's identity in one boot, every cell's the same (ADR-0124 D5). A
+/// `.SCAN` token holds its first word alone and is void in every boot but its
+/// own (ADR-0231 D5), so that word is the hash of the seed and the boot's
+/// instant: a life takes steps, so two of its boots never share the pair.
+pub(super) fn run_id_of_boot(seed: u64, booted: Nanos) -> [u64; 3] {
+    let [a, b] = [seed, booted.0].map(u64::to_le_bytes);
+    let first = inf_foundation::hash64(&[a, b].concat(), 0);
+    let mut rest = SplitMix64::new(first);
+    [first, rest.next_u64(), rest.next_u64()]
+}
 
 // ---- the run ---------------------------------------------------------------
 
@@ -71,6 +83,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         always_ack_latency_ms_max: 0,
         equivalence_checks: 0,
         documents_compared: 0,
+        dated_deltas: 0,
+        second_life_dated: 0,
+        stale_deltas_said: 0,
         corpus_documents_used: 0,
         cut_classes: Vec::new(),
         frames_in_flight_max: 0,
@@ -1471,8 +1486,6 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             &mut report.violations,
         );
     }
-    report.equivalence_checks = equivalence.checks;
-    report.documents_compared = equivalence.documents_compared;
     report.corpus_documents_used = writers.iter().map(|w| w.corpus_docs_used).sum();
     audit_report(scenario, &writers, &mut report);
 
@@ -1514,6 +1527,19 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             OpenFaultVerdict::Violation(what) => fail(&mut report, Clause::here(), what),
         }
     }
+    if document_workload {
+        let mut hands =
+            Hands { scenario, rng: &mut rng, clock: &clock, disk: &disk, observer: &observer };
+        let lived = hands.run(node, &writers, &mut equivalence, &mut report.violations);
+        if let Err((clause, what)) = lived {
+            fail(&mut report, clause, what);
+        }
+    }
+    report.equivalence_checks = equivalence.checks;
+    report.documents_compared = equivalence.documents_compared;
+    report.dated_deltas = equivalence.dated_deltas;
+    report.second_life_dated = equivalence.second_life_dated;
+    report.stale_deltas_said = equivalence.stale_deltas_said;
 
     finish(report, &observer, &clock)
 }

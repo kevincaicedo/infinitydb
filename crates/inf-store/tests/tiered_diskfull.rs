@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
+)]
 //! M4-S21 — disk-full admission behavior (ADR-0063): at disk budget or
 //! device-full, new-tier-byte placements fail with the typed `DISKFULL`
 //! refusal — fail writes, never corrupt, never silently drop (the

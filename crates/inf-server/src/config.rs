@@ -544,9 +544,10 @@ fn merge_output_buffer_limit(current: &str, update: &str) -> Option<String> {
     Some(rendered.join(" "))
 }
 
-/// An output-buffer class triple `(hard, soft, soft_ms)` for the plane's
+/// An output-buffer class triple `(hard, soft, soft_s)` for the plane's
 /// output-cap enforcement (M1-S11; the `normal` class since ADR-0123
-/// D4). Zeros disable a limit. Classes: 0 = normal, 2 = pubsub.
+/// D4). A limit of zero bytes is off; zero seconds are the least wait.
+/// Classes: 0 = normal, 2 = pubsub.
 pub(crate) fn output_limit(cfg: &ConfigStore, class: usize) -> (u64, u64, u64) {
     let Some(text) = cfg.get("client-output-buffer-limit") else { return (0, 0, 0) };
     let Some(groups) = parse_output_buffer_groups(text) else { return (0, 0, 0) };
@@ -554,7 +555,7 @@ pub(crate) fn output_limit(cfg: &ConfigStore, class: usize) -> (u64, u64, u64) {
         .iter()
         .rev()
         .find(|(c, _)| *c == class)
-        .map_or((0, 0, 0), |(_, [hard, soft, secs])| (*hard, *soft, secs.saturating_mul(1000)))
+        .map_or((0, 0, 0), |(_, [hard, soft, secs])| (*hard, *soft, *secs))
 }
 
 /// The connection knobs the plane caches from the config store (ADR-0123
@@ -790,15 +791,15 @@ mod tests {
         assert_eq!(k.timeout_ms, 0);
         assert_eq!(k.keepalive_secs, 300);
         assert_eq!(k.cob_normal, (0, 0, 0));
-        assert_eq!(k.cob_pubsub, (33_554_432, 8_388_608, 60_000));
+        assert_eq!(k.cob_pubsub, (33_554_432, 8_388_608, 60));
         cfg.set(b"maxclients", b"3").expect("hot");
         cfg.set(b"timeout", b"7").expect("hot");
         cfg.set(b"client-output-buffer-limit", b"normal 64mb 16mb 10").expect("hot");
         let k = conn_knobs(&cfg, 4);
         assert_eq!(k.maxclients_share, 1, "a configured bound never floors to zero");
         assert_eq!(k.timeout_ms, 7_000);
-        assert_eq!(k.cob_normal, (64 << 20, 16 << 20, 10_000));
-        assert_eq!(k.cob_pubsub, (33_554_432, 8_388_608, 60_000));
+        assert_eq!(k.cob_normal, (64 << 20, 16 << 20, 10));
+        assert_eq!(k.cob_pubsub, (33_554_432, 8_388_608, 60));
     }
 
     #[test]

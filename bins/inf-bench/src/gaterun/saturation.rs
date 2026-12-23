@@ -3,7 +3,14 @@ use super::Measurements;
 use crate::load::{LoadMode, LoadReport, LoadSpec, render, run};
 
 const MAX_PROBE_CONNECTIONS: usize = 1024;
-const SENSITIVITY_PERCENT: f64 = 5.0;
+/// A throughput change this large under [`probe_connections`] is the
+/// generator's, not the node's.
+pub(crate) const SENSITIVITY_PERCENT: f64 = 5.0;
+
+/// The probe of a leg of `connections`: half as many again.
+pub(crate) const fn probe_connections(connections: usize) -> usize {
+    connections.saturating_add(connections.div_ceil(2))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Disposition {
@@ -37,10 +44,10 @@ fn probe_spec(baseline: &LoadSpec) -> Result<LoadSpec, String> {
     if baseline.fill.is_some() || baseline.target_ops_per_sec.is_some_and(|rate| rate > 0) {
         return Err("connection probe requires a steady closed-loop workload".into());
     }
-    let connections = baseline.conns.checked_add(baseline.conns.div_ceil(2));
-    let Some(conns) = connections.filter(|count| *count <= MAX_PROBE_CONNECTIONS) else {
+    let conns = probe_connections(baseline.conns);
+    if conns > MAX_PROBE_CONNECTIONS {
         return Err(format!("probe exceeds {MAX_PROBE_CONNECTIONS} connections"));
-    };
+    }
     Ok(LoadSpec { conns, ..baseline.clone() })
 }
 
@@ -105,7 +112,7 @@ impl Measurements {
             Ok((disposition, delta)) => (disposition, format!("throughput change {delta:+.3}%")),
             Err(reason) => (Disposition::Unmeasured, reason),
         };
-        let probe_connections = spec.conns.saturating_add(spec.conns.div_ceil(2));
+        let probe_connections = probe_connections(spec.conns);
         let detail = format!(
             "{detail}; connections {} -> {probe_connections}, P={}, duration={}s, warmup={}s",
             spec.conns,

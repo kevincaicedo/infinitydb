@@ -31,6 +31,8 @@ mod index_key;
 mod index_maint;
 #[cfg(feature = "doc")]
 mod index_read;
+#[cfg(feature = "doc")]
+mod index_reconcile;
 mod index_registry;
 mod index_sidecar;
 #[cfg(feature = "doc")]
@@ -42,6 +44,7 @@ mod live_set;
 mod ns;
 mod ordered;
 mod record;
+mod replay_note;
 mod router;
 #[cfg(feature = "doc")]
 mod scan_read;
@@ -58,8 +61,8 @@ pub use address_space::{
     TieringCounters, WindowFull,
 };
 pub use catalog::{
-    CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
-    NsCatalog, NsExport, Readiness, ReadinessDelta,
+    CatalogError, DurableCatalog, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair,
+    IndexRebuild, NsCatalog, NsExport, Readiness, ReadinessDelta,
 };
 pub use death::DeathRun;
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
@@ -94,7 +97,7 @@ pub use index_maint::IndexBracket;
 pub use index_maint::{AttachState, ParkedBy, StopCause, WalkToken};
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
-    MaintMode, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
+    IndexReplay, RebuildRecheck, RebuildRequest, RebuildStart, RebuildUnapplied,
     SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
 #[cfg(feature = "doc")]
@@ -103,6 +106,8 @@ pub use index_maint::{MaintLimits, PathMutation, WriteClass};
 pub use index_read::{
     IndexBinding, IndexMember, IndexReadRefusal, IndexView, Members, PointRead, PointView, Resolved,
 };
+#[cfg(feature = "doc")]
+pub use index_reconcile::{ReconcileBounds, ReconcileReport, ReconcileStep, Reconciled};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{
@@ -147,6 +152,7 @@ pub use record::{
     ColdKey, ColdKeyError, EXTENT_REF_LEN, ExtentRef, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN,
     MAX_VAL_LEN, TypeTag, saturating_deadline,
 };
+pub use replay_note::ReplayFindings;
 pub use router::SlotRouter;
 #[cfg(feature = "test-support")]
 pub use store::ExpiryAudit;
@@ -189,3 +195,7 @@ pub use wall::WallAnchor;
 pub use write_accounting::{
     WriteAccounting, WriteAccountingTotals, WriteAmpSummary, WriteAmplification,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

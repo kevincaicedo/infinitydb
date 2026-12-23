@@ -116,8 +116,10 @@ mod json_gather;
 mod split;
 mod stop;
 pub use stop::{StopPhase, StopReport};
+mod stream_budget;
 mod stream_consumer;
-use stream_consumer::{ConsumerStreams, route_stream_result};
+use stream_budget::StreamBudget;
+use stream_consumer::route_own_op;
 mod stream_hooks;
 // A producer streams only `JSON.GET`'s whole form, so it carries its feature.
 #[cfg(feature = "doc")]
@@ -126,24 +128,23 @@ mod stream_producer;
 pub(crate) use stream_producer::{StreamMark, WholeOpen};
 mod table_lane;
 
-#[cfg(test)]
-use conn::HeadWait;
 pub use conn::OwnedOutcome;
+#[cfg(test)]
+use conn::{Awaits, HeadWait};
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnQueue, ConnSlab, ConnSlot,
     Emitted, HeldCmd, Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream,
-    Queued, Received, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames, Sink, SlotMut,
-    StashRefusal, SweepClock, Taken,
+    Queued, Received, ReplyGrant, ReplySink, ResumeAt, ResumeFeed, ResumeSpend, RunOut, SelfFrames,
+    Sink, SlotMut, StashRefusal, SweepClock, Taken, Wants,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
 pub use credit::{MeshConfigRefused, checked_mesh_config};
-use dispatch::Drained;
 use dispatch::{
-    CountedLegs, LegWindow, Legs, OrderedLegs, PendingReply, close_after_reply, is_scatter, pump,
-    render_outcome, send_windowed,
+    CountedLegs, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply, Window,
+    close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -154,11 +155,11 @@ use fabric::{
 pub use json_gather::parse_json_mget_leg;
 use ns_ddl::{
     SendNow, SendRefused, Sent, dispatch_ns, program_ckpt, program_ns_ddl, send_apply,
-    send_apply_ns, send_fan_leg, try_send_apply,
+    send_apply_ns, send_fan_leg, send_streamed, try_send_apply,
 };
 use publish::{
-    SubNotes, dispatch_pubsub, enforce_output_cap, flush_sub_deltas, handle_pubsub_apply,
-    owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
+    SubNotes, Subscribed, dispatch_pubsub, end_closed_conn, enforce_output_cap,
+    handle_pubsub_apply, owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
 use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
 use scatter::{
@@ -208,8 +209,11 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
-use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
-use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
+use crate::pubsub::{
+    self, Ends, HeldOn, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind, SubVerb,
+    Subscriptions,
+};
+use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -229,6 +233,8 @@ pub(super) struct StagedParse {
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
+    /// Its reply's receiver, promised as it was staged (ADR-0229 D8).
+    grant: ReplyGrant,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump
@@ -367,7 +373,9 @@ const _: () = assert!(
     "a gated verdict fits a parked entry"
 );
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+/// A connection's place in its cell's slab. Its order, the slot's then the
+/// generation's, is that of a name's connections (ADR-0248 D3).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct ConnKey {
     slot: u32,
     generation: u32,
@@ -533,6 +541,12 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The pumps whose `Peer` run-out found no take since its stamp, each
     /// waiting for PARSE's next take, which wakes them all.
     reader_waiters: WaitList<()>,
+    /// The closing connections, and the bare unsubscriptions, with names left
+    /// to end, each at its slice's end: MAINTAIN wakes one a turn, and one
+    /// more for each slice's worth of `names_gained` (ADR-0248 D1).
+    slice_waiters: WaitList<()>,
+    /// Names this cell's connections gained since MAINTAIN last read it.
+    names_gained: Cell<usize>,
     /// How many pumps wait on `reader_waiters`: PARSE's guard, so a take
     /// with none waiting pays one load and one branch. A gauge, cell scope.
     reader_waiting: Cell<u64>,
@@ -645,6 +659,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// near-zero-cost. Default off; kept as the A/B instrument for the
     /// S19 8-cell re-read (`--deasync-dispatch`).
     deasync_dispatch: Cell<bool>,
+    /// The stream entries a connection is admitted with:
+    /// [`crate::limits::CONN_STREAMS_MAX`], or the count a test set.
+    conn_streams: Cell<u32>,
     /// M4.5-S37 step 1 (`bench-diagnostics` only): the blind-overwrite
     /// ceiling arm — a plain SET whose only candidate is cold skips the
     /// verifying read and inserts as if absent. Unsound by construction
@@ -1109,6 +1126,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let ckpt_waiters = WaitList::keyed(&wait_nodes, ckpt_keys, &census, ckpt_keys_held)
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
+        let slice_waiters = WaitList::unit(&wait_nodes);
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
@@ -1176,6 +1194,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 peer_pumps: core::cell::OnceCell::new(),
                 inbox_takes: Cell::new(0),
                 reader_waiters,
+                slice_waiters,
+                names_gained: Cell::new(0),
                 reader_waiting: Cell::new(0),
                 resume_owed: Cell::new(false),
                 resume_cursor: Cell::new(0),
@@ -1215,6 +1235,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
+                conn_streams: Cell::new(crate::limits::CONN_STREAMS_MAX),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
             }),
@@ -1298,6 +1319,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let control = control.as_ref().expect("set_control before begin_recovery");
             Arc::clone(control.recovery_board())
         };
+        *self.shared.node.recovery_board.borrow_mut() = Some(Arc::clone(&board));
         self.loading_board = Some(board);
         self.shared.loading.set(true);
         if let Err(refused) = crate::data_dir_lock::still_owned(pinned, &cfg.data_dir) {
@@ -1392,7 +1414,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 let fs = boot.fs;
                 let barrier_dirs = boot.rec.take_boot_barrier_dirs();
                 let recovered_tiers = boot.rec.take_recovered_tiers();
-                let (rotor, stats, seed) = boot.rec.finish();
+                let crate::recover::RecoveredLog { rotor, unattested, stats, seed } =
+                    boot.rec.finish();
                 match self.enable_durable(fs, &boot.cfg, boot.cell_id, rotor, seed) {
                     Ok(()) => {
                         // Recovered tiered namespaces' plane half
@@ -1409,7 +1432,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                         // done-prefix rule; ready flips now, without
                         // waiting on the device.
                         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
-                            cell.arm_boot_barriers(cx, barrier_dirs);
+                            cell.arm_boot_barriers(cx, barrier_dirs, unattested);
                             // The durable plane exists from here: its tick
                             // starts, once (ADR-0154 D4).
                             cell.arm_everysec(cx);
@@ -1437,9 +1460,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             let slot = board.slot(boot.cell_id);
                             slot.publish_tier_replay(stats.tier_replay);
                             slot.publish_step_facts(stats.step);
+                            let findings = self.shared.store.borrow().replay_findings().clone();
+                            let documents = DocReplayStats::new(&stats, &findings);
+                            slot.publish_doc_replay(documents, findings);
                             slot.mark_ready(
                                 stats.ckpt_records + stats.records_applied,
-                                stats.torn_truncated_at,
+                                crate::control::RecoveredTail {
+                                    torn_truncated_at: stats.torn_truncated_at,
+                                    frames_discarded: stats.beyond_frames_discarded,
+                                },
                                 crate::control::RecoveredResidue {
                                     segment_residue_stops: stats.segment_residue_stops,
                                     recycled_residue_slacks: stats.recycled_residue_slacks,
@@ -2046,7 +2075,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let token = fabric.next_token();
         // A general send: a refusal, the reserve's included, keeps the
         // socket local, as a peer without credit always did.
-        if fabric.stage_general(Turn::Fresh(to), &PointOp::adopt_conn(token, fd)).is_err() {
+        if fabric.stage_general(Turn::Fresh(to), &mut PointOp::adopt_conn(token, fd)).is_err() {
             return false;
         }
         shared.adopt_acks.borrow_mut().push(token.0);
@@ -2100,13 +2129,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 program: false,
                 stream: crate::exec::StreamOrigin::default(),
                 ns,
-                sub_channels: Vec::new(),
-                sub_patterns: Vec::new(),
+                subscriptions: Subscriptions::default(),
                 node,
                 close_requested: Cell::new(false),
             };
-            let link = Link::new(fd, now_ms);
-            Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits))
+            let receivers = crate::limits::conn_reply_receivers(self.shared.cells);
+            let link = Link::new(fd, now_ms, receivers);
+            let streams = StreamBudget::new(self.shared.conn_streams.get());
+            Conn::admitted(pump, conn_cx, queue, link, ConnParser::new(parser_limits), streams)
         });
         let Some(key) = inserted else {
             // Admission bound (batch 12): the slab is full below
@@ -2312,7 +2342,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         match Self::transport_step(&self.shared, &mut self.held_part, now) {
             Ok(()) => crate::tier_retire::RetireStep::Retired,
-            Err(_) => crate::tier_retire::RetireStep::Pending,
+            Err(hold) => crate::tier_retire::RetireStep::Pending(hold),
         }
     }
 
@@ -2528,14 +2558,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// Names this cell holds reserved for a subscription not yet confirmed
-    /// (ADR-0218 D1): between two of its iterations, one whose delta a peer
+    /// (ADR-0248 D1): between two of its iterations, one whose delta a peer
     /// has not acknowledged. The simulator's engagement counter reads it.
     pub fn pubsub_reserved_names_for_sim(&self) -> usize {
         self.shared.pubsub.borrow().reserved_names()
     }
 
     /// How far this cell's delivery lists stand from its connections
-    /// (ADR-0218 A2), read whole between two iterations: the lists whose
+    /// (ADR-0248 D4), read whole between two iterations: the lists whose
     /// number is not their uncounted members', each connection's names out of
     /// their list or reserved set, and the connections' members their
     /// contexts do not name. A member whose connection is gone counts as
@@ -2554,6 +2584,38 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         });
         let (listed, held) = registry.members(|key| conns.get_mut(key).is_some());
         drift + listed.abs_diff(received) + held.abs_diff(reserved)
+    }
+
+    /// The most bytes one connection of this cell holds in its output's
+    /// blocks, its waiting frames and its streams' receivers, walked over the
+    /// buffers between two iterations (ADR-0229 D8): the simulator compares
+    /// it with `conn_reply_bytes_max`. The replies in a pump's window are its
+    /// future's own and are not walked.
+    pub fn conn_reply_bytes_for_sim(&self) -> u64 {
+        let mut most = 0;
+        self.shared.conns.borrow_mut().for_each_mut(|conn| {
+            let receivers = conn.streams.receivers_capacity();
+            let held = conn.link_mut().map(|link| link.replies().walked_bytes() + receivers);
+            most = most.max(held.unwrap_or(0) as u64);
+        });
+        most
+    }
+
+    /// The stream entries out over this cell's connections, read from the
+    /// budgets themselves (ADR-0229 D5): the simulator holds the producers'
+    /// slots in use to their sum.
+    pub fn conn_streams_for_sim(&self) -> u64 {
+        let mut out = 0;
+        let conns = &self.shared.conns;
+        conns.borrow_mut().for_each_mut(|conn| out += u64::from(conn.streams.out()));
+        out
+    }
+
+    /// Every connection admitted from now on has `entries` stream entries:
+    /// the budget at more than the shipped one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_conn_streams_for_sim(&self, entries: u32) {
+        self.shared.conn_streams.set(entries);
     }
 
     /// `channel`'s delivery list between two iterations: its members, and how
@@ -2847,12 +2909,28 @@ mod reader_tests;
 mod window_tests;
 
 #[cfg(test)]
+#[path = "truncation_tests.rs"]
+mod truncation_tests;
+
+#[cfg(test)]
 #[path = "push_order_tests.rs"]
 mod push_order_tests;
 
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(test)]
+#[path = "reply_account_tests.rs"]
+mod reply_account_tests;
+
+#[cfg(test)]
+#[path = "pubsub_cost_tests.rs"]
+mod pubsub_cost_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "stream_budget_tests.rs"]
+mod stream_budget_tests;
 
 #[cfg(all(test, feature = "doc"))]
 #[path = "stream_thread_tests.rs"]

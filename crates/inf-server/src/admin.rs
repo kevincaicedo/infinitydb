@@ -1120,6 +1120,7 @@ pub(crate) fn debug(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::boot::BootReport;
     use crate::exec::execute;
     use inf_store::{EvictionPolicy, SetExpire, SetOptions, StoreConfig};
     use inf_wire::{ConnParser, Parsed, ParserLimits, ReplyStream};
@@ -1342,6 +1343,65 @@ mod tests {
         }
         assert!(text.contains("loop_histogram_samples:1\r\n"));
         assert!(text.contains("loop_histogram_submits:1\r\n"));
+    }
+
+    /// ADR-0243 D2: the node's boot is durable once every cell's barriers have
+    /// returned, and the two numbers are the greatest of a cell's. A node with
+    /// no durable plane owes none.
+    #[test]
+    fn info_persistence_folds_the_cells_boot_barriers() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut shows = |cx: &mut ConnCx, want: [u64; 3]| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let names = ["boot_durable:", "boot_durable_ms:", "boot_run_segments:"];
+            let read = names.map(|name| {
+                let value = text.lines().find_map(|line| line.strip_prefix(name));
+                value.unwrap_or_else(|| panic!("no {name} in {text}")).parse::<u64>()
+            });
+            assert_eq!(read, want.map(Ok));
+        };
+        shows(&mut cx, [1, 0, 0]);
+        let board = std::sync::Arc::new(crate::control::RecoveryBoard::new(2, 0));
+        *cx.node.recovery_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        shows(&mut cx, [0, 0, 0]);
+        let cell = |durable, ms, run_segments| BootReport { durable, ms, run_segments };
+        board.slot(0).publish_boot(cell(true, 7, 1));
+        shows(&mut cx, [0, 7, 1]);
+        board.slot(1).publish_boot(cell(false, 3, 4));
+        shows(&mut cx, [0, 7, 4]);
+        board.slot(1).publish_boot(cell(true, 9, 4));
+        shows(&mut cx, [1, 9, 4]);
+    }
+
+    /// The node's count of discarded frames is its cells' sum, whichever cell
+    /// answers, and 0 where nothing is durable.
+    #[test]
+    fn info_persistence_sums_the_cells_discarded_frames() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut shows = |cx: &mut ConnCx, want: &str| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let read = text.lines().find_map(|line| line.strip_prefix("boot_frames_discarded:"));
+            assert_eq!(read, Some(want), "{text}");
+        };
+        shows(&mut cx, "0");
+        let board = std::sync::Arc::new(crate::control::RecoveryBoard::new(3, 0));
+        *cx.node.recovery_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        for (cell, frames_discarded, sum) in [(1, 2, "2"), (0, 0, "2"), (2, 5, "7")] {
+            let tail = crate::control::RecoveredTail { torn_truncated_at: None, frames_discarded };
+            let (residue, phases) = (Default::default(), Default::default());
+            board.slot(cell).mark_ready(0, tail, residue, phases, 0);
+            shows(&mut cx, sum);
+        }
     }
 
     /// Batch 50 (review 2026-08-30, F-L15-10): a section name this build
@@ -1664,6 +1724,9 @@ mod tests {
             "idx_kept_struck",
             "idx_death_runs_cut",
             "idx_backfill_queued",
+            // And what the last boot's reconciliation did (ADR-0250 D9).
+            "idx_sidecar_reconcile_refs",
+            "idx_sidecar_rows_removed",
         ] {
             assert!(stats.contains(&format!("\r\n{name}:0\r\n")), "missing {name}: {stats}");
         }

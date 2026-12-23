@@ -192,6 +192,34 @@ fn subscribe_behind_an_answered_get_reads_the_same() {
     }
 }
 
+/// `PING` in one write with the `SUBSCRIBE` before it and the `UNSUBSCRIBE` behind it, which the
+/// pump runs: on RESP2 a subscriber's is answered as an array (Redis 8.0.5), once it holds no name
+/// as anybody's.
+#[test]
+fn a_subscribers_ping_behind_its_subscribe_answers_in_its_mode() {
+    let pings = [frame(&[b"PING"]), frame(&[b"PING", b"there"]), frame(&[b"PING", b"a", b"b"])];
+    let pings = pings.concat();
+    let feed = [frame(&[b"SUBSCRIBE", b"news"]), pings.clone()];
+    let feed = [feed.concat(), frame(&[b"UNSUBSCRIBE", b"news"]), pings].concat();
+    let refused = "-ERR wrong number of arguments for 'ping' command\r\n";
+    let plain = &format!("+PONG\r\n$5\r\nthere\r\n{refused}");
+    let array = "*2\r\n$4\r\npong\r\n$0\r\n\r\n*2\r\n$4\r\npong\r\n$5\r\nthere\r\n";
+    let array = &format!("{array}{refused}");
+    for (proto, push, held) in [(Protocol::Resp2, '*', array), (Protocol::Resp3, '>', plain)] {
+        for (cells, fast) in [(1, false), (1, true), (4, false), (4, true)] {
+            let mut rig = Rig::new(cells);
+            rig.cells[NEAR].plane.set_deasync_dispatch(fast);
+            let mut client = Client::connect(&mut rig, NEAR, 100, proto);
+            rig.send(NEAR, 100, &feed);
+            rig.rounds(SETTLE_ROUNDS);
+            let confirmed = format!("{push}3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n");
+            let ended = format!("{push}3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n");
+            let want = [&confirmed[..], held, &ended, plain].concat();
+            assert_eq!(client.taken(&rig), want, "{proto:?}, {cells} cells, fast: {fast}");
+        }
+    }
+}
+
 /// A `SUBSCRIBE` and a `PSUBSCRIBE` with no name wait at the barrier like any other, behind 254
 /// owed replies, and are refused at their place; each is one held command.
 #[test]
@@ -788,7 +816,8 @@ fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
     RespWriter::new(frames.reply(), Protocol::Resp2).int(1);
     let frames = frames.finish();
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
-    let (emitted, notes) = slab.confirm(Drained::over_no_window(), &mut registry, step);
+    let mut grant = Some(ReplyGrant::unlinked(Wants::ONE));
+    let (emitted, notes) = slab.confirm(Drained::over_no_window(&mut grant), &mut registry, step);
     assert_eq!(emitted, Emitted::Vacant);
     assert_eq!(notes, [(SubKind::Channel, b"n".to_vec(), -1)]);
     assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");

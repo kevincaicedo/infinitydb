@@ -233,6 +233,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 if let ListingUnit::Name(name) = unit {
                     work.file_ops += 1;
                     work.ram_units += 1;
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "unlink: `DurableCatalog`: the tombstones are its seed's"
+                    )]
                     let removal = remove_listed(fs, &cold.join(name))?;
                     // The planted canary counts a `Gone` as a removal of its own.
                     if removal == Removal::Removed || cfg!(inf_canary_recover_sweep_gone_counted) {

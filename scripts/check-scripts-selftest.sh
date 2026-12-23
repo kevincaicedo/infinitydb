@@ -1452,6 +1452,39 @@ expect green "deny-list: the store names its own lookup" env INF_CHECK_ROOT="$ro
 search_plant inf-server '// The answer of TieredLookup is no recheck.'
 expect green "deny-list: a comment names the store's lookup" env INF_CHECK_ROOT="$root" $DENY
 
+# A boot applies a deadline, and commits its indexes, in one place each: the
+# line itself in its file, once. A marker with a reason admits none.
+boot_plant() { # the lines of crates/<$1>
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/$(dirname "crates/$1")"
+    printf '%s\n' "$2" >"$root/crates/$1"
+}
+deadline_call='store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;'
+commit_call='for row in sidecar.commit_ready(ks, reconciled) {'
+boot_plant inf-store/src/keyspace.rs "$deadline_call"
+expect green "deny-list: a boot's deadline is applied at its one place" env INF_CHECK_ROOT="$root" $DENY
+boot_plant inf-server/src/recover.rs "$commit_call"
+expect_output "deny-list: a boot's indexes commit at their one place, and it is counted" "1 of 2 boot calls" \
+    env INF_CHECK_ROOT="$root" $DENY
+while IFS='|' read -r file line; do
+    boot_plant "$file" "$line"
+    expect_red_because "deny-list: a second place in the boot: $file: $line" \
+        "a boot applies a deadline and commits its indexes in one place each" env INF_CHECK_ROOT="$root" $DENY
+done <<EOF
+inf-store/src/tiered_recover.rs|$deadline_call
+inf-store/src/keyspace.rs|$deadline_call // denylist-allow: a fixture reason
+inf-store/src/keyspace.rs|store.replay_expire_at(key, at, now)?;
+inf-server/src/ckpt.rs|$commit_call
+inf-server/src/recover.rs|let commit = inf_store::SidecarLoader::commit_ready;
+EOF
+boot_plant inf-store/src/keyspace.rs "$deadline_call
+$deadline_call"
+expect_red_because "deny-list: the deadline's line twice in its file" \
+    "crates/inf-store/src/keyspace.rs:2:" env INF_CHECK_ROOT="$root" $DENY
+boot_plant inf-server/src/recover.rs "for row in sidecar.commit_loaded(ks, reconciled) {"
+expect_red_because "deny-list: a boot call renamed, so nothing guards it" \
+    "crates/inf-server/src/recover.rs does not hold its boot call" env INF_CHECK_ROOT="$root" $DENY
+
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
 pub fn ok() {}
@@ -6697,15 +6730,25 @@ group_fault_points() {
 # to mean any textual mention, so a `//!` doc line and an assert's message
 # string kept `shadow_twin_read_fail` green with zero arming sites.
 FAULTS=./scripts/check-fault-points.sh
-fault_fixture() { # <name> <decl-body> <fire-body> <test-body>
-    local root="$work/$1"
+# <points> are the crash matrix's rows, all in m2.toml: by default, each point <decl-body> declares.
+fault_fixture() { # <name> <decl-body> <fire-body> <test-body> [<points>]
+    local root="$work/$1" point points
+    points=${5-$(printf '%s\n' "$2" | sed -n 's/.*: &str = "\([a-z0-9_]*\)".*/\1/p')}
     [ -n "$1" ] && [ -n "$work" ] || { echo "fault_fixture: empty name" >&2; exit 2; }
     [ -e "$root" ] && rm -rf "$root"
     mkdir -p "$root/crates/fake/src" "$root/crates/fake/tests"
     printf '%s\n' "$2" >"$root/crates/fake/src/fault.rs"
     printf '%s\n' "$3" >"$root/crates/fake/src/lib.rs"
     printf '%s\n' "$4" >"$root/crates/fake/tests/t.rs"
+    mkdir -p "$root/tests/crash-matrix"
+    : >"$root/tests/crash-matrix/m2.toml"
+    : >"$root/tests/crash-matrix/m4.toml"
+    : >"$root/tests/crash-matrix/m45.toml"
+    for point in $points; do fault_row "$root" m2 "$point"; done
     echo "$root"
+}
+fault_row() { # <root> <matrix> <point>
+    printf '[[row]]\npoint = "%s"\ntier = "node"\n' "$3" >>"$1/tests/crash-matrix/$2.toml"
 }
 DECL='pub const P_ONE: &str = "p_one";
 pub const ALL: &[&str] = &[P_ONE];'
@@ -6750,6 +6793,26 @@ mod tests {
     fn f() { inf_foundation::fault::fire(crate::fault::P_ONE); }
 }' 'fn t() { fault::arm(fake::fault::P_ONE, FaultSpec::Nth(1)); }')
 expect red "fault-points: a fire site that exists only in a test module is unwired" env INF_CHECK_ROOT="$root" $FAULTS
+
+# The crash matrix names every declared point, and no other. A comment is no row, each of the
+# three files is read, and a row whose point the gate cannot read is a scope error.
+ARM='fn t() { fault::arm(fake::fault::P_ONE, FaultSpec::Nth(1)); }'
+root=$(fault_fixture fp-rowless "$DECL" "$FIRE" "$ARM" "")
+echo '# point = "p_one"' >>"$root/tests/crash-matrix/m45.toml"
+expect_red_because "fault-points: a declared point with no crash-matrix row is red" \
+    "ROWLESS fault point: p_one" env INF_CHECK_ROOT="$root" $FAULTS
+for fp_case in m2 m4 m45; do
+    root=$(fault_fixture "fp-row-$fp_case" "$DECL" "$FIRE" "$ARM" "")
+    fault_row "$root" "$fp_case" p_one
+    expect green "fault-points: a row in $fp_case.toml is its point's row" env INF_CHECK_ROOT="$root" $FAULTS
+    fault_row "$root" "$fp_case" p_ghost
+    expect_red_because "fault-points: a row of no declared point in $fp_case.toml is red" \
+        "$fp_case.toml has a row of p_ghost" env INF_CHECK_ROOT="$root" $FAULTS
+done
+root=$(fault_fixture fp-row-unreadable "$DECL" "$FIRE" "$ARM")
+printf '[[row]]\npoint = ["p_one"]\n' >>"$root/tests/crash-matrix/m4.toml"
+expect_red_because "fault-points: a row whose point the gate cannot read is a scope error" \
+    "m4.toml has a .*row.* whose point is unreadable" env INF_CHECK_ROOT="$root" $FAULTS
 
 # A file the gate cannot read fails it, never a shorter scan: one under a directory of a crate's
 # src/ (the file walk fails), a crate directory (tree_dirs fails) and a listed file grep cannot
@@ -6832,6 +6895,14 @@ pub fn seal(file: &mut std::fs::File) {
 EOF
 root=$(printf '%s' "$body" | fsync_fixture fs-discard)
 expect red "fsync: a discarded raw sync_data is red with no named type involved" env INF_CHECK_ROOT="$root" $FSYNC
+IFS= read -r -d '' body <<'EOF' || true
+pub fn seal(fd: i32) {
+    let _ = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+}
+EOF
+root=$(printf '%s' "$body" | fsync_fixture fs-discard-full)
+expect_red_because "fsync: a discarded F_FULLFSYNC, the barrier of macOS" "UNAUDITED discarded sync result" \
+    env INF_CHECK_ROOT="$root" $FSYNC
 IFS= read -r -d '' body <<'EOF' || true
 pub fn seal(file: &mut std::fs::File) -> std::io::Result<()> {
     file.sync_data()?;
@@ -8352,6 +8423,31 @@ ls_case green "listing statement over a filesystem call fixture" 'pub fn f() {
 }'
 ls_api_diag std::fs::read 2
 expect red "lint-scopes: a listing allow cannot hide a filesystem call" ls_api_run
+# ADR-0243 D2: an unlink of the filesystem seam is allowed only under
+# `unlink:`, and `unlink:` admits no other API.
+ls_case green "unlink statement fixture" 'pub fn f(fs: &F) {
+    #[allow(clippy::disallowed_methods, reason = "unlink: the primitive: its caller names the receipt")]
+    let _ = fs.remove_file(path);
+}'
+ls_api_diag inf_log::fs::SegmentFs::remove_file 2
+expect green "lint-scopes: an unlink under unlink" ls_api_run
+ls_api_diag inf_log::fs::SegmentFs::rename 2
+expect green "lint-scopes: a rename under unlink" ls_api_run
+ls_api_diag std::fs::read 2
+expect red "lint-scopes: an unlink allow cannot hide a filesystem call" ls_api_run
+ls_api_diag inf_log::fs::SegmentFs::list_dir 2
+expect red "lint-scopes: an unlink allow cannot hide a whole listing" ls_api_run
+ls_case green "listing statement over an unlink fixture" 'pub fn f(fs: &F) {
+    #[allow(clippy::disallowed_methods, reason = "listing: ckpt/: a fixture bound")]
+    let _ = inf_log::blob::unlink_extent_file(fs, dir, id);
+}'
+ls_api_diag inf_log::blob::unlink_extent_file 2
+expect red "lint-scopes: a listing allow cannot hide an unlink" ls_api_run
+for ls_name in inf_log::fs::DueUnlink::of inf_log::fs::SegmentFs::rename \
+    inf_log::blob::quarantine_extent_file inf_log::blob::revive_extent_file; do
+    ls_api_diag "$ls_name" 2
+    expect red "lint-scopes: a listing allow cannot hide $ls_name" ls_api_run
+done
 # ADR-0217 D6: an entry meter is started only under `meter:`, and `meter:`
 # admits no other API.
 ls_case green "meter statement fixture" 'pub fn f() {
@@ -9159,6 +9255,28 @@ lc_row_set "$LC_A" 'struct Exempt' expiry 2000-01-01
 expect_red_because "lint-scopes: containers — an expired row" \
     "\`struct Exempt\` expired on 2000-01-01" lc_run "$root"
 lc_reset
+# ADR-0251 D1: a row is owed on its day and red the day after, by the UTC date or
+# by INF_CHECK_TODAY; every OK line names the day it was judged at.
+lc_at() { ( export INF_CHECK_TODAY="$1"; lc_run "$root" ); }
+lc_row_set "$LC_A" 'struct Exempt' expiry 2050-06-30
+expect_output "lint-scopes: containers — a row on its day is owed, not red (control)" \
+    "rows judged on 2050-06-30 (INF_CHECK_TODAY)" lc_at 2050-06-30
+expect_red_because "lint-scopes: containers — a row the day after its day" \
+    "\`struct Exempt\` expired on 2050-06-30" lc_at 2050-07-01
+for lc_day in 2050-6-30 20500630 2050-06-31 ' ' $'2050-06-30\n'; do
+    expect_red_because "lint-scopes: a day that is no date is red by its own name [$(printf %q "$lc_day")]" \
+        "SCOPE ERROR: INF_CHECK_TODAY=.* is not YYYY-MM-DD" lc_at "$lc_day"
+done
+# Past midnight UTC a clock behind it reads the day before: TZ=AAA24 is a day behind at any hour.
+lc_row_set "$LC_A" 'struct Exempt' expiry \
+    "$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).date() - d.timedelta(days=1))')"
+lc_behind() { ( unset INF_CHECK_TODAY; export TZ=AAA24; lc_run "$root" ); }
+expect_red_because "lint-scopes: containers — the day is the UTC date, whatever the box's zone" \
+    "\`struct Exempt\` expired on" lc_behind
+lc_reset
+lc_unset() { ( unset INF_CHECK_TODAY; lc_run "$root" ); }
+expect_output "lint-scopes: with no INF_CHECK_TODAY the OK line names the UTC date" \
+    "rows judged on [0-9-]* (UTC)" lc_unset
 lc_row_set "$LC_A" 'struct Exempt' expiry 2100-01-01
 expect_red_because "lint-scopes: containers — a date moved later" \
     "a date only moves earlier" lc_run "$root"
@@ -9704,9 +9822,11 @@ sed -i.bak 's|std::env::var("X"); // PLANT clippy::disallowed_methods std::env::
 expect_red_because "lint-scopes: a plant naming a resolved-only libc entry is red" \
     "plant path libc::getenv names a resolved-only entry" ls_probe "$work/probe-libc-planted"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-missing"
-grep -v 'path = "libc::unsetenv"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
+grep -vE 'path = "libc::(unsetenv|fsync)"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
 expect_red_because "lint-scopes: a resolved-only libc entry missing from the config is red" \
     "resolved-only path libc::unsetenv has no config entry" ls_probe "$work/probe-libc-missing"
+expect_output "lint-scopes: ... and so is the ban on macOS's weak barrier" \
+    "resolved-only path libc::fsync has no config entry" ls_probe "$work/probe-libc-missing"
 }
 
 # ADR-0217 D6: the entry meter's three starts planted, and `scratch`, which no

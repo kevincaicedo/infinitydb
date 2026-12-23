@@ -174,11 +174,18 @@ rows=(
   # The same programs cut at a drawn stage, ADR-0216 D3 to D8; `just
   # durable-sweep` runs the row's 10,000 seeds.
   "m45-ddl-cut --verify-determinism"
+  # Four typed indexes under path verbs, deadlines, a rebuild and a power cut: each served
+  # tree, in its order, and each drained statement against the documents' own derivation.
+  "m45-index-equiv --verify-determinism"
   "m45-push-order --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under
   # 1mb, maximum publishes parked; each to quiescence.
   "m45-request-bytes --verify-determinism"
+  # ADR-0229 D8 and D10: three pipelines past a connection's reply account, pushes behind an open
+  # frame, and `timeout` on a client that reads nothing, at 32 receivers and at one a cell.
+  "m45-reply-account --verify-determinism"
+  "m45-reply-account --cells 33 --verify-determinism"
   # ADR-0229 A2: the retained account's port fed by the armed effect log; K39's row.
   "m45-reply-retained --verify-determinism"
   "m45-scan-pace --verify-determinism"

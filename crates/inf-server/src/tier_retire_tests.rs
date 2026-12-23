@@ -766,7 +766,7 @@ impl WorkerRig {
 
     fn post_path(&mut self, path: PathBuf) {
         self.inbox.queued += 1;
-        self.sender.post(ControlMsg::Unlink(path));
+        self.sender.post(ControlMsg::Unlink(inf_log::fs::DueUnlink::of(path)));
     }
 
     /// One iteration; returns the messages it handled.
@@ -774,9 +774,9 @@ impl WorkerRig {
         let mut handled = 0;
         let Self { rig, inbox, fs, served, handled: order, .. } = self;
         let _ = rig.tier.worker().iterate(inbox, fs, |msg, _| {
-            if let ControlMsg::Unlink(path) = msg {
+            if let ControlMsg::Unlink(due) = msg {
                 handled += 1;
-                order.push(path);
+                order.push(due.path().to_path_buf());
             }
         });
         for lane in 0..rig.parts.len() as u16 {

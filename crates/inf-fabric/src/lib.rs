@@ -51,3 +51,7 @@ pub use ring::{
     RetainedProducer, RetainedRing, RetireCause, RingBlock, RingLayoutRefused, RingPhase,
     RingSteps, ring,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/build_profile.rs"]
+mod build_profile;

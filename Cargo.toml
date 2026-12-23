@@ -103,8 +103,13 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_base_prefix_names)',
     'cfg(inf_canary_begin_wipes_open)',
     'cfg(inf_canary_bench_fixture_dropped)',
+    'cfg(inf_canary_boot_floor_at_cursor)',
+    'cfg(inf_canary_boot_floor_at_first_fold)',
     'cfg(inf_canary_boot_payload_infallible)',
     'cfg(inf_canary_boot_reservation_ignored)',
+    'cfg(inf_canary_boot_run_newest_only)',
+    'cfg(inf_canary_boot_run_skipped)',
+    'cfg(inf_canary_boot_run_third_dropped)',
     'cfg(inf_canary_borrow_loops)',
     'cfg(inf_canary_build_turn_by_id)',
     'cfg(inf_canary_building_measured_first)',
@@ -115,6 +120,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_candidate_by_key_hash)',
     'cfg(inf_canary_cap_admits_at_cap)',
     'cfg(inf_canary_cap_minus_one)',
+    'cfg(inf_canary_catalog_undurable)',
     'cfg(inf_canary_catalog_v5_always)',
     'cfg(inf_canary_cell_exit_drops_plane)',
     'cfg(inf_canary_cell_panic_unwinds)',
@@ -131,6 +137,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ckpt_marker_per_attempt)',
     'cfg(inf_canary_ckpt_marker_skips_ring)',
     'cfg(inf_canary_ckpt_open_abandons)',
+    'cfg(inf_canary_ckpt_orphan_loaded)',
     'cfg(inf_canary_ckpt_own_loaded_at_cursor)',
     'cfg(inf_canary_ckpt_own_seen_not_advanced)',
     'cfg(inf_canary_ckpt_park_guard_cursor_skipped)',
@@ -187,6 +194,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_cursor_epoch_only)',
     'cfg(inf_canary_cursor_magic_big_endian)',
     'cfg(inf_canary_cursor_url_alphabet)',
+    'cfg(inf_canary_data_dir_unnamed)',
     'cfg(inf_canary_ddl_apply_clears_window)',
     'cfg(inf_canary_ddl_apply_keeps_asked)',
     'cfg(inf_canary_ddl_apply_keeps_asked_with_veto)',
@@ -229,9 +237,12 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ddl_waiter_key_extra)',
     'cfg(inf_canary_ddl_word_before_sync)',
     'cfg(inf_canary_ddl_word_kept_on_veto)',
+    'cfg(inf_canary_death_before_boot_durable)',
     'cfg(inf_canary_death_run_a_loop)',
     'cfg(inf_canary_death_run_unbounded)',
     'cfg(inf_canary_death_scratch_kept)',
+    'cfg(inf_canary_death_skips_delete)',
+    'cfg(inf_canary_death_stops_trees)',
     'cfg(inf_canary_del_refused_for_building)',
     'cfg(inf_canary_deque_lends_no_slot)',
     'cfg(inf_canary_divert_queue_only)',
@@ -250,7 +261,9 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_epoch_mark_class_blind)',
     'cfg(inf_canary_epoch_mark_class_per_seq)',
     'cfg(inf_canary_epoch_mark_keeps_old_seq)',
+    'cfg(inf_canary_equiv_vacuous)',
     'cfg(inf_canary_error_reply_gated)',
+    'cfg(inf_canary_eval_drops_last_element)',
     'cfg(inf_canary_everysec_no_successor)',
     'cfg(inf_canary_exec_guard_skip)',
     'cfg(inf_canary_executor_drop_stops_at_unwind)',
@@ -261,6 +274,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_extent_window_handout_at_fold)',
     'cfg(inf_canary_extent_window_no_wake)',
     'cfg(inf_canary_extent_window_wake_all)',
+    'cfg(inf_canary_f64_key_order)',
     'cfg(inf_canary_fabric_error_as_bytes)',
     'cfg(inf_canary_fan_draws_general)',
     'cfg(inf_canary_fetch_reply_off_record)',
@@ -280,6 +294,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_forget_in_place)',
     'cfg(inf_canary_forget_one_range)',
     'cfg(inf_canary_fs_check_skipped)',
+    'cfg(inf_canary_gap_replayed)',
     'cfg(inf_canary_gate_covered)',
     'cfg(inf_canary_gate_frees_on_drop)',
     'cfg(inf_canary_gate_holders_doubled)',
@@ -380,10 +395,12 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_log_fabric_ignores_refusal)',
     'cfg(inf_canary_log_geometry_unchecked)',
     'cfg(inf_canary_log_oversized_parks)',
+    'cfg(inf_canary_log_tail_cut_from_its_start)',
     'cfg(inf_canary_log_writer_ignores_space)',
     'cfg(inf_canary_loss_forgets_note)',
     'cfg(inf_canary_maint_meter_per_eval)',
     'cfg(inf_canary_maint_room_short)',
+    'cfg(inf_canary_maint_skips_delete)',
     'cfg(inf_canary_manifest_lists_active)',
     'cfg(inf_canary_manifest_lists_begin)',
     'cfg(inf_canary_mark_applied_late)',
@@ -570,15 +587,19 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ql_point_runs_here)',
     'cfg(inf_canary_ql_reading_uncharged)',
     'cfg(inf_canary_ql_residual_uncharged)',
+    'cfg(inf_canary_ql_resume_skips_key)',
     'cfg(inf_canary_ql_round_rank_first)',
     'cfg(inf_canary_ql_rounds_reserve_fetch)',
     'cfg(inf_canary_ql_scan_fetch_refused)',
     'cfg(inf_canary_ql_scan_inferred)',
+    'cfg(inf_canary_ql_scan_run_ignored)',
+    'cfg(inf_canary_ql_serves_unready)',
     'cfg(inf_canary_ql_statement_cap_unceiled)',
     'cfg(inf_canary_ql_unpaid_at_start)',
     'cfg(inf_canary_ql_unpaid_consumed)',
     'cfg(inf_canary_ql_unpaid_counted)',
     'cfg(inf_canary_ql_unpaid_meter_uncharged)',
+    'cfg(inf_canary_ql_unready_as_moved)',
     'cfg(inf_canary_queue_bytes_unmarked)',
     'cfg(inf_canary_queue_held_uncharged)',
     'cfg(inf_canary_queued_is_live)',
@@ -600,6 +621,18 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_receipt_id_blind)',
     'cfg(inf_canary_receipt_jobs_out_ignored)',
     'cfg(inf_canary_recheck_first_candidate)',
+    'cfg(inf_canary_reconcile_before_the_tail)',
+    'cfg(inf_canary_reconcile_bound_ignored)',
+    'cfg(inf_canary_reconcile_charges_ignored)',
+    'cfg(inf_canary_reconcile_death_unnoted)',
+    'cfg(inf_canary_reconcile_first_member)',
+    'cfg(inf_canary_reconcile_nothing_put_back)',
+    'cfg(inf_canary_reconcile_one_index)',
+    'cfg(inf_canary_reconcile_slice_skips_a_row)',
+    'cfg(inf_canary_reconcile_stop_commits)',
+    'cfg(inf_canary_reconcile_tail_unnoted)',
+    'cfg(inf_canary_reconcile_walk_skipped)',
+    'cfg(inf_canary_reconcile_wheel_unnoted)',
     'cfg(inf_canary_recover_ask_per_record)',
     'cfg(inf_canary_recover_begin_skip_entry_only)',
     'cfg(inf_canary_recover_del_unasked)',
@@ -633,8 +666,13 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_replay_at_namespace)',
     'cfg(inf_canary_replay_blob_release_skip)',
     'cfg(inf_canary_replay_charge_dropped)',
+    'cfg(inf_canary_replay_dated_not_due)',
+    'cfg(inf_canary_replay_deadline_counts)',
     'cfg(inf_canary_replay_del_no_verify)',
     'cfg(inf_canary_replay_handles_dropped)',
+    'cfg(inf_canary_replay_life_is_the_frame)',
+    'cfg(inf_canary_replay_merge_by_witness)',
+    'cfg(inf_canary_replay_merge_in_one_life)',
     'cfg(inf_canary_replay_meter_refuses)',
     'cfg(inf_canary_replay_no_demote)',
     'cfg(inf_canary_replay_no_end_settle)',
@@ -652,25 +690,34 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_replay_settle_doubled)',
     'cfg(inf_canary_replay_settle_unbudgeted)',
     'cfg(inf_canary_replay_settle_unchecked)',
+    'cfg(inf_canary_replay_skips_maintenance)',
     'cfg(inf_canary_replay_stall_seal)',
     'cfg(inf_canary_replay_yield_uncharged)',
+    'cfg(inf_canary_reply_account_short)',
     'cfg(inf_canary_reply_answer_probes_always)',
     'cfg(inf_canary_reply_ask_merged)',
     'cfg(inf_canary_reply_cap_other_store_later)',
     'cfg(inf_canary_reply_cap_own_store_only)',
     'cfg(inf_canary_reply_cap_skips_queued)',
     'cfg(inf_canary_reply_charge_below_floor)',
-    'cfg(inf_canary_reply_compact_every_send)',
+    'cfg(inf_canary_reply_charge_kept_on_drop)',
+    'cfg(inf_canary_reply_close_leaves_held)',
+    'cfg(inf_canary_reply_copy_keeps_receiver)',
+    'cfg(inf_canary_reply_cut_stream_followed)',
     'cfg(inf_canary_reply_del_cap_once)',
     'cfg(inf_canary_reply_destination_exempt)',
     'cfg(inf_canary_reply_eager_revoke)',
     'cfg(inf_canary_reply_early_bulk_header)',
     'cfg(inf_canary_reply_effect_log_drops)',
     'cfg(inf_canary_reply_emitter_uncharged)',
+    'cfg(inf_canary_reply_entry_untaken)',
     'cfg(inf_canary_reply_eviction_phase_skipped)',
+    'cfg(inf_canary_reply_exit_before_cancel)',
     'cfg(inf_canary_reply_flush_keeps_holds)',
     'cfg(inf_canary_reply_generation_reused_early)',
     'cfg(inf_canary_reply_get_form_unread)',
+    'cfg(inf_canary_reply_held_is_destination)',
+    'cfg(inf_canary_reply_held_sleeps_in_window)',
     'cfg(inf_canary_reply_ident_exhaustion_after_effects)',
     'cfg(inf_canary_reply_ident_generation_wraps)',
     'cfg(inf_canary_reply_ident_index_unchecked)',
@@ -678,12 +725,19 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_lie)',
     'cfg(inf_canary_reply_live_body_shell)',
     'cfg(inf_canary_reply_next_before_reservation)',
+    'cfg(inf_canary_reply_one_buffer)',
+    'cfg(inf_canary_reply_opening_credit_kept)',
     'cfg(inf_canary_reply_outcome_untagged)',
     'cfg(inf_canary_reply_own_bytes_entry_kept)',
+    'cfg(inf_canary_reply_prefix_uncharged)',
     'cfg(inf_canary_reply_push_splits_frame)',
+    'cfg(inf_canary_reply_push_uncharged)',
     'cfg(inf_canary_reply_queue_exempts)',
+    'cfg(inf_canary_reply_receiver_unreserved)',
     'cfg(inf_canary_reply_reference_below_stride)',
+    'cfg(inf_canary_reply_reserve_allocates)',
     'cfg(inf_canary_reply_retained_in_comparable)',
+    'cfg(inf_canary_reply_room_wake_dropped)',
     'cfg(inf_canary_reply_route_close_drops_cancel)',
     'cfg(inf_canary_reply_route_close_frees)',
     'cfg(inf_canary_reply_route_freed_at_consume)',
@@ -696,6 +750,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_route_token_per_conn)',
     'cfg(inf_canary_reply_send_freed_on_cancel)',
     'cfg(inf_canary_reply_source_uncharged)',
+    'cfg(inf_canary_reply_stage_left_standing)',
     'cfg(inf_canary_reply_step_merged)',
     'cfg(inf_canary_reply_stream_answered_whole)',
     'cfg(inf_canary_reply_stream_asked_is_room)',
@@ -723,9 +778,12 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_stream_victim_fresh)',
     'cfg(inf_canary_reply_stream_victim_not_stalest)',
     'cfg(inf_canary_reply_stream_victim_stays_on_order)',
+    'cfg(inf_canary_reply_subscriber_held)',
     'cfg(inf_canary_reply_turn_merged)',
     'cfg(inf_canary_reply_unheld_docs_skipped)',
     'cfg(inf_canary_reply_victim_store_by_position)',
+    'cfg(inf_canary_reply_wait_inside_dispatch)',
+    'cfg(inf_canary_reply_wake_counts_kept)',
     'cfg(inf_canary_request_raise_relaxed)',
     'cfg(inf_canary_request_read_relaxed)',
     'cfg(inf_canary_reserve_kept)',
@@ -737,7 +795,6 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_resume_budget_refuses_first)',
     'cfg(inf_canary_resume_budget_unowed)',
     'cfg(inf_canary_resume_carry_untested)',
-    'cfg(inf_canary_resume_lap_tenfold)',
     'cfg(inf_canary_resume_pass_unbudgeted)',
     'cfg(inf_canary_resume_pass_unowed)',
     'cfg(inf_canary_resume_rearms_after_eof)',
@@ -825,8 +882,13 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_serving_backing_unasked)',
     'cfg(inf_canary_settle_held_skipped)',
     'cfg(inf_canary_settle_on_dead)',
+    'cfg(inf_canary_sidecar_clock_ignored)',
+    'cfg(inf_canary_sidecar_clock_running)',
+    'cfg(inf_canary_sidecar_cut_at_open)',
     'cfg(inf_canary_sidecar_rules_ignored)',
     'cfg(inf_canary_sim_removal_lowered)',
+    'cfg(inf_canary_single_takes_any)',
+    'cfg(inf_canary_single_uncharged)',
     'cfg(inf_canary_slab_admits_at_cap)',
     'cfg(inf_canary_slab_instance_blind)',
     'cfg(inf_canary_spare_kept_past_suspend)',
@@ -857,6 +919,17 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_strike_at_once)',
     'cfg(inf_canary_strike_goes_on)',
     'cfg(inf_canary_strike_token_reused)',
+    'cfg(inf_canary_subs_gauges_walk)',
+    'cfg(inf_canary_subs_member_scan)',
+    'cfg(inf_canary_subs_mirror_copies)',
+    'cfg(inf_canary_subs_refusal_partial)',
+    'cfg(inf_canary_subs_scan)',
+    'cfg(inf_canary_subs_slice_parks)',
+    'cfg(inf_canary_subs_slice_wakes_all)',
+    'cfg(inf_canary_subs_slice_whole)',
+    'cfg(inf_canary_subs_slice_yields)',
+    'cfg(inf_canary_subs_sweep_sums)',
+    'cfg(inf_canary_subs_unbounded)',
     'cfg(inf_canary_suffix_uncharged)',
     'cfg(inf_canary_swap_dir_believed)',
     'cfg(inf_canary_swap_retry_believed)',
@@ -957,15 +1030,38 @@ undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
-# inf-doc's unit tests walk a 65,535-key intern table, a dictionary walk
-# quadratic in its size: about 39 s unoptimized, 10 s at opt-level 1, and the
-# longest test of its feature set. `test` inherits `dev`, so a test run and
-# `cargo build` stay one build that shares every unit above inf-doc, and a
-# path into target/debug names it (ADR-0204 D3). Debug assertions and overflow
-# checks keep their `dev` values: inf-doc's `build_profile` tests fail in any
-# build of the crate without them. A package of ours given an opt-level here
-# carries the same two tests; review holds that, no gate reads this table.
+# The crates whose code the tests burn CPU in, at opt-level 1. Unoptimized, the
+# workspace's test line held 4,720 s of CPU, one test 200 of them; with these it
+# holds 1,990, and that test 41. The price is the build: after an edit of
+# inf-foundation the line's takes 950 CPU seconds against 365. inf-server stays
+# unoptimized: it would take 360 more off the tests and put 430 on the builds,
+# and building one of its own test binaries after an edit would take five times
+# the CPU.
+# `test` inherits `dev`, so a test run and `cargo build` stay one build that
+# shares every unit, and a path into target/debug names it (ADR-0204 D3). Debug
+# assertions and overflow checks keep their `dev` values: each package of ours
+# here includes tests/build_profile.rs, whose two tests fail in any build of the
+# crate without them, and bins/inf-sim/tests/lanes.rs pairs the tables with the
+# includes.
+[profile.dev.package.inf-alloc]
+opt-level = 1
 [profile.dev.package.inf-doc]
+opt-level = 1
+[profile.dev.package.inf-fabric]
+opt-level = 1
+[profile.dev.package.inf-foundation]
+opt-level = 1
+[profile.dev.package.inf-log]
+opt-level = 1
+[profile.dev.package.inf-runtime]
+opt-level = 1
+[profile.dev.package.inf-sim]
+opt-level = 1
+[profile.dev.package.inf-simd]
+opt-level = 1
+[profile.dev.package.inf-store]
+opt-level = 1
+[profile.dev.package.inf-wire]
 opt-level = 1
 
 # The property tests' generator, in no product build: unoptimized it took two

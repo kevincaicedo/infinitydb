@@ -120,7 +120,7 @@ const BLOCK_LIVESET: u8 = 4;
 /// moves to 0x06+ (ADR-0061). body := ns u32 · entries.
 const BLOCK_BLOBREF: u8 = 5;
 /// Index-sidecar section (v2 only — M4.5-S06, ADR-0073 D1 activates the
-/// reservation, ADR-0078 D2 owns the schema): one converged index's
+/// reservation, ADR-0250 D2 owns the schema): one converged index's
 /// `(typed key bytes, entry_ref)` pairs, strictly ascending, one index
 /// per section, possibly many sections per index. The only *soft*
 /// body class in the file (ADR-0073 D6): the stored CRC folds into the
@@ -140,10 +140,13 @@ const LIVESET_META_LEN: usize = 4;
 pub const LIVESET_ENTRY_LEN: usize = 4 + 8 + 8 + 1;
 /// ns u32, at the head of a blob-ref body.
 const BLOBREF_META_LEN: usize = 4;
-/// Index-sidecar body meta (ADR-0078 D2): ns u32 · index id u32 ·
+/// Index-sidecar body meta (ADR-0250 D2): ns u32 · index id u32 ·
 /// generation u64 · key-encoding version u16 · key scheme u8 · flags u8
-/// · entries_before u64 · total_entries u64.
+/// · entries_before u64 · total_entries u64, and `cut_unix_ms` u64 where
+/// the flags say it is there (ADR-0250 D2).
 const IDXSIDECAR_META_LEN: usize = 4 + 4 + 8 + 2 + 1 + 1 + 8 + 8;
+/// `cut_unix_ms`, behind the meta.
+const IDXSIDECAR_CUT_LEN: usize = 8;
 /// Structural cap on a sidecar key (`ORDERED_KEY_MAX`, restated here —
 /// `inf-log` never sees the tree; the two constants are kept equal by hand: no
 /// test or const assertion compares them).
@@ -157,10 +160,13 @@ const IDXSIDECAR_FLAGS_AT: usize = 4 + 4 + 8 + 2 + 1;
 /// meaningful.
 const IDXSIDECAR_FLAG_FINAL: u8 = 0x01;
 /// `flags` bits 1–3: the maintenance-rules version the pairs were
-/// maintained under (ADR-0078 A2). One definition for writer and reader;
-/// bits 4–7 stay a body-class failure within v1.
+/// maintained under. One definition for writer and reader.
 pub const IDXSIDECAR_RULES_SHIFT: u8 = 1;
 pub const IDXSIDECAR_RULES_MASK: u8 = 0b0000_1110;
+/// `flags` bit 4: `cut_unix_ms` follows the meta (ADR-0250 D2). A reader
+/// that does not know the bit refuses the body and its index is rebuilt.
+/// Bits 5–7 are a body-class failure within v1.
+const IDXSIDECAR_FLAG_CUT: u8 = 0x10;
 
 /// A maintenance-rules version as the sidecar can carry it: three bits.
 /// This crate never learns what the rules are — the store passes its
@@ -173,7 +179,7 @@ pub struct IdxSidecarRules(u8);
 impl IdxSidecarRules {
     /// The largest representable version.
     pub const MAX: u8 = IDXSIDECAR_RULES_MASK >> IDXSIDECAR_RULES_SHIFT;
-    /// What every writer before ADR-0078 A2 emitted: it left the bits
+    /// What every writer before ADR-0250 D2 emitted: it left the bits
     /// zero.
     pub const PRE_A2: IdxSidecarRules = IdxSidecarRules(0);
 
@@ -198,7 +204,7 @@ impl IdxSidecarRules {
         IdxSidecarRules((flags & IDXSIDECAR_RULES_MASK) >> IDXSIDECAR_RULES_SHIFT)
     }
 }
-/// `key_scheme` values (ADR-0078 D2).
+/// `key_scheme` values (ADR-0250 D2).
 const IDXSIDECAR_SCHEME_FIXED8: u8 = 0;
 const IDXSIDECAR_SCHEME_VAR: u8 = 1;
 /// One blob-ref entry: logical addr u48 LE · extent id u64 · value len
@@ -561,12 +567,12 @@ enum SectionClass {
     /// (M4-S17, ADR-0061 D6).
     BlobRefs { ns: u32 },
     /// One converged index's pair stream (tag 0x06) — sections seal at
-    /// every index boundary (M4.5-S06, ADR-0078 D2).
+    /// every index boundary (M4.5-S06, ADR-0250 D2).
     IdxSidecar { ns: u32, index_id: u32, generation: u64 },
 }
 
 /// The writer-facing identity of one index's sidecar stream (M4.5-S06,
-/// ADR-0078 D2): every field lands in every section's body meta, so
+/// ADR-0250 D2): every field lands in every section's body meta, so
 /// sections are independently attributable — the damage policy depends
 /// on it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -578,8 +584,8 @@ pub struct IdxSidecarMeta {
     /// True: `Fixed8` (keys exactly 8 bytes); false: `VarKey`
     /// (length-prefixed, ≤ [`IDXSIDECAR_KEY_MAX`]).
     pub fixed8: bool,
-    /// The maintenance rules the pairs were maintained under (ADR-0078
-    /// A2) — the store's current value; a loader discards any other.
+    /// The maintenance rules the pairs were maintained under (ADR-0250
+    /// D2) — the store's current value; a loader discards any other.
     pub maint_rules: IdxSidecarRules,
 }
 
@@ -610,7 +616,7 @@ pub struct IckStream {
     /// strictly-ascending canon (decode enforces the reader half).
     staged_blob_prev_addr: u64,
     /// The pending sidecar section's first ordinal — the writer half of
-    /// the tag-0x06 contiguity canon (M4.5-S06, ADR-0078 D2).
+    /// the tag-0x06 contiguity canon (M4.5-S06, ADR-0250 D2).
     staged_idx_entries_before: u64,
     /// Last staged sidecar pair — the writer half of the ascending
     /// canon (buffer reused across sections; cleared at first stage).
@@ -926,7 +932,7 @@ impl IckStream {
         self.staged_records += 1;
     }
 
-    /// Appends one index-sidecar pair (M4.5-S06, ADR-0078 D2). One
+    /// Appends one index-sidecar pair (M4.5-S06, ADR-0250 D2). One
     /// index per section: the caller seals at every index boundary.
     /// `ordinal` is the pair's position in the index's whole emission —
     /// the section meta records the first one (`entries_before`) and
@@ -993,12 +999,12 @@ impl IckStream {
         self.staged_records += 1;
         // Deliberately NOT entries_per_ns and (at seal) NOT
         // records_total: 0x06 is the only soft body class — no body
-        // byte may be load-bearing for the file-level audit (ADR-0078
+        // byte may be load-bearing for the file-level audit (ADR-0250
         // D2's footer-accounting deviation).
     }
 
     /// Marks the pending sidecar section as the index's last, recording
-    /// the whole-stream cardinality (ADR-0078 D2). With no pending
+    /// the whole-stream cardinality (ADR-0250 D2). With no pending
     /// section (the boundary landed exactly on a seal, or the tree was
     /// empty) a zero-entry FINAL section is opened — `entry_count == 0`
     /// is legal for tag 0x06 exactly in that configuration.
@@ -1047,11 +1053,14 @@ impl IckStream {
         buf.extend_from_slice(&meta.generation.to_le_bytes());
         buf.extend_from_slice(&meta.key_encoding_version.to_le_bytes());
         buf.push(if meta.fixed8 { IDXSIDECAR_SCHEME_FIXED8 } else { IDXSIDECAR_SCHEME_VAR });
-        // flags: the rules bits now, FINAL patched by `stage_idx_final`.
-        buf.push(meta.maint_rules.to_flag_bits());
+        // flags: the rules bits and the cut now, FINAL patched by
+        // `stage_idx_final`.
+        buf.push(meta.maint_rules.to_flag_bits() | IDXSIDECAR_FLAG_CUT);
         buf.extend_from_slice(&entries_before.to_le_bytes());
         buf.extend_from_slice(&total.to_le_bytes());
         debug_assert_eq!(buf.len(), SECTION_HEADER_LEN + IDXSIDECAR_META_LEN);
+        // `cut_unix_ms`: rows join until the seal, which states it.
+        buf.extend_from_slice(&[0; IDXSIDECAR_CUT_LEN]);
     }
 
     /// Patches FINAL + `total_entries` into the pending section's meta.
@@ -1117,7 +1126,7 @@ impl IckStream {
     }
 
     /// True when `seal_section` may run now. A pending section usually
-    /// holds records, but a zero-entry FINAL sidecar section (ADR-0078
+    /// holds records, but a zero-entry FINAL sidecar section (ADR-0250
     /// D2's empty-tree shape) is a sealable section too — the open
     /// class, not the record count, is the truth.
     #[must_use]
@@ -1130,9 +1139,13 @@ impl IckStream {
     /// block tag follows the staged class (images 0x01, refs 0x03 — the
     /// ns/watermark meta was written at first stage).
     ///
+    /// `wall_unix_ms` is the caller's wall clock now: an index's section
+    /// states it as its cut, and every document whose rows it lacks because
+    /// the document was reaped had died by then (ADR-0250 D10).
+    ///
     /// # Panics
     /// If nothing is staged or a lease is outstanding (`can_seal`).
-    pub fn seal_section(&mut self) -> SectionLease {
+    pub fn seal_section(&mut self, wall_unix_ms: u64) -> SectionLease {
         assert!(self.can_seal(), "seal_section without can_seal");
         let class = self.staged_class.take().expect("can_seal implies a class");
         let buf = &mut self.bufs[self.staging];
@@ -1149,13 +1162,17 @@ impl IckStream {
         };
         buf[1..5].copy_from_slice(&body_len.to_le_bytes());
         buf[5..9].copy_from_slice(&self.staged_records.to_le_bytes());
+        if matches!(class, SectionClass::IdxSidecar { .. }) {
+            let cut_at = SECTION_HEADER_LEN + IDXSIDECAR_META_LEN;
+            buf[cut_at..cut_at + IDXSIDECAR_CUT_LEN].copy_from_slice(&wall_unix_ms.to_le_bytes());
+        }
         let crc = crc32c(buf);
         buf.extend_from_slice(&crc.to_le_bytes());
         self.digest = fold_digest(self.digest, crc);
         self.sections += 1;
         // Sidecar entries stay out of `records_total`: 0x06 is the only
         // soft body class, and its counts must not be load-bearing for
-        // the footer audit (ADR-0078 D2).
+        // the footer audit (ADR-0250 D2).
         if !matches!(class, SectionClass::IdxSidecar { .. }) {
             self.records_total += u64::from(self.staged_records);
         }
@@ -1273,9 +1290,19 @@ pub struct SyncIckWriter<F: SegmentFs> {
     ckpt_id: u64,
     stream: IckStream,
     file: F::File,
+    /// The caller's wall clock: 0 until [`at_wall`](Self::at_wall).
+    wall_unix_ms: u64,
+    /// The wall clock at the first row of the pending index section.
+    #[cfg(inf_canary_sidecar_cut_at_open)]
+    opened_unix_ms: u64,
 }
 
 impl<F: SegmentFs> SyncIckWriter<F> {
+    /// The wall clock the sections sealed from here on state as their cut.
+    pub fn at_wall(&mut self, unix_ms: u64) {
+        self.wall_unix_ms = unix_ms;
+    }
+
     /// Creates `ckpt-{id}.ick.new` in `ckpt_dir` and writes the header.
     ///
     /// # Errors
@@ -1365,7 +1392,16 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         let lease = stream.begin(cell, ckpt_id, begin_lsn, ns_ids);
         file.write_at(lease.offset(), stream.leased_bytes(&lease))?;
         stream.release(lease);
-        Ok(SyncIckWriter { fs, dir: ckpt_dir.to_path_buf(), ckpt_id, stream, file })
+        Ok(SyncIckWriter {
+            fs,
+            dir: ckpt_dir.to_path_buf(),
+            ckpt_id,
+            stream,
+            file,
+            wall_unix_ms: 0,
+            #[cfg(inf_canary_sidecar_cut_at_open)]
+            opened_unix_ms: 0,
+        })
     }
 
     /// Appends one record, sealing + writing the section when it reaches
@@ -1459,7 +1495,7 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         Ok(())
     }
 
-    /// Appends one index-sidecar pair (M4.5-S06, ADR-0078 D2), sealing
+    /// Appends one index-sidecar pair (M4.5-S06, ADR-0250 D2), sealing
     /// the pending section first when it holds another class, index, or
     /// generation.
     ///
@@ -1480,6 +1516,12 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         if self.stream.staged_class.is_some_and(|class| class != key_class) {
             self.write_sealed()?;
         }
+        // The plant: the section states the clock of its first row, and a
+        // document reaped after it is missing behind an earlier cut.
+        #[cfg(inf_canary_sidecar_cut_at_open)]
+        if self.stream.staged_class.is_none() {
+            self.opened_unix_ms = self.wall_unix_ms;
+        }
         self.stream.stage_idx_entry(meta, ordinal, key, entry_ref);
         if self.stream.section_full() {
             self.write_sealed()?;
@@ -1487,7 +1529,7 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         Ok(())
     }
 
-    /// Finalizes an index's sidecar stream (ADR-0078 D2) and seals the
+    /// Finalizes an index's sidecar stream (ADR-0250 D2) and seals the
     /// section — FINAL ends the stream, so nothing else may join it.
     ///
     /// # Errors
@@ -1510,7 +1552,11 @@ impl<F: SegmentFs> SyncIckWriter<F> {
     }
 
     fn write_sealed(&mut self) -> io::Result<()> {
-        let lease = self.stream.seal_section();
+        #[cfg(not(inf_canary_sidecar_cut_at_open))]
+        let wall_unix_ms = self.wall_unix_ms;
+        #[cfg(inf_canary_sidecar_cut_at_open)]
+        let wall_unix_ms = self.opened_unix_ms;
+        let lease = self.stream.seal_section(wall_unix_ms);
         self.file.write_at(lease.offset(), self.stream.leased_bytes(&lease))?;
         self.stream.release(lease);
         Ok(())
@@ -1532,6 +1578,10 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         self.stream.release(lease);
         self.file.sync_data()?;
         drop(self.file);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: none needed: the staged file is synced, and no file has its name"
+        )]
         self.fs.rename(
             &self.dir.join(ick_staging_file_name(self.ckpt_id)),
             &self.dir.join(ick_file_name(self.ckpt_id)),
@@ -2846,7 +2896,52 @@ mod tests {
         assert!(result.is_err(), "non-ascending addresses must panic at stage time");
     }
 
-    /// Index-sidecar sections (tag 0x06, M4.5-S06, ADR-0078 D2/D3/D4):
+    /// An index section states the wall clock of its seal, not of its open:
+    /// what was reaped while it filled was reaped before the cut (ADR-0250
+    /// D10).
+    #[test]
+    fn an_index_section_states_the_clock_it_was_sealed_at() {
+        let (fs, dir) = (MemFs::new(), Path::new("/ckpt"));
+        fs.create_dir_all(dir).unwrap();
+        let begin = Lsn::new(crate::lsn::SegmentId(1), 64);
+        let mut w = SyncIckWriter::create_v2(fs.clone(), dir, &small_cfg(), 0, 15, begin, &[16])
+            .expect("create v2");
+        let meta = IdxSidecarMeta {
+            ns: 16,
+            index_id: 1,
+            generation: 1,
+            key_encoding_version: 1,
+            fixed8: true,
+            maint_rules: TEST_RULES,
+        };
+        // Two pairs fill a section: opened at 100, sealed at 200.
+        for (ordinal, wall_ms) in [(0u64, 100), (1, 200), (2, 300)] {
+            w.at_wall(wall_ms);
+            w.append_idx_entry(&meta, ordinal, &ordinal.to_be_bytes(), 7).expect("a pair");
+        }
+        w.at_wall(400);
+        w.append_idx_final(&meta, 3).expect("final");
+        w.finish().expect("finish");
+        let mut cuts = Vec::new();
+        read_ick_hybrid(
+            &fs,
+            &dir.join(ick_file_name(15)),
+            IckReaderConfig::default(),
+            |_| Ok::<(), ()>(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |step| {
+                let IckIdxSidecarStep::Section(section) = step else { panic!("damaged") };
+                cuts.push((section.len(), section.cut_unix_ms));
+                Ok(())
+            },
+        )
+        .expect("the file");
+        assert_eq!(cuts, [(2, Some(200)), (1, Some(400))]);
+    }
+
+    /// Index-sidecar sections (tag 0x06, M4.5-S06, ADR-0250 D2/D3/D4):
     /// exact multi-section round trip across both key schemes plus the
     /// zero-entry FINAL shape; the footer-accounting exemption
     /// (`records_total` and the per-ns presize counts both untouched);
@@ -2910,7 +3005,7 @@ mod tests {
         }
         w.append_idx_final(&idx_b, want_b.len() as u64).expect("idx final");
         // Index C: the empty converged tree — exactly one zero-entry
-        // FINAL section (ADR-0078 D2).
+        // FINAL section (ADR-0250 D2).
         let idx_c = IdxSidecarMeta {
             ns: 17,
             index_id: 3,
@@ -2921,7 +3016,7 @@ mod tests {
         };
         w.append_idx_final(&idx_c, 0).expect("empty final");
         let summary = w.finish().expect("finish");
-        assert_eq!(summary.records, 3, "sidecar pairs stay out of records_total (ADR-0078 D2)");
+        assert_eq!(summary.records, 3, "sidecar pairs stay out of records_total (ADR-0250 D2)");
         assert_eq!(
             summary.entries_per_ns,
             vec![(16, 3)],
@@ -3004,7 +3099,7 @@ mod tests {
             IckApplyError::Read(IckReadError::IdxSidecarSectionUnsupported { .. })
         ));
 
-        // Soft damage (ADR-0078 D4): a flipped entry byte fails the
+        // Soft damage (ADR-0250 D4): a flipped entry byte fails the
         // section CRC — delivered as Damaged, and the load *continues*
         // to a clean footer (the digest folds the stored CRC).
         let image = fs.contents(&path).expect("image");
@@ -3037,7 +3132,8 @@ mod tests {
             (result.map(|_| ()), sections, damaged)
         };
         let mut body_damaged = image.clone();
-        body_damaged[sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN + 3] ^= 0x40;
+        body_damaged[sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN + IDXSIDECAR_CUT_LEN + 3] ^=
+            0x40;
         let (result, sections, damaged) = load_with(body_damaged);
         result.expect("body damage never refuses the boot (L2)");
         assert_eq!(damaged, 1, "the damaged section is counted");
@@ -3049,7 +3145,7 @@ mod tests {
         // writer can, so every checksum is made consistent). The canon
         // audit, not any CRC, must catch it.
         let mut canon_damaged = image.clone();
-        let entry0 = sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN;
+        let entry0 = sec_at + SECTION_HEADER_LEN + IDXSIDECAR_META_LEN + IDXSIDECAR_CUT_LEN;
         let first: [u8; 16] = canon_damaged[entry0..entry0 + 16].try_into().unwrap();
         canon_damaged[entry0 + 16..entry0 + 32].copy_from_slice(&first);
         let crc_at = sec_at + SECTION_HEADER_LEN + body_len;
@@ -3214,11 +3310,11 @@ mod tests {
         let lease = stream.begin(0, 1, Lsn::new(crate::lsn::SegmentId(0), 0), &[16, 17]);
         stream.release(lease);
         stream.stage_record(&RecordView::StringPostImage { ns: NsId(16), key: b"k", value: b"v" });
-        let lease = stream.seal_section();
+        let lease = stream.seal_section(0);
         stream.release(lease);
         // Another namespace's ref is fine after the image...
         stream.stage_addr_ref(17, 100, 0x1, 0);
-        let lease = stream.seal_section();
+        let lease = stream.seal_section(0);
         stream.release(lease);
         // ...the imaged namespace's is not.
         stream.stage_addr_ref(16, 100, 0x1, 0);

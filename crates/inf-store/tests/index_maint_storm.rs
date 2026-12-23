@@ -633,6 +633,15 @@ fn skip_taxonomy_is_counted() {
     assert_eq!(name.skipped_sparse, 1, "null is sparse-absent");
     let qty = ks.idx_counters(ns, IndexId(3)).expect("counters");
     assert_eq!(qty.skipped_inexact, 1, "3.5 does not admit into i64");
+    let boxed = parse(r#"{"price":1.5,"name":{"n":1},"qty":[2],"tags":[["t"]]}"#);
+    bracketed(&mut ks, ns, &[b"doc:boxed".as_slice()], None, |s| {
+        let boxed = CanonicalDoc::validate(&boxed).expect("canonical fixture");
+        s.json_set(b"doc:boxed", &boxed, Default::default(), now).expect("set")
+    });
+    for (id, skipped) in [(2, 2), (3, 1), (4, 1)] {
+        let counters = ks.idx_counters(ns, IndexId(id)).expect("counters");
+        assert_eq!(counters.skipped_sparse, skipped, "index {id}: a container is sparse");
+    }
     let total = ks.idx_counters_total();
     assert_eq!(total.skipped_inexact, 2);
     assert!(total.maint_inserts > 0);
@@ -763,9 +772,9 @@ fn replay_maintenance_matches_live() {
     });
     bracketed(&mut live, ns, &[b"k2".as_slice()], None, |s| s.del(b"k2", now));
     // Replay side: the same history as DocFull/Delete records, dial
-    // armed Strict (rebuild-from-scratch replay).
+    // armed as a tail's, over trees converged here.
     let mut replayed = durable_fixture(ns);
-    replayed.idx_set_replay_maintenance(ns, Some(inf_store::MaintMode::Strict));
+    replayed.idx_set_replay_for_tests(ns, inf_store::IndexReplay::Tail);
     let mut version = 0u32;
     for (key, json) in docs {
         version += 1;
@@ -811,6 +820,102 @@ fn replay_maintenance_matches_live() {
             tree_entries(&cold, ns, IndexId(id)).is_empty(),
             "unarmed replay leaves index {id} to the S05 rebuild"
         );
+    }
+}
+
+/// Replay of a log an earlier build carried across a restart (ADR-0043 A1.3)
+/// keeps every tree at what its document holds: the version moved on alone,
+/// the patch applied beside the dropped one, and the one that changes nothing.
+#[test]
+fn replay_of_an_earlier_builds_log_keeps_every_entry() {
+    use inf_doc::apply::{ApplyOp, Number};
+    use inf_log::{DocLineage, RecordView};
+    use inf_store::{IndexReplay, WallAnchor};
+
+    let ns = NsId(16);
+    let now = Nanos(1_000_000_000);
+    let anchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
+    let before = parse(r#"{"price":1.5,"name":"a","qty":1,"tags":["t"]}"#);
+    let named = parse(r#""b""#)[inf_doc::HEADER_LEN..].to_vec();
+    let add = ApplyOp::NumIncrBy(Number::I64(1));
+    let name = ApplyOp::SetReplace { fragment: &named };
+    // Each patch: its life, the version it names, its path and operation; then
+    // the document they leave, and what the boot met.
+    type Patch<'a> = (u32, u32, &'a str, &'a ApplyOp<'a>);
+    let rows: [(&[Patch<'_>], &str, [u64; 3]); 3] = [
+        (&[(2, 6, "$.qty", &add)], r#"{"price":1.5,"name":"a","qty":2,"tags":["t"]}"#, [1, 0, 0]),
+        (
+            &[(1, 5, "$.name", &name), (2, 6, "$.qty", &add)],
+            r#"{"price":1.5,"name":"b","qty":2,"tags":["t"]}"#,
+            [0, 1, 0],
+        ),
+        (
+            &[(1, 5, "$.qty", &ApplyOp::Del), (2, 6, "$.qty", &add), (2, 7, "$.name", &name)],
+            r#"{"price":1.5,"name":"b","tags":["t"]}"#,
+            [0, 1, 1],
+        ),
+    ];
+    for (patches, after, met) in rows {
+        let armed = || {
+            let mut ks = durable_fixture(ns);
+            ks.idx_set_replay_for_tests(ns, IndexReplay::Tail);
+            ks
+        };
+        let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
+            inf_store::drive_record(ks, record, now, anchor, &mut NoSpill, u64::MAX)
+                .expect("replay");
+        };
+        let (key, lineage) = (&b"k1"[..], DocLineage::FIRST);
+        let mut replayed = armed();
+        replayed.replay_frame(1);
+        drive(&mut replayed, &RecordView::DocFull { ns, key, lineage, version: 5, idoc: &before });
+        drive(&mut replayed, &RecordView::ExpireAt { ns, at_unix_ms: 3_600_000, key });
+        let mut post_len = before.len() as u32;
+        for &(life, base_version, path, op) in patches {
+            replayed.replay_frame(life);
+            let mut operand = Vec::new();
+            let opcode = inf_doc::encode_apply_op(op, &mut operand) as u8;
+            // The one witness this build asks for here: the first patch's.
+            if base_version == 5 {
+                let mut meter = EntryMeter::new();
+                let applied = inf_doc::apply::apply(
+                    &inf_doc::TapeDoc::from_validated_bytes(&before),
+                    &compile(path.as_bytes()).expect("path"),
+                    op,
+                    &EvalLimits { max_matches: 1 },
+                    inf_doc::DocLimits::new(inf_doc::limits::DEPTH_MAX, 1 << 20),
+                    &mut meter,
+                );
+                post_len =
+                    applied.expect("fits").document.expect("changes").as_bytes().len() as u32;
+            }
+            drive(
+                &mut replayed,
+                &RecordView::DocDelta {
+                    ns,
+                    key,
+                    lineage,
+                    base_version,
+                    match_count: 1,
+                    post_len,
+                    opcode,
+                    program: compile(path.as_bytes()).expect("path").as_bytes(),
+                    operand: &operand,
+                },
+            );
+        }
+        let said = replayed.replay_findings();
+        assert_eq!([said.rebased_docs, said.merged_docs, said.unfit_deltas], met, "{after}");
+        let mut wanted = armed();
+        let idoc = parse(after);
+        drive(&mut wanted, &RecordView::DocFull { ns, key, lineage, version: 9, idoc: &idoc });
+        for &(id, ..) in INDEXES {
+            assert_eq!(
+                tree_entries(&replayed, ns, IndexId(id)),
+                tree_entries(&wanted, ns, IndexId(id)),
+                "index {id} of {after}"
+            );
+        }
     }
 }
 

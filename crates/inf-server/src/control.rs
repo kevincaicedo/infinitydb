@@ -43,7 +43,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 // denylist-allow: the cell->control DDL channel (ADR-0015 D3), drained on this thread only.
 use std::sync::mpsc;
 
@@ -56,16 +56,16 @@ use inf_foundation::issue::{
     Partition, PartitionRefused, RequestWord,
 };
 use inf_foundation::{CellCount, CellId};
+use inf_log::fs::DueUnlink;
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
-use inf_log::meta::read_meta;
 use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::ddl::{
     self, AnswerSlot, CatalogEpochs, CatalogWord, CreatePersisted, DdlRefusal, DdlVerdict,
     DropPersisted, Requested, SetPersisted, TieredHeld, TombstoneHeld,
 };
 use inf_store::{
-    FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode, NsSpec,
-    ReadinessDelta,
+    DurableCatalog, FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode,
+    NsSpec, ReadinessDelta,
 };
 use inf_wire::{Domain, Refusal};
 
@@ -76,308 +76,6 @@ use crate::tier_retire::{
     BootReservation, CellPart, CellWake, DetachedTier, FinalClose, RetireWorker, TierBoot,
     TierLifetimeBoot, TierShared, WorkerInbox,
 };
-
-/// Recycled-life residue recovery proved at boot (M4.5-S39b, ADR-0090
-/// D2/D4 as amended): how many segments ended their data at a foreign-
-/// segment frame and how many slacks the audit classified as recycled
-/// residue. Zero on every log that never recycled.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecoveredResidue {
-    pub segment_residue_stops: u64,
-    pub recycled_residue_slacks: u64,
-    /// Slacks the audit classified as a discarded life's residue by
-    /// epoch (ADR-0031 D5 as amended) — each one lifted a residue stop,
-    /// so the segments beyond it replayed as the live log. The DST's
-    /// observable for the lift regime (review 2026-08-30, F-L14-01).
-    pub stale_residue_slacks: u64,
-}
-
-/// One cell's boot-recovery slot on the [`RecoveryBoard`] (M2-S15).
-/// Single writer (the owning cell, relaxed stores); readers are the
-/// control thread's progress printer and any cell's `INFO persistence`
-/// aggregation. Control-plane observability, not shared data-plane state
-/// (the L1 carve-out class the park board documents).
-#[derive(Debug, Default)]
-pub struct CellRecoverySlot {
-    /// 0 = recovering, 1 = ready (recovery complete, cell serving).
-    state: AtomicU8,
-    bytes_total: AtomicU64,
-    bytes_done: AtomicU64,
-    segments_total: AtomicU64,
-    segments_done: AtomicU64,
-    /// Records recovered (checkpoint + tail) — the ready log line.
-    records: AtomicU64,
-    /// Packed torn-truncation LSN + 1 (0 = no torn tail) for the boot line.
-    torn_at: AtomicU64,
-    /// M4.5-S39b (ADR-0090 D2 as amended): recycled-life residue the
-    /// audit proved — replay ends at a foreign-segment frame, slacks
-    /// classified as recycled residue. The boot line and `INFO
-    /// persistence` (`recover_segment_residue_stops`,
-    /// `recover_recycled_residue_slacks`) carry them.
-    segment_residue_stops: AtomicU64,
-    recycled_residue_slacks: AtomicU64,
-    stale_residue_slacks: AtomicU64,
-    /// ADR-0103 D4: tail records skipped for an id no drop tombstone
-    /// explains — the C14 verifier (zero on every honest boot).
-    skipped_unknown_ns: AtomicU64,
-    /// M4.5-S39d: the boot's per-phase loop-clock time (ns, pipeline
-    /// order: start, checkpoint, replay, audit, finish) and the bytes the
-    /// checkpoint, replay and audit phases read — the boot line's
-    /// decomposition.
-    phase_ns: [AtomicU64; 5],
-    phase_bytes: [AtomicU64; 3],
-    /// ADR-0174 D6: this cell's boot replay of its tiered namespaces, in
-    /// [`TierReplayStats::FIELDS`](crate::recover::TierReplayStats::FIELDS)
-    /// order — `INFO persistence` renders the node fold.
-    tier_replay: [AtomicU64; crate::recover::TIER_REPLAY_FIELDS],
-    /// ADR-0174 A1.2: this cell's step facts — the largest work one step
-    /// did and the liveness counters — in
-    /// [`StepFacts::FIELDS`](crate::recover::StepFacts::FIELDS) order.
-    step_facts: [AtomicU64; crate::recover::STEP_FACT_FIELDS],
-    /// Recovery phase about to run (M2.5-S01): published *before* each
-    /// step so a step stalled inside the kernel names itself — the
-    /// ADR-0022 D7 wedge was invisible precisely because nothing was
-    /// published around the blocking section. 0 = not started; codes per
-    /// `Recovery::phase_code`.
-    phase: AtomicU8,
-}
-
-impl CellRecoverySlot {
-    /// Publishes one progress sample (owning cell only).
-    pub fn publish(&self, bytes_done: u64, bytes_total: u64, segs_done: u64, segs_total: u64) {
-        self.bytes_done.store(bytes_done, Ordering::Relaxed);
-        self.bytes_total.store(bytes_total, Ordering::Relaxed);
-        self.segments_done.store(segs_done, Ordering::Relaxed);
-        self.segments_total.store(segs_total, Ordering::Relaxed);
-    }
-
-    /// Marks this cell recovered (owning cell only, once).
-    pub fn mark_ready(
-        &self,
-        records: u64,
-        torn_truncated_at: Option<inf_log::Lsn>,
-        residue: RecoveredResidue,
-        phases: crate::recover::RecoverPhases,
-        skipped_unknown_ns: u64,
-    ) {
-        debug_assert_eq!(self.state.load(Ordering::Relaxed), 0, "mark_ready called twice");
-        self.records.store(records, Ordering::Relaxed);
-        self.skipped_unknown_ns.store(skipped_unknown_ns, Ordering::Relaxed);
-        self.torn_at.store(torn_truncated_at.map_or(0, |lsn| lsn.to_u64() + 1), Ordering::Relaxed);
-        self.segment_residue_stops.store(residue.segment_residue_stops, Ordering::Relaxed);
-        self.recycled_residue_slacks.store(residue.recycled_residue_slacks, Ordering::Relaxed);
-        self.stale_residue_slacks.store(residue.stale_residue_slacks, Ordering::Relaxed);
-        for (slot, ns) in self.phase_ns.iter().zip(phases.phase_ns()) {
-            slot.store(ns, Ordering::Relaxed);
-        }
-        for (slot, bytes) in self.phase_bytes.iter().zip([
-            phases.ckpt_bytes,
-            phases.replay_bytes,
-            phases.audit_bytes,
-        ]) {
-            slot.store(bytes, Ordering::Relaxed);
-        }
-        self.state.store(1, Ordering::Release);
-    }
-
-    /// Publishes this cell's tiered boot replay facts (owning cell, once,
-    /// before [`mark_ready`](Self::mark_ready), whose release store makes
-    /// them visible to a reader that saw the cell ready).
-    pub fn publish_tier_replay(&self, stats: crate::recover::TierReplayStats) {
-        for (slot, value) in self.tier_replay.iter().zip(stats.to_array()) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
-
-    /// Publishes this cell's step facts (owning cell, once, before
-    /// [`mark_ready`](Self::mark_ready), as the tiered facts are).
-    pub fn publish_step_facts(&self, facts: crate::recover::StepFacts) {
-        for (slot, value) in self.step_facts.iter().zip(facts.to_array()) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
-
-    /// This cell's step facts, valid once ready.
-    pub fn step_facts(&self) -> crate::recover::StepFacts {
-        crate::recover::StepFacts::from_array(std::array::from_fn(|i| {
-            self.step_facts[i].load(Ordering::Relaxed)
-        }))
-    }
-
-    /// This cell's tiered boot replay facts, valid once ready.
-    pub fn tier_replay(&self) -> crate::recover::TierReplayStats {
-        crate::recover::TierReplayStats::from_array(std::array::from_fn(|i| {
-            self.tier_replay[i].load(Ordering::Relaxed)
-        }))
-    }
-
-    /// The boot's phase decomposition (M4.5-S39d), valid once ready:
-    /// `(phase_ns in pipeline order, [ckpt, replay, audit] bytes)`.
-    pub fn phases(&self) -> ([u64; 5], [u64; 3]) {
-        (
-            std::array::from_fn(|i| self.phase_ns[i].load(Ordering::Relaxed)),
-            std::array::from_fn(|i| self.phase_bytes[i].load(Ordering::Relaxed)),
-        )
-    }
-
-    /// Tail records this boot skipped for a namespace id no tombstone
-    /// explains (ADR-0103 D4), valid once ready.
-    pub fn records_skipped_unknown_ns(&self) -> u64 {
-        self.skipped_unknown_ns.load(Ordering::Relaxed)
-    }
-
-    /// The recycled-residue facts of this cell's boot (ADR-0090 D4).
-    pub fn residue(&self) -> RecoveredResidue {
-        RecoveredResidue {
-            segment_residue_stops: self.segment_residue_stops.load(Ordering::Relaxed),
-            recycled_residue_slacks: self.recycled_residue_slacks.load(Ordering::Relaxed),
-            stale_residue_slacks: self.stale_residue_slacks.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Publishes the phase the next recovery step will run (owning cell).
-    pub fn publish_phase(&self, code: u8) {
-        self.phase.store(code, Ordering::Relaxed);
-    }
-
-    /// Last published phase code (0 = recovery never stepped).
-    pub fn phase(&self) -> u8 {
-        self.phase.load(Ordering::Relaxed)
-    }
-
-    /// Human name for a phase code — the stuck-cell narration. Codes
-    /// 1–6 are `Recovery::phase_code`; 10+ are the assembly's setup
-    /// steps, labels rather than boot order (published by `cell_main` so a
-    /// pre-loop stall names itself — the 500-cycle storm caught that class).
-    #[must_use]
-    pub fn phase_name(code: u8) -> &'static str {
-        match code {
-            0 => "spawned",
-            1 => "start",
-            2 => "checkpoint",
-            3 => "replay",
-            4 => "audit",
-            5 => "finish",
-            6 => "complete",
-            10 => "setup:listen",
-            11 => "setup:pool",
-            12 => "setup:driver",
-            13 => "setup:register",
-            14 => "setup:keyspace",
-            15 => "setup:plane",
-            16 => "setup:loop",
-            17 => "setup:ring-barrier",
-            _ => "unknown",
-        }
-    }
-
-    pub fn ready(&self) -> bool {
-        self.state.load(Ordering::Acquire) == 1
-    }
-
-    pub fn bytes(&self) -> (u64, u64) {
-        (self.bytes_done.load(Ordering::Relaxed), self.bytes_total.load(Ordering::Relaxed))
-    }
-
-    pub fn segments(&self) -> (u64, u64) {
-        (self.segments_done.load(Ordering::Relaxed), self.segments_total.load(Ordering::Relaxed))
-    }
-
-    /// Records recovered (checkpoint + tail), valid once [`ready`](Self::ready).
-    pub fn records(&self) -> u64 {
-        self.records.load(Ordering::Relaxed)
-    }
-
-    /// `Some(lsn)` when this cell truncated a torn final write (M2-S14).
-    pub fn torn_truncated_at(&self) -> Option<inf_log::Lsn> {
-        match self.torn_at.load(Ordering::Relaxed) {
-            0 => None,
-            packed => Some(inf_log::Lsn::from_u64(packed - 1)),
-        }
-    }
-}
-
-/// Node-wide boot-recovery progress (M2-S15): one slot per cell, created
-/// before any cell thread spawns. `-LOADING` gates on [`all_ready`]
-/// (Redis semantics: the node loads until *every* cell is live); `INFO
-/// persistence` and the control thread's progress lines aggregate it.
-///
-/// [`all_ready`]: RecoveryBoard::all_ready
-#[derive(Debug)]
-pub struct RecoveryBoard {
-    cells: Vec<CellRecoverySlot>,
-    /// Unix ms at board creation (boot start) — `loading_start_time`/ETA.
-    start_unix_ms: u64,
-}
-
-impl RecoveryBoard {
-    #[must_use]
-    pub fn new(cells: u16, start_unix_ms: u64) -> RecoveryBoard {
-        RecoveryBoard {
-            cells: (0..cells).map(|_| CellRecoverySlot::default()).collect(),
-            start_unix_ms,
-        }
-    }
-
-    /// This cell's slot (single writer: the owning cell).
-    ///
-    /// # Panics
-    /// Out-of-range cell id (assembly bug).
-    #[must_use]
-    pub fn slot(&self, cell: u16) -> &CellRecoverySlot {
-        &self.cells[usize::from(cell)]
-    }
-
-    /// True once every cell finished recovery — the `-LOADING` gate drops.
-    #[must_use]
-    pub fn all_ready(&self) -> bool {
-        self.cells.iter().all(CellRecoverySlot::ready)
-    }
-
-    #[must_use]
-    pub fn ready_cells(&self) -> u64 {
-        self.cells.iter().filter(|slot| slot.ready()).count() as u64
-    }
-
-    #[must_use]
-    pub fn cell_count(&self) -> u64 {
-        self.cells.len() as u64
-    }
-
-    /// The node fold of the cells' tiered boot replay facts (ADR-0174
-    /// D6): counters summed, the step-charge gauge the largest — valid
-    /// once [`all_ready`](Self::all_ready). Bound: one pass over the cells.
-    #[must_use]
-    pub fn tier_replay_totals(&self) -> crate::recover::TierReplayStats {
-        self.cells.iter().fold(crate::recover::TierReplayStats::default(), |total, slot| {
-            total.fold(slot.tier_replay())
-        })
-    }
-
-    /// The node fold of the cells' step facts (ADR-0174 A1.2): the work
-    /// gauge the largest, the counters summed — valid once
-    /// [`all_ready`](Self::all_ready). Bound: one pass over the cells.
-    #[must_use]
-    pub fn step_facts_totals(&self) -> crate::recover::StepFacts {
-        self.cells
-            .iter()
-            .fold(crate::recover::StepFacts::default(), |total, slot| total.fold(slot.step_facts()))
-    }
-
-    /// Aggregate (done, total) bytes across cells.
-    #[must_use]
-    pub fn bytes(&self) -> (u64, u64) {
-        self.cells.iter().fold((0, 0), |(d, t), slot| {
-            let (done, total) = slot.bytes();
-            (d + done, t + total)
-        })
-    }
-
-    #[must_use]
-    pub fn start_unix_ms(&self) -> u64 {
-        self.start_unix_ms
-    }
-}
 
 /// One cell's checkpoint request/publication slot (M2-S20, ADR-0021 D6).
 /// Same L1 control-plane carve-out class as the recovery board: the
@@ -1634,7 +1332,7 @@ pub(crate) enum ControlMsg {
     /// on the loop. The named file is already outside every recovery
     /// unit (below the durable manifest's floor / not the named `.ick`),
     /// so any thread may delete it; failure is re-collected by boot GC.
-    Unlink(PathBuf),
+    Unlink(DueUnlink),
     /// The canary's wake as a message: the bell rings into this channel
     /// instead of the worker's own wake.
     #[cfg(inf_canary_retire_bell_in_channel)]
@@ -2139,10 +1837,10 @@ impl ControlHandle {
         self.requests_sent.load(Ordering::Relaxed)
     }
     /// Delegates one blocking unlink to the control thread (M2-S11/S12).
-    /// Non-blocking: `false` = queue full — the caller keeps the path and
+    /// Non-blocking: `false` = queue full — the caller keeps the file and
     /// retries next MAINTAIN slice (bounded local queue, never a stall).
-    pub fn request_unlink(&self, path: PathBuf) -> bool {
-        self.sender.try_post(ControlMsg::Unlink(path))
+    pub fn request_unlink(&self, due: DueUnlink) -> bool {
+        self.sender.try_post(ControlMsg::Unlink(due))
     }
 
     /// True once the writer has answered every request numbered at or
@@ -2219,29 +1917,6 @@ impl ControlHandle {
     pub fn take_tier_receipts(&self, cell: u16) -> Option<ReceiptWriter> {
         ReceiptBoard::writer(&self.tier.receipts, cell)
     }
-}
-
-/// Reads the catalog at boot (`None` = fresh node). Corruption is a typed
-/// error — the node must refuse to start, never guess.
-pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
-    load_catalog_from(&StdSegmentFs, data_dir)
-}
-
-/// [`load_catalog`] over an injected filesystem tier (M2-S19: the sim
-/// boots its catalog from the `SimDisk` surviving image).
-///
-/// # Errors
-/// Envelope or schema corruption — fail-stop, never guess.
-pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
-    fs: &F,
-    data_dir: &Path,
-) -> std::io::Result<Option<NsCatalog>> {
-    let Some(payload) = read_meta(fs, data_dir)? else {
-        return Ok(None);
-    };
-    NsCatalog::decode(&payload)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// The catalog writer (ADR-0189 D3): `META`'s single writer and the
@@ -2661,8 +2336,12 @@ impl ControlInbox {
                     self.writer.readiness(batch, fs, data_dir)?;
                 }
                 ControlMsg::Notice(notice) => self.writer.notice(notice),
-                ControlMsg::Unlink(path) => {
-                    let _ = fs.remove_file(&path);
+                ControlMsg::Unlink(due) => {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "unlink: the job: whoever made it names the receipt"
+                    )]
+                    let _ = fs.remove_file(due.path());
                 }
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => {}
@@ -2742,7 +2421,7 @@ impl ControlHandle {
     where
         F::File: FinalClose,
     {
-        ControlHandle::detached_in::<F>(None, CkptSpace::full(cells), start_unix_ms)
+        ControlHandle::detached_of::<F>(None, CkptSpace::full(cells), start_unix_ms)
     }
 
     /// A detached control plane seeded from a recovered catalog (the
@@ -2752,7 +2431,7 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_with_catalog<F: SegmentFs>(
-        seed: Option<&NsCatalog>,
+        seed: &DurableCatalog,
         cells: CellCount,
         start_unix_ms: u64,
     ) -> Result<DetachedControl<F::File>, ControlBootRefused>
@@ -2768,6 +2447,17 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_in<F: SegmentFs>(
+        seed: &DurableCatalog,
+        space: CkptSpace,
+        start_unix_ms: u64,
+    ) -> Result<DetachedControl<F::File>, ControlBootRefused>
+    where
+        F::File: FinalClose,
+    {
+        ControlHandle::detached_of::<F>(seed.found(), space, start_unix_ms)
+    }
+
+    fn detached_of<F: SegmentFs>(
         seed: Option<&NsCatalog>,
         space: CkptSpace,
         start_unix_ms: u64,
@@ -2913,6 +2603,8 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
     }
 }
 
+mod boot;
+pub use boot::{load_catalog, load_catalog_from};
 mod commit;
 mod index;
 use index::{ControlQueue, IndexCounters, IndexRequest};
@@ -2920,7 +2612,9 @@ pub use index::{IndexGenerationReservation, IndexIdReservation};
 #[cfg(test)]
 #[path = "index_writer_tests.rs"]
 mod index_writer_tests;
+mod recovery_board;
 mod runner;
+pub use recovery_board::{CellRecoverySlot, RecoveredResidue, RecoveredTail, RecoveryBoard};
 pub use runner::spawn_in;
 
 /// Spawns the control thread over the cells' file system `fs`, which its
@@ -2938,7 +2632,7 @@ pub use runner::spawn_in;
 pub fn spawn<F: SegmentFs + Send + 'static>(
     fs: F,
     data_dir: PathBuf,
-    seed: Option<&NsCatalog>,
+    seed: &DurableCatalog,
     cells: CellCount,
     start_unix_ms: u64,
     cell_wake: Option<CellWake>,
@@ -2982,11 +2676,12 @@ fn handle_msg(
             swap_or_stop(writer.readiness(batch, &StdSegmentFs, data_dir));
         }
         ControlMsg::Notice(notice) => writer.notice(notice),
-        ControlMsg::Unlink(path) => {
+        ControlMsg::Unlink(due) => {
+            let path = due.path();
             // Never fatal: the file is outside every recovery
             // unit; a survivor is re-collected at boot.
             #[allow(clippy::disallowed_methods, reason = "control-thread: retired file unlink")]
-            if let Err(err) = std::fs::remove_file(&path)
+            if let Err(err) = std::fs::remove_file(path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
                 say(format!("control: unlink {} failed: {err}", path.display()));
@@ -3683,7 +3378,7 @@ mod tests {
     fn ckpt_issue_at_u64_max_never_repeats() {
         let space = CkptSpace::with_headroom(cells(2), headroom(2)).expect("fits");
         let (handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         assert_eq!(handle.ckpt_last_issued(), u64::MAX - (3 * 2 + 2), "(N + 1)·h + N below");
         let mut ledger = BTreeSet::new();
         let mut previous = handle.ckpt_last_issued();
@@ -3754,7 +3449,7 @@ mod tests {
     fn one_exhausted_quota_leaves_the_others_reserving() {
         let space = CkptSpace::with_headroom(cells(2), headroom(1)).expect("fits");
         let (_handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         let mut quotas = issuers.cells.into_iter().map(|issuer| issuer.quota);
         let (mut first, mut second) = (quotas.next().expect("cell 0"), quotas.next().expect("1"));
         assert!(first.request(CkptTarget::All).is_ok());

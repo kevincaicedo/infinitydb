@@ -4,8 +4,8 @@
 //! A1.1): a stream opens each reply at its end, an owned reply at 0.
 
 use crate::{
-    ErrorPassthrough, OpenReply, OwnedReply, Protocol, ReplyOutcome, ReplyStream, RespWriter,
-    SuccessView, ZeroByteReply,
+    ErrorPassthrough, OpenReply, OwnedReply, Protocol, ReplyBlocks, ReplyOutcome, ReplyStream,
+    RespWriter, SuccessView, ZeroByteReply,
 };
 
 /// A stream holding one `+OK` reply, for the rows that open a reply past
@@ -105,19 +105,20 @@ fn discard_empties_the_stream_and_the_next_reply_opens_at_zero() {
 }
 
 #[test]
-fn consume_drops_sent_bytes_and_emit_queues_a_closed_reply() {
-    let mut stream = stream_after_ok();
+fn a_send_drops_sent_bytes_and_emit_queues_a_closed_reply() {
+    let mut blocks = ReplyBlocks::new();
+    RespWriter::new(blocks.open(), Protocol::Resp2).simple("OK");
     let mut closed = OpenReply::new(Vec::new());
     RespWriter::new(closed.reply(), Protocol::Resp2).error("ERR queued");
-    stream.emit(&closed.finish());
-    assert_eq!(stream.as_bytes(), b"+OK\r\n-ERR queued\r\n");
-    stream.consume(5);
-    assert_eq!(stream.as_bytes(), b"-ERR queued\r\n", "the sent prefix is gone");
-    assert_eq!(stream.len(), 13);
-    let reply = stream.open();
+    blocks.emit(&closed.finish());
+    assert_eq!(blocks.unsent(), b"+OK\r\n-ERR queued\r\n");
+    blocks.sent(5);
+    assert_eq!(blocks.unsent(), b"-ERR queued\r\n", "the sent prefix is gone");
+    assert_eq!(blocks.len(), 13);
+    let reply = blocks.open();
     assert_eq!(reply.outcome(), ReplyOutcome::Success, "an emitted error is not the next reply's");
     RespWriter::new(reply, Protocol::Resp2).simple("OK");
-    assert_eq!(stream.into_vec(), b"-ERR queued\r\n+OK\r\n");
+    assert_eq!(blocks.unsent(), b"-ERR queued\r\n+OK\r\n");
 }
 
 #[test]

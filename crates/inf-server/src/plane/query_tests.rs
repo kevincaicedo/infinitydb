@@ -448,12 +448,13 @@ fn a_leg_with_its_limit_spent_or_passed_is_stuck_not_unlimited() {
     assert_eq!(none.leg(None, u32::MAX).map(limit_of).ok(), Some(None), "no LIMIT stays none");
 }
 
-/// One failure of each rank, 0 to 3.
+/// One failure of each rank, 0 to 4.
 fn of_rank(rank: u8) -> QlFailure {
     match rank {
         0 => QlFailure::Refused(LegRefusal::CapacityBusy),
         1 => QlFailure::Refused(LegRefusal::LimitReached),
-        2 => QlFailure::Refused(LegRefusal::Unbound),
+        2 => QlFailure::Refused(LegRefusal::NotReady),
+        3 => QlFailure::Refused(LegRefusal::Unbound),
         _ => QlFailure::LegInternal,
     }
 }
@@ -469,8 +470,8 @@ fn exhausted(cell: u16) -> Option<Result<LegPage, QlFailure>> {
 /// plant `inf_canary_ql_round_rank_first` keeps the first failure: red.
 #[test]
 fn a_refused_round_answers_its_highest_rank_first_in_cell_order() {
-    for first in 0..=3u8 {
-        for second in 0..=3u8 {
+    for first in 0..=4u8 {
+        for second in 0..=4u8 {
             let answers = vec![Some(Err(of_rank(first))), exhausted(1), Some(Err(of_rank(second)))];
             let kept = fold(answers, &mut |_| {}).expect_err("a refused round");
             assert_eq!(kept.rank(), first.max(second), "ranks {first}, {second}");
@@ -555,11 +556,12 @@ const BY_V: IndexId = IndexId(1);
 /// A three-cell rig whose `docs` namespace holds `{"v":v}` under two keys a
 /// cell, and a `$.v` index `Ready` and converged over them on every cell.
 fn three_cells() -> Rig {
-    indexed_cells(3)
+    indexed_cells(3, None)
 }
 
-/// [`three_cells`]'s namespace and index over `cells` cells.
-fn indexed_cells(cells: u16) -> Rig {
+/// [`three_cells`]'s namespace and index over `cells` cells, every cell but
+/// `unready` flipped to `Ready` (ADR-0216 D7): that one's flip is the test's.
+fn indexed_cells(cells: u16, unready: Option<CellId>) -> Rig {
     let spec = NsSpec {
         id: DOCS,
         name: b"docs".to_vec(),
@@ -592,12 +594,14 @@ fn indexed_cells(cells: u16) -> Rig {
         let spec = IndexSpec { id: BY_V, generation: 1, ns: DOCS, name, program, key_type, state };
         ks.idx_create(spec).expect("declare");
         ks.idx_set_catalog_state(BY_V, IndexState::Backfilling).expect("edge");
-        ks.idx_set_catalog_state(BY_V, IndexState::Ready).expect("edge");
+        if unready != Some(CellId(cell)) {
+            ks.idx_set_catalog_state(BY_V, IndexState::Ready).expect("edge");
+        }
         ks.idx_set_converged(DOCS, BY_V);
-        let binding = IndexBinding { id: BY_V, generation: 1 };
         for (key, v) in &docs {
-            let at = ks.with_index(DOCS, binding, Nanos(0), |view| view.entry_ref_of(key));
-            let at = at.expect("serving").expect("the copy exists");
+            // The entry's ref is the cell's keyed hash of its key, as the
+            // view derives a position's.
+            let at = PkRef::from_key_hash(ks.hasher().hash(key));
             let mut enc = IndexKeyBuf::new();
             index_key_encode(IndexKeyType::I64, IndexScalar::I64(*v), &mut enc).expect("i64");
             ks.idx_tree_insert(DOCS, BY_V, enc.as_bytes(), at).expect("attached").expect("put");
@@ -714,10 +718,11 @@ fn arm(failure: &QlFailure) -> usize {
         QlFailure::Send(_) => 11,
         QlFailure::ScanBusy => 12,
         QlFailure::Cursor(CursorRefusal::ScanRestart) => 13,
+        QlFailure::Refused(LegRefusal::NotReady) => 14,
     }
 }
 
-const ARMS: usize = 14;
+const ARMS: usize = 15;
 
 /// A reply a peer or a send answered whole: an error line, outcome `Error`.
 fn kept(line: &[u8]) -> OwnedReply {
@@ -749,6 +754,8 @@ fn every_failure(
             QlFailure::Refused(LegRefusal::Unbound),
             line("-ERR stale query, re-issue the statement\r\n"),
         ),
+        // A statement of no index: no leg of one answers it.
+        (QlFailure::Refused(LegRefusal::NotReady), line("-ERR internal: query leg\r\n")),
         (QlFailure::Refused(LegRefusal::CapacityBusy), line("-TRYAGAIN index capacity in use\r\n")),
         (QlFailure::Refused(LegRefusal::LimitReached), line("-ERR index limit reached\r\n")),
         (
@@ -1100,7 +1107,7 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut rig = three_cells();
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let mut entry = HeldEntry::take(&shared, ConnKey { slot: 0, generation: 0 });
     let pk = rig.keys_on(1, "doc", 2).remove(0);
     let k = v_key(2);
     write_doc(&rig, 1, &pk, &format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(70_000)), None);
@@ -1111,7 +1118,14 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut gather = gather(&node(), 3);
     let fetched = polled(
         &mut rig,
-        gather.fetch(&shared, &units, conn, (CellId(1), AdmitAt::New), &program, at),
+        gather.fetch(
+            &shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(1), AdmitAt::New),
+            &program,
+            at,
+        ),
     );
     let handle = match fetched {
         Ok(Fetched::Inline(handle)) => handle,
@@ -1125,7 +1139,14 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     assert_eq!((pair.pk, &text[..]), (&pk[..], &br#"{"v":2,"small":true}"#[..]), "its pair");
     let refused = polled(
         &mut rig,
-        gather.fetch(&shared, &units, conn, (CellId(1), AdmitAt::New), &stale, at),
+        gather.fetch(
+            &shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(1), AdmitAt::New),
+            &stale,
+            at,
+        ),
     );
     let Err(failure) = refused else { panic!("a refused fetch answered a record") };
     assert_eq!(arm(&failure), 4, "the gate's refusal, its class `Unbound`");
@@ -1167,12 +1188,18 @@ fn fetch_own(
 ) -> (Answered, Option<(Vec<u8>, String)>) {
     let shared = &rig.cells[usize::from(cell)].plane.shared;
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let mut entry = HeldEntry::take(shared, ConnKey { slot: 0, generation: 0 });
     let at = FetchAt { sent: Some(record), record };
     let mut gather = gather(&node(), 3);
     let fetched = {
-        let fetch =
-            pin!(gather.fetch(shared, &units, conn, (CellId(cell), AdmitAt::New), program, at));
+        let fetch = pin!(gather.fetch(
+            shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(cell), AdmitAt::New),
+            program,
+            at
+        ));
         match fetch.poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(fetched) => fetched,
             Poll::Pending => panic!("the own cell's fetch awaits nothing"),
@@ -1335,18 +1362,56 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     let served = wire_call(&mut rig, CONN, &statement, &pair);
     assert!(served.starts_with(b"*2\r\n"), "the control: the page, its pair streamed");
     assert_eq!(rig.cells[1].plane.reply_streams_for_sim(), (0, 1, 0), "one stream, ended");
+    let aborted = |rig: &Rig| rig.cells[1].plane.shared.observer.get().aborted;
+    assert_eq!(aborted(&rig), 0, "the control: its stream was read to its end");
     fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
     let line = b"-ERR internal: query page\r\n";
     let broken = wire_call(&mut rig, CONN, &statement, line);
     let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
     fault::disarm_all();
     assert_eq!(fired, 1, "the page broke after its stream opened");
+    assert_eq!(aborted(&rig), 1, "page-stream-pulled: a broken page's stream is cancelled");
     assert_eq!(broken, line, "the page's line alone, after its stream's cancel");
     let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the cancelled stream's slot is free");
     let mut out = false;
-    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out() > 0);
     assert!(!out, "the connection's stream entry is free");
+}
+
+/// Whether a stream entry of cell 0's connections is out.
+fn entry_out(rig: &Rig) -> bool {
+    let mut out = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out() > 0);
+    out
+}
+
+/// A page holds its connection's stream entry from before its first leg (ADR-0229 D5), so its
+/// fetch never waits for one inside dispatch; every end of the page gives it back: its rows, a
+/// statement refused before a leg, and a leg's error.
+#[test]
+fn a_page_holds_its_stream_entry_from_its_first_leg_to_its_end() {
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "small");
+    write_doc(&rig, 1, &key, r#"{"v":100}"#, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let statement: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"];
+    rig.freeze(2, true);
+    let before = rig.written(0, CONN).len();
+    rig.send(0, CONN, &crate::plane::wire_rig::frame(&statement));
+    rig.rounds(16);
+    assert_eq!(rig.written(0, CONN).len(), before, "engagement: the first round is out");
+    assert!(entry_out(&rig), "entry-late: the page's first leg left before its stream entry");
+    rig.freeze(2, false);
+    rig.rounds(16);
+    let page = rig.written(0, CONN)[before..].to_vec();
+    assert!(page.starts_with(b"*2\r\n"), "the page's rows");
+    assert!(!entry_out(&rig), "entry-kept: a page of rows kept its entry");
+    let refused = wire_call(&mut rig, CONN, &[b"INF.QL", b"SELECT *"], b"\r\n");
+    assert!(refused.starts_with(b"-"), "engagement: the statement is refused");
+    assert!(!entry_out(&rig), "entry-kept: a refused statement kept its entry");
 }
 
 /// A memory namespace `name` under the id `id`.
@@ -1466,6 +1531,63 @@ fn ql_argv(rig: &mut Rig, argv: &[&[u8]]) -> Vec<u8> {
     panic!("the statement never answered");
 }
 
+/// Between two cells' flips to `Ready` (ADR-0216 D7) cell 0 serves the index
+/// and cell 1 does not yet: a page, a page resumed under a cursor and a count
+/// each answer the line cell 1's own compile answers, never the stale
+/// cursor's, for the index did not move; and once cell 1 flips the same
+/// cursor answers its rest.
+#[test]
+fn an_index_not_ready_on_a_peer_answers_the_compiles_line_and_keeps_its_cursor() {
+    let mut rig = indexed_cells(3, Some(CellId(1)));
+    let range: &[u8] = b"SELECT * FROM docs WHERE v >= 0";
+    let count: &[u8] = b"SELECT COUNT(*) FROM docs WHERE v >= 0";
+    // A cursor at cell 0's first document, `v` 0: five of six are its rest.
+    let shared = Rc::clone(&rig.cells[0].plane.shared);
+    let token = {
+        let compiled = shared.query.compile(range, &shared.store.borrow()).expect("Ready here");
+        let cells = NonZeroU16::new(3).expect("three");
+        let scope = CursorScope::of_statement(range, &compiled.access, cells).expect("a range's");
+        let mut enc = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(0), &mut enc).expect("i64");
+        let pk = &rig.keys_on(0, "doc", 2)[0];
+        let resume = CursorResume { key: enc.as_bytes(), pk, limit_remaining: None, cell: None };
+        cursor::encode(&scope, &resume).expect("a token").as_bytes().to_vec()
+    };
+    let line = b"-ERR index 'by-v' is backfilling; only ready indexes serve queries\r\n";
+    assert_eq!(explain_on(&rig, 1, Protocol::Resp2, range), line, "cell 1's own compile");
+    let asks: [&[&[u8]]; 3] =
+        [&[b"INF.QL", range], &[b"INF.QL", range, &token], &[b"INF.QL", count]];
+    for argv in asks {
+        let reply = ql_argv(&mut rig, argv);
+        assert_eq!(String::from_utf8_lossy(&reply), String::from_utf8_lossy(line), "{argv:?}");
+    }
+    let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+    ks.idx_set_catalog_state(BY_V, IndexState::Ready).expect("the flip was the test's");
+    drop(ks);
+    let rest = ql_argv(&mut rig, &[b"INF.QL", range, &token]);
+    assert!(rest.starts_with(b"*2\r\n$-1\r\n*10\r\n"), "{}", String::from_utf8_lossy(&rest));
+}
+
+/// A leg's `NotReady` is named by the index this cell holds at the
+/// statement's binding, a `Resolution` as the compile's is. Where this cell
+/// moved the index to another generation meanwhile, or holds it no more, the
+/// binding is gone: the stale cursor's class. Every other failure stands.
+#[test]
+fn a_not_ready_refusal_is_named_where_its_binding_holds() {
+    let rig = three_cells();
+    let store = rig.cells[0].plane.shared.store.borrow();
+    let named = |failure: QlFailure, id: u32, generation: u64| {
+        failure.naming(&store, IndexBinding { id: IndexId(id), generation })
+    };
+    let unready = || QlFailure::Refused(LegRefusal::NotReady);
+    let held = named(unready(), BY_V.0, 1);
+    assert_eq!((arm(&held), held.class()), (1, RejectClass::Resolution), "held at its binding");
+    assert_eq!(unready().class(), RejectClass::Resolution, "the class its name keeps");
+    assert_eq!(arm(&named(unready(), BY_V.0, 2)), 4, "another generation: `Unbound`");
+    assert_eq!(arm(&named(unready(), 9, 1)), 4, "no such index: `Unbound`");
+    assert_eq!(arm(&named(QlFailure::Refused(LegRefusal::CapacityBusy), BY_V.0, 1)), 5);
+}
+
 /// A page's cursor, or `None` for the null or a line.
 fn cursor_of(reply: &[u8]) -> Option<Vec<u8>> {
     let rest = reply.strip_prefix(b"*2\r\n$")?;
@@ -1494,7 +1616,7 @@ fn bulk_of(text: &str) -> Vec<u8> {
 /// residual dropped: the range differs.
 #[test]
 fn explain_is_what_a_leg_runs() {
-    let mut rig = indexed_cells(2);
+    let mut rig = indexed_cells(2, None);
     let owned = String::from_utf8(rig.key_on(1, "doc")).expect("a key");
     let cases = [
         ("range", "SELECT * FROM docs WHERE v >= 0 AND w = 1".to_string()),

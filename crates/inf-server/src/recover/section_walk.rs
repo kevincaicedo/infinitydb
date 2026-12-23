@@ -346,7 +346,7 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         Ok(applied)
     }
 
-    /// Index sidecars (M4.5-S06, ADR-0078 D4/D6): every verdict is a
+    /// Index sidecars (M4.5-S06, ADR-0250 D4/D6): every verdict is a
     /// loader-state transition — body damage is counted and the read
     /// continues; a boot is never refused past the file's framing audit.
     fn idx_sidecar(&mut self, step: IckIdxSidecarStep<'_>) -> io::Result<()> {
@@ -358,7 +358,7 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
                 IckIdxSidecarStep::Damaged { at } => {
                     inf_runtime::lines::say(format!(
                         "cell {}: damaged index-sidecar section at offset {at} — unattributed; \
-                         affected streams resolve as incomplete (ADR-0078 D4)",
+                         affected streams resolve as incomplete (ADR-0250 D4)",
                         self.recovery.cell
                     ));
                     sidecar.note_damaged();
@@ -469,8 +469,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// the tail replays.
     fn end_ick(&mut self, ks: &mut Keyspace, reader: &IckReader<BootFile<F>>) {
         // Sidecar streams close with the checkpoint: open ones discard as
-        // incomplete, and `CatchUp` arms on every loaded namespace *before*
-        // the first tail record applies (ADR-0078 D6).
+        // incomplete, and each loaded namespace enters its tail *before*
+        // the first tail record applies (ADR-0250 D6).
         #[cfg(feature = "doc")]
         if let Some(sidecar) = self.sidecar.as_mut() {
             sidecar.finish_load(ks);

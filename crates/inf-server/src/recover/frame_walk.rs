@@ -328,6 +328,24 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             cursor.rewind_planted(&frame);
         }
         let padded = u64::from(frame.padded_len());
+        // The begin segment's earlier frames may be an earlier life's: the
+        // first frame past the begin LSN is the marker's, and its life the
+        // checkpoint's. The marker stands a header past its frame's base, so no
+        // frame ends on it. An unstamped frame names no life and stands for the
+        // first.
+        let first = frame.first_lsn();
+        let through = u64::from(base) + padded;
+        if self
+            .begin_lsn
+            .is_none_or(|begin| (first.segment, through) > (begin.segment, u64::from(begin.offset)))
+        {
+            let life = self.max_prefix_epoch.max(1);
+            // The planted canary takes the frame's place in its life for the
+            // life itself.
+            #[cfg(inf_canary_replay_life_is_the_frame)]
+            let life = self.prev_stamp.map_or(life, |stamp| stamp.seq as u32);
+            ks.replay_frame(life);
+        }
         let unpaid = padded.saturating_sub(u64::from(cursor.body_offset()));
         // The planted canary walks every frame whole, never asking.
         let metered = !cfg!(inf_canary_recover_frame_whole) && unpaid >= budget.left();
@@ -478,12 +496,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             Ok(ReadStep::Frame(frame)) => {
                 let header_len = u32::try_from(frame.header_len()).expect("40");
                 let frame_base = frame.first_lsn().offset - header_len;
-                let verdict = self.classify_stamp(
-                    frame.stamp(),
-                    self.segments[idx],
-                    frame_base,
-                    frame.first_lsn(),
-                )?;
+                let verdict =
+                    self.classify_stamp(frame.stamp(), idx, frame_base, frame.first_lsn())?;
                 match verdict {
                     StampVerdict::Replay => {
                         self.stats.frames += 1;
@@ -497,16 +511,21 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                         self.stats.epoch_residue_stops += 1;
                         (frame_base, None)
                     }
+                    StampVerdict::Break => {
+                        // The segment holds nothing of the prefix: its data
+                        // end is 0, so the audit finds its frames in the
+                        // slack, a hole at the prefix's end.
+                        self.gap = true;
+                        (frame_base, None)
+                    }
                 }
             }
             Ok(ReadStep::End(end)) => {
-                // Continuity never spans a segment boundary (ADR-0031 D3):
-                // a torn rotation-tail frame leaves the same clean-end
-                // shape as ordinary prealloc slack, so a seq step across
-                // segments is legal physics, not malformation. Epoch
-                // monotonicity and the cross-segment attestation check
-                // still span.
-                self.prev_stamp = None;
+                // A seq step across segments is legal physics, not
+                // malformation: a cut that took this segment's last frame
+                // leaves a clean end. The next one's first frame is asked
+                // for it, and answers with a gap and no refusal
+                // (ADR-0243 D6).
                 (end.at(), None)
             }
             Err(err @ ReadError::Io { .. }) => return Err(io_invalid(err)),
@@ -517,7 +536,6 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 // a zero tail. Replay goes on in the next segment (a
                 // foreign frame says nothing about the segments after it);
                 // the audit proves the slack.
-                self.prev_stamp = None;
                 self.stats.segment_residue_stops += 1;
                 (offset, None)
             }
@@ -530,11 +548,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                         unreachable!("Io and foreign-segment reads are handled above")
                     }
                 };
-                // The contiguity run breaks here (ADR-0031 D3): frames in
-                // later segments are a fresh baseline — the audit owns
-                // everything at and beyond this break. Epoch monotonicity
-                // still spans breaks (`max_prefix_epoch`).
-                self.prev_stamp = None;
+                // The audit owns everything at and beyond this break in the
+                // segment; the next one's first frame is asked whether a
+                // frame was lost here (ADR-0243 D6).
                 (offset, Some(err))
             }
         };

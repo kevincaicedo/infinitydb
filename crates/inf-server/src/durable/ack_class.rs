@@ -6,6 +6,7 @@
 use inf_log::fs::SegmentFs;
 
 use super::DurableCell;
+use super::boot::BootDurable;
 
 /// Which barrier makes a staged durable seq durable: the class of a reclaim
 /// mark taken at that seq (ADR-0061 D5's marks hold one mark per class).
@@ -32,6 +33,9 @@ pub(crate) trait AckClasses {
     fn durable_seq(&self) -> u64;
     /// Which barrier makes `seq` durable.
     fn ack_class(&self, seq: u64) -> AckClass;
+    /// The boot's barriers have all returned: what the replay read is
+    /// durable (ADR-0243 D2).
+    fn boot_durable(&self) -> Option<&BootDurable>;
 }
 
 /// The reclaim marks' read of this cell: the last staged seq, the
@@ -52,6 +56,10 @@ impl<F: SegmentFs> AckClasses for DurableCell<F> {
         // Every place below the map's length names a point.
         let seq_at = |index: usize| self.ack_map.get(index).map_or(u64::MAX, |point| point.seq);
         ack_class_of(self.ack_map.len(), seq_at, self.ack_gate.watermark(), seq)
+    }
+
+    fn boot_durable(&self) -> Option<&BootDurable> {
+        self.boot.receipt()
     }
 }
 

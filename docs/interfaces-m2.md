@@ -563,6 +563,16 @@ enum MutationEffect<'a> {
   ADR-0042 A1).
   This is ADR-0043 D6, including recreation and version
   wrap.
+- `ExpireAt` is the second half of the image staged before it: replay sets
+  the deadline and moves no version, and a write the arena refuses there
+  fails the boot (ADR-0043 A1.1). Of a document replayed with a deadline
+  the first path write logs `DocFull` (A1.2), so no log holds a `DocDelta`
+  of a later life than its dated image, unless a build before A1 wrote it;
+  such a delta is read by A1.3.
+- A stale skip is `SkippedDocDeltaStale` only where the checkpoint's image
+  may hold the delta: no tail record wrote the document since, and the delta
+  is of the checkpoint's own life. Any other is `DroppedDocDelta`, an
+  acknowledged write lost, counted and named (A1.4).
 
 ## Log staging domain (`inf-log::staging`, M2-S03)
 
@@ -743,7 +753,7 @@ interface-freeze discipline). The token *layout* is unchanged; `TokenClass` gain
   both written and covered (a sync that raced a short write is superseded
   internally); a failed write cancels it (`Error{ECANCELED}` on
   `fsync_token` — no sync-past-failed-write). kqueue executes
-  `WriteThrough` as write + fsync (the correctness tier).
+  `WriteThrough` as write + `F_FULLFSYNC` (the correctness tier).
 - `TokenClass::ZeroFillWrite = 13` (routing-only, ADR-0086 D4): a plain
   `LogWrite` zero-filling a preallocated next segment; its completion
   advances `SegmentRotor`'s zero cursor, never the staging lease.
@@ -814,7 +824,9 @@ discipline:
   / `register_prealloc_barrier`, `SyncReason::{BootBarrier,
   PreallocBarrier}`): driver-ridden fdatasyncs on dir handles (held by the
   ledger until `Synced`) and the active segment fd. Boot barriers enter at
-  the head of the ledger covering the recovery floor; prealloc barriers
+  the head of the ledger: the directories', then the two oldest segments
+  no stamp attests, then the active segment's, which alone covers the
+  replay's end, each ahead of it nothing (ADR-0243 D2); prealloc barriers
   enter **coverage-neutral** at the tail. The done-prefix rule fences
   every durable ack (and manifest publication) behind them, so these
   barriers do not hold boot-ready; the checkpoint probe does:
@@ -908,11 +920,11 @@ sync and the checkpoint footer, through `owe_through_now`, each counted apart
 
 **The ledger's classes (2026-10-29).** Every `SyncReason` belongs to one
 `LedgerClass`, and each class holds at most its budget of entries unfolded:
-boot 5 (`BootDirs`' at most four directory handles and the fresh
-segment's), the rotation's seal 1, prealloc barriers 2 and zero-fill
+boot 7 (`BootDirs`' at most four directory handles, the un-attested
+segments' two and the active segment's), the rotation's seal 1, prealloc barriers 2 and zero-fill
 barriers 2, extent 16 (the extent-seal window is that class's count),
 write-through 16 and discretionary (linked, standalone, completion) 2 —
-`FSYNC_LEDGER_ENTRIES` = 44, the ledger's cap. A class is read before its
+`FSYNC_LEDGER_ENTRIES` = 46, the ledger's cap. A class is read before its
 entry exists: `frame_plan` answers `Wait(Hold::SealUnfolded)` for a frame
 that needs a rotation while the previous seal is unfolded (the seal holds
 the old segment's file and covers its end, so it neither coalesces nor goes
@@ -925,7 +937,7 @@ budget is a release fail-stop (1.26). `FramePlan::Wait` carries its reason,
 `Hold::{ReorderWindow, Barrier, SealUnfolded}`, so the plane counts each in
 its own counter (`frame_waits_reorder`, `frame_waits_barrier`,
 `frame_waits_ledger`) without asking again. The frame queue, the ledger and
-the plane's ack map are `CappedDeque`s of 16, 44 and 61 entries, rows
+the plane's ack map are `CappedDeque`s of 16, 46 and 63 entries, rows
 `frame-queue`, `fsync-ledger` and `ack-map` of the cell's census; the plan
 asks the queue's own admission, and the LOG step asks the ack map's before
 the plan (`frame_waits_ack_map`, derived never to occur).
@@ -1714,7 +1726,7 @@ count the arrivals that found it full.
   test (crate `tests/` trees or workspace test crates under `tests/*`) —
   an unexercised point fails the build. The M2-S17 crash matrix
   (`tests/crash-matrix/{m2,m4,m45}.toml`) additionally requires a matrix
-  row per point (runner-enforced). Node rows name an exact
+  row per point, held by that gate and by the runner. Node rows name an exact
   `package::target::test_function`; the runner executes it and requires
   a fresh point/verdict receipt after its assertions (ADR-0020 amendment).
   Missing, ignored and empty carriers fail. The M2-S18 sim disk consumes
@@ -1847,12 +1859,32 @@ count the arrivals that found it full.
   `log_segments_live` join `INFO persistence` (S21 vocabulary).
   M3-S17 adds `doc_deltas_skipped_stale` and
   `doc_deltas_skipped_missing`; fuzzy-checkpoint overlap skips are
-  observable facts, never silent replay drops.
+  observable facts, never silent replay drops. ADR-0043 A1.5 adds
+  `doc_replay_rebased_docs`, `doc_replay_merged_docs`,
+  `doc_replay_unfit_deltas` and `doc_deltas_dropped`: 0 on every log a
+  build with A1 wrote, and the boot line names one that is not, with the
+  first four keys a cell met of it, 64 bytes of each, a dropped delta's
+  apart. All six are the node's fold over its cells, once ready.
 - M2-S22 additions to `INFO persistence` (additive, campaign observables):
   `log_frames_queued` (cumulative frames handed to the LOG writev — the
   `log_writes_per_iter` tripwire numerator over `raw_iterations`) and
   `log_staging_bytes` (staging domain resident bytes, 2 × buffer capacity
   by construction — the L5 attribution term the S22 durable fill leg sums).
+- The boot's barriers in `INFO persistence`, node scope (ADR-0243 D2):
+  `boot_durable` is 0 until every cell's have returned and 1 from then on;
+  until then a durable acknowledgment, the unlink of a dead extent and a
+  checkpoint wait. `boot_durable_ms` counts from the arm, by the loop's
+  clock, and stands at the return (the longest cell's). `boot_run_segments`
+  is the most replayed segments one cell found past the greatest stamp. On a
+  node with no durable plane they read 1, 0 and 0.
+- `boot_frames_discarded` in `INFO persistence`, node scope: the whole frames
+  this boot discarded behind a hole or a gap in a cell's log, summed over the
+  cells (`RecoverStats::beyond_frames_discarded`; ADR-0031 D4, ADR-0243 D6).
+  No surviving frame says a barrier covered them. The cell's recovered line
+  says its own count beside "torn tail truncated at". Frames behind
+  a gap go with their segment, so the next boot reads 0. Frames behind a hole
+  in the segment the log resumes in stay until a write stands over them: a
+  boot ahead of that counts them again.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The
@@ -2483,12 +2515,12 @@ so promotion is free.
 | 1.19 | `register_standalone_fsync` / `register_completion_fsync`: the due survives a registration whose coverage is below its target (a barrier-less frame still in flight at the tick is covered within the tick, not at the next one), or while an `everysec` record is staged (the frame that seals it owes the barrier) | An everysec record whose frame was in flight when the tick's standalone issued would otherwise wait a full extra tick (~2 s loss window; `m2-reorder-window` seed `0x2e0d0179`) | by construction (`sync_due()` against the coverage tail, ADR-0199); pinned by `everysec_due_survives_a_standalone_that_leaves_a_frame_in_flight` | keep — **added 2026-08-22 (ADR-0013 D3 as amended)** |
 | 1.17 | `note_frame_queued` with a write-through plan: coverage tail == this frame's base (the prefix rule, ADR-0086 D2.5), the base `queued_bytes` read before the frame is queued | A FUA ticket claiming bytes it did not write | `assert_eq!` **release**, a claim on the plan made in the same LOG step | keep (S34's assert; **restated 2026-10-30:** the base before the queueing, ADR-0197 D2) |
 | 1.18 | `frame_plan`: a due frame that cannot take write-through while writes are in flight below is **held** (`Wait`), never sealed barrier-less | Sealing it plain lets every later frame find the same shape — the due starves under load (livelock) | by-construction (decision order) ; pinned by `a_due_frame_waits_behind_in_flight_plain_frames_then_links`; `frame_waits_barrier` counts episodes | keep |
-| 1.20 | `pending_covers_within(lo, hi)` / `written_up_to()` / `pending_entries()`: the plane's ack map (`DurableCell::ack_map`, a `CappedDeque` of `ACK_MAP_ENTRIES` = 16 + 44 + 1 points) coalesces written points across which no unfolded ledger coverage point lies — every later barrier covers both or neither — at each `LogWritten`, so it holds at most `frames_behind_prefix() + pending_entries() + 1` | One entry per sealed frame accumulated for the whole life of a stalled barrier and between two ticks (L3) | the map's cap: the LOG step asks its admission before the frame's plan and holds the frame on `Full` (`frame_waits_ack_map`, derived never to occur and read 0 by the DST's cut on every durable scenario), the publish's `Full` arm a release fail-stop; `debug_assert!` of the relation in `coalesce_ack_points`; the DST's `frames_awaiting_watermark` gauge against `REORDER_WINDOW_FRAMES + fsync_entries + 1`; `ack_map_tests` pin the merge rule (a coverage point between two written frames keeps the earlier; an unwritten frame is never merged into) and the cap's edge (60, 61 admitted, 62 refused) | keep — **amended 2026-10-29:** a capped deque in place of the release assertion |
+| 1.20 | `pending_covers_within(lo, hi)` / `written_up_to()` / `pending_entries()`: the plane's ack map (`DurableCell::ack_map`, a `CappedDeque` of `ACK_MAP_ENTRIES` = 16 + 46 + 1 points) coalesces written points across which no unfolded ledger coverage point lies — every later barrier covers both or neither — at each `LogWritten`, so it holds at most `frames_behind_prefix() + pending_entries() + 1` | One entry per sealed frame accumulated for the whole life of a stalled barrier and between two ticks (L3) | the map's cap: the LOG step asks its admission before the frame's plan and holds the frame on `Full` (`frame_waits_ack_map`, derived never to occur and read 0 by the DST's cut on every durable scenario), the publish's `Full` arm a release fail-stop; `debug_assert!` of the relation in `coalesce_ack_points`; the DST's `frames_awaiting_watermark` gauge against `REORDER_WINDOW_FRAMES + fsync_entries + 1`; `ack_map_tests` pin the merge rule (a coverage point between two written frames keeps the earlier; an unwritten frame is never merged into) and the cap's edge (62, 63 admitted, 64 refused) | keep — **amended 2026-10-29:** a capped deque in place of the release assertion |
 | 1.21 | `frame_plan(_, seal_ahead = true)`: the FLUSH-slot arm counts the seal fdatasync the rotation registers ahead of the frame — `syncs_in_flight() + 1 < flush_bound`, so at bound 1 the frame seals `Plain` and its due accumulates behind the seal | Two FLUSH-class barriers in one iteration queue on the device-wide flush unit (ADR-0086 Context: ~1 000/s) — the batch=1.0 disease at the device tier; no durability consequence | by-construction (the arm); `assert!` **release** in `push_pending` for `Linked`/`Standalone`/`Completion` (`FLUSH-class barrier into a full pipeline`); pinned by `rotation_seal_and_linked_sync_respect_the_flush_bound` and `a_discretionary_barrier_never_enters_a_full_pipeline`; the `m2-durable` DST dies on the assert with the plan unfixed | keep — **added 2026-09-13 (ADR-0087 D3/D4 amendment)** |
 | 1.23 | `note_frame_queued` with a write-through plan: the write-through class holds at most `WRITE_THROUGH_WINDOW_ENTRIES` (16) tickets registered and not yet folded into the durable prefix | Behind a wedged FLUSH-class front (seal, dir barrier, linked sync) every FUA frame completes at `LogWritten` and its ticket stays in the ledger until the front folds — one entry per frame, bounded only by the gated clients' outstanding commands; the reorder window does not reach it (a FUA frame is written the moment its ticket completes) | 1.26's class assertion; `frame_plan` declines the write-through arm while the class is at its budget — the frame seals `Plain`, the due accumulates, the first barrier after the front covers it (a linked sync: `write_through_due` is false over an uncovered plain frame); `DurableStats::write_through_entries` under the DST's gauge oracle on every durable scenario, its window reached by `m2-ledger-wedge`; pinned by `write_through_tickets_behind_a_wedged_front_are_bounded` | keep — **amended 2026-10-29:** the window is the ledger's write-through class |
 | 1.24 | `register_extent`: the extent-seal window holds one entry per unfolded `ExtentSeal` ledger entry, in ledger order, and at most `EXTENT_SEAL_WINDOW_ENTRIES` (16) | Each extent barrier holds its open file until the fold; unbounded, one iteration's burst held one descriptor per blob write until a create failed on the descriptor limit and its client read an error | the capped deque's reservation, taken before any effect (a full window runs none); `debug_assert!` of each folded ticket against the window's front; pinned by `seventeen_blob_writes_register_sixteen_extent_barriers` and `window_units_return_at_the_fold_in_ledger_order`; the `m4-extent-window` DST's sim-disk peak of open extent files ≤ 16 and its `extent-window` census row | keep |
 | 1.25 | `ExtentWaiters`: `len + w ≤ 16` — every turn has a unit; an arrival reserves only while the window is open, no writer is parked and, with turns out, a unit is free beyond theirs | A refused turn parks a woken writer again behind later arrivals: the FIFO broken, a reply past its turnover | `admit`'s table test; a refused turn is a `debug_assert!` and, in release, a counted re-park (`turn_refused`, read 0 by the DST's census oracle on every durable scenario) | keep |
-| 1.26 | `push_pending`: every class of the fsync ledger holds at most its budget unfolded — boot 5, the rotation's seal 1, prealloc 2 and zero-fill 2, extent 16, write-through 16, discretionary 2 — and the budgets sum to the ledger's cap, `FSYNC_LEDGER_ENTRIES` (44) | The ledger took seal, prealloc, zero-fill and boot entries outside every bound: behind one undone front each rotation added a seal and two barriers, and at a FLUSH bound of 2 each finished linked sync one more unfolded entry | `assert!` **release** at the registration for every class the ledger counts (`a ledger class past its budget`; the extent class is bounded by its window's own admission, which a second check would hide from the census and the disk that judge it), on a plan made in the same step: `frame_plan` holds a rotation while a seal is unfolded (`Wait(Hold::SealUnfolded)`, counted in `frame_waits_ledger`) and declines write-through and linked syncs at their budgets, `standalone_fsync_due` and `completion_fsync_due` read the discretionary class, MAINTAIN skips a prealloc or zero-fill at its budget (`ledger_prealloc_deferrals`, derived never to occur), `BootDirs` holds at most four directory handles, and the extent class is its window; a const assertion ties the budgets to the cap; pinned by `a_rotation_holds_until_the_previous_seal_folds`, `a_seal_registered_past_its_class_budget_panics`, `every_class_fills_to_its_budget_and_the_ledger_holds_them_all` and `the_ledger_cap_admits_every_class_at_its_budget`, and by the `m2-ledger-wedge` DST's disk clause (at most one segment id appears while a seal is held) | keep — **added 2026-10-29** |
+| 1.26 | `push_pending`: every class of the fsync ledger holds at most its budget unfolded — boot 7, the rotation's seal 1, prealloc 2 and zero-fill 2, extent 16, write-through 16, discretionary 2 — and the budgets sum to the ledger's cap, `FSYNC_LEDGER_ENTRIES` (46) | The ledger took seal, prealloc, zero-fill and boot entries outside every bound: behind one undone front each rotation added a seal and two barriers, and at a FLUSH bound of 2 each finished linked sync one more unfolded entry | `assert!` **release** at the registration for every class the ledger counts (`a ledger class past its budget`; the extent class is bounded by its window's own admission, which a second check would hide from the census and the disk that judge it), on a plan made in the same step: `frame_plan` holds a rotation while a seal is unfolded (`Wait(Hold::SealUnfolded)`, counted in `frame_waits_ledger`) and declines write-through and linked syncs at their budgets, `standalone_fsync_due` and `completion_fsync_due` read the discretionary class, MAINTAIN skips a prealloc or zero-fill at its budget (`ledger_prealloc_deferrals`, derived never to occur), `BootDirs` holds at most four directory handles and the boot's run two slots, and the extent class is its window; a const assertion ties the budgets to the cap; pinned by `a_rotation_holds_until_the_previous_seal_folds`, `a_seal_registered_past_its_class_budget_panics`, `every_class_fills_to_its_budget_and_the_ledger_holds_them_all` and `the_ledger_cap_admits_every_class_at_its_budget`, and by the `m2-ledger-wedge` DST's disk clause (at most one segment id appears while a seal is held) | keep — **added 2026-10-29** |
 | 1.27 | `note_frame_queued` / `note_frame_written`: a queue entry holds its frame's staging lease, submit time and the barrier its write settles until its one `LogWritten`, which hands them back | A second table beside the queue (the plane's in-flight list, found by a scan and removed mid-list) is a second fact of which frames are unwritten | type: `QueuedFrame::flight` is `Unwritten { lease, submitted_at, barrier }` or `Written`; a second `LogWritten` is a release fail-stop (`frame written twice`); the call that publishes the entry registers its barrier, once, with the flight whole (ADR-0197 D2) | keep — **added 2026-10-29**, **restated 2026-10-30** |
 | 1.22 | `DurableCell::note_issued`: a hold episode (`frame_held`, `fill_since`, `group_since`) ends only at the issue — the frame's `queue_frame` or the standalone's fdatasync; a reservation that waits keeps the episode | The standalone path left `group_since` open, so the next episode's first sight read as elapsed and sealed at once (the hold intermittently inert, `frame_waits_group` under-counted); the reservation-failure returns inflated `frame_waits_*` by one per return | two `assert!` **release** at each decision (`open group-hold episode without a held frame`, the fill twin); `DurableStats::{hold_open, fill_hold_open, group_hold_open}` under the DST's hold-episode oracle on every durable scenario (`m2-group-hold` 24/24 seeds red pre-fix, `m2-durable` 6/24 — the ARM seeds) | keep — **added 2026-09-13 (ADR-0092 D1 rule 6 amendment)** |
 | 1.28 | `sync_due()`: a due exists only while its target is above the coverage tail or the next frame owes a barrier; nothing clears it, and the registration whose coverage reaches it discharges it | A due set over an entry in flight that already covered every queued byte outlived that entry on a quiet cell, so a graceful stop's `quiescent()` never held | type (`Owed`; `sync_due()` is the comparison, and the next frame's owing exists only beside a staged record); pinned by `a_tick_over_a_covering_standalone_owes_nothing`, `a_tick_over_a_covering_linked_sync_owes_nothing` and `a_tick_over_a_covering_write_through_ticket_owes_nothing`; the clean-stop liveness oracle on the `m2-stop-tick` DST scenario | keep — added (ADR-0199) |

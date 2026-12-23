@@ -38,10 +38,18 @@ pub const WRITE_THROUGH_WINDOW_ENTRIES: u32 = REORDER_WINDOW_FRAMES;
 /// these handles, so a fifth cannot be built. Crossing: none — a type.
 pub const BOOT_DIRS_MAX: u32 = 4;
 
-/// The fsync ledger's boot class: the boot directories' barriers and the
-/// fresh segment's, registered before the first frame. Owner: `BootDirs`.
-/// Crossing: none — the type holds at most `BOOT_DIRS_MAX` handles.
-pub const LEDGER_BOOT_ENTRIES: u32 = BOOT_DIRS_MAX + 1;
+/// The boot barriers that sync the segments of the replayed log no stamp
+/// attests (ADR-0243 D6): one life leaves at most two, the one it wrote and
+/// the one whose seal was in flight. Owner: the plane's run, whose slots
+/// these are. Crossing: pacing — a further segment waits for one whose sync
+/// has returned and goes under its entry, behind readiness.
+pub const LEDGER_BOOT_RUN_ENTRIES: u32 = 2;
+
+/// The fsync ledger's boot class: the boot directories' barriers, the
+/// un-attested segments' and the active segment's, registered before the
+/// first frame. Owner: `BootDirs` and the run's slots. Crossing: none — the
+/// two types hold no more.
+pub const LEDGER_BOOT_ENTRIES: u32 = BOOT_DIRS_MAX + LEDGER_BOOT_RUN_ENTRIES + 1;
 
 /// The ledger's rotation class, its seal: a rotation registers its seal only
 /// once the previous seal has folded. Owner: the ledger's plan. Crossing:
@@ -71,11 +79,11 @@ pub const LEDGER_ZERO_FILL_ENTRIES: u32 = 2;
 pub const LEDGER_DISCRETIONARY_ENTRIES: u32 = 2;
 
 /// Entries one cell's fsync ledger holds unfolded: the classes' budgets,
-/// `5 + (1 + 2 + 2) + 16 + 16 + 2` — boot, rotation, extent, write-through,
+/// `7 + (1 + 2 + 2) + 16 + 16 + 2` — boot, rotation, extent, write-through,
 /// discretionary. Each class paces at its own budget, so the ledger is never
 /// full on its own. Owner: the cell's `GroupCommit`, one ledger built with
 /// it. Crossing: none of its own (a class at its budget never registers).
-pub const FSYNC_LEDGER_ENTRIES: u32 = 44;
+pub const FSYNC_LEDGER_ENTRIES: u32 = 46;
 
 /// The ledger's cap: `FSYNC_LEDGER_ENTRIES` entries under the census name
 /// `fsync-ledger`, filled while the cell serves.

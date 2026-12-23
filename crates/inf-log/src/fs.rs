@@ -233,6 +233,24 @@ pub trait DirStream {
     fn next_batch(&mut self, batch: &mut NameBatch) -> io::Result<BatchEnd>;
 }
 
+/// A file whose unlink another turn or another thread performs. No queue
+/// takes a bare path: the site that makes one names the receipt the file's
+/// end stands behind (ADR-0243 D2, a lint), so whoever holds one may unlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct DueUnlink(PathBuf);
+
+impl DueUnlink {
+    pub fn of(path: PathBuf) -> DueUnlink {
+        DueUnlink(path)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// What removing a listed name found (ADR-0202 D3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[must_use]
@@ -254,7 +272,12 @@ pub enum Removal {
 /// # Errors
 /// Every `remove_file` error but `NotFound`.
 pub fn remove_listed<F: SegmentFs>(fs: &F, path: &Path) -> io::Result<Removal> {
-    match fs.remove_file(path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: the primitive: its caller names the receipt"
+    )]
+    let removed = fs.remove_file(path);
+    match removed {
         Ok(()) => Ok(Removal::Removed),
         // The planted canary refuses a listed name's second removal, as a
         // bare `remove_file` would.
@@ -631,6 +654,10 @@ pub trait SegmentFs {
         if inf_foundation::fault::fire(crate::fault::TIER_UNLINK_FAIL) {
             return Err(crate::fault::injected(crate::fault::TIER_UNLINK_FAIL));
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: the seam's own: its caller names the receipt"
+        )]
         self.remove_file(path)
     }
 }

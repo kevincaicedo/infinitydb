@@ -111,7 +111,12 @@ pub(crate) fn write_envelope<F: SegmentFs>(
 ) -> io::Result<()> {
     let staged_path = dir.join(staging_name);
     // Step 1 (stale-staging remove; no fault point): absent is fine.
-    match fs.remove_file(&staged_path) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: none needed: a staging name, which nothing reads"
+    )]
+    let removed = fs.remove_file(&staged_path);
+    match removed {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
@@ -131,8 +136,22 @@ pub(crate) fn write_envelope<F: SegmentFs>(
     if inf_foundation::fault::fire(crate::fault::MANIFEST_RENAME_FAIL) {
         return Err(crate::fault::injected(crate::fault::MANIFEST_RENAME_FAIL));
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unlink: none needed: the staged image is synced and takes the name whole"
+    )]
     fs.rename(&staged_path, &dir.join(committed_name))?;
-    // Step 6 (M2-S16 `dir_fsync_fail`: the barrier making the name durable).
+    // Step 6: the barrier making the name durable.
+    sync_names(fs, dir)
+}
+
+/// The barrier that makes `dir`'s names durable: a swap's own, and a boot's
+/// over the names an earlier life left (ADR-0243 D2). Fires `dir_fsync_fail`
+/// (M2-S16).
+///
+/// # Errors
+/// The sync's, unchanged.
+pub fn sync_names<F: SegmentFs>(fs: &F, dir: &Path) -> io::Result<()> {
     if inf_foundation::fault::fire(crate::fault::DIR_FSYNC_FAIL) {
         return Err(crate::fault::injected(crate::fault::DIR_FSYNC_FAIL));
     }

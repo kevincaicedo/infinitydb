@@ -140,6 +140,9 @@ pub const CATALOG_CUT_BEFORE_SWAP: &str = "catalog_cut_before_swap";
 pub const CATALOG_CUT_AFTER_SWAP: &str = "catalog_cut_after_swap";
 pub const CATALOG_CUT_AFTER_ANSWER: &str = "catalog_cut_after_answer";
 pub const QL_STREAM_ABANDONED: &str = "ql_stream_abandoned";
+/// A stream's receiver is refused its memory, at its open or as its last chunk
+/// leaves the output (ADR-0229 D8).
+pub const REPLY_RECEIVER_REFUSED: &str = "reply_receiver_refused";
 pub const CONN_STASH_RESERVE_FAIL: &str = "conn_stash_reserve_fail";
 
 /// Inventory for the CI coverage check.
@@ -165,5 +168,6 @@ pub const ALL: &[&str] = &[
     CATALOG_CUT_AFTER_SWAP,
     CATALOG_CUT_AFTER_ANSWER,
     QL_STREAM_ABANDONED,
+    REPLY_RECEIVER_REFUSED,
     CONN_STASH_RESERVE_FAIL,
 ];

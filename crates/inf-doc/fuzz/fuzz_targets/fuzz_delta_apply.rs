@@ -114,7 +114,7 @@ fuzz_target!(|data: &[u8]| {
         Ok(ReplayOutcome::Applied) => {
             assert!(applied_is_canonical, "replay preserves canonical idoc");
         }
-        Ok(ReplayOutcome::SkippedDocDeltaStale) | Err(_) => {
+        Ok(ReplayOutcome::SkippedDocDeltaStale | ReplayOutcome::DroppedDocDelta) | Err(_) => {
             assert_eq!(ks.state_digest(NOW), before_digest, "rejection is atomic");
             assert_eq!(domain, before_domain, "rejection preserves accounting");
         }

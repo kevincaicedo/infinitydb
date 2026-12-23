@@ -5,6 +5,7 @@
 use super::*;
 
 use inf_foundation::FileOffsetRefused;
+use inf_log::fs::DueUnlink;
 use inf_log::{IckStream, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
@@ -227,7 +228,7 @@ fn advance_pass(cursor: &mut u64, tier_pass: &mut u8, next: u64) {
     }
 }
 
-// ---- index-sidecar walk (M4.5-S06; ADR-0078 D1/D2) ----
+// ---- index-sidecar walk (M4.5-S06; ADR-0250 D1/D2) ----
 
 /// Pairs pulled per sidecar emission call — bounds the section-target
 /// overshoot to one chunk (the staging buffer absorbs it).
@@ -235,7 +236,7 @@ const SIDECAR_CHUNK_ENTRIES: u32 = 256;
 
 /// One bounded step of the sidecar phase. The plan captures once at
 /// entry (converged, non-degraded indexes on the walk's namespaces —
-/// ADR-0078 D1); each index streams through its re-seek cursor and
+/// ADR-0250 D1); each index streams through its re-seek cursor and
 /// closes with a FINAL marker. Eligibility is re-checked every step:
 /// a drop, rebuild, or degrade mid-emission abandons the stream — no
 /// FINAL, and the loader discards it as incomplete. Returns `true`
@@ -324,8 +325,9 @@ fn sidecar_walk_step(
 /// Which block a checkpoint slice offers next.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum CkptBlock {
-    /// A full or final section, or a class-boundary seal.
-    Section,
+    /// A full or final section, or a class-boundary seal, and the wall clock
+    /// it is sealed at.
+    Section { wall_unix_ms: u64 },
     /// The footer, once the walk and the sidecars drained.
     Footer,
 }
@@ -361,7 +363,7 @@ fn offer_ckpt_block(
         Err(refused) => return BlockOffer::Unaddressable(refused),
     };
     let block_bytes = match block {
-        CkptBlock::Section => stream.pending_block_len(),
+        CkptBlock::Section { .. } => stream.pending_block_len(),
         CkptBlock::Footer => stream.footer_block_len(),
     };
     match budget.offer(IoClass::Checkpoint, block_bytes as u64, 1) {
@@ -369,7 +371,7 @@ fn offer_ckpt_block(
         Issue::NotThisSlice => return BlockOffer::Deferred,
     }
     let lease = match block {
-        CkptBlock::Section => stream.seal_section(),
+        CkptBlock::Section { wall_unix_ms } => stream.seal_section(wall_unix_ms),
         CkptBlock::Footer => stream.finish(),
     };
     debug_assert_eq!(lease.offset(), position.bytes(), "the block lands where it was checked");
@@ -527,7 +529,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if let CkptPhase::Begun { id, begin_lsn } = self.ckpt.phase {
             let ns_ids = ks.durable_ns_ids();
             // v2 iff tiered namespaces or index declarations on durable
-            // namespaces exist (ADR-0073 D2 / ADR-0078 D7) — cells with
+            // namespaces exist (ADR-0073 D2 / ADR-0250 D7) — cells with
             // neither keep writing v1 byte-identically.
             let v2 =
                 ns_ids.iter().any(|&raw| ks.is_tiered(NsId(raw))) || ks.idx_declared_on_durable();
@@ -753,7 +755,7 @@ impl<F: SegmentFs> DurableCell<F> {
                 }
             }
         } else if !*sidecar_done {
-            // Sidecar phase (M4.5-S06, ADR-0078 D1): derived data last —
+            // Sidecar phase (M4.5-S06, ADR-0250 D1): derived data last —
             // converged trees stream after every record image. A v1
             // stream cannot represent them (an index converging mid-walk
             // waits for the next checkpoint, which opens v2).
@@ -787,7 +789,7 @@ impl<F: SegmentFs> DurableCell<F> {
             || (force_seal && stream.can_seal())
             || (*walk_done && *sidecar_done && stream.can_seal())
         {
-            Some(CkptBlock::Section)
+            Some(CkptBlock::Section { wall_unix_ms: anchor.unix_from_internal(cx.now) })
         } else if *walk_done && *sidecar_done {
             Some(CkptBlock::Footer)
         } else {
@@ -962,17 +964,24 @@ impl<F: SegmentFs> DurableCell<F> {
                 // is renamed into the next id by a later MAINTAIN prealloc.
                 match self.rotor.forget_sealed(id) {
                     SealedDisposal::Recycled => {}
-                    SealedDisposal::Unlink(path) => match control {
-                        Some(control) => {
-                            if !control.request_unlink(path.clone()) {
-                                // Queue full: the path joins the GC queue
-                                // and retries next slice (bounded, never
-                                // a stall).
-                                self.manifest.defer_unlink(path);
+                    SealedDisposal::Unlink(path) => {
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "unlink: `floor` is a durable MANIFEST's: no boot reads below"
+                        )]
+                        let due = DueUnlink::of(path);
+                        match control {
+                            Some(control) => {
+                                if !control.request_unlink(due.clone()) {
+                                    // Queue full: the file joins the GC queue
+                                    // and retries next slice (bounded, never
+                                    // a stall).
+                                    self.manifest.defer_unlink(due);
+                                }
                             }
+                            None => self.manifest.unlink_now(&due),
                         }
-                        None => self.manifest.unlink_now(&path),
-                    },
+                    }
                 }
                 self.manifest.note_truncated(1);
                 units += 1;

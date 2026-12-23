@@ -30,8 +30,8 @@ use inf_store::fault::IDX_BACKING_REFUSE;
 use inf_store::limits::WRITE_SET_KEYS_MAX;
 use inf_store::{
     ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CopyResult, IdxMaintRefusal,
-    IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions,
-    KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor, OrderedMapMemory,
+    IndexId, IndexKeyBuf, IndexKeyType, IndexReplay, IndexScalar, IndexSpec, IndexState,
+    JsonSetOptions, KeyHasher, Keyspace, NoSpill, NsId, OpError, OrderedCursor, OrderedMapMemory,
     PathMutation, PkRef, RebuildRecheck, RebuildRequest, RebuildUnapplied, SetExpire, SetOptions,
     StoreConfig, WallAnchor, WriteClass, index_key_encode,
 };
@@ -807,28 +807,28 @@ fn a_rename_that_returns_before_its_write_makes_no_admit() {
 
 /// Recovery never refuses (ADR-0227 D5's replay arm, I10): a replayed record
 /// whose post-image floods degrades every live index, and the record
-/// applies. With the replay dial off no bracket is open: the record applies
+/// applies. With no phase armed no bracket is open: the record applies
 /// and nothing is maintained or degraded.
 #[test]
 fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
     let idoc = canonical(r#"{"v":1,"a":[1,2,3,4,5]}"#);
-    for dial in [Some(MaintMode::Strict), None] {
+    for dial in [IndexReplay::Tail, IndexReplay::Off] {
         let mut ks = replayed_flood(dial);
         let mut store = ks.ns_store_mut(NsId(16)).expect("created");
         assert_eq!(store.json_freeze(b"k", T0), Ok(Some(idoc.clone())), "the record applies");
         for id in [IDX_V, IDX_A] {
             let degraded = ks.idx_degraded(NsId(16), id);
-            assert_eq!(degraded, Some(dial.is_some()), "{id:?} under the dial {dial:?}");
+            assert_eq!(degraded, Some(dial == IndexReplay::Tail), "{id:?} under the dial {dial:?}");
         }
         let trips = ks.idx_counters_total().degraded_trips;
-        assert_eq!(trips, if dial.is_some() { 2 } else { 0 }, "{dial:?}");
+        assert_eq!(trips, if dial == IndexReplay::Tail { 2 } else { 0 }, "{dial:?}");
     }
 }
 
 /// A durable namespace with `$.v` and `$.a[*]` converged over it, the
-/// replay dial at `dial`, and a replayed record whose `$.a[*]` matches pass
+/// store's phase at `dial`, and a replayed record whose `$.a[*]` matches pass
 /// the store's match cap of 4: recovery applies it, never refusing.
-fn replayed_flood(dial: Option<MaintMode>) -> Keyspace {
+fn replayed_flood(dial: IndexReplay) -> Keyspace {
     use inf_log::{DocLineage, RecordView};
     let ns = NsId(16);
     let anchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
@@ -860,7 +860,7 @@ fn replayed_flood(dial: Option<MaintMode>) -> Keyspace {
     for id in [IDX_V, IDX_A] {
         ks.idx_set_converged(ns, id);
     }
-    ks.idx_set_replay_maintenance(ns, dial);
+    ks.idx_set_replay_for_tests(ns, dial);
     let rec =
         RecordView::DocFull { ns, key: b"k", lineage: DocLineage::FIRST, version: 1, idoc: &idoc };
     inf_store::drive_record(&mut ks, &rec, T0, anchor, &mut NoSpill, u64::MAX)
@@ -938,7 +938,7 @@ fn every_admit_refusal_is_counted_once() {
     assert_eq!(counters.reserve_refused, 1, "VACUOUS: not the tree's refusal");
     assert_eq!(counters.prospect_refused, 1, "{red}: the tree's");
     // A replay's: its flood degrades the indexes, and no refusal is counted.
-    let ks = replayed_flood(Some(MaintMode::Strict));
+    let ks = replayed_flood(IndexReplay::Tail);
     assert_eq!(ks.idx_degraded(NsId(16), IDX_A), Some(true), "VACUOUS: the replay's flood");
     assert_eq!(ks.idx_counters_total().prospect_refused, 0, "{red}: a replay's");
 }

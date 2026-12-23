@@ -123,8 +123,8 @@ tier = "node"
 test = "inf-store::index_prospect::a_released_create_leaves_the_cell_as_it_was"
 expect = "validate-refusal-leaves-no-trace"
 
-# The sidecar boot's commit gate (ADR-0078 A1; review F-L07-04): a trip
-# in the CatchUp tail turns a loaded index into a rebuild — never a
+# The sidecar boot's commit gate (ADR-0250 D6): a trip
+# in the replayed tail turns a loaded index into a rebuild — never a
 # cell-Ready over a vetoed tree.
 #   degraded-tail-rebuilds   — the tripped index commits `rebuilt{degraded}`,
 #                              its tree empty and veto clear, cell state
@@ -195,3 +195,13 @@ tier = "node"
 platform = "linux"
 test = "inf-server::node_e2e::stash_refused::a_refused_stash_closes_its_connection_and_the_commands_before_the_stop_run"
 expect = "stash-refused-closes-queue-ran"
+
+# A streamed reply's receiver refused at its open, on a real node: one whole
+# `-TRYAGAIN` with no byte of the document, the commands behind it answer, and
+# the same `JSON.GET` answers whole (ADR-0249 D4).
+[[row]]
+point = "reply_receiver_refused"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::receiver_refused::a_refused_receiver_answers_one_tryagain_and_its_connection_goes_on"
+expect = "stream-refused-line-alone"
