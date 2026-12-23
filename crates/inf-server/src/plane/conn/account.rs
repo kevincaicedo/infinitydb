@@ -374,6 +374,13 @@ impl ConnReplyBytes {
         self.out.is_empty()
     }
 
+    /// Whether every charge but the output's own was given back: what a pump
+    /// that owes nothing leaves, or its connection stands still for good once
+    /// what was kept fills the account.
+    pub(in crate::plane) fn owes_nothing(&self) -> bool {
+        self.reserved == 0 && self.frames_bytes() == 0 && self.chunk_left.is_none()
+    }
+
     /// The unsent bytes the output cap judges: `out`'s, and the pushes
     /// waiting behind an open frame.
     pub(in crate::plane) fn unsent_bytes(&self) -> usize {

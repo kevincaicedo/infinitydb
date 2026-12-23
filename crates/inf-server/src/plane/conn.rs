@@ -692,22 +692,30 @@ impl Conn {
     }
 
     /// [`Conn::reserve`] for the pump, which sleeps on a refusal when its
-    /// window is empty, in the same borrow.
+    /// window is empty, in the same borrow. A subscriber's command waits for
+    /// a stream entry alone, never for room ([`unpaced`]).
     #[inline]
     pub(super) fn reserve_or_hold(
         &mut self,
         wants: Wants,
         window_empty: bool,
     ) -> Result<ReplyGrant, Wants> {
-        self.reserve(wants).inspect_err(|&wants| {
+        self.reserve(wants).or_else(|wants| {
+            // A full budget is freed by results, not by the client's read.
+            if self.streams.is_full() {
+                return Err(wants);
+            }
+            if let Some(grant) = unpaced(&self.cx) {
+                return Ok(grant);
+            }
             // Canaries: the head reads the client's read while the window
             // owes replies, the pump asleep beside them, or running.
             let planted = cfg!(inf_canary_reply_held_sleeps_in_window)
                 || cfg!(inf_canary_reply_held_is_destination);
-            // A full budget is freed by results, not by the client's read.
-            if (window_empty || planted) && !self.streams.is_full() {
+            if window_empty || planted {
                 self.hold(wants);
             }
+            Err(wants)
         })
     }
 
@@ -1105,6 +1113,12 @@ impl Conn {
     /// The pump's idle park, after an empty read of its queue with nothing
     /// pending: the head waits for nothing until a take.
     pub(super) fn park_idle(&mut self) {
+        // An active slot's alone: one that closes for a stream cut short keeps
+        // the pushes behind its frame until its link is dropped.
+        debug_assert!(
+            !matches!(self.slot(), ConnSlot::Active { link, .. } if !link.replies.owes_nothing()),
+            "reply-charge-kept: a pump that owes nothing left a charge in its connection's account",
+        );
         self.head = HeadWait::None;
     }
 
@@ -1416,6 +1430,19 @@ fn subscribed(cx: &ConnCx) -> bool {
         stream: _,
     } = cx;
     !sub_channels.is_empty() || !sub_patterns.is_empty()
+}
+
+/// The grant of a command whose connection's account has no room for it: a
+/// subscriber's takes no receiver, whatever the command. Its messages fill
+/// the account and are never paced, so a command held behind them, or a
+/// `QUIT` behind that one, would wait for room they go on taking. `None` for
+/// any other connection, whose own read makes the room.
+/// Its replies are bounded by its `pubsub` output limit alone (ADR-0249's
+/// deviation (c)).
+pub(super) fn unpaced(cx: &ConnCx) -> Option<ReplyGrant> {
+    // Canary: a subscriber's command waits for the room of any other's.
+    let free = subscribed(cx) && !cfg!(inf_canary_reply_subscriber_held);
+    free.then(|| ReplyGrant::unlinked(Wants::NONE))
 }
 
 /// Whether a flushing slot's stream may hold bytes reaped before the end of

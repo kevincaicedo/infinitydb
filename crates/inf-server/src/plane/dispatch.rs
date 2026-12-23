@@ -96,9 +96,7 @@ impl<'u> Window<'u> {
 
     /// The dispatched command's reply takes its turn, with its grant.
     pub(super) fn push_back(&mut self, reply: PendingReply<'u>) {
-        debug_assert!(self.grant.is_some(), "a dispatched command holds its grant");
-        let grant = self.grant.take().unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE));
-        self.owed.push_back((reply, grant));
+        self.owed.push_back((reply, spend(&mut self.grant)));
     }
 
     /// A local publisher's own frames follow their publish's reply, with the
@@ -107,12 +105,18 @@ impl<'u> Window<'u> {
         self.owed.push_back((PendingReply::Done(frames), grant));
     }
 
-    /// A subscribe-family command's receipt and its grant, which its confirm
+    /// A subscribe-family command's receipt over its grant, which its confirm
     /// step spends; `None` where the barrier holds the command.
     fn drained(&mut self, owned: &OwnedCmd) -> Option<Drained<'_>> {
         let receipt = DrainedWindow::mint(owned, self.owed.is_empty())?;
-        Some(Drained { receipt, grant: self.grant.take()? })
+        Some(Drained { receipt, grant: &mut self.grant })
     }
+}
+
+/// The dispatched command's grant, taken for its one reply.
+fn spend(grant: &mut Option<ReplyGrant>) -> ReplyGrant {
+    debug_assert!(grant.is_some(), "a dispatched command holds its grant");
+    grant.take().unwrap_or_else(|| ReplyGrant::unlinked(Wants::NONE))
 }
 
 /// A fan's legs out, oldest first (ADR-0177 D4): each holds one of its
@@ -700,21 +704,23 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
 }
 
 /// The barrier's receipt that a subscribe-family command runs at its place
-/// (ADR-0218 D1), and the grant its confirmation spends (ADR-0229 D8).
+/// (ADR-0218 D1), and the grant its confirmation spends (ADR-0229 D8). The
+/// grant stays its window's until then, so a command that ends with no
+/// confirm step still answers with it, and none is dropped with a receipt.
 #[derive(Debug)]
 pub(crate) struct Drained<'w> {
     receipt: DrainedWindow<'w>,
-    grant: ReplyGrant,
+    grant: &'w mut Option<ReplyGrant>,
 }
 
 impl<'w> Drained<'w> {
     pub(super) fn split(self) -> (DrainedWindow<'w>, ReplyGrant) {
-        (self.receipt, self.grant)
+        (self.receipt, spend(self.grant))
     }
 
     /// A receipt for a registry with no pump above it.
     #[cfg(test)]
-    pub(crate) fn over_no_window(grant: ReplyGrant) -> Drained<'static> {
+    pub(crate) fn over_no_window(grant: &'w mut Option<ReplyGrant>) -> Drained<'w> {
         Drained { receipt: DrainedWindow::over_no_window(), grant }
     }
 }

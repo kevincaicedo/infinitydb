@@ -667,6 +667,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_reserve_allocates)',
     'cfg(inf_canary_reply_room_wake_dropped)',
     'cfg(inf_canary_reply_stage_left_standing)',
+    'cfg(inf_canary_reply_subscriber_held)',
     'cfg(inf_canary_reply_wait_inside_dispatch)',
     'cfg(inf_canary_reply_wake_counts_kept)',
     'cfg(inf_canary_reply_del_cap_once)',

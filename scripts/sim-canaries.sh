@@ -3158,6 +3158,14 @@ ordered_rows=(
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.
   "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
+  # No command of a subscriber waits for room (ADR-0249's deviation (c)): its messages fill the
+  # account and are never paced. Planted, its UNSUBSCRIBE and its QUIT wait for that room, and it
+  # goes on receiving.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_ends_its_messages_whatever_its_account_holds subscriber-held"
+  # Any command it may send, a refused one and a streamed reply's among them.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscriber_is_answered_whatever_its_account_holds subscriber-held"
+  # Its pump leg: a PING and a QUIT queued behind a SUBSCRIBE. Planted, they wait there.
+  "inf_canary_reply_subscriber_held crate-test inf-server lib a_subscribers_queued_commands_wait_for_no_room subscriber-held"
   # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
   # unattributed batch in m45-reply-retained.
   "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"

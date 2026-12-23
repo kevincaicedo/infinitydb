@@ -12,6 +12,9 @@ const CLIENT: RawFd = 100;
 /// A client of cell 1, the documents' owner, which writes them and reads one there.
 const LOCAL: RawFd = 101;
 
+/// A client of cell 0, which publishes.
+const PUBLISHER: RawFd = 102;
+
 /// The budget and the account's receivers on a node of up to 32 cells.
 const N: usize = 32;
 
@@ -91,6 +94,41 @@ fn a_pipeline_opens_a_stream_for_each_of_its_receivers() {
     let mut want = reply.repeat(N + 1);
     want.extend_from_slice(b"+PONG\r\n");
     read_whole(&mut rig, CLIENT, &want);
+    assert_eq!(streams(&rig), (0, N as u64 + 1), "every stream ended at its last chunk");
+}
+
+/// A subscriber whose unread messages alone fill its account waits for no receiver and still takes
+/// its entries: its streams run on grants of none, N open at the most, and every reply comes after
+/// the messages before it, in order, once it reads.
+#[test]
+fn a_subscribers_streams_take_their_entries() {
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.accept(0, CLIENT);
+    rig.send(0, CLIENT, &[frame(&[b"HELLO", b"3"]), frame(&[b"SUBSCRIBE", b"news"])].concat());
+    rig.rounds(8);
+    let start = rig.written(0, CLIENT);
+    rig.hold_sends(0, CLIENT, true);
+    rig.accept(0, PUBLISHER);
+    let full = ((N + 4) * inf_fabric::limits::REPLY_CHUNK_BYTES_MAX) as u64;
+    let mut messages = 0;
+    while rig.cells[0].plane.conn_reply_bytes_for_sim() < full {
+        rig.send(0, PUBLISHER, &frame(&[b"PUBLISH", b"news", &[b'm'; 4_000]]));
+        rig.rounds(1);
+        messages += 1;
+    }
+    let mut pipeline = frame(&[b"JSON.GET", &key]).repeat(N + 1);
+    pipeline.extend(frame(&[b"PING"]));
+    rig.send(0, CLIENT, &pipeline);
+    rig.rounds(256);
+    assert_eq!(streams(&rig).0, N, "budget-engaged: the streams open, {} asked", N + 1);
+    rig.hold_sends(0, CLIENT, false);
+    let head = b">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$4000\r\n";
+    let message = [&head[..], &[b'm'; 4_000], b"\r\n"].concat();
+    let want = [start, message.repeat(messages), reply.repeat(N + 1), b"+PONG\r\n".to_vec()];
+    read_whole(&mut rig, CLIENT, &want.concat());
+    let node = &rig.cells[0].plane.shared.node;
+    assert_eq!(node.conn_streams_max.get(), N as u64, "budget-gauge: the entries out at the most");
     assert_eq!(streams(&rig), (0, N as u64 + 1), "every stream ended at its last chunk");
 }
 

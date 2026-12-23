@@ -382,7 +382,10 @@ pub static DECLARED: &[Declared] = &[
              unexecuted until it reads, so a `normal` limit at or above that never closes it, \
              but for replies over 64 KiB rendered whole, up to 32 at once, and a client that \
              writes its whole pipeline before it reads can block in its write for good at \
-             `timeout` 0 \
+             `timeout` 0; \
+             a client the server closes (a limit, `timeout`, `CLIENT KILL`) has its queued \
+             commands run and not answered, those that waited for its read among them, where \
+             Redis closes at the limit and runs no command behind it \
              (ADR-0229 D8, D11); `save`/`appendonly` are accepted and inert (no RDB/AOF); \
              `doc-path-cache-size` is BootOnly, 0–4,096 entries per cell (default 1,024; \
              0 disables caching), set by `--doc-path-cache-size`; larger boot requests \

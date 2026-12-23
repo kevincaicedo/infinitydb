@@ -15,6 +15,9 @@ const CELLS: u16 = 4;
 /// The account's bound on a node of up to 32 cells, 2 MiB.
 const ACCOUNT_BYTES: u64 = 2 << 20;
 
+/// What one of its receivers counts, a reply chunk.
+const CHUNK_BYTES: u64 = 65_536;
+
 /// The pipeline a client of cell 0 wrote, and what it is owed.
 struct Pipelined {
     stuck: TcpStream,
@@ -98,9 +101,12 @@ impl Pipelined {
 }
 
 /// 64 `GET`s of 1 MiB and a `SET` written before a byte is read, with no
-/// output limit: the `SET` waits unexecuted, the account holds its bound and
-/// one reply rendered whole at the most, and a client that then reads is
-/// answered whole.
+/// output limit: the `SET` waits unexecuted, the account is charged at the
+/// most a reply rendered whole for each receiver it has, half the pipeline,
+/// and a client that then reads is answered whole. PARSE alone stops at the
+/// bound and one reply; the pump, once the sockets took those, promises 32
+/// commands before the first settles, so a read of the gauge between the two
+/// is no bound of either.
 #[test]
 fn a_pipeline_written_first_waits_for_its_reader() {
     const VALUE_BYTES: usize = 1 << 20;
@@ -108,7 +114,7 @@ fn a_pipeline_written_first_waits_for_its_reader() {
     let mut client = pipelined(&node, VALUE_BYTES, 64);
     client.until_held();
     let most = tripwire(&mut client.looker, "conn_reply_bytes_max");
-    let bound = ACCOUNT_BYTES + VALUE_BYTES as u64 + (128 << 10);
+    let bound = ACCOUNT_BYTES / CHUNK_BYTES * (VALUE_BYTES as u64 + CHUNK_BYTES);
     assert!(most <= bound, "reply-bound: {most} B charged, past {bound} B");
     client.read_whole();
     node.stop();
