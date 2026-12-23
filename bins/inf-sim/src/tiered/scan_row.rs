@@ -10,7 +10,7 @@
 //! no page of its kind is VACUOUS: no other phase's keys can blind it unseen.
 
 use super::cooling::{self, Rig};
-use super::support::walk_cells;
+use super::support::{WalkPages, walk_cells};
 use super::*;
 use crate::limits::{SCAN_ORACLE_READS_MIN, SCAN_PAGE_SLOTS};
 
@@ -47,16 +47,8 @@ pub(super) fn phase_6e(
 
     // Each command is held longer than its page has slots, so more steps pass
     // from its send than its page can take reads: no verdict may count them.
-    let (judged, slow) = (report.scan_pages_judged, report.scan_pages_slow);
-    walk(rig, report, &names, SCAN_PAGE_SLOTS)?;
-    let (judged, slow) = (report.scan_pages_judged - judged, report.scan_pages_slow - slow);
-    let violating = report.scan_pages_violating > 0;
-    if judged < u64::from(cells) || (slow < u64::from(cells) && !violating) {
-        return Err(format!(
-            "SCAN ORACLE VACUOUS scan-oracle-floor: it judged {judged} pages, {slow} of them \
-             slower than their reads, of a walk over {KEYS} cold keys a cell, wanted one a cell"
-        ));
-    }
+    let pages = walk(rig, report, &names, SCAN_PAGE_SLOTS)?;
+    each_cell_judged(&pages, report.scan_pages_violating > 0)?;
 
     // The gaps are the files' dead bytes, so once a commit has sealed them and
     // the ratio is back compaction reads them, on both cells.
@@ -77,6 +69,22 @@ pub(super) fn phase_6e(
         let del: Vec<&[u8]> =
             [b"DEL".as_slice()].into_iter().chain(cell_keys.iter().copied()).collect();
         rig.expect(audit, &del, format!(":{KEYS}\r\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The quiet walk's floor: each cell's walk gave the oracle a page it judged,
+/// and one slower than its reads unless a page violated. A second page of one
+/// cell stands for none of another: a cell's `SCAN` batches by its own driver.
+fn each_cell_judged(pages: &[WalkPages], violating: bool) -> Result<(), String> {
+    for (cell, &WalkPages { judged, slow }) in pages.iter().enumerate() {
+        if judged == 0 || (slow == 0 && !violating) {
+            return Err(format!(
+                "SCAN ORACLE VACUOUS scan-oracle-floor: it judged {judged} pages of cell {cell}'s \
+                 walk over {KEYS} cold keys a cell, {slow} of them slower than their reads, \
+                 wanted one"
+            ));
+        }
     }
     Ok(())
 }
@@ -108,18 +116,41 @@ fn write_apart(
     Ok(keys)
 }
 
-/// One walk of the namespace on every cell, which names each of `keys`.
+/// One walk of the namespace on every cell, which names each of `keys`: what
+/// each cell's gave the oracle.
 fn walk(
     rig: &mut Rig<'_>,
     report: &mut TieredNodeReport,
     keys: &[&[u8]],
     held_steps: u64,
-) -> Result<(), String> {
+) -> Result<Vec<WalkPages>, String> {
     let Rig { node, rng, clock, disk, scenario } = rig;
-    let named: BTreeSet<Vec<u8>> =
-        walk_cells(node, rng, clock, disk, scenario, report, held_steps)?.into_iter().collect();
+    let (named, pages) = walk_cells(node, rng, clock, disk, scenario, report, held_steps)?;
+    let named: BTreeSet<Vec<u8>> = named.into_iter().collect();
     match keys.iter().find(|key| !named.contains(**key)) {
-        None => Ok(()),
+        None => Ok(pages),
         Some(key) => Err(format!("SCAN VIOLATION: phase 6e's walk did not name {}", preview(key))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WalkPages, each_cell_judged};
+
+    /// Pages of one cell stand for none of another's, judged or slow. Red
+    /// before the rule: the sum over the cells was held against their count.
+    #[test]
+    fn a_cell_whose_walk_gave_no_page_is_vacuous_whatever_the_other_gave() {
+        let page = |judged, slow| WalkPages { judged, slow };
+        let refused = |pages: &[WalkPages], violating| each_cell_judged(pages, violating).err();
+        assert_eq!(refused(&[page(1, 1), page(2, 1)], false), None);
+        let unjudged = refused(&[page(2, 2), page(0, 0)], false).expect("cell 1 gave no page");
+        assert!(
+            unjudged.contains("scan-oracle-floor") && unjudged.contains("cell 1"),
+            "{unjudged}"
+        );
+        assert!(refused(&[page(2, 0), page(2, 2)], false).is_some(), "no slow page on cell 0");
+        assert_eq!(refused(&[page(1, 0), page(1, 0)], true), None, "a violation is said as itself");
+        assert!(refused(&[page(1, 1), page(0, 0)], true).is_some(), "nor does it stand for a page");
     }
 }

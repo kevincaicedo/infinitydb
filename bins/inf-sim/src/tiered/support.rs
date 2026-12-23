@@ -530,11 +530,21 @@ pub(super) fn scan_all_keys(
     scenario: &TieredScenario,
     report: &mut TieredNodeReport,
 ) -> Result<Vec<Vec<u8>>, String> {
-    walk_cells(node, rng, clock, disk, scenario, report, 0)
+    walk_cells(node, rng, clock, disk, scenario, report, 0).map(|(keys, _)| keys)
+}
+
+/// The pages one cell's walk gave the batching oracle.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct WalkPages {
+    /// Pages it judged.
+    pub(super) judged: u64,
+    /// Of those, the batched ones with a step or more for each read.
+    pub(super) slow: u64,
 }
 
 /// [`scan_all_keys`], with each page's command whole at its cell only
-/// `held_steps` steps after its send (0: as the net delivers it).
+/// `held_steps` steps after its send (0: as the net delivers it), and what
+/// each cell's walk gave the oracle, by cell.
 pub(super) fn walk_cells(
     node: &mut Node,
     rng: &mut SplitMix64,
@@ -543,7 +553,7 @@ pub(super) fn walk_cells(
     scenario: &TieredScenario,
     report: &mut TieredNodeReport,
     held_steps: u64,
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<(Vec<Vec<u8>>, Vec<WalkPages>), String> {
     struct FirstWalk {
         keys: Vec<Vec<u8>>,
         set: BTreeSet<Vec<u8>>,
@@ -557,8 +567,14 @@ pub(super) fn walk_cells(
          page of {SCAN_PAGE_SLOTS} slots at a QD of {qd}: derive it again for this QD"
     );
     let mut first: Option<FirstWalk> = None;
+    let mut pages = Vec::new();
     for cell in 0..usize::from(scenario.cells) {
+        let (judged, slow) = (report.scan_pages_judged, report.scan_pages_slow);
         let keys = walk_cell(node, rng, clock, disk, scenario, report, cell, held_steps)?;
+        pages.push(WalkPages {
+            judged: report.scan_pages_judged - judged,
+            slow: report.scan_pages_slow - slow,
+        });
         let set: BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
         match &first {
             None => first = Some(FirstWalk { keys, set }),
@@ -574,7 +590,7 @@ pub(super) fn walk_cells(
             }
         }
     }
-    Ok(first.map(|walk| walk.keys).unwrap_or_default())
+    Ok((first.map(|walk| walk.keys).unwrap_or_default(), pages))
 }
 
 /// One cell's `SCAN` walk, its pages of [`SCAN_PAGE_SLOTS`] each judged by the
