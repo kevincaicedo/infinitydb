@@ -109,6 +109,7 @@ impl<'u> Window<'u> {
     /// step spends; `None` where the barrier holds the command.
     fn drained(&mut self, owned: &OwnedCmd) -> Option<Drained<'_>> {
         let receipt = DrainedWindow::mint(owned, self.owed.is_empty())?;
+        debug_assert!(self.grant.is_some(), "a dispatched command holds its grant");
         Some(Drained { receipt, grant: &mut self.grant })
     }
 }
@@ -717,6 +718,15 @@ pub(crate) struct Drained<'w> {
 impl<'w> Drained<'w> {
     pub(super) fn split(self) -> (DrainedWindow<'w>, ReplyGrant) {
         (self.receipt, spend(self.grant))
+    }
+
+    /// The receipt for one step of a command that takes several, its window
+    /// empty under each (ADR-0248 D1). The first step spends the command's
+    /// grant; what a later one writes is charged as a message is.
+    pub(super) fn lend(&mut self) -> Drained<'_> {
+        self.grant.get_or_insert_with(|| ReplyGrant::unlinked(Wants::NONE));
+        let receipt = DrainedWindow { window: core::marker::PhantomData };
+        Drained { receipt, grant: &mut *self.grant }
     }
 
     /// A receipt for a registry with no pump above it.

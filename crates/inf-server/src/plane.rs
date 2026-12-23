@@ -210,7 +210,7 @@ use crate::exec::{
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{
-    self, HeldOn, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind, SubVerb,
+    self, Ends, HeldOn, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind, SubVerb,
     Subscriptions,
 };
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};

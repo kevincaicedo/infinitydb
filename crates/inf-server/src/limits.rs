@@ -802,12 +802,14 @@ pub const CONN_OUT_KEEP_BYTES: usize = 65_536;
 /// name changes; one of names held already is served.
 pub const CONN_SUBSCRIPTION_BYTES_MAX: u32 = 64 << 20;
 
-/// The names one step of a closing connection's removal from its cell's
-/// registries ends (ADR-0248 D1). Unit: names a step, of both kinds together.
-/// Owner: `plane::publish::unsubscribe_closed_conn`. Crossing: a
-/// continuation. The names left wait for the cell's next turn, one connection
-/// a turn, so the cell serves its other clients between two steps; no client
-/// sees it, since a closing connection receives nothing.
+/// The names one step of a bare `UNSUBSCRIBE` or `PUNSUBSCRIBE`, or of a
+/// closing connection's removal from its cell's registries, ends (ADR-0248
+/// D1). Unit: names a step, a close's of both kinds together. Owner:
+/// `plane::publish`, its `unsubscribe` and `unsubscribe_closed_conn`.
+/// Crossing: a continuation. The names left wait for the cell's next turn,
+/// one connection a turn, so the cell serves its other clients between two
+/// steps. The client of a bare form past it may read a message between two
+/// confirmations, for a name not yet ended; a closing one receives nothing.
 pub const SUBSCRIPTION_SLICE_NAMES: usize = 1_024;
 
 /// Command bytes at which a connection's queue admits no further frame

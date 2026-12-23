@@ -1551,8 +1551,11 @@ connection's names leave them `SUBSCRIPTION_SLICE_NAMES` (1,024) a step: the
 first step where its queue is read empty, each later one once the last one's
 1→0 deltas are acknowledged, on a later turn of the cell, one connection a
 turn (ADR-0248 D1). Its slot stopped counting for `PUBLISH` and `NUMSUB`
-before the first. A delivery target's push is written at once,
-ahead of any later command's reply. `INFO stats` carries
+before the first. A bare `UNSUBSCRIBE` or `PUNSUBSCRIBE` runs in the same
+slices, each one its rule whole, on the same turns: between two a push may
+reach the connection for a name not yet ended, never for one ended. A
+delivery target's push is written at once, ahead of any later command's
+reply. `INFO stats` carries
 `pubsub_barrier_holds` (subscribe-family commands the barrier held) and
 `pubsub_reserved_skips` (publishes that met a reservation), each also with a
 `_cell` suffix for the cell that answers. `pubsub_sums_scope` says what the

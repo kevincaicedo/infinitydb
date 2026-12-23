@@ -576,6 +576,229 @@ fn names_of_any_length_are_charged_by_their_bytes() {
     );
 }
 
+// ---- the bare form -----------------------------------------------------------------------------
+
+/// The channels and the patterns the near cell's connections hold.
+fn kinds_held(rig: &Rig) -> [usize; 2] {
+    let mut held = [0, 0];
+    rig.cells[NEAR].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        held[0] += conn.cx.subscriptions.names(SubKind::Channel).len();
+        held[1] += conn.cx.subscriptions.names(SubKind::Pattern).len();
+    });
+    held
+}
+
+/// A bare form ends its own kind's names, 1,024 a turn at most, in the order of their bytes, and
+/// answers as one command: the count runs down over the slices, one nil frame where it held none,
+/// and the command behind it is answered after its last confirmation. A neighbour is served in
+/// each turn of it.
+#[test]
+fn a_bare_form_ends_its_names_a_slice_a_turn() {
+    const OTHERS: usize = 3;
+    let channels = ("SUBSCRIBE", "UNSUBSCRIBE", 0);
+    let patterns = ("PSUBSCRIBE", "PUNSUBSCRIBE", 1);
+    for (cells, (gains, bare, of), (others, ..)) in
+        [(1, channels, patterns), (2, channels, patterns), (1, patterns, channels)]
+    {
+        for count in [0, 1, 1_023, 1_024, 1_025, 2_049] {
+            let leg = format!("{bare} of {count} names, {cells} cells");
+            let mut rig = Rig::new(cells);
+            let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+            let mut neighbour = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+            let names = names(count, 8, false);
+            hold_on(&mut rig, &mut client, gains, &names, 0);
+            hold_on(&mut rig, &mut client, others, &self::names(OTHERS, 9, false), count);
+            assert_eq!(kinds_held(&rig)[of], count, "engagement: {leg}");
+            let mut sorted: Vec<&Vec<u8>> = names.iter().collect();
+            sorted.sort();
+            let word = bare.to_ascii_lowercase();
+            let mut want: String = (sorted.iter().zip((0..count).rev()))
+                .map(|(name, left)| client.confirmed(&word, name, left + OTHERS))
+                .collect();
+            if count == 0 {
+                want = format!(">3\r\n{}{}:{OTHERS}\r\n", bulk(word.as_bytes()), client.nil());
+            }
+            client.send(&rig, &[&[bare.as_bytes()], &[b"PING"]]);
+            let (mut left, mut slices, mut turns) = (count, 0, 0);
+            let mut read = String::new();
+            while !read.ends_with("+PONG\r\n") {
+                assert!(turns < 64, "{leg}: {left} names left");
+                neighbour.send(&rig, &[&[b"PING"]]);
+                rig.rounds(1);
+                turns += 1;
+                read += &client.taken(&rig);
+                let held = kinds_held(&rig)[of];
+                let ended = left - held;
+                assert!(ended <= SUBSCRIPTION_SLICE_NAMES, "subs-slice: {ended} in a turn: {leg}");
+                slices += usize::from(ended > 0);
+                left = held;
+                let near = &rig.cells[NEAR].plane;
+                assert_eq!(near.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}");
+                let waiting = near.shared.slice_waiters.waiting();
+                assert!(waiting == 0 || held > 0, "{leg}: a wait with no name left");
+            }
+            assert!(read == want + "+PONG\r\n", "{leg}: its answer");
+            assert_eq!(slices, count.div_ceil(SUBSCRIPTION_SLICE_NAMES), "{leg}: slices");
+            assert_eq!(kinds_held(&rig)[1 - of], OTHERS, "{leg}: the other kind stands");
+            settle(&mut rig);
+            assert_eq!(neighbour.taken(&rig).matches("+PONG").count(), turns, "{leg}: a neighbour");
+            rig.eof(NEAR, 100);
+            settle(&mut rig);
+            holds_nothing(&rig, &leg);
+        }
+    }
+}
+
+/// `names` gained by `client` with `verb` in commands of 1,000; `held` is its count before them.
+fn hold_on(rig: &mut Rig, client: &mut Client, verb: &str, names: &[Vec<u8>], held: usize) {
+    let word = verb.to_ascii_lowercase();
+    let mut count = held;
+    for command in names.chunks(COMMAND_NAMES) {
+        let argv: Vec<&[u8]> =
+            [verb.as_bytes()].into_iter().chain(command.iter().map(Vec::as_slice)).collect();
+        let mut want = String::new();
+        for name in command {
+            count += 1;
+            want += &client.confirmed(&word, name, count);
+        }
+        client.send(rig, &[&argv]);
+        assert!(read_whole(rig, client, want.len()) == want, "{verb}: its confirmations");
+    }
+}
+
+/// Between two slices a message arrives for a name not ended yet, whole and between two
+/// confirmations, and none for a name that was ended: each publish counts the client as it stood.
+#[test]
+fn a_message_between_two_slices_is_for_a_name_not_ended() {
+    const NAMES: usize = 4 * SUBSCRIPTION_SLICE_NAMES;
+    for cells in [1, 2] {
+        let mut rig = Rig::new(cells);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut publisher = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+        let mut names = names(NAMES, 8, false);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names, 0);
+        names.sort();
+        let (first, last) = (names[0].clone(), names[NAMES - 1].clone());
+        client.send(&rig, &[&[b"UNSUBSCRIBE"]]);
+        rig.rounds(1);
+        while kinds_held(&rig)[0] > 0 {
+            let publishes: [&[&[u8]]; 2] =
+                [&[b"PUBLISH", &first, b"gone"], &[b"PUBLISH", &last, b"kept"]];
+            publisher.send(&rig, &publishes);
+            rig.rounds(1);
+        }
+        // 4 KiB of its answer leave a round.
+        rig.rounds(256);
+        let counts = publisher.taken(&rig);
+        let reached = counts.matches(":1\r\n").count();
+        assert!(reached > 0, "engagement: {cells} cells: no publish met a name not ended");
+        let read = client.taken(&rig);
+        let message = |name: &[u8], payload: &[u8]| {
+            format!(">3\r\n{}{}{}", bulk(b"message"), bulk(name), bulk(payload))
+        };
+        assert!(!read.contains(&message(&first, b"gone")), "subs-slice-push: an ended name's");
+        let kept = message(&last, b"kept");
+        assert_eq!(read.matches(&kept).count(), reached, "subs-slice-push: as counted");
+        let confirmed: String = (names.iter().zip((0..NAMES).rev()))
+            .map(|(name, left)| client.confirmed("unsubscribe", name, left))
+            .collect();
+        assert!(read.replace(&kept, "") == confirmed, "{cells} cells: whole confirmations");
+        let end = client.confirmed("unsubscribe", &last, 0);
+        assert!(read.ends_with(&end), "{cells} cells: a message after its name ended");
+    }
+}
+
+/// A peer that hangs up between two slices of its bare form: the names left are ended once, by the
+/// form or by its close, and the slot is vacated.
+#[test]
+fn a_close_between_two_slices_ends_the_rest() {
+    const NAMES: usize = 4 * SUBSCRIPTION_SLICE_NAMES;
+    for cells in [1, 2] {
+        let mut rig = Rig::new(cells);
+        let mut client = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut publisher = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+        let mut names = names(NAMES, 8, false);
+        run(&mut rig, &mut client, SubVerb::Subscribe, &names, 0);
+        names.sort();
+        client.send(&rig, &[&[b"UNSUBSCRIBE"]]);
+        while kinds_held(&rig)[0] == NAMES {
+            rig.rounds(1);
+        }
+        rig.eof(NEAR, 100);
+        let mut left = held_on(&rig, NEAR).0;
+        assert!(left > 0, "engagement: {cells} cells: names are left at the hang-up");
+        // 4 KiB of the confirmations leave a round, and the slot after them.
+        for _ in 0..256 {
+            rig.rounds(1);
+            let held = held_on(&rig, NEAR).0;
+            assert!(
+                left - held <= SUBSCRIPTION_SLICE_NAMES,
+                "subs-slice: a close's, {cells} cells"
+            );
+            left = held;
+            let drifted = rig.cells[NEAR].plane.pubsub_receiver_drift_for_sim();
+            assert_eq!(drifted, 0, "subs-drift: {cells} cells");
+        }
+        assert_eq!(held_on(&rig, NEAR), (0, 1), "{cells} cells: the slot is vacated");
+        let told = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &names[NAMES - 1], b"m"]]);
+        assert_eq!(told, ":0\r\n", "{cells} cells: an ended name's publish");
+        holds_nothing(&rig, "a close between two slices");
+    }
+}
+
+/// Bare forms and closes share the turns: past each one's first slice, one connection ends one slice
+/// a turn, whichever it is, and none has its next before every other that waits has had one. So
+/// the last of k waits k turns a slice.
+#[test]
+fn bare_forms_and_closes_share_the_turns() {
+    const EACH: usize = 3_000;
+    const CONNS: usize = 6;
+    let mut rig = Rig::new(1);
+    let mut clients: Vec<Client> = (0..CONNS)
+        .map(|at| Client::connect(&mut rig, NEAR, 100 + at as RawFd, Protocol::Resp3))
+        .collect();
+    for client in &mut clients {
+        run(&mut rig, client, SubVerb::Subscribe, &names(EACH, 8, false), 0);
+    }
+    for (at, client) in clients.iter().enumerate() {
+        if at % 2 == 0 {
+            client.send(&rig, &[&[b"UNSUBSCRIBE"]]);
+        } else {
+            rig.eof(NEAR, 100 + at as RawFd);
+        }
+    }
+    let each = |rig: &Rig| {
+        let mut left = Vec::new();
+        rig.cells[NEAR].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+            left.extend(Some(conn.cx.subscriptions.len()).filter(|&names| names > 0));
+        });
+        left
+    };
+    let (mut left, mut ended) = (EACH * CONNS, Vec::new());
+    while left > 0 {
+        rig.rounds(1);
+        let held = each(&rig);
+        let now = held.iter().sum::<usize>();
+        ended.extend((left > now).then_some(left - now));
+        left = now;
+        assert!(ended.len() < 64, "every connection's names end: {ended:?}");
+        if ended.iter().sum::<usize>() >= CONNS * SUBSCRIPTION_SLICE_NAMES {
+            let (most, least) = (held.iter().max(), held.iter().min());
+            let apart = most.zip(least).map_or(0, |(most, least)| most - least);
+            assert!(apart <= SUBSCRIPTION_SLICE_NAMES, "subs-slice-turns: {held:?} left");
+        }
+    }
+    let firsts = CONNS * SUBSCRIPTION_SLICE_NAMES;
+    let past =
+        ended.iter().map(|names| names.saturating_sub(SUBSCRIPTION_SLICE_NAMES)).sum::<usize>();
+    assert!(past <= firsts, "subs-slice-turns: {ended:?}: more than the first slices share a turn");
+    rig.rounds(64);
+    for (at, client) in clients.iter_mut().enumerate() {
+        let read = client.taken(&rig);
+        assert_eq!(read.matches("unsubscribe").count(), if at % 2 == 0 { EACH } else { 0 });
+    }
+}
+
 // ---- the close ---------------------------------------------------------------------------------
 
 /// The names `cell`'s connections hold, and how many connections stand there.

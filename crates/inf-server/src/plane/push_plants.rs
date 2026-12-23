@@ -21,7 +21,6 @@ pub(super) async fn effective_at_dispatch<
     let mut frames = OpenReply::new(shared.take_reply_buf());
     let Some((side, changes)) = shared.with_conn(key, |conn| {
         let (side, cx) = (conn.side(), &mut conn.cx);
-        let unsubscribed = (!names.is_empty()).then_some(names);
         let changes = match verb {
             SubVerb::Subscribe => {
                 let out = frames.reply();
@@ -29,7 +28,7 @@ pub(super) async fn effective_at_dispatch<
                     .unwrap_or_default()
             }
             SubVerb::Unsubscribe => {
-                pubsub::apply_unsubscribe(unsubscribed, kind, cx, frames.reply())
+                pubsub::apply_unsubscribe(pubsub::Ends::whole(names), kind, cx, frames.reply())
             }
         };
         (side, changes)
@@ -104,10 +103,10 @@ pub(super) async fn unsub_at_dispatch<
     drained: Drained<'_>,
 ) -> bool {
     let (_, grant) = drained.split();
-    let names = (!names.is_empty()).then_some(names);
+    let ends = pubsub::Ends::whole(names);
     let mut frames = OpenReply::new(shared.take_reply_buf());
     let Some((side, changes)) = shared.with_conn(key, |conn| {
-        (conn.side(), pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply()))
+        (conn.side(), pubsub::apply_unsubscribe(ends, kind, &mut conn.cx, frames.reply()))
     }) else {
         return false;
     };

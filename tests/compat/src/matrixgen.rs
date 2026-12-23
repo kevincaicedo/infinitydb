@@ -419,10 +419,13 @@ pub static DECLARED: &[Declared] = &[
     ),
     d(
         "UNSUBSCRIBE",
-        Status::Full,
+        Status::Partial,
         "M1",
         "bare-form confirmations emit in the order of the names' bytes (Redis: dict order, which \
-         differs from one server to the next)",
+         differs from one server to the next); a bare form over more than 1,024 names ends them \
+         1,024 a turn of its cell, so a message for a name not yet ended can come between two of \
+         its confirmations, never one for an ended name (Redis ends them all in one step; \
+         ADR-0248 D1, D10)",
     ),
     d(
         "PSUBSCRIBE",
@@ -430,7 +433,7 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "same bound as SUBSCRIBE, a pattern charged for its copy on every cell",
     ),
-    d("PUNSUBSCRIBE", Status::Full, "M1", "same bare-form ordering note as UNSUBSCRIBE"),
+    d("PUNSUBSCRIBE", Status::Partial, "M1", "same bare-form notes as UNSUBSCRIBE"),
     d("PUBLISH", Status::Full, "M1", ""),
     d(
         "PUBSUB",

@@ -529,9 +529,9 @@ pub(super) enum ConfirmStep<'a> {
     /// become delivery targets. Its confirmations were rendered as its
     /// context gained the names.
     Subscribe { reservation: Reservation<ConnKey>, frames: &'a OwnedReply },
-    /// An unsubscription of `names`, `None` the bare form: the context and
-    /// the delivery lists drop them, before its deltas ship.
-    Unsubscribe { key: ConnKey, kind: SubKind, names: Option<&'a [&'a [u8]]> },
+    /// An unsubscription, or one slice of a bare form: the context and the
+    /// delivery lists drop what it `ends`, before its deltas ship.
+    Unsubscribe { key: ConnKey, kind: SubKind, ends: Ends<'a> },
 }
 
 impl ConfirmStep<'_> {
@@ -875,11 +875,11 @@ impl Conn {
                     None => (Emitted::Dropped, SubNotes::new()),
                 }
             }
-            ConfirmStep::Unsubscribe { key, kind, names } => {
+            ConfirmStep::Unsubscribe { key, kind, ends } => {
                 let mut notes = SubNotes::new();
                 let cx = &mut self.cx;
                 let mut leave = |out: &mut ReplyBuf| {
-                    for name in pubsub::apply_unsubscribe(names, kind, cx, out) {
+                    for name in pubsub::apply_unsubscribe(ends, kind, cx, out) {
                         if registry.leave(kind, &name, key, permit) {
                             notes.push((kind, name, -1));
                         }

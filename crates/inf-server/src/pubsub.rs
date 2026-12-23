@@ -279,32 +279,48 @@ pub(crate) fn apply_subscribe(
     Ok(added)
 }
 
-/// Applies UNSUBSCRIBE/PUNSUBSCRIBE: the names it ended. `names = None` is
-/// the bare form: every current subscription of that kind, in the order of
-/// the names' bytes (ADR-0248 D10; Redis iterates a dict here, whose order
-/// differs between two servers). With nothing to drop, Redis emits a single
-/// `[verb, nil, count]` frame.
+/// The subscriptions one step of an unsubscription ends.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Ends<'a> {
+    /// The command's names, each confirmed, held or not.
+    Named(&'a [&'a [u8]]),
+    /// The bare form's next ones, in the order of the names' bytes (ADR-0248
+    /// D10; Redis iterates a dict here, whose order differs between two
+    /// servers), this many at most. With none held, Redis emits a single
+    /// `[verb, nil, count]` frame.
+    First(usize),
+}
+
+impl<'a> Ends<'a> {
+    /// What the command's `names` end in one step: every held name of the
+    /// kind where it gives none.
+    pub(crate) fn whole(names: &'a [&'a [u8]]) -> Ends<'a> {
+        if names.is_empty() { Ends::First(usize::MAX) } else { Ends::Named(names) }
+    }
+}
+
+/// Applies one step of UNSUBSCRIBE/PUNSUBSCRIBE: the names it ended.
 pub(crate) fn apply_unsubscribe(
-    names: Option<&[&[u8]]>,
+    ends: Ends<'_>,
     kind: SubKind,
     cx: &mut ConnCx,
     out: &mut ReplyBuf,
 ) -> Vec<Vec<u8>> {
     let (proto, verb) = (cx.proto, kind.unconfirm_verb());
     let subscriptions = &mut cx.subscriptions;
-    let mut ended = Vec::with_capacity(match names {
-        Some(names) => names.len(),
-        None => subscriptions.names(kind).len(),
+    let mut ended = Vec::with_capacity(match ends {
+        Ends::Named(names) => names.len(),
+        Ends::First(count) => count.min(subscriptions.names(kind).len()),
     });
-    match names {
-        Some(names) => {
+    match ends {
+        Ends::Named(names) => {
             for &name in names {
                 ended.extend(subscriptions.end(kind, name));
                 confirmation(out, proto, verb, Some(name), subscriptions.len());
             }
         }
-        None => {
-            subscriptions.end_first(&[kind], usize::MAX, |_, name, left| {
+        Ends::First(count) => {
+            subscriptions.end_first(&[kind], count, |_, name, left| {
                 confirmation(out, proto, verb, Some(&name), left);
                 ended.push(name);
             });
@@ -1207,7 +1223,7 @@ mod tests {
     fn unsubscribe_bare_with_nothing_emits_one_nil_frame() {
         let mut cx = cx(Protocol::Resp2);
         let mut out = ReplyStream::new(Vec::new());
-        let changes = apply_unsubscribe(None, SubKind::Channel, &mut cx, out.open());
+        let changes = apply_unsubscribe(Ends::whole(&[]), SubKind::Channel, &mut cx, out.open());
         assert!(changes.is_empty());
         assert_eq!(out.as_bytes(), b"*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n");
     }
@@ -1218,7 +1234,7 @@ mod tests {
         let mut out = ReplyStream::new(Vec::new());
         subscribe_in(&[b"z", b"a"], SubKind::Channel, &mut cx, &mut out).expect(FITS);
         let mut out = ReplyStream::new(Vec::new());
-        let changes = apply_unsubscribe(None, SubKind::Channel, &mut cx, out.open());
+        let changes = apply_unsubscribe(Ends::whole(&[]), SubKind::Channel, &mut cx, out.open());
         assert_eq!(changes, [b"a".to_vec(), b"z".to_vec()]);
         assert!(cx.subscriptions.is_empty());
     }

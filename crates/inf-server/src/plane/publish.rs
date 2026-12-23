@@ -73,24 +73,56 @@ pub(super) enum Subscribed {
     Vacant,
 }
 
-/// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0218
+/// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0248
 /// D1): one step ends the subscriptions and writes the confirmations; then
 /// the 1→0 deltas ship, and their acks are awaited before the pump's next
-/// command. Returns `false` when the connection is gone.
+/// command. A bare form ends [`SUBSCRIPTION_SLICE_NAMES`] a step, each step
+/// that rule whole and each past the first on a later turn of the cell, so a
+/// push for a name it has not ended may lie between two of its slices'
+/// confirmations. The pump runs nothing else meanwhile: no name is gained
+/// between two steps, and a slot that stops counting there is read anew.
+/// Returns `false` when the connection is gone.
 pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     kind: SubKind,
     names: &[&[u8]],
-    drained: Drained<'_>,
+    mut drained: Drained<'_>,
 ) -> bool {
-    let names = (!names.is_empty()).then_some(names);
-    let step = ConfirmStep::Unsubscribe { key, kind, names };
-    let (emitted, notes) =
-        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
-    flush_sub_deltas(shared, units, notes).await;
-    emitted != Emitted::Vacant
+    let bare = names.is_empty();
+    let ends = if bare { Ends::First(SUBSCRIPTION_SLICE_NAMES) } else { Ends::Named(names) };
+    loop {
+        let step = ConfirmStep::Unsubscribe { key, kind, ends };
+        let (emitted, notes) = shared.conns.borrow_mut().confirm(
+            drained.lend(),
+            &mut shared.pubsub.borrow_mut(),
+            step,
+        );
+        flush_sub_deltas(shared, units, notes).await;
+        if emitted == Emitted::Vacant {
+            return false;
+        }
+        let names_left = |conn: &mut Conn| !conn.cx.subscriptions.names(kind).is_empty();
+        if !bare || shared.with_conn(key, names_left) != Some(true) {
+            return true;
+        }
+        next_slice_turn(shared).await;
+    }
+}
+
+/// The wait between two slices of a connection's names (ADR-0248 D1): the
+/// cell's MAINTAIN ends it, for one connection a turn. A yield would resume
+/// in the same iteration, which would then run every slice.
+async fn next_slice_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    // Canary: a slice yields in place of its wait for a turn.
+    if cfg!(inf_canary_subs_slice_yields) {
+        YieldOnce::default().await;
+    } else {
+        shared.slice_waiters.wait(()).await;
+    }
 }
 
 /// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
@@ -327,8 +359,7 @@ pub(super) fn unsubscribe_closed_conn<
 
 /// Ends a draining connection's subscriptions, whose first slice's `notes`
 /// these are: each slice's 1→0 deltas are acknowledged before the next slice
-/// is taken, on a later turn of the cell. A yield would resume in the same
-/// iteration, which would then run every slice.
+/// is taken, on a later turn of the cell.
 pub(super) async fn end_closed_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -342,12 +373,7 @@ pub(super) async fn end_closed_conn<O: PlaneObserver + 'static, F: SegmentFs + C
         if names_left != Some(true) || cfg!(inf_canary_registry_dropped_at_closed) {
             return;
         }
-        // Canary: a slice yields in place of its wait for a turn.
-        if cfg!(inf_canary_subs_slice_yields) {
-            YieldOnce::default().await;
-        } else {
-            shared.slice_waiters.wait(()).await;
-        }
+        next_slice_turn(shared).await;
         let slice = shared.with_conn(key, |conn| unsubscribe_closed_conn(shared, key, conn));
         let Some(slice) = slice else { return };
         notes = slice;
