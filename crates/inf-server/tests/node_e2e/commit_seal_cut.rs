@@ -4,6 +4,9 @@
 //! The fail-stop is a child process's (`ns_fail_stop`), so its exit code is
 //! the process's own.
 
+// nextest-stall-default: 800 inline SETs put 2.3 MiB in a tiered window of
+// 3 MiB, so no write of this file parks.
+
 use std::os::unix::fs::MetadataExt;
 
 use inf_foundation::fault::FaultSpec;
