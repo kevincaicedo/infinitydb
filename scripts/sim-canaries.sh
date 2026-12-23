@@ -3534,7 +3534,7 @@ ordered_rows=(
   # Every m4-tiered seed owes the SCAN batching oracle a page to judge on each cell and one to set
   # aside for another reader (phase 6e). Planted, the namespace stays quiet, so no file is
   # compacted beside the second walk: nothing is set aside, and the phase says so.
-  "inf_canary_scan_row_left_quiet m4-tiered scan-oracle-vacuous"
+  "inf_canary_scan_row_left_quiet m4-tiered scan-oracle-floor"
   # A boundary or a cell start is never a leg's start (ADR-0245 D7.3). Planted, a leg's first
   # record is at its start wherever it was sent, handed the cap past its work.
   "inf_canary_scan_start_flag_at_boundary crate-test inf-query test:leg a_record_a_leg_cannot_pay_is_judged_by_the_next a boundary leg consumes the record past its quota"

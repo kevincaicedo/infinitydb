@@ -53,7 +53,7 @@ pub(super) fn phase_6e(
     let violating = report.scan_pages_violating > 0;
     if judged < u64::from(cells) || (slow < u64::from(cells) && !violating) {
         return Err(format!(
-            "SCAN ORACLE VACUOUS (scan-oracle-vacuous): it judged {judged} pages, {slow} of them \
+            "SCAN ORACLE VACUOUS scan-oracle-floor: it judged {judged} pages, {slow} of them \
              slower than their reads, of a walk over {KEYS} cold keys a cell, wanted one a cell"
         ));
     }
@@ -68,7 +68,7 @@ pub(super) fn phase_6e(
     let aside = report.scan_pages_set_aside;
     walk(rig, report, &names, 0)?;
     if report.scan_pages_set_aside == aside {
-        return Err("SCAN ORACLE VACUOUS (scan-oracle-vacuous): it set no page aside in a walk \
+        return Err("SCAN ORACLE VACUOUS scan-oracle-floor: it set no page aside in a walk \
                     beside compaction"
             .into());
     }
