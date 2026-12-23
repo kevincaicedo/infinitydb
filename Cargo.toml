@@ -120,6 +120,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_candidate_by_key_hash)',
     'cfg(inf_canary_cap_admits_at_cap)',
     'cfg(inf_canary_cap_minus_one)',
+    'cfg(inf_canary_catalog_undurable)',
     'cfg(inf_canary_catalog_v5_always)',
     'cfg(inf_canary_cell_exit_drops_plane)',
     'cfg(inf_canary_cell_panic_unwinds)',

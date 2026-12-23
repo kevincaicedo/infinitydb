@@ -43,7 +43,7 @@ use inf_log::{FsyncClass, NsId, RecordView as LogRecordView};
 use inf_foundation::LogicalAddr;
 
 use crate::address_space::{AddressSpaceConfig, TieringCounters};
-use crate::catalog::{NsCatalog, NsExport};
+use crate::catalog::{DurableCatalog, NsCatalog, NsExport};
 use crate::death::DeathRun;
 use crate::demote::{DemoteStats, DemotionConfig, EvictionPressure};
 #[cfg(feature = "doc")]
@@ -316,9 +316,9 @@ pub struct Keyspace {
 /// builder, so every capped store of the cell registers on that census.
 #[derive(Clone, Debug)]
 pub enum KeyspaceSeed {
-    /// The node's keyspace: the boot catalog the host decoded from `META`,
-    /// or the empty catalog of a fresh data directory. It is cataloged.
-    Cataloged { cfg: StoreConfig, catalog: NsCatalog },
+    /// The node's keyspace: the boot's catalog, `META`'s or the empty one of
+    /// a fresh data directory. It is cataloged.
+    Cataloged { cfg: StoreConfig, catalog: DurableCatalog },
     /// A host with no data directory, so no catalog writer: its namespace
     /// specs, each created uncataloged, in order.
     Uncataloged { cfg: StoreConfig, specs: Vec<NsSpec> },
@@ -340,7 +340,7 @@ impl KeyspaceSeed {
     ) -> Result<Keyspace, NsError> {
         match self {
             KeyspaceSeed::Cataloged { cfg, catalog } => {
-                Keyspace::cataloged(cfg, &catalog, streams, census)
+                Keyspace::cataloged(cfg, &catalog.into_catalog(), streams, census)
             }
             KeyspaceSeed::Uncataloged { cfg, specs } => {
                 let mut ks = Keyspace::assemble(cfg, streams, census);

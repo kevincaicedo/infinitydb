@@ -57,15 +57,14 @@ use inf_foundation::issue::{
 };
 use inf_foundation::{CellCount, CellId};
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
-use inf_log::meta::read_meta;
 use inf_runtime::lines::{self, LINE_LATE, say};
 use inf_store::ddl::{
     self, AnswerSlot, CatalogEpochs, CatalogWord, CreatePersisted, DdlRefusal, DdlVerdict,
     DropPersisted, Requested, SetPersisted, TieredHeld, TombstoneHeld,
 };
 use inf_store::{
-    FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode, NsSpec,
-    ReadinessDelta,
+    DurableCatalog, FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode,
+    NsSpec, ReadinessDelta,
 };
 use inf_wire::{Domain, Refusal};
 
@@ -2223,29 +2222,6 @@ impl ControlHandle {
     }
 }
 
-/// Reads the catalog at boot (`None` = fresh node). Corruption is a typed
-/// error — the node must refuse to start, never guess.
-pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
-    load_catalog_from(&StdSegmentFs, data_dir)
-}
-
-/// [`load_catalog`] over an injected filesystem tier (M2-S19: the sim
-/// boots its catalog from the `SimDisk` surviving image).
-///
-/// # Errors
-/// Envelope or schema corruption — fail-stop, never guess.
-pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
-    fs: &F,
-    data_dir: &Path,
-) -> std::io::Result<Option<NsCatalog>> {
-    let Some(payload) = read_meta(fs, data_dir)? else {
-        return Ok(None);
-    };
-    NsCatalog::decode(&payload)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
-}
-
 /// The catalog writer (ADR-0189 D3): `META`'s single writer and the
 /// catalog epoch's single owner, with the tombstone book and the one
 /// pending DDL. It owns the index catalog: no export reaches its book
@@ -2744,7 +2720,7 @@ impl ControlHandle {
     where
         F::File: FinalClose,
     {
-        ControlHandle::detached_in::<F>(None, CkptSpace::full(cells), start_unix_ms)
+        ControlHandle::detached_of::<F>(None, CkptSpace::full(cells), start_unix_ms)
     }
 
     /// A detached control plane seeded from a recovered catalog (the
@@ -2754,7 +2730,7 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_with_catalog<F: SegmentFs>(
-        seed: Option<&NsCatalog>,
+        seed: &DurableCatalog,
         cells: CellCount,
         start_unix_ms: u64,
     ) -> Result<DetachedControl<F::File>, ControlBootRefused>
@@ -2770,6 +2746,17 @@ impl ControlHandle {
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.
     pub fn detached_in<F: SegmentFs>(
+        seed: &DurableCatalog,
+        space: CkptSpace,
+        start_unix_ms: u64,
+    ) -> Result<DetachedControl<F::File>, ControlBootRefused>
+    where
+        F::File: FinalClose,
+    {
+        ControlHandle::detached_of::<F>(seed.found(), space, start_unix_ms)
+    }
+
+    fn detached_of<F: SegmentFs>(
         seed: Option<&NsCatalog>,
         space: CkptSpace,
         start_unix_ms: u64,
@@ -2916,6 +2903,7 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
 }
 
 mod boot;
+pub use boot::{load_catalog, load_catalog_from};
 mod commit;
 mod index;
 use index::{ControlQueue, IndexCounters, IndexRequest};
@@ -2941,7 +2929,7 @@ pub use runner::spawn_in;
 pub fn spawn<F: SegmentFs + Send + 'static>(
     fs: F,
     data_dir: PathBuf,
-    seed: Option<&NsCatalog>,
+    seed: &DurableCatalog,
     cells: CellCount,
     start_unix_ms: u64,
     cell_wake: Option<CellWake>,
@@ -3686,7 +3674,7 @@ mod tests {
     fn ckpt_issue_at_u64_max_never_repeats() {
         let space = CkptSpace::with_headroom(cells(2), headroom(2)).expect("fits");
         let (handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         assert_eq!(handle.ckpt_last_issued(), u64::MAX - (3 * 2 + 2), "(N + 1)·h + N below");
         let mut ledger = BTreeSet::new();
         let mut previous = handle.ckpt_last_issued();
@@ -3757,7 +3745,7 @@ mod tests {
     fn one_exhausted_quota_leaves_the_others_reserving() {
         let space = CkptSpace::with_headroom(cells(2), headroom(1)).expect("fits");
         let (_handle, _inbox, issuers, _tier) =
-            ControlHandle::detached_in::<MemFs>(None, space, 0).expect("the catalog boots");
+            ControlHandle::detached_of::<MemFs>(None, space, 0).expect("the catalog boots");
         let mut quotas = issuers.cells.into_iter().map(|issuer| issuer.quota);
         let (mut first, mut second) = (quotas.next().expect("cell 0"), quotas.next().expect("1"));
         assert!(first.request(CkptTarget::All).is_ok());

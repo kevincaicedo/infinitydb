@@ -21,7 +21,8 @@
 //!   standing in for process death: the sealed segment is durable, nothing after it exists
 //! - `manifest_rename_fail` — `meta::write_envelope` step 5 — swap aborts; the committed envelope
 //!   (old recovery unit) remains authoritative
-//! - `dir_fsync_fail` — `meta::write_envelope` step 6, `segment::create_prealloc`,
+//! - `dir_fsync_fail` — `meta::sync_names` (a swap's last step, a boot's catalog),
+//!   `segment::create_prealloc`,
 //!   `scan::create_cell_dirs` — typed error at the barrier that makes a name durable
 //! - `prealloc_no_space` — `segment::create_prealloc` — `LogError::NoSpace` — the S02 ENOSPC
 //!   discipline: early surfacing, typed refusal, memory namespaces unaffected

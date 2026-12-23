@@ -1,7 +1,11 @@
 //! What the node's control plane says of its boot: each cell's barriers on
-//! the [`RecoveryBoard`] (ADR-0243 D2).
+//! the [`RecoveryBoard`] (ADR-0243 D2), and the catalog's read.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use inf_log::fs::{SegmentFs, StdSegmentFs};
+use inf_store::NsCatalog;
 
 use super::{CellRecoverySlot, RecoveryBoard};
 use crate::durable::boot::BootReport;
@@ -49,4 +53,23 @@ impl RecoveryBoard {
             }
         })
     }
+}
+
+/// Reads the catalog (`None` = fresh node). Corruption is a typed error,
+/// never guessed around. A judge's read and a test's: a boot opens a
+/// [`DurableCatalog`], which syncs the name it read (ADR-0243 D2).
+pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
+    load_catalog_from(&StdSegmentFs, data_dir)
+}
+
+/// [`load_catalog`] over an injected filesystem tier (M2-S19: the sim
+/// boots its catalog from the `SimDisk` surviving image).
+///
+/// # Errors
+/// Envelope or schema corruption — fail-stop, never guess.
+pub fn load_catalog_from<F: SegmentFs>(
+    fs: &F,
+    data_dir: &Path,
+) -> std::io::Result<Option<NsCatalog>> {
+    NsCatalog::read(fs, data_dir)
 }

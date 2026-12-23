@@ -244,9 +244,10 @@ impl Node {
     }
 
     fn boot(disk: SimDisk, lagging: &[IndexSpec]) -> Result<Node, String> {
-        let meta = meta(&disk).map_err(|e| format!("a boot refuses META: {e}"))?;
+        let meta = inf_store::DurableCatalog::open(&disk, Path::new(DIR))
+            .map_err(|e| format!("a boot refuses META: {e}"))?;
         let cells = CellCount::new(2).expect("two cells");
-        let parts = ControlHandle::detached_with_catalog::<SimDisk>(Some(&meta), cells, 0);
+        let parts = ControlHandle::detached_with_catalog::<SimDisk>(&meta, cells, 0);
         let (control, inbox, _issuers, _tier) =
             parts.map_err(|e| format!("a boot refuses the catalog: {e}"))?;
         let census: Rc<CapCensus> = CapCensus::new(inf_foundation::CellId(0)).0;

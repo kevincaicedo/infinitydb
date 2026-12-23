@@ -4,8 +4,9 @@
 //! ADR-0022 D7 wedge class:
 //!
 //! 1. **No blocking `sync_dir` on the ready path.**
-//!    [`inf_log::fs::sim::SimDisk::sync_dir_calls`] must not move between boot start and
-//!    `RecoveryBoard::all_ready`: a blocking metadata sync on a reactor thread is exactly
+//!    [`inf_log::fs::sim::SimDisk::sync_dir_calls`] moves by one between boot start and
+//!    `RecoveryBoard::all_ready`, the catalog's, on the main thread before a cell exists
+//!    (ADR-0243 D2); past it a blocking metadata sync on a reactor thread is exactly
 //!    the mechanism that wedged cell 2 for minutes behind entangled journal writeback. A
 //!    synchronous `create_cell_dirs` / `create_prealloc` on the boot path is what this
 //!    oracle exists to catch. No run plants one: the test suite calls `create_cell_dirs`
@@ -140,7 +141,8 @@ fn run_observed(scenario: &BootStormScenario, observer: TraceObserver) -> BootSt
             );
             return report;
         }
-        let sync_delta = disk.sync_dir_calls() - syncs_before;
+        let of_the_catalog = 1;
+        let sync_delta = disk.sync_dir_calls() - syncs_before - of_the_catalog;
         if sync_delta != 0 {
             report.violations.push(
                 Clause::here(),

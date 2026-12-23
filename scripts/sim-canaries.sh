@@ -1413,6 +1413,9 @@ ordered_rows=(
   # the share then admits is refused at the class instead, which never crosses on the plain build.
   "inf_canary_cap_minus_one m0-capacity cap-row-unfilled --close-leg tasks"
   "inf_canary_cap_minus_one m0-capacity cap-row-crossed --close-leg tasks"
+  # A boot sweeps a dropped namespace behind its catalog's barrier (ADR-0243 D2). Planted,
+  # the boot trusts the `META` it read, so a cut brings the namespace back without its files.
+  "inf_canary_catalog_undurable crate-test inf-sim lib a_dropped_namespaces_files_go_behind_the_catalogs_barrier A LIVE KEY'S VALUE IS GONE"
   # A catalog that sets no path entry limit is written as before the limit (ADR-0244 D5).
   # Planted, the writer pivots every catalog to v5 and the pinned v2 to v4 bytes move.
   "inf_canary_catalog_v5_always crate-test inf-store lib catalogs_without_a_path_limit_keep_their_pinned_bytes the writer's bytes for"
