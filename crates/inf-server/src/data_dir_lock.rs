@@ -28,7 +28,7 @@
 use std::fmt;
 #[allow(clippy::disallowed_types, reason = "boot: data-directory lock before serving")]
 use std::fs::{File, TryLockError};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use inf_runtime::{
@@ -36,7 +36,7 @@ use inf_runtime::{
     open_lock_at,
 };
 
-use crate::limits::PROC_LOCKS_READ_BYTES_MAX;
+use crate::limits::{PROC_LOCKS_PASSES_MAX, PROC_LOCKS_READ_BYTES_MAX};
 
 /// The lock file's name under the data directory. Not data for the
 /// ADR-0232 D2 predates rule (that looks at `META` and `shard-*`).
@@ -81,8 +81,8 @@ impl fmt::Display for LockHolder {
     }
 }
 
-/// The holder's part of a line: `/proc/locks` names none on btrfs, nor one
-/// outside a container's namespace.
+/// The holder's part of a line, best effort beside a refusal that is not:
+/// `/proc/locks` names none on btrfs, nor one outside a container's namespace.
 #[must_use]
 pub fn holder_text(holder: Option<&LockHolder>) -> String {
     holder.map_or_else(|| "its holder is not shown here".to_owned(), ToString::to_string)
@@ -346,20 +346,10 @@ pub(crate) fn still_owned(pinned: &Pinned, data_dir: &Path) -> Result<(), DataDi
     }
 }
 
-/// The flock holder of the inode `at`, read from `proc`'s `locks`. A line is
-/// `1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`; a
-/// waiter's has `->` after its number.
+/// The flock holder of the inode `at`, as `proc` shows it.
 #[allow(clippy::disallowed_types, reason = "boot: a refusal's text, before serving")]
 fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
-    let locks = File::open(proc.join("locks")).ok()?;
-    let mut text = String::new();
-    locks.take(PROC_LOCKS_READ_BYTES_MAX).read_to_string(&mut text).ok()?;
-    let pid = text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace().skip(1);
-        (fields.next()? == "FLOCK").then_some(())?;
-        let pid = fields.nth(2)?;
-        (fields.next()? == at).then(|| pid.parse().ok())?
-    })?;
+    let pid = flock_pid(|| File::open(proc.join("locks")), at)?;
     let read = |name: &str| {
         #[allow(clippy::disallowed_methods, reason = "boot: a refusal's text, before serving")]
         let bytes = std::fs::read(proc.join(format!("{pid}/{name}")));
@@ -374,6 +364,40 @@ fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
         }
     });
     Some(LockHolder { pid, process })
+}
+
+/// The process that holds a flock at the inode `at`; `locks` opens
+/// `/proc/locks` for a pass over it.
+///
+/// A pass is no snapshot. Each `read` takes the kernel's lock for a page of
+/// lines at most and the next goes on at an ordinal, so a lock released between
+/// two of them, anywhere on the machine, moves the lines up and hides the one
+/// that stood next. No other file names the holder of a lock its process has
+/// left to a ring, so one that a pass does not show is looked for in another.
+fn flock_pid<R: Read>(mut locks: impl FnMut() -> io::Result<R>, at: &str) -> Option<u32> {
+    /// A page of the kernel's on every target: more `read`s are more cuts.
+    const PIECE_BYTES: usize = 64 << 10;
+    let mut left = PROC_LOCKS_READ_BYTES_MAX;
+    for _ in 0..PROC_LOCKS_PASSES_MAX {
+        let mut table = BufReader::with_capacity(PIECE_BYTES, locks().ok()?.take(left));
+        let mut lines = table.by_ref().lines().map_while(Result::ok);
+        if let Some(pid) = lines.find_map(|line| flock_at(&line, at)) {
+            return Some(pid);
+        }
+        left = table.get_ref().limit();
+    }
+    None
+}
+
+/// The holder a line of `/proc/locks` names, if it is of a flock at the inode
+/// `at`: `1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`. A
+/// waiter's has `->` after its number, and a line the read's bound cut may end
+/// inside the inode.
+fn flock_at(line: &str, at: &str) -> Option<u32> {
+    let mut fields = line.split_whitespace().skip(1);
+    (fields.next()? == "FLOCK").then_some(())?;
+    let pid = fields.nth(2)?;
+    (fields.next()? == at && fields.next().is_some()).then(|| pid.parse().ok())?
 }
 
 /// Whether a process's `stat` says that it has ended: the state after the last
@@ -542,6 +566,54 @@ mod tests {
         let living = HolderProcess::Living("flock".to_owned());
         let mine = holder(&format!("{others}{MINE}"));
         assert_eq!(mine, Some(LockHolder { pid: 7, process: living }));
+    }
+
+    /// The pid a run of tables shows, each a pass of its own, and the passes
+    /// that were made.
+    fn over(tables: &[&str], at: &str) -> (Option<u32>, usize) {
+        let mut passes = 0;
+        let pid = flock_pid(
+            || {
+                passes += 1;
+                Ok(tables[(passes - 1).min(tables.len() - 1)].as_bytes())
+            },
+            at,
+        );
+        (pid, passes)
+    }
+
+    /// A pass can miss a lock that is held throughout, so a holder is looked
+    /// for again, a bounded number of times, and never past the one it is in.
+    #[test]
+    fn a_holder_one_pass_misses_is_found_by_the_next() {
+        const OTHERS: &str = "1: FLOCK  ADVISORY  WRITE 5 103:02:98 0 EOF\n";
+        let passes_max = PROC_LOCKS_PASSES_MAX as usize;
+        assert_eq!(over(&[MINE], "103:02:99"), (Some(7), 1));
+        assert_eq!(over(&[OTHERS, MINE], "103:02:99"), (Some(7), 2));
+        let mut late = vec![OTHERS; passes_max - 1];
+        late.push(MINE);
+        assert_eq!(over(&late, "103:02:99"), (Some(7), passes_max));
+        assert_eq!(over(&[OTHERS], "103:02:99"), (None, passes_max), "a btrfs directory's");
+    }
+
+    /// The bytes read are bounded over the passes together, and a line that
+    /// bound cuts names no holder: its inode may be the head of another.
+    #[test]
+    fn the_bytes_of_every_pass_are_one_budget() {
+        let budget = usize::try_from(PROC_LOCKS_READ_BYTES_MAX).expect("fits");
+        let filler = "1: POSIX  ADVISORY  WRITE 5 103:02:98 0 EOF\n";
+        let table = |bytes: usize| {
+            let lines = filler.repeat(bytes / filler.len());
+            format!("{}{lines}", " ".repeat(bytes - lines.len()))
+        };
+        let half = table(budget / 2);
+        let after = format!("{half}{MINE}");
+        assert_eq!(over(&[&half, MINE], "103:02:99").0, Some(7));
+        assert_eq!(over(&[&half, &after], "103:02:99").0, None, "past the budget");
+        let cut_at = MINE.find("103:02:99").expect("its inode") + "103:02:9".len();
+        let cut = format!("{}{MINE}", table(budget - cut_at));
+        assert_eq!(over(&[&cut], "103:02:9").0, None, "a cut line's inode");
+        assert_eq!(over(&[&cut[1..]], "103:02:99").0, None, "nor its own, unproven whole");
     }
 
     /// Living, ended and not reaped, and not shown are three answers, each by

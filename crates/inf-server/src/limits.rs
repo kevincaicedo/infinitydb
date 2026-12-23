@@ -1327,9 +1327,16 @@ pub const OWNER_WRITES_POLL_MS: u64 = 2;
 /// destructor, with a line naming each cell not ended and its last report.
 pub const STOP_GRACE_MS: u64 = 5_000;
 
-/// Bytes read of `/proc/locks` to name who holds the data directory's lock
-/// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
+/// Bytes read of `/proc/locks`, over every pass, to name who holds the data
+/// directory's lock (ADR-0222 D2). Owner: the wait's lines. A holder past
+/// them is not named.
 pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;
+
+/// Passes over `/proc/locks` to name that holder: one pass can miss a lock
+/// that is held throughout. Owner: the wait's lines. Crossing: a holder none
+/// of them shows is not named; the refusal, which is the lock's own answer,
+/// stands.
+pub const PROC_LOCKS_PASSES_MAX: u32 = 8;
 
 /// S: a producer cell's stream slots and its hold table's owner records,
 /// one of each a stream over one chunk, over every connection of the node,
