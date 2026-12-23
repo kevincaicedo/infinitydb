@@ -187,19 +187,18 @@ impl BackendDriver for ScriptDriver {
     }
 }
 
-pub(super) struct RigCell {
+pub(super) struct RigCell<O: PlaneObserver + 'static = RigObserver> {
     pub(super) reactor: CellLoop<ScriptDriver, Rc<VirtualClock>>,
-    pub(super) plane: ServerPlane<RigObserver>,
+    pub(super) plane: ServerPlane<O>,
     frozen: bool,
 }
 
 /// The rig's observer: a whole reply observed by no one, as in production,
 /// and a streamed reply's events (ADR-0229 D2) recorded, so a test reads
-/// what a replay oracle would hear. Only a stream records, so a bench pays
-/// nothing.
+/// what a replay oracle would hear. A bench's rig runs [`NoopObserver`], the
+/// shipped one.
 #[derive(Debug, Default)]
-#[doc(hidden)]
-pub struct RigObserver {
+pub(super) struct RigObserver {
     /// Streams begun, and their frames' measured bytes, summed.
     pub(super) begun: u64,
     pub(super) length_bytes: u64,
@@ -214,6 +213,8 @@ pub struct RigObserver {
 }
 
 impl PlaneObserver for RigObserver {
+    const READS_RETAINED: bool = true;
+
     fn on_execute(
         &mut self,
         _: CellId,
@@ -251,8 +252,8 @@ impl PlaneObserver for RigObserver {
 }
 
 /// A node of `cells` cells on one fabric and one virtual clock.
-pub(super) struct Rig {
-    pub(super) cells: Vec<RigCell>,
+pub(super) struct Rig<O: PlaneObserver + 'static = RigObserver> {
+    pub(super) cells: Vec<RigCell<O>>,
     pub(super) clock: Rc<VirtualClock>,
     /// The node's detached control plane, when one is wired: its catalog
     /// writer answers on an in-memory file system after every round.
@@ -325,13 +326,15 @@ impl Rig {
             None,
         )
     }
+}
 
+impl<O: PlaneObserver + Default + 'static> Rig<O> {
     fn with_config(
         cells: u16,
         namespaces: &[inf_store::NsSpec],
         config: LoopConfig,
         maxclients: Option<u32>,
-    ) -> Rig {
+    ) -> Rig<O> {
         let clock = Rc::new(VirtualClock::default());
         // Every connection's end of stream can be one reap's, a buffer each.
         let buffers = maxclients.map_or(POOL_BUFFERS, |max| POOL_BUFFERS.max(max as usize));
@@ -362,7 +365,7 @@ impl Rig {
                 fabric,
                 node,
                 admission,
-                RigObserver::default(),
+                O::default(),
                 false,
             )
             .expect("the server's timer owners fit their cap");
@@ -521,9 +524,10 @@ impl Rig {
 /// cell's own loop, no socket and no kernel. Each receive the bench queues is
 /// one buffer of the driver's pool; every send completes at the next reap
 /// with its bytes kept until [`take_written`](Self::take_written) takes them.
+/// Its observer is the shipped one, so a count reads no test-only drain.
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub struct BenchRig {
-    rig: Rig,
+    rig: Rig<NoopObserver>,
 }
 
 #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -534,11 +538,11 @@ impl BenchRig {
     /// One cell, run until its listener is armed.
     #[must_use]
     pub fn new() -> BenchRig {
-        BenchRig { rig: Rig::new(1) }
+        BenchRig { rig: Rig::with_config(1, &[], LoopConfig::default(), None) }
     }
 
     /// The cell's plane: its knobs and counters.
-    pub fn plane(&mut self) -> &mut ServerPlane<RigObserver> {
+    pub fn plane(&mut self) -> &mut ServerPlane<NoopObserver> {
         &mut self.rig.cells[0].plane
     }
 

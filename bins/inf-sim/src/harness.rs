@@ -757,6 +757,8 @@ impl Oracle {
 struct SharedOracle(Rc<RefCell<Oracle>>);
 
 impl PlaneObserver for SharedOracle {
+    const READS_RETAINED: bool = true;
+
     fn on_execute(
         &mut self,
         cell: CellId,

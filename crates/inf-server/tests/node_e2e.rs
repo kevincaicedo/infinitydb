@@ -273,6 +273,8 @@ struct Recorder {
 }
 
 impl inf_server::PlaneObserver for Recorder {
+    const READS_RETAINED: bool = false;
+
     fn on_execute(
         &mut self,
         cell: CellId,

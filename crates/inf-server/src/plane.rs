@@ -2894,7 +2894,7 @@ mod stop_tests;
 #[path = "wire_rig.rs"]
 mod wire_rig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use wire_rig::{BenchRig, RigObserver};
+pub use wire_rig::BenchRig;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
