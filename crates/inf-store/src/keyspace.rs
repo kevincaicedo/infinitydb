@@ -56,6 +56,7 @@ use crate::limits::PathEntriesMax;
 use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
+use crate::replay_note::ReplayFindings;
 use crate::store::{
     CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, Lent, MemoryReport,
     NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits, StreamOwner,
@@ -240,6 +241,11 @@ pub struct Keyspace {
     /// The parked markers as addresses, handed to the replay entry with
     /// their paired mutation (capacity retained: no allocation per record).
     displace_scratch: Vec<LogicalAddr>,
+    /// The log life replay reads ([`replay_frame`](Self::replay_frame)).
+    #[cfg(feature = "doc")]
+    replay_life: crate::replay_note::ReplayLife,
+    /// What this boot's replay met ([`replay_findings`](Self::replay_findings)).
+    replay_findings: ReplayFindings,
     /// Per-cell index registry (M4.5-S03, ADR-0216 D10, ADR-0072 D2):
     /// declarations replicated by the DDL fan, with this cell's machine
     /// states beside them; the trees live in the stores' attach blocks
@@ -453,6 +459,9 @@ impl Keyspace {
             tier_shadow_reconcile: true,
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
+            #[cfg(feature = "doc")]
+            replay_life: crate::replay_note::ReplayLife::default(),
+            replay_findings: ReplayFindings::default(),
             indexes: IndexRegistry::empty(),
             ns_epoch: 0,
             #[cfg(feature = "doc")]
@@ -1714,9 +1723,7 @@ impl Keyspace {
     ///
     /// # Errors
     /// Arena/bounds failures from the store and the typed replay refusals of a
-    /// tiered namespace (recovery fail-stop), except on the `ExpireAt` arm:
-    /// `replay_expire_at` discards `expire`'s result, so an arena write
-    /// failure there is answered `Applied`.
+    /// tiered namespace (recovery fail-stop).
     pub fn apply_record(
         &mut self,
         rec: &LogRecordView<'_>,
@@ -1744,6 +1751,8 @@ impl Keyspace {
         now: Nanos,
         anchor: WallAnchor,
     ) -> Result<ReplayOutcome, ReplayError> {
+        #[cfg(feature = "doc")]
+        let life = self.replay_life;
         match *rec {
             LogRecordView::StringPostImage { ns, key, value } => {
                 let Some(mut store) = self.replay_store(ns) else {
@@ -1781,7 +1790,7 @@ impl Keyspace {
                 };
                 let never = InternalDeadline::At(crate::record::saturating_deadline(u64::MAX));
                 let at = anchor.internal_from_unix(at_unix_ms).unwrap_or(never);
-                store.replay_expire_at(key, at, now);
+                store.replay_expire_at(key, at, now).map_err(ReplayError::Store)?;
                 Ok(ReplayOutcome::Applied)
             }
             // Reserved in M2: the catalog is META-owned; no NsOp records
@@ -1809,7 +1818,7 @@ impl Keyspace {
                 #[cfg(feature = "doc")]
                 {
                     let maint = store.idx_replay_begin(key);
-                    let outcome = store.replay_json_full(key, lineage, version, idoc, now);
+                    let outcome = store.replay_json_full(key, lineage, version, idoc, life, now);
                     if let Some(open) = maint {
                         store.idx_replay_end(open);
                     }
@@ -1854,16 +1863,22 @@ impl Keyspace {
                         },
                         &program,
                         &op,
+                        life,
                         now,
                     );
                     if let Some(open) = maint {
                         store.idx_replay_end(open);
                     }
-                    match outcome? {
-                        crate::doc::DocReplayOutcome::Applied => Ok(ReplayOutcome::Applied),
+                    let outcome = outcome?;
+                    self.note_finding(outcome, key);
+                    match outcome {
+                        crate::doc::DocReplayOutcome::Applied
+                        | crate::doc::DocReplayOutcome::Rebased
+                        | crate::doc::DocReplayOutcome::Merged { .. } => Ok(ReplayOutcome::Applied),
                         crate::doc::DocReplayOutcome::SkippedStale => {
                             Ok(ReplayOutcome::SkippedDocDeltaStale)
                         }
+                        crate::doc::DocReplayOutcome::Dropped => Ok(ReplayOutcome::DroppedDocDelta),
                         crate::doc::DocReplayOutcome::SkippedMissing => {
                             Ok(ReplayOutcome::SkippedDocDeltaMissing)
                         }
@@ -2038,6 +2053,41 @@ impl Keyspace {
     #[must_use]
     pub fn displace_register_len(&self) -> usize {
         self.pending_displace.len()
+    }
+
+    /// Replay enters a tail frame of log life `epoch` (ADR-0031 D3); every
+    /// record before the first is the checkpoint's. A stale delta is one the
+    /// image holds only in the checkpoint's own life (ADR-0043 D6).
+    pub fn replay_frame(&mut self, epoch: u32) {
+        #[cfg(feature = "doc")]
+        self.replay_life.enter_frame(epoch);
+        #[cfg(not(feature = "doc"))]
+        let _ = epoch;
+    }
+
+    /// What replay met so far that no log of this build holds.
+    #[must_use]
+    pub fn replay_findings(&self) -> &ReplayFindings {
+        &self.replay_findings
+    }
+
+    #[cfg(feature = "doc")]
+    fn note_finding(&mut self, outcome: crate::doc::DocReplayOutcome, key: &[u8]) {
+        use crate::doc::DocReplayOutcome;
+
+        let findings = &mut self.replay_findings;
+        match outcome {
+            DocReplayOutcome::Applied
+            | DocReplayOutcome::SkippedStale
+            | DocReplayOutcome::SkippedMissing => return,
+            DocReplayOutcome::Rebased => findings.rebased_docs += 1,
+            DocReplayOutcome::Merged { fits, first } => {
+                findings.merged_docs += u64::from(first);
+                findings.unfit_deltas += u64::from(!fits);
+            }
+            DocReplayOutcome::Dropped => findings.dropped_deltas += 1,
+        }
+        findings.name(key);
     }
 
     /// Whether `ns` names a materialized tiered table on this cell.
@@ -2447,8 +2497,13 @@ pub enum ReplayOutcome {
     /// A checkpoint-begin marker (M2-S10): expected in every log with
     /// checkpoints, counted separately from foreign skips.
     SkippedMarker,
-    /// A fuzzy checkpoint/DocFull already includes this delta (R1).
+    /// The checkpoint's image already includes this delta (R1).
     SkippedDocDeltaStale,
+    /// The delta names a version behind a document that a tail record wrote,
+    /// or that a later life wrote behind its checkpoint: no image holds it,
+    /// so an acknowledged write is lost here (ADR-0043 A1.4). The keyspace's
+    /// [`ReplayFindings`] counts it and names its key.
+    DroppedDocDelta,
     /// The fuzzy walker captured the later delete/expiry (R2).
     SkippedDocDeltaMissing,
 }

@@ -74,6 +74,7 @@ mod park;
 #[cfg(test)]
 mod pool_wait;
 mod run;
+mod second_life;
 mod stop_tick;
 mod tier_budget;
 mod timers;
@@ -1396,6 +1397,15 @@ pub struct DurableReport {
     /// and documents byte-compared — a dead oracle must be visible.
     pub equivalence_checks: u64,
     pub documents_compared: u64,
+    /// Deltas the oracle's replays met right behind their document's
+    /// deadline (ADR-0043 D6), a delta once a check that reads it.
+    pub dated_deltas: u64,
+    /// Patches the second life acknowledged on documents that came back
+    /// with a deadline (ADR-0043 A1.2): the first life's are not here.
+    pub second_life_dated: u64,
+    /// Deltas the node said, in `INFO persistence`, that its checkpoint's
+    /// images held (ADR-0043 A1.5): the counts reach the wire.
+    pub stale_deltas_said: u64,
     /// Fuzz-corpus documents that entered the workload (M3-S24).
     pub corpus_documents_used: u64,
     /// Cut-boundary classes observed on the surviving image (ADR-0045

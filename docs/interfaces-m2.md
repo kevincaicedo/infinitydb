@@ -563,6 +563,16 @@ enum MutationEffect<'a> {
   ADR-0042 A1).
   This is ADR-0043 D6, including recreation and version
   wrap.
+- `ExpireAt` is the second half of the image staged before it: replay sets
+  the deadline and moves no version, and a write the arena refuses there
+  fails the boot (ADR-0043 A1.1). Of a document replayed with a deadline
+  the first path write logs `DocFull` (A1.2), so no log holds a `DocDelta`
+  of a later life than its dated image, unless a build before A1 wrote it;
+  such a delta is read by A1.3.
+- A stale skip is `SkippedDocDeltaStale` only where the checkpoint's image
+  may hold the delta: no tail record wrote the document since, and the delta
+  is of the checkpoint's own life. Any other is `DroppedDocDelta`, an
+  acknowledged write lost, counted and named (A1.4).
 
 ## Log staging domain (`inf-log::staging`, M2-S03)
 
@@ -1847,7 +1857,11 @@ count the arrivals that found it full.
   `log_segments_live` join `INFO persistence` (S21 vocabulary).
   M3-S17 adds `doc_deltas_skipped_stale` and
   `doc_deltas_skipped_missing`; fuzzy-checkpoint overlap skips are
-  observable facts, never silent replay drops.
+  observable facts, never silent replay drops. ADR-0043 A1.5 adds
+  `doc_replay_rebased_docs`, `doc_replay_merged_docs`,
+  `doc_replay_unfit_deltas` and `doc_deltas_dropped`: 0 on every log a
+  build with A1 wrote, and the boot line names one that is not, with its
+  first keys. All six are the node's fold over its cells, once ready.
 - M2-S22 additions to `INFO persistence` (additive, campaign observables):
   `log_frames_queued` (cumulative frames handed to the LOG writev — the
   `log_writes_per_iter` tripwire numerator over `raw_iterations`) and

@@ -17,7 +17,7 @@ use inf_log::{DOC_VERSION_MASK, DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
     CheckpointImage, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec,
-    ReplayError, ReplayOutcome, StoreConfig, WallAnchor,
+    ReplayError, ReplayOutcome, StoreConfig, Ttl, WallAnchor,
 };
 
 const NOW: Nanos = Nanos::from_millis(1);
@@ -235,8 +235,17 @@ fn replay_rule_handles_wrap_stale_missing_and_gap() {
     );
     assert_eq!(
         inf_store::drive_record(&mut ks, &wrap, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap(),
+        ReplayOutcome::DroppedDocDelta,
+        "behind a document the tail wrote, no image holds the delta, across wrap too"
+    );
+    let image =
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 0, idoc: &initial };
+    let mut loaded = durable_keyspace();
+    inf_store::drive_record(&mut loaded, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap();
+    assert_eq!(
+        inf_store::drive_record(&mut loaded, &wrap, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap(),
         ReplayOutcome::SkippedDocDeltaStale,
-        "re-applying the covered delta is stale across wrap"
+        "a delta the checkpoint's image holds is stale across wrap"
     );
 
     let missing = RecordView::DocDelta {
@@ -270,6 +279,284 @@ fn replay_rule_handles_wrap_stale_missing_and_gap() {
         inf_store::drive_record(&mut ks, &gap, NOW, ANCHOR, &mut NoSpill, u64::MAX),
         Err(ReplayError::CorruptDocument("document delta base version is ahead"))
     ));
+}
+
+/// A delta behind its document is quiet only where the checkpoint's image may
+/// hold it: the walk that took the image passed the delta, in the same life
+/// (ADR-0043 A1.4). Every other is an acknowledged write lost, and said.
+#[test]
+fn a_stale_delta_is_quiet_only_behind_a_checkpoints_image_in_its_life() {
+    const CHECKPOINT: u32 = 3;
+    let quiet = ReplayOutcome::SkippedDocDeltaStale;
+    let lost = ReplayOutcome::DroppedDocDelta;
+    let rows: [(&str, Option<u32>, u32, ReplayOutcome); 4] = [
+        ("the checkpoint's image, its own life", None, CHECKPOINT, quiet),
+        ("the checkpoint's image, a later life", None, CHECKPOINT + 1, lost),
+        ("a tail image, one life", Some(CHECKPOINT), CHECKPOINT, lost),
+        ("a tail image, a later life", Some(CHECKPOINT), CHECKPOINT + 1, lost),
+    ];
+    let document = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
+    let program = compile(b"$.n").expect("path");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let image =
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 5, idoc: &document };
+    let behind = RecordView::DocDelta {
+        ns: NS,
+        key: b"doc",
+        lineage: LINEAGE,
+        base_version: 4,
+        match_count: 1,
+        post_len: document.len() as u32,
+        opcode,
+        program: program.as_bytes(),
+        operand: &operand,
+    };
+    for (name, image_life, delta_life, wanted) in rows {
+        let mut ks = durable_keyspace();
+        if let Some(life) = image_life {
+            ks.replay_frame(life);
+        }
+        inf_store::drive_record(&mut ks, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap();
+        ks.replay_frame(CHECKPOINT);
+        ks.replay_frame(delta_life);
+        let outcome =
+            inf_store::drive_record(&mut ks, &behind, NOW, ANCHOR, &mut NoSpill, u64::MAX);
+        assert_eq!(outcome.unwrap(), wanted, "{name}");
+        assert_eq!(ks.replay_findings().dropped_deltas, u64::from(wanted == lost), "{name}");
+    }
+}
+
+/// A dated document an earlier build carried over a restart stands one version
+/// ahead of its image, and only until its first patch (ADR-0043 A1.3 a): a
+/// version missing after one is a gap, and refuses the boot.
+#[test]
+fn a_version_missing_behind_a_patched_dated_document_refuses_the_boot() {
+    let document = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
+    let program = compile(b"$.n").expect("path");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let delta = |base_version| RecordView::DocDelta {
+        ns: NS,
+        key: b"doc",
+        lineage: LINEAGE,
+        base_version,
+        match_count: 1,
+        post_len: document.len() as u32,
+        opcode,
+        program: program.as_bytes(),
+        operand: &operand,
+    };
+    let at_unix_ms = NOW.0 / 1_000_000 + 3_600_000;
+    let dated = [
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 5, idoc: &document },
+        RecordView::ExpireAt { ns: NS, at_unix_ms, key: b"doc" },
+    ];
+    // The image's life (none: a checkpoint's), then its patches: a life and
+    // the version named. Only the last may refuse.
+    let boot = |life: Option<u32>, first: Option<(u32, u32)>, (later_life, later): (u32, u32)| {
+        let mut ks = durable_keyspace();
+        let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
+            inf_store::drive_record(ks, record, NOW, ANCHOR, &mut NoSpill, u64::MAX)
+        };
+        if let Some(life) = life {
+            ks.replay_frame(life);
+        }
+        for record in &dated {
+            assert_eq!(drive(&mut ks, record).unwrap(), ReplayOutcome::Applied);
+        }
+        ks.replay_frame(1);
+        if let Some((life, base)) = first {
+            ks.replay_frame(life);
+            assert_eq!(drive(&mut ks, &delta(base)).unwrap(), ReplayOutcome::Applied);
+        }
+        ks.replay_frame(later_life);
+        let outcome = drive(&mut ks, &delta(later));
+        let said = ks.replay_findings();
+        (outcome, said.rebased_docs, said.merged_docs)
+    };
+    for image in [Some(1), None] {
+        let read = boot(image, None, (2, 6));
+        let rebased = matches!(read, (Ok(ReplayOutcome::Applied), 1, 0));
+        assert!(rebased, "one ahead of {image:?}: {read:?}");
+    }
+    // Behind a first patch a delta is an earlier build's only from a life
+    // after that patch's (A1.3 b), not after the image's.
+    for (later_life, merged) in [(2, 0), (3, 1)] {
+        let read = boot(Some(1), Some((2, 5)), (later_life, 6));
+        let as_told = matches!(read, (Ok(ReplayOutcome::Applied), 0, of) if of == merged);
+        assert!(as_told, "life {later_life}: {read:?}");
+    }
+    let gaps = [
+        (Some(1), None, (2, 7)),
+        (Some(1), Some((1, 5)), (2, 7)),
+        (Some(1), None, (1, 6)),
+        (None, None, (1, 6)),
+        (Some(1), None, (1, 5 + (1 << 23))),
+    ];
+    for (image, first, later) in gaps {
+        let refused = boot(image, first, later);
+        let gap = "document delta base version is ahead";
+        assert!(
+            matches!(&refused, (Err(ReplayError::CorruptDocument(said)), 0, 0) if *said == gap),
+            "{image:?}, {first:?}, {later:?}: {refused:?}"
+        );
+    }
+}
+
+/// The witness bounds the short path of a number's patch as it does the long
+/// one: a length that is not the document's refuses the boot.
+#[test]
+fn a_number_patch_whose_length_is_not_the_documents_refuses_the_boot() {
+    let document = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
+    let program = compile(b"$.n").expect("path");
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(&ApplyOp::NumIncrBy(Number::I64(1)), &mut operand) as u8;
+    let image =
+        RecordView::DocFull { ns: NS, key: b"doc", lineage: LINEAGE, version: 5, idoc: &document };
+    for (more, applies) in [(0, true), (1, false)] {
+        let mut ks = durable_keyspace();
+        let delta = RecordView::DocDelta {
+            ns: NS,
+            key: b"doc",
+            lineage: LINEAGE,
+            base_version: 5,
+            match_count: 1,
+            post_len: document.len() as u32 + more,
+            opcode,
+            program: program.as_bytes(),
+            operand: &operand,
+        };
+        inf_store::drive_record(&mut ks, &image, NOW, ANCHOR, &mut NoSpill, u64::MAX).unwrap();
+        let outcome = inf_store::drive_record(&mut ks, &delta, NOW, ANCHOR, &mut NoSpill, u64::MAX);
+        let refused = matches!(outcome, Err(ReplayError::CorruptDocument(_)));
+        assert_eq!((outcome.is_ok(), refused), (applies, !applies), "{more} more: {outcome:?}");
+    }
+}
+
+/// A patch an earlier build made without its document's first one, where the
+/// two do not go together (ADR-0043 A1.3 c): the first stands whole, the
+/// version moves, and the boot counts it. None of them refuses the boot.
+#[test]
+fn a_later_patch_that_does_not_fit_beside_the_first_changes_nothing_and_is_counted() {
+    let deep = |inner: &str| format!("{}{inner}{}", r#"{"c":"#.repeat(126), "}".repeat(126));
+    let nested = deep(r#"{"b":1}"#);
+    let (text, one, two, nine) =
+        (fragment_of("\"x\""), fragment_of("[1]"), fragment_of("[2]"), fragment_of("[9]"));
+    let nested_a = fragment_of(&nested);
+    // Room for the header and the members, and none for `later`.
+    let filled = "x".repeat((1 << 24) - 100);
+    let (filled_text, more) = (fragment_of(&format!("\"{filled}\"")), [b'y'; 200]);
+    let by = |n| ApplyOp::NumIncrBy(Number::I64(n));
+    let times = |n| ApplyOp::NumMultBy(Number::F64(n));
+    type Patch<'a> = (&'a str, ApplyOp<'a>);
+    let rows: [(&str, &str, Patch<'_>, &str, Patch<'_>); 8] = [
+        (
+            "more matches than its witness",
+            r#"{"a":[1]}"#,
+            ("$.a", ApplyOp::ArrAppend { elements: &two }),
+            r#"{"a":[1,2]}"#,
+            ("$.a[*]", by(1)),
+        ),
+        (
+            "an index past the array",
+            r#"{"a":[1,2,3]}"#,
+            ("$.a", ApplyOp::ArrPop { index: -1 }),
+            r#"{"a":[1,2]}"#,
+            ("$.a", ApplyOp::ArrInsert { index: 3, elements: &nine }),
+        ),
+        (
+            "a sum past 64 bits",
+            r#"{"n":1}"#,
+            ("$.n", by(i64::MAX - 1)),
+            r#"{"n":9223372036854775807}"#,
+            ("$.n", by(1)),
+        ),
+        (
+            "a product past the doubles",
+            r#"{"n":1.5}"#,
+            ("$.n", times(1e308)),
+            r#"{"n":1.5e308}"#,
+            ("$.n", times(10.0)),
+        ),
+        (
+            "a text where the number was",
+            r#"{"n":1}"#,
+            ("$.n", ApplyOp::SetReplace { fragment: &text }),
+            r#"{"n":"x"}"#,
+            ("$.n", by(1)),
+        ),
+        (
+            "a member the first one removed",
+            r#"{"n":1,"b":2}"#,
+            ("$.b", ApplyOp::Del),
+            r#"{"n":1}"#,
+            ("$.b", by(1)),
+        ),
+        (
+            "nesting past the bound",
+            r#"{"a":{"b":1}}"#,
+            ("$.a", ApplyOp::SetReplace { fragment: &nested_a }),
+            &format!(r#"{{"a":{nested}}}"#),
+            ("$..b", ApplyOp::SetReplace { fragment: &one }),
+        ),
+        (
+            "a document past the record's bound",
+            r#"{"a":"","b":""}"#,
+            ("$.a", ApplyOp::SetReplace { fragment: &filled_text }),
+            &format!(r#"{{"a":"{filled}","b":""}}"#),
+            ("$.b", ApplyOp::StrAppend(&more)),
+        ),
+    ];
+    for (name, before, first, after, later) in rows {
+        let parse = |text: &str| JsonParser::new().parse(text.as_bytes()).expect("fixture");
+        let (before, after) = (parse(before), parse(after));
+        let mut ks = durable_keyspace();
+        let drive = |ks: &mut Keyspace, record: &RecordView<'_>| {
+            let outcome = inf_store::drive_record(ks, record, NOW, ANCHOR, &mut NoSpill, u64::MAX);
+            assert!(matches!(outcome, Ok(ReplayOutcome::Applied)), "{name}: {outcome:?}");
+        };
+        let patch = |ks: &mut Keyspace, base_version, (path, op): &Patch<'_>, post: &[u8]| {
+            let program = compile(path.as_bytes()).expect("path");
+            let mut operand = Vec::new();
+            let opcode = encode_apply_op(op, &mut operand) as u8;
+            let delta = RecordView::DocDelta {
+                ns: NS,
+                key: b"doc",
+                lineage: LINEAGE,
+                base_version,
+                match_count: 1,
+                post_len: post.len() as u32,
+                opcode,
+                program: program.as_bytes(),
+                operand: &operand,
+            };
+            drive(ks, &delta);
+        };
+        ks.replay_frame(1);
+        let image = RecordView::DocFull {
+            ns: NS,
+            key: b"doc",
+            lineage: LINEAGE,
+            version: 5,
+            idoc: &before,
+        };
+        drive(&mut ks, &image);
+        let at_unix_ms = NOW.0 / 1_000_000 + 3_600_000;
+        drive(&mut ks, &RecordView::ExpireAt { ns: NS, at_unix_ms, key: b"doc" });
+        patch(&mut ks, 5, &first, &after);
+        ks.replay_frame(2);
+        // Its witness is of the bytes the earlier build held: not these.
+        patch(&mut ks, 6, &later, &before);
+        let said = ks.replay_findings().clone();
+        assert_eq!((said.merged_docs, said.unfit_deltas), (1, 1), "{name}");
+        assert_eq!(said.keys, [b"doc"], "{name}");
+        let mut store = ks.ns_store_mut(NS).unwrap();
+        let (held, version) = stored(&mut store);
+        assert!(held == after[..], "{name}: the first patch stands whole");
+        assert_eq!(version, 7, "{name}");
+        assert_eq!(store.ttl(b"doc", NOW), Ttl::Ms(3_600_000), "{name}: its deadline");
+    }
 }
 
 #[test]

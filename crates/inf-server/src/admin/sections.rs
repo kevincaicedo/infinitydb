@@ -980,6 +980,12 @@ fn recover_gauge_lines(text: &mut String, node: &NodeInfo) {
     for (field, value) in names.zip(step.to_array()) {
         push(text, &format!("{field}:{value}"));
     }
+    // ADR-0043 A1.5, node scope: the last four are 0 on every log this
+    // build wrote.
+    let documents = node.recover_doc_replay.get().to_array();
+    for (field, value) in crate::recover::DocReplayStats::FIELDS.iter().zip(documents) {
+        push(text, &format!("{field}:{value}"));
+    }
 }
 
 /// `INFO` — the ckpt gauge lines.

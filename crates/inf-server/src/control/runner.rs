@@ -19,6 +19,7 @@ use super::{
     ControlQueue, DROPPED_NS_MAX, FinalClose, RecoveredResidue, RecoveryBoard, RetireWorker,
     SpawnedControl, WorkerInbox,
 };
+use crate::recover::DocReplayStats;
 
 /// [`spawn`](super::spawn) over an explicit issuance space — the A1.5 headroom seam for
 /// tests. Returns the handle, the boot's checkpoint issuers and the cells'
@@ -196,6 +197,33 @@ fn control_main<F: SegmentFs>(
     }
 }
 
+/// What a boot's document replay met that no log of this build holds, for its
+/// recovered line (ADR-0043 A1.5): empty when it met none.
+fn document_findings(stats: DocReplayStats, keys: &[Vec<u8>]) -> String {
+    let [_, _, rebased, merged, unfit, dropped] = stats.to_array();
+    let mut said = String::new();
+    if rebased + merged + unfit > 0 {
+        said = format!(
+            ", the log of an earlier build that restarted: every acknowledged write in it is \
+             applied in the log's order, on {rebased} dated documents one version on, on \
+             {merged} with a patch that build had stopped serving, {unfit} later patches \
+             changing nothing beside it (ADR-0043 A1.3); start no earlier build on this data \
+             directory again"
+        );
+    }
+    if dropped > 0 {
+        said.push_str(&format!(
+            ", {dropped} acknowledged document patches DROPPED (ADR-0043 A1.4)"
+        ));
+    }
+    if !said.is_empty() {
+        let named: Vec<String> =
+            keys.iter().map(|key| format!("{:?}", String::from_utf8_lossy(key))).collect();
+        said.push_str(&format!(", first keys {}", named.join(" ")));
+    }
+    said
+}
+
 /// One cell's recovered line (M2-S15): its segments, bytes, records, its
 /// torn tail and recycled residue, and its phases' times.
 fn announce_ready(board: &RecoveryBoard, cell: usize) {
@@ -223,9 +251,10 @@ fn announce_ready(board: &RecoveryBoard, cell: usize) {
              (foreign log or corruption — ADR-0103 D4)"
         ),
     };
+    let documents = document_findings(slot.doc_replay(), slot.doc_replay_keys());
     say(format!(
         "control: cell {cell} recovered ({segs} segments, {total} bytes, {} \
-         records{torn}{recycled}{unknown}; phases ms: start {:.1}, ckpt {:.1} \
+         records{torn}{recycled}{unknown}{documents}; phases ms: start {:.1}, ckpt {:.1} \
          [{} B], replay {:.1} [{} B], audit {:.1} [{} B], finish {:.1}, \
          total {:.1})",
         slot.records(),
@@ -278,5 +307,32 @@ fn narrate_progress(board: &RecoveryBoard, cells: u16, boot_started: std::time::
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each kind of finding is said once, with its count; a boot that met
+    /// none says nothing, whatever the checkpoint's image held.
+    #[test]
+    fn a_recovered_line_says_only_what_no_log_of_this_build_holds() {
+        let keys = [b"k".to_vec(), vec![0xff]];
+        let said = |counts| document_findings(DocReplayStats::from_array(counts), &keys);
+        assert_eq!(said([7, 9, 0, 0, 0, 0]), "");
+        let earlier = said([0, 0, 1, 2, 3, 0]);
+        for part in ["on 1 dated documents", "on 2 with a patch", "3 later patches"] {
+            assert!(earlier.contains(part), "{part}: {earlier}");
+        }
+        assert!(earlier.contains("start no earlier build on this data directory"), "{earlier}");
+        assert!(earlier.ends_with("first keys \"k\" \"\u{fffd}\""), "{earlier}");
+        assert!(!earlier.contains("DROPPED"), "{earlier}");
+        for alone in [[0, 0, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 0]] {
+            assert!(said(alone).contains("an earlier build"), "{alone:?}");
+        }
+        let dropped = said([0, 0, 0, 0, 0, 4]);
+        assert!(dropped.contains("4 acknowledged document patches DROPPED"), "{dropped}");
+        assert!(!dropped.contains("an earlier build"), "{dropped}");
     }
 }
