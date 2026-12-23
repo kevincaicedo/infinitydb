@@ -451,8 +451,8 @@ fn a_pattern_filters_every_page() {
 }
 
 /// Every page of every peer is listed however few units the command has: behind 30 and 31 `GET`s to
-/// a frozen owner the legs settle their oldest to go out, one page at a time and in no peer's favor,
-/// and each peer holds two pages of names no other does. Control: no `GET`, a unit for each leg.
+/// a frozen owner a leg goes out once the oldest is settled, and each cell holds two pages of names
+/// that no other does. Control: no `GET`, a unit for each leg.
 #[test]
 fn a_full_window_lists_every_page() {
     const OWNER: usize = 1;

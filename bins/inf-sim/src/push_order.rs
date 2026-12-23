@@ -4,9 +4,9 @@
 //! family beside a `GET`, a `PUBLISH` or each other, and one publisher publishes to two names of
 //! one owner, in order, all through. One more subscriber half-closes behind a `GET` of a peer's
 //! key, so its slot flushes with its stream ended while the answer waits, one in the window of its
-//! own `SUBSCRIBE`, one more quits or is killed, with no end of stream. Two connections subscribe two
-//! patterns that match no name and end them, all through, and one asker sends `PUBSUB NUMSUB` of
-//! both names, `CHANNELS` and `NUMPAT`, in turn.
+//! own `SUBSCRIBE`, one more quits or is killed, with no end of stream. Two connections subscribe
+//! two patterns that match no name and end them, all through, and one asker sends `PUBSUB NUMSUB`
+//! of both names, `CHANNELS` and `NUMPAT`, in turn.
 //! The seed stalls cells: a stalled cell runs no iteration, so what its peers sent it waits in its
 //! rings and is drained at once.
 //!
@@ -15,9 +15,9 @@
 //! registries' bytes once every connection is closed, and the engagement clauses read its counters,
 //! reserved sets and delivery lists.
 //!
-//! A NUMSUB's count stands between two sums over the subscribers' wires (`Run::answered`), and
-//! after each iteration of a cell its lists' numbers stand as its connections do. `CHANNELS` lists a
-//! name whose lower sum is above 0, never one whose upper sum is 0, and ascends; `NUMPAT` stands
+//! A NUMSUB's count stands between two sums over the subscribers' wires (`Episode::bounds`), and
+//! after each iteration of a cell its lists' numbers stand as its connections do. `CHANNELS` lists
+//! a name whose lower sum is above 0, never one whose upper sum is 0, and ascends; `NUMPAT` stands
 //! between the patterns so listed and those that could be (ADR-0248 D4, D5).
 //!
 //! A subscription whose window overlaps another's of the name on its cell may be
