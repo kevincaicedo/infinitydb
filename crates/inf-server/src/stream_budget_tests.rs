@@ -643,9 +643,9 @@ fn a_cut_connections_later_streams_are_cancelled() {
     }
 }
 
-/// A remote document whose reply is a chunk less a byte, a chunk, a byte more, and each length about
-/// a stream's second step reads as it does at its owner: one that passes a chunk opens a stream, and
-/// one that fits it travels whole.
+/// A remote document whose reply is a chunk less a byte, a chunk, a byte more, and each length
+/// about a stream's second step reads as it does at its owner: one that passes a chunk opens a
+/// stream, and one that fits it travels whole.
 #[test]
 fn a_reply_about_a_chunks_length_reads_the_same_on_either_cell() {
     const CHUNK: usize = inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
