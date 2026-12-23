@@ -655,10 +655,34 @@ impl EnvGate {
 
     /// The box before the rows, and who else runs on it now that they ended.
     fn after_rows(&self) -> EnvFacts {
-        let probe = contention::collect::foreign_load(self.node.clone());
-        let foreign_load_after = envcheck::ProbeOutcome::of(&probe);
+        let read = || {
+            let probe = contention::collect::foreign_load(self.node.clone());
+            envcheck::ProbeOutcome::of(&probe)
+        };
+        let reads = if self.strict { READS_AFTER_ROWS_MAX } else { 1 };
+        let foreign_load_after = lasting(reads, read);
         EnvFacts { ok: self.ok, strict: self.strict, foreign_load_after }
     }
+}
+
+/// Reads of the box after the rows before its load is one that stays.
+const READS_AFTER_ROWS_MAX: usize = 3;
+
+/// The first of at most `reads` that refuses nothing, or the last: a load that
+/// began under the rows and stays is in every read, and a burst after them,
+/// which none of the rows met, is not.
+fn lasting(
+    reads: usize,
+    mut read: impl FnMut() -> envcheck::ProbeOutcome,
+) -> envcheck::ProbeOutcome {
+    let mut outcome = read();
+    for _ in 1..reads {
+        match outcome.result {
+            envcheck::ProbeResult::Pass | envcheck::ProbeResult::Skipped(_) => break,
+            envcheck::ProbeResult::Fail(_) => outcome = read(),
+        }
+    }
+    outcome
 }
 
 /// What a report says of the box.
@@ -1262,6 +1286,24 @@ mod tests {
         assert_eq!(node(&apart), (MeasuredNode::Pinned(vec![4, 8]), 1));
         assert_eq!(node(&["--data-dir", "/d"]), (MeasuredNode::Floating, 0));
         assert_eq!(unsaid_args(&["--device-probe", "auto"]), Vec::<String>::new());
+    }
+
+    /// A load that stays fails the run; one read without it clears the box.
+    #[test]
+    fn a_burst_after_the_rows_is_no_lasting_load() {
+        use envcheck::ProbeResult::{Fail, Pass, Skipped};
+        let reads = |results: &[envcheck::ProbeResult]| {
+            let mut left = results.iter().cloned();
+            let read = || EnvFacts::read(true, left.next().expect("a read")).foreign_load_after;
+            let result = lasting(3, read).result;
+            (result, left.count())
+        };
+        let busy = |cpus: &str| Fail(format!("others took {cpus}"));
+        assert_eq!(reads(&[Pass, busy("1")]), (Pass, 1));
+        assert_eq!(reads(&[busy("1"), busy("2"), Pass, Pass]), (Pass, 1));
+        assert_eq!(reads(&[busy("1"), busy("2"), busy("3"), Pass]), (busy("3"), 1));
+        let unread = Skipped("linux-only".into());
+        assert_eq!(reads(&[unread.clone(), Pass]), (unread, 1));
     }
 
     #[test]
