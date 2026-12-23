@@ -25,8 +25,7 @@ pub fn readings() -> Vec<Reading> {
 pub fn plants() -> Vec<Plant> {
     let point = Point::build(specs()[0]);
     let [a, b] = legs(&point, true);
-    let said = judge(Unit::Nanoseconds, &a, &b).map_or_else(|why| why, |_| String::new());
-    vec![Plant { name: "a leg a twentieth slower", seen: !said.is_empty(), said }]
+    vec![Plant::slower(judge(Unit::Nanoseconds, &a, &b))]
 }
 
 fn legs(point: &Point, planted: bool) -> [Vec<f64>; 2] {

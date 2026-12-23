@@ -7,9 +7,12 @@ use std::process::{Command, ExitCode};
 use inf_doc::path::EntryMeter;
 
 use crate::points::{Point, Spec, specs};
-use crate::reading::{PLANT_EVERY, Plant, Reading, Unit, Work, judge};
+use crate::reading::{PLANT_EVERY, Plant, Reading, Unit, Unread, Work, judge};
 
 pub const CHILD: &str = "child";
+/// The child's exit when its operations' answers do not add up. No other
+/// failure uses it: a panic is 101, a refused argument 2, `perf` at most 255.
+const WRONG_ANSWERS: i32 = 57;
 const REPLICATES: usize = 3;
 /// A performance core: a hybrid box counts its two core types apart.
 const CORE: &str = "2";
@@ -36,7 +39,7 @@ impl Leg {
     }
 }
 
-/// `child <spec index> <operations> <leg>`: exits 1 when the operations'
+/// `child <spec index> <operations> <leg>`: exits [`WRONG_ANSWERS`] when the operations'
 /// answers do not add up, so a loop that did nothing is no reading.
 pub fn child(args: &[&str]) -> Result<ExitCode, String> {
     let [index, operations, leg] = args else { return Err(format!("child: {args:?}")) };
@@ -53,7 +56,7 @@ pub fn child(args: &[&str]) -> Result<ExitCode, String> {
         }
     }
     let whole = sum == point.expected.wrapping_mul(operations);
-    Ok(ExitCode::from(u8::from(!whole)))
+    Ok(if whole { ExitCode::SUCCESS } else { ExitCode::from(WRONG_ANSWERS as u8) })
 }
 
 pub fn readings() -> Vec<Reading> {
@@ -73,18 +76,20 @@ pub fn readings() -> Vec<Reading> {
 pub fn plants() -> Result<Vec<Plant>, String> {
     let index = 0;
     let work = Work::of(&Point::build(specs()[index]));
-    let slower = legs(index, &work, Leg::Slower).map(|[a, b]| {
-        judge(Unit::Instructions, &a, &b).map_or_else(|why| why, |_| String::new())
-    })?;
-    let idle = instructions(index, 100, Leg::Idle).err().unwrap_or_default();
+    let [a, b] = legs(index, &work, Leg::Slower).map_err(|why| why.to_string())?;
+    let idle = instructions(index, 100, Leg::Idle);
     Ok(vec![
-        Plant { name: "a leg a twentieth slower", seen: !slower.is_empty(), said: slower },
-        Plant { name: "a leg that does nothing", seen: !idle.is_empty(), said: idle },
+        Plant::slower(judge(Unit::Instructions, &a, &b)),
+        Plant {
+            name: "a leg that does nothing",
+            seen: idle == Err(Unread::Answers),
+            said: idle.map_or_else(|why| why.to_string(), |count| format!("read as {count}")),
+        },
     ])
 }
 
 /// Each leg's samples; the first is always the shipped work.
-fn legs(index: usize, work: &Work, second: Leg) -> Result<[Vec<f64>; 2], String> {
+fn legs(index: usize, work: &Work, second: Leg) -> Result<[Vec<f64>; 2], Unread> {
     let operations = (BATCH_INSTRUCTIONS / work.rough_instructions()).max(4);
     let mut samples = [Vec::new(), Vec::new()];
     for _ in 0..REPLICATES {
@@ -97,20 +102,23 @@ fn legs(index: usize, work: &Work, second: Leg) -> Result<[Vec<f64>; 2], String>
     Ok(samples)
 }
 
-fn instructions(index: usize, operations: u64, leg: Leg) -> Result<u64, String> {
-    let program = std::env::current_exe().map_err(|error| format!("this program: {error}"))?;
+fn instructions(index: usize, operations: u64, leg: Leg) -> Result<u64, Unread> {
+    let run = |what: &str, error: std::io::Error| Unread::Run(format!("{what}: {error}"));
+    let program = std::env::current_exe().map_err(|error| run("this program", error))?;
     let output = Command::new("taskset")
         .args(["-c", CORE, "perf", "stat", "-x,", "-e", "instructions:u", "--"])
         .arg(program)
         .args([CHILD, &index.to_string(), &operations.to_string(), leg.name()])
         .env("LC_ALL", "C")
         .output()
-        .map_err(|error| format!("taskset perf: {error}"))?;
+        .map_err(|error| run("taskset perf", error))?;
     let said = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(format!("UNREAD: the child ended {}", output.status));
+    match output.status.code() {
+        Some(0) => counted(&said)
+            .ok_or_else(|| Unread::Run(format!("perf counted no whole run: {}", said.trim()))),
+        Some(WRONG_ANSWERS) => Err(Unread::Answers),
+        Some(_) | None => Err(Unread::Run(format!("the child ended {}", output.status))),
     }
-    counted(&said).ok_or_else(|| format!("UNREAD: perf counted no whole run: {}", said.trim()))
 }
 
 /// The one counter that ran, and ran all the time: `perf stat -x,` prints a

@@ -47,6 +47,18 @@ pub struct Plant {
     pub said: String,
 }
 
+impl Plant {
+    /// A leg a twentieth slower is seen by the control alone: the spread's
+    /// check would refuse it too, and vouches for nothing here.
+    pub fn slower(read: Result<Cost, Unread>) -> Plant {
+        Plant {
+            name: "a leg a twentieth slower",
+            seen: matches!(read, Err(Unread::Legs { .. })),
+            said: read.map_or_else(|why| why.to_string(), |cost| format!("read as {cost:?}")),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Cost {
     pub value: f64,
@@ -85,33 +97,78 @@ impl Work {
     }
 }
 
+/// Why a point has no cost: which check refused it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Unread {
+    NoCost,
+    /// The legs' medians stand this far apart, over the bar.
+    Legs {
+        apart: f64,
+        most: f64,
+    },
+    /// The middle half of the samples is this wide, over the bar.
+    Spread {
+        wide: f64,
+        most: f64,
+    },
+    /// The operations' answers did not add up.
+    Answers,
+    /// The counter or the child did not run whole.
+    Run(String),
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let percent = |share: f64| share * 100.0;
+        match self {
+            Unread::NoCost => write!(out, "UNREAD: no cost"),
+            Unread::Legs { apart, most } => {
+                write!(
+                    out,
+                    "UNREAD: legs {:.2} % apart, {} at most",
+                    percent(*apart),
+                    percent(*most)
+                )
+            }
+            Unread::Spread { wide, most } => {
+                write!(
+                    out,
+                    "UNREAD: samples spread {:.2} %, {} at most",
+                    percent(*wide),
+                    percent(*most)
+                )
+            }
+            Unread::Answers => write!(out, "UNREAD: the answers do not add up"),
+            Unread::Run(why) => write!(out, "UNREAD: {why}"),
+        }
+    }
+}
+
 pub struct Reading {
     pub spec: Spec,
     pub text_bytes: u64,
     pub tape_bytes: u64,
     pub work: Work,
     /// The cost, or why there is none.
-    pub cost: Result<Cost, String>,
+    pub cost: Result<Cost, Unread>,
 }
 
 /// The two legs' samples as one cost, or the budget they broke.
-pub fn judge(unit: Unit, a: &[f64], b: &[f64]) -> Result<Cost, String> {
+pub fn judge(unit: Unit, a: &[f64], b: &[f64]) -> Result<Cost, Unread> {
     let budget = unit.budget();
     let mut all = [a, b].concat();
     let value = median(&mut all);
     if value <= 0.0 {
-        return Err("UNREAD: no cost".to_string());
+        return Err(Unread::NoCost);
     }
     let control = (median(&mut a.to_vec()) - median(&mut b.to_vec())).abs() / value;
     // `all` is sorted: the middle half's width.
     let spread = (all[all.len() * 3 / 4] - all[all.len() / 4]) / value;
     if control > budget.control {
-        let most = budget.control * 100.0;
-        return Err(format!("UNREAD: legs {:.2} % apart, {most} at most", control * 100.0));
+        return Err(Unread::Legs { apart: control, most: budget.control });
     }
     if spread > budget.spread {
-        let most = budget.spread * 100.0;
-        return Err(format!("UNREAD: samples spread {:.2} %, {most} at most", spread * 100.0));
+        return Err(Unread::Spread { wide: spread, most: budget.spread });
     }
     Ok(Cost { value, control, spread })
 }
