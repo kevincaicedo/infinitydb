@@ -2892,6 +2892,51 @@ mod tests {
         assert!(result.is_err(), "non-ascending addresses must panic at stage time");
     }
 
+    /// An index section states the wall clock of its seal, not of its open:
+    /// what was reaped while it filled was reaped before the cut (ADR-0250
+    /// D10).
+    #[test]
+    fn an_index_section_states_the_clock_it_was_sealed_at() {
+        let (fs, dir) = (MemFs::new(), Path::new("/ckpt"));
+        fs.create_dir_all(dir).unwrap();
+        let begin = Lsn::new(crate::lsn::SegmentId(1), 64);
+        let mut w = SyncIckWriter::create_v2(fs.clone(), dir, &small_cfg(), 0, 15, begin, &[16])
+            .expect("create v2");
+        let meta = IdxSidecarMeta {
+            ns: 16,
+            index_id: 1,
+            generation: 1,
+            key_encoding_version: 1,
+            fixed8: true,
+            maint_rules: TEST_RULES,
+        };
+        // Two pairs fill a section: opened at 100, sealed at 200.
+        for (ordinal, wall_ms) in [(0u64, 100), (1, 200), (2, 300)] {
+            w.at_wall(wall_ms);
+            w.append_idx_entry(&meta, ordinal, &ordinal.to_be_bytes(), 7).expect("a pair");
+        }
+        w.at_wall(400);
+        w.append_idx_final(&meta, 3).expect("final");
+        w.finish().expect("finish");
+        let mut cuts = Vec::new();
+        read_ick_hybrid(
+            &fs,
+            &dir.join(ick_file_name(15)),
+            IckReaderConfig::default(),
+            |_| Ok::<(), ()>(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |step| {
+                let IckIdxSidecarStep::Section(section) = step else { panic!("damaged") };
+                cuts.push((section.len(), section.cut_unix_ms));
+                Ok(())
+            },
+        )
+        .expect("the file");
+        assert_eq!(cuts, [(2, Some(200)), (1, Some(400))]);
+    }
+
     /// Index-sidecar sections (tag 0x06, M4.5-S06, ADR-0250 D2/D3/D4):
     /// exact multi-section round trip across both key schemes plus the
     /// zero-entry FINAL shape; the footer-accounting exemption
