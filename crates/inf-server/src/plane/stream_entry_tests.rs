@@ -331,6 +331,25 @@ fn a_waiting_stream_is_due_a_keep_a_period_after_its_last_answer() {
     streams.close(entry);
 }
 
+/// A broken page's stream owes its Cancel, so its chunk waits to be dropped with no Keep (ADR-0249
+/// D9), whether the page broke before the walk asked for one or after.
+#[cfg(feature = "query")]
+#[test]
+fn a_broken_pages_stream_is_not_kept() {
+    let mut streams = StreamBudget::new(2);
+    let before = waiting(&mut streams, 1 << 16);
+    streams.cancel(&before);
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [], "broken before the walk");
+    let after = waiting(&mut streams, 2 << 16);
+    assert_eq!(keeps_wanted(&mut streams, 2_000), [PRODUCER]);
+    streams.cancel(&after);
+    assert!(streams.owed_step(after.index(), true).is_none(), "broken after it");
+    for entry in [before, after] {
+        assert_eq!(streams.dropped(&entry, false).told(), Some(PRODUCER));
+        assert_eq!(stage(&mut streams, &entry), (1, StreamAction::Cancel));
+    }
+}
+
 /// The walk finds each stream of a connection at its own time, the earliest
 /// first, and one with a step out or its last chunk in hand at none.
 #[test]
