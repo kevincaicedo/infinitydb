@@ -89,6 +89,23 @@ fn the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return() {
     assert_eq!(streams.bytes(), empty, "each receiver is freed with its entry");
 }
 
+/// A stream opened at a slot that cannot send reserves no receiver and owes
+/// its Cancel: no chunk of it lands.
+#[test]
+fn a_stream_opened_at_a_closed_slot_reserves_nothing() {
+    let mut streams = StreamBudget::new(1);
+    let empty = streams.bytes();
+    let taken = streams.take().expect("an entry is free");
+    let open = streams.open(taken, stream(1 << 16), PRODUCER, false);
+    assert_eq!(streams.bytes(), empty, "closed-slot-receiver: reserved for no reader");
+    let step = streams.owed_step(open.index(), false).expect("a step is owed");
+    assert_eq!(step.action, StreamAction::Cancel);
+    streams.staged(open.index());
+    assert!(streams.deliver(open.index(), (stream(1 << 16), 0), StreamResult::Cancelled));
+    streams.close(open);
+    assert_eq!(streams.bytes(), empty);
+}
+
 /// The entry's own test: a result whose stream or sequence is not the step
 /// out, one for another entry, or one that arrives with no step out, moves
 /// nothing.

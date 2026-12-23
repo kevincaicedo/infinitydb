@@ -1386,12 +1386,15 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     let served = wire_call(&mut rig, CONN, &statement, &pair);
     assert!(served.starts_with(b"*2\r\n"), "the control: the page, its pair streamed");
     assert_eq!(rig.cells[1].plane.reply_streams_for_sim(), (0, 1, 0), "one stream, ended");
+    let aborted = |rig: &Rig| rig.cells[1].plane.shared.observer.get().aborted;
+    assert_eq!(aborted(&rig), 0, "the control: its stream was read to its end");
     fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
     let line = b"-ERR internal: query page\r\n";
     let broken = wire_call(&mut rig, CONN, &statement, line);
     let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
     fault::disarm_all();
     assert_eq!(fired, 1, "the page broke after its stream opened");
+    assert_eq!(aborted(&rig), 1, "page-stream-pulled: a broken page's stream is cancelled");
     assert_eq!(broken, line, "the page's line alone, after its stream's cancel");
     let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the cancelled stream's slot is free");

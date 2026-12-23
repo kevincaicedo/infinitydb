@@ -453,6 +453,21 @@ fn entries_out(rig: &Rig) -> u32 {
     out
 }
 
+/// A `Next` read marks its stream `Asked` in the step that reads it (ADR-0249 D9), so no open of
+/// the same drain takes a stream whose reader has just asked: one mark a chunk.
+#[test]
+fn each_next_read_marks_its_stream_asked() {
+    let mut rig = Rig::new(2);
+    let (key, reply) = stored(&mut rig);
+    rig.cells[1].plane.shared.store.borrow_mut().arm_retained(1 << 10);
+    rig.accept(0, CLIENT);
+    rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+    read_whole(&mut rig, CLIENT, &reply);
+    let chunks = reply.len().div_ceil(inf_fabric::limits::REPLY_CHUNK_BYTES_MAX) as u64;
+    assert!(chunks > 1, "engagement: a reply of more than one chunk");
+    assert_eq!(rig.cells[1].plane.shared.observer.get().asked, chunks, "stream-unasked");
+}
+
 /// A stream that lost its source once a chunk of it entered `out` ends its connection after that
 /// chunk (ADR-0249 D4), whatever was dispatched, held or streamed behind it: the client reads a
 /// prefix of the reply, then the close. A byte of a later reply there is read as the document's,
