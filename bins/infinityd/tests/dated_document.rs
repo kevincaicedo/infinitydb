@@ -32,7 +32,7 @@ mod resp_client;
 use std::fs::File;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command as Process, Stdio};
 use std::time::Duration;
 
 use node::{Node, NodeBinary};
@@ -49,11 +49,14 @@ const EXPIRE: Command = &[b"PEXPIRE", b"KEY", DEADLINE_MS];
 const CHECKPOINT: Command = &[b"INF.CKPT", b"WAIT"];
 const ADD: Command = &[b"JSON.NUMINCRBY", b"KEY", b"$.qty", b"548"];
 const ONE: Command = &[b"JSON.NUMINCRBY", b"KEY", b"$.qty", b"1"];
+/// The life's last command: it ends by `SIGTERM` and its stop checkpoint
+/// (ADR-0124 D2), not by a kill.
+const STOP: Command = &[b"SIGTERM"];
 const MEMBER: Command = &[b"JSON.SET", b"KEY", b"$.b", b"2"];
 
 struct History {
     name: &'static str,
-    /// One life a row; a kill ends each.
+    /// One life a row; a kill ends each but one that [`STOP`]s.
     lives: &'static [&'static [Command]],
     /// `JSON.GET KEY $.qty $.b` after the last restart.
     wanted: &'static str,
@@ -103,6 +106,15 @@ const HISTORIES: &[History] = &[
         wanted: r#"{"$.qty":[557],"$.b":[]}"#,
         from_earlier: (r#"{"$.qty":[556],"$.b":[]}"#, [0; 4]),
     },
+    // A limit, stated (ADR-0043 A1.5): the earlier build's own boot drops the
+    // patch and its stop images the document without it. The loss is for
+    // good, and no log tells a later boot of it.
+    History {
+        name: "a patch, then a life that only stops",
+        lives: &[&[SET, EXPIRE, ADD], &[STOP]],
+        wanted: r#"{"$.qty":[555],"$.b":[]}"#,
+        from_earlier: (r#"{"$.qty":[7],"$.b":[]}"#, [0; 4]),
+    },
 ];
 
 fn scratch(row: usize) -> PathBuf {
@@ -146,6 +158,20 @@ fn boot(binary: NodeBinary, dir: &Path, life: usize) -> Result<(Node, Client), S
     }
 }
 
+/// The graceful stop, to the node's exit.
+fn stop(node: &mut Node) {
+    let sent = Process::new("kill").args(["-TERM", &node.id().to_string()]).status();
+    assert!(sent.expect("kill(1)").success(), "kill -TERM failed");
+    let deadline = hang::Deadline::hang("the node's exit after SIGTERM");
+    loop {
+        if let Some(status) = node.try_wait().expect("try_wait") {
+            return assert!(status.success(), "the graceful stop: {status}");
+        }
+        deadline.check(|| "still running after SIGTERM".to_owned());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// [`MET`]'s counts as the node says them.
 fn met(client: &mut Client) -> [u64; 4] {
     let info = client.call(&[b"INFO", b"persistence"]);
@@ -167,7 +193,7 @@ fn run(row: usize, history: &History) -> Result<([String; 2], [u64; 4]), String>
             client.ok(&[b"INF.NS", b"CREATE", b"app", b"MODE", b"durable", b"FSYNC", b"always"]);
         }
         client.ok(&[b"INF.NS", b"USE", b"app"]);
-        for command in *commands {
+        for command in commands.iter().filter(|command| **command != STOP) {
             for key in ["dated", "undated"] {
                 // The twin takes no deadline, and one checkpoint is of both:
                 // a second, after the first key's patch, would image it.
@@ -186,7 +212,11 @@ fn run(row: usize, history: &History) -> Result<([String; 2], [u64; 4]), String>
                 assert!(!reply.starts_with(b"-"), "{}", String::from_utf8_lossy(&reply));
             }
         }
-        node.kill().expect("SIGKILL");
+        if commands.last() == Some(&STOP) {
+            stop(&mut node);
+        } else {
+            node.kill().expect("SIGKILL");
+        }
     }
     let (mut node, mut client) = boot(NodeBinary::built(), &dir, history.lives.len())?;
     client.ok(&[b"INF.NS", b"USE", b"app"]);
