@@ -16,7 +16,7 @@ pub struct RecoveredResidue {
     /// Slacks the audit classified as a discarded life's residue by
     /// epoch (ADR-0031 D5 as amended) — each one lifted a residue stop,
     /// so the segments beyond it replayed as the live log. The DST's
-    /// observable for the lift regime (review 2026-08-30, F-L14-01).
+    /// observable for the lift regime.
     pub stale_residue_slacks: u64,
 }
 
