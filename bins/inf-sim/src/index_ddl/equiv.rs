@@ -1527,9 +1527,9 @@ fn over_the_cut(
     };
     drop(clients);
     run.power_off(node, "equiv-boot");
-    let mut node = match dated {
+    let (mut node, rowless) = match dated {
         Some(shape) => dated::boot(run, life, (shape, ns))?,
-        None => run.start("equiv-boot")?,
+        None => (run.start("equiv-boot")?, Vec::new()),
     };
     let pages = life.tally.window_pages;
     rebuild_window(run, &mut node, life, (ns, carried));
@@ -1552,7 +1552,7 @@ fn over_the_cut(
     }
     let mut clients = connect(run, &mut node);
     if let Some(shape) = dated {
-        dated::booted(run, &mut node, &mut clients, life, shape)?;
+        dated::booted(run, &mut node, &mut clients, life, (shape, &rowless))?;
     }
     carried.of_no_index(run, &mut node, &mut clients, life, ns);
     redeclare(run, &mut node, ns, &mut clients);

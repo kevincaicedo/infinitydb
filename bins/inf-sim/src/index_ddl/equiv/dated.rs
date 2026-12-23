@@ -107,8 +107,10 @@ const LATE_STEP: i64 = 70_000;
 /// A boot's step here: a section or two, so the images take several and the
 /// wheel fires between them.
 const BOOT_STEP_BYTES: u64 = 16 << 10;
-/// Milliseconds the wall clock is set back past the earliest deadline.
-const BACK_MARGIN_MS: u64 = 5;
+/// Milliseconds the wall clock is set back past the earliest deadline: more
+/// than the boot and its rebuild window take, so what stands again is there
+/// when its deadline is lifted.
+const BACK_MARGIN_MS: u64 = 3_000;
 /// Steps a boot may take to its images' end.
 const IMAGE_STEPS_MAX: u32 = 4_000;
 
@@ -130,19 +132,19 @@ fn expire(key: &[u8], after_ms: usize) -> Vec<Vec<u8>> {
     argv(&[b"PEXPIRE", key, after_ms.to_string().as_bytes()])
 }
 
-/// `commands` on one connection, none answered by an error.
+/// The replies to `commands` on one connection, none of them an error.
 fn sent(
     run: &mut Run<'_>,
     node: &mut Node,
     clients: &mut Clients,
     commands: &[Vec<Vec<u8>>],
-) -> Option<()> {
+) -> Option<Vec<Vec<u8>>> {
     let replies = pipelined(run, node, &mut clients.writers[0], commands)?;
     let refused = replies.iter().find(|reply| reply.first() == Some(&b'-'));
     if let Some(reply) = refused {
         violation(run, "equiv-setup", format!("a dated document answered {:?}", lossy(reply)));
     }
-    refused.is_none().then_some(())
+    refused.is_none().then_some(replies)
 }
 
 /// The life run to its cut: the documents, a checkpoint over them, what lands
@@ -316,6 +318,14 @@ impl Files {
         }
     }
 
+    /// The dated documents that stand at `replay_ms` with no row in a section.
+    fn rowless(&self, seed: u64, replay_ms: u64) -> impl Iterator<Item = &Vec<u8>> {
+        let hasher = node_hasher(seed);
+        let stands = move |image: &Imaged| image.deadline_ms.is_some_and(|at| at >= replay_ms);
+        let rowless = self.images.iter().filter(move |(_, image)| stands(image));
+        rowless.map(|(key, _)| key).filter(move |key| !self.held.contains(&hasher.hash(key)))
+    }
+
     /// The deadlines of the images, in order.
     fn deadlines(&self) -> impl Iterator<Item = u64> {
         self.images.values().filter_map(|image| image.deadline_ms)
@@ -335,8 +345,14 @@ fn late_row(fixed8: bool, key: &[u8]) -> bool {
 }
 
 /// The boot of such a life, its images read: the node its rebuild window
-/// goes on with. The doors its cells went through are the life's.
-pub(super) fn boot(run: &mut Run<'_>, life: &mut Life, (shape, ns): (Shape, NsId)) -> Option<Node> {
+/// goes on with, and the keys whose documents no section holds a row of,
+/// where a cell's clock is behind the cut. The doors its cells went through
+/// are the life's.
+pub(super) fn boot(
+    run: &mut Run<'_>,
+    life: &mut Life,
+    (shape, ns): (Shape, NsId),
+) -> Option<(Node, Vec<Vec<u8>>)> {
     let files: Vec<_> = (0..CELLS).map(|cell| Files::read(&run.disk, cell, ns)).collect();
     let down_ms = run.clock.now().as_millis();
     let deadlines = || files.iter().flatten().flat_map(Files::deadlines);
@@ -361,15 +377,18 @@ pub(super) fn boot(run: &mut Run<'_>, life: &mut Life, (shape, ns): (Shape, NsId
     run.boot_shape = BootShape::default();
     let mut node = node?;
     let reaped = images_read(run, &mut node, ns)?;
-    let mut doors = [false; DOORS.len()];
+    let (mut doors, mut rowless) = ([false; DOORS.len()], Vec::new());
     for (files, reaped) in files.iter().zip(reaped) {
         let Some(files) = files else { continue };
+        if replay_ms < files.cut_ms {
+            rowless.extend(files.rowless(run.scenario.seed, replay_ms).cloned());
+        }
         for (door, met) in through(run.scenario.seed, files, replay_ms, reaped) {
             doors[door as usize] |= met;
         }
     }
     doors.iter().zip(&mut life.tally.doors).for_each(|(&met, lives)| *lives += u64::from(met));
-    Some(node)
+    Some((node, rowless))
 }
 
 /// The boot's steps until every cell has read its images; the documents the
@@ -399,43 +418,42 @@ fn images_read(run: &mut Run<'_>, node: &mut Node, ns: NsId) -> Option<[u64; CEL
     None
 }
 
-/// The doors one cell's boot went through, but the way back's, which its end
-/// tells ([`way_back`]).
-fn through(seed: u64, files: &Files, replay_ms: u64, reaped: u64) -> [(Door, bool); 4] {
+/// The doors one cell's boot went through, but the two its end tells
+/// ([`booted`]).
+fn through(seed: u64, files: &Files, replay_ms: u64, reaped: u64) -> [(Door, bool); 3] {
     let hasher = node_hasher(seed);
     let holds = |key: &[u8]| files.held.contains(&hasher.hash(key));
     let dated = || files.images.iter().filter_map(|(key, at)| Some((key, at.deadline_ms?)));
     let image_past = dated().any(|(key, at)| at < replay_ms && holds(key));
     // Reaped by the wheel, and more of them than hold no row.
-    let bare = dated().filter(|(key, at)| *at >= replay_ms && !holds(key)).count() as u64;
-    let behind = replay_ms < files.cut_ms;
+    let bare = files.rowless(seed, replay_ms).count() as u64;
     let missing_base = files.tail.iter().any(|(key, &(at, patched))| {
         let undated = files.images.get(key).is_some_and(|image| image.deadline_ms.is_none());
         undated && patched && at < replay_ms && files.patched.contains(&hasher.hash(key))
     });
-    [
-        (Door::ImagePast, image_past),
-        (Door::Wheel, reaped > bare),
-        (Door::MissingBase, missing_base),
-        (Door::ClockBehind, behind && bare > 0),
-    ]
+    [(Door::ImagePast, image_past), (Door::Wheel, reaped > bare), (Door::MissingBase, missing_base)]
 }
 
-/// The last door, read once every cell has booted; and on a clock set back
-/// the documents that stand again are kept, so the checks read their rows.
+/// The last two doors, read once every cell has booted. On a clock set back
+/// the documents that stand again are kept, so the checks read their rows:
+/// the door is met where one of `rowless` is among them.
 pub(super) fn booted(
     run: &mut Run<'_>,
     node: &mut Node,
     clients: &mut Clients,
     life: &mut Life,
-    shape: Shape,
+    (shape, rowless): (Shape, &[Vec<u8>]),
 ) -> Option<()> {
     let back = |cell| node.plane(cell).keyspace().idx_sidecar_info().rows_put_back > 0;
     let met = (0..usize::from(CELLS)).any(back);
     life.tally.doors[Door::WayBack as usize] += u64::from(met);
     if shape == Shape::ClockBack {
-        let kept: Vec<_> = (0..DOCS).map(|at| argv(&[b"PERSIST", &key_of(at)])).collect();
-        sent(run, node, clients, &kept)?;
+        let keys: Vec<_> = (0..DOCS).map(key_of).collect();
+        let kept: Vec<_> = keys.iter().map(|key| argv(&[b"PERSIST", key])).collect();
+        let replies = sent(run, node, clients, &kept)?;
+        let mut stood = keys.iter().zip(&replies).filter(|(_, reply)| *reply == b":1\r\n");
+        let met = stood.any(|(key, _)| rowless.contains(key));
+        life.tally.doors[Door::ClockBehind as usize] += u64::from(met);
     }
     Some(())
 }
