@@ -25,7 +25,7 @@ pub fn readings() -> Vec<Reading> {
 pub fn plants() -> Vec<Plant> {
     let point = Point::build(specs()[0]);
     let [a, b] = legs(&point, true);
-    vec![Plant::slower(judge(Unit::Nanoseconds, &a, &b))]
+    vec![Plant::slower(Unit::Nanoseconds, &a, &b)]
 }
 
 fn legs(point: &Point, planted: bool) -> [Vec<f64>; 2] {

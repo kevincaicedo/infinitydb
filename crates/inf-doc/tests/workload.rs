@@ -20,7 +20,7 @@ use inf_alloc::CountingAllocator;
 use inf_doc::path::EntryMeter;
 
 use points::{Point, Series, Spec, items, specs};
-use reading::{Cost, Reading, Unit, Unread, Work, judge};
+use reading::{Cost, Plant, Reading, Seen, Unit, Unread, Work, judge};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
@@ -166,6 +166,19 @@ fn legs_that_disagree_are_no_cost() {
         assert!(matches!(judge(unit, &wide, &wide), Err(Unread::Spread { .. })));
         assert_eq!(judge(unit, &[0.0; 8], &[0.0; 8]).expect_err("nothing read"), Unread::NoCost);
     }
+}
+
+/// A plant is missed where both legs are steady and the control passed them;
+/// legs that a loud box spreads say nothing of the control.
+#[test]
+fn a_plant_is_seen_missed_or_drowned() {
+    let seen = |a: &[f64], b: &[f64]| Plant::slower(Unit::Nanoseconds, a, b).seen;
+    let even = [1_000.0; 8];
+    assert_eq!(seen(&even, &[1_050.0; 8]), Seen::Yes);
+    assert_eq!(seen(&even, &even), Seen::No);
+    let wide = [900.0, 900.0, 900.0, 1_000.0, 1_000.0, 1_100.0, 1_100.0, 1_100.0];
+    assert_eq!(seen(&even, &wide), Seen::Loud);
+    assert_eq!(seen(&wide, &even), Seen::Loud);
 }
 
 /// The points under a mebibyte: the 8 MiB ones answer in each run of the

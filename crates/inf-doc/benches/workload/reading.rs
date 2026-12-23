@@ -43,19 +43,35 @@ pub const PLANT_EVERY: u64 = 20;
 /// A violation put in on purpose, and whether the instrument went red on it.
 pub struct Plant {
     pub name: &'static str,
-    pub seen: bool,
+    pub seen: Seen,
     pub said: String,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Seen {
+    Yes,
+    /// A leg is wider than the budget with no other beside it: the box was
+    /// loud, and the run says nothing of the instrument.
+    Loud,
+    No,
+}
+
 impl Plant {
-    /// A leg a twentieth slower is seen by the control alone: the spread's
-    /// check would refuse it too, and vouches for nothing here.
-    pub fn slower(read: Result<Cost, Unread>) -> Plant {
-        Plant {
-            name: "a leg a twentieth slower",
-            seen: matches!(read, Err(Unread::Legs { .. })),
-            said: read.map_or_else(|why| why.to_string(), |cost| format!("read as {cost:?}")),
-        }
+    /// Leg `b` a twentieth slower than `a` is seen by the control alone: the
+    /// check of the spread of both would refuse it too, and vouches for
+    /// nothing here.
+    pub fn slower(unit: Unit, a: &[f64], b: &[f64]) -> Plant {
+        let read = judge(unit, a, b);
+        let loud = |leg| matches!(judge(unit, leg, leg), Err(Unread::Spread { .. }));
+        let seen = if matches!(read, Err(Unread::Legs { .. })) {
+            Seen::Yes
+        } else if loud(a) || loud(b) {
+            Seen::Loud
+        } else {
+            Seen::No
+        };
+        let said = read.map_or_else(|why| why.to_string(), |cost| format!("read as {cost:?}"));
+        Plant { name: "a leg a twentieth slower", seen, said }
     }
 }
 

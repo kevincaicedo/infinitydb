@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use inf_doc::path::EntryMeter;
 
 use crate::points::{Point, Spec, specs};
-use crate::reading::{PLANT_EVERY, Plant, Reading, Unit, Unread, Work, judge};
+use crate::reading::{PLANT_EVERY, Plant, Reading, Seen, Unit, Unread, Work, judge};
 
 pub const CHILD: &str = "child";
 /// The child's exit when its operations' answers do not add up. No other
@@ -79,10 +79,10 @@ pub fn plants() -> Result<Vec<Plant>, String> {
     let [a, b] = legs(index, &work, Leg::Slower).map_err(|why| why.to_string())?;
     let idle = instructions(index, 100, Leg::Idle);
     Ok(vec![
-        Plant::slower(judge(Unit::Instructions, &a, &b)),
+        Plant::slower(Unit::Instructions, &a, &b),
         Plant {
             name: "a leg that does nothing",
-            seen: idle == Err(Unread::Answers),
+            seen: if idle == Err(Unread::Answers) { Seen::Yes } else { Seen::No },
             said: idle.map_or_else(|why| why.to_string(), |count| format!("read as {count}")),
         },
     ])
