@@ -26,6 +26,7 @@ mod controls;
 mod drops;
 mod failed_sync;
 mod gaps;
+mod handed_on;
 mod trailing;
 mod unlinks;
 
@@ -671,7 +672,11 @@ fn settled(io_mode: SegmentIoMode) -> Rig {
 }
 
 fn settled_with(io_mode: SegmentIoMode, classes: &'static [Class]) -> Rig {
-    let mut rig = Rig::new(0x5400, io_mode, classes);
+    settled_at(0x5400, io_mode, classes)
+}
+
+fn settled_at(seed: u64, io_mode: SegmentIoMode, classes: &'static [Class]) -> Rig {
+    let mut rig = Rig::new(seed, io_mode, classes);
     for entry in [BASE, WARM] {
         rig.write(entry);
         rig.settle();
