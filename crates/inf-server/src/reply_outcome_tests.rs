@@ -22,6 +22,7 @@ use super::dispatch::{Settled, dispatch_scatter, program_mset, settle_reply};
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather, test_support};
 use super::publish::program_pubsub;
+use super::scatter::read_array_leg;
 use super::scatter::{PROGRAM_REPLY_MALFORMED, read_scan_leg};
 #[cfg(feature = "doc")]
 use super::split::{OwnerSplit, split_by_owner};
@@ -564,7 +565,7 @@ async fn numpat(cells: &Cells) -> Vec<u8> {
 
 /// A `LIVE` leg that is no page of its walk is the reply's error, a walk's first page or a later
 /// one, never a shorter list (ADR-0248 D14); a peer's error leg is the reply, untouched. Control:
-/// two pages of a walk, the second after the name the first stopped at.
+/// two pages of a walk, the second after the name the first stopped at, listed in order.
 #[test]
 fn reply_outcome_live_leg_that_is_no_page_is_the_reply() {
     let cells = Cells::new();
@@ -599,6 +600,13 @@ fn reply_outcome_live_leg_that_is_no_page_is_the_reply() {
             }
         });
         assert_eq!(reply, want, "{what}");
+        let reply = cells.drive(channels(&cells), |args| match args[3] {
+            b"-" if args[2] == b"c" => Some(Outcome::Bytes(b"*2\r\n$1\r\nm\r\n$1\r\nb\r\n")),
+            b"(m" if args[2] == b"c" => Some(leg),
+            _ => None,
+        });
+        let names: &[u8] = b"*3\r\n$1\r\nb\r\n$1\r\nn\r\n$1\r\np\r\n";
+        assert_eq!(reply, if want == b":3\r\n" { names } else { want }, "CHANNELS: {what}");
     }
 }
 

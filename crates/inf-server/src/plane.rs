@@ -167,7 +167,7 @@ use scatter::{
     CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
     extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
     peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
-    read_array_leg, run_local, simple_reply, stages, u64_decimal,
+    run_local, simple_reply, stages, u64_decimal,
 };
 pub use scatter::{
     LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
@@ -212,8 +212,8 @@ use crate::exec::{
 };
 use crate::limits::{ACCEPT_RETRY, CONN_QUEUE_ENTRIES_LOW_WATER};
 use crate::pubsub::{
-    self, Ends, HeldOn, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind, SubVerb,
-    Subscriptions,
+    self, Ends, HeldOn, NameSet, PubSubCell, PushTarget, Reservation, Side, Standing, SubKind,
+    SubVerb, Subscriptions,
 };
 use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 

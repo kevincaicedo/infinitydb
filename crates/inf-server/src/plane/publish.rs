@@ -11,6 +11,7 @@ use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
 use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES, SUBSCRIPTION_SLICE_NAMES};
+use crate::pubsub::Listing;
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
@@ -581,9 +582,9 @@ fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])>
     item.tag().filter(|_| cell == origin.0)
 }
 
-/// PUBSUB introspection over the cell registries: CHANNELS merges the owner
-/// views (KEYS-style header arithmetic), NUMSUB sums every cell's counts,
-/// NUMPAT counts the patterns live on some cell.
+/// PUBSUB introspection over the cell registries, each cell answering for its
+/// own subscribers (ADR-0248 D4): CHANNELS lists the channels live on some
+/// cell, NUMPAT counts the patterns that are, NUMSUB sums every cell's counts.
 pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -593,37 +594,35 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
 ) -> OwnedReply {
     let sub = argv[1];
     if sub.eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
-        let pattern = argv.get(2).copied();
-        let local = shared.pubsub.borrow().live_owned_channels(pattern);
-        let mut legs = OrderedLegs::new();
-        if shared.cells > 1 && !shared.route_local_only {
-            let mut request: Vec<&[u8]> = vec![b"INF.PUBSUB", b"CHANNELS"];
-            if let Some(p) = pattern {
-                request.push(p);
-            }
-            for cell in peer_cells(shared) {
-                match send_ordered(shared, units, cell, &request, &mut legs).await {
-                    Ok(()) => {}
-                    Err(refused) => return refused.into_reply(shared, proto),
-                }
-            }
-        }
-        merge_channels(shared, proto, &local, legs).await
+        let listing = Listing { kind: SubKind::Channel, pattern: argv.get(2).copied() };
+        program_list(shared, units, key, proto, listing).await
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
         let answer = program_numsub(shared, units, key, proto, &argv[2..]);
         #[cfg(test)]
         let answer = poll_meter::each_poll(answer);
         answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
-        let answer = program_live(shared, units, proto, SubKind::Pattern);
-        #[cfg(test)]
-        let answer = poll_meter::each_poll(answer);
-        answer.await
+        let listing = Listing { kind: SubKind::Pattern, pattern: None };
+        program_list(shared, units, key, proto, listing).await
     } else {
         let mut reply = OpenReply::new(shared.take_reply_buf());
         pubsub::pubsub_subcommand_error(sub, &mut RespWriter::new(reply.reply(), proto));
         reply.finish()
     }
+}
+
+/// One list's program: [`program_live`], its polls metered under test.
+async fn program_list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    asker: ConnKey,
+    proto: Protocol,
+    listing: Listing<'_>,
+) -> OwnedReply {
+    let answer = program_live(shared, units, asker, proto, listing);
+    #[cfg(test)]
+    let answer = poll_meter::each_poll(answer);
+    answer.await
 }
 
 /// `PUBSUB NUMSUB` (ADR-0218 A2): each distinct name is asked once of every cell, the asking one
@@ -953,77 +952,6 @@ impl LegWindow for CountsWindow<'_, '_> {
     }
 }
 
-/// One program leg whose outcome is read in leg order, its oldest sibling
-/// settled first while the task has every unit out.
-async fn send_ordered<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &'u Rc<Shared<O, F>>,
-    units: &'u GateUnits,
-    to: CellId,
-    argv: &[&[u8]],
-    legs: &mut OrderedLegs<'u>,
-) -> Result<(), SendRefused> {
-    let Ok(sent) = send_windowed(legs, shared, async |_| {
-        send_apply(shared, units, to, ApplyOrigin::Program, Protocol::Resp2, 0, argv).await
-    })
-    .await;
-    legs.push(sent?);
-    Ok(())
-}
-
-/// `PUBSUB CHANNELS`' merge: this cell's names, then each peer's array
-/// body, under one header (KEYS-style header arithmetic). Each peer leg is
-/// read by `read_array_leg`, as `KEYS`'s are: its error is the reply, and a
-/// success without an array header is a malformed peer reply, never the
-/// client's whole answer (ADR-0190 D2, A1.2).
-async fn merge_channels<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Rc<Shared<O, F>>,
-    proto: Protocol,
-    local: &[Vec<u8>],
-    mut legs: OrderedLegs<'_>,
-) -> OwnedReply {
-    let mut total = local.len();
-    let mut bodies = Vec::new();
-    // A fan of reads that has its answer returns it and drops the legs still out: each wait
-    // gives its unit back at the drop and leaves its holder, Orphaned, until that request's one
-    // reply (ADR-0177 D4). A fan that writes settles every leg it sent before it answers, so a
-    // stop's barrier, which waits for no connection to be left, finds no write in flight
-    // (ADR-0124 D2).
-    while let Some(outcome) = legs.next_outcome().await {
-        match outcome {
-            OwnedOutcome::Reply(reply) => match read_array_leg(shared, proto, reply) {
-                Ok(leg) => {
-                    total += leg.count();
-                    bodies.push(leg);
-                }
-                Err(answer) => return answer,
-            },
-            OwnedOutcome::Ok
-            | OwnedOutcome::Int(_)
-            | OwnedOutcome::Nil
-            | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_)
-            | OwnedOutcome::Stream { .. } => {
-                return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
-            }
-        }
-    }
-    let mut reply = OpenReply::new(shared.take_reply_buf());
-    {
-        let mut w = RespWriter::new(reply.reply(), proto);
-        w.array_header(total);
-        for name in local {
-            w.bulk(name);
-        }
-        for body in &bodies {
-            w.encoded(body.body());
-        }
-    }
-    for body in bodies {
-        shared.recycle_reply_buf(body.into_reply().into_bytes());
-    }
-    reply.finish()
-}
-
 /// Owner-side handling of the internal pub/sub Apply vocabulary. Returns
 /// false when `argv` is not pub/sub plumbing (the caller falls through to
 /// normal Apply execution).
@@ -1088,17 +1016,6 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
             staged.push((from, token, answer_numsub_leg(shared, &argv[2..], scratch)));
         } else if argv[1].eq_ignore_ascii_case(b"LIVE") {
             staged.push((from, token, answer_live_leg(shared, &argv[2..], scratch)));
-        } else if argv[1].eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
-            let names = shared.pubsub.borrow().live_owned_channels(argv.get(2).copied());
-            let start = scratch.len();
-            let reply = scratch.open();
-            let mut w = RespWriter::new(reply, Protocol::Resp2);
-            w.array_header(names.len());
-            for name in &names {
-                w.bulk(name);
-            }
-            let outcome = reply.outcome();
-            staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
         } else {
             staged.push((from, token, StagedReply::Refused));
         }

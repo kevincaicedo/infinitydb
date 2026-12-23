@@ -1,6 +1,6 @@
-//! `PUBSUB NUMPAT` (ADR-0248 D14): every cell answers the names some connection of its own
-//! receives, a page at a time and in the order of their bytes, and the asking cell merges the
-//! cells' walks, so a name that stands on several of them is taken once.
+//! `PUBSUB CHANNELS` and `NUMPAT` (ADR-0248 D14): every cell answers the names some connection of
+//! its own receives, a page at a time and in the order of their bytes, and the asking cell merges
+//! the cells' walks, so a name that stands on several of them is taken once.
 
 use core::ops::Range;
 
@@ -10,7 +10,7 @@ use super::pumps::YieldOnce;
 use super::scatter::{LivePageSpans, parse_live_page, read_leg};
 use super::*;
 use crate::limits::LIVE_PAGE_NAMES;
-use crate::pubsub::LivePage;
+use crate::pubsub::{Listing, LivePage};
 
 /// Where a walk's next page goes on.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -135,7 +135,8 @@ impl LiveMerge {
 }
 
 /// A list's walks with the legs out for their next pages, at most one a peer.
-struct PagesWindow<'u> {
+struct PagesWindow<'a, 'u> {
+    listing: Listing<'a>,
     legs: Legs<'u>,
     /// The walk each leg out asks a page of, in the legs' order.
     asked: Vec<usize>,
@@ -146,18 +147,22 @@ struct PagesWindow<'u> {
 /// The asking cell's own walk among the merge's; its peers' come after it, in the cells' order.
 const OWN: usize = 0;
 
-impl PagesWindow<'_> {
-    /// The asking cell's next page, read in place.
+impl PagesWindow<'_, '_> {
+    /// The asking cell's next page, read in place, the names `asker`'s own `PUBLISH` alone counts
+    /// it for among them: judged at each page's step, as its slot moves between two.
     fn read_own<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         &mut self,
         shared: &Shared<O, F>,
-        kind: SubKind,
+        asker: ConnKey,
     ) -> Result<(), OwnedReply> {
         #[cfg(test)]
         poll_meter::paged();
+        let mut conns = shared.conns.borrow_mut();
+        let asker = conns.get_mut(asker);
+        let own = asker.and_then(|conn| conn.names_it_alone_counts(self.listing.kind));
         let registry = shared.pubsub.borrow();
         let from = self.merge.walks[OWN].from();
-        let Some(page) = registry.live_page(kind, from) else {
+        let Some(page) = registry.live_page(self.listing, from, own) else {
             return Err(error_reply(shared, self.proto, CROSS_CELL_EXECUTION_FAILED));
         };
         let spent = self.merge.land(OWN, Walk::copied(&page, shared.take_reply_buf()));
@@ -204,7 +209,7 @@ impl PagesWindow<'_> {
     }
 }
 
-impl LegWindow for PagesWindow<'_> {
+impl LegWindow for PagesWindow<'_, '_> {
     /// A leg that answered no page: the reply.
     type Stop = OwnedReply;
 
@@ -222,13 +227,14 @@ impl LegWindow for PagesWindow<'_> {
 async fn fill<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
+    asker: ConnKey,
     peers: &[CellId],
-    window: &mut PagesWindow<'u>,
-    kind: SubKind,
+    window: &mut PagesWindow<'_, 'u>,
 ) -> Result<(), OwnedReply> {
     if window.merge.owes_a_page(OWN) {
-        window.read_own(shared, kind)?;
+        window.read_own(shared, asker)?;
     }
+    let Listing { kind, pattern } = window.listing;
     let mut from = Vec::new();
     for (walk, &cell) in (OWN + 1..).zip(peers) {
         if !window.merge.owes_a_page(walk) {
@@ -242,9 +248,11 @@ async fn fill<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 from.extend_from_slice(name);
             }
         }
-        let leg: [&[u8]; 4] = [b"INF.PUBSUB", b"LIVE", kind.wire_tag(), &from];
+        let leg: [&[u8]; 5] =
+            [b"INF.PUBSUB", b"LIVE", kind.wire_tag(), &from, pattern.unwrap_or_default()];
+        let leg = &leg[..if pattern.is_some() { 5 } else { 4 }];
         let sent = send_windowed(window, shared, async |_| {
-            send_apply(shared, units, cell, ApplyOrigin::Program, Protocol::Resp2, 0, &leg).await
+            send_apply(shared, units, cell, ApplyOrigin::Program, Protocol::Resp2, 0, leg).await
         });
         match sent.await? {
             Ok(waiter) => {
@@ -258,21 +266,27 @@ async fn fill<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Ok(())
 }
 
-/// The names of `kind` some cell counts a receiver for, each once (ADR-0248 D4, D5). A page of a
+/// The names `listing` asks that some cell counts a receiver for, each once (ADR-0248 D4, D5): for
+/// `CHANNELS` the array of them in the order of their bytes, for `NUMPAT` their number. A page of a
 /// cell is asked once its last one is spent, and a poll takes at most a page's names and reads one
 /// page of its own. A page that fails is the reply; the legs out are dropped, as every read's are.
 pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
+    asker: ConnKey,
     proto: Protocol,
-    kind: SubKind,
+    listing: Listing<'_>,
 ) -> OwnedReply {
     let peers = if shared.route_local_only { Vec::new() } else { peer_cells(shared) };
     let merge = LiveMerge::of(OWN + 1 + peers.len());
-    let mut window = PagesWindow { legs: Legs::new(), asked: Vec::new(), merge, proto };
+    let mut window = PagesWindow { listing, legs: Legs::new(), asked: Vec::new(), merge, proto };
     let mut listed: usize = 0;
+    let mut body = match listing.kind {
+        SubKind::Channel => Some(OpenReply::new(shared.take_reply_buf())),
+        SubKind::Pattern => None,
+    };
     loop {
-        if let Err(answer) = fill(shared, units, &peers, &mut window, kind).await {
+        if let Err(answer) = fill(shared, units, asker, &peers, &mut window).await {
             return answer;
         }
         let mut taken = 0;
@@ -281,7 +295,12 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
                 break Next::Waits;
             }
             match window.merge.next() {
-                Next::Name(_) => taken += 1,
+                Next::Name(name) => {
+                    taken += 1;
+                    if let Some(body) = &mut body {
+                        RespWriter::new(body.reply(), proto).bulk(name);
+                    }
+                }
                 stop @ (Next::Waits | Next::Ended) => break stop,
             }
         };
@@ -296,10 +315,17 @@ pub(super) async fn program_live<O: PlaneObserver + 'static, F: SegmentFs + Clon
             YieldOnce::default().await;
         }
     }
-    int_reply(shared, proto, listed as i64)
+    let Some(body) = body else { return int_reply(shared, proto, listed as i64) };
+    let body = body.finish();
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    let mut w = RespWriter::new(reply.reply(), proto);
+    w.array_header(listed);
+    w.encoded(body.bytes());
+    shared.recycle_reply_buf(body.into_bytes());
+    reply.finish()
 }
 
-/// A `LIVE` leg's answer, `<kind> <from>` (ADR-0248 D14): the name the page stopped at, or null at
+/// A `LIVE` leg's answer, `<kind> <from> [<pattern>]` (ADR-0248 D14): the name the page stopped at, or null at
 /// the walk's end, then its live names. A refusal where a list's number is past its members, never
 /// a shorter page.
 pub(super) fn answer_live_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -307,14 +333,19 @@ pub(super) fn answer_live_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     asked: &[&[u8]],
     scratch: &mut ReplyStream,
 ) -> StagedReply {
-    let &[kind, from] = asked else { return StagedReply::Refused };
+    let (kind, from, pattern) = match *asked {
+        [kind, from] => (kind, from, None),
+        [kind, from, pattern] => (kind, from, Some(pattern)),
+        _ => return StagedReply::Refused,
+    };
     let from = match from.split_first() {
         Some((b'-', [])) => None,
         Some((b'(', name)) => Some(name),
         Some(_) | None => return StagedReply::Refused,
     };
     let registry = shared.pubsub.borrow();
-    let page = SubKind::from_wire_tag(kind).and_then(|kind| registry.live_page(kind, from));
+    let page = SubKind::from_wire_tag(kind)
+        .and_then(|kind| registry.live_page(Listing { kind, pattern }, from, None));
     let Some(page) = page else { return StagedReply::Refused };
     let start = scratch.len();
     let reply = scratch.open();

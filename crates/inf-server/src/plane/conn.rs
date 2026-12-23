@@ -605,6 +605,13 @@ impl Conn {
         self.side() == Side::Uncounted && self.slot().delivery(true).counted()
     }
 
+    /// Its names of `kind`, where its own `PUBLISH` counts it for them and no other does.
+    pub(super) fn names_it_alone_counts(&self, kind: SubKind) -> Option<&NameSet> {
+        // Canary: they are left out of the list.
+        let counts = !cfg!(inf_canary_live_own_unlisted) && self.counts_itself_only();
+        counts.then(|| self.cx.subscriptions.names(kind))
+    }
+
     /// A subscription's dispatch (ADR-0248 D1): the context gains the names
     /// `Reserved`, which the reservation its caller makes holds until
     /// [`Conn::confirm`]. Refused, it gains none.

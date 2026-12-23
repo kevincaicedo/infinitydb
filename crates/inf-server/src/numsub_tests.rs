@@ -238,8 +238,10 @@ fn a_full_window_settles_its_oldest() {
             }
             others.iter().for_each(|name| want.push_str(&format!("{}:0\r\n", bulk(name))));
         } else {
+            let mut listed = names.clone();
+            listed.sort();
             want.push_str("*4\r\n");
-            names.iter().for_each(|name| want.push_str(&bulk(name)));
+            listed.iter().for_each(|name| want.push_str(&bulk(name)));
         }
         if asker.taken(&rig) != want {
             lost.push(format!("{} behind {gets} GETs", if numsub { "NUMSUB" } else { "CHANNELS" }));
@@ -689,11 +691,11 @@ fn a_sum_spans_the_command() {
     }
 }
 
-/// The deviation of `CHANNELS`, which follows the deltas: a subscriber that hung up with a reply
-/// unread keeps its channel listed where `NUMSUB` reads 0, and its pattern is counted no more;
-/// and a second subscriber confirmed while its cell's delta waits is counted and not listed.
+/// At rest `CHANNELS` and `NUMPAT` list a name exactly when `NUMSUB` counts it: a subscriber that
+/// hung up with a reply unread is in none of the three, and a second subscriber confirmed while its
+/// cell's delta waits is in each (ADR-0248 D4).
 #[test]
-fn channels_can_list_a_name_numsub_reads_zero() {
+fn channels_and_numpat_follow_numsub() {
     const OWNER: usize = 1;
     let mut rig = Rig::new(3);
     let mut a = Client::connect(&mut rig, 0, 100, Protocol::Resp3);
@@ -709,7 +711,7 @@ fn channels_can_list_a_name_numsub_reads_zero() {
     let asked: &[&[&[u8]]] =
         &[&[b"PUBSUB", b"CHANNELS"], &[b"PUBSUB", b"NUMPAT"], &[b"PUBSUB", b"NUMSUB", &ch]];
     let read = exchange(&mut rig, &mut asker, asked);
-    assert_eq!(read, format!("*1\r\n{}:0\r\n{}", bulk(&ch), counted(&ch, 0)));
+    assert_eq!(read, format!("*0\r\n:0\r\n{}", counted(&ch, 0)), "live-follows-numsub");
 
     let mut rig = Rig::new(3);
     let mut b = Client::connect(&mut rig, 2, 100, Protocol::Resp3);
@@ -724,7 +726,7 @@ fn channels_can_list_a_name_numsub_reads_zero() {
     exchange(&mut rig, &mut counter, &[&[b"PUBSUB", b"NUMSUB", &ch]]);
     rig.freeze(OWNER, false);
     settle(&mut rig);
-    assert_eq!(lists.taken(&rig), "*0\r\n", "the owner's drain reads the asker's cell first");
+    assert_eq!(lists.taken(&rig), format!("*1\r\n{}", bulk(&ch)), "live-follows-numsub");
     assert_eq!(counter.taken(&rig), counted(&ch, 1));
 }
 

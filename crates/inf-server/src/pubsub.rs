@@ -53,8 +53,8 @@ use members::{Left, Members};
 
 #[cfg(test)]
 pub(crate) use members::take_member_reads;
-pub(crate) use names::Standing;
 pub use names::Subscriptions;
+pub(crate) use names::{NameSet, Standing};
 #[cfg(test)]
 pub(crate) use names::{SetReads, charge_for_test, lower_bound_for_test};
 
@@ -660,6 +660,13 @@ impl PageRun {
     }
 }
 
+/// What a list asks: the live names of a kind, of `CHANNELS`' pattern those it matches.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Listing<'a> {
+    pub(crate) kind: SubKind,
+    pub(crate) pattern: Option<&'a [u8]>,
+}
+
 /// One page of a cell's live names, strictly ascending (ADR-0248 D14).
 #[derive(Debug, Default)]
 pub(crate) struct LivePage<'a> {
@@ -1193,25 +1200,20 @@ impl<K: Copy + Ord> PubSubCell<K> {
         reserved.map_or(0, |conns| u32::try_from(conns.len()).unwrap_or(u32::MAX))
     }
 
-    /// Channels this cell owns that have ≥ 1 subscriber anywhere,
-    /// optionally pattern-filtered (PUBSUB CHANNELS), in sorted order.
-    pub(crate) fn live_owned_channels(&self, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
-        self.owned
-            .iter()
-            .inspect(|_| self.meter.index_entry())
-            .filter(|(name, counts)| {
-                counts.iter().any(|&c| c > 0) && pattern.is_none_or(|p| glob_match(p, name, false))
-            })
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    /// The names of `kind` that a connection of this cell receives, a page of them from the one
-    /// after `from` on (ADR-0248 D14): a name is live by the number `NUMSUB` sums, never by the
-    /// routing index. The page is one step's work and goes on by name, so a change of the set
-    /// before the next one neither repeats nor passes a name that stands. `None` where a list's
-    /// number is past its members, as [`receivers`](Self::receivers).
-    pub(crate) fn live_page(&self, kind: SubKind, from: Option<&[u8]>) -> Option<LivePage<'_>> {
+    /// The names `listing` asks that a connection of this cell receives, a page of them from the
+    /// one after `from` on (ADR-0248 D14): a name is live by the number `NUMSUB` sums, never by
+    /// the routing index. `own` holds the asker's, where its own `PUBLISH` alone counts it: they
+    /// are live too, in the one walk, so the page's one stop repeats and passes none. The page is
+    /// one step's work and goes on by name, so a change of the set before the next one neither
+    /// repeats nor passes a name that stands. `None` where a list's number is past its members, as
+    /// [`receivers`](Self::receivers).
+    pub(crate) fn live_page<'a>(
+        &'a self,
+        listing: Listing<'_>,
+        from: Option<&[u8]>,
+        own: Option<&'a NameSet>,
+    ) -> Option<LivePage<'a>> {
+        let kind = listing.kind;
         let local = match kind {
             SubKind::Channel => &self.channel_names,
             SubKind::Pattern => &self.pattern_names,
@@ -1230,16 +1232,27 @@ impl<K: Copy + Ord> PubSubCell<K> {
         // Canary: a reserved name is live.
         #[cfg(inf_canary_live_counts_reserved)]
         let counts = local.with_reserved(counts.collect(), after);
+        let mut counts = counts.peekable();
+        let own = own.map(|names| names.range((after, Bound::Unbounded)));
+        let mut own = own.into_iter().flatten().peekable();
         let mut page = LivePage::default();
         let mut run = PageRun::default();
         let mut visited = None;
-        for (name, receivers) in counts {
+        loop {
+            let listed = counts.peek().map(|&(name, _)| name);
+            let held = own.peek().map(|&(name, _)| name);
+            let Some(name) = listed.into_iter().chain(held).min() else { break };
             if !run.takes(name) {
                 page.stopped_at = visited;
                 break;
             }
             visited = Some(name);
-            if receivers? > 0 {
+            let receivers = counts.next_if(|&(listed, _)| listed == name);
+            let mut live = receivers.map_or(Some(0), |(_, count)| count)? > 0;
+            if let Some((_, standing)) = own.next_if(|&(held, _)| held == name) {
+                live |= standing == Standing::Confirmed;
+            }
+            if live && listing.pattern.is_none_or(|pattern| glob_match(pattern, name, false)) {
                 page.names.push(name);
             }
         }
@@ -1501,7 +1514,7 @@ mod tests {
         ps.apply_delta(SubKind::Channel, b"ch", 1, 1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1]);
-        assert_eq!(ps.live_owned_channels(None), vec![b"ch".to_vec()]);
+        assert_eq!(ps.indexed_channels(), 1);
         // Pattern-bearing cells join the target set for matching channels.
         ps.apply_delta(SubKind::Pattern, b"c*", 2, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1, 2]);
@@ -1511,21 +1524,8 @@ mod tests {
         ps.apply_delta(SubKind::Channel, b"ch", 1, -1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, -1);
         ps.apply_delta(SubKind::Pattern, b"c*", 2, -1);
-        assert!(ps.live_owned_channels(None).is_empty());
+        assert_eq!(ps.indexed_channels(), 0);
         assert_eq!(ps.indexed_patterns(), 0);
         assert_eq!(ps.state_bytes(), 0);
-    }
-
-    #[test]
-    fn live_owned_channels_filter_and_sort() {
-        let mut ps: PubSubCell<u32> = PubSubCell::new(2);
-        ps.apply_delta(SubKind::Channel, b"beta", 0, 1);
-        ps.apply_delta(SubKind::Channel, b"alpha", 1, 1);
-        ps.apply_delta(SubKind::Channel, b"news.x", 0, 1);
-        assert_eq!(
-            ps.live_owned_channels(None),
-            vec![b"alpha".to_vec(), b"beta".to_vec(), b"news.x".to_vec()]
-        );
-        assert_eq!(ps.live_owned_channels(Some(b"news.*")), vec![b"news.x".to_vec()]);
     }
 }
