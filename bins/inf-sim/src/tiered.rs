@@ -1460,15 +1460,16 @@ fn run_observed(scenario: &TieredScenario, observer: TraceObserver) -> TieredNod
     report.flushed_final_bytes = flushed_now;
 
     // ---- phase 6a: the tier-read fault probe (F-L04-02, ADR-0119 D2) ----
-    // The audited keys are cold again (phase 6 re-demoted them, and filler
-    // those a commit's seal let compaction bring back, ADR-0247 D3) and every
+    // The audited keys are cold again (phase 6 re-demoted them, and on this
+    // probe's seeds filler those a commit's seal let compaction bring back,
+    // ADR-0247 D3: elsewhere it would only swell the scans' pages) and every
     // tier file exists: arm one `EIO` on the next read of each, GET every
     // audited key, and require each fault to reach the client as exactly
     // one typed reply — then the value on the retry (one op, not a dead
     // file) — and one counter increment. Leftovers are disarmed so no
     // later phase meets a fault its oracle never modeled.
     let mut filler_keys = 0;
-    if !scenario.replay_above_window {
+    if scenario.tier_read_fault {
         let held = observed.iter().filter(|(_, value)| value.as_slice() != b"$-1\r\n");
         let held: Vec<&[u8]> = held.map(|(key, _)| key.as_slice()).collect();
         match cooling::cool(&mut node, &mut rng, &clock, &disk, scenario, "6a", &held) {
