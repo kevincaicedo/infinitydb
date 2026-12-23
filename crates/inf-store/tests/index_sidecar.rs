@@ -1278,6 +1278,134 @@ fn a_loaded_tree_takes_a_tail_it_already_holds() {
     }
 }
 
+// ---- a document whose deadline passes between its writes and the boot ----
+
+/// Where the boot meets the dated document's records.
+#[derive(Copy, Clone, Debug)]
+enum Dated {
+    /// Its image, and nothing of it in the tail.
+    Imaged,
+    /// Its image, and in the tail a full image with no deadline.
+    Replaced,
+    /// Its image, and in the tail a delta the sidecars were cut after.
+    Patched,
+    /// The same delta, the document's first image and deadline in the tail too.
+    PatchedInTheTail,
+}
+
+/// A document takes a deadline live, and its later write, before or after the
+/// sidecars are cut; the node boots `past` the deadline. The keyspace right
+/// after the trees commit, their decisions, and the boot's clock.
+fn booted_past_a_deadline(
+    dated: Dated,
+    anchor: WallAnchor,
+) -> (Keyspace, Vec<inf_store::SidecarBootRow>, Nanos) {
+    let (mut ks1, mut corpus, _rng, now) = converged_fixture(40, 0x5110);
+    let key = key_of(3);
+    let doc = |qty| parse(&format!(r#"{{"price":1.5,"name":"dated","qty":{qty},"tags":["d"]}}"#));
+    let deadline = inf_store::InternalDeadline::At(Nanos(now.0 + 100_000_000));
+    let set = |ks: &mut Keyspace, idoc: &[u8]| {
+        let idoc = CanonicalDoc::validate(idoc).expect("canonical fixture");
+        bracketed(ks, &[&key], |s| s.json_set(&key, &idoc, Default::default(), now)).expect("set");
+    };
+    set(&mut ks1, &doc(7));
+    let mut live = ks1.ns_store_mut(NS).expect("registered");
+    assert!(live.expire(&key, Some(deadline), inf_store::ExpireCond::Always, now));
+
+    let program = compile(b"$.qty").expect("valid path");
+    let op = inf_doc::ApplyOp::NumIncrBy(inf_doc::Number::I64(5));
+    let mut operand = Vec::new();
+    let opcode = inf_doc::encode_apply_op(&op, &mut operand) as u8;
+    if matches!(dated, Dated::Patched | Dated::PatchedInTheTail) {
+        bracketed(&mut ks1, &[&key], |s| s.json_patch_scalar(&key, &program, &op, now))
+            .expect("patched");
+    }
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+
+    let (first, replaced) = (doc(7), doc(1_001));
+    let next = DocLineage::new(2).expect("not zero");
+    let image = RecordView::DocFull {
+        ns: NS,
+        key: &key,
+        lineage: DocLineage::FIRST,
+        version: 1,
+        idoc: &first,
+    };
+    // The boot's anchor says where the deadline of 1,100 ms falls.
+    let expire = RecordView::ExpireAt { ns: NS, at_unix_ms: 1_100, key: &key };
+    let full =
+        RecordView::DocFull { ns: NS, key: &key, lineage: next, version: 1, idoc: &replaced };
+    let delta = RecordView::DocDelta {
+        ns: NS,
+        key: &key,
+        lineage: DocLineage::FIRST,
+        base_version: 1,
+        match_count: 1,
+        post_len: first.len() as u32,
+        opcode,
+        program: program.as_bytes(),
+        operand: &operand,
+    };
+    let (images, tail): (&[RecordView<'_>], &[RecordView<'_>]) = match dated {
+        Dated::Imaged => (&[image, expire], &[]),
+        Dated::Replaced => (&[image, expire], &[full]),
+        Dated::Patched => (&[image, expire], &[delta]),
+        Dated::PatchedInTheTail => (&[], &[image, expire, delta]),
+    };
+    corpus.remove(3);
+    let boot = Nanos(now.0 + 1_000_000_000);
+    let mut ks2 = rebooted(&ks1, &corpus, boot);
+    let replay = |ks: &mut Keyspace, records: &[RecordView<'_>]| {
+        for record in records {
+            inf_store::drive_record(ks, record, boot, anchor, &mut NoSpill, u64::MAX)
+                .expect("replay");
+        }
+    };
+    replay(&mut ks2, images);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    replay(&mut ks2, tail);
+    let rows = loader.commit_ready(&mut ks2);
+    (ks2, rows, boot)
+}
+
+/// The sidecars of a checkpoint hold the rows of a document its image dates,
+/// and the boot that loads both reads the deadline as past: the document is
+/// gone, and each of its rows with it, whatever the tail holds of it.
+#[test]
+fn a_deadline_past_at_the_boot_takes_the_documents_rows() {
+    // On the boot's clock, and before its origin.
+    let anchors = [ANCHOR, WallAnchor { internal_ms: 0, unix_ms: 2_000 }];
+    let mut faults = Vec::new();
+    for (dated, anchor) in [Dated::Imaged, Dated::Replaced, Dated::Patched, Dated::PatchedInTheTail]
+        .into_iter()
+        .flat_map(|dated| anchors.map(|anchor| (dated, anchor)))
+    {
+        let (mut ks2, rows, boot) = booted_past_a_deadline(dated, anchor);
+        for row in &rows {
+            let loaded = matches!(row.decision, SidecarBootDecision::Loaded { .. });
+            assert!(loaded, "{dated:?}: index {} loads: {:?}", row.id.0, row.decision);
+        }
+        for &(id, path_expr, key_type) in INDEXES {
+            let tree = tree_entries(&ks2, IndexId(id));
+            let truth = oracle_entries(&mut ks2, path_expr, key_type, boot);
+            let (stale, missing) = (&tree - &truth, &truth - &tree);
+            if !(stale.is_empty() && missing.is_empty()) {
+                let (stale, missing) = (stale.len(), missing.len());
+                faults.push(format!(
+                    "{dated:?}, origin {}: index {id}: {stale} stale, {missing} missing",
+                    anchor.unix_ms
+                ));
+            }
+        }
+        let mut store = ks2.ns_store_mut(NS).expect("registered");
+        let held = store.json_get(&key_of(3), boot).expect("read").is_some();
+        assert_eq!(held, matches!(dated, Dated::Replaced), "{dated:?}: the document itself");
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+}
+
 /// A document whose 1,100 tags pass a B of 1,024 for `$.tags[*]` alone.
 fn wide_doc() -> Vec<u8> {
     let tags = (0..1_100).map(|n| format!(r#""t{n}""#)).collect::<Vec<_>>().join(",");
