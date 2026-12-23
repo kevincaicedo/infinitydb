@@ -852,7 +852,7 @@ fn holds_nothing(rig: &Rig, leg: &str) {
         assert_eq!(node.plane.pubsub_receiver_drift_for_sim(), 0, "subs-drift: {leg}, cell {cell}");
         let registry = node.plane.shared.pubsub.borrow();
         assert_eq!(registry.state_bytes(), 0, "subs-gauge-left: {leg}, cell {cell}");
-        assert_eq!(registry.live_owned_channel_count(), 0, "subs-delta-lost: {leg}, cell {cell}");
+        assert_eq!(registry.indexed_channels(), 0, "subs-delta-lost: {leg}, cell {cell}");
     }
 }
 

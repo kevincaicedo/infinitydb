@@ -6,6 +6,7 @@ use core::convert::Infallible;
 use inf_wire::Refusal;
 
 use super::conn::Delivery;
+use super::live::{answer_live_leg, program_live};
 use super::pumps::YieldOnce;
 use super::scatter::{parse_counts, read_leg};
 use super::*;
@@ -582,7 +583,7 @@ fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])>
 
 /// PUBSUB introspection over the cell registries: CHANNELS merges the owner
 /// views (KEYS-style header arithmetic), NUMSUB sums every cell's counts,
-/// NUMPAT answers locally (the pattern index is replicated).
+/// NUMPAT counts the patterns live on some cell.
 pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -614,7 +615,10 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
         let answer = poll_meter::each_poll(answer);
         answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
-        int_reply(shared, proto, shared.pubsub.borrow().live_pattern_count() as i64)
+        let answer = program_live(shared, units, proto, SubKind::Pattern);
+        #[cfg(test)]
+        let answer = poll_meter::each_poll(answer);
+        answer.await
     } else {
         let mut reply = OpenReply::new(shared.take_reply_buf());
         pubsub::pubsub_subcommand_error(sub, &mut RespWriter::new(reply.reply(), proto));
@@ -691,9 +695,10 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     reply.finish()
 }
 
-/// A test's meter of a `NUMSUB`'s polls: the most names any of them placed and the most of their
-/// bytes past its first, and the most it counted for the asking cell. A poll's end is read from the
-/// poll itself, not from what yields.
+/// A test's meter of an introspection's polls: for `NUMSUB` the most names any of them placed and
+/// the most of their bytes past its first, and the most it counted for the asking cell; for a list
+/// the most names a poll merged and the most pages it read of its own cell. A poll's end is read
+/// from the poll itself, not from what yields.
 #[cfg(test)]
 pub(in crate::plane) mod poll_meter {
     use core::cell::Cell;
@@ -706,16 +711,19 @@ pub(in crate::plane) mod poll_meter {
         pub(in crate::plane) placed: usize,
         pub(in crate::plane) placed_bytes: usize,
         pub(in crate::plane) counted: usize,
+        pub(in crate::plane) merged: usize,
+        pub(in crate::plane) pages: usize,
     }
 
-    const NOTHING: PollReads = PollReads { placed: 0, placed_bytes: 0, counted: 0 };
+    const NOTHING: PollReads =
+        PollReads { placed: 0, placed_bytes: 0, counted: 0, merged: 0, pages: 0 };
 
     thread_local! {
         static POLL: Cell<PollReads> = const { Cell::new(NOTHING) };
         static MOST: Cell<PollReads> = const { Cell::new(NOTHING) };
     }
 
-    pub(super) async fn each_poll<T>(answer: impl Future<Output = T>) -> T {
+    pub(in crate::plane) async fn each_poll<T>(answer: impl Future<Output = T>) -> T {
         let mut answer = pin!(answer);
         poll_fn(|cx| {
             POLL.set(NOTHING);
@@ -731,6 +739,8 @@ pub(in crate::plane) mod poll_meter {
             placed: most.placed.max(poll.placed),
             placed_bytes: most.placed_bytes.max(poll.placed_bytes),
             counted: most.counted.max(poll.counted),
+            merged: most.merged.max(poll.merged),
+            pages: most.pages.max(poll.pages),
         });
     }
 
@@ -747,6 +757,16 @@ pub(in crate::plane) mod poll_meter {
     pub(super) fn counted(names: usize) {
         let poll = POLL.get();
         read(PollReads { counted: poll.counted + names, ..poll });
+    }
+
+    pub(in crate::plane) fn merged(names: usize) {
+        let poll = POLL.get();
+        read(PollReads { merged: poll.merged + names, ..poll });
+    }
+
+    pub(in crate::plane) fn paged() {
+        let poll = POLL.get();
+        read(PollReads { pages: poll.pages + 1, ..poll });
     }
 
     /// The most of any poll of this thread since the last call.
@@ -1066,6 +1086,8 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
             && (3..=2 + NUMSUB_LEG_NAMES).contains(&argv.len())
         {
             staged.push((from, token, answer_numsub_leg(shared, &argv[2..], scratch)));
+        } else if argv[1].eq_ignore_ascii_case(b"LIVE") {
+            staged.push((from, token, answer_live_leg(shared, &argv[2..], scratch)));
         } else if argv[1].eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
             let names = shared.pubsub.borrow().live_owned_channels(argv.get(2).copied());
             let start = scratch.len();

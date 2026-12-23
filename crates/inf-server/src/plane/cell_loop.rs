@@ -2083,8 +2083,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
         node.wait_nodes_full.set(self.shared.wait_nodes.full());
         let ps = self.shared.pubsub.borrow();
-        node.pubsub_channels.set(ps.live_owned_channel_count());
-        node.pubsub_patterns.set(ps.live_pattern_count());
+        node.pubsub_channels.set(ps.indexed_channels());
+        node.pubsub_patterns.set(ps.indexed_patterns());
         node.pubsub_state_bytes.set(ps.state_bytes() as u64);
         // The cell's wire buffers held across rounds: the producer's chunk
         // scratch and its answers (L5: every allocation in a counted domain).

@@ -989,10 +989,11 @@ fn last_integer(reply: &[u8]) -> Option<u64> {
     text.split("\r\n").filter_map(|line| line.strip_prefix(':')).last()?.parse().ok()
 }
 
-/// A reply's array length (`PUBSUB CHANNELS`'s count of names).
-fn array_length(reply: &[u8]) -> Option<u64> {
+/// `field` of an `INFO` reply.
+fn info_field(reply: &[u8], field: &str) -> Option<u64> {
     let text = core::str::from_utf8(reply).ok()?;
-    text.split("\r\n").next()?.strip_prefix('*')?.parse().ok()
+    let value = text.lines().find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))?;
+    value.trim_end().parse().ok()
 }
 
 // ---- E's legs: the tasks and the holders a cell keeps ------------------------------
@@ -1028,6 +1029,7 @@ fn tasks_leg(seed: u64) -> Rig {
     let confirmed = rig.until("the first wave's confirmations", |rig| {
         first.iter().all(|&id| !rig.clients[id].replies.is_empty())
     });
+    rig.expect_patterns();
     rig.held = Some(Z);
     for &id in &first {
         rig.fin(id);
@@ -1088,12 +1090,27 @@ fn tasks_leg(seed: u64) -> Rig {
 }
 
 impl Rig {
-    /// No cell counts a pattern, each read over the wire by a fresh client
-    /// of its own (`PUBSUB NUMPAT`), else `pattern-count-after-close`.
+    /// Every cell's routing index holds a pattern while one is subscribed: the gauge
+    /// [`Rig::expect_no_pattern`] reads can read above 0.
+    fn expect_patterns(&mut self) {
+        for cell in 0..usize::from(CELLS) {
+            let count = self.nodes[cell].pubsub_patterns.get();
+            self.read("patterns_most", count);
+            if count == 0 {
+                let text = format!("VACUOUS pattern-gauge-unengaged: cell {cell} reads 0 patterns");
+                self.violate(Clause::here(), text);
+            }
+        }
+    }
+
+    /// No cell's routing index holds a pattern, so every 1→0 arrived: each read over the wire by a
+    /// fresh client of its own (`INFO stats`' `pubsub_patterns`, as of the cell's last MAINTAIN),
+    /// else `pattern-count-after-close`. `PUBSUB NUMPAT` reads the subscribers and never the index
+    /// (ADR-0248 D12).
     fn expect_no_pattern(&mut self) {
         for cell in 0..usize::from(CELLS) {
             let probe = self.admitted(cell);
-            let count = integer(&self.call(probe, &[b"PUBSUB", b"NUMPAT"]));
+            let count = info_field(&self.call(probe, &[b"INFO", b"stats"]), "pubsub_patterns");
             self.read("patterns", count.unwrap_or(u64::MAX));
             if count != Some(0) {
                 self.violate(Clause::here(), format!(
@@ -1241,6 +1258,7 @@ fn tasks_lowered_leg(seed: u64) -> Rig {
     let confirmed = rig.until("the first wave's confirmations", |rig| {
         first.iter().all(|&id| !rig.clients[id].replies.is_empty())
     });
+    rig.expect_patterns();
     rig.held = Some(Z);
     for &id in &first {
         rig.fin(id);
@@ -1462,8 +1480,9 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
             ),
         );
     }
-    // The owner's structure, which the channel's last 1→0 empties.
-    let listed = array_length(&rig.call(owner, &[b"PUBSUB", b"CHANNELS", &channel]));
+    // The owner's routing index, which the channel's last 1→0 empties: `PUBSUB CHANNELS` reads
+    // the subscribers and never the index (ADR-0248 D12).
+    let listed = info_field(&rig.call(owner, &[b"INFO", b"stats"]), "pubsub_channels");
     rig.read("listed", listed.unwrap_or(u64::MAX));
     if listed != Some(0) {
         rig.violate(
@@ -1472,6 +1491,13 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
                 "sub-count-after-close: the owner lists {listed:?} channels of a closed client"
             ),
         );
+    }
+    let standing = rig.admitted(Y);
+    rig.call(standing, &[b"SUBSCRIBE", &channel]);
+    rig.settle();
+    if rig.nodes[Z].pubsub_channels.get() == 0 {
+        let text = "VACUOUS channel-gauge-unengaged: the owner reads 0 channels of a subscriber";
+        rig.violate(Clause::here(), text.to_string());
     }
     if form == Form::Fin {
         let mut owed = vec![DEL_NONE.to_vec()];

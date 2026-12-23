@@ -25,7 +25,7 @@ fn taken_whole(rig: &mut Rig, client: &mut Client, length: usize) -> String {
 }
 
 /// The names `cell` holds reserved.
-fn reserved_names(rig: &Rig, cell: usize) -> usize {
+pub(super) fn reserved_names(rig: &Rig, cell: usize) -> usize {
     rig.cells[cell].plane.shared.pubsub.borrow().reserved_names()
 }
 
@@ -35,7 +35,7 @@ fn hops(rig: &Rig, cell: usize) -> u64 {
 }
 
 /// The connections of `cell` flushing with their end of stream read.
-fn half_closed(rig: &Rig, cell: usize) -> usize {
+pub(super) fn half_closed(rig: &Rig, cell: usize) -> usize {
     let mut found = 0;
     rig.cells[cell].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
         let ended =
@@ -689,8 +689,8 @@ fn a_sum_spans_the_command() {
     }
 }
 
-/// The deviation of `CHANNELS` and `NUMPAT`, which follow the deltas: a subscriber that hung up
-/// with a reply unread keeps its channel listed, and its pattern counted, where `NUMSUB` reads 0;
+/// The deviation of `CHANNELS`, which follows the deltas: a subscriber that hung up with a reply
+/// unread keeps its channel listed where `NUMSUB` reads 0, and its pattern is counted no more;
 /// and a second subscriber confirmed while its cell's delta waits is counted and not listed.
 #[test]
 fn channels_can_list_a_name_numsub_reads_zero() {
@@ -709,7 +709,7 @@ fn channels_can_list_a_name_numsub_reads_zero() {
     let asked: &[&[&[u8]]] =
         &[&[b"PUBSUB", b"CHANNELS"], &[b"PUBSUB", b"NUMPAT"], &[b"PUBSUB", b"NUMSUB", &ch]];
     let read = exchange(&mut rig, &mut asker, asked);
-    assert_eq!(read, format!("*1\r\n{}:1\r\n{}", bulk(&ch), counted(&ch, 0)));
+    assert_eq!(read, format!("*1\r\n{}:0\r\n{}", bulk(&ch), counted(&ch, 0)));
 
     let mut rig = Rig::new(3);
     let mut b = Client::connect(&mut rig, 2, 100, Protocol::Resp3);

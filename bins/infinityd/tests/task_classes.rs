@@ -366,8 +366,9 @@ impl Churn<'_> {
 ///
 /// Oracle, from the wire: no cell admits a client past the share it holds;
 /// a refused client reads the frame and then the end; once the last
-/// subscribers close and the node is quiet, `PUBSUB NUMPAT` reads 0 on each
-/// cell and each admits `C − 1` clients again; and each cell's `conn-tasks`
+/// subscribers close and the node is quiet, `INFO stats`' `pubsub_patterns`,
+/// where a lost 1→0 shows (ADR-0248 D12), reads 0 on each cell, above 0
+/// (VACUOUS otherwise) before they do, and each admits `C − 1` clients again; and each cell's `conn-tasks`
 /// row reports a cap of `C = max(1, maxclients / cells)` (the class is the
 /// boot share, ADR-0123 A1), a high water of `C` (the class full, VACUOUS
 /// otherwise) and no crossing: the accept refuses at the share, which counts
@@ -406,6 +407,8 @@ fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
         churn.fill(&format!("round {round}"));
     }
     for held in churn.cells.iter_mut().flatten() {
+        let patterns = field(&info(&mut held.probe, "stats"), "pubsub_patterns");
+        assert!(patterns > 0, "VACUOUS: a cell reads no pattern while its subscribers stand");
         closed += held.subscribers.len();
         held.subscribers.clear();
     }
@@ -413,7 +416,7 @@ fn subscribers_closed_with_their_deltas_out_hold_no_task_past_the_share() {
     for (cell, held) in churn.cells.iter_mut().enumerate() {
         let held = held.as_mut().expect("a probe on every cell");
         loop {
-            let patterns = integer(&call(&mut held.probe, &[b"PUBSUB", b"NUMPAT"]));
+            let patterns = field(&info(&mut held.probe, "stats"), "pubsub_patterns");
             if patterns == 0 {
                 break;
             }

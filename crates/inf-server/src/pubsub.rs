@@ -35,6 +35,7 @@
 //! The `WaitList` stays the blocking-read primitive (BLPOP/XREAD, M3/M5).
 
 use core::marker::PhantomData;
+use core::ops::Bound;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -42,6 +43,7 @@ use inf_wire::{CommandId, Protocol, Refusal, ReplyBuf, RespWriter};
 
 use crate::exec::ConnCx;
 use crate::glob::glob_match;
+use crate::limits::{LIVE_PAGE_BYTES, LIVE_PAGE_NAMES};
 use crate::plane::{Confirming, MessageFrame};
 
 mod members;
@@ -521,8 +523,8 @@ impl<K: Copy> PushTarget<'_, K> {
 /// - `channel_names` / `pattern_names`: this cell's local subscribers (the
 ///   subscriber-side state): each name's delivery list and reserved set.
 /// - `owned`: which cells bear each channel this cell owns, as their deltas
-///   say (PUBLISH fan-out targeting, `PUBSUB CHANNELS`): a set of cells, no
-///   count of subscribers.
+///   say (PUBLISH fan-out targeting): a set of cells, no count of
+///   subscribers.
 /// - `patterns`: the replicated pattern index — every cell holds every live
 ///   pattern's per-cell counts, so any owner targets pattern-bearing cells
 ///   locally. Pattern transitions are rare; PUBLISH is the hot direction.
@@ -545,9 +547,12 @@ struct ListMeter {
     lookups: core::cell::Cell<usize>,
     #[cfg(test)]
     members: core::cell::Cell<usize>,
-    /// Entries of the routing index a gauge or a listing walked.
+    /// Entries of the routing index a gauge walked.
     #[cfg(test)]
     index_entries: core::cell::Cell<usize>,
+    /// The most any page visited.
+    #[cfg(test)]
+    most_paged: core::cell::Cell<PageRun>,
     /// What the count under way began at, and the most any count read.
     #[cfg(test)]
     began: core::cell::Cell<(usize, usize)>,
@@ -586,6 +591,20 @@ impl ListMeter {
         self.index_entries.set(self.index_entries.get() + 1);
     }
 
+    /// A page ends, `run` visited.
+    fn page(&self, run: PageRun) {
+        #[cfg(test)]
+        {
+            let most = self.most_paged.get();
+            self.most_paged.set(PageRun {
+                names: most.names.max(run.names),
+                bytes: most.bytes.max(run.bytes),
+            });
+        }
+        #[cfg(not(test))]
+        let _ = run;
+    }
+
     /// `walk`'s answer, what it reads left out of the meter.
     #[cfg(debug_assertions)]
     fn unmetered<T>(&self, walk: impl FnOnce() -> T) -> T {
@@ -618,6 +637,35 @@ impl ListMeter {
         #[cfg(not(test))]
         let _ = names;
     }
+}
+
+/// What a page's walk has visited: its names, and their bytes past its first name's.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct PageRun {
+    pub(crate) names: usize,
+    pub(crate) bytes: usize,
+}
+
+impl PageRun {
+    /// Visits `name` too, if the page has room for it: its first name always.
+    fn takes(&mut self, name: &[u8]) -> bool {
+        let bytes = if self.names == 0 { 0 } else { self.bytes + name.len() };
+        let full = self.names == LIVE_PAGE_NAMES || bytes > LIVE_PAGE_BYTES;
+        // Canary: a page visits every name.
+        if full && !cfg!(inf_canary_live_page_whole) {
+            return false;
+        }
+        *self = PageRun { names: self.names + 1, bytes };
+        true
+    }
+}
+
+/// One page of a cell's live names, strictly ascending (ADR-0248 D14).
+#[derive(Debug, Default)]
+pub(crate) struct LivePage<'a> {
+    pub(crate) names: Vec<&'a [u8]>,
+    /// The last name visited, which the next page goes on after; `None` where the walk ended.
+    pub(crate) stopped_at: Option<&'a [u8]>,
 }
 
 /// Whether a `PUBLISH` run now would count a connection: its slot's column
@@ -706,6 +754,21 @@ impl<K> LocalNames<K> {
     /// 1→0 ships while a reservation's 0→1 stands.
     fn bears(&self, name: &[u8]) -> bool {
         self.receiving.contains_key(name) || self.reserved.contains_key(name)
+    }
+}
+
+#[cfg(inf_canary_live_counts_reserved)]
+impl<K> LocalNames<K> {
+    /// The canary's walk: the names of `listed`, and the reserved ones as live.
+    fn with_reserved<'a>(
+        &'a self,
+        listed: Vec<(&'a [u8], Option<u32>)>,
+        after: Bound<&[u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], Option<u32>)> {
+        let mut names: BTreeMap<&[u8], Option<u32>> = listed.into_iter().collect();
+        let reserved = self.reserved.range::<[u8], _>((after, Bound::Unbounded));
+        names.extend(reserved.map(|(name, _)| (&name[..], Some(1))));
+        names.into_iter()
     }
 }
 
@@ -1096,6 +1159,12 @@ impl<K: Copy + Ord> PubSubCell<K> {
         self.meter.index_entries.get()
     }
 
+    /// The most any page of live names has visited.
+    #[cfg(test)]
+    pub(crate) fn most_paged_for_test(&self) -> PageRun {
+        self.meter.most_paged.get()
+    }
+
     /// The most any count has read of the delivery lists.
     #[cfg(test)]
     pub(crate) fn most_read_for_test(&self) -> CountReads {
@@ -1137,16 +1206,72 @@ impl<K: Copy + Ord> PubSubCell<K> {
             .collect()
     }
 
-    /// The patterns some cell bears (PUBSUB NUMPAT, INFO `pubsub_patterns`):
-    /// the index is replicated, so every cell answers locally.
-    pub(crate) fn live_pattern_count(&self) -> u64 {
-        self.borne(&self.patterns)
+    /// The names of `kind` that a connection of this cell receives, a page of them from the one
+    /// after `from` on (ADR-0248 D14): a name is live by the number `NUMSUB` sums, never by the
+    /// routing index. The page is one step's work and goes on by name, so a change of the set
+    /// before the next one neither repeats nor passes a name that stands. `None` where a list's
+    /// number is past its members, as [`receivers`](Self::receivers).
+    pub(crate) fn live_page(&self, kind: SubKind, from: Option<&[u8]>) -> Option<LivePage<'_>> {
+        let local = match kind {
+            SubKind::Channel => &self.channel_names,
+            SubKind::Pattern => &self.pattern_names,
+        };
+        // Canary: a page goes on from its name.
+        let after = if cfg!(inf_canary_live_resume_inclusive) {
+            from.map_or(Bound::Unbounded, Bound::Included)
+        } else {
+            from.map_or(Bound::Unbounded, Bound::Excluded)
+        };
+        let lists = local.receiving.range::<[u8], _>((after, Bound::Unbounded));
+        let counts = lists.map(|(name, list)| (&name[..], list.receivers()));
+        // Canary: the names the routing index holds, as their deltas say.
+        #[cfg(inf_canary_live_reads_index)]
+        let counts = self.indexed_after(kind, after);
+        // Canary: a reserved name is live.
+        #[cfg(inf_canary_live_counts_reserved)]
+        let counts = local.with_reserved(counts.collect(), after);
+        let mut page = LivePage::default();
+        let mut run = PageRun::default();
+        let mut visited = None;
+        for (name, receivers) in counts {
+            if !run.takes(name) {
+                page.stopped_at = visited;
+                break;
+            }
+            visited = Some(name);
+            if receivers? > 0 {
+                page.names.push(name);
+            }
+        }
+        self.meter.page(run);
+        Some(page)
     }
 
-    /// The channels this cell owns that some cell bears (INFO
-    /// `pubsub_channels`, per-cell scope like every INFO gauge).
-    pub(crate) fn live_owned_channel_count(&self) -> u64 {
+    /// The canary's walk: the names some cell bears by the routing index.
+    #[cfg(inf_canary_live_reads_index)]
+    fn indexed_after<'a>(
+        &'a self,
+        kind: SubKind,
+        after: Bound<&[u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], Option<u32>)> {
+        let index = match kind {
+            SubKind::Channel => &self.owned,
+            SubKind::Pattern => &self.patterns,
+        };
+        let names = index.range::<[u8], _>((after, Bound::Unbounded));
+        names.map(|(name, counts)| (&name[..], Some(counts.iter().sum())))
+    }
+
+    /// The entries of the routing index that are channels this cell owns (INFO
+    /// `pubsub_channels`, per-cell scope like every INFO gauge): some cell bears each, by its
+    /// deltas, a name in a window among them. No answer about receivers (ADR-0248 D12).
+    pub(crate) fn indexed_channels(&self) -> u64 {
         self.borne(&self.owned)
+    }
+
+    /// Those that are patterns, of which every cell holds each (INFO `pubsub_patterns`).
+    pub(crate) fn indexed_patterns(&self) -> u64 {
+        self.borne(&self.patterns)
     }
 
     /// The entries of one map of the index: [`apply_delta`](Self::apply_delta)
@@ -1381,13 +1506,13 @@ mod tests {
         ps.apply_delta(SubKind::Pattern, b"c*", 2, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1, 2]);
         assert!(ps.fan_targets(b"other", 3).is_empty());
-        assert_eq!(ps.live_pattern_count(), 1);
+        assert_eq!(ps.indexed_patterns(), 1);
         // Deltas unwind exactly.
         ps.apply_delta(SubKind::Channel, b"ch", 1, -1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, -1);
         ps.apply_delta(SubKind::Pattern, b"c*", 2, -1);
         assert!(ps.live_owned_channels(None).is_empty());
-        assert_eq!(ps.live_pattern_count(), 0);
+        assert_eq!(ps.indexed_patterns(), 0);
         assert_eq!(ps.state_bytes(), 0);
     }
 

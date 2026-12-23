@@ -85,6 +85,7 @@ mod dispatch;
 mod fabric;
 mod guards;
 mod idx_ddl;
+mod live;
 mod ns_ddl;
 mod observer;
 #[cfg(feature = "test-support")]
@@ -169,7 +170,8 @@ use scatter::{
     read_array_leg, run_local, simple_reply, stages, u64_decimal,
 };
 pub use scatter::{
-    fold_live_entries, parse_array_header, parse_counts, parse_scan_head, parse_take_reply,
+    LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
+    parse_scan_head, parse_take_reply,
 };
 #[cfg(all(feature = "doc", feature = "test-support"))]
 pub use shared::BracketPlant;
@@ -2554,7 +2556,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// subscriber unwound (M1-S15).
     pub fn pubsub_gauges(&self) -> (u64, u64, usize) {
         let ps = self.shared.pubsub.borrow();
-        (ps.live_owned_channel_count(), ps.live_pattern_count(), ps.state_bytes())
+        (ps.indexed_channels(), ps.indexed_patterns(), ps.state_bytes())
     }
 
     /// Names this cell holds reserved for a subscription not yet confirmed
@@ -2919,6 +2921,10 @@ mod push_order_tests;
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
 
 #[cfg(test)]
 #[path = "reply_account_tests.rs"]
