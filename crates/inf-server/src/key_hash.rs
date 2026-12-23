@@ -470,6 +470,7 @@ mod tests {
     #[test]
     fn first_boot_creates_and_the_next_boot_reads_the_same_secret() {
         let dir = fresh_dir("roundtrip");
+        std::fs::create_dir(&dir).expect("made, as LOCK's open leaves it");
         let (created, source) = resolve_key_hash(&dir, entropy).expect("first boot");
         assert_eq!(source, KeyHashSource::Created);
         assert_eq!(created.keys(), (0x5A5A_5A5A_5A5A_5A5A, 0x5A5A_5A5A_5A5A_5A5A));
@@ -532,6 +533,7 @@ mod tests {
     fn the_secret_is_private_and_a_lax_mode_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fresh_dir("private");
+        std::fs::create_dir(&dir).expect("made, as LOCK's open leaves it");
         let (hasher, _) = resolve_key_hash(&dir, entropy).expect("first boot");
         let file = dir.join(KEY_HASH_FILE);
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777;

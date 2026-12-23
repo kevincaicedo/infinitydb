@@ -361,6 +361,7 @@ mod tests {
     #[test]
     fn first_boot_stamps_and_a_mismatched_reopen_is_refused() {
         let dir = fresh_dir("roundtrip");
+        std::fs::create_dir(&dir).expect("made, as LOCK's open leaves it");
         assert_eq!(resolve_topology(&dir, 4).expect("first boot"), TopologySource::Created);
         assert_eq!(resolve_topology(&dir, 4).expect("second boot"), TopologySource::File);
         let before = std::fs::read_to_string(dir.join(TOPOLOGY_FILE)).expect("stamped");
