@@ -39,11 +39,7 @@ pub(super) fn phase_6e(
         // The gaps outweigh the cell's live bytes, so a file that holds them is
         // half dead whatever else it holds: compaction's to take.
         let live = cooling::live_bytes(rig.node, cell)?;
-        let mut gaps = GAP_RECORDS_MIN.max(1 + live.div_ceil(KEYS * GAP_BYTES as u64));
-        // Canary: the keys stand side by side, and a page's few reads serve them all.
-        if cfg!(inf_canary_scan_row_no_gaps) {
-            gaps = 0;
-        }
+        let gaps = GAP_RECORDS_MIN.max(1 + live.div_ceil(KEYS * GAP_BYTES as u64));
         keys.extend(write_apart(rig, audit, &cooling::cell_tag(cells, cell), gaps)?);
     }
     let names: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
@@ -65,7 +61,10 @@ pub(super) fn phase_6e(
     // The gaps are the files' dead bytes, so once a commit has sealed them and
     // the ratio is back compaction reads them, on both cells.
     rig.expect(audit, &[b"INF.CKPT", b"WAIT"], b"+OK\r\n")?;
-    cooling::set_back(rig, audit, &ratio)?;
+    // Canary: the namespace stays quiet, and no other reader is beside the walk.
+    if !cfg!(inf_canary_scan_row_left_quiet) {
+        cooling::set_back(rig, audit, &ratio)?;
+    }
     let aside = report.scan_pages_set_aside;
     walk(rig, report, &names, 0)?;
     if report.scan_pages_set_aside == aside {
@@ -103,9 +102,7 @@ fn write_apart(
             del.push(name);
         }
         rig.expect(client, &set, b"+OK\r\n")?;
-        if gaps > 0 {
-            rig.expect(client, &del, format!(":{gaps}\r\n").as_bytes())?;
-        }
+        rig.expect(client, &del, format!(":{gaps}\r\n").as_bytes())?;
         keys.push(key);
     }
     Ok(keys)
