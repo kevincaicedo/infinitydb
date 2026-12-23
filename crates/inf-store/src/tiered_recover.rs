@@ -1096,6 +1096,99 @@ mod tests {
         assert!(!fresh.contains_pair(hash, LogicalAddr::from_raw(4096).expect("48-bit")));
     }
 
+    /// The section's place reaches the order check as the reader gave it
+    /// (ADR-0174 R2): a walk parked inside a ref section resumes over a table
+    /// that holds a record, and the same section entered over one refuses.
+    #[test]
+    fn a_resumed_ref_section_is_not_checked_as_an_entered_one() {
+        use inf_log::ckpt::{
+            IckReader, IckReaderConfig, IckSectionEntry, IckStep, IckWalk, SectionFlow,
+        };
+        use inf_log::fs::mem::MemFs;
+        use inf_log::{
+            CkptConfig, IckBlobRefSection, IckIdxSidecarStep, IckRefSection, RecordView,
+        };
+
+        /// Applies one ref a step; after the first, its table takes a record.
+        struct OneRefAStep {
+            table: TieredTable,
+            entered_at: Vec<u32>,
+        }
+
+        impl IckWalk<io::Error> for OneRefAStep {
+            fn hybrid(&self) -> bool {
+                true
+            }
+
+            fn enter(&mut self, _: IckSectionEntry) {}
+
+            fn record(&mut self, _: RecordView<'_>, _: u32) -> io::Result<SectionFlow> {
+                panic!("the image holds refs alone")
+            }
+
+            fn refs(&mut self, section: IckRefSection<'_>) -> io::Result<usize> {
+                self.entered_at.push(section.first_index);
+                let applied = apply_ref_entries(&mut self.table, &section, 1)?;
+                if self.entered_at.len() == 1 {
+                    let hash = KeyHasher::default().hash(b"image");
+                    self.table.replay_upsert(&[], b"image", b"v", hash).expect("fits");
+                }
+                Ok(applied)
+            }
+
+            fn live_set(&mut self, _: IckLiveSetSection<'_>) -> io::Result<usize> {
+                panic!("the image holds refs alone")
+            }
+
+            fn blob_refs(&mut self, _: IckBlobRefSection<'_>) -> io::Result<usize> {
+                panic!("the image holds refs alone")
+            }
+
+            fn idx_sidecar(&mut self, _: IckIdxSidecarStep<'_>) -> io::Result<()> {
+                panic!("the image holds refs alone")
+            }
+        }
+
+        let fs = MemFs::new();
+        let shard = std::path::Path::new("shard-0");
+        fs.create_dir_all(shard).expect("shard dir");
+        let cfg = CkptConfig::default();
+        let at = inf_log::Lsn::new(inf_log::SegmentId(1), 64);
+        let mut writer =
+            inf_log::SyncIckWriter::create_v2(fs.clone(), shard, &cfg, 0, 1, at, &[41])
+                .expect("create ick");
+        for at in 1..=3u64 {
+            writer.append_ref(41, 1 << 20, at, at * 4096).expect("ref");
+        }
+        writer.finish().expect("finish ick");
+        let path = shard.join(inf_log::ckpt::ick_file_name(1));
+        let walked = |walk: &mut OneRefAStep| {
+            let mut reader = IckReader::open(&fs, &path, IckReaderConfig::default()).expect("open");
+            loop {
+                match reader.next_step_walk(walk) {
+                    Ok(IckStep::Done(_)) => return Ok(()),
+                    Ok(_) => {}
+                    Err(refused) => return Err(format!("{refused:?}")),
+                }
+            }
+        };
+
+        let mut parked = OneRefAStep { table: table(), entered_at: Vec::new() };
+        walked(&mut parked).expect("NO RESUME: a view inside its section was read as its entry");
+        assert_eq!(parked.entered_at, [0, 1, 2], "engagement: the walk parked at each ref");
+        for at in 1..=3u64 {
+            let cold = LogicalAddr::from_raw(at * 4096).expect("48-bit");
+            assert!(parked.table.contains_pair(at, cold), "ref {at}");
+        }
+
+        let mut late = OneRefAStep { table: table(), entered_at: Vec::new() };
+        let hash = KeyHasher::default().hash(b"k");
+        late.table.replay_upsert(&[], b"k", b"v", hash).expect("fits");
+        let refused = walked(&mut late)
+            .expect_err("NO REFUSAL: a section entered after an image was read as resumed");
+        assert!(refused.contains("ADR-0174 R2"), "{refused}");
+    }
+
     /// The map of `tier` run whole and built.
     fn built(
         fs: &inf_log::fs::mem::MemFs,
