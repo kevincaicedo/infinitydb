@@ -282,7 +282,7 @@ mod tests {
         pending.extend(1, 64);
         pending.truncate(2, 32);
         assert_eq!(pending.volatile_span(), None);
-        for (issued, offset, len) in [(3, 8, 2), (4, 2, 3), (5, 6, 1)] {
+        for (issued, offset, len) in [(3, 6, 1), (4, 8, 2), (5, 2, 3), (6, 4, 1)] {
             pending.write(issued, offset, vec![0; len]);
         }
         assert_eq!(pending.volatile_span(), Some((2, 10)));
