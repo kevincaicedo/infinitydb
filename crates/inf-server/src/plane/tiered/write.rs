@@ -216,16 +216,16 @@ enum ShadowAttempt {
 /// probe, every admission check in order, then insert + register +
 /// stage — or a counted refusal and the synchronous path. Never a
 /// cold read, never a `ColdDisplace`.
-fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
-    class: Option<FsyncClass>,
+    terms: Terms<S>,
     key: &[u8],
     hash: u64,
     value: &[u8],
-    threshold: BlobThreshold,
     proto: Protocol,
 ) -> ShadowAttempt {
+    let Terms { class, threshold, .. } = terms;
     let mut ks = shared.store.borrow_mut();
     let Some(table) = ks.tiered_store_mut(ns) else { return ShadowAttempt::Ineligible };
     if !table.shadow_enabled() {
@@ -1019,16 +1019,7 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         // SET may take the shadow path — every refusal falls through to
         // the synchronous resolve below, exactly as before.
         if plain && !blind {
-            match try_shadow_write(
-                shared,
-                ns,
-                terms.class,
-                key,
-                hash,
-                value,
-                terms.threshold,
-                proto,
-            ) {
+            match try_shadow_write(shared, ns, terms, key, hash, value, proto) {
                 ShadowAttempt::Staged(seq) => return Ok((seq, None, true)),
                 // The shadow path writes inline values alone: it neither
                 // reserves in the extent-seal window nor parks there.

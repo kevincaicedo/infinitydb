@@ -796,7 +796,9 @@ impl Op<'_> {
     fn header_flags(&self) -> u16 {
         match self {
             Op::Apply { program, .. } => u16::from(*program) * FLAG_PROGRAM,
-            Op::ApplyNs { program, lane, .. } => u16::from(*program) * FLAG_PROGRAM | lane.flags(),
+            Op::ApplyNs { program, lane, .. } => {
+                (u16::from(*program) * FLAG_PROGRAM) | lane.flags()
+            }
             Op::Read { .. }
             | Op::Write { .. }
             | Op::Batch { .. }

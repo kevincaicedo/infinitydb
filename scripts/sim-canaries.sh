@@ -1557,7 +1557,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7420000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7440000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -3748,7 +3748,7 @@ ordered_rows=(
   # idle node's resident memory a cell rises by k x T x (s_node + s_entry), 12 x 2,826 x
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
-  "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712960 --control-bytes-cell 262144 --plant-row wait-nodes"
+  "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2728320 --control-bytes-cell 262144 --plant-row wait-nodes"
   # A walk counts the holders alone (ADR-0223 D15). Planted, a queued or parked neighbour
   # that holds nothing is counted too, and the index that fits parks at the hopeless one.
   "inf_canary_walk_counts_neighbours crate-test inf-store test:index_maint_meter the_hopeless_index_parks_alone the build that fits parks at its neighbour's count"

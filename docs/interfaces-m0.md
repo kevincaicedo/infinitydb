@@ -764,8 +764,11 @@ pub enum Op<'a> {
     Apply { token: FabricToken, slot: KeySlot, cmd: u8,
             args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
     /// Named namespace; defaults 0..16 use Apply (ADR-0015 D1). Same bound.
+    /// `lane` (ADR-0255 D3): the connection's slot mod 2^15, in the header's
+    /// flag bits 1..=15, which every other opcode keeps reserved and zero.
     ApplyNs { token: FabricToken, slot: KeySlot, cmd: u8, ns: u32,
-              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool },
+              args: /* ≤ MAX_APPLY_ARGS slices */, program: bool,
+              lane: LaneNumber },
     Batch { ops: /* nested Read/Write/Apply, one destination */ },
     Reply { token: FabricToken, outcome: Outcome<'a> },
     /// ADR-0128 (additive opcode 7): an accepted socket handed to

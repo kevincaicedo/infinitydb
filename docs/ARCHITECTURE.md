@@ -685,6 +685,20 @@ socket). Every data operation carries a token (16 bits of origin cell, 48
 bits of sequence) and is answered by exactly one `Reply`. The decoder is
 total, bounded and fuzzed.
 
+**Applies on a tiered namespace.** An owner runs one apply pump per origin
+cell, a queue every connection of that cell stands in. It waits for no extent,
+to write one or to read one (ADR-0255 D2): a command that would leaves for a
+lane, before its first effect and before any extent is opened, and the pump
+takes the next command in the same step. A lane holds one connection's
+commands in order, by the lane number each `ApplyNs` carries; what that
+connection sends next joins it as the pump meets it, so its commands take
+effect in the order it sent them. The `blob-lane` class runs the lanes, 16
+tasks a cell, oldest first; a lane whose command waited for the device goes to
+the back of the line when another waits. An owner holds at most 128 lanes of
+one origin that an `APPEND` or a `SETRANGE` opened; the next such write
+answers `-TRYAGAIN too many blob writes wait at this key's cell`, with
+nothing changed.
+
 **Credits.** Each cell may have 1,024 unanswered data operations toward each
 peer. Sending consumes a credit; draining the reply returns it. A sender out
 of credits parks until a credit returns. Replies need no credit, and each

@@ -386,12 +386,13 @@ mod tests {
         const D: u32 = 24;
         const CONNS: u64 = 6;
         type Conn = (u16, u32);
+        type Held = Option<(CellId, TakenApply)>;
         let node = NodeState::default();
         let mut cell = applies::<D>(3);
         let mut rng = SplitMix64::new(0x1A7E);
         let mut owed: BTreeMap<Conn, VecDeque<u64>> = BTreeMap::new();
         let mut pumps: [Option<TakenApply>; 2] = [None, None];
-        let mut tasks: [Option<(LaneId, Option<(CellId, TakenApply)>)>; 3] = Default::default();
+        let mut tasks: [Option<(LaneId, Held)>; 3] = Default::default();
         // For each waiting lane, the lanes that ended a waited command since.
         let mut seen: Vec<(LaneId, Vec<LaneId>)> = Vec::new();
         let (mut sent, mut run, mut joined, mut refused) = (0u64, 0u64, 0u64, 0u64);
@@ -420,7 +421,7 @@ mod tests {
                 }
                 0..=11 => match pumps[peer].take() {
                     // The pump's command: it runs, or it leaves for a lane.
-                    Some(taken) if rng.next_u64() % 2 == 0 => {
+                    Some(taken) if rng.next_u64().is_multiple_of(2) => {
                         cell.leave(from, &node, taken, false).ok().expect("no cap for a read");
                     }
                     Some(taken) => {
@@ -445,7 +446,7 @@ mod tests {
                     let (from, taken) = held.expect("a running lane has a command");
                     ran(&mut owed, from, &taken.item);
                     cell.done(from, taken);
-                    let waited = rng.next_u64() % 2 == 0;
+                    let waited = rng.next_u64().is_multiple_of(2);
                     let others = cell.lanes_waiting();
                     if waited {
                         for (waiting, ended) in &mut seen {
