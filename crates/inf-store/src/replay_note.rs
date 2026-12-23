@@ -3,8 +3,8 @@
 //!
 //! A log this build writes holds no delta of a later life than the dated
 //! image it follows (A1.2), so the readings of [`DeltaReading`] other than
-//! its own are an earlier build's log and nothing else. They go with the log
-//! format's next version (A1.6).
+//! its own are an earlier build's log and nothing else. They go with the code
+//! that reads today's frame versions (A1.6).
 
 /// What one cell's boot met that no log of this build holds: every count is
 /// zero on one it wrote. A document counts once an image.
@@ -127,7 +127,10 @@ impl ReplayNote {
     /// document, which has a deadline when `dated`, stands at.
     pub(crate) fn reading(self, life: ReplayLife, dated: bool, ahead: u32) -> DeltaReading {
         let noted = if self.life == 0 { life.checkpoint } else { self.life };
-        if !dated || life.tail <= noted {
+        // Canary: a delta of the document's own life is read as a later one's
+        // (A1.3).
+        let later = life.tail > noted || cfg!(inf_canary_replay_merge_in_one_life);
+        if !dated || !later {
             DeltaReading::Own
         } else if !self.has(Self::PATCHED) && ahead == 1 {
             DeltaReading::Rebased

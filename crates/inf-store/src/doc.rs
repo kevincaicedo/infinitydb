@@ -1336,6 +1336,14 @@ impl StoreMut<'_> {
                 Ok(DocReplayOutcome::Rebased)
             }
             DeltaReading::Merged => {
+                // Canary: the witness judges the shape, and a loss it does
+                // not see goes unsaid (ADR-0043 A1.3 b).
+                if cfg!(inf_canary_replay_merge_by_witness)
+                    && let Ok(own) =
+                        self.replay_witnessed(key, (addr, len), witness, program, op, now)
+                {
+                    return Ok(own);
+                }
                 let fits = self.replay_merged(key, (addr, len), witness, program, op, now)?;
                 Ok(DocReplayOutcome::Merged { fits, first: !note.merged() })
             }
