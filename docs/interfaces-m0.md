@@ -1294,6 +1294,8 @@ sentence as "typed error on every command").
 > among them), a subscribe-family command's confirm step, a push to a
 > connection the delivery lists name, a remote publisher's own frames, and
 > the stream lent to the parse while the pump owes nothing (ADR-0218 D1).
+> A `Closing` slot whose names still count will keep its `Close` op, which
+> goes out once they stopped (ADR-0196 A2; not built: no slot does today).
 
 > **Accepted 2026-10-30, built — ADR-0196 and its A1:** the bytes a
 > connection read before its end of stream run in whatever state parses

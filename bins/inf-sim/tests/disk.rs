@@ -539,3 +539,60 @@ fn a_barrier_hold_keeps_every_barrier_until_it_lifts() {
     a_held_op_draws_at_its_lift();
     a_closed_hold_answers_at_once();
 }
+
+/// Whether a cut of `disk` can take the frame at `at` of its segment: false
+/// when every draw keeps it, so a barrier covers it.
+fn cut_takes(disk: &SimDisk, at: usize) -> bool {
+    let segment = Path::new(DIR).join("seg-000000.ilog");
+    let kept = |draw| disk.cut_copy(draw).contents(&segment).expect("its name is durable");
+    (0..32).any(|draw| kept(draw)[at..at + 5] != *b"frame")
+}
+
+/// A sync covers the writes that stood on its file when it was sent, not the
+/// ones that land before it ends: a standalone the device defers, one a hold
+/// keeps, and the sync of a linked write, sent as its own write completes.
+#[test]
+fn a_sync_covers_no_write_that_lands_after_it_was_sent() {
+    let sync = |fd| IoOp::Fdatasync { fd, token: token(TokenClass::Fsync, SYNC) };
+    // On a device that defers: a plain write lands long before the sync ends.
+    let stall = StallConfig { base_ns: 500_000, write_base_ns: 8_000, ..StallConfig::instant() };
+    let disk = SimDisk::with_stall(SimDiskConfig::default(), stall, 1);
+    let (_handles, fd, _dir_fd) = segment_on(&disk);
+    let clock = Rc::new(VirtualClock::new(Nanos(1_000)));
+    let net = CellNet::new(0, 7, Plant::None);
+    let mut driver = SimDriver::with_disk_stall(net, disk.clone(), Rc::clone(&clock));
+    let mut pool = BufferPool::new(8, 512);
+    let mut run_to = |ops: Vec<IoOp>, last: u32| {
+        let mut posted = entry(&mut driver, &mut pool, ops);
+        for _ in 0..GRID_STEPS_MAX {
+            if posted.iter().any(|&(slot, _)| slot == last) {
+                break;
+            }
+            clock.advance(GRID);
+            posted.extend(entry(&mut driver, &mut pool, Vec::new()));
+        }
+        posted.into_iter().map(|(slot, _)| slot).collect::<Vec<_>>()
+    };
+    run_to(vec![write(fd, 0, PLAIN, WriteBarrier::None)], PLAIN);
+    assert!(cut_takes(&disk, 0), "no barrier yet");
+    let late = vec![sync(fd), write(fd, 1024, PLAIN, WriteBarrier::None)];
+    assert_eq!(run_to(late, SYNC), [PLAIN, SYNC], "the write lands while the sync is out");
+    assert!(!cut_takes(&disk, 0), "the write before the sync is under it");
+    assert!(cut_takes(&disk, 1024), "the write since the sync was sent is not");
+    // The linked write's own sync is sent at its landing: over that write.
+    let linked = WriteBarrier::LinkedFsync { fsync_token: token(TokenClass::Fsync, LINKED_SYNC) };
+    run_to(vec![write(fd, 2048, LINKED, linked)], LINKED_SYNC);
+    assert!(!cut_takes(&disk, 1024) && !cut_takes(&disk, 2048), "the linked sync covers both");
+
+    // Under a hold, on the instant device: held is sent.
+    let (disk, _handles, fd, _dir_fd) = disk_with_segment();
+    let (mut driver, mut pool) = driver_on(&disk);
+    disk.hold_syncs(Some(is_segment));
+    entry(&mut driver, &mut pool, vec![write(fd, 0, PLAIN, WriteBarrier::None), sync(fd)]);
+    entry(&mut driver, &mut pool, vec![write(fd, 1024, PLAIN, WriteBarrier::None)]);
+    assert_eq!(driver.held_syncs(), 1);
+    disk.hold_syncs(None);
+    assert_eq!(entry(&mut driver, &mut pool, Vec::new()), [(SYNC, Posted::Synced)]);
+    assert!(!cut_takes(&disk, 0), "the write before the held sync is under it");
+    assert!(cut_takes(&disk, 1024), "the write made while it was held is not");
+}

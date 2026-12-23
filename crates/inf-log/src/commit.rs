@@ -1678,6 +1678,25 @@ impl<File: SegmentFile> GroupCommit<File> {
         Some(entry)
     }
 
+    /// Canary: a barrier sent over the written prefix is credited with the
+    /// prefix written at its end, so a frame that landed while it was in
+    /// flight is taken for covered.
+    #[cfg(inf_canary_sync_covers_late_writes)]
+    fn credit_late_writes(&mut self, ticket: FsyncTicket) {
+        let (Some(written), bytes) = (self.written_up_to, self.written_bytes) else { return };
+        let later = self.pending.iter().find(|entry| entry.ticket > ticket.0);
+        let bound =
+            later.map_or((written, bytes), |entry| (entry.covers_up_to, entry.covers_bytes));
+        let credited = bound.min((written, bytes));
+        let Some(entry) = self.pending_mut(ticket) else { return };
+        if matches!(
+            entry.reason,
+            SyncReason::Linked | SyncReason::Standalone | SyncReason::Completion
+        ) {
+            (entry.covers_up_to, entry.covers_bytes) = credited;
+        }
+    }
+
     /// Rebase a pending linked fsync's latency clock to `now` — its
     /// covering write just completed (M4.5-S27, ADR-0083 D4). A linked
     /// fdatasync is an `IO_LINK` chain: the sync SQE starts only after
@@ -1705,6 +1724,8 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// On an unknown or already-completed ticket — completions are
     /// exactly-once by the driver contract.
     pub fn on_fsync_complete(&mut self, ticket: FsyncTicket, now: Nanos) -> Option<Lsn> {
+        #[cfg(inf_canary_sync_covers_late_writes)]
+        self.credit_late_writes(ticket);
         let entry = self.pending_mut(ticket).expect("fsync completion for an unknown ticket");
         assert!(!entry.done, "fsync ticket completed twice");
         assert!(!entry.failed, "fsync ticket completed after erroring");
