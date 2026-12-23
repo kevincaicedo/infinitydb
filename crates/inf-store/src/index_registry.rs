@@ -179,7 +179,7 @@ pub enum IndexBindError {
     NotReady(IndexState),
 }
 
-/// Why a sidecar load ended in a rebuild (M4.5-S06, ADR-0078 D6) —
+/// Why a sidecar load ended in a rebuild (M4.5-S06, ADR-0250 D6) —
 /// recorded per index per boot (L10); per-index rendering rides S10's
 /// `INF.IDX LIST` beside the other per-index rows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -201,12 +201,12 @@ pub enum SidecarRebuildReason {
     /// The section's key scheme disagrees with the declared key type.
     SchemeMismatch,
     /// The pairs were maintained under other rules than this binary's
-    /// (ADR-0078 A2): a tree built before ADR-0139's identity rules can
+    /// (ADR-0250 D2): a tree built before ADR-0139's identity rules can
     /// hold a stale pair or lack one, and the `|G| = 1` resolve path
     /// would serve it without re-evaluating.
     MaintenanceRules,
     /// A section's `entries_before` broke the ordinal chain (writer
-    /// abandonment or unattributed damage resolving here — ADR-0078
+    /// abandonment or unattributed damage resolving here — ADR-0250
     /// D4/D6).
     NonContiguous,
     /// A pair failed the cross-section strictly-ascending canon.
@@ -256,7 +256,7 @@ impl SidecarRebuildReason {
     }
 }
 
-/// The per-boot rebuild-vs-load decision (ADR-0078 D6 — the plan's S06
+/// The per-boot rebuild-vs-load decision (ADR-0250 D6 — the plan's S06
 /// "recorded per index per boot" requirement as data).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SidecarBootDecision {
@@ -465,7 +465,7 @@ impl IndexTree {
     }
 
     /// Append a strictly-ascending pair — the S06 sidecar load path
-    /// (ADR-0078 D5). Same semantics as `insert` on ascending input;
+    /// (ADR-0250 D5). Same semantics as `insert` on ascending input;
     /// out-of-order input refuses typed (the loader's bytes come from
     /// disk — a body-class discard, never a panic).
     ///
@@ -479,7 +479,7 @@ impl IndexTree {
     }
 
     /// True when the tree keys ride the `Fixed8` scheme (the sidecar
-    /// meta's `key_scheme` byte — ADR-0078 D2).
+    /// meta's `key_scheme` byte — ADR-0250 D2).
     pub fn fixed8(&self) -> bool {
         matches!(self.0, TreeScheme::Fixed8(_))
     }
@@ -546,7 +546,7 @@ struct RegEntry {
     /// never consulted by planning.
     cell_state: IndexState,
     /// ADR-0216 D8 rebuild-class hint: the pre-crash persisted state was
-    /// `ready`. S06 reads it for *severity*, not outcome (ADR-0078 D6):
+    /// `ready`. S06 reads it for *severity*, not outcome (ADR-0250 D6):
     /// a was-ready index that ends rebuilt was serving before the crash
     /// and now is not — that downgrade is named loudly in the boot log.
     was_ready: bool,
@@ -554,7 +554,7 @@ struct RegEntry {
     /// this cell's flip and a boot's `was_ready`, left by a `REBUILD`, gone
     /// with the entry. Volatile: a boot reads `was_ready` alone.
     served: bool,
-    /// This boot's rebuild-vs-load decision (M4.5-S06, ADR-0078 D6).
+    /// This boot's rebuild-vs-load decision (M4.5-S06, ADR-0250 D6).
     /// `None` until recovery decides (and forever on a fresh cell).
     sidecar_boot: Option<SidecarBootDecision>,
 }
@@ -802,7 +802,7 @@ impl IndexRegistry {
     }
 
     /// Records this boot's rebuild-vs-load decision for `id` (M4.5-S06,
-    /// ADR-0078 D6). Unknown ids are ignored — a stale sidecar's
+    /// ADR-0250 D6). Unknown ids are ignored — a stale sidecar's
     /// declaration no longer exists to carry a record.
     pub fn note_sidecar_boot(&mut self, id: IndexId, decision: SidecarBootDecision) {
         if let Some(entry) = self.entry_mut(id) {

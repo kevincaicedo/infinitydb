@@ -227,7 +227,7 @@ fn advance_pass(cursor: &mut u64, tier_pass: &mut u8, next: u64) {
     }
 }
 
-// ---- index-sidecar walk (M4.5-S06; ADR-0078 D1/D2) ----
+// ---- index-sidecar walk (M4.5-S06; ADR-0250 D1/D2) ----
 
 /// Pairs pulled per sidecar emission call — bounds the section-target
 /// overshoot to one chunk (the staging buffer absorbs it).
@@ -235,7 +235,7 @@ const SIDECAR_CHUNK_ENTRIES: u32 = 256;
 
 /// One bounded step of the sidecar phase. The plan captures once at
 /// entry (converged, non-degraded indexes on the walk's namespaces —
-/// ADR-0078 D1); each index streams through its re-seek cursor and
+/// ADR-0250 D1); each index streams through its re-seek cursor and
 /// closes with a FINAL marker. Eligibility is re-checked every step:
 /// a drop, rebuild, or degrade mid-emission abandons the stream — no
 /// FINAL, and the loader discards it as incomplete. Returns `true`
@@ -528,7 +528,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if let CkptPhase::Begun { id, begin_lsn } = self.ckpt.phase {
             let ns_ids = ks.durable_ns_ids();
             // v2 iff tiered namespaces or index declarations on durable
-            // namespaces exist (ADR-0073 D2 / ADR-0078 D7) — cells with
+            // namespaces exist (ADR-0073 D2 / ADR-0250 D7) — cells with
             // neither keep writing v1 byte-identically.
             let v2 =
                 ns_ids.iter().any(|&raw| ks.is_tiered(NsId(raw))) || ks.idx_declared_on_durable();
@@ -749,7 +749,7 @@ impl<F: SegmentFs> DurableCell<F> {
                 }
             }
         } else if !*sidecar_done {
-            // Sidecar phase (M4.5-S06, ADR-0078 D1): derived data last —
+            // Sidecar phase (M4.5-S06, ADR-0250 D1): derived data last —
             // converged trees stream after every record image. A v1
             // stream cannot represent them (an index converging mid-walk
             // waits for the next checkpoint, which opens v2).

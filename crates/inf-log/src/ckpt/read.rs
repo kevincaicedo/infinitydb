@@ -517,7 +517,7 @@ type BlobRefHandler<'a, E> = &'a mut dyn FnMut(IckBlobRefSection<'_>) -> Result<
 /// soft class must stay countable, L10).
 type IdxSidecarHandler<'a, E> = &'a mut dyn FnMut(IckIdxSidecarStep<'_>) -> Result<(), E>;
 
-/// One index-sidecar delivery (M4.5-S06, ADR-0078 D4): tag 0x06 is the
+/// One index-sidecar delivery (M4.5-S06, ADR-0250 D4): tag 0x06 is the
 /// file's only *soft* body class — a section whose body fails its CRC
 /// or canon arrives as `Damaged` (counted by the applier; per-index
 /// outcomes resolve through the loader's completeness rules) and the
@@ -532,7 +532,7 @@ pub enum IckIdxSidecarStep<'a> {
     Damaged { at: u64 },
 }
 
-/// One validated index-sidecar section (v2, ADR-0078 D2/D3): one
+/// One validated index-sidecar section (v2, ADR-0250 D2/D3): one
 /// converged index's `(typed key bytes, entry_ref)` pairs, strictly
 /// ascending — per-section dispatch, tight per-entry loop (the
 /// [`IckRefSection`] posture).
@@ -552,7 +552,7 @@ pub struct IckIdxSidecarSection<'a> {
     pub fixed8: bool,
     /// This is the index's last section; `total_entries` is meaningful.
     pub final_section: bool,
-    /// The maintenance rules the writer stated (ADR-0078 A2): decoded
+    /// The maintenance rules the writer stated (ADR-0250 D2): decoded
     /// and surfaced, never judged here — the loader owns the compare.
     pub maint_rules: IdxSidecarRules,
     /// Ordinal of this section's first pair within the index's whole
@@ -577,7 +577,7 @@ impl IckIdxSidecarSection<'_> {
     }
 
     /// True for the zero-entry FINAL shape (the empty converged tree —
-    /// legal for tag 0x06 exactly there, ADR-0078 D2).
+    /// legal for tag 0x06 exactly there, ADR-0250 D2).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -934,7 +934,7 @@ impl IckLiveSetSection<'_> {
     }
 }
 
-/// Body audit for a well-framed, CRC-clean 0x06 section (ADR-0078 D3):
+/// Body audit for a well-framed, CRC-clean 0x06 section (ADR-0250 D3):
 /// meta shape, known flags, scheme, key bounds, entry-count agreement,
 /// and the strictly-ascending canon — iterative, bounded by the body
 /// length (L9). `None` is a **body-class** verdict: the caller delivers
@@ -1144,7 +1144,7 @@ impl<File: SegmentFile> IckReader<File> {
     /// blob-ref, and index-sidecar sections arrive whole, post-audit
     /// (shape, CRC, per-entry invariants), one callback per section
     /// (M4-S12/S14/S17, M4.5-S06 — ADR-0057 D3/D6, ADR-0058 D3,
-    /// ADR-0061 D6, ADR-0078 D3/D4).
+    /// ADR-0061 D6, ADR-0250 D3/D4).
     ///
     /// # Errors
     /// As [`next_step`](Self::next_step).
@@ -1512,7 +1512,7 @@ impl<File: SegmentFile> IckReader<File> {
         };
         walk.idx_sidecar(step).map_err(|error| IckApplyError::Apply { section, error })?;
         // Sidecar entries join neither `records_total` nor the per-ns
-        // counts (ADR-0078 D2, mirroring the writer): no soft-class body
+        // counts (ADR-0250 D2, mirroring the writer): no soft-class body
         // byte may be load-bearing for the footer audit.
         Ok(self.finish_section(frame, 0)?)
     }
@@ -1771,7 +1771,7 @@ pub fn read_ick<F: SegmentFs, E>(
 }
 
 /// [`read_ick`] with the v2 arms (M4-S12/S14/S17, M4.5-S06 — ADR-0057
-/// D3/D6, ADR-0058 D3, ADR-0061 D6, ADR-0078 D3/D4): the hybrid load
+/// D3/D6, ADR-0058 D3, ADR-0061 D6, ADR-0250 D3/D4): the hybrid load
 /// recovery drives — records through `apply`, validated ref sections
 /// through `on_refs`, validated live-set sections through
 /// `on_live_set`, blob refs through `on_blob_refs`, and index-sidecar

@@ -951,7 +951,7 @@ impl AttachTable {
     }
 
     /// The sidecar's body-class discard: a queued tree emptied, its state as
-    /// it was (ADR-0078 D6).
+    /// it was (ADR-0250 D6).
     pub(crate) fn empty_queued(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
         if let Some(at) = self.find(id) {
             let state = self.states.state(at);

@@ -394,7 +394,7 @@ fn main() {
     }
     // The M4.5-S06 sidecar scenario (checkpoint under mutation storm,
     // cut, boot with sidecar load + tail catch-up ⇒ oracle green;
-    // mid-write cut ⇒ rebuild — ADR-0078).
+    // mid-write cut ⇒ rebuild — ADR-0250).
     if scenario_name == "m45-sidecar" {
         let run_one =
             |seed| inf_sim::run_sidecar_scenario(&inf_sim::SidecarScenario::m45_sidecar(seed));

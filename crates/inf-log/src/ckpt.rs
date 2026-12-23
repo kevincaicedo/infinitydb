@@ -120,7 +120,7 @@ const BLOCK_LIVESET: u8 = 4;
 /// moves to 0x06+ (ADR-0061). body := ns u32 · entries.
 const BLOCK_BLOBREF: u8 = 5;
 /// Index-sidecar section (v2 only — M4.5-S06, ADR-0073 D1 activates the
-/// reservation, ADR-0078 D2 owns the schema): one converged index's
+/// reservation, ADR-0250 D2 owns the schema): one converged index's
 /// `(typed key bytes, entry_ref)` pairs, strictly ascending, one index
 /// per section, possibly many sections per index. The only *soft*
 /// body class in the file (ADR-0073 D6): the stored CRC folds into the
@@ -140,7 +140,7 @@ const LIVESET_META_LEN: usize = 4;
 pub const LIVESET_ENTRY_LEN: usize = 4 + 8 + 8 + 1;
 /// ns u32, at the head of a blob-ref body.
 const BLOBREF_META_LEN: usize = 4;
-/// Index-sidecar body meta (ADR-0078 D2): ns u32 · index id u32 ·
+/// Index-sidecar body meta (ADR-0250 D2): ns u32 · index id u32 ·
 /// generation u64 · key-encoding version u16 · key scheme u8 · flags u8
 /// · entries_before u64 · total_entries u64, and `cut_unix_ms` u64 where
 /// the flags say it is there (ADR-0250 D2).
@@ -179,7 +179,7 @@ pub struct IdxSidecarRules(u8);
 impl IdxSidecarRules {
     /// The largest representable version.
     pub const MAX: u8 = IDXSIDECAR_RULES_MASK >> IDXSIDECAR_RULES_SHIFT;
-    /// What every writer before ADR-0078 A2 emitted: it left the bits
+    /// What every writer before ADR-0250 D2 emitted: it left the bits
     /// zero.
     pub const PRE_A2: IdxSidecarRules = IdxSidecarRules(0);
 
@@ -204,7 +204,7 @@ impl IdxSidecarRules {
         IdxSidecarRules((flags & IDXSIDECAR_RULES_MASK) >> IDXSIDECAR_RULES_SHIFT)
     }
 }
-/// `key_scheme` values (ADR-0078 D2).
+/// `key_scheme` values (ADR-0250 D2).
 const IDXSIDECAR_SCHEME_FIXED8: u8 = 0;
 const IDXSIDECAR_SCHEME_VAR: u8 = 1;
 /// One blob-ref entry: logical addr u48 LE · extent id u64 · value len
@@ -567,12 +567,12 @@ enum SectionClass {
     /// (M4-S17, ADR-0061 D6).
     BlobRefs { ns: u32 },
     /// One converged index's pair stream (tag 0x06) — sections seal at
-    /// every index boundary (M4.5-S06, ADR-0078 D2).
+    /// every index boundary (M4.5-S06, ADR-0250 D2).
     IdxSidecar { ns: u32, index_id: u32, generation: u64 },
 }
 
 /// The writer-facing identity of one index's sidecar stream (M4.5-S06,
-/// ADR-0078 D2): every field lands in every section's body meta, so
+/// ADR-0250 D2): every field lands in every section's body meta, so
 /// sections are independently attributable — the damage policy depends
 /// on it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -584,8 +584,8 @@ pub struct IdxSidecarMeta {
     /// True: `Fixed8` (keys exactly 8 bytes); false: `VarKey`
     /// (length-prefixed, ≤ [`IDXSIDECAR_KEY_MAX`]).
     pub fixed8: bool,
-    /// The maintenance rules the pairs were maintained under (ADR-0078
-    /// A2) — the store's current value; a loader discards any other.
+    /// The maintenance rules the pairs were maintained under (ADR-0250
+    /// D2) — the store's current value; a loader discards any other.
     pub maint_rules: IdxSidecarRules,
 }
 
@@ -616,7 +616,7 @@ pub struct IckStream {
     /// strictly-ascending canon (decode enforces the reader half).
     staged_blob_prev_addr: u64,
     /// The pending sidecar section's first ordinal — the writer half of
-    /// the tag-0x06 contiguity canon (M4.5-S06, ADR-0078 D2).
+    /// the tag-0x06 contiguity canon (M4.5-S06, ADR-0250 D2).
     staged_idx_entries_before: u64,
     /// Last staged sidecar pair — the writer half of the ascending
     /// canon (buffer reused across sections; cleared at first stage).
@@ -932,7 +932,7 @@ impl IckStream {
         self.staged_records += 1;
     }
 
-    /// Appends one index-sidecar pair (M4.5-S06, ADR-0078 D2). One
+    /// Appends one index-sidecar pair (M4.5-S06, ADR-0250 D2). One
     /// index per section: the caller seals at every index boundary.
     /// `ordinal` is the pair's position in the index's whole emission —
     /// the section meta records the first one (`entries_before`) and
@@ -999,12 +999,12 @@ impl IckStream {
         self.staged_records += 1;
         // Deliberately NOT entries_per_ns and (at seal) NOT
         // records_total: 0x06 is the only soft body class — no body
-        // byte may be load-bearing for the file-level audit (ADR-0078
+        // byte may be load-bearing for the file-level audit (ADR-0250
         // D2's footer-accounting deviation).
     }
 
     /// Marks the pending sidecar section as the index's last, recording
-    /// the whole-stream cardinality (ADR-0078 D2). With no pending
+    /// the whole-stream cardinality (ADR-0250 D2). With no pending
     /// section (the boundary landed exactly on a seal, or the tree was
     /// empty) a zero-entry FINAL section is opened — `entry_count == 0`
     /// is legal for tag 0x06 exactly in that configuration.
@@ -1126,7 +1126,7 @@ impl IckStream {
     }
 
     /// True when `seal_section` may run now. A pending section usually
-    /// holds records, but a zero-entry FINAL sidecar section (ADR-0078
+    /// holds records, but a zero-entry FINAL sidecar section (ADR-0250
     /// D2's empty-tree shape) is a sealable section too — the open
     /// class, not the record count, is the truth.
     #[must_use]
@@ -1172,7 +1172,7 @@ impl IckStream {
         self.sections += 1;
         // Sidecar entries stay out of `records_total`: 0x06 is the only
         // soft body class, and its counts must not be load-bearing for
-        // the footer audit (ADR-0078 D2).
+        // the footer audit (ADR-0250 D2).
         if !matches!(class, SectionClass::IdxSidecar { .. }) {
             self.records_total += u64::from(self.staged_records);
         }
@@ -1495,7 +1495,7 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         Ok(())
     }
 
-    /// Appends one index-sidecar pair (M4.5-S06, ADR-0078 D2), sealing
+    /// Appends one index-sidecar pair (M4.5-S06, ADR-0250 D2), sealing
     /// the pending section first when it holds another class, index, or
     /// generation.
     ///
@@ -1529,7 +1529,7 @@ impl<F: SegmentFs> SyncIckWriter<F> {
         Ok(())
     }
 
-    /// Finalizes an index's sidecar stream (ADR-0078 D2) and seals the
+    /// Finalizes an index's sidecar stream (ADR-0250 D2) and seals the
     /// section — FINAL ends the stream, so nothing else may join it.
     ///
     /// # Errors
@@ -2892,7 +2892,7 @@ mod tests {
         assert!(result.is_err(), "non-ascending addresses must panic at stage time");
     }
 
-    /// Index-sidecar sections (tag 0x06, M4.5-S06, ADR-0078 D2/D3/D4):
+    /// Index-sidecar sections (tag 0x06, M4.5-S06, ADR-0250 D2/D3/D4):
     /// exact multi-section round trip across both key schemes plus the
     /// zero-entry FINAL shape; the footer-accounting exemption
     /// (`records_total` and the per-ns presize counts both untouched);
@@ -2956,7 +2956,7 @@ mod tests {
         }
         w.append_idx_final(&idx_b, want_b.len() as u64).expect("idx final");
         // Index C: the empty converged tree — exactly one zero-entry
-        // FINAL section (ADR-0078 D2).
+        // FINAL section (ADR-0250 D2).
         let idx_c = IdxSidecarMeta {
             ns: 17,
             index_id: 3,
@@ -2967,7 +2967,7 @@ mod tests {
         };
         w.append_idx_final(&idx_c, 0).expect("empty final");
         let summary = w.finish().expect("finish");
-        assert_eq!(summary.records, 3, "sidecar pairs stay out of records_total (ADR-0078 D2)");
+        assert_eq!(summary.records, 3, "sidecar pairs stay out of records_total (ADR-0250 D2)");
         assert_eq!(
             summary.entries_per_ns,
             vec![(16, 3)],
@@ -3050,7 +3050,7 @@ mod tests {
             IckApplyError::Read(IckReadError::IdxSidecarSectionUnsupported { .. })
         ));
 
-        // Soft damage (ADR-0078 D4): a flipped entry byte fails the
+        // Soft damage (ADR-0250 D4): a flipped entry byte fails the
         // section CRC — delivered as Damaged, and the load *continues*
         // to a clean footer (the digest folds the stored CRC).
         let image = fs.contents(&path).expect("image");

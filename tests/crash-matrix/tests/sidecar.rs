@@ -2,7 +2,7 @@
     clippy::disallowed_methods,
     reason = "test-only: whole listings of fixture directories (ADR-0202 D7)"
 )]
-//! M4.5-S06 sidecar recovery-unit crash rows (ADR-0078; the ADR-0073 D6
+//! M4.5-S06 sidecar recovery-unit crash rows (ADR-0250; the ADR-0073 D6
 //! damage taxonomy made executable at the recovery-driver tier):
 //!
 //! - `named-unit-loads` — the canary: a published sidecar-bearing unit
@@ -489,7 +489,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
     let published = build_shard(&fs, 2);
     // Flip one byte inside the first 0x06 body (past the 44-byte meta):
     // the section CRC catches it, the boot continues, that index
-    // rebuilds, the neighbor loads (ADR-0073 D6 / ADR-0078 D4).
+    // rebuilds, the neighbor loads (ADR-0073 D6 / ADR-0250 D4).
     let at = find_idx_block(&published) + 9 + 44 + 3;
     let path = Path::new(SHARD).join("ckpt").join(ick_file_name(1));
     let mut image = published.clone();
@@ -509,7 +509,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
     assert!(info.loaded >= 1, "one section's damage never spreads to the neighbor");
 }
 
-/// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1) at the
+/// F-L07-04 (full-codebase review, lane L07; ADR-0250 D6) at the
 /// recovery-driver tier: a trip during the replayed tail — planted
 /// through `idx_apply_trip`, the ADR-0139 D5 post-half backstop, in the
 /// first replayed bracket — turns the load into a rebuild. The cell

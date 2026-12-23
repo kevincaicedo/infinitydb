@@ -1,4 +1,4 @@
-//! `m45-sidecar` (M4.5-S06, ADR-0078): the sidecar-mid-storm scenario —
+//! `m45-sidecar` (M4.5-S06, ADR-0250): the sidecar-mid-storm scenario —
 //! checkpoint under a mutation storm, power cut, boot with sidecar load
 //! and tail catch-up, equivalence oracle green (the S06 AC 2), plus the
 //! crash-matrix row's shape (cut mid-checkpoint-write ⇒ nothing was
@@ -50,7 +50,7 @@ use crate::index_truth::{difference, tree_rows, truth_rows};
 use crate::net::Plant;
 
 /// The declarations under test — one per key scheme, so both sidecar
-/// entry encodings ride the file (ADR-0078 D2).
+/// entry encodings ride the file (ADR-0250 D2).
 const INDEXES: &[(u32, &str, IndexKeyType)] =
     &[(1, "$.price", IndexKeyType::F64), (2, "$.tag", IndexKeyType::Utf8)];
 
@@ -98,7 +98,7 @@ pub struct SidecarReport {
     /// Indexes loaded from sidecars across cells on the load leg.
     pub loaded: u64,
     /// Loaded indexes the degraded-tail leg committed as rebuilds
-    /// (ADR-0078 A1; zero fails the run — the leg must bite).
+    /// (ADR-0250 D6; zero fails the run — the leg must bite).
     pub degraded_rebuilds: u64,
     pub scheduler_steps: u64,
     pub trace_hash: u64,
@@ -599,7 +599,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     // ADR-0139 D5 post-half backstop — fires once, in the first replayed
     // bracket of whichever cell gets there first). The tripped cell must
     // commit its loaded trees as rebuilds and re-earn ready through S05
-    // (ADR-0078 A1); a cell reporting ready over a vetoed tree is the
+    // (ADR-0250 D6); a cell reporting ready over a vetoed tree is the
     // wrong-answer class the serving contract catches.
     let published_before = manifests_published(&node, scenario.cells);
     let _ = op.call(&mut node, &mut rng, &clock, &disk, scenario.step_ns_max, &[b"INF.CKPT"]);

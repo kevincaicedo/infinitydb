@@ -1,5 +1,5 @@
 //! M4.5-S06 — the sidecar loader's correctness suite (plan S06 ACs;
-//! schema + semantics ADR-0078, constraints ADR-0073).
+//! schema + semantics ADR-0250, constraints ADR-0073).
 //!
 //! # The case table (written before the tests)
 //!
@@ -22,7 +22,7 @@
 //! - 12 — damaged-section notes — counted in the INFO fold, never fatal
 //! - 13 — a veto raised by the replayed tail (the post-half eval overflow, client-reachable) —
 //!   `Rebuilt{degraded}`, tree empty, veto clear, cell stays `Backfilling`; S05 rebuild converges
-//!   (ADR-0078 A1, F-L07-04)
+//!   (ADR-0250 D6, F-L07-04)
 //!
 //! `TotalMismatch` is reachable only from hand-forged bytes (the writer
 //! asserts the total, and `NonContiguous` fires first on every writer-
@@ -667,7 +667,7 @@ fn a_collision_history_survives_backfill_sidecar_replay_and_flush() {
 #[test]
 fn empty_converged_tree_loads_from_its_final_section() {
     // An index on an unwritten namespace converges instantly (S05) and
-    // emits exactly one zero-entry FINAL section (ADR-0078 D2).
+    // emits exactly one zero-entry FINAL section (ADR-0250 D2).
     let mut ks1 = durable_keyspace();
     declare_indexes(&mut ks1);
     let now = Nanos(1_000_000_000);
@@ -913,7 +913,7 @@ fn an_older_sidecar_is_rebuilt(rules: IdxSidecarRules, reason: SidecarRebuildRea
 #[test]
 fn ordinal_gap_discards_and_rebuilds() {
     // A hole in the ordinal chain across sections — the shape an
-    // unattributed damaged middle section leaves behind (ADR-0078 D4).
+    // unattributed damaged middle section leaves behind (ADR-0250 D4).
     let (ks1, corpus, _rng, now) = converged_fixture(60, 43);
     let fs = MemFs::new();
     let dir = Path::new("/ckpt");
@@ -1030,7 +1030,7 @@ fn cross_section_regression_discards_as_out_of_order() {
 #[test]
 fn missing_final_discards_as_incomplete() {
     // The abandoned-mid-emission shape (a drop/rebuild/degrade racing
-    // the walk — ADR-0078 D1): entries, no FINAL.
+    // the walk — ADR-0250 D1): entries, no FINAL.
     let (ks1, corpus, _rng, now) = converged_fixture(60, 45);
     let fs = MemFs::new();
     let dir = Path::new("/ckpt");
@@ -1171,7 +1171,7 @@ fn damaged_sections_count_into_the_info_fold() {
 
 // ---- leg 13: a veto raised by the tail outranks the load -----------------
 
-/// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1): a loaded
+/// F-L07-04 (full-codebase review, lane L07; ADR-0250 D6): a loaded
 /// index whose tail replay raises the degraded veto commits
 /// as a rebuild, never as converged + cell-`Ready`. The trip here is
 /// replay's: a `JSON.SET` after the checkpoint written under the default

@@ -1011,7 +1011,7 @@ pub struct Recovery<F: SegmentFs> {
     /// that declines the lift; its debug assertion that replay ends once
     /// reads it.
     tier_replay_checked: bool,
-    /// Sidecar boot loader (M4.5-S06, ADR-0078 D6): consumes tag-0x06
+    /// Sidecar boot loader (M4.5-S06, ADR-0250 D6): consumes tag-0x06
     /// sections during the ick phase, brackets the tail's records, and
     /// commits loaded trees at end of replay. Taken (once) on entering
     /// the resume — the commit point. Opened before the first image, or the

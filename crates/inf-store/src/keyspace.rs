@@ -275,7 +275,7 @@ pub struct Keyspace {
     backfill_docs_total: u64,
     backfill_inserted_total: u64,
     backfill_ticks_cut: u64,
-    /// This boot's sidecar load fold (M4.5-S06, ADR-0078 D6) — written
+    /// This boot's sidecar load fold (M4.5-S06, ADR-0250 D6) — written
     /// once by the loader's commit, rendered by `INFO stats`.
     sidecar_info: crate::index_sidecar::SidecarBootInfo,
     /// Drop tombstones as the boot catalog carried them (ADR-0100 D6):

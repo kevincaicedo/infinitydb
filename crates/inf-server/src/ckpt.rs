@@ -141,7 +141,7 @@ pub(crate) struct Streaming<File: SegmentFile> {
     /// (M4.5-S06; an index converging mid-walk on a v1 stream waits
     /// for the next checkpoint).
     pub v2: bool,
-    /// Sidecar emission plan (M4.5-S06, ADR-0078 D1): captured once
+    /// Sidecar emission plan (M4.5-S06, ADR-0250 D1): captured once
     /// when the record walk completes — converged, non-degraded
     /// indexes on the captured durable namespaces. `None` until then.
     pub sidecar_plan: Option<Vec<inf_log::ckpt::IdxSidecarMeta>>,
@@ -502,7 +502,7 @@ impl<F: SegmentFs> CkptCell<F> {
         // v2 opens the ADR-0057 D3 vocabulary (address refs, live-set,
         // blob refs) plus the ADR-0073 D2 index sidecars — selected iff
         // a tiered namespace exists or an index declaration targets a
-        // durable namespace (ADR-0078 D7: registration, not
+        // durable namespace (ADR-0250 D7: registration, not
         // convergence, drives the version — it must be fixed at header
         // time). Cells with neither keep producing v1 byte-identically
         // (the S03 zero-change posture).

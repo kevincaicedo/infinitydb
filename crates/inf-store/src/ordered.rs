@@ -102,7 +102,7 @@ impl PkRef {
         PkRef(hash)
     }
 
-    /// The serialized form (index sidecar entries, ADR-0078 D2).
+    /// The serialized form (index sidecar entries, ADR-0250 D2).
     #[must_use]
     pub const fn to_raw(self) -> u64 {
         self.0
@@ -131,7 +131,7 @@ pub enum OrderedMapError {
     NoMemory,
 }
 
-/// Why [`OrderedMap::append`] refused (M4.5-S06, ADR-0078 D5). The
+/// Why [`OrderedMap::append`] refused (M4.5-S06, ADR-0250 D5). The
 /// input is disk bytes at the one call site (the sidecar loader), so
 /// out-of-order is an operating condition — never a panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -688,7 +688,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Append a pair known to exceed every present pair — the sidecar
-    /// bulk-load path (M4.5-S06, ADR-0078 D5): hop the rightmost spine
+    /// bulk-load path (M4.5-S06, ADR-0250 D5): hop the rightmost spine
     /// (no comparisons), one order check against the current maximum,
     /// write at the leaf tail. A full leaf takes the ordinary
     /// [`insert_split`](Self::insert_split) plan/commit, whose
@@ -2137,7 +2137,7 @@ pub(crate) mod tests {
         out
     }
 
-    // The S06 loader path (ADR-0078 D5): append equals insert on
+    // The S06 loader path (ADR-0250 D5): append equals insert on
     // ascending input, refuses everything else typed, and fills leaves
     // full/empty (the tree the loader builds is denser, not looser).
     #[test]
@@ -2385,7 +2385,7 @@ pub(crate) mod tests {
 
     proptest! {
         // Append == insert over arbitrary ascending pair streams (the
-        // ADR-0078 D5 equivalence, VarKey edition — zero-padding edges
+        // ADR-0250 D5 equivalence, VarKey edition — zero-padding edges
         // included by the small alphabet).
         #[test]
         fn append_equals_insert_proptest(

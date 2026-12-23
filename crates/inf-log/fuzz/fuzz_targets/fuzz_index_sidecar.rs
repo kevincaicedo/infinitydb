@@ -10,8 +10,8 @@
 //! 1. No panic/UB anywhere, corrupted or not.
 //! 2. Uncorrupted images load cleanly with zero damaged deliveries and
 //!    reproduce the writer's summary exactly (records_total and the
-//!    per-ns counts both exclude sidecar entries — ADR-0078 D2).
-//! 3. Every delivered section satisfies the ADR-0078 D3 canon
+//!    per-ns counts both exclude sidecar entries — ADR-0250 D2).
+//! 3. Every delivered section satisfies the ADR-0250 D3 canon
 //!    (re-asserted here); a Damaged delivery never fails the load by
 //!    itself — file-level errors come only from framing/digest damage.
 #![no_main]

@@ -3,7 +3,7 @@
 //! The sidecar's leaves are emitted after every record image of the
 //! namespace and read the live trees, so a document written between its
 //! image and its index's leaf is in the leaf and not in the image. The
-//! tail's catch-up makes the two agree (ADR-0078); a tail that ends below
+//! tail's catch-up makes the two agree (ADR-0250); a tail that ends below
 //! the leaf leaves a loaded, `Ready` index whose pairs name rows the table
 //! does not hold and miss rows it does. The oracle reads each servable
 //! index's tree against the pairs derived from the recovered documents.

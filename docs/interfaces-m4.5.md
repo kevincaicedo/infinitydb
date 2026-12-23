@@ -16,7 +16,7 @@ Status column tracks arrival.
 | Cursor/compile binding gate `{ns, index id, generation}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D13 — `IndexRegistry::validate_binding`, typed `{UnknownIndex, StaleGeneration, NotReady}`; S09/S11 consult it) |
 | At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation at its begin, each document funnel's admit of its post-image with the trees' reservation before the record changes, the diff applied from that capacity at its commit, ADR-0072 D3, ADR-0227 D5 — plus the record-death and overwrite removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0227 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0232 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm, the funnels' admit) |
 | Backfill state machine (MAINTAIN slices, resumable watermark) | `inf-store` | implemented (M4.5-S05, ADR-0216 D7, D14–D17 — store-resident walk, volatile resume-only watermark (crash ⇒ restart), per-index jobs, slot = id-rank, MAINTAIN-edge catalog flip) |
-| Index checkpoint sidecar v1 (`.ick` v2 tag 0x06) | `inf-log` | implemented (M4.5-S06, ADR-0078; tag 0x06 on `.ick` v2, framed `{tag, body_len, entry_count}` before the footer like every section, CRCs in the footer's digest chain, outside the per-namespace entry counts, one namespace per section, each body bound to `{index id, generation}` and the key-encoding version, ADR-0073 — 36-byte self-describing body meta `{ns, index id, generation, key-encoding version, key scheme, flags, entries_before, total_entries}` + strictly-ascending `(typed key bytes, entry_ref)` pairs, FINAL-closed streams; the only *soft* body class: damage rebuilds one projection, never refuses a boot) |
+| Index checkpoint sidecar v1 (`.ick` v2 tag 0x06) | `inf-log` | implemented (M4.5-S06, ADR-0250; tag 0x06 on `.ick` v2, framed `{tag, body_len, entry_count}` before the footer like every section, CRCs in the footer's digest chain, outside the per-namespace entry counts, one namespace per section, each body bound to `{index id, generation}` and the key-encoding version, ADR-0073 — 36-byte self-describing body meta `{ns, index id, generation, key-encoding version, key scheme, flags, entries_before, total_entries}` + strictly-ascending `(typed key bytes, entry_ref)` pairs, FINAL-closed streams; the only *soft* body class: damage rebuilds one projection, never refuses a boot) |
 | Access-program form v1 | `inf-query` | implemented (M4.5-S09, ADR-0080 — `access::AccessProgram`: one access step + residual + page spec, serialized/versioned, `from_bytes` trust boundary; EXPLAIN rendering golden-pinned) |
 | PartiQL subset v1 (grammar + total compiler + statement cache) | `inf-query` | implemented (M4.5-S09, ADR-0080 — `partiql::compile`/`StatementCache`/`CatalogView`; contract: `docs/partiql-subset.md` + the 303-case golden suite) |
 | Predicate VM bytecode v1 | `inf-query` | implemented (M4.5-S07/S08, ADR-0079 — `predicate::PredicateProgram` + `PredicateVm`; two meters: fuel, and the command's `EntryMeter`, which `PredicateVm::eval` borrows from its caller and its path walks and string compares charge; a spent one answers `TooManyEntries` with fuel left, apart from `FuelExhausted`; no suspension point (ADR-0217 D11)) |
@@ -254,12 +254,12 @@ Status column tracks arrival.
   `validate_binding`); a death hook that cannot evaluate or grow degrades
   the index. Rebuild clears the veto. A draw past its admit's reservation
   is counted (`idx_reserve_short`) and reads 0.
-- **Replay arm:** `Keyspace::idx_set_replay_maintenance(ns,
-  Option<MaintMode>)` — `None` at boot (the no-sidecar path rebuilds by
-  its walk); a sidecar's load maintains the loaded trees alone, their
-  asserts unarmed (ADR-0227 D19). Same code path as live,
-  assertion strictness only (`Strict` scoped to converged indexes via
-  `idx_set_converged`).
+- **Replay arm (ADR-0250 D6):** a store's `IndexReplay` — `Images` from
+  before the first image (a death has its ref noted, a record opens no
+  bracket), `Tail` from the footer where one of its trees is loaded (noted,
+  and each record bracketed), `Off` otherwise and for every store at the
+  commit. The brackets are the live ones; the strict asserts read a tree's
+  converged state, so a loaded tree's are unarmed (ADR-0227 D19).
 - **Counters (ADR-0227 D8; population: cell; `INFO stats` is the
   answering cell's):** per-index
   `IdxCounters` (sparse/inexact/nan/toolong skips, inserts/removes/
@@ -330,7 +330,7 @@ Status column tracks arrival.
   renders `idx_backfill_*`; per-index rendering rides S10's
   `INF.IDX LIST`. DST: `inf-sim --scenario m45-backfill`.
 
-## Sidecar surface (M4.5-S06; ADR-0078, ADR-0073)
+## Sidecar surface (M4.5-S06; ADR-0250, ADR-0073)
 
 - **Writer:** the checkpoint's sidecar phase runs after `walk_done`
   (derived data last) — `Keyspace::idx_sidecar_candidates` captures the
@@ -354,31 +354,50 @@ Status column tracks arrival.
   loaders refuse typed (`IdxSidecarSectionUnsupported` — the ADR-0073
   D7 downgrade boundary). Fuzz: `fuzz_index_sidecar` + the `ick_decode`
   sidecar oracles.
-- **Maintenance-rules bits (ADR-0078 A2):** the meta's `flags` byte is
+- **Flags and the cut (ADR-0250 D2):** the meta's `flags` byte is
   bit 0 `FINAL`, bits 1–3 `maint_rules` (`IdxSidecarRules`, three bits;
   `IDXSIDECAR_RULES_SHIFT` / `_MASK`, one definition for writer and
-  reader), bits 4–7 zero. The store passes `IDX_MAINT_RULES` (= version
-  `IDX_MAINT_RULES_VERSION` = 1) to the writer; the reader decodes and
-  surfaces the value and never judges it. A writer before A2 left the
-  bits zero, so its sidecars read as rules 0; a reader before A2 refuses
-  the new bits as a body-class failure — both directions discard and
-  rebuild, neither can fail a boot.
+  reader), bit 4 `CUT`, bits 5–7 zero. Where bit 4 is set the meta is 44
+  bytes: `cut_unix_ms`, u64, follows `total_entries`, the writer's wall clock
+  when it sealed the section, handed to `IckStream::seal_section` by the
+  caller. The store passes `IDX_MAINT_RULES` (= version
+  `IDX_MAINT_RULES_VERSION` = 2) to the writer; the reader frames by bit 4,
+  surfaces both values and judges neither. A reader that knew no cut refuses
+  the bit as a body-class failure, and this one's loader refuses the rules an
+  earlier writer states: both directions discard and rebuild, neither can
+  fail a boot.
 - **Loader (D6):** `inf-store::SidecarLoader` — per-`(ns, id)` state
-  machine (`Accepting → Loaded | Discarded{reason}`); binding checks
+  machine (`Accepting → Loaded | Discarded{reason}`), opened before the
+  first image with replay's clock; binding checks
   {generation, `INDEX_KEY_ENCODING_VERSION`, key scheme, **maintenance
-  rules** (`SidecarRebuildReason::MaintenanceRules`)}, ordinal
+  rules** (`SidecarRebuildReason::MaintenanceRules`), a cut stated and not
+  past replay's wall clock (`ClockBehind`: a document reaped before the
+  seal could stand again without its rows, D10)}, ordinal
   contiguity, and the ascending canon via `IndexTree::append`'s own
   refusal (`OrderedMap::append` — the rightmost-spine bulk path, the
   < 15 s gate's mechanism). `finish_load` at checkpoint end discards
-  open streams and arms `idx_set_replay_maintenance(CatchUp)` per
-  loaded namespace; `commit_ready` at end of replay flips loaded
+  open streams and puts each loaded namespace in `IndexReplay::Tail`;
+  `commit_ready` at end of replay takes the reconciliation's proof
+  (`Reconciled`) and flips loaded
   indexes converged + cell-`Ready` (readiness still aggregates through
   the S05 board — a sidecar never flips catalog state directly) and
   records every decision.
+- **The reconciliation (ADR-0250 D9):** a document that dies in a boot
+  leaves its rows in the sections. Its ref is noted in a filter of 2²⁶ bits a
+  cell, made at the first death; after the tail `SidecarLoader::reconcile`,
+  the `Reconcile` phase of `RECOVERY_UNITS`, takes every row of a noted ref
+  out of the loaded trees and puts back what each document under that ref
+  yields now. A unit is 256 rows or one ref's documents, under the recovery
+  step's budget. A store past `IDX_RECONCILE_REFS_MAX` (2²⁰ refs) or the cell
+  past `IDX_RECONCILE_CHARGES_MAX` (2²⁵ charges) commits none of its trees:
+  `Rebuilt{Unreconciled}`. A boot in which no document died reads nothing and
+  makes no filter.
 - **The decision record (L10):** per index per boot on the registry
   (`sidecar_boot()` — `Loaded{entries}` / `Rebuilt{reason}`, reasons
   `SidecarRebuildReason`); `INFO stats` renders the fold
-  (`idx_sidecar_{loaded,rebuilt,entries_loaded,damaged}`); a
+  (`idx_sidecar_{loaded,rebuilt,entries_loaded,damaged,reconcile_refs,
+  rows_removed}`: the last two, the refs whose rows were taken and the rows
+  no document holds); a
   `was_ready` index that ends rebuilt logs its serving downgrade
   loudly. Crash ⇒ restart (ADR-0216 D15) is untouched — no sidecar means
   the S05 machine rebuilds. DST: `inf-sim --scenario m45-sidecar`;
