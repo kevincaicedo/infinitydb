@@ -1107,7 +1107,7 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut rig = three_cells();
     let shared = Rc::clone(&rig.cells[0].plane.shared);
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let mut entry = HeldEntry::take(&shared, ConnKey { slot: 0, generation: 0 });
     let pk = rig.keys_on(1, "doc", 2).remove(0);
     let k = v_key(2);
     write_doc(&rig, 1, &pk, &format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(70_000)), None);
@@ -1118,7 +1118,14 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     let mut gather = gather(&node(), 3);
     let fetched = polled(
         &mut rig,
-        gather.fetch(&shared, &units, conn, (CellId(1), AdmitAt::New), &program, at),
+        gather.fetch(
+            &shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(1), AdmitAt::New),
+            &program,
+            at,
+        ),
     );
     let handle = match fetched {
         Ok(Fetched::Inline(handle)) => handle,
@@ -1132,7 +1139,14 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     assert_eq!((pair.pk, &text[..]), (&pk[..], &br#"{"v":2,"small":true}"#[..]), "its pair");
     let refused = polled(
         &mut rig,
-        gather.fetch(&shared, &units, conn, (CellId(1), AdmitAt::New), &stale, at),
+        gather.fetch(
+            &shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(1), AdmitAt::New),
+            &stale,
+            at,
+        ),
     );
     let Err(failure) = refused else { panic!("a refused fetch answered a record") };
     assert_eq!(arm(&failure), 4, "the gate's refusal, its class `Unbound`");
@@ -1174,12 +1188,18 @@ fn fetch_own(
 ) -> (Answered, Option<(Vec<u8>, String)>) {
     let shared = &rig.cells[usize::from(cell)].plane.shared;
     let units = shared.gate.borrow().units(32).expect("a task's units");
-    let conn = (ConnKey { slot: 0, generation: 0 }, Protocol::Resp2);
+    let mut entry = HeldEntry::take(shared, ConnKey { slot: 0, generation: 0 });
     let at = FetchAt { sent: Some(record), record };
     let mut gather = gather(&node(), 3);
     let fetched = {
-        let fetch =
-            pin!(gather.fetch(shared, &units, conn, (CellId(cell), AdmitAt::New), program, at));
+        let fetch = pin!(gather.fetch(
+            shared,
+            &units,
+            (&mut entry, Protocol::Resp2),
+            (CellId(cell), AdmitAt::New),
+            program,
+            at
+        ));
         match fetch.poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(fetched) => fetched,
             Poll::Pending => panic!("the own cell's fetch awaits nothing"),
@@ -1342,18 +1362,56 @@ fn a_page_that_breaks_after_its_stream_opened_cancels_it_before_its_line() {
     let served = wire_call(&mut rig, CONN, &statement, &pair);
     assert!(served.starts_with(b"*2\r\n"), "the control: the page, its pair streamed");
     assert_eq!(rig.cells[1].plane.reply_streams_for_sim(), (0, 1, 0), "one stream, ended");
+    let aborted = |rig: &Rig| rig.cells[1].plane.shared.observer.get().aborted;
+    assert_eq!(aborted(&rig), 0, "the control: its stream was read to its end");
     fault::arm(crate::fault::QL_STREAM_ABANDONED, FaultSpec::Always);
     let line = b"-ERR internal: query page\r\n";
     let broken = wire_call(&mut rig, CONN, &statement, line);
     let fired = fault::fired(crate::fault::QL_STREAM_ABANDONED);
     fault::disarm_all();
     assert_eq!(fired, 1, "the page broke after its stream opened");
+    assert_eq!(aborted(&rig), 1, "page-stream-pulled: a broken page's stream is cancelled");
     assert_eq!(broken, line, "the page's line alone, after its stream's cancel");
     let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened, diagnosed), (0, 2, 0), "the cancelled stream's slot is free");
     let mut out = false;
-    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out());
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out() > 0);
     assert!(!out, "the connection's stream entry is free");
+}
+
+/// Whether a stream entry of cell 0's connections is out.
+fn entry_out(rig: &Rig) -> bool {
+    let mut out = false;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| out |= conn.streams.out() > 0);
+    out
+}
+
+/// A page holds its connection's stream entry from before its first leg (ADR-0229 D5), so its
+/// fetch never waits for one inside dispatch; every end of the page gives it back: its rows, a
+/// statement refused before a leg, and a leg's error.
+#[test]
+fn a_page_holds_its_stream_entry_from_its_first_leg_to_its_end() {
+    const CONN: RawFd = 100;
+    let mut rig = three_cells();
+    rig.accept(0, CONN);
+    let key = rig.key_on(1, "small");
+    write_doc(&rig, 1, &key, r#"{"v":100}"#, None);
+    assert_eq!(wire_call(&mut rig, CONN, &[b"INF.NS", b"USE", b"docs"], b"\r\n"), b"+OK\r\n");
+    let statement: [&[u8]; 2] = [b"INF.QL", b"SELECT * FROM docs WHERE v >= 100"];
+    rig.freeze(2, true);
+    let before = rig.written(0, CONN).len();
+    rig.send(0, CONN, &crate::plane::wire_rig::frame(&statement));
+    rig.rounds(16);
+    assert_eq!(rig.written(0, CONN).len(), before, "engagement: the first round is out");
+    assert!(entry_out(&rig), "entry-late: the page's first leg left before its stream entry");
+    rig.freeze(2, false);
+    rig.rounds(16);
+    let page = rig.written(0, CONN)[before..].to_vec();
+    assert!(page.starts_with(b"*2\r\n"), "the page's rows");
+    assert!(!entry_out(&rig), "entry-kept: a page of rows kept its entry");
+    let refused = wire_call(&mut rig, CONN, &[b"INF.QL", b"SELECT *"], b"\r\n");
+    assert!(refused.starts_with(b"-"), "engagement: the statement is refused");
+    assert!(!entry_out(&rig), "entry-kept: a refused statement kept its entry");
 }
 
 /// A memory namespace `name` under the id `id`.

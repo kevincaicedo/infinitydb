@@ -7,8 +7,8 @@ use crate::{
     BackfillReport, BootStormReport, CapacityReport, ColdStormReport, CombinedReport, DdlReport,
     DiskfullReport, DurableReport, EquivReport, ExtentWindowReport, NsCreateWindowReport,
     NsDdlRaceReport, NsDropWindowReport, NsLifetimesReport, PressureReport, PushOrderReport,
-    QlReport, RecoveryReport, ReplyRetainedReport, RequestBytesReport, ScanPaceReport,
-    SidecarReport, SimReport, SteelReport, TieredNodeReport, WakeReport,
+    QlReport, RecoveryReport, ReplyAccountReport, ReplyRetainedReport, RequestBytesReport,
+    ScanPaceReport, SidecarReport, SimReport, SteelReport, TieredNodeReport, WakeReport,
 };
 
 impl SeedReport for SimReport {
@@ -223,6 +223,7 @@ hashed!(
     QlReport,
     RecoveryReport,
     RequestBytesReport,
+    ReplyAccountReport,
     ReplyRetainedReport,
     ScanPaceReport,
     ColdStormReport,

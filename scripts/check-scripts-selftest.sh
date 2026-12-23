@@ -6730,15 +6730,25 @@ group_fault_points() {
 # to mean any textual mention, so a `//!` doc line and an assert's message
 # string kept `shadow_twin_read_fail` green with zero arming sites.
 FAULTS=./scripts/check-fault-points.sh
-fault_fixture() { # <name> <decl-body> <fire-body> <test-body>
-    local root="$work/$1"
+# <points> are the crash matrix's rows, all in m2.toml: by default, each point <decl-body> declares.
+fault_fixture() { # <name> <decl-body> <fire-body> <test-body> [<points>]
+    local root="$work/$1" point points
+    points=${5-$(printf '%s\n' "$2" | sed -n 's/.*: &str = "\([a-z0-9_]*\)".*/\1/p')}
     [ -n "$1" ] && [ -n "$work" ] || { echo "fault_fixture: empty name" >&2; exit 2; }
     [ -e "$root" ] && rm -rf "$root"
     mkdir -p "$root/crates/fake/src" "$root/crates/fake/tests"
     printf '%s\n' "$2" >"$root/crates/fake/src/fault.rs"
     printf '%s\n' "$3" >"$root/crates/fake/src/lib.rs"
     printf '%s\n' "$4" >"$root/crates/fake/tests/t.rs"
+    mkdir -p "$root/tests/crash-matrix"
+    : >"$root/tests/crash-matrix/m2.toml"
+    : >"$root/tests/crash-matrix/m4.toml"
+    : >"$root/tests/crash-matrix/m45.toml"
+    for point in $points; do fault_row "$root" m2 "$point"; done
     echo "$root"
+}
+fault_row() { # <root> <matrix> <point>
+    printf '[[row]]\npoint = "%s"\ntier = "node"\n' "$3" >>"$1/tests/crash-matrix/$2.toml"
 }
 DECL='pub const P_ONE: &str = "p_one";
 pub const ALL: &[&str] = &[P_ONE];'
@@ -6783,6 +6793,26 @@ mod tests {
     fn f() { inf_foundation::fault::fire(crate::fault::P_ONE); }
 }' 'fn t() { fault::arm(fake::fault::P_ONE, FaultSpec::Nth(1)); }')
 expect red "fault-points: a fire site that exists only in a test module is unwired" env INF_CHECK_ROOT="$root" $FAULTS
+
+# The crash matrix names every declared point, and no other. A comment is no row, each of the
+# three files is read, and a row whose point the gate cannot read is a scope error.
+ARM='fn t() { fault::arm(fake::fault::P_ONE, FaultSpec::Nth(1)); }'
+root=$(fault_fixture fp-rowless "$DECL" "$FIRE" "$ARM" "")
+echo '# point = "p_one"' >>"$root/tests/crash-matrix/m45.toml"
+expect_red_because "fault-points: a declared point with no crash-matrix row is red" \
+    "ROWLESS fault point: p_one" env INF_CHECK_ROOT="$root" $FAULTS
+for fp_case in m2 m4 m45; do
+    root=$(fault_fixture "fp-row-$fp_case" "$DECL" "$FIRE" "$ARM" "")
+    fault_row "$root" "$fp_case" p_one
+    expect green "fault-points: a row in $fp_case.toml is its point's row" env INF_CHECK_ROOT="$root" $FAULTS
+    fault_row "$root" "$fp_case" p_ghost
+    expect_red_because "fault-points: a row of no declared point in $fp_case.toml is red" \
+        "$fp_case.toml has a row of p_ghost" env INF_CHECK_ROOT="$root" $FAULTS
+done
+root=$(fault_fixture fp-row-unreadable "$DECL" "$FIRE" "$ARM")
+printf '[[row]]\npoint = ["p_one"]\n' >>"$root/tests/crash-matrix/m4.toml"
+expect_red_because "fault-points: a row whose point the gate cannot read is a scope error" \
+    "m4.toml has a .*row.* whose point is unreadable" env INF_CHECK_ROOT="$root" $FAULTS
 
 # A file the gate cannot read fails it, never a shorter scan: one under a directory of a crate's
 # src/ (the file walk fails), a crate directory (tree_dirs fails) and a listed file grep cannot

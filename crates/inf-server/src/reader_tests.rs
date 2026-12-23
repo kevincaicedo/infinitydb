@@ -89,9 +89,11 @@ fn a_pipeline_past_the_count_stops_there_and_resumes_in_order() {
     assert_eq!(node(&rig).conn_stash_bytes_moved.get(), 0, "an open reader moves nothing");
     rig.send(0, CLIENT, &numbered(&head, 0..BEHIND_HEAD));
     rig.rounds(1);
-    // The pump took its window of the queue the parse filled to its mark, less the head's entry.
+    // The pump took what its reply account has receivers for, the head's among them, and the one
+    // it holds (ADR-0229 D8), of the queue the parse filled to its mark.
     let (queued, open) = reader(&rig);
-    let filled = CONN_QUEUE_ENTRIES_HIGH_WATER - PENDING_REPLIES_MAX;
+    let receivers = crate::limits::conn_reply_receivers(2) as usize;
+    let filled = CONN_QUEUE_ENTRIES_HIGH_WATER - receivers - 1;
     assert_eq!((queued, open), (filled, false), "queue-count: the parse stopped at the mark");
     assert_eq!(node(&rig).conn_stops.get(), 1);
     assert_eq!(node(&rig).conn_recv_disarms.get(), 1);

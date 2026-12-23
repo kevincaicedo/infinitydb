@@ -891,7 +891,7 @@ fn send_completed(rig: &Rig, at_ms: u64) {
 /// its pump asleep until they leave.
 fn head_unread(rig: &Rig, at_ms: u64) {
     replies_one_sent(rig, 2, at_ms);
-    on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Destination));
+    on_conn(rig, |conn| conn.set_head_for_test(HeadWait::Destination(Awaits::Chunk)));
 }
 
 /// The peer's end of stream at the cell's current take count, its pump then
@@ -1029,14 +1029,20 @@ fn idle_rows() -> Vec<IdleRow> {
         ),
         row(
             "a subscriber",
-            |rig| on_conn(rig, |conn| conn.cx.sub_channels.push(b"news".to_vec())),
+            |rig| {
+                on_conn(rig, |conn| conn.cx.subscriptions.hold_for_test(SubKind::Channel, b"news"))
+            },
             9_000,
             SECOND_MS,
             Judged::Exempt,
         ),
         row(
             "a pattern subscriber",
-            |rig| on_conn(rig, |conn| conn.cx.sub_patterns.push(b"news.*".to_vec())),
+            |rig| {
+                on_conn(rig, |conn| {
+                    conn.cx.subscriptions.hold_for_test(SubKind::Pattern, b"news.*")
+                })
+            },
             9_000,
             SECOND_MS,
             Judged::Exempt,

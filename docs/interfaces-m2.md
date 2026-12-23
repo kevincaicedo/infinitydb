@@ -1726,7 +1726,7 @@ count the arrivals that found it full.
   test (crate `tests/` trees or workspace test crates under `tests/*`) —
   an unexercised point fails the build. The M2-S17 crash matrix
   (`tests/crash-matrix/{m2,m4,m45}.toml`) additionally requires a matrix
-  row per point (runner-enforced). Node rows name an exact
+  row per point, held by that gate and by the runner. Node rows name an exact
   `package::target::test_function`; the runner executes it and requires
   a fresh point/verdict receipt after its assertions (ADR-0020 amendment).
   Missing, ignored and empty carriers fail. The M2-S18 sim disk consumes
@@ -1881,7 +1881,10 @@ count the arrivals that found it full.
   this boot discarded behind a hole or a gap in a cell's log, summed over the
   cells (`RecoverStats::beyond_frames_discarded`; ADR-0031 D4, ADR-0243 D6).
   No surviving frame says a barrier covered them. The cell's recovered line
-  says its own count beside "torn tail truncated at". The next boot reads 0.
+  says its own count beside "torn tail truncated at". Frames behind
+  a gap go with their segment, so the next boot reads 0. Frames behind a hole
+  in the segment the log resumes in stay until a write stands over them: a
+  boot ahead of that counts them again.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The

@@ -444,3 +444,37 @@ fn frames_discarded_behind_a_gap_are_counted_on_the_boot_line_and_in_info() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A whole frame behind a hole in the segment the log resumes in stays there:
+/// each boot discards and counts it, until a write stands over it.
+#[test]
+fn a_frame_behind_a_hole_is_counted_until_a_write_stands_over_it() {
+    let boot = |dir: &Path, write: bool| {
+        let (server, _) = wait_up(launch(dir)).expect("no frame attests past the hole");
+        let mut c = Client::connect(server.port);
+        let info = String::from_utf8(c.call(&[b"INFO", b"persistence"])).expect("ascii");
+        let count = info.lines().find_map(|line| line.strip_prefix("boot_frames_discarded:"));
+        c.ok(&[b"INF.NS", b"USE", b"hot"]);
+        assert_eq!(c.get(b"behind"), "$-1\r\n", "a frame behind the hole was served");
+        if write {
+            c.ok(&[b"SET", b"over", &[b'v'; 512]]);
+        }
+        count.map(str::to_owned)
+    };
+    let dir = data_root("hole");
+    first_life(&dir);
+    let log_dir = dir.join("shard-0/log");
+    let (end, last) = life_1s_end(&log_dir);
+    let at = end + 63;
+    let behind = frame(
+        SegmentId(0),
+        at,
+        &[RecordView::StringPostImage { ns: HOT, key: b"behind", value: b"the hole" }],
+        FrameStamp { epoch: last.epoch, seq: last.seq + 2, covered_lsn: u64::from(end) },
+    );
+    poke(&log_dir.join(segment_file_name(SegmentId(0))), at, &behind);
+    for (life, write, count) in [(2, false, "1"), (3, true, "1"), (4, false, "0")] {
+        assert_eq!(boot(&dir, write).as_deref(), Some(count), "life {life}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

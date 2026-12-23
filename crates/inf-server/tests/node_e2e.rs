@@ -11705,6 +11705,10 @@ mod ql_reply_limit;
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
 
+/// Clients that write their pipeline before they read, in a file of its own.
+#[path = "node_e2e/slow_reader.rs"]
+mod slow_reader;
+
 /// `timeout` and clients that do not read, in a file of its own.
 #[cfg(feature = "doc")]
 #[path = "node_e2e/timeout_unread.rs"]
@@ -11717,6 +11721,14 @@ mod timeout_unread;
 
 #[path = "node_e2e/stash_refused.rs"]
 mod stash_refused;
+
+// ---------------------------------------------------------------------
+// ADR-0249 D4 — a stream whose receiver is refused answers its line alone.
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "doc")]
+#[path = "node_e2e/receiver_refused.rs"]
+mod receiver_refused;
 
 // ---------------------------------------------------------------------
 // ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.

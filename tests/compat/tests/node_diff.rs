@@ -626,6 +626,37 @@ fn nothing_behind_a_quit_runs_like_redis() {
     assert!(failures.is_empty(), "QUIT differs from Redis:\n{}", failures.join("\n"));
 }
 
+/// RESP2 subscriber mode begins and ends inside a pipeline: one write of a `SUBSCRIBE`, `PING` with
+/// and without its argument, a refused `GET`, an `UNSUBSCRIBE`, the same again and `QUIT`, on nodes
+/// of one and of four cells and on Redis. A subscriber's `PING` is answered as an array, and
+/// anybody else's is not.
+#[test]
+fn a_pipeline_in_subscriber_mode_is_answered_like_redis() {
+    let mut asks = wire(&["PING"]);
+    asks.extend(wire(&["PING", "there"]));
+    asks.extend(wire(&["GET", "absent"]));
+    let begin = wire(&["SUBSCRIBE", "news"]);
+    let end = wire(&["UNSUBSCRIBE", "news"]);
+    let pipeline = [&begin[..], &asks, &end, &asks, &wire(&["QUIT"])].concat();
+    let answered = |server: &TcpStream| {
+        let mut client = sibling(server);
+        client.write_all(&pipeline).expect("write");
+        read_until_closed(&mut client)
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let (redis, closed) = answered(&oracle);
+    assert_eq!(closed, End::Fin, "redis closes after QUIT");
+    for cells in [1, 4] {
+        let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
+            eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+            return;
+        };
+        let (ours, _) = answered(&node);
+        let (redis, ours) = (String::from_utf8_lossy(&redis), String::from_utf8_lossy(&ours));
+        assert_eq!(ours, redis, "{cells} cells");
+    }
+}
+
 // ---- Batch 50 (review 2026-08-30): F-L15-03 / F-L15-05 / F-L15-10 ----------
 
 /// The `# …` header lines of an INFO body.

@@ -14,8 +14,8 @@ use inf_wire::{Domain, Refusal};
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather};
-use super::scatter::{send_streamed, send_whole};
-use super::stream_consumer::take_entry;
+use super::scatter::send_whole;
+use super::stream_consumer::HeldEntry;
 use super::*;
 use crate::control::{CkptCredit, CkptTarget, DdlNotice, DdlTicket};
 
@@ -211,7 +211,6 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// the connection is gone.
 #[allow(clippy::too_many_arguments)] // the pump dispatch context
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column ns_program")]
-#[allow(clippy::disallowed_types, reason = "container: A")]
 pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -223,7 +222,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     id: u64,
     db: u16,
     ns: NsId,
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut Window<'u>,
 ) -> bool {
     // The registry is authoritative: a dropped namespace answers a typed
     // error before any routing.
@@ -266,13 +265,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
             let streamed = meta.flags.contains(CmdFlags::STREAMED);
-            let reply = match if streamed { take_entry(shared, key) } else { None } {
-                Some(entry) => {
-                    send_streamed(shared, units, key, owner, proto, db, scope, argv, entry).await
-                }
-                None => send_whole(shared, units, owner, proto, db, scope, argv).await,
-            };
-            pending.push_back(reply);
+            let entry = streamed.then(|| HeldEntry::take(shared, key));
+            pending
+                .push_back(send_whole(shared, units, owner, proto, db, scope, argv, entry).await);
             return true;
         }
     }
@@ -1273,7 +1268,7 @@ impl Staging<'_, '_, '_, '_> {
                 if core::mem::take(first) && fabric.stage_fan_leg(legs, turn.to(), &op).is_ok() {
                     return Stage::Sent;
                 }
-                Stage::from(fabric.stage_general(turn, &op.into_general()))
+                Stage::from(fabric.stage_general(turn, &mut op.into_general()))
             }
         }
     }
@@ -1538,6 +1533,43 @@ pub(super) async fn send_apply_ns<
     send_op(shared, units, to, proto, Hop::Unrecorded, Staging::Point(&mut op)).await
 }
 
+/// Ships `argv` whole to its owner `to` with the stream entry its connection
+/// took for it, in a numbered database or a named namespace: the one send
+/// whose reply may open a stream (ADR-0229 D5), else [`send_apply`]'s and
+/// [`send_apply_ns`]'s.
+#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
+pub(super) async fn send_streamed<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    to: CellId,
+    proto: Protocol,
+    db: u16,
+    scope: ScatterScope,
+    argv: &[&[u8]],
+    mut entry: HeldEntry<'_, O, F>,
+) -> Sent<'u> {
+    let Some(args) = ApplyArgs::new(argv) else {
+        return Err(SendRefused::Reply(too_many_args_reply(proto)));
+    };
+    let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
+    let (op, hop) = match scope {
+        ScatterScope::Db => {
+            let cmd = cmd_byte(proto, db);
+            (PointOp::apply(FabricToken(0), slot, cmd, args, false), Hop::Recorded)
+        }
+        ScatterScope::Ns(ns) => {
+            let cmd = cmd_byte(proto, 0);
+            (PointOp::apply_ns(FabricToken(0), slot, cmd, ns.0, args, false), Hop::Unrecorded)
+        }
+    };
+    let mut op = op.with_opener(Some(entry.opener()));
+    send_op(shared, units, to, proto, hop, Staging::Point(&mut op)).await
+}
+
 /// Outcome of a synchronous [`try_send_apply`] first attempt (de-async
 /// fast path, ADR-0030 D4).
 pub(super) enum SendNow<'u> {
@@ -1565,16 +1597,19 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     proto: Protocol,
     db: u16,
     argv: &[&[u8]],
+    mut entry: Option<HeldEntry<'_, O, F>>,
 ) -> SendNow<'u> {
     let program = origin == ApplyOrigin::Program;
     let Some(args) = ApplyArgs::new(argv) else {
         return SendNow::Refused(too_many_args_reply(proto));
     };
     let slot = SlotRouter::slot_of(argv.get(1).copied().unwrap_or(b""));
-    let mut op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
+    let op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
+    let mut op = op.with_opener(entry.as_mut().map(HeldEntry::opener));
     let mut stage = Staging::Point(&mut op);
     let (hop, now) = (apply_hop(argv), shared.now.get());
-    match attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage) {
+    let sent = attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage);
+    match sent {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
         Attempt::NoHolders => {
             SendNow::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
@@ -1652,7 +1687,8 @@ pub(super) async fn send_idx_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + 
 }
 
 /// Sends one leg of an `INF.QL` page to `to` (ADR-0141 D3, D4) through the
-/// one send, and hands back its reply's wait.
+/// one send, and hands back its reply's wait. A fetch, whose reply is no
+/// fixed shape, carries its page's stream entry.
 #[cfg(feature = "query")]
 pub(super) async fn send_query_leg<
     'u,
@@ -1663,9 +1699,12 @@ pub(super) async fn send_query_leg<
     units: &'u GateUnits,
     to: CellId,
     leg: inf_fabric::QueryLeg<'_>,
+    entry: Option<&mut HeldEntry<'_, O, F>>,
 ) -> Sent<'u> {
-    let mut op = PointOp::query_leg(FabricToken(0), leg);
-    send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, Staging::Point(&mut op)).await
+    let opener = entry.map(HeldEntry::opener);
+    let mut op = PointOp::query_leg(FabricToken(0), leg).with_opener(opener);
+    let stage = Staging::Point(&mut op);
+    send_op(shared, units, to, Protocol::Resp2, Hop::Recorded, stage).await
 }
 
 /// `Apply`'s `cmd` byte: `{db:4 | proto:4}` (ADR-0009) — SELECT travels
@@ -1907,14 +1946,14 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let (client, resp2, ns) = (ApplyOrigin::Client, Protocol::Resp2, NsId(16));
         let set: [&[u8]; 3] = [b"SET", b"k", b"v"];
-        let first = try_send_apply(shared, &units, PEER, client, resp2, 0, &set);
+        let first = try_send_apply(shared, &units, PEER, client, resp2, 0, &set, None);
         assert!(matches!(first, SendNow::Sent(_)), "try_send_apply inside the window");
         let second = pin!(send_apply(shared, &units, PEER, client, resp2, 0, &set)).poll(&mut cx);
         assert!(matches!(second, Poll::Ready(Ok(_))), "send_apply inside the window");
         let third =
             pin!(send_apply_ns(shared, &units, PEER, client, resp2, ns, &set)).poll(&mut cx);
         assert!(matches!(third, Poll::Ready(Ok(_))), "send_apply_ns inside the window");
-        let refused = try_send_apply(shared, &units, PEER, client, resp2, 0, &set);
+        let refused = try_send_apply(shared, &units, PEER, client, resp2, 0, &set, None);
         assert!(matches!(refused, SendNow::NoCredit), "try_send_apply took the fan's credit");
         let mut apply = pin!(send_apply(shared, &units, PEER, client, resp2, 0, &set));
         assert!(apply.as_mut().poll(&mut cx).is_pending(), "send_apply took the fan's credit");

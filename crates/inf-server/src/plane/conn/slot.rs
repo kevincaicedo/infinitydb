@@ -287,35 +287,18 @@ impl Conn {
 
     /// The fall of every confirmed subscription, conns borrowed, then pubsub.
     fn uncount(&self, at: StepAt<'_>) {
-        if self.cx.sub_channels.is_empty() && self.cx.sub_patterns.is_empty() {
+        if self.cx.subscriptions.is_empty() {
             return;
         }
         let mut registry = at.registry.borrow_mut();
         for kind in [SubKind::Channel, SubKind::Pattern] {
-            let (confirmed, reserved) = self.split_reserved(kind);
-            registry.uncount(kind, confirmed, at.key);
-            // Canary: the names of an open reservation fall too, in lists that do not hold it.
-            if cfg!(inf_canary_numsub_uncount_takes_reserved) {
-                registry.uncount(kind, reserved, at.key);
-            }
-        }
-    }
-
-    /// The connection's names of `kind`: those confirmed, then those its open reservation holds.
-    pub(super) fn split_reserved(&self, kind: SubKind) -> (&[Vec<u8>], &[Vec<u8>]) {
-        let names = match kind {
-            SubKind::Channel => &self.cx.sub_channels,
-            SubKind::Pattern => &self.cx.sub_patterns,
-        };
-        let reserved = match self.reserving {
-            Some((reserving, count)) if reserving == kind => count as usize,
-            Some(_) | None => 0,
-        };
-        let confirmed = names.len().checked_sub(reserved);
-        debug_assert!(confirmed.is_some(), "a reservation's names are the context's last");
-        match confirmed {
-            Some(confirmed) => names.split_at(confirmed),
-            None => (&[], names),
+            let names = self.cx.subscriptions.names(kind);
+            let confirmed = names.first(names.len()).filter(|(_, standing)| match standing {
+                Standing::Confirmed => true,
+                // Canary: the names of an open reservation fall too, in lists that do not hold it.
+                Standing::Reserved => cfg!(inf_canary_numsub_uncount_takes_reserved),
+            });
+            registry.uncount(kind, confirmed.map(|(name, _)| name), at.key);
         }
     }
 }
@@ -328,7 +311,7 @@ mod tests {
     /// `Ended` forms, with a reader and without one, answer alike, so a run-out moves no count.
     #[test]
     fn every_state_has_its_delivery() {
-        let link = || Link::new(3, 0);
+        let link = || Link::new(3, 0, crate::limits::conn_reply_receivers(1));
         let peer = || {
             let reader = Reader::new(ConnParser::new(ParserLimits::default()));
             ClosedBy::Peer { reader, taken_at: 0 }
@@ -362,12 +345,12 @@ mod tests {
     }
 
     /// A slab entry's bytes: what every admitted connection costs its cell (L5),
-    /// its queue, capped, with its byte account among them (ADR-0229 D7), and a stream's two
-    /// words, the link's chunk mark and the context's owner mark (ADR-0229 D5, D8), the word of a
-    /// reader that is open (ADR-0229 D7), and its output's count of what a send already took.
+    /// its queue, capped, with its byte account among them (ADR-0229 D7), its reply account, the
+    /// output's block list in it (ADR-0229 D8), its stream budget's list of free entries and the
+    /// context's owner mark (ADR-0229 D5), and the word of a reader that is open (ADR-0229 D7).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {
-        assert_eq!(size_of::<Conn>(), 416);
+        assert_eq!(size_of::<Conn>(), 456);
     }
 }
