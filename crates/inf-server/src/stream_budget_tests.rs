@@ -502,3 +502,104 @@ fn cut_with_behind(entries: u32, behind: impl FnOnce(&[u8], &[u8]) -> Vec<u8>) {
     rig.rounds(8);
     assert_eq!(streams(&rig).0, 0, "every stream of the closed connection ended");
 }
+
+/// A remote document whose reply is a chunk less a byte, a chunk, a byte more, and each length about
+/// a stream's second step reads as it does at its owner: one that passes a chunk opens a stream, and
+/// one that fits it travels whole.
+#[test]
+fn a_reply_about_a_chunks_length_reads_the_same_on_either_cell() {
+    const CHUNK: usize = inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
+    let mut rig = Rig::new(2);
+    let key = rig.key_on(1, "edge");
+    rig.accept(1, LOCAL);
+    rig.accept(0, CLIENT);
+    let (mut local, mut remote) = (rig.written(1, LOCAL).len(), 0);
+    let mut opened = 0;
+    let about = |at: usize| at - 2..=at + 2;
+    for length in [1, 2]
+        .into_iter()
+        .flat_map(|chunks| about(chunks * CHUNK - 34).chain(about(chunks * CHUNK)))
+    {
+        // A string of ASCII: `$<6 digits>\r\n"…"\r\n`, or 5 digits.
+        let digits = if length - 10 < 100_000 { 5 } else { 6 };
+        let text: Vec<u8> = (0..length - 5 - digits - 2).map(|at| b'a' + (at % 23) as u8).collect();
+        let doc = [&b"\""[..], &text, b"\""].concat();
+        let reply = [format!("${}\r\n", doc.len()).as_bytes(), &doc, b"\r\n"].concat();
+        assert_eq!(reply.len(), length, "engagement: a frame of the length asked");
+        for piece in frame(&[b"JSON.SET", &key, b"$", &doc]).chunks(4_096) {
+            rig.send(1, LOCAL, piece);
+            rig.rounds(1);
+        }
+        rig.rounds(2);
+        local += 5;
+        assert_eq!(rig.written(1, LOCAL).len(), local, "stored");
+        rig.send(0, CLIENT, &frame(&[b"JSON.GET", &key]));
+        let mut rounds = 0;
+        while rig.written(0, CLIENT).len() < remote + length {
+            assert!(rounds < ROUNDS_MAX, "stream-stalled: {length} B");
+            rig.rounds(1);
+            rounds += 1;
+        }
+        rig.rounds(2);
+        assert!(rig.written(0, CLIENT)[remote..] == reply, "{length} B: another reply");
+        remote += length;
+        opened += u64::from(length > CHUNK);
+        assert_eq!(streams(&rig), (0, opened), "{length} B: a stream past one chunk alone");
+    }
+}
+
+/// A stream an open's cap ended at its producer answers its reader's next step `Stale`, read as
+/// lost (ADR-0249 D4): one whole refusal in its reply's place where no byte of it left, else the
+/// close after its chunk. Every other reply comes whole and in order.
+#[test]
+fn a_reader_whose_stream_a_cap_ended_is_told_so() {
+    const LATE: RawFd = 300;
+    let mut rig = rig_of_n();
+    let (key, reply) = stored(&mut rig);
+    for client in 0..crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize / N {
+        let fd = 200 + client as RawFd;
+        rig.accept(0, fd);
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &frame(&[b"JSON.GET", &key]).repeat(N));
+        rig.rounds(8);
+    }
+    rig.rounds(64);
+    for _ in 0..12 {
+        rig.clock.advance(inf_foundation::time::Nanos::from_secs(1));
+        rig.rounds(1);
+    }
+    rig.accept(0, LATE);
+    rig.send(0, LATE, &frame(&[b"JSON.GET", &key]));
+    read_whole(&mut rig, LATE, &reply);
+    // Every reader reads now: one of them alone lost a stream, and each other is answered whole.
+    let readers = 200..200 + (crate::limits::REPLY_STREAMS_PER_CELL_MAX as usize / N) as RawFd;
+    readers.clone().for_each(|fd| rig.hold_sends(0, fd, false));
+    let mut rounds = 0;
+    while streams(&rig).0 > 0 {
+        assert!(rounds < ROUNDS_MAX, "stream-stalled: a reading client is unanswered");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    rig.rounds(64);
+    let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    let refusal = format!("-{refusal}\r\n").into_bytes();
+    let (mut lost, mut at_byte) = (0, None);
+    for fd in readers {
+        let wire = rig.written(0, fd);
+        // Its replies in order: each whole, or the one refusal of a stream lost unserved.
+        let mut rest = &wire[..];
+        let mut replies = 0;
+        while let Some(next) =
+            rest.strip_prefix(&reply[..]).or_else(|| rest.strip_prefix(&refusal[..]))
+        {
+            lost += usize::from(rest.starts_with(&refusal));
+            (rest, replies) = (next, replies + 1);
+        }
+        if replies < N {
+            assert!(reply.starts_with(rest), "capped-stream-followed: bytes behind a cut frame");
+            assert!(rig.closed(0).contains(&fd), "capped-stream-unanswered: {replies} of {N}");
+            (lost, at_byte) = (lost + 1, Some(rest.len()));
+        }
+    }
+    assert_eq!(lost, 1, "the open ended one stream, its reader cut at {at_byte:?}");
+}

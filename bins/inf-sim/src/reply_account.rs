@@ -585,13 +585,26 @@ fn timed(run: &mut Run, cell: usize) {
     run.settle("timeout-read");
 }
 
+/// The streamed document of `owner`: its text names its cell and each place, so a chunk of the
+/// other document, or one of its own out of its place, is another reply.
+fn wide_text(owner: usize) -> Vec<u8> {
+    let mut text = vec![b'"'];
+    for at in 0..WIDE_TEXT_BYTES {
+        if text.len() > WIDE_TEXT_BYTES {
+            break;
+        }
+        text.extend(format!("{owner}:{at:06} ").into_bytes());
+    }
+    text.push(b'"');
+    text
+}
+
 fn streams(run: &mut Run, cell: usize) {
-    let text = [&b"\""[..], &vec![b'w'; WIDE_TEXT_BYTES], b"\""].concat();
     let setter = run.connect(cell, "streams.setter", Reads::All);
     let owners = [1, 2].map(|past| (cell + past) % run.cells());
-    let documents = owners.map(|owner| run.key(owner, "wide"));
-    for document in &documents {
-        run.send(setter, &wire(&[b"JSON.SET", document, b"$", &text]), b"+OK\r\n");
+    let documents = owners.map(|owner| (run.key(owner, "wide"), wide_text(owner)));
+    for (document, text) in &documents {
+        run.send(setter, &wire(&[b"JSON.SET", document, b"$", text]), b"+OK\r\n");
     }
     run.settle("streams-set");
     run.stalls = true;
@@ -603,9 +616,9 @@ fn streams(run: &mut Run, cell: usize) {
     for client in [draws, silent, gone] {
         let (mut request, mut reply) = (Vec::new(), Vec::new());
         for _ in 0..STREAMS_ASKED {
-            let document = &documents[run.rng.next_u64() as usize % 2];
+            let (document, text) = &documents[run.rng.next_u64() as usize % 2];
             request.extend(wire(&[b"JSON.GET", document]));
-            reply.extend(bulk(&text));
+            reply.extend(bulk(text));
         }
         request.extend(wire(&[b"GET", &small]));
         reply.extend(bulk(&value));
