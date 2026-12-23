@@ -1278,11 +1278,8 @@ impl Gather {
             Ok(waiter) => waiter.await,
             Err(refused) => return Err(QlFailure::Send(refused.into_reply(shared, proto))),
         };
-        if let OwnedOutcome::Stream { entry: stream, .. } = outcome {
-            return Ok(Fetched::Stream(stream));
-        }
-        entry.retake();
         match outcome {
+            OwnedOutcome::Stream { entry, .. } => Ok(Fetched::Stream(entry)),
             OwnedOutcome::Reply(reply) if reply.is_error() => {
                 Err(QlFailure::Leg(LegLine::Peer(reply)))
             }
@@ -1293,8 +1290,7 @@ impl Gather {
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_)
-            | OwnedOutcome::Stream { .. } => Err(QlFailure::LegInternal),
+            | OwnedOutcome::Err(_) => Err(QlFailure::LegInternal),
         }
     }
 

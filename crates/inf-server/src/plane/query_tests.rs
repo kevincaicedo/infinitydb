@@ -1146,37 +1146,6 @@ fn a_stub_fetch_from_a_peer_holds_its_inline_item_or_answers_its_refusal() {
     gather.recycle(&shared);
 }
 
-/// A page's stream entry comes back with a fetch answered whole (ADR-0249 D5): it is the entry the
-/// page's next fetch is sent with, so a document over one leg opens its stream in it.
-#[test]
-fn a_fetch_answered_whole_gives_the_page_its_entry_for_the_next() {
-    use inf_fabric::LegPosition;
-    let mut rig = three_cells();
-    rig.accept(0, 100);
-    let shared = Rc::clone(&rig.cells[0].plane.shared);
-    let mut conns = Vec::new();
-    shared.conns.borrow_mut().for_each_keyed_mut(|key, _| conns.push(key));
-    let [conn] = conns[..] else { panic!("one connection on cell 0") };
-    let units = shared.gate.borrow().units(32).expect("a task's units");
-    let [small, large] = <[Vec<u8>; 2]>::try_from(rig.keys_on(1, "two", 2)).expect("two");
-    write_doc(&rig, 1, &small, r#"{"v":70}"#, None);
-    write_doc(&rig, 1, &large, &format!(r#"{{"v":71,"pad":"{}"}}"#, "x".repeat(70_000)), None);
-    let (program, mut gather) = (every_v(1), gather(&node(), 3));
-    let mut entry = PageEntry::take(&shared, conn);
-    let mut answers = Vec::new();
-    for (pk, k) in [(&small, v_key(70)), (&large, v_key(71))] {
-        let record = LegPosition { key: &k, pk };
-        let at = FetchAt { sent: Some(record), record };
-        let owner = (CellId(1), AdmitAt::New);
-        let to = (&mut entry, Protocol::Resp2);
-        let fetched = polled(&mut rig, gather.fetch(&shared, &units, to, owner, &program, at));
-        answers.push(answered(&fetched));
-        assert!(entry_out(&rig), "entry-lost: after {answers:?} the page holds its entry");
-    }
-    assert_eq!(answers, [Answered::Item, Answered::Streamed], "entry-lost: the second's stream");
-    gather.recycle(&shared);
-}
-
 /// What a fetch answered: absent, its inline item, a stream, or a failure
 /// by its `arm`.
 #[derive(Debug, PartialEq)]

@@ -518,32 +518,24 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Pulls<'_, O, F>
 }
 
 /// An `INF.QL` page's stream entry (ADR-0229 D5), held from before the
-/// page's first leg to its last fetch, so no fetch waits for one inside
-/// dispatch: lent to each fetch it sends and taken again after an outcome
-/// that is no stream. Dropped, it gives back what it holds, on every end of
-/// the page.
+/// page's first leg to its one fetch, so that fetch waits for none inside
+/// dispatch. Dropped, it gives back what it holds: a page that sent no fetch
+/// kept it.
 #[cfg(feature = "query")]
 pub(super) struct PageEntry<'s, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> {
     shared: &'s Shared<O, F>,
-    conn: ConnKey,
     held: Option<Opener>,
 }
 
 #[cfg(feature = "query")]
 impl<'s, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> PageEntry<'s, O, F> {
     pub(super) fn take(shared: &'s Shared<O, F>, conn: ConnKey) -> PageEntry<'s, O, F> {
-        PageEntry { shared, conn, held: take_entry(shared, conn) }
+        PageEntry { shared, held: take_entry(shared, conn) }
     }
 
     /// The entry, for the fetch about to be sent.
     pub(super) fn lend(&mut self) -> Option<Opener> {
         self.held.take()
-    }
-
-    /// The entry, taken again once a fetch's outcome gave it back: the page
-    /// is its connection's one dispatch, so nothing took it between.
-    pub(super) fn retake(&mut self) {
-        self.held = take_entry(self.shared, self.conn);
     }
 }
 
