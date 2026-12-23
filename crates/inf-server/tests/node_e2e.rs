@@ -8460,28 +8460,33 @@ fn frame_pipeline_fills_under_concurrent_always_writers_and_survives_restart() {
     let linked_before = info_field(&before, "fsyncs_linked");
     let fua_before = info_field(&before, "fsyncs_fua");
     // Eight concurrent always writers: frames seal every iteration while
-    // earlier ones are still in flight — the pipeline fills.
+    // earlier ones are still in flight — the pipeline fills. Whether two
+    // writers meet under one barrier is the box's pace, so rounds go on until
+    // two did.
     const WRITERS: u32 = 8;
-    const PER_WRITER: u32 = 200;
-    let handles: Vec<_> = (0..WRITERS)
-        .map(|w| {
-            let mut c = connect_use(&node, b"pipe");
-            std::thread::spawn(move || {
-                for i in 0..PER_WRITER {
-                    let key = format!("p:{w}:{i}");
-                    c.write_all(&cmd(&[b"SET", key.as_bytes(), b"through"])).expect("write");
-                    read_exactly(&mut c, b"+OK\r\n");
-                }
-            })
-        })
-        .collect();
-    for handle in handles {
-        handle.join().expect("writer");
-    }
-    let after = info_persistence(&mut c);
+    const PER_WRITER: u32 = 50;
+    let deadline = hang::Deadline::hang("two frames in flight");
+    let after = loop {
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let mut c = connect_use(&node, b"pipe");
+                scope.spawn(move || {
+                    for i in 0..PER_WRITER {
+                        let key = format!("p:{w}:{i}");
+                        c.write_all(&cmd(&[b"SET", key.as_bytes(), b"through"])).expect("write");
+                        read_exactly(&mut c, b"+OK\r\n");
+                    }
+                });
+            }
+        });
+        let info = info_persistence(&mut c);
+        if info_field(&info, "frames_in_flight_max") >= 2 {
+            break info;
+        }
+        deadline.check(|| format!("the pipeline never held two frames:\n{info}"));
+    };
     assert_eq!(info_field(&after, "fsyncs_linked"), linked_before, "every frame write-through");
     assert!(info_field(&after, "fsyncs_fua") > fua_before, "{after}");
-    assert!(info_field(&after, "frames_in_flight_max") >= 2, "the pipeline filled:\n{after}");
     assert_eq!(info_field(&after, "frame_waits_barrier"), 0, "pure always never waits:\n{after}");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
     drop(c);
