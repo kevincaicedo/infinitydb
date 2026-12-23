@@ -1636,6 +1636,19 @@ mod tests {
         value.parse().map_err(|_| "not a number")
     }
 
+    /// A connection's receivers and its stream entries follow its node's cells (ADR-0229 D8): one a
+    /// gate unit of its task, and one for every cell past those, so the widest gather, a leg at
+    /// every cell, fits an empty account at any cell count.
+    #[test]
+    fn a_connections_receivers_follow_the_cell_count() {
+        for (cells, receivers) in
+            [(1, 32), (4, 32), (32, 32), (33, 33), (64, 64), (1_024, 1_024), (u16::MAX, 65_535)]
+        {
+            assert_eq!(super::conn_reply_receivers(cells), receivers, "receivers at {cells} cells");
+            assert_eq!(super::conn_streams(cells), receivers, "stream entries at {cells} cells");
+        }
+    }
+
     /// A page's receivers (ADR-0241 D2.3), read from the one count the
     /// gather and the merge read, against the decision's own table: a leg a
     /// cell and min(2, 32 − cells) rounds, never past max(32, cells). The
